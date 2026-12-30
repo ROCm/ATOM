@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""P/D producer send phases (`atom:pd_send_phase_seconds`), observed by the
-Mooncake send worker that runs each write request, after its write-done."""
+"""P/D producer send phases (`atom:pd_send_phase_seconds`): the Mooncake send
+worker that runs a write request times it, the background observer observes it."""
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Callable
 from itertools import pairwise
 
 from prometheus_client import CollectorRegistry, Histogram
 
-logger = logging.getLogger("atom")
+from atom.metrics.background import BackgroundObserver
 
 # Finer than LATENCY_BUCKETS from 15 to 75 ms; the top bound is the producer's
 # transfer deadline (PD_TRANSFER_DEADLINE_S).
@@ -52,8 +51,8 @@ _SEND_PHASE_HELP = (
     "KV-ready wait in a send process. write: "
     "the whole transfer: planning, every RDMA write and, for a staged send, the "
     "gathers, the slot and credit waits and, in process, the KV-ready wait. "
-    "notify: the synchronous write-done. total: receipt to the last phase that "
-    "ended, or to the failure. "
+    "notify: the synchronous write-done. total: receipt to the end of notify, or, "
+    "all that a failed send observes, to the failure. "
     "Chunked transfers, early handoff included, are not measured."
 )
 
@@ -85,35 +84,30 @@ class SendTimer:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._clock = clock
-        self._marks = [received_at, clock()]
+        self.marks = [received_at, clock()]
 
     def mark(self) -> None:
         """End the next phase now."""
-        self._marks.append(self._clock())
-
-    def phases(self, ok: bool) -> dict[str, float]:
-        """Seconds of each phase that ended, and ``total`` from receipt to the
-        last of them, or, for a failed send, to now."""
-        marks = self._marks
-        seconds = dict(zip(SEND_PHASES, (b - a for a, b in pairwise(marks))))
-        seconds["total"] = (marks[-1] if ok else self._clock()) - marks[0]
-        return seconds
+        self.marks.append(self._clock())
 
 
 class PDSendMetrics:
-    """One producer rank's `atom:pd_send_phase_seconds` series.
+    """One producer rank's `atom:pd_send_phase_seconds` series, observed by
+    ``observer``; nothing is recorded without one.
 
     ``registry=None`` shares the process's one parent (native multiprocess
     storage); tests pass an isolated `CollectorRegistry`."""
 
     def __init__(
         self,
+        observer: BackgroundObserver | None,
         *,
         dp_rank: int,
         pp_rank: int,
         tp_rank: int,
         registry: CollectorRegistry | None = None,
     ) -> None:
+        self._observer = observer
         self._histogram = (
             _SEND_PHASE_SECONDS if registry is None else _send_phase_histogram(registry)
         )
@@ -123,24 +117,29 @@ class PDSendMetrics:
             "tp_rank": str(tp_rank),
         }
         self._children: dict[tuple[str, str], Histogram] = {}
-        self._child("total", "failed")  # from zero: a rate needs the baseline
-        self._warned = False
+        if observer is not None:
+            self._child("total", "failed")  # from zero: a rate needs the baseline
 
     def _child(self, phase: str, outcome: str) -> Histogram:
         """One series, exported from its first use."""
         child = self._children.get((phase, outcome))
         if child is None:
             child = self._histogram.labels(**self.ranks, phase=phase, outcome=outcome)
-            self._children[(phase, outcome)] = child
+            self._children[phase, outcome] = child
         return child
 
     def record(self, timer: SendTimer, ok: bool) -> None:
-        """Observe one send's phases. Never raises: a send outlives its metrics."""
+        """Queue a send that just ended: every phase of an ok one, the time to
+        its failure of a failed one."""
+        if self._observer is None:
+            return
+        if not ok:
+            timer.mark()
+        self._observer.later(self._observe, timer.marks, ok)
+
+    def _observe(self, marks: list[float], ok: bool) -> None:
         outcome = "ok" if ok else "failed"
-        try:
-            for phase, seconds in timer.phases(ok).items():
-                self._child(phase, outcome).observe(seconds)
-        except Exception:
-            if not self._warned:
-                self._warned = True
-                logger.warning("P/D send phase metrics not recorded", exc_info=True)
+        self._child("total", outcome).observe(marks[-1] - marks[0])
+        if ok:
+            for phase, (start, end) in zip(SEND_PHASES, pairwise(marks), strict=True):
+                self._child(phase, outcome).observe(end - start)

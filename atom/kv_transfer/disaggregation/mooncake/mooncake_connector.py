@@ -113,6 +113,7 @@ from atom.kv_transfer.disaggregation.types import (
     produced_no_handoff,
 )
 from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
+from atom.metrics.background import background_observer
 from atom.metrics.pd_transfer import PDSendMetrics, SendTimer
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
@@ -1895,7 +1896,10 @@ class MooncakeConnector(KVConnectorBase):
 
     def _bind_send_phase_metrics(self) -> None:
         self._send_phase_metrics = PDSendMetrics(
-            dp_rank=self.dp_rank, pp_rank=self.pp_rank, tp_rank=self.tp_rank
+            background_observer(),
+            dp_rank=self.dp_rank,
+            pp_rank=self.pp_rank,
+            tp_rank=self.tp_rank,
         )
 
     def _init_send_thread(self) -> None:

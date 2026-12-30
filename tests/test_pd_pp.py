@@ -556,6 +556,7 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
     assert conn.engine_id == f"{host_ip}:16578"
     assert conn.request_address == f"{host_ip}:8000"
     assert conn.ib_devices == (expected_device.split(",") if expected_device else [])
+    assert hasattr(conn, "_send_phase_metrics") == (role == "kv_producer")
 
     if role == "kv_consumer":
         # This test exercises the wire payload without registering GPU memory.

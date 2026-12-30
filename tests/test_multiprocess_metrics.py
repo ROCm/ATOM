@@ -19,6 +19,7 @@ import pytest
 def _observe(rank):
     from test_gpu_metrics import Event, complete_event, prefill_batch
 
+    from atom.metrics.background import background_observer
     from atom.metrics.gpu import GPUForwardMetrics
     from atom.metrics.pd_transfer import PDSendMetrics, SendTimer
     from atom.metrics.scheduler import SchedulerMetrics
@@ -60,7 +61,9 @@ def _observe(rank):
     send = SendTimer(0.0, clock=iter((0.01, 0.02, 0.05, 0.06)).__next__)
     for _ in range(3):
         send.mark()
-    PDSendMetrics(dp_rank=0, pp_rank=1, tp_rank=rank).record(send, ok=True)
+    observer = background_observer()
+    PDSendMetrics(observer, dp_rank=0, pp_rank=1, tp_rank=rank).record(send, ok=True)
+    observer.flush()
 
 
 def _run_node():
