@@ -79,6 +79,22 @@ class ForkGPU(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             decide(1, moving)
 
+    def test_recheck_entry_exit_status(self):
+        env = {"RECHECK_PR": "42", "HEAD_SHA": "approved-head"}
+        for valid in (True, False):
+            with (
+                self.subTest(valid=valid),
+                patch.dict(os.environ, env),
+                patch.object(policy, "still_approved", return_value=valid) as verify,
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                policy.main()
+            verify.assert_called_once_with(42, "approved-head")
+            if valid:
+                self.assertEqual(stopped.exception.code, 0)
+            else:
+                self.assertNotIn(stopped.exception.code, (None, 0))
+
     def test_relay_entry(self):
         with tempfile.TemporaryDirectory() as d:
             event = Path(d) / "event"
