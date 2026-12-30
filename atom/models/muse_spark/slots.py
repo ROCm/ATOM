@@ -7,11 +7,11 @@ TP: ``muse_native_slots`` (AITER's ``return_slots``). Plain EP: ``muse_native_sl
 and, without materialising the slots, ``muse_native_slots_ep_combine``."""
 
 import inspect
-import os
 
 import torch
 from aiter import ActivationType, QuantType, dtypes
 
+from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 
 
@@ -22,7 +22,7 @@ def has_native_slots() -> bool:
         return False
     return (
         "return_slots" in inspect.signature(grouped_gemm_gfx1250_a8w4).parameters
-        and os.environ.get("AITER_DISABLE_GROUPED_A8W4") != "1"
+        and not envs.AITER_DISABLE_GROUPED_A8W4
     )
 
 
@@ -104,9 +104,18 @@ def _run(
 muse_native_slots = direct_register_custom_op("muse_native_slots", _run, [], _fake)
 
 
+def has_bf16_slots_ep() -> bool:
+    """The BF16 route needs unit weights but no grouped A8W4 GEMM."""
+    try:
+        from aiter.ops.flydsl.grouped_moe_gfx1250 import _slot_unit_weights
+    except ImportError:
+        return False
+    return callable(_slot_unit_weights)
+
+
 def has_native_slots_ep() -> bool:
     """Whether AITER's grouped a8w4 GEMM returns unweighted slots under EP."""
-    if os.environ.get("AITER_DISABLE_GROUPED_A8W4") == "1":
+    if envs.AITER_DISABLE_GROUPED_A8W4 or not has_bf16_slots_ep():
         return False
     try:
         from aiter.ops.flydsl import grouped_moe_gfx1250
