@@ -3180,6 +3180,35 @@ class TestDemandDrivenCheckpoints:
         bm = make_block_manager(demand_config(state_checkpoint_demand=True))
         assert bm.state_checkpoint_demand is True
 
+    @pytest.mark.parametrize(
+        "prompt, chunk, least, rungs",
+        [
+            # BRANCH resumes at 0 and matched 28.
+            (BRANCH, 0, 28, [28, 32, 36]),
+            (BRANCH, 0, 29, [32, 36]),
+            # CONTINUATION resumes at 36, `PROMPT`'s anchor, and matched 44.
+            (CONTINUATION, 0, 8, [44, 48, 52]),
+            (CONTINUATION, 0, 9, [48, 52]),
+            # A tier chunk of 16 moves BRANCH's rung to 16, and the anchors to 32.
+            (BRANCH, 16, 16, [16, 32]),
+            (BRANCH, 16, 17, [32]),
+        ],
+    )
+    def test_a_gap_under_the_minimum_places_no_rung(
+        self, monkeypatch, prompt, chunk, least, rungs
+    ):
+        """`ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS` is held against what the rung
+        would save: from where the prompt resumes to where the rung is kept."""
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(least))
+        bm = make_block_manager(demand_config())
+        bm.align_anchor_to_tier_chunk(chunk)
+        run_prompt_on_the_ladder(bm, stateful_seq(PROMPT))
+
+        seq = stateful_seq(prompt)
+        assert run_prompt_on_the_ladder(bm, seq) == rungs
+        # Placed or not, the gap still counts as lost for want of a checkpoint.
+        assert seq.num_wanted_hit_blocks == seq.num_compressed_hit_blocks
+
     def test_the_third_request_finds_what_the_second_was_missing(self):
         """Self-limiting: nothing to want, want it once, want nothing again."""
         bm = make_block_manager(demand_config())

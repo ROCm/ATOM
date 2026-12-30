@@ -476,6 +476,10 @@ class BlockManager:
         )
         if envs.is_set("ATOM_STATE_CHECKPOINT_DEMAND"):
             self.state_checkpoint_demand = envs.ATOM_STATE_CHECKPOINT_DEMAND
+        # Demands that would save less than this place no rung.
+        self.state_checkpoint_demand_min_tokens = (
+            envs.ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS
+        )
         if not self.state_checkpoint_demand:
             logger.info(
                 "[State Cache] demand rung disabled: the prompt-end anchor is "
@@ -3487,7 +3491,8 @@ class BlockManager:
         The shape that pays for this is a template header whose checkpoint is
         invalidated before anyone reaches it — there each request cuts a chunk
         and none collects. What bounds that is convergence rather than a
-        threshold: found once, filled once, gone. On the LMCache chunk grid
+        threshold (`ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS` adds one): found
+        once, filled once, gone. On the LMCache chunk grid
         the rung can settle at the header's chunk floor rather than at the
         header, and every fork then recomputes the gap (below).
         `chunks_cut_for_demand` against `demands_recorded` is where it would
@@ -3562,6 +3567,10 @@ class BlockManager:
                 self.demands_dropped_at_grid_hit += not seq.checkpoint_demand_dropped
                 seq.checkpoint_demand_dropped = True
                 demand = 0
+        # A rung stores one image whatever it saves, so a gap under the minimum
+        # is recomputed instead.
+        if demand - hit_tokens < self.state_checkpoint_demand_min_tokens:
+            demand = 0
         # A demand is an instruction to cut a prefill chunk onto a rung, and
         # that cut costs the request a forward. Buying one for a store
         # `begin_store` is about to refuse is the only part of this funnel
