@@ -18,6 +18,7 @@ if __name__ == "__main__":
 
     setup_api_server_metrics()
 
+import array
 import asyncio
 import contextlib
 import contextvars
@@ -133,6 +134,7 @@ from .protocol import (
     ServerAborted,
     check_media_handoff,
     ended_by_stop,
+    pack_token_ids,
     raise_for_server_abort,
     validate_max_tokens,
 )
@@ -813,13 +815,24 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
 #: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
 #: one choice, as the outputs would otherwise be identical siblings. Muse's
 #: verify head implements the greedy pick path (its temperature scaling at
-#: ``T > 0`` differs), so the routes pin greedy sampling instead.
+#: ``T > 0`` differs), so the routes pin greedy sampling instead, unless
+#: ``ATOM_SPEC_LOSSLESS_SAMPLING`` is set (`_serves_greedy_sampling`).
 _GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
 _greedy_sampling_logged = False
 
 
 def _serves_greedy_sampling() -> bool:
-    """Whether the served model runs its generation routes greedy."""
+    """Whether the served model runs its generation routes greedy.
+
+    With ``ATOM_SPEC_LOSSLESS_SAMPLING`` enabled, Muse's ``T > 0`` requests
+    run probabilistic DFlash2 drafting and probability-ratio verification over
+    softcapped target logits instead of pinning greedy sampling. The engine
+    decides this from the flag alone, so a DFlash2 draft that cannot arm the
+    sampled draft refuses to start (`DSparkLossless.arm`) rather than serve
+    those requests on the greedy pair.
+    """
+    if envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+        return False
     config = _get_engine_config()
     hf_config = getattr(config, "hf_config", None)
     return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES
@@ -1012,7 +1025,7 @@ def _prepare_multimodal_inputs(
     messages: list[Any],
     chat_template_kwargs: dict[str, Any],
     tools: Any = None,
-) -> tuple[list[int], dict[str, Any]]:
+) -> tuple[list[int] | array.array, dict[str, Any]]:
     if tool_results_sorted:
         # The template moves tool results; the images are bound in order.
         messages = tool_images_in_render_order(
@@ -1050,7 +1063,7 @@ def _prepare_multimodal_inputs(
             keep_alpha=keeps_alpha(_get_engine_config()),
         )
     )
-    return prepare_multimodal_inputs(
+    token_ids, multimodal_data = prepare_multimodal_inputs(
         _get_engine_config(),
         _get_multimodal_processor(),
         conversation,
@@ -1058,6 +1071,7 @@ def _prepare_multimodal_inputs(
         chat_template_kwargs,
         tools=tools,
     )
+    return pack_token_ids(token_ids), multimodal_data
 
 
 # ── Batched stream dispatch ──────────────────────────────────────────────
@@ -1469,12 +1483,15 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
         return JSONResponse(content=body)
 
     async def lines():
-        yield json.dumps(body, separators=(",", ":")) + "\n"
+        nonlocal body
+        line = json.dumps(body, separators=(",", ":")) + "\n"
+        body = None  # it may echo the prompt's ids, and the prefill still runs
+        yield line
         done = await asyncio.shield(early.task)
         yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
 
-    # A router that disconnects (D failed, or its client left) before line 2:
-    # nobody will read this prefill.
+    # A router that disconnects (D failed, or its client left) before line 2, or
+    # a drain that failed: nobody will read this prefill.
     return _ClientStreamingResponse(
         lines(),
         early.abort,
@@ -1484,7 +1501,7 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
 
 
 async def generate_async(
-    prompt_or_tokens: str | list[int] | PrefixEncoding,
+    prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -1513,7 +1530,6 @@ async def generate_async(
     all_token_ids = new_token_ids()
     all_logprobs = [] if sampling_params.logprobs else None
     finish_reason: str | None = None
-    seq = None
     kv_transfer_output_meta_info = None
     num_cached_tokens_seen = 0
 
@@ -1647,45 +1663,34 @@ async def generate_async(
         #      non-stream requests -- without an unconditional pop, every
         #      completed non-stream request leaks a Sequence (pending grows
         #      forever). Streaming pops via cleanup_stream instead.
-        if seq is not None:
-            if not _finished_ok:
-                with contextlib.suppress(Exception):
-                    engine.core_mgr.abort_request(seq.id)
-            engine.io_processor.requests.pop(seq.id, None)
+        if not _finished_ok:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
 
     raise_for_server_abort(finish_reason)
     decoded = decode and not sampling_params.logprobs
     text = delivered_text(all_token_ids) if decoded else ""
-    num_tokens_input = (
-        seq.num_prompt_tokens
-        if seq is not None
-        else len(
-            prompt_or_tokens
-            if isinstance(prompt_or_tokens, list)
-            else tokenizer.encode(prompt_or_tokens)
-        )
-    )
-
     response = {
         "text": text,
         "token_ids": all_token_ids,
         "logprobs": all_logprobs,
         "finish_reason": finish_reason,
-        "num_tokens_input": num_tokens_input,
+        "num_tokens_input": seq.num_prompt_tokens,
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
         "num_cached_tokens": num_cached_tokens_seen,
     }
     if kv_transfer_output_meta_info is not None:
         response["kv_transfer_output_meta_info"] = kv_transfer_output_meta_info
-    if return_token_ids and seq is not None:
+    if return_token_ids:
         # Convert the token array to a JSON-serializable list.
         response["prompt_token_ids"] = list(seq.prompt_token_ids)
     yield response
 
 
 async def generate_async_multimodal(
-    token_ids: list[int],
+    token_ids: list[int] | array.array,
     multimodal_data: dict[str, Any],
     sampling_params: SamplingParams,
     request_id: str,
@@ -1704,7 +1709,6 @@ async def generate_async_multimodal(
     timing = _TokenTiming(time.time())
     all_token_ids = new_token_ids()
     finish_reason: str | None = None
-    seq = None
     kv_transfer_output_meta_info = None
     num_cached_tokens_seen = 0
 
@@ -1768,20 +1772,17 @@ async def generate_async_multimodal(
                 break
     finally:
         # See generate_async: abort on early exit, always pop to avoid leak.
-        if seq is not None:
-            if not _finished_ok:
-                with contextlib.suppress(Exception):
-                    engine.core_mgr.abort_request(seq.id)
-            engine.io_processor.requests.pop(seq.id, None)
+        if not _finished_ok:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
 
     raise_for_server_abort(finish_reason)
     response = {
         "text": delivered_text(all_token_ids),
         "token_ids": all_token_ids,
         "finish_reason": finish_reason,
-        "num_tokens_input": (
-            seq.num_prompt_tokens if seq is not None else len(token_ids)
-        ),
+        "num_tokens_input": seq.num_prompt_tokens,
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
         "num_cached_tokens": num_cached_tokens_seen,
@@ -1793,13 +1794,13 @@ async def generate_async_multimodal(
             "cache_seed": seq.cache_seed,
             "mrope_position_delta": seq.mrope_position_delta,
         }
-    if return_token_ids and seq is not None:
+    if return_token_ids:
         response["prompt_token_ids"] = list(seq.prompt_token_ids)
     yield response
 
 
 async def generate_async_fanout(
-    prompt_or_tokens: str | list[int],
+    prompt_or_tokens: str | list[int] | array.array,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -2009,10 +2010,15 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
 def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """Refuse handoff metadata no leg can serve, before enqueue or SSE headers.
 
-    Every endpoint that takes `kv_transfer_params` calls this first.
+    Every endpoint that takes `kv_transfer_params` calls this first. A prompt
+    echoed in them is held packed from here on (`pack_token_ids`): the request
+    keeps the dict for as long as it runs. `/v1/messages` and `/v1/responses`,
+    which do not read the echo, drop it before this call.
     """
     if not params:
         return
+    if "prompt_token_ids" in params:
+        params["prompt_token_ids"] = pack_token_ids(params["prompt_token_ids"])
     _validate_chunked_receive(params)
     check_media_handoff(params, _get_engine_max_model_len())
 
@@ -2032,7 +2038,7 @@ def _prepare_prompt(
     *,
     tools,
     preserve_tool_call_arguments: bool,
-) -> tuple[PrefixEncoding | list[int], str]:
+) -> tuple[PrefixEncoding | list[int] | array.array, str]:
     """Render and tokenize the engine's way, in one executor step for
     ``/v1/messages`` and ``/v1/responses``.
 
@@ -2049,7 +2055,10 @@ def _prepare_prompt(
         preserve_tool_call_arguments=preserve_tool_call_arguments,
         **template_kwargs,
     )
-    return engine.io_processor.encode_prompt(prompt), prompt
+    encoded = engine.io_processor.encode_prompt(prompt)
+    if isinstance(encoded, PrefixEncoding):
+        return encoded._replace(token_ids=pack_token_ids(encoded.token_ids)), prompt
+    return pack_token_ids(encoded), prompt
 
 
 def _renders_without_mid_system(
@@ -2085,7 +2094,7 @@ async def _prepare_engine_input(
     *,
     tools,
     kv_transfer_params: dict[str, Any] | None,
-) -> tuple[PrefixEncoding | list[int], dict[str, Any] | None, bool]:
+) -> tuple[PrefixEncoding | list[int] | array.array, dict[str, Any] | None, bool]:
     """``(engine_input, multimodal_data, starts_in_reasoning)`` for
     ``/v1/messages`` and ``/v1/responses``: a request with images prepared as
     on the chat path, one without through ``_prepare_prompt``."""
@@ -2158,7 +2167,7 @@ def _stream_interval() -> int:
 
 
 async def setup_streaming_request(
-    prompt_or_tokens: str | list[int] | PrefixEncoding,
+    prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -2241,9 +2250,9 @@ def cleanup_stream(seq_id: int, aborted: bool = False) -> None:
     ``aborted`` says the stream did NOT reach its normal end (client disconnect
     or abnormal generator teardown), so the seq is likely still running in the
     engine and must be stopped. On normal completion pass False (the default):
-    the engine has already dropped the seq, so an abort would be a guaranteed
-    no-op that just floods the control path (one broadcast per engine core, per
-    request).
+    an abort would only flood the control path (one broadcast per engine core,
+    per request), and on a P/D prefill it can retire the KV that decode has
+    not pulled yet (`Scheduler.abort_request`).
     """
     _seq_id_to_request_id.pop(seq_id, None)
     if aborted:
@@ -2378,7 +2387,7 @@ async def _run_nonstream_with_disconnect(agen, raw_request, request_id):
 
 
 async def setup_streaming_request_fanout(
-    prompt_or_tokens: str | list[int],
+    prompt_or_tokens: str | list[int] | array.array,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -2925,9 +2934,26 @@ async def configure_chat_tool_grammar(
         )
 
 
+def _release_parsed_body(raw_request: Request | None) -> None:
+    """Empty the parsed JSON body Starlette caches on ``raw_request``.
+
+    Starlette keeps the dict as ``Request._json`` for as long as the request
+    lives, and FastAPI, which validates a route's model from it, until the
+    handler returns: for the whole generation. A pre-tokenized prompt is a
+    JSON list there, one boxed int per prompt token (and a second one when the
+    router echoes the prefill's ids in ``kv_transfer_params``), and every gen-2
+    pass in this process visits each of them. The handler keeps the ids it
+    reads, packed. A later ``request.json()`` parses the still-cached raw body
+    anew.
+    """
+    if raw_request is not None:
+        raw_request.__dict__.pop("_json", {}).clear()
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: ChatCompletionRequest, raw_request: Request):
     """Handle chat completion requests (OpenAI-compatible)."""
+    _release_parsed_body(raw_request)
     return await _chat_completions(request, raw_request)
 
 
@@ -2936,6 +2962,7 @@ async def beta_chat_completions(
     request: BetaChatCompletionRequest, raw_request: Request
 ):
     """Chat completions plus DeepSeek's beta assistant-prefix completion."""
+    _release_parsed_body(raw_request)
     return await _chat_completions(request, raw_request)
 
 
@@ -3536,12 +3563,14 @@ async def _encoder_only_response(
 @app.post("/v1/completions")
 async def completions(request: CompletionRequest, raw_request: Request):
     """Handle text completion requests (OpenAI-compatible)."""
+    _release_parsed_body(raw_request)
     return await _completions(request, raw_request)
 
 
 @app.post("/beta/completions")
 async def beta_completions(request: BetaCompletionRequest, raw_request: Request):
     """Text completions plus DeepSeek's beta fill-in-the-middle (``suffix``)."""
+    _release_parsed_body(raw_request)
     return await _completions(request, raw_request)
 
 
@@ -3560,7 +3589,9 @@ def _fill_in_the_middle_prompt(request: BetaCompletionRequest) -> str:
     """Render a ``suffix`` request's prompt in the model's FIM format."""
     if fim_format is None:
         raise ValueError("this model has no fill-in-the-middle format")
-    if request.get_prompt_token_ids() is not None or isinstance(request.prompt, list):
+    if request.get_prompt_token_ids() is not None or not isinstance(
+        request.prompt, (str, type(None))
+    ):
         raise ValueError("fill-in-the-middle needs 'prompt' as text, not token IDs")
     if request.prompt is None:
         raise ValueError("fill-in-the-middle needs a 'prompt' as well as the 'suffix'")
@@ -3572,12 +3603,12 @@ async def _echo_text(request: CompletionRequest) -> str:
     prompt = request.get_prompt_or_tokens()
     if isinstance(prompt, str):
         return prompt
-    # A token prompt can be long: decode it off the event loop.
-    return await asyncio.to_thread(tokenizer.decode, prompt)
+    # A token prompt can be long: unpack and decode it off the event loop.
+    return await asyncio.to_thread(lambda: tokenizer.decode(list(prompt)))
 
 
 async def _zero_token_output(
-    request: BetaCompletionRequest, prompt_or_tokens: str | list[int]
+    request: BetaCompletionRequest, prompt_or_tokens: str | list[int] | array.array
 ) -> dict[str, Any]:
     """The output ``max_tokens: 0`` asks for, made without the engine.
 
@@ -3593,11 +3624,11 @@ async def _zero_token_output(
         encoded = await asyncio.to_thread(
             engine.io_processor.encode_prompt, prompt_or_tokens
         )
-        prompt_ids = list(
+        prompt_ids = (
             encoded.token_ids if isinstance(encoded, PrefixEncoding) else encoded
         )
     else:
-        prompt_ids = list(prompt_or_tokens)
+        prompt_ids = prompt_or_tokens
     _validate_context_length(len(prompt_ids), 0, _get_engine_max_model_len())
     output: dict[str, Any] = {
         "text": "",
@@ -3606,7 +3637,7 @@ async def _zero_token_output(
         "num_tokens_output": 0,
     }
     if request.return_token_ids:
-        output["prompt_token_ids"] = prompt_ids
+        output["prompt_token_ids"] = await asyncio.to_thread(list, prompt_ids)
     return output
 
 
@@ -3831,6 +3862,9 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     and returns Anthropic-formatted responses. Enables Claude Code and other
     Anthropic-compatible tools to use ATOM as a backend.
     """
+    _release_parsed_body(raw_request)
+    # This route does not read the ids echoed in kv_transfer_params.
+    request.kv_transfer_params = _engine_kv_transfer_params(request.kv_transfer_params)
     _validate_kv_transfer_params(request.kv_transfer_params)
     # One validator over the shape both endpoints share: this path already
     # converts, so validating the conversion leaves a single rule rather than
@@ -3923,7 +3957,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
 
         request_id = uuid.uuid4().hex[:24]
         set_request_id(request_id)
-        kv_transfer_params = _engine_kv_transfer_params(request.kv_transfer_params)
+        kv_transfer_params = request.kv_transfer_params
         try:
             engine_input, multimodal_data, starts_in_reasoning = (
                 await _prepare_engine_input(
@@ -4289,8 +4323,8 @@ async def responses_create(raw_request: Request):
                 }
             },
         )
-    _validate_kv_transfer_params(kv_transfer_params)
     kv_transfer_params = _engine_kv_transfer_params(kv_transfer_params)
+    _validate_kv_transfer_params(kv_transfer_params)
 
     compatibility = api_compatibility_for(custom_message_encoder)
     body = compatibility.responses_body(body)
