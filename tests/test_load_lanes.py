@@ -27,7 +27,11 @@ from atom.kv_transfer.offload.dense.connector import DenseOffloadScheduler
 from atom.kv_transfer.offload.hybrid.dsv4.connector import DSV4OffloadScheduler
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadScheduler
 from atom.kv_transfer.offload.lookup_client import as_lookup_client
+from atom.kv_transfer.offload.mooncake_store.scheduler import (
+    MooncakeStoreOffloadScheduler,
+)
 from atom.kv_transfer.offload.mp import connector as mp_connector
+from atom.kv_transfer.offload.umbp_store.scheduler import UMBPStoreOffloadScheduler
 from atom.model_engine.block_manager import JointBoundaryDecision
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.prefill_delayer import PrefillDecision
@@ -475,6 +479,13 @@ class _Lookup:
     def clear_lookup_status(self, lookup_id): ...
 
 
+class _BoundedTier(DenseOffloadScheduler):
+    """The chunked rules over a stub lookup, with the count that puts the Mooncake
+    Store's loads under the bound."""
+
+    num_concurrent_loads = MooncakeStoreOffloadScheduler.num_concurrent_loads
+
+
 def _chunked_tier(cls, kv_role="kv_both"):
     """The scheduler of a chunked tier over a stub lookup: blocks of 4 tokens and
     two pipeline stages; `offcfg` holds the chunk size."""
@@ -500,7 +511,7 @@ def _chunked_tier(cls, kv_role="kv_both"):
 
 @pytest.fixture
 def dense_tier(monkeypatch):
-    """Makes the dense tier's scheduler for a role: chunks of 8 tokens, two load
+    """Makes a bounded tier's scheduler for a role: chunks of 8 tokens, two load
     threads."""
     monkeypatch.setenv("OFFLOAD_LOAD_WORKERS", "2")
     monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "8")
@@ -508,7 +519,7 @@ def dense_tier(monkeypatch):
         offcfg, "build_lmcache_config", lambda _c=None: SimpleNamespace(chunk_size=8)
     )
     monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_a: object())
-    return lambda kv_role: _chunked_tier(DenseOffloadScheduler, kv_role)
+    return lambda kv_role: _chunked_tier(_BoundedTier, kv_role)
 
 
 @pytest.fixture
@@ -632,11 +643,21 @@ def test_a_tier_that_only_saves_has_no_lanes(monkeypatch, dense_tier):
     assert _dense_engine(monkeypatch, connector, 1)._load_lanes is None
 
 
-def test_lmcache_mp_and_deepseek_v4_count_no_loads():
-    """LMCache MP's server queues its own loads; DeepSeek-V4's tier does not
-    implement the count."""
-    for cls in (mp_connector.LMCacheMPConnectorScheduler, DSV4OffloadScheduler):
-        assert cls.__new__(cls).num_concurrent_loads() == 0
+def test_only_the_mooncake_store_is_bounded(monkeypatch, dense_tier, caplog):
+    """The bound has been run with no other tier: elsewhere it does nothing, and
+    startup says so."""
+    for cls in (
+        mp_connector.LMCacheMPConnectorScheduler,
+        DSV4OffloadScheduler,
+        UMBPStoreOffloadScheduler,
+    ):
+        scheduler = cls.__new__(cls)
+        scheduler._do_load = True
+        assert scheduler.num_concurrent_loads() == 0
+    connector, _ = _chunked_tier(DenseOffloadScheduler)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert _dense_engine(monkeypatch, connector, 1)._load_lanes is None
+    assert "does nothing here" in caplog.text
 
 
 @pytest.mark.parametrize(

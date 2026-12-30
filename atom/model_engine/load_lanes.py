@@ -111,8 +111,7 @@ def choose_load_lanes(
     connector: KVConnectorSchedulerBase | None, dp_size: int
 ) -> LoadLanes | None:
     """The lanes ATOM_MAX_PARKED_LOADS asks for; None when it asks for none, and,
-    which is logged, under data parallelism or when the connector's loads cannot
-    be counted."""
+    which is logged, under data parallelism or without a tier it bounds."""
     asked = envs.ATOM_MAX_PARKED_LOADS
     if not asked:
         return None
@@ -126,8 +125,8 @@ def choose_load_lanes(
     concurrent = 0 if connector is None else connector.num_concurrent_loads()
     if not concurrent:
         logger.warning(
-            "ATOM_MAX_PARKED_LOADS=%s does nothing here: no offload tier whose "
-            "loads the scheduler can count",
+            "ATOM_MAX_PARKED_LOADS=%s does nothing here: it bounds the loads of "
+            "mooncake_store alone",
             asked,
         )
         return None

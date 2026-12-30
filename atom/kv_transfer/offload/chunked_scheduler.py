@@ -775,12 +775,6 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             return False, "too_small", hbm, lmc, need, chunk
         return True, "aligned_large_hit", hbm, lmc, need, chunk
 
-    def num_concurrent_loads(self) -> int:
-        # Each stage's worker runs a load whole on one of its load threads.
-        if not self._do_load:
-            return 0
-        return envs.OFFLOAD_LOAD_WORKERS * self._config.pipeline_parallel_size
-
     def num_requests_loading(self) -> int:
         return len(
             self._reqs_need_recv.keys()

@@ -96,12 +96,12 @@ class _AtomMetricsCollector:
             ),
             (
                 "atom:load_lanes_held",
-                "Requests admitted with a KV load from an offload tier that is not done yet, counted under ATOM_MAX_PARKED_LOADS; 0 when it is off.",
+                "Requests admitted with a KV load from an offload tier that is not done yet, counted under ATOM_MAX_PARKED_LOADS; 0 when it is off or does nothing here.",
                 snapshot.get("load_lanes_held", 0),
             ),
             (
                 "atom:load_lanes_limit",
-                "The bound ATOM_MAX_PARKED_LOADS sets on atom:load_lanes_held; 0 when it is off.",
+                "The bound ATOM_MAX_PARKED_LOADS sets on atom:load_lanes_held; 0 when it is off or does nothing here.",
                 snapshot.get("load_lanes_limit", 0),
             ),
             (

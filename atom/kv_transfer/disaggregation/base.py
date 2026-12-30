@@ -179,8 +179,8 @@ class KVConnectorSchedulerBase(ABC):
 
     def num_concurrent_loads(self) -> int:
         """How many loads this connector's tier runs at once over all pipeline
-        stages; 0 without a tier, or for one whose loads
-        `num_requests_loading` cannot count."""
+        stages; 0 without a tier, or for one that ATOM_MAX_PARKED_LOADS does not
+        bound."""
         return 0
 
     def num_requests_loading(self) -> int:
