@@ -975,7 +975,8 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
         after = len(ladder[ladder.index(24) + 1 :][:2])
         repeat_ms = eh.DP_LM_HEAD_LOSS_RETIMES * 2 * (after + 1)
         assert lines[0].endswith(
-            f" ms, {repeat_ms} ms of it in repeats); losses timed again: {repeats}"
+            f" ms, {repeat_ms} ms of it in repeats); "
+            f"timings that led to a repeat: {repeats}"
         )
     for events, head_bound, bypass_bound in results:
         assert head_bound == bound and bypass_bound is None

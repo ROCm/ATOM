@@ -1543,7 +1543,7 @@ class ModelRunner:
                 f"{get_dp_group().world_size}, V={head.num_embeddings}, DP-max us, "
                 f"tokens/rank: sharded/replicated): {points}; {verdict} "
                 f"({elapsed_ms:.0f} ms, {repeat_ms:.0f} ms of it in repeats); "
-                f"losses timed again: {retimed or 'none'}"
+                f"timings that led to a repeat: {retimed or 'none'}"
             )
 
     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:

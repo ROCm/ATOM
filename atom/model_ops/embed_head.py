@@ -417,7 +417,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         # measures it at warmup (`dp_head_calibrate`); a set value overrides.
         self.dp_head_max_tokens: int | None = None
         self.dp_head_calibrate = False
-        # the losing timings it repeated: (tokens, sharded_us, replicated_us)
+        # the timings that led to a repeat: (tokens, sharded_us, replicated_us)
         self.dp_head_losses: list = []
         # the seconds each of those repeats took
         self.dp_head_repeat_s: list = []
