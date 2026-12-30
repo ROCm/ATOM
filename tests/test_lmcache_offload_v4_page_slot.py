@@ -14,18 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_lmcache_offload_connector import (
-    _commit_sidecar,
-    _stateful_scheduler,
-    _stateful_seq,
-)
 
-from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.types import (
-    ConnectorCompletion,
-    KVConnectorOutput,
     KVTransferRegion,
-    LoadOperationId,
     SaveOperationId,
 )
 from atom.kv_transfer.offload._offload_common import OffloadExecutor, ProducerFence
@@ -44,7 +35,6 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import (
 from atom.kv_transfer.offload.hybrid.dsv4.connector import (
     DSV4_CHECKPOINT_SAVE_CHANNEL,
     DSV4_PAGE_SAVE_CHANNEL,
-    DSV4_SLOT_KEPT_CHANNEL,
     _wait_for_publication,
 )
 from atom.kv_transfer.offload.hybrid.dsv4.connector import (
@@ -257,7 +247,7 @@ class _FakeAdmission:
         self.available = available
         self.capacity = capacity
         self._free = list(range(capacity))
-        self._acquired: set[int] = set()
+        self._acquired: dict[int, str] = {}
         self.quarantined: list[int] = []
         self.release_error: Exception | None = None
         self.released: list[int] = []
@@ -271,21 +261,21 @@ class _FakeAdmission:
         return len(self._free)
 
     @property
-    def num_held(self) -> int:
-        return len(self._acquired)
+    def held_by(self) -> str | None:
+        return "+".join(sorted(set(self._acquired.values()))) or None
 
-    def try_acquire(self):
+    def try_acquire(self, holder):
         self.order.append("acquire")
         if not self.available or not self._free:
             return None
         staging_id = self._free.pop(0)
-        self._acquired.add(staging_id)
+        self._acquired[staging_id] = holder
         return staging_id
 
     def release(self, staging_id) -> None:
         self.order.append("release")
         assert staging_id in self._acquired
-        self._acquired.remove(staging_id)
+        del self._acquired[staging_id]
         self._free.append(staging_id)
         self._free.sort()
         self.released.append(staging_id)
@@ -295,7 +285,7 @@ class _FakeAdmission:
     def quarantine(self, staging_id) -> None:
         self.order.append("quarantine")
         assert staging_id in self._acquired
-        self._acquired.remove(staging_id)
+        del self._acquired[staging_id]
         self.quarantined.append(staging_id)
 
 
@@ -514,8 +504,7 @@ def _worker(
     # tests assert on, so it must not be recorded into `order`.
     connector._done_page_save = set()
     connector._failed_page_save = set()
-    connector._connector_completions = set()
-    connector._slot_load_rows = ()
+    connector._slot_load_reservations = ()
     connector._pending_save_ops = {}
     connector._pending_legacy_save_ops = {}
     connector._save_req_locks = {}
@@ -1515,7 +1504,6 @@ def test_page_only_load_needs_no_slot_reservation():
     assert "acquire" not in order
     assert connector._done_load == {23}
     assert connector._failed_load == set()
-    assert connector.get_finished().connector_completions == set()
 
 
 def test_mixed_batch_reserves_slot_load_before_preparing_save(monkeypatch):
@@ -1660,7 +1648,7 @@ def test_the_next_steps_slot_load_joins_the_row_while_a_load_waits_on_its_fence(
     assert connector._failed_load == set()
     assert order.count("acquire") == order.count("release") == 1
     assert connector._slot_admission.num_free == 1
-    assert connector._slot_load_rows == ()
+    assert connector._slot_load_reservations == ()
 
 
 def test_the_row_goes_back_once_after_the_last_load_that_joined(monkeypatch):
@@ -1679,6 +1667,15 @@ def test_the_row_goes_back_once_after_the_last_load_that_joined(monkeypatch):
     _run_next(loads)
     assert connector._done_load == {23, 24, 25, 26}
     assert connector._slot_admission.released == [0, 0]
+
+
+def test_a_load_whose_row_did_not_go_back_is_reported_failed(monkeypatch):
+    connector, loads = _deferred_loads(monkeypatch, [])
+    connector._slot_admission.release_error = RuntimeError("release failed")
+    connector.start_load_kv(_step(_load_request(req_id=23)))
+    _run_next(loads)
+    assert connector._done_load == set()
+    assert connector._failed_load == {23}
 
 
 def test_a_step_that_meets_the_last_release_takes_the_row_anew(load_thread):
@@ -1765,7 +1762,7 @@ def test_a_row_whose_restore_was_not_confirmed_is_not_joined(
     else:  # another row, which goes back
         assert connector._done_load == {25}
         assert connector._slot_admission.released == [1]
-    assert connector._slot_load_rows == ()
+    assert connector._slot_load_reservations == ()
 
 
 def test_a_refused_submit_leaves_the_row_to_the_loads_that_hold_it(
@@ -1944,6 +1941,7 @@ def test_with_two_rows_a_save_gets_one_beside_a_chain_of_loads(monkeypatch):
 def test_a_refusal_says_that_a_save_held_the_row(monkeypatch, caplog):
     order: list[str] = []
     connector, _ = _deferred_loads(monkeypatch, order)
+    connector._slot_admission = DSV4StagingAdmission(1)
     connector._save_executor = _DeferredExecutor(order)
     connector.start_load_kv(_step(_save_request()))
     refused = _save_request()
@@ -1966,7 +1964,8 @@ def test_a_refusal_says_that_a_save_held_the_row(monkeypatch, caplog):
 
 def test_a_refusal_names_both_when_a_load_and_a_save_hold_the_rows(monkeypatch, caplog):
     order: list[str] = []
-    connector, _ = _deferred_loads(monkeypatch, order, staging_slots=2)
+    connector, _ = _deferred_loads(monkeypatch, order)
+    connector._slot_admission = DSV4StagingAdmission(2)
     saves = connector._save_executor = _DeferredExecutor(order)
     connector.start_load_kv(_step(_load_request(req_id=23), _save_request()))
     refused = _save_request()
@@ -1985,11 +1984,12 @@ def test_a_refusal_names_nobody_when_the_row_is_quarantined(monkeypatch, caplog)
     order: list[str] = []
     _patch_rpc_cuda(monkeypatch, order)
     connector = _worker(order)
+    connector._slot_admission = DSV4StagingAdmission(1)
     connector._slot_store.get_result = _sidecar_blob()
     lost = _FakeTransferStream(order, synchronize_error=RuntimeError("lost"))
     connector._create_slot_stream = lambda: lost
     connector.start_load_kv(_step(_load_request(req_id=23)))
-    assert connector._slot_admission.quarantined == [0]
+    assert "quarantined SLOT load" in caplog.text
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="atom"):
         connector.start_load_kv(_step(_load_request(req_id=24), _save_request()))
@@ -2002,168 +2002,14 @@ def test_a_refusal_names_nobody_when_the_row_is_quarantined(monkeypatch, caplog)
     )
 
 
-@pytest.mark.parametrize(
-    "end, kept",
-    [
-        ("restored", True),
-        ("no_row", True),
-        ("no_thread", True),
-        ("evicted", False),
-        ("corrupt", False),
-        ("no_page", False),
-        ("unconfirmed", False),
-    ],
-)
-def test_a_slot_load_says_whether_its_sidecar_is_still_there(
-    monkeypatch, refuse_next_thread, end, kept
-):
-    """Together with its own terminal, however it ends: a rank that left the answer
-    out would leave the other ranks' answers in the aggregator for good."""
+def test_a_snapshot_that_failed_is_not_logged_as_a_missing_row(monkeypatch, caplog):
     order: list[str] = []
     _patch_rpc_cuda(monkeypatch, order)
-    connector = _worker(order, admission_available=end != "no_row")
-    stored = {"evicted": None, "corrupt": _crc_corrupt_sidecar_blob()}
-    connector._slot_store.get_result = stored.get(end, _sidecar_blob())
-    connector._engine.retrieve_complete = end != "no_page"
-    if end == "no_thread":
-        connector._load_executor = OffloadExecutor(max_workers=1)
-        refuse_next_thread()
-    if end == "unconfirmed":
-        lost = _FakeTransferStream(order, synchronize_error=RuntimeError("lost"))
-        connector._create_slot_stream = lambda: lost
-    load = _load_request()
-    load.load_operation = LoadOperationId(23, 5)
-    connector.start_load_kv(_step(load))
-
-    output = connector.get_finished()
-    ended = output.finished_loading if end == "restored" else output.failed_loading
-    assert ended == {load.load_operation}
-    assert output.connector_completions == {
-        ConnectorCompletion(DSV4_SLOT_KEPT_CHANNEL, load.load_operation, kept)
-    }
-    assert connector.get_finished().is_empty()
-
-
-def _emit_load(sched, seq) -> LMCacheOffloadMetadata:
-    sched.get_num_new_matched_tokens(seq)
-    sched.update_state_after_alloc(seq)
-    return sched.build_connector_meta()
-
-
-@pytest.mark.parametrize("lost", [False, True])
-def test_a_load_refused_for_a_save_leaves_its_boundary_to_the_next_request(
-    monkeypatch, lost
-):
-    """A save holds rank 0's only row. The next request restores the boundary all
-    the same, unless rank 1 found its sidecar gone (`lost`)."""
-    order: list[str] = []
-    _patch_rpc_cuda(monkeypatch, order)
-    ranks = [_worker(order), _worker(order)]
-    saves = ranks[0]._save_executor = _DeferredExecutor(order)
-    ranks[0].start_load_kv(_step(_save_request()))
-    sched = _stateful_scheduler(hit=8192)
-    aggregator = KVOutputAggregator(world_size=2)
-    first, second = (
-        _stateful_seq(req_id=n, num_prompt_tokens=16_384, group=3) for n in (1, 2)
-    )
-    boundary_hash = _commit_sidecar(sched, first, 8192)
-    blob = _sidecar_blob(boundary_tokens=8192, boundary_block_hash=boundary_hash)
-    ranks[0]._slot_store.get_result = blob
-    ranks[1]._slot_store.get_result = None if lost else blob
-
-    def load(seq):
-        meta = _emit_load(sched, seq)
-        outputs = []
-        for rank in ranks:
-            rank.start_load_kv(meta)
-            outputs.append(rank.get_finished())
-        output = sched.process_completions(aggregator.aggregate(outputs))
-        return [r.slot_load_spec.boundary_tokens for r in meta.requests], output
-
-    boundaries, output = load(first)
-    assert boundaries == [8192] and output.failed_loading == {1}
-    _run_next(saves)  # the row is free again
-    boundaries, output = load(second)
-    assert boundaries == ([] if lost else [8192])
-    assert output.finished_loading == (set() if lost else {2})
-    answer = ConnectorCompletion(
-        DSV4_SLOT_KEPT_CHANNEL, LoadOperationId(2, 9), not lost
-    )
-    assert sched.connector_completion(answer) is None, "not a terminal save"
-
-
-@pytest.mark.parametrize("second", ["finds_it_gone", "is_refused_a_step_later"])
-def test_a_lost_boundary_is_not_put_back_by_another_loads_answer(monkeypatch, second):
-    """Two loads of one boundary, and the tier evicts its sidecar: after the first
-    restored it, or before the first looked and the second was refused unseen."""
-    order: list[str] = []
-    rank, loads = _deferred_loads(monkeypatch, order)
-    sched = _stateful_scheduler(hit=8192)
-    aggregator = KVOutputAggregator(world_size=1)
-    seqs = [_stateful_seq(req_id=n, num_prompt_tokens=16_384, group=3) for n in (1, 2)]
-    boundary_hash = _commit_sidecar(sched, seqs[0], 8192)
-    metas = [_emit_load(sched, seq) for seq in seqs]
-    outputs = []
-    if second == "finds_it_gone":
-        rank._slot_store.get_result = _sidecar_blob(
-            boundary_tokens=8192, boundary_block_hash=boundary_hash
-        )
-        for meta in metas:
-            rank.start_load_kv(meta)
-        _run_next(loads)
-        rank._slot_store.get_result = None
-        _run_next(loads)
-        outputs.append(rank.get_finished())
-    else:
-        rank._slot_store.get_result = None
-        rank.start_load_kv(metas[0])
-        _run_next(loads)
-        outputs.append(rank.get_finished())
-        rank._save_executor = _DeferredExecutor(order)
-        rank.start_load_kv(_step(_save_request()))  # takes the row
-        rank.start_load_kv(metas[1])
-        outputs.append(rank.get_finished())
-
-    failed = []
-    for output in outputs:
-        failed += sched.process_completions(
-            aggregator.aggregate([output])
-        ).failed_loading
-        assert boundary_hash not in sched._committed_sidecar_hashes
-    assert failed == ([2] if second == "finds_it_gone" else [1, 2])
-
-
-@pytest.mark.parametrize(
-    "channel, there",
-    [(DSV4_CHECKPOINT_SAVE_CHANNEL, True), (DSV4_PAGE_SAVE_CHANNEL, False)],
-)
-def test_only_a_finished_sidecar_save_restores_a_boundary_a_load_lost(channel, there):
-    """In the load's own output. On another channel the load's own id says nothing
-    about its sidecar."""
-    sched = _stateful_scheduler(hit=8192)
-    saver = _stateful_seq(
-        req_id=1, num_prompt_tokens=16_384, num_cached_tokens=8192, group=2
-    )
-    sched._save_tracker["1"] = [saver, 0]
-    [save] = sched.build_connector_meta().requests
-    sched._save_tracker.clear()
-    loader = _stateful_seq(req_id=2, num_prompt_tokens=16_384, group=3)
-    boundary_hash = _commit_sidecar(sched, loader, 8192)
-    [load] = _emit_load(sched, loader).requests
-    assert save.slot_save_spec.boundary_block_hash == boundary_hash
-
-    lost = load.load_operation
-    other = save.save_operation if there else lost
-    sched.process_completions(
-        KVConnectorOutput(
-            failed_loading={lost},
-            connector_completions={
-                ConnectorCompletion(DSV4_SLOT_KEPT_CHANNEL, lost, False),
-                ConnectorCompletion(channel, other, True),
-            },
-        )
-    )
-    assert (boundary_hash in sched._committed_sidecar_hashes) is there
+    connector = _worker(order)
+    connector._codec.snapshot_error = RuntimeError("snapshot failed")
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        connector.start_load_kv(_step(_save_request()))
+    assert "reason=operation error_type=RuntimeError held_by=none" in caplog.text
 
 
 @pytest.mark.parametrize("profile", [True, False])
@@ -2373,8 +2219,6 @@ def test_slot_load_executor_stays_serial_regardless_of_env(monkeypatch, caplog):
     try:
         assert connector.load_workers == 1
         assert connector._load_executor._max_workers == 1
-        # No SLOT is registered here, so there is no row to reserve.
-        assert connector._reserve_slot_load_row([_load_request()]) == (None, "none")
     finally:
         connector.close()
 
@@ -2771,26 +2615,6 @@ def test_save_staging_exhaustion_has_one_terminal_sidecar_log(monkeypatch, caplo
     assert connector._done_save == {17}
     assert connector._slot_admission.released == []
     assert sum("SLOT sidecar save " in record.message for record in caplog.records) == 1
-
-
-def test_save_admission_error_fails_sidecar_but_still_saves_page(monkeypatch):
-    order = []
-    _patch_rpc_cuda(monkeypatch, order)
-    connector = _worker(order)
-
-    class _BrokenAdmission:
-        def try_acquire(self):
-            order.append("acquire")
-            raise RuntimeError("admission failed")
-
-    connector._slot_admission = _BrokenAdmission()
-
-    connector.start_load_kv(_metadata(_save_request()))
-
-    assert len(connector._engine.store_calls) == 1
-    assert connector._slot_store.put_calls == []
-    assert connector._failed_sidecar_save == {17}
-    assert connector._done_save == {17}
 
 
 def test_snapshot_failure_fails_sidecar_but_still_saves_page_and_releases(

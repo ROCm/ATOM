@@ -209,7 +209,6 @@ def _scheduler() -> LMCacheOffloadConnectorScheduler:
     sched._reqs_leaving_prompt_end = []
     sched._pending_slot_loads = {}
     sched._active_slot_loads = {}
-    sched._kept_slot_loads = frozenset()
     sched._sidecar_hash_cache = {}
     sched._load_inflight_tokens = {}
     sched._save_inflight_tokens = {}
@@ -4820,7 +4819,7 @@ def test_worker_completes_noop_load_when_hbm_satisfies():
         lookup_id
     )
 
-    req = LMCacheReqMeta(
+    req = SimpleNamespace(
         req_id=321,
         token_ids=list(range(8)),
         block_ids=[1, 2, 3],
@@ -4842,7 +4841,6 @@ def test_worker_load_terminal_paths_report_exact_operation_once():
     conn._done_save = set()
     conn._done_page_save = set()
     conn._failed_page_save = set()
-    conn._connector_completions = set()
     conn._done_sidecar_save = set()
     conn._failed_sidecar_save = set()
     conn._pending_save_ops = {}
@@ -4924,7 +4922,7 @@ def test_worker_reports_unaligned_hbm_load_as_failed_without_exception():
         lookup_id
     )
 
-    req = LMCacheReqMeta(
+    req = SimpleNamespace(
         req_id=654,
         token_ids=list(range(12)),
         block_ids=[1, 2, 3],
@@ -5057,7 +5055,7 @@ def test_worker_load_uses_lmcache_engine_retrieve_and_marks_done(cache_salt, con
     conn.chunk_size = 4
     conn._engine = _Engine()
 
-    req = LMCacheReqMeta(
+    req = SimpleNamespace(
         req_id=988,
         cache_salt=cache_salt,
         token_ids=list(range(16)),
@@ -5104,7 +5102,7 @@ def test_worker_load_partial_retrieve_marks_failed():
     conn.chunk_size = 4
     conn._engine = _Engine()
 
-    req = LMCacheReqMeta(
+    req = SimpleNamespace(
         req_id=989,
         token_ids=list(range(16)),
         block_ids=[3, 4, 5, 6],
@@ -5126,7 +5124,7 @@ def test_load_exception_is_reported_as_failed_recving():
     conn._done_page_save = set()
     conn._failed_page_save = set()
     conn._failed_load = set()
-    req = LMCacheReqMeta(req_id=42, token_ids=[], block_ids=[])
+    req = SimpleNamespace(req_id=42)
 
     def boom(_req):
         raise RuntimeError("load failed")
