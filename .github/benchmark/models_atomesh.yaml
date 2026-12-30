@@ -2282,7 +2282,7 @@ models:
           decode:
             workers: 1
             tp: 4
-            # The server's own capture sizes, as the recipe runs it.
+            # The server's own capture sizes.
             cudagraph: none
           benchmark:
             wait_server_timeout: 3600

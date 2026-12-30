@@ -37,8 +37,8 @@ with `ROCR_VISIBLE_DEVICES` by GPU UUID (`GPU-<hex>` from
 aiter's TP MegaMoE in a host-network container.
 
 - **`--moe-backend mega`** selects TP MegaMoE for the routed experts; decode
-  steps of 8-128 rows (1-16 requests of a DSpark k=7 step) take the small-M
-  chain. `ATOM_M3_TP_SMALL_MOE=0` keeps MegaMoE on every step. Without
+  steps of 8-128 rows (1-16 requests of a DSpark k=7 step) that mono decode
+  (below, up to 12 rows) does not take run the small-M chain. `ATOM_M3_TP_SMALL_MOE=0` keeps MegaMoE on every step. Without
   `--moe-backend mega` the MoE runs the standard path.
 - **`AITER_FLY_AR_PULL_MXFP8=1`** (off by default) builds the pull
   all-reduce's MXFP8-output kernels, so the all-reduce + norm writes QKV's
