@@ -2598,8 +2598,9 @@ class Scheduler:
 
     def _set_aside_for_load_lane(self, seq: Sequence) -> bool:
         """Whether admission set `seq` aside for a load lane, one free by now or
-        not. Whatever looks at a bounded head of `waiting` does not count it:
-        one lane that frees up is for one of them, not for all."""
+        not: one lane that frees up is for one of them, not for all. The windows
+        of the lookups sent ahead (`_lookup_window`), of `ShortestFirstAdmission`
+        and of `waiting_retention` do not count it."""
         return self._load_lanes is not None and self._load_lanes.has_set_aside(seq)
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
@@ -5982,10 +5983,10 @@ class Scheduler:
     def _lookup_window(self) -> Iterable[Sequence]:
         """The head of `waiting` whose tier lookups are asked ahead of admission.
         A request set aside for a load lane has its answer."""
-        return itertools.islice(
-            (seq for seq in self.waiting if not self._set_aside_for_load_lane(seq)),
-            envs.OFFLOAD_ASYNC_LOOKUP_DEPTH,
-        )
+        waiting = self.waiting
+        if self._load_lanes is not None:
+            waiting = (s for s in waiting if not self._load_lanes.has_set_aside(s))
+        return itertools.islice(waiting, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
 
     def _early_load_admit(
         self,

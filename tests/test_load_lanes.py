@@ -326,6 +326,45 @@ def test_early_loads_leave_the_last_lane_and_pass_no_one_waiting(monkeypatch):
     assert _waiting_for_a_lane(sched) == loads[4:]
 
 
+def test_a_finished_early_load_passes_a_blocked_head_behind_a_lane_waiter(monkeypatch):
+    """The head is the first request admission would try, not the one it set
+    aside for a lane: that head waits for the blocks the finished load holds."""
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK", "1.0")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", "1.0")
+    tier = _EarlyTier()
+    sched = _engine(monkeypatch, tier, 2)
+    delayer = _Delayer()
+    sched.set_prefill_delayer(delayer)
+    (blocked,), (done,) = _add(sched, tier, 1, loads=False), _add(sched, tier, 1)
+    _pass(sched)  # prefill held: the early load alone
+    assert done.status == PARKED
+    _land(sched, tier, done)
+    _pass(sched)
+    assert done.status == SequenceStatus.WAITING and done.block_table
+
+    loads = _add(sched, tier, 3)
+    sched.waiting.rotate(3)  # as an order other than arrival has them
+    evaluate = sched.block_manager._evaluate
+    monkeypatch.setattr(
+        sched.block_manager,
+        "_evaluate",
+        lambda seq, *args, **kwargs: (
+            -1 if seq is blocked else evaluate(seq, *args, **kwargs)
+        ),
+    )
+    delayer.allow = True
+    _pass(sched)
+    assert _waiting_for_a_lane(sched) == loads[2:]
+    assert [s for s in sched.waiting if s.status != PARKED] == [
+        *loads[2:],
+        blocked,
+        done,
+    ]
+    sched._prioritize_ready_remote_kv_requests()
+    assert sched.waiting[0] is done
+
+
 def test_the_lookup_window_passes_the_requests_waiting_for_a_lane(monkeypatch):
     monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", "3")
     tier, asked = _Tier(), []
@@ -419,33 +458,42 @@ class _Lookup:
 
 
 @pytest.fixture
-def dense(monkeypatch):
-    """The dense tier's scheduler over a stub lookup: chunks of 8 tokens over
-    blocks of 4, two load threads, two pipeline stages."""
+def dense_tier(monkeypatch):
+    """Makes the dense tier's scheduler for a role, over a stub lookup: chunks of
+    8 tokens over blocks of 4, two load threads, two pipeline stages."""
     monkeypatch.setenv("OFFLOAD_LOAD_WORKERS", "2")
     monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "8")
     monkeypatch.setattr(
         offcfg, "build_lmcache_config", lambda _c=None: SimpleNamespace(chunk_size=8)
     )
     monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_a: object())
-    connector = DenseOffloadScheduler(
-        with_min_load(
-            SimpleNamespace(
-                kv_transfer_config={
-                    "kv_connector": "lmcache_offload",
-                    "kv_role": "kv_both",
-                },
-                kv_cache_block_size=4,
-                decode_context_parallel_size=1,
-                tensor_parallel_size=1,
-                pipeline_parallel_size=2,
-                kv_progress_doorbell_addr=None,
+
+    def make(kv_role):
+        connector = DenseOffloadScheduler(
+            with_min_load(
+                SimpleNamespace(
+                    kv_transfer_config={
+                        "kv_connector": "lmcache_offload",
+                        "kv_role": kv_role,
+                    },
+                    kv_cache_block_size=4,
+                    decode_context_parallel_size=1,
+                    tensor_parallel_size=1,
+                    pipeline_parallel_size=2,
+                    kv_progress_doorbell_addr=None,
+                )
             )
         )
-    )
-    lookup = _Lookup()
-    connector._lookup_client = as_lookup_client(lookup)
-    return connector, lookup
+        lookup = _Lookup()
+        connector._lookup_client = as_lookup_client(lookup)
+        return connector, lookup
+
+    return make
+
+
+@pytest.fixture
+def dense(dense_tier):
+    return dense_tier("kv_both")
 
 
 def _dense_engine(monkeypatch, connector, limit):
@@ -542,8 +590,12 @@ def test_the_tier_counts_its_loads_and_the_shells_pass_the_count_on(dense):
         assert not face.will_load(seq, 16, NO_JOINT)
     multi._connectors = [SimpleNamespace(is_offload=False)]
     assert multi.num_concurrent_loads() == multi.num_requests_loading() == 0
-    connector._do_load = False
+
+
+def test_a_tier_that_only_saves_has_no_lanes(monkeypatch, dense_tier):
+    connector, _ = dense_tier("kv_producer")
     assert connector.num_concurrent_loads() == 0
+    assert _dense_engine(monkeypatch, connector, 1)._load_lanes is None
 
 
 def test_lmcache_mp_and_deepseek_v4_count_no_loads():

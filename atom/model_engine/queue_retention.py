@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from atom.model_engine.block_manager import BlockManager
 
 # How many requests from the head of `waiting` are named: past a C64 point's
-# whole queue.
+# whole queue. Those set aside for a load lane are named too and not counted.
 _RETAIN_WAITING_DEPTH = 64
 
 # Claim keys: fresh ones this far apart, and an arrival this far past the last.

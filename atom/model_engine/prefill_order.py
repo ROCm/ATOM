@@ -358,7 +358,8 @@ class ShortestFirstAdmission(ArrivalOrder):
     requests (`reserve_tokens`, ATOM_SCHED_PARTIAL_RESERVE_TOKENS); 0 turns
     either off. Partials still go first, in the order they run in."""
 
-    # How far into `waiting` the sort looks; the rest keeps its order.
+    # How far into `waiting` the sort looks, not counting the requests set aside
+    # for a load lane; the rest keeps its order.
     depth = 64
 
     def __init__(self, age_s: float, reserve_tokens: int) -> None:
