@@ -763,6 +763,41 @@ docker() {
         ):
             self.assertNotIn(flag, isolated)
 
+    def test_cleanup_scope(self):
+        step = next(s for s in self.job["steps"] if s.get("name") == "Clean up")
+        self.assertEqual(step["if"], "always()")
+        stub = """
+docker() { echo "docker $*"; return 1; }
+rm() { echo "rm $*"; }
+RUNNER_TEMP='runner temp'
+GITHUB_WORKSPACE='work tree'
+GITHUB_RUN_ID=42
+GITHUB_RUN_ATTEMPT=3
+CONTAINER_NAME=test
+"""
+        scratch = "runner temp/atom-gpu.12345678"
+        for merge, wheel, remove in (
+            ("sha", scratch, True),
+            ("", scratch, True),
+            ("sha", "other/atom-gpu.12345678", False),
+            ("", scratch + "9", False),
+            ("", "", False),
+        ):
+            with self.subTest(merge=merge, wheel=wheel):
+                result = subprocess.run(
+                    ["bash", "-euc", stub + step["run"]],
+                    env=dict(os.environ, FORK_MERGE=merge, AITER_WHL_DIR=wheel),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                expected = ["docker rm -fv test"]
+                if remove:
+                    expected.append(f"rm -rf -- {scratch}")
+                if merge:
+                    expected.append("rm -rf -- work tree/candidate-42-3")
+                self.assertEqual(result.stdout.splitlines(), expected)
+
     def test_wheel_paths_match(self):
         script = next(
             step["run"] for step in self.job["steps"] if "mktemp" in step.get("run", "")
