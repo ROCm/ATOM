@@ -20,7 +20,7 @@ made where the rows are known.
 import torch
 import triton
 import triton.language as tl
-from aiter import biased_grouped_topk_split, rms_norm
+from aiter import rms_norm
 from aiter.tuned_gemm import tgemm
 
 from atom.utils.custom_register import direct_register_custom_op
@@ -66,6 +66,8 @@ def muse_router_preproj(
     route_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Normed ``pre_expert_proj`` output (BF16), routing weights (FP32), expert ids (int32)."""
+    from aiter.ops.topk import biased_grouped_topk_split
+
     n_pre = norm_weight.shape[0]
     if x.shape[0] <= MERGED_MAX_ROWS:
         out = tgemm.mm(x, weight, otype=torch.float32)

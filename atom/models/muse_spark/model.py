@@ -26,7 +26,7 @@ out below:
 """
 
 import logging
-import os
+from functools import cache
 from typing import ClassVar
 
 import torch
@@ -78,6 +78,7 @@ from atom.models.muse_spark.router_preproj import (
     muse_router_preproj_op,
 )
 from atom.models.muse_spark.slots import (
+    has_bf16_slots_ep,
     has_native_slot_rows_ep,
     has_native_slots,
     has_native_slots_ep,
@@ -178,15 +179,37 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
 # ── modules ────────────────────────────────────────────────────────────────
 
 
+@cache
+def _muse_fused_ops():
+    """Resolve the optional AITER operators once, before tracing any layer."""
+    try:
+        from aiter.ops.flydsl.muse_post_expert_combine import (
+            flydsl_muse_post_expert_combine,
+        )
+        from aiter.ops.flydsl.muse_residual_gate import (
+            flydsl_muse_residual_gate_rmsnorm,
+        )
+        from aiter.ops.topk import biased_grouped_topk_split
+    except ImportError as exc:
+        logger.warning("Using unfused Muse operators: %s", exc)
+        return None
+    return (
+        flydsl_muse_post_expert_combine,
+        flydsl_muse_residual_gate_rmsnorm,
+        biased_grouped_topk_split,
+    )
+
+
 def _use_muse_flydsl(atom_config: Config) -> bool:
     """gfx1250's fused Muse operators (AITER's FlyDSL residual gate and expert
     combine, the split-router top-k); ``ATOM_MUSE_FLYDSL=0`` keeps the
     unfused ops."""
     return (
-        os.environ.get("ATOM_MUSE_FLYDSL", "1") == "1"
+        envs.ATOM_MUSE_FLYDSL
         and get_gfx_runtime() == "gfx1250"
         and atom_config.torch_dtype == torch.bfloat16
         and atom_config.hf_config.hidden_size == 8192
+        and _muse_fused_ops() is not None
     )
 
 
@@ -591,11 +614,7 @@ class MuseSparkMoE(nn.Module):
             and self.top_k == 8
         )
         if self.use_muse_flydsl:
-            from aiter.ops.flydsl.muse_post_expert_combine import (
-                flydsl_muse_post_expert_combine,
-            )
-
-            self._flydsl_combine = flydsl_muse_post_expert_combine
+            self._flydsl_combine, _, self._split_topk = _muse_fused_ops()
 
         self.gate = MuseRouter(config.hidden_size, config.num_local_experts)
         self.pre_expert_proj = ReplicatedLinear(
@@ -664,11 +683,12 @@ class MuseSparkMoE(nn.Module):
             and get_gfx_runtime() == "gfx1250"
             and self.top_k == 8
             and self.expert_dim == 4096
-            and (self.experts.use_ep or self.experts.tp_size == 4)
+            and not self.experts.use_ep
+            and self.experts.tp_size == 4
             and self.experts.dp_size == 1
             and isinstance(method, Mxfp4MoEMethod)
             and method.quant_type.value == QuantType.per_1x32.value
-            and (self.experts.use_ep or method.intermediate_size == 1024)
+            and method.intermediate_size == 1024
             and not method.intermediate_pad
             and not method.static_input_scales
             and not self.experts.has_bias
@@ -687,19 +707,17 @@ class MuseSparkMoE(nn.Module):
                 f"inter={getattr(method, 'intermediate_size', None)}",
                 flush=True,
             )
-        if self.experts.use_ep and prefix.rsplit(".", 2)[-2] in {"0", "1", "61"}:
+        if self.experts.use_ep and not getattr(MuseSparkMoE, "_ep_logged", False):
+            MuseSparkMoE._ep_logged = True
             ex = self.experts
-            owned = torch.where(ex.expert_map >= 0)[0].tolist()
             logger.info(
-                "Muse EP placement %s rank=%d/%d expert_tp=%d owned=%d ids=%d..%d "
+                "Muse EP placement %s rank=%d/%d expert_tp=%d owned=%d "
                 "w13=%s w2=%s method=%s ep_slots=%s",
                 prefix,
                 ex.ep_rank,
                 ex.ep_size,
                 ex.tp_size,
-                len(owned),
-                owned[0],
-                owned[-1],
+                ex.local_num_experts,
                 tuple(ex.w13_weight.shape),
                 tuple(ex.w2_weight.shape),
                 type(ex.quant_method).__name__,
@@ -724,11 +742,14 @@ class MuseSparkMoE(nn.Module):
 
         Runs after every child's weight processing (the router's rows already
         in the static placement's order). Both originals become views of the
-        merged weight, so it costs no memory."""
+        merged weight. A preload client keeps the daemon's storage alive, so
+        avoid allocating a private copy there (72 MiB per layer on Muse)."""
         pre = self.pre_expert_proj
         gate = self.gate
         if (
-            os.environ.get("ATOM_MUSE_MERGED_ROUTER_PREPROJ", "1") != "1"
+            not envs.ATOM_MUSE_MERGED_ROUTER_PREPROJ
+            or envs.ATOM_PRELOAD == "server"
+            or self.router_preproj_weight is not None
             or not (self.use_muse_flydsl and self.use_aiter_routing)
             or gate.split_weight is None
             or pre.bias is not None
@@ -772,7 +793,7 @@ class MuseSparkMoE(nn.Module):
         from atom.models.muse_spark.bf16 import MuseSparkBF16MoEMethod
 
         if isinstance(method, MuseSparkBF16MoEMethod):
-            return "bf16"
+            return "bf16" if has_bf16_slots_ep() else ""
         if (
             isinstance(method, Mxfp4MoEMethod)
             and ex.expert_mask is not None
@@ -804,9 +825,7 @@ class MuseSparkMoE(nn.Module):
         ):
             # The split GEMM's two halves go straight into AITER's top-k, which
             # adds them and applies the output multiplier before the sigmoid.
-            from aiter import biased_grouped_topk_split
-
-            return biased_grouped_topk_split(
+            return self._split_topk(
                 self.gate(x, return_split=True),
                 self.gate.e_score_correction_bias,
                 self.top_k,
@@ -925,12 +944,7 @@ class MuseSparkMoE(nn.Module):
                 ex.w13_weight_scale,
                 ex.w2_weight_scale,
             )
-            # EP: slots of experts on other ranks come back as zero rows.
-            y = (
-                muse_native_slots_ep(*args, ex.expert_mask)
-                if ex.use_ep
-                else muse_native_slots(*args)
-            )
+            y = muse_native_slots(*args)
         else:
             slots = h.repeat_interleave(self.top_k, dim=0)
             y = self.experts(slots, ids.reshape(-1, 1).float())
@@ -1073,11 +1087,7 @@ class MuseSparkDecoderLayer(nn.Module):
             config.hidden_size, temperature
         )
         if _use_muse_flydsl(atom_config):
-            from aiter.ops.flydsl.muse_residual_gate import (
-                flydsl_muse_residual_gate_rmsnorm,
-            )
-
-            self._flydsl_gate = flydsl_muse_residual_gate_rmsnorm
+            _, self._flydsl_gate, _ = _muse_fused_ops()
 
     def forward(self, positions: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
         attn_in = self.input_layernorm(stream).to(torch.bfloat16)
