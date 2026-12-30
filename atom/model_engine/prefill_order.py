@@ -640,8 +640,9 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # with it, and the reserve would be left for a Phase 2 it holds.
         refusal = "--scheduler-delay-factor"
     elif config.enable_mixed_prefill_decode:
-        # A step's prefill then shares its forward with the decodes: no order
-        # has been written or run for it.
+        # A step's prefill then shares its forward with the decodes: neither
+        # the short-first order nor the shortest-first admission was written or
+        # run for it.
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1

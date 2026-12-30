@@ -5,10 +5,12 @@
 `prefill_order.TailFirstOrder`)."""
 
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from conftest import MockConfig
 from test_prefill_short_first import _Delayer
+from test_scheduler_early_load import _Connector
 from test_state_checkpoint import DEFAULT_STATE_RUNTIME
 
 from atom.model_engine.prefill_order import (
@@ -16,7 +18,7 @@ from atom.model_engine.prefill_order import (
     TailFirstOrder,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
 
 BLOCK = 4
@@ -160,6 +162,44 @@ def test_a_tail_goes_first_with_batches_in_flight(monkeypatch):
     assert engine.step() == [(short.id, 20), (long.id, 64)]
     engine.drain()
     assert engine.computed == {long.id: 600, short.id: 84}
+
+
+def test_a_tail_goes_first_on_a_pd_prefill_server(monkeypatch):
+    """Beside a KV connector: a request ends here at its first token and its
+    blocks wait for the decode, which changes nothing in who goes first."""
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    with mock.patch("atom.utils.forward_context.get_kvconnector", return_value=None):
+        engine = _Engine(monkeypatch, tail=20, kv_transfer_config=producer)
+    assert engine.sched.caps_handoff_output
+    long, short = _long_and_tail(engine)
+    assert engine.step() == [(short.id, 20), (long.id, 64)]
+    engine.drain()
+    assert engine.computed == {long.id: 600, short.id: 84}
+
+
+class _Tier(_Connector):
+    """An offload tier that loads early and holds the first `hit` tokens."""
+
+    def __init__(self, hit):
+        super().__init__()
+        self.match = (hit, True)
+
+    def should_park_partial_prefill_for_load(self, seq):
+        return False
+
+
+def test_a_tail_goes_first_beside_an_offload_tier(monkeypatch):
+    """A request whose prefix the tier loads is no partial prefill until the
+    load is in: the ones that compute keep their order around it."""
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    engine = _Engine(monkeypatch, tail=20)
+    long, short = _long_and_tail(engine)
+    engine.sched.kv_connector = _Tier(64)
+    loading = engine.add(range(7000, 7100))
+    taken = engine.step()
+    assert taken[:2] == [(short.id, 20), (long.id, 64)]
+    assert loading.status is SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert loading.id not in dict(taken)
 
 
 def test_the_cost_estimate_reads_the_order_that_runs(monkeypatch):
