@@ -9,11 +9,12 @@ A load admitted past them waits in the workers' queue, and its request already
 holds the destination blocks: they evict cached prefixes, and the load lands no
 sooner. With ATOM_MAX_PARKED_LOADS a request takes one of a bounded number of
 lanes when it is admitted with a load and gives it back when the load is done on
-every pipeline stage. One that needs a lane while all are held is set aside: it
-keeps its place in `waiting` and holds no KV block and no seat (LMCache keeps its
-hit pinned), the requests behind it are still admitted, and the next lane goes to
-the first of them in the order admission takes the queue in. A request that loads
-a state image alone takes no lane.
+every pipeline stage. One that admission comes to and that needs a lane while all
+are held is set aside: it keeps its place in `waiting` and holds no KV block and
+no seat (LMCache keeps its hit pinned), the requests behind it are still admitted,
+and the next lane goes to the first of them in the order admission takes the queue
+in. Without a free seat, or KV blocks for its prompt, admission stops at it first,
+as ever. A request that loads a state image alone takes no lane.
 """
 
 from __future__ import annotations
