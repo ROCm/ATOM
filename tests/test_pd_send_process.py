@@ -549,6 +549,14 @@ def test_the_stage_messages_retire_an_aborted_source_after_its_save(monkeypatch)
     writer.close()
 
 
+def test_a_request_the_decode_drops_is_retired_in_the_send_process(monkeypatch):
+    """Its write listener hears the decode, and its report reaches the stage."""
+    c = as_child(Harness(SINGLE, 0), monkeypatch, ready=())
+    c.cache_saved_prefills({"r": {"block_ids": SRC, "slot_index": -1}})
+    c._on_source_dropped("r")
+    assert c._done_ids == ["r"] and "r" not in c._completed_prefills
+
+
 # ---- T3: releases ----
 
 

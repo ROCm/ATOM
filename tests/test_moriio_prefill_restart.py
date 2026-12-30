@@ -59,11 +59,15 @@ def kv_config(role, mode="write", server_id=P_ID):
     return config
 
 
-def prefill_scheduler(server_id=P_ID):
+def prefill_scheduler(server_id=P_ID, **overrides):
+    return engine_scheduler("kv_producer", server_id, **overrides)
+
+
+def engine_scheduler(role, server_id=P_ID, **overrides):
     """A real scheduler with its real MoRIIO half."""
-    sched = Scheduler(MockConfig())
+    sched = Scheduler(MockConfig(**overrides))
     with mock.patch.object(moriio_connector, "get_ip", lambda: P_HOST):
-        config = kv_config("kv_producer", server_id=server_id)
+        config = kv_config(role, server_id=server_id)
         sched.kv_connector = MoRIIOConnectorScheduler(config)
     return sched
 

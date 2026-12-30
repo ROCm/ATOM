@@ -11,8 +11,9 @@ when a router->D gRPC GOAWAY dropped hundreds of in-flight requests at c2048:
 
 - the request is aborted after P finished but before D pulled
   (`Scheduler.abort_request` searched only `waiting` and `running`);
-- D never sends the write request at all (it never got the request, or it
-  ended it before the pull) and nobody tells P;
+- D never sends the write request at all (it never got the request, or it went
+  away; one that ends the request before the pull tells P,
+  `test_mooncake_dropped_requests.py`);
 - D goes away mid-pull: the write fails and reports no `done_sending`.
 
 Each kept the blocks and the state slot for ever; `has_pending_kv_work()`
@@ -61,6 +62,7 @@ def _connector_scheduler():
     sched._source_numbers = mc.itertools.count()
     sched._server_id = "p1"
     sched._pending_chunked_admissions = {}
+    sched._reqs_to_release = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
     sched._producer_admission_undo = {}

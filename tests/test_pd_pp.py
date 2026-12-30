@@ -354,6 +354,7 @@ def _mooncake_consumer_scheduler(mc, block_size=64, dcp_size=1):
     sched._reqs_need_save = {}
     sched._producer_admission_undo = {}
     sched._pending_chunked_admissions = {}
+    sched._reqs_to_release = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
     sched._speculative = False
@@ -585,7 +586,9 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         )
         conn.start_load_kv(
             SimpleNamespace(
-                request_id_to_transfer_id={"r0": 9}, reqs_to_recv={"r0": meta}
+                request_id_to_transfer_id={"r0": 9},
+                reqs_to_recv={"r0": meta},
+                reqs_to_release={},
             )
         )
         # Nothing goes out on the engine thread: the request is posted by the
@@ -700,6 +703,7 @@ def _receive_two(conn, slot_index=False):
                 SimpleNamespace(
                     request_id_to_transfer_id={"r0": 0, "r1": 1},
                     reqs_to_recv={"r0": meta(0), "r1": meta(1)},
+                    reqs_to_release={},
                 )
             )
         except RuntimeError as e:
