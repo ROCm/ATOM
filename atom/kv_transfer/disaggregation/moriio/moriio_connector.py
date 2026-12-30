@@ -890,10 +890,13 @@ class MoRIIOConnector(KVConnectorBase):
         try:
             _, take_by = _read_source(read_transfer_id(meta.transfer_id)[0])
             if time.time() > take_by:
-                raise TimeoutError(
-                    "its producer stopped keeping the KV for it "
-                    "(ATOM_PD_SEND_TIMEOUT_S on the prefill)"
+                logger.error(
+                    "req %s: its producer stopped keeping the KV for it "
+                    "(ATOM_PD_SEND_TIMEOUT_S on the prefill); failing it",
+                    req_id,
                 )
+                self._fail_before_transfer(req_id, meta)
+                return
             self._read_blocks(
                 request_id=req_id,
                 dst_engine_id=meta.remote_engine_id,
