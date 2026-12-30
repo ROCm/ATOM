@@ -143,7 +143,7 @@ def test_mixed_capture_keys_follow_request_ladder_and_buffer_limits(
     monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "1,2")
     monkeypatch.setenv(
         "ATOM_MIXED_DECODER_GRAPH_SIZES",
-        "3x5,4x7,4x7,4x16,4x17,5x9,7x7",
+        "3x5,4x7,4x7,4x16,4x17,5x9,5x17,7x7",
     )
     assert builder.prefill_req_graph_sizes == ()  # FP8 index
     builder.geometry = replace(
@@ -159,6 +159,10 @@ def test_mixed_capture_keys_follow_request_ladder_and_buffer_limits(
     builder.geometry = replace(builder.geometry, index_layout="mfma")
     # Full windows take precedence. Three rounds up to four, five stays exact.
     assert builder.prefill_req_graph_sizes == ((4, 16), (5, 9), 2, (4, 7), 1)
+    # Row 17 fits five windows but exceeds the 16-row buffer. With
+    # room for it, four windows still hold only 16 rows.
+    builder.max_num_batched_tokens = 17
+    assert builder.prefill_req_graph_sizes == ((5, 17), (4, 16), (5, 9), 2, (4, 7), 1)
     with pytest.raises(ValueError, match="Invalid mixed"):
         builder.build_for_req_graph_capture((3, 5))
     monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "2x4")
@@ -334,13 +338,20 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
         assert replayed == mode.request_graph_key
         assert plan.tail_rows[: plan.filled].tolist() == list(range(plan.filled))
 
-    # A wake capture that omitted a key must not advertise it.
-    recorded.clear()
+    # A wake pass can request the same shapes but record none of them
+    # when the decoder consumes selections carried by the encoder.
     inputs.clear()
-    monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "4x4")
+    runner._run_capture_prefill = lambda *_: None
     mr.ModelRunner._record_prefill_req_graphs(runner)
-    assert set(recorded) == {1, (4, 4)}
+    assert (4, 7) in builder.prefill_req_graph_sizes
     assert builder.select_request_graph(4, mode.sync) is None
+    assert builder.select_request_graph(1, None) is None
+
+    # An empty capture pass must also clear the selector.
+    monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "")
+    monkeypatch.delenv("ATOM_MIXED_DECODER_GRAPH_SIZES")
+    mr.ModelRunner._record_prefill_req_graphs(runner)
+    assert builder.select_request_graph is None
 
 
 def test_sglang_pure_prefill_and_capture_publish_decoder(builder, monkeypatch):
