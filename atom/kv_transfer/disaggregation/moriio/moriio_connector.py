@@ -54,7 +54,6 @@ from atom.kv_transfer.disaggregation.types import (
     ReqMeta,
     TransferId,
     answered_transfer_id,
-    dropped_receive,
     produced_no_handoff,
     read_transfer_id,
 )
@@ -739,7 +738,6 @@ class MoRIIOConnector(KVConnectorBase):
             logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
-        self._release_dropped_receives(metadata)
 
         if self.transfer_mode == "write":
             for req_id, meta in metadata.reqs_to_recv.items():
@@ -930,13 +928,6 @@ class MoRIIOConnector(KVConnectorBase):
         """Fail a receive that moved nothing, and let the producer release it."""
         self._failed_before_read.add(req_id)
         self._notify_producer(req_id, meta)
-
-    def _release_dropped_receives(self, metadata: ConnectorMetadata) -> None:
-        """Let each producer release a receive the scheduler ended before
-        allocating it. Nothing is reported failed: the scheduler has finished the
-        request already."""
-        for req_id, meta in metadata.reqs_to_release.items():
-            self._notify_producer(req_id, meta)
 
     def _notify_producer(self, req_id: ReqId, meta: ReqMeta) -> None:
         """Best-effort done-notify; the producer holds the source blocks until it
@@ -2547,9 +2538,6 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # With transfer slots: sends that expired, until the next metadata has the
         # workers forget their staged copies.
         self._expired_sends: set[str] = set()
-        # Consumer: receives that ended before they were allocated, until the next
-        # metadata has the worker release them on their producer.
-        self._reqs_to_release: dict[ReqId, ReqMeta] = {}
         # Producer: state copies into transfer slots, until the next metadata.
         # Keyed by seq.id, not a transfer id (`stage_state_for_send`).
         self._state_stages: dict[int, tuple[int, int]] = {}
@@ -2615,7 +2603,6 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         """
         meta = ConnectorMetadata()
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
-        meta.reqs_to_release, self._reqs_to_release = self._reqs_to_release, {}
 
         for req_id, (req, block_ids, slot) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
@@ -2704,8 +2691,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         On the producer side this allows the proxy to forward block info
         to the decode instance.  On the consumer side this cleans up
-        the transfer_id mapping, and has the producer release a receive that
-        ended before it was allocated.
+        the transfer_id mapping.
         """
         if self.is_producer and produced_no_handoff(seq):
             # No send claim protects an abort's blocks from reuse. Never
@@ -2759,20 +2745,13 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
-            dropped = dropped_receive(seq)
-            if dropped is not None:
-                self._reqs_to_release[seq.id] = dropped
-
-    def has_pending_work(self) -> bool:
-        """Whether a metadata build is owed though no step may come: a consumer
-        that ran out of requests still releases what it dropped."""
-        return bool(self._reqs_to_release)
 
     def process_pd_completions(self, output: KVConnectorOutput) -> KVConnectorOutput:
         """Count as sent the sources no consumer took in time.
 
-        A consumer that crashed, or that the router never reached, sends no
-        release, and its source would stay held for the life of the producer.
+        A consumer that crashed, that the router never reached, or that ended the
+        request before it asked for the KV sends no release, and the source would
+        stay held for the life of the producer.
         """
         now = time.monotonic()
         expired: list[str] = []

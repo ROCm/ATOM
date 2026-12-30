@@ -80,7 +80,6 @@ def _moriio(is_producer=True):
         dcp_size=1,
         _push_keeps_prefix=False,
         _server_id="abc123",
-        _reqs_to_release={},
         _source_timeout_s=0.0,
         _source_expiry={},
     )

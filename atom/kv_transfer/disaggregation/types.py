@@ -11,7 +11,6 @@ KV output aggregator.
 
 from __future__ import annotations
 
-import logging
 import math
 from collections.abc import Callable, Sequence
 from copy import copy
@@ -19,8 +18,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
-
-logger = logging.getLogger("atom")
 
 # ---------------------------------------------------------------------------
 # Type aliases
@@ -708,7 +705,6 @@ class ConnectorMetadata:
         "reqs_in_batch",
         "reqs_not_processed",
         "chunked_admissions",
-        "reqs_to_release",
     )
 
     def __init__(self) -> None:
@@ -721,9 +717,6 @@ class ConnectorMetadata:
         # Register P logical requests before allocating source blocks. Workers
         # report D readiness through the existing TP/PP completion channel.
         self.chunked_admissions: dict[ReqId, TransferId] = {}
-        # A consumer's receives that ended before they were allocated, whose
-        # producer still holds their source (`dropped_receive`).
-        self.reqs_to_release: dict[ReqId, ReqMeta] = {}
 
     def has_work(self) -> bool:
         """Whether the worker has anything to do with this snapshot."""
@@ -788,25 +781,6 @@ class ConnectorMetadata:
         self.reqs_to_recv[request_id] = self._build_req_meta(
             request_id, local_block_ids, kv_transfer_params, local_swa_block_ids
         )
-
-
-def dropped_receive(seq: Any) -> ReqMeta | None:
-    """The receive of a consumer's request that ended, aborted or refused, before it
-    was allocated (which clears ``do_remote_prefill``), else None. No transfer asks for
-    its source, so the producer holds that until the consumer says so."""
-    params = seq.kv_transfer_params or {}
-    if not params.get("do_remote_prefill"):
-        return None
-    try:
-        return ConnectorMetadata._build_req_meta(seq.id, [], params)
-    except (TypeError, ValueError):
-        logger.warning(
-            "req %s: ended before its receive was allocated, and its transfer params "
-            "name no producer to release it",
-            seq.id,
-            exc_info=True,
-        )
-        return None
 
 
 #: Fallback for objects that are not `ConnectorMetadata` -- test doubles and

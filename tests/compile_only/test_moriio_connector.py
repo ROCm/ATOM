@@ -853,7 +853,6 @@ class WritePathTest(unittest.TestCase):
                     "r2": self.recv_meta([5], [11]),
                 },
                 request_id_to_transfer_id={"r1": 1, "r2": 2},
-                reqs_to_release={},
             )
         )
         self.assertEqual(submitted, [("10.0.0.1", 7301, 8, "10.0.0.1:7301_dp0", 0)])
@@ -1246,7 +1245,6 @@ class SchedulerSlotTest(unittest.TestCase):
         sched._push_keeps_prefix = False
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
-        sched._reqs_to_release = {}
         sched._source_timeout_s = 0.0
         sched._source_expiry = {}
         sched._server_id = ""

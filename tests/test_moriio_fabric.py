@@ -723,7 +723,6 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             step = SimpleNamespace(
                 reqs_to_recv={"r": self.recv_meta([3], [2], **meta_kw)},
                 request_id_to_transfer_id={"r": 77},
-                reqs_to_release={},
             )
             with (
                 mock.patch.object(
@@ -789,11 +788,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
 
         def step(reqs, tids):
             writer.start_load_kv(
-                SimpleNamespace(
-                    reqs_to_recv=reqs,
-                    request_id_to_transfer_id=tids,
-                    reqs_to_release={},
-                )
+                SimpleNamespace(reqs_to_recv=reqs, request_id_to_transfer_id=tids)
             )
 
         # Case 1: ready fence -> ONE query() for a 2-request step, ignoring
@@ -941,7 +936,6 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
                 SimpleNamespace(
                     reqs_to_recv={"r": FabricBatchAndSlotTest.recv_meta([1], [2])},
                     request_id_to_transfer_id={"r": 1},
-                    reqs_to_release={},
                 )
             )
         self.assertEqual(conn.request_id_to_transfer_id, {})
@@ -1380,7 +1374,6 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
                     SimpleNamespace(
                         reqs_to_recv={req_id: meta},
                         request_id_to_transfer_id={req_id: tid},
-                        reqs_to_release={},
                     )
                 )
 
