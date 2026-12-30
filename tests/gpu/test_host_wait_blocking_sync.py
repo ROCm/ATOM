@@ -86,8 +86,9 @@ def _wait(mode: str) -> dict:
     return seen
 
 
-# The spin was seen on gfx942 only: on gfx950 a default wait used about 40% of
-# its wall time in CPU, and an "after" process did not exit.
+# gfx942 only for the gfx950 CI host, where a default wait used about 40% of its
+# wall time in CPU; an MI355X (gfx950) spins 100% here, and an "after" process
+# does not exit on gfx950 (HIP runtime teardown hangs, 5 of 5 runs).
 _SPIN_SEEN = pytest.mark.arch("gfx942")
 
 
