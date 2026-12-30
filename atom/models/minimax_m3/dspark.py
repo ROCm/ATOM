@@ -1145,7 +1145,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 return self._ctx_fc_shard(x)
             ctx = linear_out(self.fc(x))
         else:
-            from aiter.tuned_gemm import gemm_a16w16_rows_of
+            gemm_a16w16_rows_of = ext_kernels.aiter("tuned_gemm").gemm_a16w16_rows_of
 
             x = self.concat_taps(taps, ring_rows.index)
             ctx = gemm_a16w16_rows_of(x, self.fc.weight, ring_rows.step_rows)
