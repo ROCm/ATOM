@@ -15,7 +15,8 @@ Two things never happen on this thread:
 - Dropping the last reference to an interprocess event. On a ROCm runtime
   where that destroy waits for the process's GPU work and takes a device-wide
   lock, it would stall the forward thread's own event calls (not seen on HIP
-  7.16 or 7.18: 1-6 us a destroy; ROCm 7.2 not measured). Arguments of finished calls are
+  7.16 or 7.18, the only runtimes timed: microseconds a destroy, no sync).
+  Arguments of finished calls are
   handed back through `take_spent` and dropped on the forward thread, or under
   OFFLOAD_MP_OFF_STEP on an `_EventReaper` thread.
 
@@ -158,7 +159,7 @@ class _ProducerFences:
 
     def release_retired(self, drop: Callable[[list[Any]], None] | None = None) -> None:
         """Drop replaced events whose last record has completed (destroying one
-        that has not waits for it); pending transfers keep their own references.
+        that has not may wait for it); pending transfers keep their own references.
         With ``drop``, hand them to it instead of dropping them here."""
         if drop is None:
             self._retired = [event for event in self._retired if not event.query()]
@@ -179,8 +180,9 @@ class _EventReaper:
     Destroying an interprocess event unregisters its host signal. Where that
     synchronizes every stream of the device, the forward thread's own event
     records wait for it (torch releases the GIL, so kernel launches go on).
-    Measured on HIP 7.18 and 7.16: 1-6 us a destroy, no device sync; ROCm 7.2
-    is the only runtime where the blocking destroy was not measured.
+    Timed on HIP 7.16 and 7.18 only, with no device sync: about 2 us a destroy
+    (max 13 us) on 7.16, 1-6 us on 7.18; no other runtime, ROCm 7.2 included,
+    was timed.
     Callers hand over their last reference.
     """
 

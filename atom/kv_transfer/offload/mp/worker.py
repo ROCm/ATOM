@@ -142,14 +142,14 @@ class LMCacheMPConnector(KVConnectorBase):
         # are done with on a reaper thread, not on the forward thread whenever
         # its stream is idle. Between native ATOM's steps an idle stream is the
         # GPU waiting for the host, so a destroy that synced the device would
-        # add to that wait (HIP 7.16/7.18: 1-6 us, no sync; 7.2 not measured).
+        # add to that wait (timed on HIP 7.16/7.18 only: microseconds, no sync).
         self._reap_ipc_events = reap_ipc_events
         self._reaper: _EventReaper | None = None
         # With the transfer thread: hold up to this many of those events (and
         # the futures holding them) instead of destroying them, the oldest
         # dropped beyond it. For a runtime where a destroy, even on another
         # thread, blocks the forward thread's event records until the GPU
-        # drains (not seen on HIP 7.16/7.18; 7.2 not measured).
+        # drains (not seen on HIP 7.16/7.18, the only runtimes timed).
         self._keep_ipc_events = keep_ipc_events
         self._kept: deque[Any] = deque()
         kvc = getattr(config, "kv_transfer_config", {}) or {}
