@@ -1079,6 +1079,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # step's preparation, where a step whose keys travel another way waits for
     # them. Same values. Off by default: built every step.
     "ATOM_DCP_LAZY_INDEX_GATHER": lambda: _flag_env("ATOM_DCP_LAZY_INDEX_GATHER", "0"),
+    # `upload_numpy`: a pinned block for every size, not only past the pageable
+    # limit. A runtime may let smaller pageable copies wait for the work queued on
+    # the stream as well; a step prepared behind a running one then waits for it
+    # here. Same bytes. Off by default.
+    "ATOM_H2D_PINNED_UPLOADS": lambda: _flag_env("ATOM_H2D_PINNED_UPLOADS", "0"),
     # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
     # layer decodes off it (no dense MLA layer in the target, nor in a drafter
     # that decodes under the target's metadata). Off by default.
