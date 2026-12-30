@@ -808,6 +808,13 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             "mooncake_store"
         )
 
+    def num_concurrent_loads(self) -> int:
+        # Each stage's worker runs a load whole on one of its load threads. Only
+        # here: ATOM_MAX_PARKED_LOADS has been run with no other chunked tier.
+        if not self._do_load:
+            return 0
+        return envs.OFFLOAD_LOAD_WORKERS * self._config.pipeline_parallel_size
+
     def offer_lookups(self, seqs):
         # Called on arrival after tokenization, before admission/prefill.
         if not self._do_load:

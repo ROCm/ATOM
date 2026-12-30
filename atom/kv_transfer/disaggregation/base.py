@@ -26,6 +26,7 @@ from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnector
 
 if TYPE_CHECKING:
     from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
+    from atom.model_engine.block_manager import JointBoundaryDecision
     from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 
@@ -175,6 +176,26 @@ class KVConnectorSchedulerBase(ABC):
         """Take back an admission the scheduler withdraws before any dispatch;
         by default that is cancelling the pending load."""
         self.cancel_pending_load(seq)
+
+    def num_concurrent_loads(self) -> int:
+        """How many loads this connector's tier runs at once over all pipeline
+        stages; 0 without a tier, or for one that ATOM_MAX_PARKED_LOADS does not
+        bound."""
+        return 0
+
+    def num_requests_loading(self) -> int:
+        """Requests admitted with a KV load from the tier that is not done on every
+        stage yet: still to be dispatched, behind their hand-off prefill, or
+        running. A load of a state image alone does not count."""
+        return 0
+
+    def will_load(
+        self, seq: Any, num_hbm_tokens: int, joint: JointBoundaryDecision
+    ) -> bool:
+        """Whether `seq`, whose lookup asked for a load, would still load once
+        admitted with `num_hbm_tokens` of HBM prefix and the joint boundary
+        `joint`. Changes nothing. Asked only of a tier that counts its loads."""
+        return True
 
     def close(self) -> None:
         """Release threads or sockets the connector holds at engine shutdown."""

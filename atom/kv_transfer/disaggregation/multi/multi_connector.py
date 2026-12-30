@@ -506,6 +506,17 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         tier = self._prefetch_tier()
         return 0 if tier is None else int(tier.held_tier_hit(seq))
 
+    def num_concurrent_loads(self) -> int:
+        tier = self._prefetch_tier()
+        return 0 if tier is None else tier.num_concurrent_loads()
+
+    def num_requests_loading(self) -> int:
+        tier = self._prefetch_tier()
+        return 0 if tier is None else tier.num_requests_loading()
+
+    def will_load(self, seq, num_hbm_tokens, joint):
+        return self._prefetch_tier().will_load(seq, num_hbm_tokens, joint)
+
     def make_block_pool(
         self, config: Any, num_blocks: int, **kwargs: Any
     ) -> KVBlockPool | None:

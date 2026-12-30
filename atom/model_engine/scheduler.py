@@ -58,6 +58,7 @@ from atom.model_engine.dynamic_chunking import (
 )
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
+from atom.model_engine.load_lanes import LoadLanes, choose_load_lanes
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.muse_admission_policy import (
@@ -1145,6 +1146,8 @@ class Scheduler:
     # Admission past a head it cannot admit yet, as the KV connector supplies
     # it; None: FIFO admission.
     blocked_head_walk: BlockedHeadWalk | None = None
+    # The bound on parked tier loads (ATOM_MAX_PARKED_LOADS); None: seats alone.
+    _load_lanes: LoadLanes | None = None
 
     def __init__(
         self,
@@ -1460,6 +1463,7 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
+        self._load_lanes = choose_load_lanes(self.kv_connector, dp_size)
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,
@@ -1693,11 +1697,13 @@ class Scheduler:
         a finished load before the tick sizes any work, so a request still
         parked is in flight or failed and not yet resolved
         (`_consume_failed_remote_kv` may free and reallocate its blocks, or
-        park it again).
+        park it again). Nor is one waiting for a load lane while all are held.
         """
-        if self._held_back(seq) or seq.status in (
-            SequenceStatus.ABORTED,
-            SequenceStatus.WAITING_FOR_REMOTE_KVS,
+        if (
+            self._held_back(seq)
+            or seq.status
+            in (SequenceStatus.ABORTED, SequenceStatus.WAITING_FOR_REMOTE_KVS)
+            or (self._load_lanes is not None and self._load_lanes.still_waits(seq))
         ):
             return False
         return self._unschedulable_reason(seq) is None
@@ -2020,6 +2026,8 @@ class Scheduler:
             # D may reserve a later request first. Unready P requests own no
             # source blocks and must not block those that already have D space.
             return _PARK_COUNTED
+        if self._load_lanes is not None and self._load_lanes.still_waits(seq):
+            return _PARK_COUNTED
 
         if admission.is_walk:
             remote_ready_for_decode = self._received_kv_landed(seq, admission)
@@ -2132,6 +2140,16 @@ class Scheduler:
                     if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
                         return AdmissionDecision(AdmissionAction.STOP)
                     num_cached_blocks = hbm_probe.num_cached_blocks
+            if (
+                self._load_lanes is not None
+                and needs_remote_load
+                and self._load_lanes.set_aside(
+                    seq, bm, hbm_probe, tick=self._schedule_tick
+                )
+            ):
+                if self._load_lanes.ends_pass():
+                    return AdmissionDecision(AdmissionAction.STOP)
+                return _PARK_COUNTED
             if seq.replay_kv_load and not needs_remote_load and seats_full:
                 # A replay that loads its KV first parks for that load like any
                 # remote load, so it needs a parked seat too.
@@ -2585,8 +2603,12 @@ class Scheduler:
         """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
         once a request is parked that heads behind it pay for
         (`AdmissionPass.has_bypass_charge`): every waiting entry, admittable
-        or not, except an early load still loading."""
-        return not (seq.id in self._early_load.entries and self._still_loading(seq))
+        or not, except an early load still loading and a request waiting for
+        a load lane while all are held."""
+        return not (
+            (seq.id in self._early_load.entries and self._still_loading(seq))
+            or (self._load_lanes is not None and self._load_lanes.still_waits(seq))
+        )
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
@@ -2717,8 +2739,8 @@ class Scheduler:
         early-exits the scan: one batch's worth is all the coalescer compares
         against, so there's no point summing a deep queue.
 
-        Skips unschedulable, ABORTED, in-flight WAITING_FOR_REMOTE_KVS, and
-        oversized-when-chunking-off sequences —
+        Skips unschedulable, ABORTED, in-flight WAITING_FOR_REMOTE_KVS,
+        oversized-when-chunking-off sequences and those waiting for a load lane —
         so the "queued work" signal counts only tokens this rank could actually
         prefill this step. Counting remote-KV / unschedulable tokens here would
         inflate the cross-rank aggregate and reach the fill target before a real
@@ -2804,8 +2826,9 @@ class Scheduler:
         After decode protection, max_queue_ms releases extra coalescing based
         on time since arrival, including backlog. This does not bound resource
         or checkpoint waits. Only what `_is_admittable_prefill` accepts
-        contributes: not ABORTED, in-flight or failed tier loads, or statically
-        rejected requests, but a request whose tier load finished does.
+        contributes: not ABORTED, in-flight or failed tier loads, statically
+        rejected requests or those waiting for a load lane, but a request whose
+        tier load finished does.
         """
         oldest_arrive = None
         for seq in self._waiting_prefills():
@@ -2917,9 +2940,7 @@ class Scheduler:
         if conn is not None:
             prefetch = getattr(conn, "prefetch_lookups", None)
             if prefetch is not None:
-                prefetch(
-                    itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
-                )
+                prefetch(self._lookup_window())
         admission_ready = getattr(conn, "admission_ready", None)
         now = time.monotonic()
         live = set()
@@ -3060,10 +3081,17 @@ class Scheduler:
         The connector's `should_defer_free` is a pure predicate, so this mutator
         does the cleanup exactly at the free. Guarded because not every connector
         offloads saves.
+
+        With load lanes, also the load armed behind the prefill this free ends
+        (`_maybe_start_unaligned_handoff`): it would keep its lane while the
+        request waits again, and could keep the request itself out.
+        Re-admission arms it anew.
         """
         callback = getattr(self.kv_connector, "release_stalled_save", None)
         if callable(callback):
             callback(seq)
+        if self._load_lanes is not None:
+            self.kv_connector.cancel_pending_load(seq)
 
     def _connector_waits_for_report(self, seq: Sequence) -> bool:
         """Whether the connector refuses clock-based reclaim for this request.
@@ -3594,7 +3622,10 @@ class Scheduler:
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
         if self.waiting_retention is not None:
-            self.waiting_retention.refresh(self.waiting)
+            self.waiting_retention.refresh(
+                self.waiting,
+                None if self._load_lanes is None else self._load_lanes.has_set_aside,
+            )
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
@@ -4643,6 +4674,8 @@ class Scheduler:
         self._inflight_prefix_wait.pop(seq.id, None)
         if self.blocked_head_walk is not None:
             self.blocked_head_walk.forget(seq.id)
+        if self._load_lanes is not None:
+            self._load_lanes.forget(seq.id)
         self._lookup_detach_declined.discard(seq.id)
         has_inflight_load = seq._counted_as_inflight_load
         seq.status = SequenceStatus.FINISHED
@@ -5433,6 +5466,8 @@ class Scheduler:
         # Admitted: its walked-past window ends.
         if self.blocked_head_walk is not None:
             self.blocked_head_walk.forget(seq.id)
+        if self._load_lanes is not None:
+            self._load_lanes.forget(seq.id)
         seq.status = SequenceStatus.RUNNING
         seq.type = SequenceType.PREFILL
         self.running.append(seq)
@@ -5840,7 +5875,8 @@ class Scheduler:
 
         Bounded by KV pressure: no early allocation once the pool would pass
         `ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK`, nor once early-loaded requests
-        would hold more than `ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC` of the pool.
+        would hold more than `ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC` of the pool. And
+        by the load lanes, where there are any (`LoadLanes.admits_early_load`).
         Such a request is left to Phase 2, as before. So is anything the park
         path cannot take (an unaligned HBM hit, a multimodal prompt, a load the
         connector refuses after `allocate`, which is handed back unadmitted).
@@ -5877,6 +5913,11 @@ class Scheduler:
                 # The last slot is the head's: Phase 2 parks the head there, so
                 # early loads behind it can never fill every slot first.
                 state.skip(seq.id, "seq_slots")
+                break
+            if self._load_lanes is not None and not (
+                self._load_lanes.admits_early_load()
+            ):
+                state.skip(seq.id, "load_lanes")
                 break
             hbm_probe, probed_tier_kv, detachable = self._admission_probe(seq)
             if detachable:
@@ -5944,7 +5985,15 @@ class Scheduler:
         if prefetch is not None:
             # Includes requests whose lookup will be detached: the lookup
             # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
-            prefetch(itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
+            prefetch(self._lookup_window())
+
+    def _lookup_window(self) -> Iterable[Sequence]:
+        """The head of `waiting` whose tier lookups are asked ahead of admission.
+        A request set aside for a load lane has its answer."""
+        waiting = self.waiting
+        if self._load_lanes is not None:
+            waiting = (s for s in waiting if not self._load_lanes.has_set_aside(s))
+        return itertools.islice(waiting, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
 
     def _early_load_admit(
         self,
@@ -6030,6 +6079,8 @@ class Scheduler:
         self._count_inflight_load(seq)
         if self.blocked_head_walk is not None:
             self.blocked_head_walk.forget(seq.id)
+        if self._load_lanes is not None:
+            self._load_lanes.forget(seq.id)
 
     def _count_inflight_load(self, seq: Sequence) -> None:
         if not seq._counted_as_inflight_load:
@@ -7453,12 +7504,18 @@ class Scheduler:
         head_blocked = False
         if settled_early:
             # The head is the first entry Phase 2 would try: it walks past the
-            # loads in flight and the settled resumes this pass promotes.
+            # loads in flight, the requests waiting for a load lane and the
+            # settled resumes this pass promotes.
             head = next(
                 (
                     seq
                     for seq in self.waiting
-                    if seq.status == SequenceStatus.WAITING and not completed(seq)
+                    if seq.status == SequenceStatus.WAITING
+                    and not completed(seq)
+                    and not (
+                        self._load_lanes is not None
+                        and self._load_lanes.still_waits(seq)
+                    )
                 ),
                 None,
             )

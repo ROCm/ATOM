@@ -2158,10 +2158,7 @@ class BlockManager:
         caller retries the request a pass later.
         """
         if self.enable_prefix_caching:
-            decision = self._joint_kv_boundary(
-                seq, probe.num_cached_blocks, probe.block_hashes
-            )
-            decision = self._fit_joint(decision, probe)
+            decision = self._joint_decision(seq, probe)
             if (
                 defer_unverified
                 and self.state_offload is not None
@@ -2229,6 +2226,30 @@ class BlockManager:
         if joint_hash != -1:
             return -1 if seq.offload_joint.rebuilds_state else joint_hash
         return -1 if self.tier_resume_replays(seq) else hit_hash
+
+    def _joint_decision(
+        self, seq: Sequence, probe: AdmissionProbe
+    ) -> JointBoundaryDecision:
+        """The joint boundary an admission of `seq` on `probe` commits."""
+        return self._fit_joint(
+            self._joint_kv_boundary(seq, probe.num_cached_blocks, probe.block_hashes),
+            probe,
+        )
+
+    def preview_allocation(
+        self, seq: Sequence, probe: AdmissionProbe
+    ) -> tuple[int, JointBoundaryDecision]:
+        """What admitting `seq` on `probe` would leave a tier's load decision:
+        the HBM prefix `allocate` keeps, in tokens, and the joint boundary
+        `record_allocation` commits. Changes nothing."""
+        num_hbm_tokens = probe.num_cached_blocks * self._hash_block_size()
+        if not self.enable_prefix_caching:
+            return num_hbm_tokens, self._no_joint("off")
+        decision = self._joint_decision(seq, probe)
+        if decision.boundary_tokens > num_hbm_tokens > decision.claim_tokens:
+            # `allocate` reloads the hit's partial chunk into private blocks.
+            num_hbm_tokens = decision.claim_tokens
+        return num_hbm_tokens, decision
 
     def lower_hit_to_chunk(
         self,

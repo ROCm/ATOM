@@ -16,9 +16,8 @@ scheduler builds none.
 
 from __future__ import annotations
 
-import itertools
 from bisect import bisect_left, insort
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from math import inf
 from typing import TYPE_CHECKING
 
@@ -28,7 +27,7 @@ if TYPE_CHECKING:
     from atom.model_engine.block_manager import BlockManager
 
 # How many requests from the head of `waiting` are named: past a C64 point's
-# whole queue.
+# whole queue. Those set aside for a load lane are named too and not counted.
 _RETAIN_WAITING_DEPTH = 64
 
 # Claim keys: fresh ones this far apart, and an arrival this far past the last.
@@ -73,19 +72,29 @@ class WaitingRetention:
         self._claim: dict[int, float] = {}
         self._more: dict[int, list[float]] = {}
 
-    def refresh(self, waiting: Iterable[Sequence]) -> None:
-        """Point the pool's eviction order at the current waiting queue.
+    def refresh(
+        self,
+        waiting: Iterable[Sequence],
+        passed_over: Callable[[Sequence], bool] | None = None,
+    ) -> None:
+        """Point the pool's eviction order at the current waiting queue. A request
+        set aside (`passed_over`) takes none of the `_RETAIN_WAITING_DEPTH` places
+        and keeps its claims while it is ahead of the first request past them.
 
         Updated only when the head `_RETAIN_WAITING_DEPTH` requests in WAITING
         change (an arrival, an admission, a preemption, a reorder); an update
         costs the chains of the requests that entered, left or moved
         (`set_heads`).
         """
-        heads = [
-            seq
-            for seq in itertools.islice(waiting, 0, _RETAIN_WAITING_DEPTH)
-            if seq.status == SequenceStatus.WAITING
-        ]
+        num_left = _RETAIN_WAITING_DEPTH
+        heads = []
+        for seq in waiting:
+            if passed_over is None or not passed_over(seq):
+                if num_left == 0:
+                    break
+                num_left -= 1
+            if seq.status == SequenceStatus.WAITING:
+                heads.append(seq)
         signature = tuple(seq.id for seq in heads)
         if signature == self._signature:
             return

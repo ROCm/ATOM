@@ -358,7 +358,8 @@ class ShortestFirstAdmission(ArrivalOrder):
     requests (`reserve_tokens`, ATOM_SCHED_PARTIAL_RESERVE_TOKENS); 0 turns
     either off. Partials still go first, in the order they run in."""
 
-    # How far into `waiting` the sort looks; the rest keeps its order.
+    # How far into `waiting` the sort looks, not counting the requests set aside
+    # for a load lane; the rest keeps its order.
     depth = 64
 
     def __init__(self, age_s: float, reserve_tokens: int) -> None:
@@ -378,17 +379,28 @@ class ShortestFirstAdmission(ArrivalOrder):
         prompt from where Phase 2 starts past the memoised HBM prefix probe,
         as the reserve counts it, or the whole prompt when the probe refuses
         --, then requests parked for a remote/tier load, behind as Phase 2
-        left them. Only the first `depth` entries are ordered. Admission
-        rules are unchanged.
+        left them. Requests waiting for a load lane, which admission passes, go
+        ahead of all and keep their order; once a lane is free they are ordered
+        like the rest. Only the first `depth` entries are ordered, those set
+        aside for a lane not counted. Admission rules are unchanged.
         """
         age = self.age_s
         if age <= 0 or len(sched.waiting) < 2:
             return
-        depth = min(len(sched.waiting), self.depth)
-        head = list(itertools.islice(sched.waiting, depth))
         now = time.time()
-        owned, aged, rest, loading = [], [], [], []
-        for seq in head:
+        num_left = self.depth
+        lanes = sched._load_lanes
+        head, passed, owned, aged, rest, loading = [], [], [], [], [], []
+        for seq in sched.waiting:
+            if lanes is not None and lanes.still_waits(seq):
+                head.append(seq)
+                passed.append(seq)
+                continue
+            if lanes is None or not lanes.has_set_aside(seq):
+                if num_left == 0:
+                    break
+                num_left -= 1
+            head.append(seq)
             if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
                 loading.append(seq)
             elif seq.block_table:
@@ -412,14 +424,15 @@ class ShortestFirstAdmission(ArrivalOrder):
             return _hit_prefill_tokens(bm, seq, cached_blocks * bm.hash_block_size)
 
         ordered = (
-            owned
+            passed
+            + owned
             + aged
             + (sorted(rest, key=new_tokens) if len(rest) > 1 else rest)
             + loading
         )
         if ordered == head:
             return
-        for _ in range(depth):
+        for _ in ordered:
             sched.waiting.popleft()
         sched.waiting.extendleft(reversed(ordered))
 

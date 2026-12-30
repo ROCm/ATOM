@@ -159,6 +159,13 @@ def _int_env(name: str, default: int) -> int:
     return default if value is None else value
 
 
+def _max_parked_loads_env() -> int | str:
+    """ATOM_MAX_PARKED_LOADS: "auto" or a count; 0 (unset) for no bound."""
+    if os.getenv("ATOM_MAX_PARKED_LOADS") == "auto":
+        return "auto"
+    return _optional_int_env("ATOM_MAX_PARKED_LOADS", min_value=0) or 0
+
+
 def _int_env_or_default(name: str, default: int) -> int:
     raw = os.getenv(name)
     if raw is None or raw == "":
@@ -2059,6 +2066,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "OFFLOAD_MAX_FAILED_SAVE_RETRIES": lambda: _nonnegative_int_env(
         "OFFLOAD_MAX_FAILED_SAVE_RETRIES", 3
     ),
+    # Opt-in. Most requests admitted with an offload tier load still to land
+    # (`atom/model_engine/load_lanes.py`): a count, or "auto" for twice the
+    # loads the tier runs at once. 0: bounded by the request slots alone.
+    "ATOM_MAX_PARKED_LOADS": _max_parked_loads_env,
     # Early tier load (a waiting request whose async lookup answered gets its
     # blocks and its load on any scheduler tick): the KV-pressure bounds.
     # No early allocation once the KV pool would be fuller than this fraction.
