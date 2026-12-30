@@ -55,6 +55,17 @@ pub struct PrefixMatchResult {
     pub input_char_count: usize,
 }
 
+impl PrefixMatchResult {
+    /// The match of what follows the text's first `front_char_count` characters: a
+    /// front that says whose blocks the text's are (a salt's digest) and is no part of
+    /// the prompt. A match that ends within the front is of nothing.
+    pub fn past_front(mut self, front_char_count: usize) -> Self {
+        self.matched_char_count = self.matched_char_count.saturating_sub(front_char_count);
+        self.input_char_count = self.input_char_count.saturating_sub(front_char_count);
+        self
+    }
+}
+
 /// Tenants a match may credit, by position.
 pub trait Candidates {
     fn count(&self) -> usize;
@@ -1212,6 +1223,26 @@ mod tests {
 
     fn random_string(len: usize) -> String {
         Alphanumeric.sample_string(&mut thread_rng(), len)
+    }
+
+    /// A match counts from after the text's front: one that goes past it is of what
+    /// follows, one that ends within it of nothing.
+    #[test]
+    fn test_a_match_counts_from_after_the_texts_front() {
+        let tree = Tree::new();
+        tree.insert("AAAAhello world", "tenant1");
+        let matched = |text: &str| tree.prefix_match_among(text, &["tenant1"]);
+        let whole = matched("AAAAhello there");
+        assert_eq!((whole.matched_char_count, whole.input_char_count), (10, 15));
+        let past = whole.past_front(4);
+        assert_eq!((past.matched_char_count, past.input_char_count), (6, 11));
+        let other = matched("AABBhello world").past_front(4);
+        assert_eq!((other.matched_char_count, other.input_char_count), (0, 11));
+        // A text no longer than its front has nothing after it.
+        let bare = matched("AAAA").past_front(4);
+        assert_eq!((bare.matched_char_count, bare.input_char_count), (0, 0));
+        let short = matched("AA").past_front(4);
+        assert_eq!((short.matched_char_count, short.input_char_count), (0, 0));
     }
 
     #[test]

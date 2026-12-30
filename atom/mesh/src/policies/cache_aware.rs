@@ -400,8 +400,9 @@ impl CacheAwarePolicy {
     /// every block, by the media and the text up to the last, DeepSeek-V4.1 also by the
     /// prompt's length, which the routing text's front digest does not see; vLLM and
     /// SGLang the blocks from the media on), nor those of one whose blocks its engine
-    /// keys with a salt or does not read: what that engine then holds, the index learns
-    /// from its events.
+    /// keys with a salt, which the index does not hold (a stored-block event with a salt
+    /// is of another namespace), nor those of one its engine reads no cached block for:
+    /// what that engine then holds without a salt, the index learns from its events.
     fn routed(&self, info: &SelectWorkerInfo<'_>, worker: &dyn Worker) {
         if let (Some(tiers), Some(tokens)) = (self.kv_tiers.get(), info.matchable_tokens()) {
             tiers.on_routed(tokens, worker);
@@ -476,9 +477,12 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
                 healthy_indices: &healthy_indices,
             };
             // A request its engine reads no cached block for has no use for a match: it
-            // goes by load, and the tree learns where.
+            // goes by load, and the tree learns where. A salt's digest in front of the
+            // text is no part of the prompt: the match counts from after it.
             let matchable = info.matchable_text().unwrap_or("");
-            let result = tree.prefix_match_in(matchable, &candidates);
+            let result = tree
+                .prefix_match_in(matchable, &candidates)
+                .past_front(info.salt_digest_char_count());
             let match_rate = if result.input_char_count == 0 {
                 0.0
             } else {
@@ -929,7 +933,11 @@ mod tests {
             ..info.clone()
         };
         decide(&policy, &workers, &media).await;
-        for prefix_cache in [PrefixCacheUse::Salted, PrefixCacheUse::Unread] {
+        for prefix_cache in [
+            PrefixCacheUse::Salted,
+            PrefixCacheUse::Unread,
+            PrefixCacheUse::SaltedUnread,
+        ] {
             let apart = SelectWorkerInfo {
                 prefix_cache,
                 ..info.clone()
@@ -938,6 +946,68 @@ mod tests {
         }
         let urls: Vec<_> = placed.iter().map(|&idx| workers[idx].url()).collect();
         assert_eq!(*routed.0.lock(), urls);
+    }
+
+    /// The tree matches a request with a salt to the texts of its salt alone, counted
+    /// from after the salt's digest, which is no part of its prompt. One its engine reads
+    /// no cached block for leaves its text under its salt.
+    #[tokio::test]
+    async fn the_tree_matches_a_salted_request_to_the_texts_of_its_salt() {
+        use PrefixCacheUse::{ByTokens, Salted, SaltedUnread};
+        fn of(text: &str, prefix_cache: PrefixCacheUse) -> SelectWorkerInfo<'_> {
+            SelectWorkerInfo {
+                request_text: Some(text),
+                prefix_cache,
+                ..Default::default()
+            }
+        }
+        let salted =
+            |salt: &str, prompt: &str| format!("{}{prompt}", PrefixCacheUse::salt_digest(salt));
+        let workers: Vec<Arc<dyn Worker>> = ["http://w1:8000", "http://w2:8000", "http://w3:8000"]
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.5,
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        policy.init_workers(&workers);
+        let unmatched = ("relocate", Some(0.0));
+
+        let own = salted("tenant-a", "hello world");
+        let (holder, branch, rate) = decide(&policy, &workers, &of(&own, Salted)).await;
+        assert_eq!((branch, rate), unmatched);
+        let again = decide(&policy, &workers, &of(&own, Salted)).await;
+        assert_eq!(again, (holder, "affinity", Some(1.0)));
+        // Another salt's digest starts as this one's does, and the salt's own is the
+        // larger part of a short text: neither is of the prompt. Nor is the prompt
+        // without a salt the salt's.
+        let others = [
+            (salted("tenant-b", "hello world"), Salted),
+            (salted("tenant-a", "other words"), Salted),
+            ("hello world".to_string(), ByTokens),
+        ];
+        for (text, prefix_cache) in &others {
+            let (_, branch, rate) = decide(&policy, &workers, &of(text, *prefix_cache)).await;
+            assert_eq!((branch, rate), unmatched, "{prefix_cache:?} {text:?}");
+        }
+
+        // A request with a salt that its engine reads no cached block for goes by load,
+        // and the tree learns where its text went under its salt: the same text without a
+        // salt is not sent after it, the same salt is.
+        let unread = salted("tenant-c", "good morning");
+        let (placed, branch, rate) = decide(&policy, &workers, &of(&unread, SaltedUnread)).await;
+        assert_eq!((branch, rate), unmatched);
+        let (_, branch, rate) = decide(&policy, &workers, &of("good morning", ByTokens)).await;
+        assert_eq!((branch, rate), unmatched);
+        let after = decide(&policy, &workers, &of(&unread, Salted)).await;
+        assert_eq!(after, (placed, "affinity", Some(1.0)));
+        // Unread again, it has no use for the worker that holds its salt's text.
+        workers[placed].increment_load();
+        let (idx, branch, rate) = decide(&policy, &workers, &of(&unread, SaltedUnread)).await;
+        assert_eq!((branch, rate), unmatched);
+        assert_ne!(idx, placed);
     }
 
     #[tokio::test]
@@ -1005,7 +1075,11 @@ mod tests {
         assert_eq!(decide(&held(), &workers, &media).await.1, "relocate");
         // Nor do the tiers match a prompt whose blocks its engine keys with a salt or
         // does not read.
-        for prefix_cache in [PrefixCacheUse::Salted, PrefixCacheUse::Unread] {
+        for prefix_cache in [
+            PrefixCacheUse::Salted,
+            PrefixCacheUse::Unread,
+            PrefixCacheUse::SaltedUnread,
+        ] {
             let apart = SelectWorkerInfo {
                 prefix_cache,
                 ..info.clone()
