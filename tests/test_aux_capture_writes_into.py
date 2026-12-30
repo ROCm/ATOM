@@ -154,6 +154,56 @@ class _Target(nn.Module):
         self.layers = nn.ModuleList([nn.Identity()])
 
 
+class _ResidualLayer(nn.Module):
+    """A Qwen-style decoder layer: returns ``(hidden, residual)`` apart, for
+    the next layer's fused add + RMSNorm, and says how they sum
+    (`Qwen3NextDecoderLayer.aux_hidden_state`)."""
+
+    def forward(self, x):
+        return x * 2, x + 1
+
+    @staticmethod
+    def aux_hidden_state(output):
+        hidden_states, residual = output
+        return hidden_states if residual is None else hidden_states + residual
+
+
+class _ResidualTarget(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = nn.Identity()
+        self.layers = nn.ModuleList([_ResidualLayer()])
+
+
+@pytest.mark.parametrize("offset", [0, 2])
+def test_a_residual_layer_tap_captures_hidden_plus_residual(monkeypatch, offset):
+    """The one aux capture a Qwen target gets (it binds no buffers of its
+    own): the layer hook writes ``hidden + residual`` at this forward's rows,
+    including a TBO micro-batch's offset."""
+    _context(monkeypatch, offset=offset)
+    spec = drafter_module.AuxCaptureSpec(
+        layer_ids=(0,),
+        hidden_size=4,
+        extract=lambda output, module: module.aux_hidden_state(output),
+    )
+    drafter = SimpleNamespace(
+        _aux_capture_spec=lambda: spec,
+        max_num_tokens=8,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    target = _ResidualTarget()
+    drafter_module.Drafter.arm_aux_capture(drafter, target)
+    assert target.layers[0]._forward_hooks
+
+    x = torch.arange(12.0).view(3, 4)
+    target.layers[0](x)
+
+    [rows] = drafter._aux_buffers
+    assert torch.equal(rows[offset : offset + 3], x * 3 + 1)
+    assert not rows[:offset].any() and not rows[offset + 3 :].any()
+
+
 def test_the_embedding_tap_of_a_writes_into_spec_is_copied(monkeypatch):
     """A `writes_into` spec with taps (-1, 0): the embedding tap takes its
     tensor verbatim (`_identity_extract` is not offered rows) and is copied;

@@ -46,6 +46,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
+from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
 from atom.process_env import (
     gpu_worker_env,
     scoped_env,
@@ -555,7 +556,12 @@ class AsyncIOProcManager:
         if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD and not n_remote:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
-        worker_env = gpu_worker_env(dwdp=args[0].enable_dwdp)
+        config = args[0]
+        worker_env = gpu_worker_env() | (
+            dwdp_worker_env(config.parallel_config.data_parallel_size)
+            if config.enable_dwdp
+            else {}
+        )
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
             process = ctx.Process(
