@@ -427,6 +427,16 @@ class vLLMColocateWorkerExtension:
                 staging="none",
                 moe_router=FusedMoEWeightRouter(model),
             )
+            # The loaders wrote checkpoint-layout weights over tensors vLLM had
+            # converted for its kernels (AITER shuffles the expert weights), so
+            # convert again, as the IPC path does.
+            from vllm.model_executor.model_loader.utils import (
+                process_weights_after_loading,
+            )
+
+            process_weights_after_loading(
+                model, self.model_runner.vllm_config.model_config, self.device
+            )
 
         verification = stats.get("verification", {})
         if integrity_enabled:

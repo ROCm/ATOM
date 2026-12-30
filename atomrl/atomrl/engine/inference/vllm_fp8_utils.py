@@ -759,3 +759,8 @@ def finalize_online_quantized_weights_loading(model, model_config) -> None:
     from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
 
     finalize_layerwise_reload(model, model_config)
+    # The layerwise reload runs the per-layer steps only. DeepSeek-V4 on AITER also
+    # shuffles some FP8 weights in a model-level step, as the first load does.
+    model_step = getattr(model, "process_weights_after_loading", None)
+    if model_step is not None:
+        model_step()
