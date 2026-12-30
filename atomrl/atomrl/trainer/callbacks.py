@@ -119,8 +119,6 @@ class CheckpointCallback(Callback):
             "algo": trainer.config.algorithm.name,
         }
 
-        if getattr(trainer, "_prefilter", None) is not None:
-            state["greso"] = trainer._greso_state()
         model = getattr(trainer, "_actor_model", None) or getattr(
             trainer, "_draft_model", None
         )
@@ -260,8 +258,9 @@ class CheckpointCallback(Callback):
             ),
             "actor_checkpoint_manifest": actor_checkpoint_manifest,
         }
-        if getattr(trainer, "_prefilter", None) is not None:
-            meta["greso"] = trainer._greso_state()
+        extra_state = getattr(trainer, "checkpoint_extra_state", None)
+        if extra_state is not None:
+            meta.update(extra_state())
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
         tracker_tmp = tracker.with_name(f".{tracker.name}.tmp")
         tracker_tmp.write_text(str(global_step), encoding="utf-8")

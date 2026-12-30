@@ -698,6 +698,8 @@ class OverlongBufferConfig:
 
 @dataclass
 class GRESOConfig:
+    """Opt-in DAPO prompt prefilter based on streaks of binary group accuracy."""
+
     enabled: bool = False
     target_zero_var_ratio: float = 0.25
     p_e_init: float = 0.5
