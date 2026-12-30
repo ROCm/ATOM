@@ -182,8 +182,6 @@ class AdmissionPass:
     stop_when_uncertain: bool = True
     # A request is parked that heads behind it spend the bypass bound on
     has_bypass_charge: bool = False
-    # Requests this pass set aside for a load lane (`LoadLanes.MAX_PER_PASS`)
-    num_set_aside: int = 0
     # The walk's: `(seq, start, chunk)` of each prefill admitted so far
     admitted: list[tuple[Sequence, int, int]] = dataclasses.field(default_factory=list)
     is_uncertain: bool = False
@@ -1450,7 +1448,7 @@ class Scheduler:
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
-        self._load_lanes = choose_load_lanes(self.kv_connector)
+        self._load_lanes = choose_load_lanes(self.kv_connector, dp_size)
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,
@@ -2130,10 +2128,11 @@ class Scheduler:
             if (
                 self._load_lanes is not None
                 and needs_remote_load
-                and self._load_lanes.set_aside(seq, bm, hbm_probe)
+                and self._load_lanes.set_aside(
+                    seq, bm, hbm_probe, tick=self._schedule_tick
+                )
             ):
-                admission.num_set_aside += 1
-                if admission.num_set_aside == self._load_lanes.MAX_PER_PASS:
+                if self._load_lanes.ends_pass():
                     return AdmissionDecision(AdmissionAction.STOP)
                 return _PARK_COUNTED
             if seq.replay_kv_load and not needs_remote_load and seats_full:
@@ -2725,8 +2724,8 @@ class Scheduler:
         early-exits the scan: one batch's worth is all the coalescer compares
         against, so there's no point summing a deep queue.
 
-        Skips unschedulable, ABORTED, in-flight WAITING_FOR_REMOTE_KVS, and
-        oversized-when-chunking-off sequences —
+        Skips unschedulable, ABORTED, in-flight WAITING_FOR_REMOTE_KVS,
+        oversized-when-chunking-off sequences and those waiting for a load lane —
         so the "queued work" signal counts only tokens this rank could actually
         prefill this step. Counting remote-KV / unschedulable tokens here would
         inflate the cross-rank aggregate and reach the fill target before a real
@@ -2812,8 +2811,9 @@ class Scheduler:
         After decode protection, max_queue_ms releases extra coalescing based
         on time since arrival, including backlog. This does not bound resource
         or checkpoint waits. Only what `_is_admittable_prefill` accepts
-        contributes: not ABORTED, in-flight or failed tier loads, or statically
-        rejected requests, but a request whose tier load finished does.
+        contributes: not ABORTED, in-flight or failed tier loads, statically
+        rejected requests or those waiting for a load lane, but a request whose
+        tier load finished does.
         """
         oldest_arrive = None
         for seq in self._waiting_prefills():
@@ -2887,7 +2887,7 @@ class Scheduler:
     def has_forward_work(self) -> bool:
         """Whether a scheduling pass on this rank may produce a batch now.
 
-        `is_finished` with five kinds of waiting taken out, none of which a
+        `is_finished` with four kinds of waiting taken out, none of which a
         forward advances (`ATOM_DP_IDLE_WHEN_BLOCKED`):
         - `deferred_free_blocks`: finished requests whose KV a peer (D) or the
           tier still reads; the idle drain polls them;
@@ -2895,8 +2895,6 @@ class Scheduler:
           (`_still_loading`; once it lands or fails, a pass takes it);
         - a P request held at the P/D admission gate until D reserved its
           pages (`admission_ready`, as Phase 2 checks it);
-        - a request waiting for a load lane while all are held
-          (`LoadLanes.still_waits`): the loads that hold them land without one;
         - a waiting request Phase 2 would pass over for its in-flight tier
           lookup (`_head_waits_on_tier_lookup`), for at most
           `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here.
@@ -2952,8 +2950,6 @@ class Scheduler:
                 continue
             if loading:
                 return True  # landed or failed: a pass resumes or recomputes it
-            if self._load_lanes is not None and self._load_lanes.still_waits(seq):
-                continue
             if self._head_waits_on_tier_lookup(seq):
                 first = blocked_since.get(seq.id)
                 if first is None:
@@ -5862,7 +5858,8 @@ class Scheduler:
 
         Bounded by KV pressure: no early allocation once the pool would pass
         `ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK`, nor once early-loaded requests
-        would hold more than `ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC` of the pool.
+        would hold more than `ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC` of the pool. And
+        by the load lanes, where there are any (`LoadLanes.admits_early_load`).
         Such a request is left to Phase 2, as before. So is anything the park
         path cannot take (an unaligned HBM hit, a multimodal prompt, a load the
         connector refuses after `allocate`, which is handed back unadmitted).

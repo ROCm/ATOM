@@ -190,6 +190,14 @@ def test_a_connector_without_countable_loads_is_not_bounded_and_says_so(
     assert "ATOM_MAX_PARKED_LOADS=auto does nothing here" in caplog.text
 
 
+def test_data_parallelism_is_not_bounded_and_says_so(monkeypatch, caplog):
+    dp = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0)
+    with caplog.at_level(logging.WARNING, "atom"):
+        sched = _engine(monkeypatch, _Tier(), "auto", parallel_config=dp)
+    assert sched._load_lanes is None
+    assert "does nothing with data parallelism" in caplog.text
+
+
 # -- admission -------------------------------------------------------------------
 
 
@@ -271,16 +279,14 @@ def test_requests_waiting_for_a_lane_spend_no_bypass(monkeypatch):
     assert _pass(sched) == [hit.id]
 
 
-def test_a_request_waiting_for_a_lane_is_no_prefill_and_no_forward_work(monkeypatch):
+def test_a_request_waiting_for_a_lane_is_no_prefill_work(monkeypatch):
     tier = _Tier()
     sched = _engine(monkeypatch, tier, 1)
     _, waiter = _add(sched, tier, 2)
     _pass(sched)
     assert not sched._is_admittable_prefill(waiter)
-    assert not sched.has_forward_work()
     tier.held.clear()
     assert sched._is_admittable_prefill(waiter)
-    assert sched.has_forward_work()
 
 
 def test_an_aborted_request_no_longer_waits_for_a_lane(monkeypatch):
@@ -389,15 +395,12 @@ def test_the_lookup_window_passes_the_requests_waiting_for_a_lane(monkeypatch):
     _pass(sched)
     assert _waiting_for_a_lane(sched) == set_aside
     behind = _add(sched, tier, 3)
-    for ask in (sched._prefetch_waiting_lookups, sched.has_forward_work):
+    for lane_is_free in (False, True):  # they have their answers either way
+        if lane_is_free:
+            tier.held.clear()
         asked.clear()
-        ask()
+        sched._prefetch_waiting_lookups()
         assert asked == [loading, *behind[:2]]
-
-    tier.held.clear()  # a free lane: they have their answers and take no place
-    asked.clear()
-    sched._prefetch_waiting_lookups()
-    assert asked == [loading, *behind[:2]]
 
 
 def _queue_behind_a_wave(monkeypatch, sizes):
@@ -724,25 +727,22 @@ def test_a_hybrid_tier_decides_on_the_joint_boundary(
 # -- metrics -----------------------------------------------------------------------
 
 
-def test_the_lanes_of_every_rank_reach_the_scrape(monkeypatch):
+def test_the_lanes_reach_the_scrape(monkeypatch):
     with stubbed_aiter():
         from atom.model_engine.llm_engine import LLMEngine
 
-    ranks = {}
-    for rank, limit in enumerate((2, None, 3)):
-        tier = _Tier()
-        sched = _engine(monkeypatch, tier, limit)
-        _add(sched, tier, 5)
-        _pass(sched)
-        handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
-        ranks[rank] = handler.collect_metrics()
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 2)
+    _add(sched, tier, 5)
+    _pass(sched)
+    latest = {0: EngineUtilityHandler(None, Queue(), scheduler=sched).collect_metrics()}
     engine = SimpleNamespace(
         _recapture=EngineRecapture(),
-        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
+        core_mgr=SimpleNamespace(latest_metrics=latest, get_dp_router_statistics=dict),
     )
     exporter, _, _ = create_metrics_exporter()
     exporter.update(LLMEngine.get_metrics_statistics(engine))
     scrape = exporter.render().decode()
-    assert "\natom:load_lanes_held 5.0\n" in scrape
-    assert "\natom:load_lanes_limit 5.0\n" in scrape
-    assert "\natom:requests_waiting_load_lane 5.0\n" in scrape
+    assert "\natom:load_lanes_held 2.0\n" in scrape
+    assert "\natom:load_lanes_limit 2.0\n" in scrape
+    assert "\natom:requests_waiting_load_lane 3.0\n" in scrape

@@ -11,10 +11,10 @@ sooner. With ATOM_MAX_PARKED_LOADS a request takes one of a bounded number of
 lanes when it is admitted with a load and gives it back when the load is done on
 every pipeline stage. One that admission comes to and that needs a lane while all
 are held is set aside: it keeps its place in `waiting` and holds no KV block and
-no seat (LMCache keeps its hit pinned), the requests behind it are still admitted,
-and the next lane goes to the first of them in the order admission takes the queue
-in. Without a free seat, or KV blocks for its prompt, admission stops at it first,
-as ever. A request that loads a state image alone takes no lane.
+no seat (LMCache keeps its hit pinned), and the requests behind it are still
+admitted. The next lane goes to the first request set aside, in the order admission
+takes the queue in. Without a free seat, or KV blocks for its prompt, admission
+stops at it first, as ever. A request that loads a state image alone takes no lane.
 """
 
 from __future__ import annotations
@@ -45,6 +45,9 @@ class LoadLanes:
         self.limit = limit
         # Requests of `waiting` set aside for a lane, by id.
         self._set_aside: set[int] = set()
+        # The scheduler's tick of the last one, and how many that pass set aside.
+        self._tick = -1
+        self._num_this_pass = 0
 
     def is_full(self, num_spare: int = 0) -> bool:
         return self._connector.num_requests_loading() >= self.limit - num_spare
@@ -66,7 +69,12 @@ class LoadLanes:
         return seq.id in self._set_aside and self.is_full()
 
     def set_aside(
-        self, seq: Sequence, block_manager: BlockManager, probe: AdmissionProbe
+        self,
+        seq: Sequence,
+        block_manager: BlockManager,
+        probe: AdmissionProbe,
+        *,
+        tick: int,
     ) -> bool:
         """Whether `seq`, about to be admitted on `probe` with a tier load, has
         to wait for a lane. Its lookup asked for the load before the HBM probe,
@@ -78,7 +86,14 @@ class LoadLanes:
         if not self._connector.will_load(seq, num_hbm_tokens, joint):
             return False
         self._set_aside.add(seq.id)
+        if tick != self._tick:
+            self._tick, self._num_this_pass = tick, 0
+        self._num_this_pass += 1
         return True
+
+    def ends_pass(self) -> bool:
+        """Whether the pass that just set a request aside looks no further."""
+        return self._num_this_pass >= self.MAX_PER_PASS
 
     def forget(self, seq_id: int) -> None:
         """`seq_id` was admitted or left the scheduler."""
@@ -93,12 +108,20 @@ class LoadLanes:
 
 
 def choose_load_lanes(
-    connector: KVConnectorSchedulerBase | None,
+    connector: KVConnectorSchedulerBase | None, dp_size: int
 ) -> LoadLanes | None:
-    """The lanes ATOM_MAX_PARKED_LOADS asks for; None when it asks for none, or
-    when the connector's loads cannot be counted, which is logged."""
+    """The lanes ATOM_MAX_PARKED_LOADS asks for; None when it asks for none, and,
+    which is logged, under data parallelism or when the connector's loads cannot
+    be counted."""
     asked = envs.ATOM_MAX_PARKED_LOADS
     if not asked:
+        return None
+    if dp_size > 1:
+        # A lane that frees up is refilled by a prefill pass, which the DP group
+        # releases together: the bound has not been run there.
+        logger.warning(
+            "ATOM_MAX_PARKED_LOADS=%s does nothing with data parallelism", asked
+        )
         return None
     concurrent = 0 if connector is None else connector.num_concurrent_loads()
     if not concurrent:

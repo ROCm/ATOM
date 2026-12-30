@@ -952,9 +952,10 @@ class PrefillDelayer:
         # push (firing when this rank can't admit anything would be a no-op).
         low = self.token_usage_low_watermark
         kv_high = prefillable and kv_usage >= self.kv_high_watermark
-        # Waiting work this rank cannot admit (no KV for its head, or the
-        # head's remote KV still loading): its own decode completions or the
-        # load change that, not its peers waiting, so holding cannot align it.
+        # Waiting work this rank cannot admit (no KV for its head, the head's
+        # remote KV still loading, or no load lane): its own decode completions
+        # or the load change that, not its peers waiting, so holding cannot align
+        # it.
         blocked = not prefillable and (waiting_requests > 0 or has_partial)
         # A rank with neither aligns once a decode completes and its slot takes
         # the next request. If that cannot happen before the TTFT bound
