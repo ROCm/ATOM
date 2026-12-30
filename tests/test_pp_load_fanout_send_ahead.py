@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""`PPLoadFanout._send_ahead`'s one union test per load against the scan of
-every footprint it replaced, on random batches in flight and loads."""
+"""`PPLoadFanout._send_ahead`'s one union test per load against a scan of
+every footprint, load by load, on random batches in flight and loads."""
 
 import random
 from types import SimpleNamespace
@@ -24,7 +24,7 @@ with stubbed_aiter():
 
 
 def picked_per_footprint(meta, prints) -> list[frozenset]:
-    """What `_send_ahead` picked before, offload by offload."""
+    """What a scan of each footprint picks, offload by offload."""
     out = []
     for offload in offload_metas(meta):
         slots = {rid: slot for rid, _h, slot in offload.state_loads}

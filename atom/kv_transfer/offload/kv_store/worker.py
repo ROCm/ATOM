@@ -659,6 +659,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         )
 
     # -- per-step (RPC thread): only enqueue, never copy ------------------
+    # With ATOM_PP_STORE_LOAD_FANOUT the PP load receiver's thread also calls
+    # start_load_kv, under PPLoadReceiver.lock (pp_load_fanout.py).
     def start_load_kv(self, metadata) -> None:
         if isinstance(metadata, LMCacheOffloadMetadata):
             # The source read deadline of a save counts from its dispatch, not
