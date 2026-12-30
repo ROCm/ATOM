@@ -84,7 +84,8 @@ class D2HQueue:
     """Pinned host slots, reused after their outputs have been received.
 
     ``capacity`` bounds tensor elements per slot (``None`` grows slots on demand).
-    Only the owning runner thread sends and receives. Subclasses customize
+    Only the owning runner thread sends and receives, or two threads that
+    hold one lock around each call (the last PP stage's reporter). Subclasses customize
     _copy_output to detach their NumPy outputs from pinned storage.
 
     Each slot holds its source until the copy is known to have completed. The

@@ -288,6 +288,25 @@ def test_a_pushing_runner_pushes_at_each_forward_end_and_poll():
     assert got.is_empty() and len(pushed) == 2
 
 
+@pytest.mark.usefixtures("_runner_module")
+def test_exit_closes_the_reporter_and_the_kv_push(monkeypatch):
+    """The push's close is what sends a final KV status the head refused."""
+    closed = []
+    monkeypatch.setattr(runner_module, "get_kvconnector", lambda: None)
+    monkeypatch.setattr(runner_module, "destroy_dist_env", lambda: None)
+    monkeypatch.setattr(runner_module, "close_eplb_manager", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    runner = SimpleNamespace(
+        still_running=True,
+        vision_embeddings=SimpleNamespace(clear=lambda: None),
+        structured_compile_executor=None,
+        _pp_reporter=SimpleNamespace(close=lambda s: closed.append(("report", s))),
+        _pp_kv_push=SimpleNamespace(close=lambda: closed.append(("kv", None))),
+    )
+    runner_module.ModelRunner.exit(runner)
+    assert closed == [("report", runner_module._PP_REPORT_DRAIN_S), ("kv", None)]
+
+
 # -- PPKVStatusPush -------------------------------------------------------------
 
 

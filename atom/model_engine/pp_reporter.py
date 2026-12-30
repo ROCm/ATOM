@@ -17,6 +17,7 @@ from collections.abc import Callable
 import zmq
 
 from atom.distributed.pp_transport import completion_payload
+from atom.utils import envs
 from atom.utils.host_wait import wait_event
 
 logger = logging.getLogger("atom")
@@ -46,6 +47,8 @@ class PPReporter:
         # The thread is its only user once started: a zmq socket is single-threaded.
         self._sock = zmq.Context.instance().socket(zmq.PUSH)
         self._sock.connect(token_addr)
+        # Read here: a bad value fails the stage's start, not a report.
+        self._poll_us = envs.ATOM_HOST_WAIT_POLL_US
         self._on_error = on_error
         self._max_queued = max_queued
         self._cond = threading.Condition()
@@ -142,7 +145,7 @@ class PPReporter:
                         return
                     done, send = self._queue[0]
                 if done is not None:
-                    wait_event(done)
+                    wait_event(done, self._poll_us)
                 send()
                 with self._cond:
                     self._queue.popleft()

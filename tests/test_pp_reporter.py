@@ -251,6 +251,29 @@ def test_close_sends_what_is_queued_then_stops(logged):
     assert sockets[0].closed and not reporter._thread.is_alive()
 
 
+class PollGate(Gate):
+    """An event read by polling: `query` until the test releases it."""
+
+    def query(self):
+        return self._done.is_set()
+
+
+def test_the_poll_interval_is_read_once_at_start(logged, monkeypatch):
+    """ATOM_HOST_WAIT_POLL_US: a bad value fails the start, a good one polls."""
+    make, log, _ = logged
+    monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", "soon")
+    with pytest.raises(ValueError):
+        make()
+    monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", "100")
+    reporter = make()
+    monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", "soon")  # no longer read
+    ids = PollGate()
+    reporter.complete_after(ids, [1], lambda: "out1")
+    ids.release()
+    assert reporter.drain(5)
+    assert log == [("completion", ((1,), "out1"))] and not ids.waited
+
+
 def test_completions_reach_the_head_as_it_takes_them(tmp_path):
     """Over a real socket, to the head's `recv_completion`."""
     ctx = zmq.Context()
