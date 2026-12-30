@@ -43,7 +43,7 @@ ATOM resolves the HuggingFace `architectures` field from a model's `config.json`
 | `Glm4MoeForCausalLM` | `atom.models.glm4_moe` | `Glm4MoeForCausalLM` | Yes | No | GQA, partial RoPE (0.5 factor), QK norm, shared+routed experts, sigmoid scoring, grouped top-k |
 | `Glm5NextForConditionalGeneration` | `atom.models.glm5_next` | `Glm5NextForConditionalGeneration` | Yes | Yes | Text-only GLM-5.3-Flash: hybrid KDA + pooled sparse MLA, mHC, NoPE zero padding; PCP/DCP/MTP/TBO not yet supported |
 | `Qwen3NextForCausalLM` | `atom.models.qwen3_next` | `Qwen3NextForCausalLM` | Yes | No | Hybrid architecture: full attention + Gated DeltaNet linear attention, GQA, QK norm, FusedMoE |
-| `MuseSparkForConditionalGeneration` | `atom.models.muse_spark` | `MuseSparkForConditionalGeneration` | Yes | No | Text-only Muse Spark Open: GQA with output gate and weightless q/k/o norm, SWA + NoPE full layers, per-expert post-norm before the top-k sum, fp32 gated residual stream, logit softcap |
+| `MuseSparkForConditionalGeneration` | `atom.models.muse_spark.model` | `MuseSparkForConditionalGeneration` | Yes | No | Text-only Muse Spark Open: GQA with output gate and weightless q/k/o norm, SWA + NoPE full layers, per-expert post-norm before the top-k sum, fp32 gated residual stream, logit softcap |
 | `KimiK3ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Hybrid architecture: MLA full attention + KDA linear attention, SiTU activation, MXFP4 latent MoE, MoonViT3d vision tower |
 | `KimiK31ForConditionalGeneration` | `atom.models.kimi_k3` | `KimiK3ForConditionalGeneration` | Yes | Yes | Original MXFP4/BF16 weights; NoPE DSA on the MLA layers, FP8 index cache and BF16 MLA KV; initial TP8 text path, see recipe for validation limits |
 | `DeepseekV41ForCausalLM` | `atom.models.deepseek_v41` | `DeepseekV41ForCausalLM` | Yes | Yes | CSA2 topology, Single-Pass mHC, Engram n-gram memory, FP8 or FP4 index plane with a paged scorer, native W4A8/FP4 weights, vision tower, native DSpark speculation |
@@ -254,6 +254,12 @@ def load_model(
 
 7. **Post-processing:** After all weights are loaded, `process_weights_after_loading()` is called on each module (e.g., for weight pre-shuffling, scale computation), and `quant_method.process_weights_after_loading()` is invoked for quantized modules. For `FusedMoEMethodBase`, `init_prepare_finalize()` is also called.
 
+8. **Post-load hooks** run outside `load_model()`. After a disk load or a weight cache hit, the native runner calls `run_post_load_hooks` for the target model and its drafter, if present. After the daemon writes new weights, `ModelRunner.weights_changed()` runs the hooks again. See [Weight cache rules for model code](weight_cache_rules.md) for examples and validation.
+
+   The helper walks `model.modules()` in reverse and calls each module's `post_load()` if defined. In a tree, children run before parents. PyTorch lists a shared module only once, so a parent can run before a shared child. Avoid relying on that child's hook to have refreshed its state.
+
+   Plugin mode skips these hooks. RapidServe decode skips them for the target it imports from prefill. With speculative decoding enabled, the last pipeline rank still runs the drafter's hooks before importing the target weights. Defer reads of shared target weights until the drafter's first use.
+
 ### Batched expert staging
 
 On large MoE checkpoints each expert's weight arrives as a separate tensor, so the per-expert `weight_loader` issues one small H2D copy per (expert, shard). When the parallel loader is enabled (`ATOM_LOADER_NUM_THREADS > 1`), `ExpertStagingPool` collects them in a CPU buffer shaped like the fused parameter and writes the result back in one copy.
@@ -434,7 +440,7 @@ Multi-Token Prediction (MTP) models serve as lightweight draft models for specul
 | `atom/models/deepseek_mtp.py` | DeepSeek MTP draft model: `DeepSeekMTP`, `DeepSeekMultiTokenPredictor`, `DeepSeekMultiTokenPredictorLayer`, `SharedHead` |
 | `atom/models/mixtral.py` | Mixtral model: `MixtralForCausalLM`, `MixtralModel`, `MixtralDecoderLayer`, `MixtralAttention`, `MixtralMoE` |
 | `atom/models/gpt_oss.py` | GPT-OSS model: `GptOssForCausalLM`, `GptOssModel`, `TransformerBlock`, `OAIAttention`, `MLPBlock` |
-| `atom/models/muse_spark.py` | Muse Spark Open model: `MuseSparkForConditionalGeneration`, `MuseSparkTextModel`, `MuseSparkDecoderLayer`, `MuseSparkAttention`, `MuseSparkMoE`, `MuseSparkLMHead` |
+| `atom/models/muse_spark/model.py` | Muse Spark Open model: `MuseSparkForConditionalGeneration`, `MuseSparkTextModel`, `MuseSparkDecoderLayer`, `MuseSparkAttention`, `MuseSparkMoE`, `MuseSparkLMHead` |
 | `atom/models/glm4_moe.py` | GLM4-MoE model: `Glm4MoeForCausalLM`, `Glm4MoeModel`, `Glm4MoeDecoderLayer`, `Glm4MoeAttention`, `Glm4MoE`, `Glm4MoeMLP` |
 | `atom/models/qwen3_5.py` | Qwen3.5 model: `Qwen3_5ForConditionalGenerationTextOnly`, `Qwen3_5MoeForConditionalGenerationTextOnly`, `Qwen3_5Model`, `Qwen3_5MoeModel`, `Qwen3_5DecoderLayer`, `Qwen3_5RMSNorm`, `Qwen3_5Attention`, `Qwen3_5GatedDeltaNet`, `Qwen3_5SparseMoeBlock`, `Qwen3_5MLP` |
 | `atom/models/qwen3_next.py` | Qwen3-Next model: `Qwen3NextForCausalLM`, `Qwen3NextModel`, `Qwen3NextDecoderLayer`, `Qwen3NextAttention`, `Qwen3NextGatedDeltaNet`, `Qwen3NextSparseMoeBlock`, `Qwen3NextMLP` |

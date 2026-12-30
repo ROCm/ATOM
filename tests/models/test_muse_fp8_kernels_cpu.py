@@ -33,7 +33,7 @@ def stack():
 
 @pytest.fixture
 def fixed(stack, monkeypatch):
-    module = stack["muse_fixed_fp8"]
+    module = stack["fixed_fp8"]
     emu.emulate(
         monkeypatch,
         module,
@@ -47,7 +47,7 @@ def fixed(stack, monkeypatch):
 
 @pytest.fixture
 def k1_store(stack, fixed, monkeypatch):
-    module = stack["muse_k1_store"]
+    module = stack["k1_store"]
     emu.emulate(monkeypatch, module, "_prologue_store_kernel")
     return module
 
