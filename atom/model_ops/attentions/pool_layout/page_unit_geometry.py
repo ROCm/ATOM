@@ -16,10 +16,17 @@ the K3 builder's own module -- tested only in the GPU suite -- is not.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Sequence
 
 import numpy as np
 import torch
+
+from .paged_state_copy import (
+    DescriptorStaging,
+    launch_copy_descriptor,
+    plan_segmented_copy,
+)
 
 
 class PageUnitGeometryMixin:
@@ -167,6 +174,30 @@ class PageUnitGeometryMixin:
     def _page_unit_stream_sizes(self, units: int) -> np.ndarray:
         """Bytes in each destination segment of an image of `units` units."""
         return np.tile(self._page_unit_regions()[1], units)
+
+    @functools.cached_property
+    def _block_copier(self):
+        """How one PAGE unit meets another, region by region, and the descriptor
+        rows of a step's copies: one for each request it admits, at most."""
+        sizes = self._page_unit_regions()[1]
+        plan = plan_segmented_copy(sizes, sizes, int(sizes.sum()))
+        rows = self.model_runner.config.max_num_seqs * plan.num_spans
+        return plan, DescriptorStaging(rows, self._page_unit_kv_cache().device)
+
+    def copy_paged_blocks(self, copies: Sequence[tuple[int, int]]) -> None:
+        """Every region of a PAGE unit from block `copies[i][0]` to `copies[i][1]`,
+        in one launch of the checkpoint images' copy: a request that resumes at an
+        earlier prompt's exact end goes on in a block of its own
+        (`CheckpointRestoreOp.block_copy`)."""
+        plan, staging = self._block_copier
+        ids = np.asarray(copies, dtype=np.int64)
+        rows = len(ids) * plan.num_spans
+        plan.write_descriptor(
+            staging.rows()[:rows],
+            self._page_unit_bases(ids[:, :1]),
+            self._page_unit_bases(ids[:, 1:]),
+        )
+        launch_copy_descriptor(staging.upload(0, rows), plan)
 
     def page_unit_views(self, unit_ids: Sequence[int]) -> list[torch.Tensor]:
         """Tensor-view counterpart of `_page_unit_regions`, for the CPU tier.

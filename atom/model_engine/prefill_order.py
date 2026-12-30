@@ -335,7 +335,6 @@ class ShortFirstOrder(ArrivalOrder):
         Returns how many of them are of the front tier or short, now the
         first of `waiting`: those go ahead of the long prompts in progress."""
         bm = sched.block_manager
-        hbs = bm.hash_block_size
         front: list[Sequence] = []
         short: list[Sequence] = []
         late: list[Sequence] = []
@@ -364,7 +363,10 @@ class ShortFirstOrder(ArrivalOrder):
                 moved = moved or bool(short or late)
             # A replayed hit starts below itself, and those rows are work left
             # too.
-            elif _hit_prefill_tokens(bm, seq, cached_blocks * hbs) <= self.rows:
+            elif (
+                _hit_prefill_tokens(bm, seq, bm.hit_tokens(seq, cached_blocks))
+                <= self.rows
+            ):
                 short.append(seq)
                 moved = moved or bool(late)
             else:
@@ -454,7 +456,7 @@ class ShortestFirstAdmission(ArrivalOrder):
             cached_blocks = bm.can_allocate_memoized(seq)
             if cached_blocks < 0:
                 return seq.num_tokens
-            resume = cached_blocks * bm.hash_block_size
+            resume = bm.hit_tokens(seq, cached_blocks)
             resume = max(resume, self._tier_hit(sched, seq, resume))
             return _hit_prefill_tokens(bm, seq, resume)
 
@@ -513,7 +515,7 @@ class ShortestFirstAdmission(ArrivalOrder):
         cached_blocks = bm.can_allocate_memoized(seq)
         if cached_blocks < 0:
             return False  # admission stops at it
-        resume = cached_blocks * bm.hash_block_size
+        resume = bm.hit_tokens(seq, cached_blocks)
         if needs_remote_load and sched.kv_connector.loadable_tier_hit(seq, resume):
             return False  # it parks for that load; one HBM serves as far prefills
         tokens = _hit_prefill_tokens(bm, seq, resume)
@@ -567,7 +569,7 @@ class ShortestFirstAdmission(ArrivalOrder):
                 cached_blocks = bm.can_allocate_memoized(seq)
                 if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
                     break
-                resume = cached_blocks * bm.hash_block_size
+                resume = bm.hit_tokens(seq, cached_blocks)
                 if (
                     seq.offload_joint.kv_prefix_tokens > resume
                     or self._tier_hit(sched, seq, resume) > resume
@@ -907,7 +909,7 @@ class ShortestFirstOrder(ArrivalOrder):
         blocks = bm.can_allocate_memoized(seq)
         if blocks < 0:
             return None
-        hit = blocks * bm.hash_block_size
+        hit = bm.hit_tokens(seq, blocks)
         if seq.offload_joint.kv_prefix_tokens > hit:
             return None
         return seq.num_tokens - bm.replay_start(seq, hit, hit=True)

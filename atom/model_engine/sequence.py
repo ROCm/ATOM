@@ -437,6 +437,9 @@ class Sequence:
         # by `checkpoint_cut` and `checkpointers_at` — which must agree, the
         # same contract `checkpoint_demand_pos` is held to.
         self.checkpoint_end_pos = 0
+        # The image at an earlier prompt's exact end that the last admission probe
+        # found this one to continue (`block_manager.PromptEndHit`), or None.
+        self.prompt_end_hit: tuple | None = None
         # The chained content hash of every block of this prompt, not just the
         # ones that hit. Empty unless the state backend reserves checkpoints
         # midstep (`StateTransfer.readable_midstep`), which is the only caller

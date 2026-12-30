@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
 from time import monotonic
-from typing import Any
+from typing import Any, NamedTuple
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -40,6 +40,7 @@ from atom.model_engine.kv_block import STATE_SLOT_CLASS, TOKEN_ITEMSIZE
 from atom.model_engine.kv_block_pool import KVBlockPool, make_block_pool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
+    PromptTail,
     checkpoint_copy_ops_per_batch,
 )
 from atom.model_engine.per_request_state import StateRebuild
@@ -154,6 +155,16 @@ class JointBoundaryDecision:
     @property
     def rebuilds_state(self) -> bool:
         return self.state_floor > 0
+
+
+class PromptEndHit(NamedTuple):
+    """An image at an earlier prompt's exact end that a waiting prompt continues
+    (`ATOM_STATE_CHECKPOINT_PROMPT_END`): the hash blocks in front of it, its own
+    hash, and the tokens it covers past those blocks."""
+
+    blocks: int
+    image_hash: int
+    tokens: int
 
 
 @dataclass
@@ -677,6 +688,26 @@ class BlockManager:
                     )
                     self.state_offload.superseded = superseded
                     self.paged_state_checkpoints.superseded = superseded
+        # `ATOM_STATE_CHECKPOINT_PROMPT_END`: prompts also leave an image at their
+        # exact end (`checkpoint_prompt_end`). Not beside an in-process state tier,
+        # which would be offered it, nor under PP, where a request's next forward
+        # is issued before this one's result files anything.
+        self.keeps_prompt_end = envs.ATOM_STATE_CHECKPOINT_PROMPT_END and (
+            self.paged_state_checkpoints is not None
+            and self.paged_state_checkpoints.enabled
+            and self.state_checkpoint_interval_tokens != 0
+            and not kv_offload_enabled
+            and getattr(config, "pipeline_parallel_size", 1) == 1
+        )
+        if envs.ATOM_STATE_CHECKPOINT_PROMPT_END and not self.keeps_prompt_end:
+            logger.warning(
+                "ATOM_STATE_CHECKPOINT_PROMPT_END is off: it needs PAGE state "
+                "checkpoints, no in-process state tier and no pipeline parallelism."
+            )
+        # Admissions that resumed at an earlier prompt's exact end, and the tokens
+        # past its last whole hash block they did not compute again.
+        self.prompt_end_resumes: int = 0
+        self.prompt_end_tokens: int = 0
         # The demand funnel: recorded at admission, cut for when a prefill
         # chunk is shortened to land on it, kept when the state pool files it.
         # Counted at all three because a gap between any two is a different
@@ -730,11 +761,12 @@ class BlockManager:
         stores = restores = ()
         if self.paged_state_checkpoints is not None:
             stores, restores = self.paged_state_checkpoints.take_checkpoint_ops()
+        tails = tuple(op.block_copy for op in restores if op.block_copy is not None)
         return StateMaintenanceOps(
             relocations=relocations,
             checkpoint_stores=stores,
             checkpoint_restores=restores,
-            block_copies=self.kv.take_block_copies(),
+            block_copies=self.kv.take_block_copies() + tails,
         )
 
     def state_checkpoint_fates(self) -> dict[str, int]:
@@ -1640,6 +1672,11 @@ class BlockManager:
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
+        seq.prompt_end_hit = end = self._prompt_end_hit(
+            seq, block_hashes, num_cached_blocks, compressed_hit
+        )
+        if end is not None:
+            num_cached_blocks = resumable = end.blocks
         # Instrumentation: the pre-gate hit, so EngineStats can separate reuse
         # the gates declined (compressed_hit - num_cached_blocks) from reuse
         # lost to compressed eviction (everything above compressed_hit).
@@ -1656,6 +1693,8 @@ class BlockManager:
         protected_hash = (
             block_hashes[num_cached_blocks - 1] if num_cached_blocks else None
         )
+        if end is not None:
+            protected_hash = end.image_hash
         # After `num_new_blocks`, not before: the demand's room check has to
         # account for what this very admission is about to take, or it reads a
         # pool it then drains itself.
@@ -1698,6 +1737,66 @@ class BlockManager:
         # by default; Qwen GDN opts in with `ATOM_GDN_STATE_MIDSTEP=1`.
         self._extend_hash_chain(seq, block_hashes)
         return num_cached_blocks
+
+    def _prompt_end_hit(
+        self, seq: Sequence, hashes: list[int], hit: int, compressed_hit: int
+    ) -> PromptEndHit | None:
+        """The furthest image at an earlier prompt's exact end that `seq` repeats
+        and goes past, if it is behind the first `hit` blocks at least. None where
+        the CPU tier serves `seq` further: its load starts on a chunk boundary."""
+        if not self.keeps_prompt_end or seq.replays_hit:
+            return None
+        if self.receives_state_whole(seq):
+            return None
+        store, hbs = self.paged_state_checkpoints.store, self.hash_block_size
+        if not store.tails or not self.paged_state_checkpoints.applies(seq):
+            return None
+        for blocks in range(compressed_hit, max(hit, 1) - 1, -1):
+            image_hash, tokens = store.prompt_end_behind(
+                hashes[blocks - 1], seq.token_ids, blocks * hbs, seq.num_tokens
+            )
+            if tokens:
+                if seq.offload_joint.kv_prefix_tokens > blocks * hbs + tokens:
+                    return None
+                return PromptEndHit(blocks, image_hash, tokens)
+        return None
+
+    def _prompt_end_at(self, seq: Sequence, blocks: int) -> PromptEndHit | None:
+        end = seq.prompt_end_hit
+        return end if end is not None and end.blocks == blocks else None
+
+    def hit_tokens(self, seq: Sequence, blocks: int) -> int:
+        """Where `seq` resumes on the hit of `blocks` hash blocks its last probe
+        answered: at their end, or past it at an earlier prompt's."""
+        end = self._prompt_end_at(seq, blocks)
+        return blocks * self.hash_block_size + (0 if end is None else end.tokens)
+
+    def checkpoint_prompt_end(self, seq: Sequence) -> None:
+        """Keep the state at `seq`'s exact prompt end, where its next turn goes on:
+        its last prefill forward has just run and left it in the slot. The anchor
+        (`_record_checkpoint_end`) stays on the grid for the CPU tier, whose chunks
+        are whole; HBM gives it up once the tier has it (`note_saved`).
+
+        The KV past the last whole hash block is in a block this request goes on
+        writing, behind the prompt. The image holds a share of that block, and a
+        resume copies it into a block of its own (`copy_tail_into`).
+        """
+        hbs, end = self.hash_block_size, seq.num_prompt_tokens
+        whole = end // hbs
+        if (
+            not self.keeps_prompt_end
+            or not whole
+            or end % hbs == 0  # nothing past the block, whose image the grid can hold
+            or seq.num_cached_tokens != end  # a preempted request ran past it
+        ):
+            return
+        parent = self.full_prompt_chain(seq)[whole - 1]
+        tokens = seq.token_ids[whole * hbs : end]
+        self.paged_state_checkpoints.checkpoint_prompt_end(
+            seq,
+            self.compute_hash(tokens, parent),
+            PromptTail(parent, tokens.tobytes(), seq.block_table[whole]),
+        )
 
     def joint_decision(
         self, seq: Sequence, probe: AdmissionProbe
@@ -2451,6 +2550,11 @@ class BlockManager:
             and num_cached_blocks < requested_blocks
         ):
             seq.replay_kv_load = False
+        end = self._prompt_end_at(seq, requested_blocks)
+        if end is not None and num_cached_blocks == requested_blocks:
+            hit_hash = end.image_hash
+        else:
+            end = None
         # Pin the restore before fresh blocks can evict its checkpoint.
         state_holds = True
         if seq.has_per_req_cache and self.paged_state_checkpoints is not None:
@@ -2474,6 +2578,13 @@ class BlockManager:
         fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
         self._extend_fresh(seq.block_table, fresh)
         seq.num_cached_tokens = num_cached_blocks * hbs
+        if end is not None and state_holds:
+            self.paged_state_checkpoints.store.copy_tail_into(
+                seq.state_slot, seq.block_table[num_cached_blocks]
+            )
+            seq.num_cached_tokens += end.tokens
+            self.prompt_end_resumes += 1
+            self.prompt_end_tokens += end.tokens
 
         # Per-request cache: claim this seq's slot indices from the
         # pre-allocated state tensor (e.g. GDN mamba_k_cache, the V4 compressor
@@ -3907,6 +4018,8 @@ class BlockManager:
             "state_rebuilt": self.state_rebuilt_boundaries,
             "state_gate_lost_boundary": self.state_gate_lost_boundary,
             "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
+            "prompt_end_resumes": self.prompt_end_resumes,
+            "prompt_end_tokens": self.prompt_end_tokens,
         } | self.state_checkpoint_fates()
 
     def pool_pressure(self) -> dict[str, int]:
@@ -4406,6 +4519,7 @@ class BlockManager:
         # would let a seq that never reaches that path keep a position nothing
         # re-validated against the current `state_caches`.
         seq.checkpoint_end_pos = 0
+        seq.prompt_end_hit = None
         seq.last_checkpoint_pos = 0
         seq.scheduled_checkpoint_pos = 0
         # An uncommitted checkpoint describes state in a slot that is about to

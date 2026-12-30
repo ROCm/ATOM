@@ -47,7 +47,7 @@ from atom.model_ops.attentions.token_layout.prefill import (
 )
 from atom.model_ops.attentions.token_layout.slots import slot_mapping
 from atom.model_ops.dcp_ops import dcp_prefill_slot_mapping
-from atom.utils import CpuGpuBuffer
+from atom.utils import CpuGpuBuffer, envs
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import AttentionMetaData, AttnState, Context
@@ -435,11 +435,13 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
 
     def copy_paged_blocks(self, copies: Sequence[tuple[int, int]]) -> None:
         """Copy whole paged blocks `(source, destination)` on the compute
-        stream, before the forward (a split pool demoting a private block into
-        its shared part). A backend whose pool can be split implements it."""
+        stream, before the forward: a split pool demoting a private block into
+        its shared part, or a request that goes on in the middle of another
+        one's block (`CheckpointRestoreOp.block_copy`)."""
         raise NotImplementedError(
-            f"{type(self).__name__} cannot copy paged blocks; "
-            "a share_ratio below 1 (umbp_pool connector) is not supported for this model"
+            f"{type(self).__name__} cannot copy paged blocks: neither a "
+            "share_ratio below 1 (umbp_pool connector) nor "
+            "ATOM_STATE_CHECKPOINT_PROMPT_END is supported for this model"
         )
 
     def execute_paged_state_copies(
@@ -536,6 +538,10 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         plan.write_descriptor(rows, self._checkpoint_slot_bases()[:1], destinations)
         rows[:, 1] = rows[:, 0]
         launch_copy_descriptor(staging.upload(0, plan.num_spans), plan)
+        if envs.ATOM_STATE_CHECKPOINT_PROMPT_END:
+            # The block copy of a resume at a prompt's end, on the padding block; a
+            # backend without one refuses here and not at the first resume.
+            self.copy_paged_blocks(((0, 0),))
 
     def get_kv_transfer_tensors(self) -> "KVTransferTensors | None":
         """Return RDMA transfer regions for PD disaggregation.

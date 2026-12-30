@@ -155,6 +155,13 @@ class SupersedePolicy:
         superseded = self._supersedes.pop(checkpoint_id, None)
         if superseded:
             self._release_superseded(superseded, checkpoint_id)
+        # At its prompt's exact end: the one at an earlier prompt's that its
+        # request resumed from serves nobody further along.
+        record = self.store.records[checkpoint_id]
+        if record.tail is not None:
+            earlier = self.store.lookup(record.predecessor)
+            if earlier >= 0 and self.store.records[earlier].tail is not None:
+                self._supersede_one(record.predecessor, earlier)
 
     def _release_superseded(
         self, superseded: tuple[dict[int, int], int], keep: int

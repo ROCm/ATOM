@@ -1708,7 +1708,7 @@ class Scheduler:
                     # fill or mistake an individually fitting request for idle.
                     prefillable = True
                     break
-                resume = cached_blocks * self.block_manager.hash_block_size
+                resume = self.block_manager.hit_tokens(seq, cached_blocks)
                 # Admission waits there only under the local coalescer (Phase 2);
                 # on DP>1 it admits the request, so the probe counts it.
                 if self._local_prefill_coalescing and self._waits_for_inflight_prefix(
@@ -1987,7 +1987,7 @@ class Scheduler:
                     break
                 # From where the forward will really start, as admission
                 # budgets it: a replayed hit starts below itself.
-                resume = cached_blocks * self.block_manager.hash_block_size
+                resume = self.block_manager.hit_tokens(seq, cached_blocks)
                 start = self.block_manager.replay_start(seq, resume, hit=True)
             k = min(self._new_prefill_tokens(seq, start, resume), token_cap - tokens)
             if k > 0:
@@ -3678,18 +3678,14 @@ class Scheduler:
             # From where the forward will really start: a replayed hit starts
             # below itself (`BlockManager.replay_start`), and its budget counts
             # the rows it recomputes.
-            resume = num_cached_blocks * self.block_manager.hash_block_size
+            resume = self.block_manager.hit_tokens(seq, num_cached_blocks)
             start = self.block_manager.replay_start(seq, resume, hit=True)
             num_new_tokens = self._new_prefill_tokens(seq, start, resume)
             if (
                 self._local_prefill_coalescing
                 and (not needs_remote_load or self._connector_flag("is_offload"))
                 and self._wait_for_inflight_prefix(
-                    seq,
-                    max(
-                        num_cached_blocks * self.block_manager.hash_block_size,
-                        seq.offload_joint.kv_prefix_tokens,
-                    ),
+                    seq, max(resume, seq.offload_joint.kv_prefix_tokens)
                 )
             ):
                 prefix_waiters.append(seq)
@@ -4693,11 +4689,12 @@ class Scheduler:
     ) -> AdmissionProbe:
         """The admission's HBM probe. The detach probe predates the connector's
         answer, which `can_allocate` reads for a replaying model (a replaying
-        hit resumes at the tier hit or extends to its KV-only reach) and records
+        hit resumes at the tier hit or extends to its KV-only reach) and for a
+        resume at a prompt's end (none where the tier goes further), and records
         on `seq`: probe again if that answer moved."""
         bm = self.block_manager
         if probe is None or (
-            bm.state_replay_tokens
+            (bm.state_replay_tokens or bm.keeps_prompt_end)
             and seq.has_per_req_cache
             and self._tier_hit(seq) != probed_tier_kv
         ):
@@ -4734,7 +4731,7 @@ class Scheduler:
         """
         if hit_blocks <= 0:
             return False
-        num_hbm_tokens = hit_blocks * self.block_manager.hash_block_size
+        num_hbm_tokens = self.block_manager.hit_tokens(seq, hit_blocks)
         return bool(self.kv_connector.can_detach_lookup(seq, num_hbm_tokens))
 
     @property
@@ -5177,12 +5174,19 @@ class Scheduler:
                 if seq.replays_hit
                 else max(seq.num_cached_tokens, seq.replay_until)
             )
+            compressed_tokens = seq.num_compressed_hit_blocks * hbs
+            if seq.prompt_end_hit is not None:
+                # What an earlier prompt's exact end covers past whole blocks is
+                # reuse HBM served too, though no block count has it.
+                wanted_tokens = max(wanted_tokens, cached_tokens)
+                compressed_tokens = max(compressed_tokens, wanted_tokens)
+                num_reusable_tokens = max(num_reusable_tokens, compressed_tokens)
             hbm_cached_tokens = min(cached_tokens, wanted_tokens)
             offload_tokens = cached_tokens - hbm_cached_tokens
             self.engine_stats.update_cache(
                 hbm_cached_tokens,
                 seq.num_tokens,
-                seq.num_compressed_hit_blocks * hbs,
+                compressed_tokens,
                 wanted_tokens,
                 num_reusable_tokens,
                 num_offload_tokens=offload_tokens,
@@ -6388,6 +6392,7 @@ class Scheduler:
                     self._partial_prefill_count += 1 if now_partial else -1
                     seq.is_partial_prefill = now_partial
                 if not now_partial:
+                    self.block_manager.checkpoint_prompt_end(seq)
                     self._note_prefill_complete(seq)
 
         prev_token_ids = fwd_output.token_ids

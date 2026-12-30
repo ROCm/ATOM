@@ -14,6 +14,7 @@ from time import monotonic
 
 from atom.kv_transfer.disaggregation.types import StateStoreOperationId
 from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
+from atom.model_engine.kv_block import TOKEN_ITEMSIZE
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_cache import KEEP_SETTLED, KEEP_SNAPSHOT
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_entry_bytes
@@ -233,6 +234,21 @@ class CheckpointRestoreOp:
     unit_ids: tuple[int, ...]
     total_bytes: int
     layout_id: str
+    # An image at a prompt's exact end: the block with the KV behind its last
+    # whole hash block, and the resuming request's own it is copied into.
+    block_copy: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class PromptTail:
+    """What an image at a prompt's exact end (`ATOM_STATE_CHECKPOINT_PROMPT_END`)
+    covers behind the last whole hash block."""
+
+    parent: int  # that block's hash: a lookup reaches the image through it
+    tokens: bytes  # as `Block.token_bytes`
+    # The storing request's block with their KV. The image holds one share of it;
+    # what the request goes on to write lies behind these tokens.
+    block_id: int
 
 
 @dataclass
@@ -248,6 +264,16 @@ class CheckpointRecord:
     # time this one is restored; see
     # `PagedStateCheckpointCoordinator.rerank_checkpoints`.
     predecessor: int = -1
+    # Set for an image at a prompt's exact end, whose `prefix_hash` is that of
+    # the tail's tokens chained from its parent.
+    tail: PromptTail | None = None
+    # The CPU tier holds the image as well (`PageUnitCheckpointStore.note_saved`).
+    saved: bool = False
+
+    @property
+    def boundary(self) -> int:
+        """The hash of the last whole block the image covers."""
+        return self.prefix_hash if self.tail is None else self.tail.parent
 
 
 @dataclass(frozen=True)
@@ -314,6 +340,9 @@ class PageUnitCheckpointStore:
         self._changes: deque[tuple[int, int | None]] = deque(maxlen=_CHANGE_LOG_LIMIT)
         self.records: dict[int, CheckpointRecord] = {}
         self._pending_by_hash: dict[int, int] = {}
+        # The images at prompt ends, by the hash of the last whole block each
+        # covers: their own hashes, one for each record not yet released.
+        self.tails: dict[int, list[int]] = {}
         # READY checkpoints, coldest first, each with the `monotonic()` time it
         # was last useful: stored, restored, or its storing request finished.
         # A demoted image (`demote`) sits at the front with time -inf.
@@ -437,7 +466,7 @@ class PageUnitCheckpointStore:
             return next(self._evictable(protected), -1)
         victim, victim_rank = -1, -1
         for checkpoint_id in self._evictable(protected):
-            rank = rank_of.get(self.records[checkpoint_id].prefix_hash)
+            rank = rank_of.get(self.records[checkpoint_id].boundary)
             if rank is None:
                 return checkpoint_id
             if rank > victim_rank:
@@ -466,7 +495,10 @@ class PageUnitCheckpointStore:
         protected = self.lookup(protected_hash) if protected_hash is not None else -1
         shortfall = count - self.pool.num_free
         for checkpoint_id in self._evictable(protected):
-            shortfall -= len(self.records[checkpoint_id].unit_ids)
+            record = self.records[checkpoint_id]
+            shortfall -= len(record.unit_ids)
+            if record.tail is not None:  # its block, once no request holds it
+                shortfall -= self.pool.block(record.tail.block_id).ref_count == 1
             if shortfall <= 0:
                 return True
         return False
@@ -542,7 +574,7 @@ class PageUnitCheckpointStore:
         victim = self._next_victim()
         if victim < 0:
             return -1
-        image = rank_of.get(self.records[victim].prefix_hash, -1)
+        image = rank_of.get(self.records[victim].boundary, -1)
         if image != block:
             return victim if (image < 0 or image > block >= 0) else -1
         return victim if self._lru[victim] < released else -1
@@ -583,7 +615,9 @@ class PageUnitCheckpointStore:
         self._lru[checkpoint_id] = float("-inf")
         return True
 
-    def begin_store(self, prefix_hash: int, src_slot: int) -> CheckpointStoreOp | None:
+    def begin_store(
+        self, prefix_hash: int, src_slot: int, tail: PromptTail | None = None
+    ) -> CheckpointStoreOp | None:
         if self.lookup(prefix_hash) >= 0 or prefix_hash in self._pending_by_hash:
             return None
         needed = self.units_per_checkpoint
@@ -615,7 +649,11 @@ class PageUnitCheckpointStore:
         record = CheckpointRecord(
             prefix_hash=prefix_hash,
             unit_ids=tuple(unit_ids),
+            tail=tail,
         )
+        if tail is not None:
+            self.pool.claim(tail.block_id)
+            self.tails.setdefault(tail.parent, []).append(prefix_hash)
         self.records[checkpoint_id] = record
         self._pending_by_hash[prefix_hash] = checkpoint_id
         self._inflight_stores.append(checkpoint_id)
@@ -649,6 +687,59 @@ class PageUnitCheckpointStore:
         )
         self._queued_restores.append((checkpoint_id, op))
         return op
+
+    def prompt_end_behind(
+        self, parent: int, token_ids, start: int, limit: int
+    ) -> tuple[int, int]:
+        """`(hash, tokens)` of the longest READY image at a prompt's end behind
+        the block hashed `parent` whose tail `token_ids` repeats from `start` on
+        and goes past before `limit`; (-1, 0) for none."""
+        found = -1, 0
+        for prefix_hash in self.tails.get(parent, ()):
+            checkpoint_id = self.lookup(prefix_hash)
+            if checkpoint_id < 0:
+                continue
+            tokens = self.records[checkpoint_id].tail.tokens
+            end = start + len(tokens) // TOKEN_ITEMSIZE
+            if (
+                start + found[1] < end < limit
+                and token_ids[start:end].tobytes() == tokens
+            ):
+                found = prefix_hash, end - start
+        return found
+
+    def copy_tail_into(self, dst_slot: int, block_id: int) -> None:
+        """Let the restore queued for `dst_slot`, of an image at a prompt's end,
+        bring the KV of its tail into `block_id`. The restore's pin keeps the
+        source block too."""
+        for i, (checkpoint_id, op) in enumerate(self._queued_restores):
+            if op.dst_slot == dst_slot:
+                source = self.records[checkpoint_id].tail.block_id
+                op = replace(op, block_copy=(source, block_id))
+                self._queued_restores[i] = checkpoint_id, op
+
+    def note_saved(self, prefix_hash: int) -> None:
+        """The CPU tier has stored `prefix_hash`'s image and the KV it covers."""
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id >= 0:
+            self.records[checkpoint_id].saved = True
+            self._drop_doubled(prefix_hash)
+
+    def _drop_doubled(self, boundary: int) -> None:
+        """Release `boundary`'s image once the CPU tier has it and HBM holds one at
+        the end of the same prompt. The next turn resumes from that one; should it
+        be evicted first, from the tier's. Not one that was restored already: other
+        prompts share the prefix up to there."""
+        checkpoint_id = self.lookup(boundary)
+        if checkpoint_id < 0:
+            return
+        record = self.records[checkpoint_id]
+        if (
+            record.saved
+            and not record.restores
+            and any(map(self.contains, self.tails.get(boundary, ())))
+        ):
+            self.unindex(boundary)
 
     def take_restore_ops(self) -> tuple[CheckpointRestoreOp, ...]:
         queued, self._queued_restores = self._queued_restores, []
@@ -779,6 +870,8 @@ class PageUnitCheckpointStore:
             self._queue_offload_store(checkpoint_id, record)
             if self.policy is not None:
                 self.policy.on_ready(checkpoint_id)
+            if record.tail is not None:
+                self._drop_doubled(record.tail.parent)
 
         restores, self._inflight_restores = self._inflight_restores, []
         for checkpoint_id in restores:
@@ -1156,6 +1249,12 @@ class PageUnitCheckpointStore:
         if self._pending_by_hash.get(record.prefix_hash) == checkpoint_id:
             del self._pending_by_hash[record.prefix_hash]
         self.pool.release_units(record.unit_ids, ("state-checkpoint", checkpoint_id))
+        if record.tail is not None:
+            behind = self.tails[record.tail.parent]
+            behind.remove(record.prefix_hash)
+            if not behind:
+                del self.tails[record.tail.parent]
+            self.pool.free(record.tail.block_id)
 
 
 class PagedStateCheckpointCoordinator:
@@ -1231,12 +1330,13 @@ class PagedStateCheckpointCoordinator:
         # one overwrite the earlier before either was stored. Re-reaching the
         # *same* hash still collapses, which is what the hash in the key is
         # for -- that is one boundary reached twice, not two boundaries.
-        # `(seq, hash, step, forwards)`: `CheckpointStoreOp.step`, and the
-        # `Sequence.num_forwards` at which the slot holds the boundary.
-        self._pending: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
+        # `(seq, hash, step, forwards, tail)`: `CheckpointStoreOp.step`, the
+        # `Sequence.num_forwards` at which the slot holds the boundary, and for a
+        # prompt's exact end its `PromptTail`.
+        self._pending: dict[tuple[int, int], tuple] = {}
         # Boundaries whose forward is in the batch being built, held back from
         # that batch's drain; see `checkpoint_when_scheduled`.
-        self._staged: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
+        self._staged: dict[tuple[int, int], tuple] = {}
         self._store_ops: list[CheckpointStoreOp] = []
         # External loads write temporary PAGE images before a runner gathers
         # them into an Active Slot. Owners include a transfer generation, so a
@@ -1435,8 +1535,17 @@ class PagedStateCheckpointCoordinator:
         """
         if self.applies(seq) and seq.state_slot >= 0:
             self._supersede(id(seq))
-            self._pending[(id(seq), h)] = (seq, h, step, seq.num_forwards)
+            self._pending[(id(seq), h)] = (seq, h, step, seq.num_forwards, None)
             self._note_queued(seq, h, boundary_blocks)
+
+    def checkpoint_prompt_end(self, seq: Sequence, h: int, tail: PromptTail) -> None:
+        """File the state at `seq`'s exact prompt end, which its last prefill
+        forward has just left in its slot, to be stored like a boundary
+        (`checkpoint`): the next batch copies the slot before any forward writes it.
+        """
+        if self.applies(seq) and seq.state_slot >= 0:
+            self._supersede(id(seq))
+            self._pending[(id(seq), h)] = (seq, h, -1, seq.num_forwards, tail)
 
     def _note_queued(self, seq: Sequence, h: int, boundary_blocks: int) -> None:
         policy = self.store.policy
@@ -1457,7 +1566,7 @@ class PagedStateCheckpointCoordinator:
         retire, the chunk after the boundary has been issued and written it.
         """
         if self.applies(seq) and seq.state_slot >= 0:
-            self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
+            self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1, None)
             self._note_queued(seq, h, boundary_blocks)
 
     def _supersede(self, seq_id: int) -> None:
@@ -1553,7 +1662,7 @@ class PagedStateCheckpointCoordinator:
         self,
     ) -> tuple[tuple[CheckpointStoreOp, ...], tuple[CheckpointRestoreOp, ...]]:
         pending, self._pending = self._pending, {}
-        for seq, h, step, forwards in pending.values():
+        for seq, h, step, forwards, tail in pending.values():
             # Safe to read now because `checkpoint` keeps at most one pending
             # boundary per seq: this slot holds the state as of that boundary
             # (of its verify `step`, for a decode one) and no other. See
@@ -1572,10 +1681,13 @@ class PagedStateCheckpointCoordinator:
             if build and not self._scratch.has_free():
                 self.checkpoints_dropped += 1
                 continue
-            op = self.store.begin_store(h, src_slot)
+            op = self.store.begin_store(h, src_slot, tail)
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
+            if tail is not None:  # for the store's policy, once it is READY
+                record = self.store.records[self.store.pending_id(h)]
+                record.predecessor = self._resumed_from.get(id(seq), -1)
             if self.store.policy is not None:
                 self.store.policy.on_store_begun(seq, h)
             if build:
@@ -1736,7 +1848,8 @@ class PagedStateCheckpointCoordinator:
     def filed_hashes(self) -> tuple[Container[int], ...]:
         """The hashes whose `unindex` does more than note the change."""
         filed = {h for f in (self._pending, self._staged) for _, h, *_ in f.values()}
-        return self.store.hash_to_checkpoint, self.store._pending_by_hash, filed
+        store = self.store
+        return store.hash_to_checkpoint, store._pending_by_hash, store.tails, filed
 
     def note_evicted(self, hashes: list[int]) -> None:
         """`unindex` of each of `hashes`, none of them in `filed_hashes`."""
@@ -1753,6 +1866,9 @@ class PagedStateCheckpointCoordinator:
                 del filed[key]
             stale += len(keys)
         removed = self.store.unindex(h)
+        # `h`'s block is gone, and a prompt's end behind it out of reach.
+        for tail_hash in tuple(self.store.tails.get(h, ())):
+            removed |= self.store.unindex(tail_hash)
         if stale or removed:
             self.checkpoints_orphaned += 1
 

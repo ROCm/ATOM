@@ -117,7 +117,7 @@ class _Tier(Adapter):
 
 
 class _Run:
-    def __init__(self, monkeypatch, seed, switches, turns):
+    def __init__(self, monkeypatch, seed, switches, turns, **config):
         self.rng = rng = random.Random(seed)
         self.clock = 1000.0
         self.gap = rng.choice((4, 12, 60, 300))  # ticks between two turns
@@ -140,15 +140,18 @@ class _Run:
             monkeypatch,
             adapter=self.tier,
             midstep=True,
-            state_checkpoint_interval_tokens=-1,
-            state_checkpoint_demand=True,
-            pool_entries={"state": SEATS + 2},
-            num_kvcache_blocks=BLOCKS,
-            max_num_seqs=SEATS,
-            max_num_batched_tokens=BUDGET,
-            max_model_len=1024,
-            enable_rapidserve=False,
-            parallel_config=SimpleNamespace(data_parallel_size=1),
+            **{
+                "state_checkpoint_interval_tokens": -1,
+                "state_checkpoint_demand": True,
+                "pool_entries": {"state": SEATS + 2},
+                "num_kvcache_blocks": BLOCKS,
+                "max_num_seqs": SEATS,
+                "max_num_batched_tokens": BUDGET,
+                "max_model_len": 1024,
+                "enable_rapidserve": False,
+                "parallel_config": SimpleNamespace(data_parallel_size=1),
+                **config,
+            },
         )
         self.engine.set_prefill_delayer(
             PrefillDelayer(

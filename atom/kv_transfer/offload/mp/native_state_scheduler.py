@@ -554,6 +554,8 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         if lease.source is not None:
             self._checkpoints.release_offload_store_source(lease.source)
             self._checkpoints.settle_offload_store(lease.source)
+            if succeeded:
+                self._checkpoints.store.note_saved(lease.source.prefix_hash)
         sid = str(operation.req_id)
         if succeeded:
             self._save_failures.pop(sid, None)

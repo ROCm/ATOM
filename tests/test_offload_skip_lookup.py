@@ -201,6 +201,7 @@ def _gate(monkeypatch, *, conn, state_offload=None, hit_blocks=10):
     s.block_manager = SimpleNamespace(
         state_offload=state_offload,
         hash_block_size=4,
+        hit_tokens=lambda seq, blocks: 4 * blocks,
         can_allocate=lambda seq, **kw: hit_blocks,
     )
     seq = SimpleNamespace(id=7, kv_transfer_params=None)
@@ -567,7 +568,11 @@ def test_admission_walks_the_prefix_once_when_the_detach_is_probed(monkeypatch):
     s.enable_mixed_prefill_decode = False
     s.max_num_batched_tokens = 64
     s._unreserved_prefill_limits = PrefillLimits(64)
-    s.block_manager = SimpleNamespace(hash_block_size=4, can_allocate=can_allocate)
+    s.block_manager = SimpleNamespace(
+        hash_block_size=4,
+        hit_tokens=lambda seq, blocks: 4 * blocks,
+        can_allocate=can_allocate,
+    )
     probe = s._probe_hbm_prefix(SimpleNamespace())
     assert (probe.num_cached_blocks, probe.block_hashes) == (2, [11, 12])
     assert walks == [False]
