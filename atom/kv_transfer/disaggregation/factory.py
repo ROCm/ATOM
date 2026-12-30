@@ -758,8 +758,10 @@ class KVConnectorFactory:
 
     @classmethod
     def nvfp4_page_connectors(cls) -> tuple[str, ...]:
-        """The registered backends that declare `moves_nvfp4_pages`, sorted."""
-        return cls._declaring(cls._moves_nvfp4_pages)
+        """The backends a configuration can name that declare `moves_nvfp4_pages`,
+        sorted."""
+        declaring = cls._declaring(cls._moves_nvfp4_pages)
+        return tuple(name for name in declaring if name not in cls._internal)
 
     @classmethod
     def topology_moves_own_dtype_draft(cls, config: Any) -> bool:
@@ -943,6 +945,9 @@ KVConnectorFactory.register(
     # Moves an MHA pool's extra PAGE regions structurally (`_moves_as_regions`);
     # models whose config narrows that path to validated layouts check this flag.
     restricts_mha_page_regions=True,
+    # An NVFP4 pool moves as regions, each KV and index page whole. A peer whose
+    # regions differ (another TP size, KV dtype) is refused (`_remote_regions`).
+    moves_nvfp4_pages=True,
     resolve_backend="atom.kv_transfer.disaggregation.moriio.settings:resolve_backend",
 )
 
@@ -954,6 +959,8 @@ KVConnectorFactory.register(
     scheduler_class="MoRIIOConnectorScheduler",
     internal_to="moriio",
     restricts_mha_page_regions=True,
+    # As `moriio`: every PAGE region moves whole, to a peer with the same regions.
+    moves_nvfp4_pages=True,
     validate_config=(
         "atom.kv_transfer.disaggregation.moriio.settings:validate_fabric_config"
     ),
