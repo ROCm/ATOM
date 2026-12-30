@@ -3048,7 +3048,7 @@ class Scheduler:
         early only where the limit is below `max_model_len`."""
         room = max(1, self._position_limit - self._step_reach - seq.num_prompt_tokens)
         if seq.max_tokens > room:
-            logger.info(
+            logger.debug(
                 "Request %s: max_tokens %d -> %d, to keep its last steps within "
                 "%d positions (max_model_len=%d)",
                 seq.id,

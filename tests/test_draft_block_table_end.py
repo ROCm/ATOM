@@ -179,7 +179,7 @@ def test_a_request_that_leaves_a_steps_reach_is_not_shortened(
     monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
     sched = make(Scheduler, k, block_arch, LIMIT)
     seq = request(LIMIT - max(reach, 0) - 9, 9, k)
-    with caplog.at_level(logging.INFO, logger="atom"):
+    with caplog.at_level(logging.DEBUG, logger="atom"):
         serve(sched, seq, k, lambda i: k + 1)
     assert seq.num_completion_tokens == 9
     assert "max_tokens" not in caplog.text
