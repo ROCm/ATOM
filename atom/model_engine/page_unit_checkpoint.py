@@ -1813,12 +1813,10 @@ class PagedStateCheckpointCoordinator:
         )
 
     def unindex_many(self, hashes: list[int]) -> None:
-        """`unindex` of each of `hashes`, in order."""
-        if self.names_no_image:
-            self.store._note_changes(hashes)
-            return
-        for h in hashes:
-            self.unindex(h)
+        """`unindex` of each of `hashes`, in order, while `names_no_image`:
+        there is no image to give up, only the change log to tell."""
+        assert self.names_no_image, "an image is held: unindex hash by hash"
+        self.store._note_changes(hashes)
 
     def clear_index(self) -> None:
         """Drop everything, for `/reset_prefix_cache`-style admin calls.

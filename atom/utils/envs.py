@@ -392,7 +392,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # An admission takes its fresh KV blocks from the pool in one call, not
     # one by one (`KVBlockPool.take_fresh`), and reports what they held as
     # evicted in one: the same blocks, evictions and events for less of the
-    # scheduler thread. Off by default.
+    # scheduler thread. Off by default while this second path through the
+    # allocator is new; it is meant to become the default.
     "ATOM_KV_BLOCK_RUNS": lambda: _flag_env("ATOM_KV_BLOCK_RUNS", "0"),
     # Queue-aware eviction (off by default): a free cached KV block or a PAGE
     # state checkpoint whose hash is in a waiting request's prompt chain is spent only

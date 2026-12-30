@@ -40,7 +40,8 @@ class KVBlockPool(ABC):
     A block is free or held. A held block has `ref_count` holders. A free block
     may still carry content reachable by its hash until the pool hands it out
     again, so `allocate` — not `free` — is the eviction event, and `on_evict`
-    fires there.
+    fires there. `take_fresh` evicts too, but returns the hashes to its caller
+    instead of calling `on_evict`.
 
     Implementations expose these attributes:
 

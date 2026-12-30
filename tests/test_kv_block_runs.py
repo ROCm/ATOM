@@ -25,6 +25,7 @@ from test_block_pool import published
 from test_muse_swa_window import make_bm as make_window_manager
 from test_umbp_l1_pool import FakeL1, _Spy, make_pool, toks
 
+from atom.distributed.kv_events import BlockRemoved
 from atom.kv_transfer.pool.umbp import pool as umbp_pool
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine import block_pool as block_pool_module
@@ -377,6 +378,63 @@ def test_an_image_that_is_not_ready_goes_with_its_hash(monkeypatch, filed):
     assert twins.do(admit, twins.new(range(1000, 1000 + 32 * BLOCK))) == 0
     fates = twins.managers[1].state_checkpoint_fates()
     assert fates["checkpoints_orphaned"] == 1
+
+
+@pytest.mark.parametrize("image", ["waiting to be stored", "ready"])
+def test_a_run_of_evictions_is_refused_while_an_image_is_held(monkeypatch, image):
+    """An eviction gives up the image filed under its hash. A run does not look
+    for one, so it must not be told to the store while there is any."""
+    bm = _manager(monkeypatch, "page checkpoints", 40, runs=True)
+    images = bm.paged_state_checkpoints
+    changes = images.store.generation
+    images.unindex_many([11, 12, 13])
+    assert images.store.changed_since(changes) == {11, 12, 13}
+    assert images.store.changed_since(changes + 1) == {12, 13}
+
+    seq = Sequence(list(range(8 * BLOCK + 1)), BLOCK, has_per_req_cache=True)
+    admit(bm, seq)
+    prefill(bm, seq)
+    if image == "ready":
+        _run_batch(bm)
+    assert images.store.hash_to_checkpoint or image != "ready"
+    changes = images.store.generation
+    with pytest.raises(AssertionError):
+        images.unindex_many([14])
+    assert images.store.generation == changes
+
+
+def _evictions_of_two_admissions(bm, stateful):
+    """The one event of what two admissions in a row evict from a full pool."""
+    size = bm.kv.num_usable_blocks
+    old, first, second = (
+        Sequence(
+            list(range(start, start + blocks * BLOCK)),
+            BLOCK,
+            has_per_req_cache=stateful,
+        )
+        for start, blocks in ((0, size), (1000, 6), (2000, 7))
+    )
+    for op in (admit, receive, finish):
+        op(bm, old)
+    bm.take_events()
+    assert admit(bm, first) == admit(bm, second) == 0
+    (event,) = bm.take_events()
+    assert type(event) is BlockRemoved
+    return event.block_hashes
+
+
+@pytest.mark.parametrize("shape", RUNS)
+def test_the_evictions_of_two_admissions_are_one_event(monkeypatch, shape):
+    """What a run evicts joins the event of the evictions right before it, as
+    block by block."""
+    off, on = (
+        _evictions_of_two_admissions(
+            _manager(monkeypatch, shape, 40, runs=runs, client=_Spy(FakeL1(), [])),
+            stateful="checkpoints" in shape,
+        )
+        for runs in (False, True)
+    )
+    assert off == on and len(set(on)) == 13
 
 
 @pytest.mark.parametrize("shape", ["own", "page checkpoints", "umbp"])

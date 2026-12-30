@@ -840,23 +840,20 @@ class BlockManager:
         self.total_evicted_blocks += 1
         self._note_index_change(h)
         if self._event_log is not None:
-            self._log_evicted([h])
+            # Evictions in a row report as one event: a load evicts a block for
+            # each it brings in, a thousand at a time.
+            last = self._event_log[-1] if self._event_log else None
+            if (
+                type(last) is BlockRemoved
+                and last.medium == MEDIUM_GPU
+                and last.group_idx is None
+            ):
+                last.block_hashes.append(h)
+            else:
+                self._event_log.append(_make_block_removed([h]))
         self._state_checkpoint_cache.unindex(h)
         if self.swa_checkpoints is not None:
             self.swa_checkpoints.unindex(h)
-
-    def _log_evicted(self, hashes: list[int]) -> None:
-        # Evictions in a row report as one event: a load evicts a block for
-        # each it brings in, a thousand at a time.
-        last = self._event_log[-1] if self._event_log else None
-        if (
-            type(last) is BlockRemoved
-            and last.medium == MEDIUM_GPU
-            and last.group_idx is None
-        ):
-            last.block_hashes.extend(hashes)
-        else:
-            self._event_log.append(_make_block_removed(hashes))
 
     def _take_fresh_run(self, block_table, count: int) -> bool:
         """`ATOM_KV_BLOCK_RUNS`: append to `block_table`, in one call to the
@@ -874,13 +871,16 @@ class BlockManager:
         blocks, evicted = run
         block_table.extend(blocks)
         if evicted:
-            # `_record_evicted` of each, in order.
-            self.total_evicted_blocks += len(evicted)
-            self._index_changes += len(evicted)
-            self._recent_index_changes.extend(evicted)
+            # `_record_evicted` of each, in order: the first by itself, which
+            # leaves the event the rest go into.
+            self._record_evicted(evicted[0])
+            rest = evicted[1:]
+            self.total_evicted_blocks += len(rest)
+            self._index_changes += len(rest)
+            self._recent_index_changes.extend(rest)
             if self._event_log is not None:
-                self._log_evicted(evicted)
-            self._state_checkpoint_cache.unindex_many(evicted)
+                self._event_log[-1].block_hashes.extend(rest)
+            self._state_checkpoint_cache.unindex_many(rest)
         return True
 
     def _fresh_block(self) -> int:
