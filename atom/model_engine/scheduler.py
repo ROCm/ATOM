@@ -1450,6 +1450,8 @@ class Scheduler:
         # requests added since the previous schedule, the delayer's to weigh
         self._arrived_requests = 0
         self._local_prefill_coalescing = False
+        # ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS: see `_over_context_cap`.
+        self._prefill_context_cap = envs.ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
@@ -2226,6 +2228,26 @@ class Scheduler:
             return True
         conn = self.kv_connector
         return conn is not None and conn.remote_prefill_pending(seq)
+
+    def _over_context_cap(
+        self,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        end: int,
+    ) -> bool:
+        """Whether a request whose chunk would end at `end` tokens takes this
+        prefill step's contexts, each padded to whole hash blocks, past
+        ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS. Never for a step's first request,
+        so none starves: one left out heads the queue of the next step."""
+        if not self._prefill_context_cap or not scheduled_seqs:
+            return False
+        block = self.block_manager.hash_block_size
+        ends = [
+            seq.num_cached_tokens + chunk
+            for seq, chunk in zip(scheduled_seqs.values(), num_scheduled_tokens)
+        ]
+        padded = sum(-(-tokens // block) * block for tokens in (*ends, end))
+        return padded > self._prefill_context_cap
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads whose tier lookup is in flight Phase 2 walks past; the
@@ -3344,7 +3366,7 @@ class Scheduler:
         # in arrival order.
         heads_left = self.prefill_order.phase2_heads
         prefix_waiters: deque[Sequence] = deque()
-        # Those the prefill order leaves for a later step.
+        # Those the prefill order or the context cap leaves for a later step.
         order_waiters: deque[Sequence] = deque()
         prefix_bypass_left = self._prefix_bypass_limit()
         # Early-loading requests held in `prefix_waiters` (they keep their place
@@ -3557,6 +3579,13 @@ class Scheduler:
                     self._prefill_room(num_batched_tokens, start, prefill_budget),
                     self.prefill_order.admission_room(self, seq, num_batched_tokens),
                 )
+                if self._over_context_cap(
+                    scheduled_seqs,
+                    num_scheduled_tokens,
+                    start + min(num_new_tokens, budget_remaining),
+                ):
+                    order_waiters.append(seq)
+                    continue
                 chunk = self._prefill_chunk_for_budget(
                     num_new_tokens,
                     budget_remaining,
@@ -3672,6 +3701,17 @@ class Scheduler:
                 self._prefill_room(num_batched_tokens, start, prefill_budget),
                 self.prefill_order.admission_room(self, seq, num_batched_tokens),
             )
+            # One that parks for a load computes nothing in this step. The answer
+            # above says so of every tier hit, also of one HBM serves as far.
+            if not (
+                needs_remote_load and self.kv_connector.loadable_tier_hit(seq, resume)
+            ) and self._over_context_cap(
+                scheduled_seqs,
+                num_scheduled_tokens,
+                start + min(num_new_tokens, budget_remaining),
+            ):
+                order_waiters.append(seq)
+                continue
             # `start` comes from the hit `can_allocate` offered, before
             # `allocate` may disown the boundary. The worker fits
             # `batch.num_cached_tokens`, which `_resume_prefill` sets from the

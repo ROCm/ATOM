@@ -316,6 +316,29 @@ class TestPartialReserve:
         assert short in sched.waiting
 
 
+@pytest.mark.parametrize("cap", [0, 700])
+def test_context_cap_leaves_the_request_that_does_not_fit(
+    monkeypatch, seq_factory, cap
+):
+    """ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS: 300 + 300 tokens fit 700, 300 more do
+    not, 40 behind them do; what was left out heads the queue and, first in the
+    next step, is taken however long it is."""
+    monkeypatch.setenv("ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS", str(cap))
+    sched = _sched(4096)
+    a, b, c, small = (
+        seq_factory(list(range(1000 * i, 1000 * i + n)))
+        for i, n in enumerate((300, 300, 300, 40))
+    )
+    _add(sched, (a, b, c, small))
+    _, scheduled = sched.schedule()
+    taken = [a, b, small] if cap else [a, b, c, small]
+    assert list(scheduled.values()) == taken
+    assert list(sched.waiting) == ([c] if cap else [])
+    if cap:
+        sched._prefill_context_cap = 100
+        assert list(sched.schedule()[1].values()) == [c]
+
+
 def _partial_running(sched, seq_factory, *lens):
     """A 900-token prefill mid-way, then waiting prompts of `lens` tokens."""
     long_seq = seq_factory(list(range(900)))

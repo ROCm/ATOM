@@ -506,6 +506,26 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         spec = self._load_specs.get(str(seq.id))
         return int(spec.lmcache_cached_tokens) if spec is not None else 0
 
+    def loadable_tier_hit(self, seq, hbm_tokens: int) -> int:
+        """`KVConnectorSchedulerBase.loadable_tier_hit`, by the rule the load
+        itself is decided with (`_decide_load_after_alloc`)."""
+        answered = getattr(self._lookup_client, "answered_hit", None)
+        if not self._do_load or not callable(answered):
+            return 0
+        sid = str(seq.id)
+        held = self._lookup_results.get(sid)
+        if held is None:
+            hit = answered(sid)
+        else:
+            hit = held[1] if held[0] is seq else 0
+        if not hit:
+            return 0
+        hit = self._loadable_hit(int(hit), seq.num_prompt_tokens)
+        loads = tier_load_tokens(
+            int(hbm_tokens), hit, int(self.chunk_size), int(self._min_load_tokens)
+        )
+        return hit if loads else 0
+
     def lookup_ready(self, seq) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip.
 
