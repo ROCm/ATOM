@@ -605,7 +605,10 @@ docstring shows how to run them for another checkpoint.
 - **Retries**: Up to 5 attempts with exponential backoff and jitter (`--retry-max-retries`, `--retry-initial-backoff-ms`)
 - **Circuit breakers**: Per-worker failure/success thresholds (`--cb-failure-threshold`, `--cb-timeout-duration-secs`).
   A request whose KV did not reach an ATOM decode counts neither way for the
-  decode, whose answer says so (`x-atom-pd-kv-lost`), and is retried
+  decode, whose answer says so: the header `x-atom-pd-kv-lost`, or
+  `"kv_lost": true` in the error of a stream that has begun. The first is retried
+  like any 503; the client of such a stream gets the error and sends the request
+  again
 - **Rate limiting**: Token bucket via `--max-concurrent-requests`, optional queue (`--queue-size`, `--queue-timeout-secs`)
 - **Health checks**: Configurable interval, timeout, and failure thresholds (`--health-check-interval-secs`)
 
