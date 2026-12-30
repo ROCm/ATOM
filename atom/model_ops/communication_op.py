@@ -20,6 +20,8 @@ custom op itself still no-ops back to a plain reduce when TBO is inactive or
 
 import torch
 
+from atom.model_ops import ext_kernels
+
 
 def _tbo_aware_tp_reduce(tp_size: int) -> bool:
     """True iff a pure-TP all_reduce should route through the TBO-aware custom op.
@@ -57,12 +59,12 @@ def tensor_model_parallel_all_reduce(x: torch.Tensor) -> torch.Tensor:
     resolves wrong / circularly. Importing at call time (same pattern as
     module_dispatch_ops.tbo_all_reduce) sidesteps that.
     """
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     if _tbo_aware_tp_reduce(get_tp_group().world_size):
         _register_tbo_ops()
         return torch.ops.aiter.tbo_all_reduce(x)
-    from aiter.dist.communication_op import tensor_model_parallel_all_reduce as ar
+    ar = ext_kernels.aiter("dist.communication_op").tensor_model_parallel_all_reduce
 
     return ar(x)
 
@@ -79,16 +81,16 @@ def tensor_model_parallel_fused_allreduce_rmsnorm(
     ``tensor_model_parallel_all_reduce``: on the pure-TP+TBO path through the
     TBO-aware op, which on a split step hands the all_reduce to the comm stream
     and runs the norm after it, and runs the fused kernel otherwise."""
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     if _tbo_aware_tp_reduce(get_tp_group().world_size):
         _register_tbo_ops()
         return torch.ops.aiter.tbo_fused_allreduce_rmsnorm(
             x, residual, weight, eps, gemma_norm
         )
-    from aiter.dist.communication_op import (
-        tensor_model_parallel_fused_allreduce_rmsnorm as fused,
-    )
+    fused = ext_kernels.aiter(
+        "dist.communication_op"
+    ).tensor_model_parallel_fused_allreduce_rmsnorm
 
     return fused(x, residual, weight, eps, gemma_norm=gemma_norm)
 
@@ -115,7 +117,7 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     Routed like ``tensor_model_parallel_fused_allreduce_rmsnorm`` for the FP8
     quants a split step runs unfused, ``"per_token"`` and ``"per_group"`` with
     no ``quant_dtype``; anything else keeps the fused kernel."""
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     if (
         quant_dtype is None
@@ -139,9 +141,9 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
         if emit_bf16:
             return out, residual_out, scale, bf16
         return out, residual_out, scale
-    from aiter.dist.communication_op import (
-        tensor_model_parallel_fused_allreduce_rmsnorm_quant as fused,
-    )
+    fused = ext_kernels.aiter(
+        "dist.communication_op"
+    ).tensor_model_parallel_fused_allreduce_rmsnorm_quant
 
     dtype_kw = {} if quant_dtype is None else {"quant_dtype": quant_dtype}
     return fused(
@@ -169,12 +171,12 @@ def tensor_model_parallel_all_reduce_add(
     the input fits and otherwise adds, then all-reduces. The TBO path stays
     here, so it gets that materialized sum.
     """
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     if _tbo_aware_tp_reduce(get_tp_group().world_size):
         return tensor_model_parallel_all_reduce(x + y)
-    from aiter.dist.communication_op import (
-        tensor_model_parallel_all_reduce_add as aiter_all_reduce_add,
-    )
+    aiter_all_reduce_add = ext_kernels.aiter(
+        "dist.communication_op"
+    ).tensor_model_parallel_all_reduce_add
 
     return aiter_all_reduce_add(x, y)

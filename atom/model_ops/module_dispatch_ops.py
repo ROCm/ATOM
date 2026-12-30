@@ -34,6 +34,7 @@ and, taking no `layer_name`, the TBO-aware TP collectives that
 import torch
 
 from atom.config import get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import (
@@ -390,7 +391,9 @@ def _tbo_tp_all_reduce(x: torch.Tensor) -> torch.Tensor:
 def tbo_all_reduce(x: torch.Tensor) -> torch.Tensor:
     if _tbo_overlaps():
         return _tbo_tp_all_reduce(x)
-    from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+    tensor_model_parallel_all_reduce = ext_kernels.aiter(
+        "dist.communication_op"
+    ).tensor_model_parallel_all_reduce
 
     return tensor_model_parallel_all_reduce(x)
 
@@ -423,9 +426,9 @@ def tbo_fused_allreduce_rmsnorm(
         from atom.model_ops.layernorm import add_rms_norm
 
         return add_rms_norm(_tbo_tp_all_reduce(x), residual, weight, eps, gemma_norm)
-    from aiter.dist.communication_op import (
-        tensor_model_parallel_fused_allreduce_rmsnorm,
-    )
+    tensor_model_parallel_fused_allreduce_rmsnorm = ext_kernels.aiter(
+        "dist.communication_op"
+    ).tensor_model_parallel_fused_allreduce_rmsnorm
 
     return tensor_model_parallel_fused_allreduce_rmsnorm(
         x, residual, weight, eps, gemma_norm=gemma_norm
@@ -497,9 +500,9 @@ def tbo_fused_allreduce_rmsnorm_quant(
                 gemma_norm=gemma_norm,
             )
     else:
-        from aiter.dist.communication_op import (
-            tensor_model_parallel_fused_allreduce_rmsnorm_quant,
-        )
+        tensor_model_parallel_fused_allreduce_rmsnorm_quant = ext_kernels.aiter(
+            "dist.communication_op"
+        ).tensor_model_parallel_fused_allreduce_rmsnorm_quant
 
         outs = tensor_model_parallel_fused_allreduce_rmsnorm_quant(
             x,

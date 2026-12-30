@@ -908,6 +908,9 @@ class _Arrivals:
     def before_schedule(self):
         pass
 
+    def on_scheduled(self, batch):
+        pass
+
     def on_forward_done(self, seconds):
         pass
 

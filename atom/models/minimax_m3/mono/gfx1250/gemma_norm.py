@@ -17,6 +17,7 @@ import contextlib
 
 import torch
 
+from atom.model_ops import ext_kernels
 from atom.utils.custom_register import direct_register_custom_op
 
 #: The hidden size whose norms the kernels follow: the order of the square sum depends on it.
@@ -50,7 +51,9 @@ def fp4_rows_for(hidden_states: torch.Tensor):
     if held is None or held[0].data_ptr() != hidden_states.data_ptr():
         yield
         return
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import moe_quantized_input
+    moe_quantized_input = ext_kernels.aiter(
+        "ops.flydsl.grouped_moe_gfx1250"
+    ).moe_quantized_input
 
     with moe_quantized_input(hidden_states, held[1], held[2]) as rows:
         yield
@@ -91,7 +94,8 @@ def _launch(x, residual, weight, eps, q, qs, res_out, normed=None, fp4=None) -> 
         )
 
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
 
     optional = (normed, *(fp4 or (None, None)))
     outputs = (res_out, q, qs, *(q if t is None else t for t in optional))
@@ -133,7 +137,8 @@ def _launch_with_tail(tail, residual, weight, eps, q, qs, res_out) -> bool:
         run = _TAIL_RUNS[key] = make_gather_norm(max_rows=MAX_ROWS, scale=tail.scale)
 
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
 
     tail.run_gemm2()
     tail.run_before()
@@ -184,7 +189,9 @@ def minimax_m3_norm_mxfp8(
 
     ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM: ``hidden_states`` may be a MoE output whose gather-reduce was left to
     this launch."""
-    from aiter.ops.flydsl.moe_deferred_tail import take_deferred_moe_tail
+    take_deferred_moe_tail = ext_kernels.aiter(
+        "ops.flydsl.moe_deferred_tail"
+    ).take_deferred_moe_tail
 
     x, res = _rows(hidden_states), _rows(residual)
     outs = _outputs(hidden_states)

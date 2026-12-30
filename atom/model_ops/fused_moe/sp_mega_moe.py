@@ -18,6 +18,7 @@ import math
 import torch
 
 from atom.distributed.group_agreement import group_max
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 from atom.utils.tbo import ubatching
 
@@ -608,7 +609,9 @@ def initialize_sp_mega_moe(model, config):
     layers = _model_layers(model)
     if not layers:
         raise _refuse("the model has no MoE layers", mode)
-    from aiter.dist.parallel_state import get_pcp_group, get_tp_group
+    from aiter.dist.parallel_state import get_pcp_group
+
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     group = get_tp_group() if tp else get_pcp_group()
     # TP: each layer's MXFP8 shared expert, from the MoE block owning both.

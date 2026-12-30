@@ -10,6 +10,7 @@ from torch.profiler import record_function
 
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.distributed.pcp_utils import pcp_is_enabled
+from atom.model_ops import ext_kernels
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
@@ -87,6 +88,9 @@ class DSparkProposer(Drafter):
     block_greedy: DraftGraph | None = None
     # The block builds its own attention metadata (`_build_paged_block_metadata`).
     reads_dense_decode_metadata = False
+    # A prefill's rows are written to the draft's K/V without attention
+    # (`compute_draft_kv`), and the block behind it runs as a decode.
+    reads_dense_prefill_metadata = False
     # Where the block pass waits for a step's context write itself
     # (`_arm_context_gate`), or None.
     context_gate: "StreamGate | None" = None
@@ -257,7 +261,9 @@ class DSparkProposer(Drafter):
         weight = getattr(getattr(self.model, "fc", None), "weight", None)
         if getattr(weight, "dtype", None) != torch.bfloat16:
             return
-        from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+        get_GEMM_A16W16_tuned_config = ext_kernels.aiter(
+            "tuned_gemm"
+        ).get_GEMM_A16W16_tuned_config
 
         n, k = weight.shape
         dtype = str(weight.dtype)

@@ -17,6 +17,7 @@ from aiter.ops.triton.gluon.pa_decode_gluon import (
 from torch import nn
 
 from atom.config import get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.utils import envs, mark_spliting_op
 from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import eager_region, region_output
@@ -504,9 +505,9 @@ def _flydsl_prepare_explicit_plan(
     Plans are window-free: the gate rejects sliding windows.
     """
     if m31:
-        from aiter.ops.flydsl.pa_decode_m31 import (
-            plan_pa_decode_m31 as plan_pa_decode,
-        )
+        plan_pa_decode = ext_kernels.aiter(
+            "ops.flydsl.pa_decode_m31"
+        ).plan_pa_decode_m31
     else:
         from aiter.ops.flydsl.pa_decode import plan_pa_decode
 

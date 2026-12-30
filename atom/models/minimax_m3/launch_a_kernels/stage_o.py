@@ -6,6 +6,8 @@
 k5 call after the sparse PA, which stays production's. Same bits; it runs k5's own inbox / counter
 protocol, so it interleaves with production's k5 calls. Up to 32 rows."""
 
+from atom.model_ops import ext_kernels
+
 DEFERS_PA = (
     False  # production's PA runs in the attention op; the launch starts at o_proj
 )
@@ -14,10 +16,10 @@ MAX_ROWS = 32
 
 def available() -> bool:
     try:
-        from aiter.ops.flydsl.oproj_ar import flydsl_oproj_ar  # noqa: F401
+        oproj_ar = ext_kernels.aiter("ops.flydsl.oproj_ar")
     except ImportError:
         return False
-    return True
+    return hasattr(oproj_ar, "flydsl_oproj_ar")
 
 
 def hosts(traits) -> bool:
@@ -29,7 +31,7 @@ def rows_ok(m: int) -> bool:
 
 
 def run(call):
-    from aiter.ops.flydsl.oproj_ar import flydsl_oproj_ar
+    flydsl_oproj_ar = ext_kernels.aiter("ops.flydsl.oproj_ar").flydsl_oproj_ar
 
     from atom.models.minimax_m3.launch_a import k5_maxit
 

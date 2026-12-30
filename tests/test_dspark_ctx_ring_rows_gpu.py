@@ -26,11 +26,12 @@ if get_gfx_runtime() != "gfx1250":
 
 from aiter import QuantType, dtypes
 from aiter.rotary_embedding import get_rope
-from aiter.tuned_gemm import gemm_a16w16_rows_of
 from torch import nn
 
 from atom.config import QuantizationConfig
+from atom.extensions import load_extensions
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_ops import ext_kernels
 from atom.model_ops import linear as linear_mod
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
@@ -44,6 +45,9 @@ from atom.spec_decode import draft_window_state as dws
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS
 from atom.spec_decode.draft_window import DraftWindow
 from atom.utils import CpuGpuBuffer
+
+load_extensions()  # ATOM_EXTENSIONS names the extension, if one provides the GEMM
+gemm_a16w16_rows_of = ext_kernels.aiter("tuned_gemm").gemm_a16w16_rows_of
 
 pytestmark = pytest.mark.arch("gfx1250")
 

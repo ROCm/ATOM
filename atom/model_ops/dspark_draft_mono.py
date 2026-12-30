@@ -75,7 +75,7 @@ def _k5_info():
     if _info is not None:
         return _info or None
     _info = False
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     group = get_tp_group()
     ca = getattr(group.device_communicator, "ca_comm", None)
@@ -213,12 +213,15 @@ def pre_attend_launch(attn, x, x_scale, positions, md, cache):
         return None
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels import pa_decode_kernel as pk
-    from aiter.ops.flydsl.kernels.tensor_shim import (
-        _run_compiled,
-        current_stream_arg,
-        ptr_arg,
-        torch_to_fx_dtype,
-    )
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
+    current_stream_arg = ext_kernels.aiter(
+        "ops.flydsl.kernels.tensor_shim"
+    ).current_stream_arg
+    ptr_arg = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim").ptr_arg
+    torch_to_fx_dtype = ext_kernels.aiter(
+        "ops.flydsl.kernels.tensor_shim"
+    ).torch_to_fx_dtype
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
     from atom.model_ops.base_attention import (
@@ -321,11 +324,12 @@ def pre_attend_launch(attn, x, x_scale, positions, md, cache):
 def pre_launch(attn, x, x_scale, positions, slots, cache):
     """q bf16 [rows, 16, 128] (normed, roped); the block's K / V rows written into ``cache``. None: production."""
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import (
-        _run_compiled,
-        current_stream_arg,
-        ptr_arg,
-    )
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
+    current_stream_arg = ext_kernels.aiter(
+        "ops.flydsl.kernels.tensor_shim"
+    ).current_stream_arg
+    ptr_arg = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim").ptr_arg
 
     k = _kernel("pre")
 
@@ -371,11 +375,12 @@ def post_launch(attn_out, o_proj, mlp, residual, post_norm, next_norm, fp8_out: 
     (out, out_scale | None, residual_out), or None (the caller runs production)."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import (
-        _run_compiled,
-        current_stream_arg,
-        ptr_arg,
-    )
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
+    current_stream_arg = ext_kernels.aiter(
+        "ops.flydsl.kernels.tensor_shim"
+    ).current_stream_arg
+    ptr_arg = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim").ptr_arg
 
     k = _kernel("post")
 
@@ -659,11 +664,12 @@ def pa_usable(window: int, rows: int, bt16_rows, ctx_rows) -> bool:
 def pa_launch(q, cache, bt16_rows, ctx_rows, sm_scale):
     """[context | block] attention of one request's block rows: bf16 [rows, 16, 128], or None (production)."""
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import (
-        _run_compiled,
-        current_stream_arg,
-        ptr_arg,
-    )
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
+    current_stream_arg = ext_kernels.aiter(
+        "ops.flydsl.kernels.tensor_shim"
+    ).current_stream_arg
+    ptr_arg = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim").ptr_arg
 
     k = _kernel("pa")
 
@@ -693,11 +699,12 @@ def mlp_launch(x, x_scale, mlp, residual, next_norm, fp8_out: bool):
     residual_out), or None (production)."""
     import flydsl.compiler as flyc
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import (
-        _run_compiled,
-        current_stream_arg,
-        ptr_arg,
-    )
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
+    current_stream_arg = ext_kernels.aiter(
+        "ops.flydsl.kernels.tensor_shim"
+    ).current_stream_arg
+    ptr_arg = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim").ptr_arg
 
     k = _kernel("post")
 

@@ -35,6 +35,7 @@ from atom.model_engine.engine_utility import (
     ask_what_runners_cannot_take,
 )
 from atom.model_engine.first_tokens import HeldFirstTokens, held_first_tokens
+from atom.model_engine.late_plan import late_plan_hook
 from atom.model_engine.prefill_backlog import prefill_backlog
 from atom.model_engine.prefix_hash import attach_shipped_chains
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
@@ -158,8 +159,9 @@ class EngineCore:
     # (`share_cache` routing); the data-parallel engine turns it on.
     _report_backlog = False
     # Objects called around every step: `before_schedule()` ahead of
-    # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
-    # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
+    # `schedule()`, `on_scheduled(batch)` ahead of its forward,
+    # `on_forward_done(seconds)` after a real forward or a DP dummy forward
+    # (`atom.kv_transfer.engine_step_hooks`, `late_plan`). None by default.
     step_hooks: tuple = ()
     # Any thread: a request has arrived, for a hook that takes requests in while
     # a forward runs (`PoolMidForward`). None: they wait for the next step.
@@ -357,6 +359,10 @@ class EngineCore:
         self._last_requested_pool_progress = 0
         if self.kv_transfer_enabled and self.runs_step_hooks:
             self.step_hooks = kv_transfer_step_hooks(self, config)
+        late_plan = late_plan_hook(self, config)
+        if late_plan is not None:
+            # First: what lands while it waits is then still the others' to see.
+            self.step_hooks = (late_plan, *self.step_hooks)
         if self.kv_transfer_enabled:
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
@@ -834,6 +840,8 @@ class EngineCore:
             self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+            for hook in self.step_hooks:
+                hook.on_scheduled(scheduled_batch)
             fwd_start = time.monotonic()
             # ATOM_DP_STATE_VOTE_PIGGYBACK only: untouched without it.
             dp_vote = getattr(self, "_outgoing_dp_vote", None)

@@ -10,7 +10,6 @@ MLP output; the next layer's input all-reduce takes it as it takes production's 
 call (prefill, other row counts, a route that is not the k5 one-shot, a missing table) runs production's calls in
 the layer's order."""
 
-import importlib
 import logging
 import weakref
 
@@ -141,10 +140,10 @@ def _k5_gluon_mxfp8_route(residual: torch.Tensor, norm_w: torch.Tensor, mode: in
         return got
     ok = False
     try:
-        from aiter.dist.parallel_state import get_tp_group
+        get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
         # not `import aiter.dist....communicator_cuda as cc`: the `aiter.dist` attribute is torch.distributed
-        cc = importlib.import_module("aiter.dist.device_communicators.communicator_cuda")
+        cc = ext_kernels.aiter("dist.device_communicators.communicator_cuda")
         comm = get_tp_group().device_communicator
         ca = getattr(comm, "ca_comm", None)
         x = residual  # o_proj's output has the residual's shape, dtype and layout
@@ -289,7 +288,9 @@ def _run(seam, x, x_scale, residual, norm_w, eps, mode):
         and _k5_gluon_mxfp8_route(residual, norm_w, mode)
     ):
         return None
-    from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import mxfp8_decode_gemm_supported
+    mxfp8_decode_gemm_supported = ext_kernels.aiter(
+        "ops.flydsl.mxfp8_decode_gemm_gfx1250"
+    ).mxfp8_decode_gemm_supported
 
     if not mxfp8_decode_gemm_supported(m, HIDDEN, k):
         return None
@@ -358,7 +359,7 @@ def _install_ar_hook() -> bool:
         return _HOOK["ok"]
     ok = False
     try:
-        from aiter.dist.parallel_state import get_tp_group
+        get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
         comm = get_tp_group().device_communicator
         orig = comm.fused_allreduce_rmsnorm_mxfp8_quant

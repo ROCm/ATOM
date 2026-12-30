@@ -29,6 +29,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from atom.config import get_current_atom_config
 from atom.distributed.dcp_utils import get_dcp_rank
 from atom.distributed.pcp_utils import pcp_is_enabled
+from atom.model_ops import ext_kernels
 from atom.model_ops.indexer.layout import MFMA
 from atom.model_ops.sparse_indexer_fp4 import fp4_index_block_shapes
 from atom.model_ops.utils import shuffle_weights
@@ -44,6 +45,9 @@ from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import (
     get_forward_context,
 )
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "ops.flydsl.kernels.tensor_shim", "_run_compiled")
 
 logger = logging.getLogger("atom")
 
