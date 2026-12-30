@@ -945,7 +945,10 @@ FABRIC = {
         PRODUCER,
         {"kv_connector": "multi", "connectors": [PRODUCER, STORE]},
         FABRIC,
-        {"kv_connector": "multi", "connectors": [FABRIC, STORE]},
+        {
+            "kv_connector": "multi",
+            "connectors": [{**FABRIC, "kv_role": "kv_producer"}, STORE],
+        },
     ],
     ids=[
         "none",
