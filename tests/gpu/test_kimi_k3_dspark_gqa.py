@@ -981,8 +981,9 @@ def test_fp8_q_cast_saturates_instead_of_producing_nan():
 
 def test_block_writes_and_reads_stay_inside_the_allocated_blocks():
     """The block runs up to T past the anchor, which can pass the request's
-    allocation; that column reads as block 0, another request's entry. The real
-    `KimiK3DSparkGQA.prepare_paged_block` drops those writes and caps the read."""
+    allocation; that column reads as block 0, another request's entry. The
+    `prepare_paged_block` the draft runs, the base's over its `_alloc_cap`,
+    drops those writes and caps the read."""
     from atom.models import kimi_k3_dspark_gqa as m
     from atom.models.dspark_draft import AllocationCap
 

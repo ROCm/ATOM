@@ -14,6 +14,7 @@ import types
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from dspark_backbone_stubs import backbone_modules
 from torch import nn
 
 from tests.dflash2_profile_fixtures import (
@@ -289,6 +290,54 @@ def test_native_backbone_uses_runtime_width(monkeypatch, num_draft):
     assert all(call == (torch.Size([2 * block_size, 4]), block_size) for call in calls)
     assert head_hidden.shape == (2 * num_draft, 4)
     assert selector_hidden.shape == (2, num_draft, 4)
+
+
+def _dflash2_block_reference(model, anchors, positions, num_draft):
+    """DFlash2's block from its spec, a request at a time: ``[anchor, MASK x
+    num_draft]`` embedded, every layer at the request's block positions, the
+    final norm, the anchor's row dropped. ``[B, num_draft, hidden]``."""
+    block_size = num_draft + 1
+    proposals = []
+    for request, anchor in enumerate(anchors.tolist()):
+        ids = torch.tensor([anchor] + [model.noise_token_id] * num_draft)
+        rows = positions[request * block_size : (request + 1) * block_size]
+        hidden, residual = model.embed_tokens(ids), None
+        for layer in model.layers:
+            hidden, residual = layer(rows, hidden, residual)
+        hidden, _ = model.final_norm(hidden, residual)
+        proposals.append(hidden[1:])
+    return torch.stack(proposals)
+
+
+@pytest.mark.parametrize("num_draft", [1, 3, 7])
+def test_backbone_proposes_from_the_anchored_block(num_draft):
+    """`DFlash2Model.block_backbone` on small deterministic layers: its
+    proposal rows are the spec's block less the anchor's row, and its flat
+    output the same rows, request-major, for the head."""
+    mod = _dflash2()
+    torch.manual_seed(0)
+    model = mod.DFlash2Model.__new__(mod.DFlash2Model)
+    nn.Module.__init__(model)
+    model.noise_token_id = 12
+    model.block_size = num_draft + 1
+    model._rope_max_row = 63
+    model.embed_tokens, model.layers, model.final_norm = backbone_modules(
+        [], hidden_size=8, vocab_size=13
+    )
+    batch = 3
+    anchors = torch.randint(0, 12, (batch,))
+    positions = torch.randint(0, 40, (batch * model.block_size,))
+    given = positions.clone()
+
+    with torch.no_grad():
+        flat, proposal = model.block_backbone(anchors, positions, num_draft)
+        expected = _dflash2_block_reference(model, anchors, positions, num_draft)
+
+    assert proposal.shape == (batch, num_draft, 8)
+    assert flat.shape == (batch * num_draft, 8)
+    torch.testing.assert_close(proposal, expected)
+    assert torch.equal(flat, proposal.reshape(batch * num_draft, 8))
+    assert torch.equal(positions, given)
 
 
 @pytest.mark.parametrize("num_draft", [1, 3, 7])

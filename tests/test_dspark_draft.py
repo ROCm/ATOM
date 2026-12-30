@@ -8,7 +8,8 @@
 - MiniMax-M3.1 DSpark's block-row tables, with one or several KV heads a
   rank, and the KV heads a rank holds at each TP
 - `DSparkDraftModel`'s default target sharing, block sampling, block
-  backbone and context-KV fan-out, and the draft layers' slot hand-off
+  backbone, paged block allocation cap and context-KV fan-out, and the draft
+  layers' slot hand-off
 - `draft_rope_kwargs`, the drafts' shared rope arguments, and the Kimi-K3 MLA
   draft's
 
@@ -21,6 +22,7 @@ import types
 
 import pytest
 from aiter_stub import atom_without_aiter
+from dspark_backbone_stubs import backbone_stub
 
 
 @pytest.fixture
@@ -68,6 +70,45 @@ def test_allocation_cap_masks_writes_past_each_rows_allocation(host_staging, uni
     assert slots.tolist() == [[30, 31, -1]]
 
 
+def test_default_prepare_paged_block_caps_the_block_at_the_allocation(
+    host_staging,
+):
+    """Over the draft's `_alloc_cap` (Kimi-K3 DSpark GQA, Muse, native
+    DFlash2), the base's `prepare_paged_block` drops the block's writes past
+    each row's allocation and caps `ctx_lens` at it."""
+    import torch
+
+    from atom.models.dspark_draft import AllocationCap
+
+    unit, T = 128, 3
+    pos = torch.tensor([[unit - 2, unit - 1, unit], [5, 6, 7], [1, 2, 3]])
+    slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
+    ctx = torch.tensor([unit + 1, 8, 1 + T], dtype=torch.int32)
+    draft = _stub_draft()
+    draft._alloc_cap = AllocationCap(4, "cpu")
+    draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, unit)
+    assert slots.tolist() == [[10, 11, -1], [20, 21, 22], [-1, -1, -1]]
+    assert ctx.tolist() == [unit, 8, 1 + T]
+
+
+def test_a_non_mla_draft_without_an_allocation_cap_is_refused(host_staging):
+    """`check_alloc_cap`, which the proposer runs once where it builds the
+    draft's block buffers: a draft whose block attention is not MLA must
+    hold an `_alloc_cap`; an MLA draft need not."""
+    from atom.models.dspark_draft import AllocationCap
+
+    mla = _stub_draft()
+    assert mla.block_attention_is_mla
+    mla.check_alloc_cap()
+
+    draft = _stub_draft()
+    draft.block_attention_is_mla = False
+    with pytest.raises(TypeError, match="StubDraft's block attention is not MLA"):
+        draft.check_alloc_cap()
+    draft._alloc_cap = AllocationCap(4, "cpu")
+    draft.check_alloc_cap()
+
+
 @pytest.mark.parametrize("heads", [1, 2, 4])
 def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     """MiniMax-M3.1's block rows read at most the allocation; the proposer's
@@ -84,9 +125,10 @@ def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     md = types.SimpleNamespace()
     block_tables = torch.tensor([[3, 0], [4, 5], [0, 0]], dtype=torch.int32)
     with atom_without_aiter() as load:
-        MiniMaxM3DSpark = load("atom.models.minimax_m3.dspark").MiniMaxM3DSpark
-        draft = MiniMaxM3DSpark.__new__(MiniMaxM3DSpark)
+        m3_dspark = load("atom.models.minimax_m3.dspark")
+        draft = m3_dspark.MiniMaxM3DSpark.__new__(m3_dspark.MiniMaxM3DSpark)
         draft.max_num_seqs, draft._bt16 = 4, None
+        draft._alloc_cap = m3_dspark.AllocationCap(4, "cpu")
         draft.sliding_window = 0
         draft.kv_heads_per_rank = heads
         draft.prepare_paged_block(md, block_tables, pos, slots, ctx, [1, 2], 2, 128)
@@ -151,6 +193,7 @@ def test_minimax_m31_dspark_rows_per_kv_head(host_staging, window, heads):
     def run(heads):
         draft = m3_dspark.MiniMaxM3DSpark.__new__(m3_dspark.MiniMaxM3DSpark)
         draft.max_num_seqs, draft._bt16 = 4, None
+        draft._alloc_cap = m3_dspark.AllocationCap(4, "cpu")
         draft.sliding_window = window
         draft.kv_heads_per_rank = heads
         pos = torch.tensor([[126, 127, 128], [5, 6, 7], [1, 2, 3]])
@@ -354,48 +397,6 @@ def _old_gqa_block_backbone(self, input_ids, positions, num_draft):
     return hidden
 
 
-def _backbone_stub(rope_positions, ops, hidden=8, vocab=13, n_layers=3):
-    """A `DSparkDraftModel` on small random modules that log every call, in
-    order, with copies of what each was handed."""
-    import torch
-
-    from atom.models.dspark_draft import DSparkDraftModel
-
-    def snap(t):
-        return None if t is None else t.clone()
-
-    class _Embed(torch.nn.Embedding):
-        def forward(self, ids):
-            ops.append(("embed", snap(ids)))
-            return super().forward(ids)
-
-    class _Layer(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.proj = torch.nn.Linear(hidden, hidden)
-
-        def forward(self, positions, hidden_states, residual):
-            ops.append(("layer", snap(positions), snap(hidden_states), snap(residual)))
-            residual = hidden_states if residual is None else hidden_states + residual
-            rope = positions[:, None].float().cos()
-            return self.proj(residual) * rope, residual
-
-    class _Norm(torch.nn.Module):
-        def forward(self, hidden_states, residual):
-            ops.append(("final_norm", snap(hidden_states), snap(residual)))
-            x = hidden_states + residual
-            return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6), x
-
-    attrs = {} if rope_positions is None else {"rope_positions": rope_positions}
-    draft = type("StubDraft", (DSparkDraftModel,), attrs)()
-    draft.noise_token_id = vocab - 1
-    draft._rope_max_row = 29
-    draft.embed_tokens = _Embed(vocab, hidden)
-    draft.layers = torch.nn.ModuleList(_Layer() for _ in range(n_layers))
-    draft.final_norm = _Norm()
-    return draft
-
-
 def _clamp_at_the_rope_row(self, positions):
     return positions.clamp(max=self._rope_max_row)
 
@@ -403,12 +404,12 @@ def _clamp_at_the_rope_row(self, positions):
 def check_the_default_block_backbone(rope_positions, old_body):
     """Op for op and bit for bit: the same calls on the same inputs in the same
     order, and the same output, as the per-draft body it replaces. The draft
-    is `_backbone_stub` with `rope_positions` as its hook (None: no hook)."""
+    is `backbone_stub` with `rope_positions` as its hook (None: no hook)."""
     import torch
 
     torch.manual_seed(0)
     ops = []
-    draft = _backbone_stub(rope_positions, ops)
+    draft = backbone_stub(rope_positions, ops)
     bs, T = 3, 4
     input_ids = torch.randint(0, 12, (bs,))
     positions = torch.randint(0, 40, (bs * T,))

@@ -1140,29 +1140,6 @@ class MuseSparkDFlash2(DSparkDraftModel):
             )
         return hidden
 
-    def prepare_paged_block(
-        self,
-        attn_metadata,
-        block_tables,
-        block_positions,  # [running_bs, T]
-        slots,  # [running_bs, T] the block's KV write slots
-        ctx_lens,  # [running_bs] anchor + 1 + T, read as `context_lens`
-        allocated_pages,  # [>= scheduled_bs] host, blocks each request holds
-        scheduled_bs: int,
-        entry_tokens: int,  # tokens one block id spans, the slots' unit
-    ) -> None:
-        """Keep the block inside the blocks each request was allocated.
-
-        The block writes up to T positions past the anchor, which can run past
-        the scheduler's allocation; that table column reads as block 0, another
-        request's entry. Such positions are neither written (slot -1) nor read
-        (the context is capped at the allocation), as MiniMax-M3.1's draft does.
-        """
-        alloc = self._alloc_cap.apply(
-            allocated_pages, scheduled_bs, block_positions, slots, entry_tokens
-        )
-        torch.minimum(ctx_lens, alloc, out=ctx_lens)
-
     def fused_block_metadata_ok(self) -> bool:
         """Whether ``build_block_metadata`` serves this draft's block: one
         launch stages the anchors, the block's positions and slots and each

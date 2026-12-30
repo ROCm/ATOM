@@ -714,8 +714,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.lm_head = None
 
         # `prepare_paged_block`'s buffers, sized here and allocated on its
-        # first call.
+        # first call; its per-request allocation is built here, as every
+        # non-MLA draft's must be (`check_alloc_cap`).
         self.max_num_seqs = atom_config.max_num_seqs
+        self._alloc_cap = AllocationCap(
+            int(atom_config.max_num_seqs), torch.get_default_device()
+        )
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
@@ -877,7 +881,6 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         """The first call is the warmup, ahead of any capture: these addresses
         are the ones every recording bakes in."""
         max_bs = self.max_num_seqs
-        self._alloc_cap = AllocationCap(max_bs, device)
         # One row of slack past the last request: `_window_rows` reads every
         # row as a P-wide window of this buffer.
         self._bt16_flat = torch.zeros(
@@ -977,20 +980,20 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
         attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]
 
-    def embed_block(self, input_ids, num_draft):
+    def embed_block(self, input_ids, block_width):
         """The base block embedding, each row's id chosen in the lookup kernel
         (the anchor at column 0, MASK past it); the same masked lookup and
         all-reduce as the target's ``VocabParallelEmbedding``."""
         embed = self.embed_tokens  # the target's `VocabParallelEmbedding`
         weight = embed.weight
         assert weight.stride(1) == 1
-        rows, dim = input_ids.shape[0] * num_draft, weight.shape[1]
+        rows, dim = input_ids.shape[0] * block_width, weight.shape[1]
         out = torch.empty(rows, dim, dtype=weight.dtype, device=weight.device)
         block_d = 1024
         _block_embed_kernel[(rows, -(-dim // block_d))](
             input_ids, weight, out, embed.vocab_start_idx,
             embed.vocab_start_idx + weight.shape[0], self.noise_token_id,
-            weight.stride(0), dim, T=num_draft, BLOCK_D=block_d,
+            weight.stride(0), dim, T=block_width, BLOCK_D=block_d,
         )  # fmt: skip
         if embed.tp_size > 1:
             out = get_tp_group().all_reduce(out, ca_fp8_quant=False)

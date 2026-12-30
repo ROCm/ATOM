@@ -214,27 +214,6 @@ class DFlash2Model(DSparkDraftModel):
             int(atom_config.max_model_len), self.block_size, self._rope_max_row + 1
         )
 
-    def prepare_paged_block(
-        self,
-        attn_metadata,
-        block_tables,
-        block_positions,
-        slots,
-        ctx_lens,
-        allocated_pages,
-        scheduled_bs,
-        entry_tokens,
-    ) -> None:
-        del attn_metadata, block_tables
-        allocation = self._alloc_cap.apply(
-            allocated_pages,
-            scheduled_bs,
-            block_positions,
-            slots,
-            entry_tokens,
-        )
-        torch.minimum(ctx_lens, allocation, out=ctx_lens)
-
     def _target_aux_extract(self, target_layers, layer_ids):
         for layer_id in layer_ids:
             layer = target_layers[layer_id]
@@ -405,6 +384,9 @@ class DFlash2Model(DSparkDraftModel):
         )
 
     def block_backbone(self, input_ids, positions, num_draft):
+        """The base's block over all ``block_size`` rows, less the anchor's:
+        ``(proposal hidden [B * num_draft, hidden], the same as
+        [B, num_draft, hidden])`` for the head and the candidate selector."""
         if num_draft != self.block_size - 1:
             raise ValueError(
                 f"DFlash2 active block expects {self.block_size - 1} proposals, "
@@ -412,14 +394,7 @@ class DFlash2Model(DSparkDraftModel):
             )
         batch = input_ids.shape[0]
         block_positions = positions.view(batch, self.block_size).flatten()
-        block_ids = input_ids.new_full((batch, self.block_size), self.noise_token_id)
-        block_ids[:, 0] = input_ids
-        hidden = self.embed_tokens(block_ids.flatten())
-        residual = None
-        rope_positions = self.rope_positions(block_positions)
-        for layer in self.layers:
-            hidden, residual = layer(rope_positions, hidden, residual)
-        hidden, _ = self.final_norm(hidden, residual)
+        hidden = super().block_backbone(input_ids, block_positions, self.block_size)
         proposal_hidden = hidden.view(batch, self.block_size, -1)[:, 1:]
         return proposal_hidden.flatten(0, 1), proposal_hidden
 
