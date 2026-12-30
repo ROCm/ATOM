@@ -20,6 +20,8 @@ _SHELL = Path(__file__).with_name("shell_runner.py").read_text(encoding="utf-8")
 
 
 def task_inputs(folder):
+    if folder.is_symlink():
+        raise ValueError("expected a task directory without symlinks")
     # Parse exactly the task.toml bytes included in the fingerprint.
     config = (folder / "task.toml").read_bytes()
     files = {"task.toml": hashlib.sha256(config).hexdigest()}
@@ -82,6 +84,9 @@ async def run_command(environment, command, deadline=None):
         # Do not let Pier collect the patch while a command can still write.
         _command_result(await job)
         raise
+    finally:
+        # Break the task -> exception -> frame -> task reference cycle.
+        del job
     return _command_result(result)
 
 

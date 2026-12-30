@@ -4,6 +4,8 @@
 """Offline tests for the paired evaluation CLI and scoring contracts."""
 
 import asyncio
+import gc
+import http.client
 import json
 import subprocess
 import sys
@@ -51,6 +53,13 @@ def api():
             }
             self.send_response(200)
             self.end_headers()
+            if body.get("stream"):
+                delta = {"delta": {"content": "yes"}, "finish_reason": "stop"}
+                chunk = {"choices": [delta], "usage": result["usage"]}
+                self.wfile.write(
+                    b"data: " + json.dumps(chunk).encode() + b"\n\ndata: [DONE]\n"
+                )
+                return
             self.wfile.write(json.dumps(result).encode())
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -77,6 +86,45 @@ def exact(name, **kwargs):
     return dict(id=name, content=[name], metric="exact", answers=["yes"], **kwargs)
 
 
+def test_streaming_protocol_and_sampling(tmp_path, api):
+    url, requests = api
+    out = tmp_path / "streamed"
+    args = [
+        *media_args(tmp_path, [exact("a"), exact("b")]),
+        *run_args(out, url=url),
+        "--stream",
+        "--temperature",
+        "0.3",
+        "--workers",
+        "2",
+    ]
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--token-ids"])
+    assert exc.value.code == 2 and not requests
+    assert main(args) == 0
+    assert len(requests) == 2
+    for body in requests:
+        assert body["stream"] is True and body["stream_options"] == {
+            "include_usage": True
+        }
+        assert body["temperature"] == 0.3
+    run = read(out)
+    assert run["plan"]["workers"] == 2
+    assert all(row["scores"]["accuracy"] == [1, 1] for row in run["rows"].values())
+
+
+def test_equivalent_zero_temperatures_resume_and_compare(tmp_path, api):
+    url, requests = api
+    args = media_args(tmp_path, [exact("zero")])
+    first, second = tmp_path / "first", tmp_path / "second"
+    assert main([*args, *run_args(first, url=url)]) == 0
+    for out, value in [(first, "0"), (second, "-0.0")]:
+        assert main([*args, *run_args(out, url=url), "--temperature", value]) == 0
+    assert len(requests) == 2
+    assert read(first)["plan"] == read(second)["plan"]
+    assert main(["compare", str(first), str(second)]) == 0
+
+
 def test_end_to_end_resume_comparison_and_replay(tmp_path, api):
     url, requests = api
     manifest = tmp_path / "cases.jsonl"
@@ -98,8 +146,8 @@ def test_end_to_end_resume_comparison_and_replay(tmp_path, api):
         )
     )
 
-    def launch(side, budget=8, *extra):
-        folder = tmp_path / (side + str(budget))
+    def launch(side, budget=8, *extra, root=tmp_path):
+        folder = root / (side + str(budget))
         status = main(
             [
                 "run",
@@ -152,6 +200,15 @@ def test_end_to_end_resume_comparison_and_replay(tmp_path, api):
             with pytest.raises(ValueError, match="replay input changed"):
                 launch(side, 32, "--replay", str(original), str(peer))
             assert not read(tmp_path / (side + "32"), complete=False)["rows"]
+        # New originals with the same capped keys and deployment labels but
+        # different prompt IDs must invalidate a previously completed replay.
+        new = tmp_path / "changed"
+        x, y = launch("left", root=new), launch("right", root=new)
+        count = len(requests)
+        for side, original, peer in [("left", x, y), ("right", y, x)]:
+            with pytest.raises(ValueError, match="resume"):
+                launch(side, 16, "--replay", str(original), str(peer))
+        assert len(requests) == count
     image.write_bytes(b"changed")
     with pytest.raises(ValueError, match="resume"):
         launch("left")
@@ -267,6 +324,96 @@ def test_incomplete_stream_and_usage():
     for bad in (chunks, [*chunks[:2], b"data: [DONE]"], [chunks[-1], b"data: [DONE]"]):
         with pytest.raises(ValueError):
             _stream(bad)
+
+
+def test_transport_failures_release_requests_without_cyclic_gc(monkeypatch):
+    class Body:
+        pass
+
+    refs = []
+
+    def fail(url, body, timeout, pending):
+        body["marker"] = Body()
+        refs.append(weakref.ref(body["marker"]))
+        raise ConnectionError("offline")
+
+    async def exercise():
+        for _ in range(12):
+            with pytest.raises(ConnectionError):
+                await Chat("http://localhost/v1", "test", {}, 1)([])
+
+    monkeypatch.setattr("atom.benchmarks.paired.client.post", fail)
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        # asyncio.run joins executor threads before we inspect the bodies.
+        asyncio.run(exercise())
+        assert len(refs) == 12 and all(ref() is None for ref in refs)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize(
+    "scheme,port,expected",
+    [("http", "", 80), ("https", "", 443), ("http", ":8000", 8000)],
+)
+def test_ipv6_loopback(scheme, port, expected):
+    cls = (
+        http.client.HTTPConnection if scheme == "http" else http.client.HTTPSConnection
+    )
+    with (
+        patch.object(
+            cls, "connect", autospec=True, side_effect=ConnectionRefusedError
+        ) as connect,
+        pytest.raises(ConnectionRefusedError),
+    ):
+        asyncio.run(Chat(f"{scheme}://[::1]{port}/v1", "test", {}, 1)([]))
+    conn = connect.call_args.args[0]
+    assert (conn.host, conn.port) == ("::1", expected)
+
+
+def test_refuse_unsafe_bases_and_non_successful_status():
+    with patch(
+        "atom.benchmarks.paired.client.http.client.HTTPConnection"
+    ) as connection:
+        for url in [
+            "ftp://host",
+            "http:///v1",
+            "http://user@host",
+            "http://host/?a",
+            "http://host/#b",
+        ]:
+            with pytest.raises(ValueError, match="API base"):
+                asyncio.run(Chat(url, "test", {}, 1)([]))
+        connection.assert_not_called()
+        connection.return_value.getresponse.return_value.status = 302
+        with pytest.raises(RuntimeError, match="HTTP status 302"):
+            asyncio.run(Chat("http://localhost/v1", "test", {}, 1)([]))
+        connection.return_value.request.assert_called_once()
+        connection.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "prompt,completion,finish",
+    [
+        (True, 1, "stop"),
+        (0, 1, "stop"),
+        (1, -1, "stop"),
+        (1, False, "stop"),
+        (1, 1, "unknown"),
+    ],
+)
+def test_refuse_invalid_usage_or_finish(prompt, completion, finish):
+    result = {
+        "choices": [{"message": {}, "finish_reason": finish}],
+        "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+    }
+    with (
+        patch("atom.benchmarks.paired.client.post", return_value=result),
+        pytest.raises(ValueError, match="token counts|finish reason"),
+    ):
+        asyncio.run(Chat("http://localhost/v1", "test", {}, 1)([]))
 
 
 def test_cancelled_request_releases_connection_before_return():
@@ -708,6 +855,15 @@ def test_refuse_unsafe_task_before_pier(pier_task, tmp_path, change):
     create.assert_not_awaited()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Docker task directory")
+def test_pier_rejects_task_directory_alias(pier_task):
+    folder, create = pier_task
+    (folder.parent / "alias").symlink_to(folder, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        main(["run", "deepswe", "--input", str(folder.parent), "--dry-run"])
+    create.assert_not_awaited()
+
+
 def test_pier_plan_and_controller_options(pier_task, tmp_path):
     folder, create = pier_task
     out = tmp_path / "run"
@@ -1013,7 +1169,7 @@ def test_verifier_and_collection(tmp_path):
         deepswe.collect(trial, tmp_path)
 
 
-def test_policy_contrast_requires_same_server_and_selection():
+def test_policy_contrast_requires_same_server_and_selection(tmp_path):
     left, right = runs()
     for entry in (left, right):
         entry["server"] = "same"
@@ -1023,6 +1179,24 @@ def test_policy_contrast_requires_same_server_and_selection():
         compare(left, right)
     result = compare(left, right, policy=True)
     assert result["comparison"] == "compact_minus_full"
+    with (
+        patch("atom.benchmarks.paired.__main__.read", side_effect=[left, right]),
+        patch("atom.benchmarks.paired.__main__.compare", wraps=compare) as report,
+    ):
+        assert (
+            main(
+                [
+                    "compare",
+                    str(tmp_path / "a"),
+                    str(tmp_path / "b"),
+                    "--policy",
+                    "--draws",
+                    "17",
+                ]
+            )
+            == 0
+        )
+        report.assert_called_once_with(left, right, 17, policy=True)
     right["server"] = "other"
     with pytest.raises(ValueError):
         compare(left, right, policy=True)

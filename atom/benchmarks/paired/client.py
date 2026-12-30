@@ -77,7 +77,10 @@ def post(url, body, timeout, pending):
         if endpoint.scheme == "https"
         else http.client.HTTPConnection
     )
-    connection = cls(endpoint.hostname, endpoint.port, timeout=timeout)
+    # urlsplit removes IPv6 brackets. An implicit port would make http.client
+    # parse the last address component as a port.
+    port = endpoint.port if endpoint.port is not None else cls.default_port
+    connection = cls(endpoint.hostname, port, timeout=timeout)
     try:
         if pending.cancelled.is_set():
             raise asyncio.CancelledError
@@ -140,6 +143,9 @@ class Chat:
             with suppress(Exception):
                 await worker
             raise
+        finally:
+            # On failure the task owns a traceback back to this frame.
+            del worker
         (choice,) = result["choices"]
         usage = result["usage"]
         prompt, completion = usage["prompt_tokens"], usage["completion_tokens"]

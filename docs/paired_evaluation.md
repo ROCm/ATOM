@@ -88,7 +88,9 @@ manifest could contain the following synthetic entries.
 
 To revisit examples truncated on either server, run each side with
 `--replay ORIGINAL PEER`, giving that side's run first. Increase
-`--max-tokens` and retain the other settings. Compare the two new directories
+`--max-tokens` and retain the other settings. Resuming a replay also checks
+the original first-request identities for the selected pairs, including
+token IDs when enabled. Compare the two new directories
 separately. Their scores describe only the union of capped examples.
 
 ## AutomationBench

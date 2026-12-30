@@ -61,7 +61,8 @@ def plan_run(args):
         raise ValueError("no tasks selected")
     options = {
         "max_tokens": args.max_tokens,
-        "temperature": args.temperature,
+        # JSON distinguishes 0, 0.0 and -0.0 when hashing the request.
+        "temperature": args.temperature or 0.0,
         "seed": args.seed,
     }
     if args.token_ids:
@@ -107,7 +108,9 @@ def plan_run(args):
         if not baseline:
             raise ValueError("no capped pairs")
         plan["tasks"] = {k: v for k, v in tasks.items() if k in baseline}
-        plan["replay_of"] = old["id"]
+        # Identical original plans can still receive different token echoes.
+        # Bind even the rows skipped on resume to their original prompts.
+        plan["replay_of"] = digest([old["id"], baseline])
     plan["id"] = digest(plan)
     return plan, payloads, baseline, left["server"] if args.replay else None
 
@@ -178,11 +181,14 @@ async def run(args):
     async def worker():
         nonlocal first_error
         for key in pending:
-            try:
-                await evaluate(key)
-            except Exception as exc:  # noqa: BLE001 - re-raise after all trials
-                if first_error is None:
-                    first_error = exc
+            # Collect one outcome per worker so a failure does not cancel
+            # other trials. Drop it before the next request starts.
+            (error,) = await asyncio.gather(evaluate(key), return_exceptions=True)
+            if isinstance(error, asyncio.CancelledError):
+                raise error
+            if first_error is None:
+                first_error = error
+            del error
 
     count = min(args.workers, len(plan["tasks"]) - len(done))
     await asyncio.gather(*(worker() for _ in range(count)))
