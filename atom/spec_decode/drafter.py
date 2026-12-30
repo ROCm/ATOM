@@ -352,6 +352,9 @@ class Drafter(abc.ABC):
     # Whether the draft reads the target's decode `kv_indices` and FlyDSL work
     # plan; read once by the attention builder, which skips them for no reader.
     reads_dense_decode_metadata = True
+    # The same for the target's `batch_id_per_k_token`, which a draft that runs
+    # dense attention over a prefill's cached prefix reads (`EagleProposer`).
+    reads_dense_prefill_metadata = True
 
     def __init__(self, atom_config: Config, device: torch.device, runner):
         self.config = atom_config
