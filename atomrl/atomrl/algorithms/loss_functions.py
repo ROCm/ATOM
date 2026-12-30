@@ -298,12 +298,14 @@ def gspo_loss(
     mean_delta = (delta * mask).sum(-1, keepdim=True) / length
     log_ratio = logprobs - logprobs.detach() + mean_delta.detach()
     ratio = log_ratio.clamp_max(10.0).exp()
-    clipped = ratio.clamp(1 - (clip_low or clip_ratio), 1 + (clip_high or clip_ratio))
+    low = clip_ratio if clip_low is None else clip_low
+    high = clip_ratio if clip_high is None else clip_high
+    clipped = ratio.clamp(1 - low, 1 + high)
     raw = -advantages * ratio
     bounded = -advantages * clipped
     pg = torch.maximum(raw, bounded)
     if rollout_is_weights is not None:
-        pg = pg * rollout_is_weights
+        pg = pg * rollout_is_weights.to(dtype=pg.dtype)
     loss = agg_loss(
         pg,
         mask,
@@ -537,6 +539,9 @@ def reference_kl_penalty(
         value = ((kl * w).sum(dim=-1) / w.sum(dim=-1).clamp(min=1.0)).mean()
         return ReferenceKL(coeff, value, kl_type)
     if name == AlgorithmName.GRPO.value:
+        # GSPO gives each response equal weight, including its reference KL.
+        if cfg("loss_mode", "") == "gspo":
+            loss_agg_mode = "seq-mean-token-mean"
         reduction = {
             "loss_agg_mode": loss_agg_mode,
             "dp_size": dp_size,

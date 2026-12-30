@@ -26,10 +26,12 @@ class BaseAlgorithm(ABC):
 
     def _kl_settings(self, name: str, default: Any) -> Any:
         """``cfg(name, default)`` for ``reference_kl_penalty``: this algorithm's
-        own ``kl_coeff`` and the shared ``kl_penalty``."""
+        own ``kl_coeff``, the shared ``kl_penalty`` and policy loss mode."""
         algo = self._config.algorithm
         if name == "kl_coeff":
             return algo.reference_kl_coeff
+        if name == "loss_mode":
+            return algo.loss_mode
         if name == "kl_penalty":
             return algo.kl_penalty
         return default
