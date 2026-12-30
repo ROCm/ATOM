@@ -263,6 +263,113 @@ class Workflow(unittest.TestCase):
             )
             self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
 
+    def test_trigger_contract(self):
+        def workflow(name):
+            return yaml.load(
+                (ROOT / ".github/workflows" / name).read_text(), Loader=yaml.BaseLoader
+            )
+
+        relay = workflow("ci-review-relay.yaml")
+        triggers = workflow("atom-gpu-unit-test.yaml")["on"]
+        self.assertEqual(
+            relay["on"]["pull_request_review"]["types"], ["submitted", "dismissed"]
+        )
+        self.assertEqual(
+            triggers["workflow_run"],
+            {"workflows": [relay["name"]], "types": ["completed"]},
+        )
+        self.assertEqual(
+            triggers["pull_request_target"],
+            {
+                "branches": ["main"],
+                "types": [
+                    "opened",
+                    "reopened",
+                    "synchronize",
+                    "ready_for_review",
+                    "converted_to_draft",
+                ],
+            },
+        )
+        self.assertEqual(triggers["push"]["branches"], ["main"])
+        self.assertEqual(triggers["pull_request"]["branches"], ["main"])
+        self.assertIn("workflow_dispatch", triggers)
+
+    def test_initial_status(self):
+        step = self.jobs["fork-policy"]["steps"][-1]
+        self.assertEqual(step["if"], "steps.check.outputs.head")
+        script = 'gh() { printf "%s\\n" "$@"; }\n' + step["run"]
+        for decision, state in [
+            ("wait", "pending"),
+            ("run", "pending"),
+            ("skip", "success"),
+            ("invalid", None),
+        ]:
+            result = subprocess.run(
+                ["bash", "-euc", script],
+                check=False,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "HEAD_SHA": "head",
+                    "GITHUB_REPOSITORY": "ROCm/ATOM",
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_RUN_ID": "42",
+                    "DECISION": decision,
+                },
+            )
+            if state is None:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(args[:2], ["api", "repos/ROCm/ATOM/statuses/head"])
+                self.assertIn("context=Fork GPU unit tests", args)
+                self.assertIn(f"state={state}", args)
+                self.assertIn(
+                    "target_url=https://github.com/ROCm/ATOM/actions/runs/42", args
+                )
+
+    def test_both_suite_exit_codes_reach_the_job(self):
+        step = next(
+            s
+            for s in self.job["steps"]
+            if s.get("name") == "Run GPU and compile-only unit tests"
+        )
+        mock = """
+cat() { if [[ "$1" == /proc/sys/kernel/random/uuid ]]; then echo test-marker; else command cat "$@"; fi; }
+docker() {
+  case "$*" in
+    *"/trusted-scripts/run_gpu_unit_tests.sh"*) echo GPU; return "$GPU_RC" ;;
+    *"/trusted-scripts/run_compile_only_unit_tests.sh"*) echo COMPILE; return "$COMPILE_RC" ;;
+    *) exit 99 ;;
+  esac
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            for gpu, compile_only in [(0, 0), (1, 0), (0, 1), (1, 1)]:
+                result = subprocess.run(
+                    ["bash", "-ec", mock + step["run"]],
+                    cwd=d,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "FORK_MERGE": "merge",
+                        "CONTAINER_NAME": "test",
+                        "GPU_RC": str(gpu),
+                        "COMPILE_RC": str(compile_only),
+                    },
+                )
+                self.assertIn("GPU", result.stdout.splitlines())
+                self.assertIn("COMPILE", result.stdout.splitlines())
+                self.assertEqual(
+                    result.returncode, int(bool(gpu or compile_only)), result.stderr
+                )
+
     def test_serialized_status_writers(self):
         workflow = yaml.safe_load(
             Path(".github/workflows/atom-gpu-unit-test.yaml").read_text()
