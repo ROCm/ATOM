@@ -209,7 +209,9 @@ from atom.utils.tbo.ubatching import (
 )
 
 # names an extension's aiter modules provide (ext_kernels.take_aiter)
-ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(
+    globals(), "dist.parallel_state", "get_tp_group", "graph_capture"
+)
 
 logger = logging.getLogger("atom")
 
