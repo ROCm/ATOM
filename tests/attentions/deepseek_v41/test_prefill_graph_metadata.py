@@ -538,3 +538,53 @@ def test_captured_select_publishes_csr_only_for_the_owning_layer(
         owner, "h", "qr", "qs", cache, step, "rope", compressed=False
     )
     assert selected == [("prefix", "extend") if published else None]
+
+
+@pytest.mark.parametrize(
+    "publish", [None, ("prefix", "extend")], ids=["eager", "captured"]
+)
+@pytest.mark.parametrize("exit_", ["idle", "standalone", "scored"])
+def test_select_publishes_captured_csr_on_every_exit(exit_, publish):
+    """The selection region of a layer whose MLA is captured fills the graph's
+    CSR buffers on every way out: zero indptrs for a padding-only step, its
+    own lists after the standalone indexer or the scorer. Without buffers it
+    publishes nothing, as on main."""
+    from atom.models.deepseek_v41.attention import Attention
+
+    calls = []
+    indexer = SimpleNamespace(
+        project=lambda *a: calls.append("project") or ("q", "w"),
+        score=lambda *a: calls.append("score"),
+    )
+    cache = SimpleNamespace(
+        indptrs=lambda step: calls.append("zero-indptrs"),
+        _index_group=lambda spec, step, first, layers, *, out: calls.append(
+            ("index_group", first, layers, out)
+        ),
+    )
+    step = SimpleNamespace(
+        requests=() if exit_ == "idle" else ("request",),
+        indexer=(
+            SimpleNamespace(run=lambda *a: calls.append("run") or True)
+            if exit_ == "standalone"
+            else None
+        ),
+    )
+    owner = SimpleNamespace(
+        indexer=indexer,
+        index_stream=None,
+        compress_stream=None,
+        spec=SimpleNamespace(layer_id=3, index_group_start=2, index_group_size=1),
+    )
+    owner._publish_indices = lambda *a: Attention._publish_indices(owner, *a)
+    Attention._select(owner, "h", "qr", "qs", cache, step, "rope", False, publish)
+
+    selected = {"idle": [], "standalone": ["run"], "scored": ["project", "score"]}[
+        exit_
+    ]
+    if publish is None:
+        assert calls == selected
+    elif exit_ == "idle":
+        assert calls == ["zero-indptrs"]
+    else:
+        assert calls == selected + [("index_group", 3, 1, publish)]
