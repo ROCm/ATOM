@@ -2150,8 +2150,12 @@ class MegatronNativeEngine(MegatronBaseEngine):
         want_entropy: bool,
         extra_ids: torch.Tensor | None = None,
         chunk_rows: int | None = None,
+        owned_logits: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute local chunk outputs and reconstruct the full ``L-1`` order.
+
+        ``owned_logits``: ``packed_logits`` is a private fp32 buffer (the
+        no-grad pass's own upcast), which masked scoring may blank in place.
 
         A logit at global position ``i`` predicts token ``i+1``. This explicitly
         retains the prediction at a chunk boundary even when its target token is
@@ -2169,7 +2173,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 return self._token_logprob_train(
                     local[:-1], ids[1:], extra_ids=extra_ids, chunk_rows=chunk_rows
                 )
-            return self._logprob_entropy_nograd(local[:-1], ids[1:], want_entropy)
+            return self._logprob_entropy_nograd(
+                local[:-1], ids[1:], want_entropy, owned=owned_logits
+            )
         if extra_ids is not None:
             raise NotImplementedError(
                 "score_centering with context_parallel_size > 1 is not supported yet: "
@@ -2214,6 +2220,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     logits_cat,
                     targets_cat,
                     want_entropy,
+                    owned=True,  # ``torch.cat`` above made it
                 )
             split_sizes = [end - start for start, end in spans]
             lp_splits = local_lp.split(split_sizes)
@@ -2704,6 +2711,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                             layouts[k],
                             training=False,
                             want_entropy=want_ent,
+                            owned_logits=True,  # ``collect``'s own fp32 buffer
                         )
                         res.append(
                             (

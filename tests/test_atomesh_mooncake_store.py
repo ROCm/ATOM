@@ -26,6 +26,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from atom.kv_transfer.offload.mooncake_store.client import READ_LEASE_S
+
 SERVER_SCRIPT = (
     Path(__file__).resolve().parents[1] / ".github/scripts/atomesh/pd_server_atom.sh"
 )
@@ -359,7 +361,8 @@ stop_mooncake_store
             f"--http_metadata_server_host={HOST}",
             "--http_metadata_server_port=50180",
             "--metrics_port=50190",
-            "--default_kv_lease_ttl=10000",
+            # What the state tier waits out before it removes an image.
+            f"--default_kv_lease_ttl={int(READ_LEASE_S * 1000)}",
             "--eviction_high_watermark_ratio=0.90",
             "--eviction_ratio=0.05",
             "--memory_allocator=offset",
