@@ -67,7 +67,9 @@ def _lookup(monkeypatch, *, coevict):
         cfg, namespace=NAMESPACE, world=WORLD, chunk_tokens=CHUNK
     )
     lookup._pools[0].client = FakeClient()
-    lookup.window_probe = StoreTailProbe(NAMESPACE, WORLD, lambda digest: False)
+    lookup.window_probe = StoreTailProbe(
+        NAMESPACE, WORLD, set().__contains__, set().__contains__
+    )
     return lookup
 
 
@@ -204,16 +206,22 @@ def test_on_a_tail_one_rank_lacks_is_not_found(monkeypatch):
     assert lookup.take_found_windows("L") == _digests([1])
 
 
-def test_on_a_known_tail_is_not_asked_again(monkeypatch):
-    lookup = _lookup(monkeypatch, coevict=True)
-    known = set(_digests([1]))
-    lookup.window_probe = StoreTailProbe(NAMESPACE, WORLD, lambda d: d in known)
-    _store_chunks(lookup, 3)
-    _store_tails(lookup, [1, 2])
-    assert lookup.lookup(_seq(), "L") == 3 * CHUNK
-    [leased] = lookup._pools[0].client.asked("exists")
-    assert not any(key in leased for key in _tails_at(1))
-    assert lookup.take_found_windows("L") == _digests([2])
+@pytest.mark.parametrize("coevict", [False, True])
+def test_of_the_known_tails_only_the_last_is_asked_for_and_leased(monkeypatch, coevict):
+    lookup = _lookup(monkeypatch, coevict=coevict)
+    known, saving = set(_digests([0, 2])), set(_digests([3]))
+    lookup.window_probe = StoreTailProbe(
+        NAMESPACE, WORLD, known.__contains__, saving.__contains__
+    )
+    _store_chunks(lookup, 5)
+    _store_tails(lookup, [0, 1, 2, 3])
+    assert lookup.lookup(_seq(), "L") == 5 * CHUNK
+    leased = lookup._pools[0].client.leased
+    # A load within this hit resumes at 2. 1 is not known yet, and 3 is still
+    # being saved: its first object is there before its last.
+    for boundary, asked in ((0, False), (1, True), (2, True), (3, False)):
+        assert [key in leased for key in _tails_at(boundary)] == [asked] * WORLD
+    assert lookup.take_found_windows("L") == _digests([1, 2])
 
 
 def test_on_images_and_tails_ride_the_lease_pass_and_are_told_apart(monkeypatch):

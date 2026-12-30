@@ -124,7 +124,11 @@ class StoreImageProbe:
         # runs on the lookup thread.
         chain = chained_block_hashes(seq.token_ids, hbs, 0, last, seq.cache_seed)
         hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
-        return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
+        return hashes, [key for h in hashes for key in self.image_keys(h)]
+
+    def image_keys(self, h: int) -> list[str]:
+        """Every holder's key of the image at prefix hash ``h``."""
+        return [_image_key(p, h) for p in self._prefixes]
 
     def present(self, hashes: list[int], codes: list) -> list[int]:
         """The hashes every holder's key is present for."""
@@ -773,6 +777,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def build_connector_meta(self):
         meta = super().build_connector_meta()
+        if meta.state_loads:
+            self._renew_lone_images(meta)
         policy = self._superseded
         if policy is not None:
             meta.state_removes = policy.take_removes()
@@ -842,6 +848,28 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         self._lookup_client.backend.image_probe = probe
         if self._superseded is not None:
             probe.skip = self._superseded.retired
+
+    def _keys_beside_chunks(self, seq, spec, leased=()) -> list[str]:
+        """The joint load's image: only its lookup's or last touch's lease kept it
+        from eviction while the request waited for blocks, as with the chunks."""
+        keys = super()._keys_beside_chunks(seq, spec, leased)
+        h = seq.offload_joint.load_hash
+        if h != -1 and h not in leased:
+            keys += self._lookup_client.backend.image_probe.image_keys(h)
+        return keys
+
+    def _renew_lone_images(self, meta) -> None:
+        """Renew the images of the state loads in `meta` that have no KV leg, whose
+        renewal would ask for them: HBM still holds the KV."""
+        kv_legs = self._kv_legs(meta)
+        keys = [
+            key
+            for req_id, h, _slot in meta.state_loads
+            if req_id not in kv_legs
+            for key in self._lookup_client.backend.image_probe.image_keys(h)
+        ]
+        if keys:
+            self._lookup_client.renew_images(keys)
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)

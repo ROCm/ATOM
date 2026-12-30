@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """A joint load on the Mooncake Store's state tier: its KV leg and its state
 image leave the engine in one metadata, whatever builds it, also when the load
@@ -33,6 +34,7 @@ from atom.model_engine.state_offload import StateOffloadIndex
 
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
+scheduler_clock = offload.scheduler_clock
 CHUNK, BLOCK = offload.CHUNK, offload.BLOCK
 PROMPT = 48
 
@@ -74,12 +76,15 @@ def _tier_holds(cluster, tier, seq, *, chunks):
     return chain[blocks - 1]
 
 
-def _park_joint_load(cluster, state_engine, monkeypatch):
+def _park_joint_load(cluster, state_engine, monkeypatch, *, image_in_store=True):
     """Admit a request with a joint load on a tick that builds no metadata: the
     rank yields its decode to a peer's prefill, so `schedule` returns None."""
     engine, tier = state_engine.engine, state_engine.tier
     seq = stateful_seq(list(range(PROMPT)))
     h = _tier_holds(cluster, tier, seq, chunks=5)
+    if image_in_store:
+        for key in tier._lookup_client.backend.image_probe.image_keys(h):
+            cluster.objects[offload.MASTER][key] = b"image"
     state_engine.index.note_stored(h)
     engine.add(seq)
     offload._await_store_lookup(tier, seq)
@@ -92,11 +97,15 @@ def _park_joint_load(cluster, state_engine, monkeypatch):
     return seq, h
 
 
-def test_a_build_without_a_publish_ships_both_legs(cluster, state_engine, monkeypatch):
+def test_a_build_without_a_publish_ships_both_legs(
+    cluster, state_engine, monkeypatch, scheduler_clock
+):
     """A drain (`dispatch_new=False`) builds without publishing the state loads
     first. Its KV leg alone would resume the request before the image landed."""
     engine, tier = state_engine.engine, state_engine.tier
     seq, h = _park_joint_load(cluster, state_engine, monkeypatch)
+    asked = state_tier._exists_calls(cluster)
+    monkeypatch.setattr(tier._lookup_client, "renew_images", None)  # never called
 
     meta = tier.build_connector_meta()
 
@@ -104,23 +113,48 @@ def test_a_build_without_a_publish_ships_both_legs(cluster, state_engine, monkey
     assert kv.req_id == seq.id
     assert int(kv.load_spec.lmcache_cached_tokens) == 5 * CHUNK
     assert [(rid, int(hh)) for rid, hh, _slot in meta.state_loads] == [(seq.id, h)]
+    # The hit is as fresh as its lookup, which leased the image too: the KV leg
+    # asks for nothing again, and its image is not renewed apart, as one loaded
+    # without KV is.
+    assert state_tier._exists_calls(cluster) == asked
     # Handed over once: neither a publish nor the next build repeats it.
     engine._publish_state_loads()
     assert tier.build_connector_meta().state_loads == []
 
 
+def test_a_fresh_hit_is_renewed_when_its_lookup_did_not_find_its_image(
+    cluster, state_engine, monkeypatch, scheduler_clock
+):
+    tier = state_engine.tier
+    seq, h = _park_joint_load(cluster, state_engine, monkeypatch, image_in_store=False)
+    asked = state_tier._exists_calls(cluster)
+
+    tier.build_connector_meta()
+
+    [renewal] = state_tier._exists_calls(cluster)[len(asked) :]
+    want = keys.chunk_keys(tier._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5)
+    want += tier._lookup_client.backend.image_probe.image_keys(h)
+    assert [key for key in renewal if key != keys.STORE_TAINT_KEY] == want
+
+
 def test_a_build_leaves_other_state_loads_for_the_publish(
     cluster, state_engine, monkeypatch
 ):
-    """A queued state load whose KV leg is not in the metadata stays queued."""
+    """A queued state load whose KV leg is not in the metadata stays queued, also
+    when a save of its request is."""
     engine, tier = state_engine.engine, state_engine.tier
     seq, _h = _park_joint_load(cluster, state_engine, monkeypatch)
-    engine.block_manager._state_loads.append(("other", 0x123, 7))
+    other, h = stateful_seq(list(range(PROMPT))), 0x123
+    state_engine.index.note_stored(h)
+    assert engine.block_manager._attach_state_slots(other, h)
+    other.block_table, other.num_cached_tokens = [*range(100, 112)], PROMPT
+    tier.update_state_after_alloc(other)
 
     meta = tier.build_connector_meta()
 
+    assert [r.req_id for r in meta.requests if r.load_spec is None] == [other.id]
     assert [rid for rid, _h, _slot in meta.state_loads] == [seq.id]
-    assert engine.block_manager.take_state_loads() == [("other", 0x123, 7)]
+    assert engine.block_manager.take_state_loads() == [(other.id, h, other.state_slot)]
 
 
 @pytest.mark.parametrize("switch", ["1", None])

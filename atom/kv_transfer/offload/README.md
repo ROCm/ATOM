@@ -602,7 +602,10 @@ reverse).
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
-  their leases right before the get. The load goes ahead whatever that
+  their leases right before the get. The same call asks for what else the load
+  reads: the joint load's state image, every holder's key, and Muse Spark's
+  window tail at the load's boundary. A state image loaded without KV (HBM still
+  holds it) is asked for in a call of its own. The load goes ahead whatever that
   answers -- the engine parked the request when it admitted it, and only the
   load's report wakes it -- so a prefix evicted meanwhile fails the get like
   any other miss. With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
@@ -611,7 +614,8 @@ reverse).
   step, until the renewal finishes or 1 s after its submission (a renewal
   queued behind others in a burst can time out before it ran): a load
   whose renewal has not finished goes out one or more steps later than with
-  the synchronous renewal, while a fresh hit (no renewal needed), a rejected
+  the synchronous renewal, while a fresh hit (no renewal needed, unless it
+  reads an image or tail its lookup did not lease), a rejected
   submission or a new submission while an earlier renewal is still stuck
   dispatches in the same step; a renewal already queued behind a hung RPC
   stays parked until its own 1 s timeout. A finished renewal -- judged by
