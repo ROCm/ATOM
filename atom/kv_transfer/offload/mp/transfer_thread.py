@@ -12,9 +12,10 @@ queue order.
 Two things never happen on this thread:
 - GPU work. The forward thread records every fence, at the stream position the
   transfer must follow; recording here would take this thread's stream.
-- Dropping the last reference to an interprocess event. On ROCm that destroy
-  waits for the process's GPU work and takes a device-wide lock, which would
-  stall the forward thread's own event calls. Arguments of finished calls are
+- Dropping the last reference to an interprocess event. On a ROCm runtime
+  where that destroy waits for the process's GPU work and takes a device-wide
+  lock, it would stall the forward thread's own event calls (not seen on HIP
+  7.16 or 7.18: 1-6 us a destroy; ROCm 7.2 not measured). Arguments of finished calls are
   handed back through `take_spent` and dropped on the forward thread, or under
   OFFLOAD_MP_OFF_STEP on an `_EventReaper` thread.
 
@@ -175,10 +176,11 @@ class _ProducerFences:
 class _EventReaper:
     """Drops interprocess events (and objects holding them) on its own thread.
 
-    On ROCm, destroying an interprocess event unregisters its host signal:
-    that synchronizes every stream of the device, then takes about a
-    millisecond or more. torch releases the GIL around the destroy and kernel
-    launches go on, but the forward thread's own event records wait for it.
+    Destroying an interprocess event unregisters its host signal. Where that
+    synchronizes every stream of the device, the forward thread's own event
+    records wait for it (torch releases the GIL, so kernel launches go on).
+    Measured on HIP 7.18 and 7.16: 1-6 us a destroy, no device sync; ROCm 7.2
+    is the only runtime where the blocking destroy was not measured.
     Callers hand over their last reference.
     """
 
