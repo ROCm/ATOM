@@ -182,10 +182,9 @@ def prepare_layer(
                 ckpt_dtype=temporal.dtype,
                 record_dtype=dtype,
                 cache_len=cache_len,
-                # gfx950 SGLang serving is unmeasured on "mm"; MI308X cache-32
-                # SGLang serving opts in via auto_mm_mi308x.
-                auto_mm=False,
-                auto_mm_mi308x=True,
+                # Only MI308X cache-32 SGLang serving is measured on "mm"
+                # (gfx950 SGLang stays on "auto" unless explicitly requested).
+                auto_mm=("mi308x",),
             )
             _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
             _RUNTIME.layer_major_bufs = (

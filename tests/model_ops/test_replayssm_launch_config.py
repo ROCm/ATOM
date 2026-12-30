@@ -125,10 +125,11 @@ def test_gfx942_bound_does_not_change_other_architectures(replay, monkeypatch, g
 
 # --- route "mm": resolved once per record pool, then one check per call ----------
 
-# The measured shape: GDN, MTP 3, 48 v-heads per rank, fp32 or BF16 checkpoint,
-# BF16 records, the default 16-record ring. Qwen3.8-Flash-Next TP1 (fp32 state,
-# or BF16 by --hf-overrides) and the Qwen3.5-architecture 27B models TP1
-# (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the model dtype) have it.
+# The gfx950 measured shape (see `_mm_verify_fits` for both targets): GDN,
+# MTP 3, 48 v-heads per rank, fp32 or BF16 checkpoint, BF16 records, the
+# default 16-record ring. Qwen3.8-Flash-Next TP1 (fp32 state, or BF16 by
+# --hf-overrides) and the Qwen3.5-architecture 27B models TP1 (Qwen3.5 / 3.6 /
+# 3.8-27B: BF16 state, the model dtype) have it.
 _MM_SHAPE = {
     "max_query_len": 4,
     "num_v_heads": 48,
@@ -154,9 +155,10 @@ def test_auto_takes_mm_on_the_measured_gfx950_shape(replay, monkeypatch, ckpt_dt
 
 
 def test_auto_mm_off_keeps_auto_but_honours_an_explicit_mm(replay, monkeypatch):
-    # The SGLang ring resolves with auto_mm=False: no serving run there yet.
-    assert _route(replay, monkeypatch, auto_mm=False) == "auto"
-    assert _route(replay, monkeypatch, route="mm", auto_mm=False) == "mm"
+    # gfx950 SGLang has no serving run yet: auto_mm=("mi308x",) or () keeps auto.
+    assert _route(replay, monkeypatch, auto_mm=()) == "auto"
+    assert _route(replay, monkeypatch, auto_mm=("mi308x",)) == "auto"
+    assert _route(replay, monkeypatch, route="mm", auto_mm=()) == "mm"
 
 
 @pytest.mark.parametrize("gfx", ["gfx942", "gfx1250", "gfx90a"])
@@ -339,7 +341,7 @@ def test_mi308x_cache32_resolves_mm_for_sglang_only(
     replay, monkeypatch, hv, ckpt_dtype
 ):
     shape = {"num_v_heads": hv, "cache_len": 32, "ckpt_dtype": ckpt_dtype}
-    # Native default (auto_mm_mi308x=False) stays auto; SGLang opts in.
+    # Native default (auto_mm=("gfx950",)) stays auto; SGLang opts into ("mi308x",).
     assert _route(replay, monkeypatch, "gfx942", mi308x=True, **shape) == "auto"
     assert (
         _route(
@@ -347,8 +349,7 @@ def test_mi308x_cache32_resolves_mm_for_sglang_only(
             monkeypatch,
             "gfx942",
             mi308x=True,
-            auto_mm=False,
-            auto_mm_mi308x=True,
+            auto_mm=("mi308x",),
             **shape,
         )
         == "mm"
@@ -384,8 +385,7 @@ def test_mi308x_off_shape_rejects_mm(replay, monkeypatch, change):
             monkeypatch,
             "gfx942",
             mi308x=True,
-            auto_mm=False,
-            auto_mm_mi308x=True,
+            auto_mm=("mi308x",),
             **base,
         )
         == "auto"
@@ -423,8 +423,7 @@ def test_mm_call_time_crossover_and_argument_forwarding(
         ckpt_dtype=torch.float32,
         record_dtype=torch.bfloat16,
         cache_len=32,
-        auto_mm=False,
-        auto_mm_mi308x=True,
+        auto_mm=("mi308x",),
     )
     assert resolved == "mm"
 
