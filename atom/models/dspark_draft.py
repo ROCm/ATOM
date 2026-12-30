@@ -634,6 +634,11 @@ class DSparkDraftModel(nn.Module):
     #: ``DSparkProposer`` binds sampling buffers only where it is set.
     supports_lossless_draft = False
 
+    #: Does this flavor's ``write_context_kv`` take ``ring_rows``
+    #: (``draft_window_state.RingRows``), a prefill's rows that go to a ring, and
+    #: compute those alone?
+    takes_ring_rows: ClassVar[bool] = False
+
     #: Once lossless sampling arms, verify a sampled request's drafts as one
     #: block (Sun et al. 2024; `ratio_verify`) rather than token by token: the
     #: same output law, never fewer accepted drafts in expectation. A class
@@ -755,13 +760,21 @@ class DSparkDraftModel(nn.Module):
         self.write_context_kv(taps, positions, slot_mapping)
 
     @staticmethod
-    def concat_taps(taps: Sequence[torch.Tensor]) -> torch.Tensor:
+    def concat_taps(
+        taps: Sequence[torch.Tensor], index: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """The taps as one ``[N, target_hidden * num_taps]`` tensor, for a
         projection that wants it; no copy when they arrive already joined, as
         one tensor or as the adjacent column blocks of one buffer, in order
         (``ATOM_DSPARK_JOINED_TAPS``, `aux_capture_buffers`). The copy is
         ``torch.cat``'s, or with ``ATOM_DSPARK_TAP_JOIN_LAUNCH`` one launch
-        where `join_columns` takes the taps."""
+        where `join_columns` takes the taps. ``index`` ([n] int64): the rows it
+        names alone, copied once (`join_rows`)."""
+        if index is not None:
+            from atom.model_ops.join_columns import join_rows
+
+            joined = taps[0] if len(taps) == 1 else joined_columns(taps)
+            return join_rows(taps if joined is None else [joined], index)
         if len(taps) == 1:
             return taps[0]
         joined = joined_columns(taps)

@@ -144,3 +144,21 @@ def test_the_launch_writes_torch_cats_bytes(blocks, rows, width):
     want = torch.cat(taps, dim=-1)
     assert got.shape == want.shape and got.dtype == want.dtype
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    # the rows an index names, in its order and as often
+    if rows:
+        index = torch.tensor([rows - 1, 0, 0, rows // 2], device=DEV)
+        got = join.join_columns(taps, index).view(torch.int16)
+        assert torch.equal(got, want.view(torch.int16)[index])
+
+
+def test_rows_no_launch_takes_are_the_same_rows(mods):
+    """`join_rows` of one block, and of blocks `join_columns` refuses: a PP relay's
+    wider first block, host tensors."""
+    block = torch.randn(7, 32)
+    index = torch.tensor([6, 2, 2])
+    parts = [block[:, :16], block[:, 16:24], block[:, 24:]]
+    assert torch.equal(mods.join.join_rows(parts, index), block[index])
+    assert torch.equal(mods.join.join_rows([block], index), block[index])
+    concat = mods.draft.DSparkDraftModel.concat_taps
+    for taps in (parts, [block], list(block.split(16, dim=1))):
+        assert torch.equal(concat(taps, index), block[index])
