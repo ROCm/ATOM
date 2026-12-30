@@ -491,9 +491,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DP engine loop: a rank votes "unfinished" only when a scheduling pass
     # could produce a batch (`Scheduler.has_forward_work`). Finished requests
     # awaiting their KV send (`deferred_free_blocks`), tier loads and lookups
-    # in flight and waits for a load lane (`ATOM_MAX_PARKED_LOADS`) then leave
-    # the group idle-polling instead of running DP dummy forwards back to
-    # back, which a new arrival had to wait out. None when
+    # in flight then leave the group idle-polling instead of running DP dummy
+    # forwards back to back, which a new arrival had to wait out. None when
     # unset: the engine then turns it on only on a P/D prefill instance
     # (`kv_producer`) and leaves it off on an aggregated server and a decode
     # instance (`engine_core.dp_idle_when_blocked`); an explicit 0/1 is used

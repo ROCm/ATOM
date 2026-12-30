@@ -2930,7 +2930,7 @@ class Scheduler:
         now = time.monotonic()
         live = set()
         # Phase 2's order: rejection first, then the load, the P/D admission
-        # gate, the load lanes and the lookup.
+        # gate and the lookup.
         for seq in self.waiting:
             if self._held_back(seq):
                 continue
