@@ -286,7 +286,7 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
     layer = SimpleNamespace(
         _mega_w1=torch.empty(33, 1),
         local_num_experts=33,
-        activation="silu",
+        activation=moe_mod.ActivationType.Silu,
         swiglu_limit=0.0,
     )
     backend = mega_module.MegaFusedExperts(

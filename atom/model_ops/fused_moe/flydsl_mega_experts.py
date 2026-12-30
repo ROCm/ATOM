@@ -99,15 +99,20 @@ def mega_swiglu_limit(layer) -> float:
 
 def mega_act(layer) -> str:
     """The GEMM1 activation a Mega instance for ``layer`` is built with:
-    ``"swigluoai"`` for SwiGLU-OAI experts, ``"situv2"`` for SiTUv2 ones, else
-    ``"silu"``."""
+    ``"silu"``, ``"swigluoai"`` for SwiGLU-OAI experts or ``"situv2"`` for SiTUv2
+    ones. Any other activation is refused."""
     from aiter import ActivationType
 
+    if layer.activation == ActivationType.Silu:
+        return "silu"
     if layer.activation == ActivationType.Swiglu:
         return "swigluoai"
     if layer.activation == ActivationType.Situv2:
         return "situv2"
-    return "silu"
+    raise ValueError(
+        f"--moe-backend mega cannot run the experts of {layer.prefix}: it runs "
+        f"SiLU, SwiGLU-OAI or SiTUv2 gating, got activation={layer.activation}"
+    )
 
 
 def mega_situ_betas(layer) -> tuple[float, float]:
@@ -134,7 +139,6 @@ def refuse_unsupported_mega_layer(layer) -> None:
     needs padding, or a layout past the fused kernels' limits (AITER's
     ``fused_limit_violation``, which ``MegaMoEV2`` asks itself at the first
     forward)."""
-    from aiter import ActivationType
     from aiter.jit.utils.chip_info import get_gfx_runtime
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
         fused_limit_violation,
@@ -142,16 +146,10 @@ def refuse_unsupported_mega_layer(layer) -> None:
 
     from atom.model_ops.moe import MegaMxfp4MoEMethod
 
-    where = f"--moe-backend mega cannot run the experts of {layer.prefix}"
-    acts = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
-    if layer.activation not in acts:
-        raise ValueError(
-            f"{where}: it runs SiLU, SwiGLU-OAI or SiTUv2 gating, got "
-            f"activation={layer.activation}"
-        )
     act = mega_act(layer)
     if act == "situv2":
         mega_situ_betas(layer)
+    where = f"--moe-backend mega cannot run the experts of {layer.prefix}"
     model_dim, inter_dim = MegaMxfp4MoEMethod.mega_dims(layer)
     if model_dim != layer.hidden_size:
         raise ValueError(

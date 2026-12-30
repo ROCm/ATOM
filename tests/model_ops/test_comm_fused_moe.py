@@ -1667,13 +1667,11 @@ def _expert_parallel_deployment(
 @pytest.fixture
 def fused_limit(monkeypatch):
     """AITER's `fused_limit_violation`, recording what it is asked and
-    answering `violation`; as AITER's, it refuses SwiGLU-OAI without a clamp."""
+    answering `violation`."""
     state = SimpleNamespace(asked=[], violation=None)
 
     def fused_limit_violation(**layout):
         state.asked.append(layout)
-        if layout["act"] == "swigluoai" and layout["swiglu_limit"] <= 0:
-            return f"swiglu_limit={layout['swiglu_limit']}"
         return state.violation
 
     name = "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config"
