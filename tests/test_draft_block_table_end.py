@@ -323,7 +323,8 @@ def test_rapidserve_answers_a_refused_request_and_drops_the_prefills_copy(
         types = load("atom.model_engine.disagg_types")
         decode = object.__new__(engine_core.DecodeEngineCore)
         decode.scheduler = make(DecodeScheduler, 0, None, LIMIT)
-        decode._release_attention_requests = False
+        released = []
+        decode._release_request_resources = released.append
         decode.input_queue, decode.output_queue = queue.Queue(), queue.Queue()
         sent = []
         decode._d2p_sock = SimpleNamespace(send=lambda raw: sent.append(raw))
@@ -334,6 +335,7 @@ def test_rapidserve_answers_a_refused_request_and_drops_the_prefills_copy(
         assert f"seq {refused.id} refused" in caplog.text
         assert caplog.text.count("waiting for prefill") == 1
         assert decode.output_queue.get_nowait() == [refused]
+        assert released == [[refused]]
 
         prefill = object.__new__(engine_core.PrefillEngineCore)
         prefill.scheduler = PrefillScheduler(MockConfig(), disagg_cu_shm_name="")
@@ -375,3 +377,11 @@ def test_the_front_end_answers_a_refused_prompt_with_an_error(monkeypatch):
     api_server._validate_sequence_context_length(request(limit, 1, 7))
     with pytest.raises(api_server.ContextLengthError, match="its steps need"):
         api_server._validate_sequence_context_length(request(limit + 1, 1, 7))
+
+
+@pytest.mark.parametrize("k, block_arch, room", ROUNDS)
+def test_the_engine_reports_a_pool_smaller_than_the_context(k, block_arch, room):
+    sched = make(Scheduler, k, block_arch, 2 * 64 * BLOCK)
+    pool = sched.block_manager.max_pool_tokens
+    assert pool < 2 * 64 * BLOCK - room
+    assert sched.max_prompt_tokens == pool

@@ -3043,9 +3043,9 @@ class Scheduler:
     def _cap_output(self, seq: Sequence) -> None:
         """End a request early enough that its last steps stay within
         `_position_limit`. A step runs its whole verify and draft width however
-        few tokens are left to emit, so a drafting request ends `_step_reach`
-        tokens short of that limit. Without drafts one ends early only where the
-        limit is below `max_model_len`."""
+        few tokens are left to emit, so a drafting request for the whole context
+        ends `_step_reach` tokens short of that limit. Without drafts one ends
+        early only where the limit is below `max_model_len`."""
         room = max(1, self._position_limit - self._step_reach - seq.num_prompt_tokens)
         if seq.max_tokens > room:
             logger.info(
