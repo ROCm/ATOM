@@ -278,9 +278,11 @@ class PPLoadReceiver:
     poll), which reach the joint park and the state tier as a loads-only
     `start_load_kv` does. The connector calls a forward makes unlocked do not
     need it: `set_forward_stream` is one attribute store, which a load reads
-    once when it stages its unpack (it gets either stream), and
-    `after_forward`, `publish_prefill_chunks` and `record_kv_cache_ready` act
-    only on the P/D connector, which no loads-only metadata reaches. A failure
+    once when it stages its unpack (it gets either stream),
+    `publish_prefill_chunks` and `record_kv_cache_ready` act only on the P/D
+    connector, which no loads-only metadata reaches, and `after_forward` only on
+    `lmcache_mp`, which cannot run beside the Mooncake Store (a multi config
+    takes one offload connector, and the fan-out arms only on the Store). A failure
     to start loads here is set under `lock` and raised on the runner's thread
     at its next locked call, before it can skip a load marked started.
     `device` is the stage's GPU: a load start records events on its current
