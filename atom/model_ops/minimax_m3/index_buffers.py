@@ -56,7 +56,8 @@ def allocate_prefill_scores(
     config, device, *, index_scorers: dict[str, IndexScoreBuffers], num_idx_heads: int
 ) -> LogitsWorkspace | None:
     """The workspace a prefill's block scores of a bf16 / FP8 index cache are written
-    to; None when an FP4 record (``"" in index_scorers``) holds its own.
+    to; None when an FP4 record (``"" in index_scorers``) holds its own, and in
+    RapidServe's decode process, which runs no prefill.
 
     As large as the widest prefill step: ``num_idx_heads * max_num_batched_tokens`` rows
     over the model length's blocks. A tensor per layer call would follow the longest
@@ -66,7 +67,7 @@ def allocate_prefill_scores(
     as the FP4 record's workspace, and allocated in the builder's constructor, so the
     memory profile counts it.
     """
-    if "" in index_scorers:
+    if "" in index_scorers or config.disagg_is_decode:
         return None
     max_block = -(-config.max_model_len // SPARSE_BLOCK_SIZE)
     return LogitsWorkspace(

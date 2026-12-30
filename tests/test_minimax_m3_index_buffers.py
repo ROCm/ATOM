@@ -31,7 +31,11 @@ def load():
 
 
 def _workspace(max_model_len=4096):
-    config = SimpleNamespace(max_num_batched_tokens=CHUNK, max_model_len=max_model_len)
+    config = SimpleNamespace(
+        max_num_batched_tokens=CHUNK,
+        max_model_len=max_model_len,
+        disagg_is_decode=False,
+    )
     return allocate_prefill_scores(config, "cpu", index_scorers={}, num_idx_heads=HEADS)
 
 
@@ -50,7 +54,7 @@ def test_an_fp4_record_scores_into_its_own_workspace():
     )
 
 
-def _builder(mod, monkeypatch, index_cache_dtype):
+def _builder(mod, monkeypatch, index_cache_dtype, **overrides):
     """A MiniMax-M3 deployment's metadata builder, from its own constructor."""
     config = SimpleNamespace(
         hf_config=SimpleNamespace(
@@ -68,7 +72,9 @@ def _builder(mod, monkeypatch, index_cache_dtype):
         dcp_config=DCPConfig(),
         enable_tbo=False,
         enable_tbo_decode=False,
+        disagg_is_decode=False,
     )
+    vars(config).update(overrides)
     runner = SimpleNamespace(
         config=config,
         device="cpu",
@@ -123,6 +129,13 @@ def test_every_prefill_step_carries_the_workspace_the_builder_allocated(
         assert workspace.capacity == HEADS * CHUNK * 32
         planes.append(workspace.packed_logits().data_ptr())
     assert planes[0] == planes[1]
+
+
+def test_a_rapidserve_decode_process_allocates_no_workspace(load, monkeypatch):
+    """It builds the same builder on the GPU it shares with the prefill process."""
+    mod = load("atom.model_ops.attentions.aiter_attention")
+    builder = _builder(mod, monkeypatch, "fp8", disagg_is_decode=True)
+    assert builder._prefill_score_workspace is None
 
 
 def _score_chunk(m, monkeypatch, arch, context, workspace):
