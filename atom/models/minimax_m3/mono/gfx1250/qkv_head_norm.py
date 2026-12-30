@@ -10,6 +10,7 @@ stands for.
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 from types import SimpleNamespace
 
@@ -35,10 +36,12 @@ def _aiter():
     else:
         try:
             gemm = ext_kernels.aiter("ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250")
+            launch = gemm.run_gemm_a8w8_mxfp8_32_qkv_insert_gfx1250
             entries = SimpleNamespace(
-                launch=gemm.run_gemm_a8w8_mxfp8_32_qkv_insert_gfx1250,
+                launch=launch,
                 rope_rows=gemm.head_norm_rope_rows,
                 takes=gemm.mxfp8_32_head_norm_supported,
+                scales_query="q_gain" in inspect.signature(launch).parameters,
             )
         except (ImportError, AttributeError):
             why = "this aiter has no QKV GEMM with the insert"
@@ -63,13 +66,22 @@ def _log_plain() -> None:
     )
 
 
+@functools.cache
+def _log_unscaled() -> None:
+    logger.info(
+        "ATOM_MINIMAX_M3_QKV_SCALED_QUERY declined: this aiter's QKV GEMM has no factor for the q heads"
+    )
+
+
 class QkvHeadNorm:
     """The launch of one call, not run yet. ``qkv``: the projection as the layer's other code sees it, which nothing
-    writes."""
+    writes. ``q_gain``: what it multiplies the q heads by (ATOM_MINIMAX_M3_QKV_SCALED_QUERY), and nothing else.
+    """
 
-    def __init__(self, codes, scales, linear, rope_rows):
+    def __init__(self, codes, scales, linear, rope_rows, q_gain=1.0):
         self.codes, self.scales = codes, scales
         self.linear, self.rope_rows = linear, rope_rows
+        self.q_gain = q_gain
         shape = codes.shape[0], linear.weight.shape[0]
         self.qkv = torch.empty(shape, dtype=torch.bfloat16, device=codes.device)
 
@@ -91,6 +103,7 @@ class QkvHeadNorm:
             index_slots[:m],
             *pools,
             eps,
+            **({} if self.q_gain == 1.0 else {"q_gain": self.q_gain}),
         )
 
 
@@ -118,9 +131,11 @@ def qkv_head_norm(
     num_heads: int,
     step,
     layer: int,
+    q_gain: float = 1.0,
 ) -> QkvHeadNorm | None:
     """The GEMM on MXFP8 ``codes`` ``[M, K]`` and row-major ``scales`` ``[M, K / 32]``, or None: the plain one. For a
-    host where it is `armed`."""
+    host where it is `armed`. ``q_gain``: wanted of the q heads; the launch's own is 1 where aiter's GEMM has none.
+    """
     m, (n, k) = codes.shape[0], linear.weight.shape
     weight_scale = linear.weight_scale
     if not (
@@ -143,4 +158,7 @@ def qkv_head_norm(
     if not _aiter().takes(m, n, k, num_heads * 128, cos_sin_cache.shape[-1]):
         return None  # a short step, among others: two launches
     rows = _step_rope_rows(step, layer, cos_sin_cache, positions)
-    return QkvHeadNorm(codes, scales, linear, rows)
+    if q_gain != 1.0 and not _aiter().scales_query:
+        _log_unscaled()
+        q_gain = 1.0
+    return QkvHeadNorm(codes, scales, linear, rows, q_gain)

@@ -2638,6 +2638,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         process's `qkv_chain` / `project_qkv`, which this layer may not be eligible
         for."""
         self._attn_qout()
+        self.attn.impl.note_score_bound()
         self.qkv_chain = False
         self.project_qkv = self.qkv_proj.__call__
         if not self.qkv_chain_eligible:

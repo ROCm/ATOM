@@ -89,7 +89,9 @@ def _write(mha, monkeypatch, fly, partials=None, front=None, **changes):
     if front is not None:
         impl._fused_x_scale = torch.zeros(ROWS, 1)
         impl.fused_qkv_linear = (lambda codes, x_scale: ran.append("gemm") or qkv,)
-        impl._qkv_head_norm = lambda *args: SimpleNamespace(qkv=qkv) if front else None
+        impl._qkv_head_norm = lambda *args: (
+            SimpleNamespace(qkv=qkv, q_gain=args[-1]) if front else None
+        )
     q, *_ = impl.rope_cache(None, None, None, qkv, torch.arange(ROWS), ctx)
     return ran, q, impl
 
@@ -131,6 +133,24 @@ def test_the_gemm_with_the_insert_runs_from_its_host_side(
     ran, q, _ = _write(mha, monkeypatch, fly=fly, front=front)
     assert ran == want
     assert q.shape == (ROWS, HEADS, D)
+
+
+@pytest.mark.parametrize(
+    "fly, front, want",
+    [
+        (True, True, 0.125),
+        (True, False, 1.0),  # the plain GEMM's q
+        (False, True, 1.0),  # declined: the plain GEMM's as well
+    ],
+)
+def test_the_attention_hears_what_its_query_was_multiplied_by(
+    mha, monkeypatch, fly, front, want
+):
+    """ATOM_MINIMAX_M3_QKV_SCALED_QUERY: only the GEMM with the insert has the step's factor, and nothing is left of the
+    last step's."""
+    changes = {"_query_gain": lambda rows, ctx: 0.125, "_q_gain": 0.5}
+    *_, impl = _write(mha, monkeypatch, fly=fly, front=front, **changes)
+    assert impl._q_gain == want
 
 
 @pytest.mark.parametrize("on", [False, True])

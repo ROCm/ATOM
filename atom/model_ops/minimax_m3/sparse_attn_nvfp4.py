@@ -32,6 +32,7 @@ that do not. Like the FP8 path it can also write o_proj's per-token FP8 input
 
 import functools
 import logging
+import math
 
 import torch
 import triton
@@ -222,10 +223,11 @@ def prefill_tile_rows() -> int:
 
 
 @functools.cache
-def _prefill_reuse_impl():
+def _prefill_reuse_impl(bounded: bool = False):
     """The reuse kernel's implementation keywords (``ATOM_M3_SPARSE_PREFILL_REUSE_IMPL``
     and ``_OPTS``, the compile options of that implementation: aiter's ``v2=`` or
-    ``v3=`` dict); empty for the default v1."""
+    ``v3=`` dict); empty for the default v1. ``p_bf16`` only for a layer whose scores
+    are ``bounded`` (`score_bound`)."""
     impl = envs.ATOM_M3_SPARSE_PREFILL_REUSE_IMPL
     if impl == "v1":
         return {}
@@ -233,7 +235,60 @@ def _prefill_reuse_impl():
     for item in filter(None, envs.ATOM_M3_SPARSE_PREFILL_REUSE_OPTS.split(",")):
         k, v = item.split("=")
         opts[k.strip()] = int(v)
+    if not bounded:
+        opts.pop("p_bf16", None)
     return {"impl": impl, impl: opts}
+
+
+# How much longer than the normalised one the K a score is taken from can be: NVFP4
+# (the scale of a group of 16 is E4M3 of a sixth of its largest value, the codes the
+# nearest of 0 .. 6) lengthens a group by up to 1.19, the BF16 roundings of q, k, cos
+# and sin both vectors by 1.012 together.
+_ROUNDING_GROWTH = 1.21
+
+
+def score_bound(q_gain: torch.Tensor, k_gain: torch.Tensor, sm_scale: float) -> float:
+    """How far from 0 a score of a layer can lie, in log2 units, whatever its input: q
+    and k leave their RMS norms no longer than sqrt(D) times the largest gain ``1 + w``
+    (``[D]`` each), and RoPE only turns them. Reads the weights: one sync."""
+    longest = q_gain.float().abs().max() * k_gain.float().abs().max()
+    bits = sm_scale * math.log2(math.e) * q_gain.numel()
+    return float(longest) * bits * _ROUNDING_GROWTH
+
+
+def wants_free_p() -> bool:
+    """Whether the options ask for P = 2**score (v3's ``p_bf16``)."""
+    v3 = _prefill_reuse_impl(True).get("v3")
+    return bool(v3 and v3.get("p_bf16"))
+
+
+@functools.cache
+def _free_p_limit() -> float | None:
+    """How far from 0 aiter's kernel lets a score lie with ``p_bf16``; None where it has
+    no such option. Asked once."""
+    try:
+        kernel = ext_kernels.aiter("ops.flydsl.kernels.pa_sparse_prefill_nvfp4_v3")
+        return kernel.SCORE_BOUND
+    except (ImportError, AttributeError):
+        logger.info("p_bf16 declined: this aiter's sparse prefill has no such option")
+        return None
+
+
+def free_p_bounded(bound: float) -> bool:
+    """Whether a layer whose scores lie within ``bound`` of 0 takes ``p_bf16``."""
+    if not wants_free_p():
+        return False
+    limit = _free_p_limit()
+    return limit is not None and bound <= limit  # False for a NaN
+
+
+def prefill_free_p(rows: int, num_kv_heads: int) -> bool:
+    """Whether a prefill of ``rows`` tokens is one that v3 itself runs (aiter gives the
+    smaller grids to v2)."""
+    default = ext_kernels.aiter("ops.flydsl.pa_sparse_prefill").V3_MIN_CTAS
+    v3 = _prefill_reuse_impl(True).get("v3") or {}
+    ctas = -(-rows // prefill_tile_rows()) * num_kv_heads
+    return wants_free_p() and ctas >= v3.get("min_ctas", default)
 
 
 # The most rows of an XCD that ATOM_M3_PA_EVEN_XCDS was measured with
@@ -319,7 +374,7 @@ def _flydsl_attention(
     q, k_payload, k_scale, v_payload, v_scale, table, ctx, sm_scale,
     plan_step_owner, plan_cache_owner,
     quantized_output=None, output_scale=None, quantized_direct=True,
-    rows_per_request=0, output=None,
+    rows_per_request=0, output=None, bounded=False,
 ):  # fmt: skip
     """aiter's FlyDSL paged decode over the NVFP4 cache, one length-1 sequence a
     (row, kv head), planned and scratch-cached like the FP8 sparse path's.
@@ -428,7 +483,7 @@ def _flydsl_attention(
                 kv_heads=num_kv_heads,
                 tile_rows=prefill_tile_rows(),
                 **mx_args,
-                **_prefill_reuse_impl(),
+                **_prefill_reuse_impl(bounded),
             )
             return output
     chunks = flydsl_row_chunks(rows, num_kv_heads)
@@ -556,6 +611,7 @@ def nvfp4_sparse_attention(
     output_scale: torch.Tensor | None = None,
     quantized_direct: bool = True,
     rows_per_request: int = 0,
+    bounded: bool = False,
 ) -> torch.Tensor:
     """O ``[rows, num_heads, D]`` of every row over its top-k blocks.
 
@@ -565,7 +621,8 @@ def nvfp4_sparse_attention(
     ``plan_step_owner`` / ``plan_cache_owner``: as for the FP8 sparse path's
     ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale`` /
     ``quantized_direct`` (gfx1250): see ``_flydsl_attention``; the returned BF16
-    output is then unspecified.
+    output is then unspecified. ``bounded``: the layer's scores are
+    (`free_p_bounded`), so the reuse kernel may take its ``p_bf16`` option.
     """
     if _gluon_kernel():
         if quantized_output is not None:
@@ -603,6 +660,7 @@ def nvfp4_sparse_attention(
         output_scale,
         quantized_direct,
         rows_per_request,
+        bounded=bounded,
     )
 
 

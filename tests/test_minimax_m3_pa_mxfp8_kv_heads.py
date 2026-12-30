@@ -122,7 +122,7 @@ def _call(mods, monkeypatch, *, rows, bucket, kv_heads, mxfp8, reuse=False):
     reuse_mod = mods.load("aiter.ops.flydsl.pa_sparse_prefill")
     monkeypatch.setattr(reuse_mod, "pa_sparse_prefill_nvfp4", reuse_kernel)
     monkeypatch.setattr(reuse_mod, "pa_sparse_prefill_nvfp4_supported", lambda *a: True)
-    monkeypatch.setattr(nvfp4, "_prefill_reuse_impl", dict)
+    monkeypatch.setattr(nvfp4, "_prefill_reuse_impl", lambda bounded: {})
     heads = GROUP * kv_heads
     q = torch.randn(rows, heads, D, dtype=torch.bfloat16)
     pages = 4
