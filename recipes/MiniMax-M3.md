@@ -281,4 +281,4 @@ For PD-disaggregated serving (1P+1D, 2P+1D DPA, with/without EAGLE3), see
 [recipes/mesh/MiniMax-M3.md](mesh/MiniMax-M3.md).
 
 For MiniMax-M3.1-Flash 1P2D (PP4 x TP1 prefill, two TP4 decodes, Mooncake Store
-tier, AgentX), see [recipes/MiniMax-M3.1-Flash-PD.md](MiniMax-M3.1-Flash-PD.md).
+tier), see [recipes/MiniMax-M3.1-Flash-PD.md](MiniMax-M3.1-Flash-PD.md).

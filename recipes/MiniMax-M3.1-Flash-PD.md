@@ -1,4 +1,4 @@
-# MiniMax-M3.1 P/D disaggregation on MI355X (1P2D, AgentX)
+# MiniMax-M3.1 P/D disaggregation on MI355X (1P2D)
 
 **Naming.** `xPyD` counts instances, not GPUs: x prefill (P) instances and y
 decode (D) instances. Each instance's shape and GPU count are written next to
@@ -10,7 +10,7 @@ with its DSpark draft (`dspark/` in the checkpoint) as **1P2D on two nodes,
 12 GPUs**: P PP4 x TP1 (4 GPUs) + 2x D TP4 (4 GPUs each). KV moves over the
 Mooncake P/D connector, P keeps a Mooncake Store offload tier whose owners run
 on both nodes, and the atomesh router routes with `cache_aware`. It is tuned
-for the AgentX agentic trace at concurrency 240. For MiniMax-M3 1P1D and 2P1D
+for an agentic multi-turn trace at concurrency 240. For MiniMax-M3 1P1D and 2P1D
 see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
 [MiniMax-M3.1-Flash.md](MiniMax-M3.1-Flash.md).
 
@@ -279,23 +279,10 @@ Measured with the commands above on two MI355X nodes (image
 |---:|---:|---:|---:|
 | 0.9484 ± 0.0061 | 0.9113 ± 0.0078 | 53.15% / 54.64% | 4.72 / 4.82 |
 
-## Benchmark (AgentX)
+## Benchmark
 
-The measured runs used aiperf's AgentX scenario against the router, for 3600 s
-at concurrency 240, with the same trace and seed on every run. They also
-passed `--spec-decode-acceptance-length 4.04` to P and D: a benchmark knob that
-forces DSpark's mean acceptance length to 4.04 regardless of the draft's real
-agreement. Leave it out for real traffic.
-
-```bash
-aiperf profile --scenario agentx --url http://$A_IP:8000 \
-  --endpoint /v1/chat/completions --endpoint-type chat --streaming \
-  --model $MODEL --tokenizer $MODEL --tokenizer-trust-remote-code \
-  --apply-chat-template --max-context-length 1048576 \
-  --concurrency 240 --benchmark-duration 3600 --stats-interval 30 --random-seed 42 \
-  --failed-request-threshold 0.1 --trajectory-start-min-ratio 0.25 --trajectory-start-max-ratio 0.75 \
-  --warmup-requests-per-lane 10 --trace-idle-gap-cap-seconds 300 --warmup-grace-period 1800 \
-  --use-server-token-count --no-gpu-telemetry --num-dataset-entries 393 --slice-duration 1.0 \
-  --public-dataset semianalysis_cc_traces_weka_062126 \
-  --output-artifact-dir ./agentx-c240
-```
+The measured runs replayed an agentic multi-turn trace with aiperf against the
+router, for 3600 s at concurrency 240, with the same trace and seed on every
+run. They also passed `--spec-decode-acceptance-length 4.04` to P and D: a
+benchmark knob that forces DSpark's mean acceptance length to 4.04 regardless
+of the draft's real agreement. Leave it out for real traffic.
