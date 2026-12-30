@@ -6,7 +6,8 @@ The builders' tables have `max_model_len / block size` columns, a block fewer
 where backend pages are smaller than a block and the context is uneven. A step
 runs its whole verify and draft width, so the last ones reach past the last token
 the request may emit: past the last column, `BlockTableState.prepare` raises and
-the rank ends. These drive the real schedulers and BlockManager to the end of the
+the rank ends. Past the context, the sparse indexers' score planes end too, however
+wide the table is. These drive the real schedulers and BlockManager to the end of the
 request and publish every forward's rows into a table of the builders' width.
 """
 
@@ -125,6 +126,7 @@ def serve(sched, seq, k, accept, admit="extend"):
             continue
         batch, active = step
         table.prepare(batch.block_tables)
+        assert len(seq) + sched.draft_lookahead <= sched.max_model_len
         tokens = 1
         if not batch.total_seqs_num_prefill:
             tokens, verifies = accept(verifies), verifies + 1
@@ -134,16 +136,16 @@ def serve(sched, seq, k, accept, admit="extend"):
     raise AssertionError("the request never ended")
 
 
-def ends(cls, k, block_arch, reach, deferred=True):
-    """`(reach past the last token, longest prompt)` of a scheduler over a table of
-    LIMIT. Undeferred, a step reaches its verify's width and the draft round past
-    it. RapidServe has no in-flight hold, and its prefill's token does not end a
-    request."""
+def ends(cls, k, block_arch, reach, deferred=True, limit=LIMIT):
+    """`(reach past the last token, longest prompt)` of a scheduler whose steps have
+    ``limit`` positions. Undeferred, a step reaches its verify's width and the
+    draft round past the last token. RapidServe has no in-flight hold, and its
+    prefill's token does not end a request."""
     if not deferred and k:
         reach = k + {(k, arch): room for k, arch, room in ROUNDS}[k, block_arch]
     if cls is DecodeScheduler:
-        return reach + 1, LIMIT - (reach + 3)
-    return reach, LIMIT - 1
+        return reach + 1, limit - (reach + 3)
+    return reach, limit - 1
 
 
 @pytest.mark.parametrize("admit", ["extend", "add"])
@@ -154,8 +156,9 @@ def test_a_request_for_the_whole_context_ends_inside_the_table(
     admit, cls, deferred, limit, k, block_arch, reach
 ):
     """Every phase of the last blocks, fully accepted, rejected and mixed. The
-    request gives up at most the reach of a step, and nothing without drafts."""
-    reach, longest = ends(cls, k, block_arch, reach, deferred)
+    request gives up the reach of a step, also where its last block has spare
+    positions past the context, and nothing without drafts."""
+    reach, longest = ends(cls, k, block_arch, reach, deferred, limit)
     for accept in (lambda i: k + 1, lambda i: 1, lambda i: 1 + i % (k + 1)):
         for prompt_len in range(limit - 2 * reach - 6, min(limit - reach, longest + 1)):
             if prompt_len >= limit:
@@ -165,7 +168,7 @@ def test_a_request_for_the_whole_context_ends_inside_the_table(
             seq = request(prompt_len, asked, k)
             serve(sched, seq, k, accept, admit)
             assert seq.num_completion_tokens == seq.max_tokens
-            assert seq.max_tokens == max(1, min(asked, LIMIT - reach - prompt_len))
+            assert seq.max_tokens == max(1, min(asked, limit - reach - prompt_len))
             assert k or seq.max_tokens == asked
 
 
@@ -203,7 +206,7 @@ def test_an_uneven_context_of_small_pages_ends_inside_its_shorter_table(
         serve(sched, seq, k, lambda i: k + 1)
         assert seq.num_completion_tokens == max(1, LIMIT - reach - prompt_len)
     refused = sched._unschedulable_reason(request(longest + 1, 1, k))
-    assert refused and "leave the block table" in refused
+    assert refused and "no positions left" in refused
 
 
 @pytest.mark.parametrize("k, block_arch, reach", DRAFTERS)
@@ -219,15 +222,15 @@ def test_a_table_wider_than_the_context_changes_no_limit(k, block_arch, reach):
 
 
 @pytest.mark.parametrize("k, block_arch, reach", DRAFTERS)
-def test_a_context_parallel_rank_holds_its_share_of_a_whole_context(
-    k, block_arch, reach
-):
-    """A column is a block of every rank's: the table is wide enough for all."""
-    sched = make(Scheduler, k, block_arch, LIMIT, dcp=2)
-    seq = request(LIMIT - 40, 40, k)
+def test_context_parallel_ranks_share_a_row_of_the_table(k, block_arch, reach):
+    """A column is a block on each rank, so a table a block short of the context
+    on one rank holds it on two: the context is the limit."""
+    limit = LIMIT + 5
+    sched = make(Scheduler, k, block_arch, limit, columns=LIMIT // BLOCK, dcp=2)
+    seq = request(limit - 40, 40, k)
     sched.extend([seq])
-    assert seq.max_tokens == 40
-    assert sched._unschedulable_reason(request(LIMIT, 1, k)) is None
+    assert seq.max_tokens == min(40, 40 - reach)
+    assert sched.max_prompt_tokens == limit - sched.draft_lookahead
 
 
 def test_a_rapidserve_decode_runner_reports_the_table_width():

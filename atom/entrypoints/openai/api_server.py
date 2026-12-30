@@ -923,12 +923,12 @@ def _validate_pool_capacity(
     num_prompt_tokens: int, max_pool_tokens: int | None
 ) -> None:
     """Refuse a prompt whose KV cannot fit even a completely empty pool, or whose
-    steps would leave the engine's block tables.
+    steps would run out of positions (`Scheduler.max_prompt_tokens`).
 
     `max_model_len` is a declared limit; these are physical ones. The pool is
     sized from whatever device memory is free once the weights are loaded, so a
-    tight one binds first; a table can end short of an uneven context, and
-    drafts write past their prompt. The scheduler checks it too, but only once
+    tight one binds first; drafts write past their prompt, and a block table can
+    end short of the context. The scheduler checks them too, but only once
     the request reaches the engine — by then the client holds a response it will
     never be answered on, so the request has to be turned away here instead.
     """
