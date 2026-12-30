@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM_PRELOAD: what a launch and its daemon share: the launch's record,
-what a daemon cannot serve (`unsupported`), starting a daemon with a server's
-own launch, stopping one and waiting for its memory."""
+what a daemon cannot serve (`unsupported`), what a parallel first start does
+not take (`parallel_unsupported`, `mono_refusal`), starting a daemon with a
+server's own launch, stopping one and waiting for its memory."""
 
 from __future__ import annotations
 
@@ -217,6 +218,44 @@ def unsupported(config) -> list[str]:
     return [name for name, used in checks if used]
 
 
+def mono_refusal() -> str | None:
+    """Why no checkpoint is written under the weights of a launch with mono
+    kernels on (None: they are off): what its runners answer to a `load`
+    (ModelRunner.other_weights_refusal), and a parallel first start at
+    startup."""
+    if not envs.ATOM_MONO_ENABLE:
+        return None
+    return (
+        "mono kernels may serve, and keep copies of the weights "
+        "(ATOM_MONO_ENABLE=0 serves without them)"
+    )
+
+
+def parallel_unsupported(config) -> list[str]:
+    """Why a parallel first start does not take a launch, as far as its main
+    process can tell before anything starts: what would move the placeholders
+    or keep copies of them, what refuses the write of the checkpoint
+    (daemon._HeldLoad), and what its engines would refuse once it is written
+    (EngineCore.weights_stop_refusal). What only they can tell, they say then
+    (session.serve_notices)."""
+    eplb = "EPLB (--eplb-enable) would move experts under the checkpoint being written"
+    mono = mono_refusal()
+    draft = (
+        "its drafter is a checkpoint of its own, which a parallel first start "
+        "does not write"
+    )
+    kv = "its KV connector (P/D, an offload tier) takes no load of its weights"
+    spec = config.speculative_config
+    checks = (
+        (eplb, config.eplb_enable),
+        (mono, mono is not None),
+        ("--load_dummy loads no checkpoint", bool(config.load_dummy)),
+        (draft, bool(spec and spec.standalone_checkpoint())),
+        (kv, bool(config.kv_transfer_config)),
+    )
+    return [why for why, used in checks if used]
+
+
 class _InUse(RuntimeError):
     """The daemon on a launch's GPUs can neither be used nor be stopped."""
 
@@ -241,10 +280,11 @@ def _off(why: str) -> None:
 
 
 class _Engine:
-    """A launch's engine arguments, as `run_daemon` takes an API server's."""
+    """A launch's engine arguments, as `run_daemon` takes an API server's, and
+    whether it asked for a parallel first start."""
 
-    def __init__(self, model: str, kwargs: dict):
-        self.model, self.kwargs = model, kwargs
+    def __init__(self, model: str, kwargs: dict, placeholders: bool):
+        self.model, self.kwargs, self.placeholders = model, kwargs, placeholders
 
     def _get_engine_kwargs(self) -> dict:
         """A copy: a Config keeps and fills what it is given."""
@@ -257,12 +297,13 @@ def launch_engine(path: str) -> _Engine:
         return _Engine(*pickle.loads(base64.b64decode(json.load(f)["engine"])))
 
 
-def record_launch(model: str, kwargs: dict) -> str | None:
-    """Called by a launch's main process (ATOM_PRELOAD=1) before it starts
+def record_launch(model: str, kwargs: dict, placeholders: bool) -> str | None:
+    """Called by a launch's main process (ATOM_PRELOAD) before it starts
     any process: save its engine's arguments (LLMEngine's) and its
     environment, to start a daemon with. Returns the launch's name, which its
     session carries to its processes (session.open_session); None: the
-    launch goes without the cache."""
+    launch goes without the cache. ``placeholders``: saved with them, for
+    that daemon (a parallel first start)."""
     if os.getpid() == 1:
         # Its exit stops the container, and the daemon in it.
         _off(
@@ -273,14 +314,14 @@ def record_launch(model: str, kwargs: dict) -> str | None:
         return None
     launch = f"{os.getpid()}_{time.time()!r}"
     try:
-        _record_launch(launch, model, kwargs)
+        _record_launch(launch, model, kwargs, placeholders)
     except Exception as e:  # noqa: BLE001 - the launch runs all the same
         _off(f"its launch cannot be recorded ({e!r})")
         return None
     return launch
 
 
-def _record_launch(launch: str, model: str, kwargs: dict) -> None:
+def _record_launch(launch: str, model: str, kwargs: dict, placeholders: bool) -> None:
     d = socket_dir()
     # The records of launches that are gone, with any file beside one.
     for old in glob.glob(os.path.join(d, "launch_*.json*")):
@@ -297,10 +338,11 @@ def _record_launch(launch: str, model: str, kwargs: dict) -> None:
         env.pop(k, None)
         if k in os.environ:
             env[k] = os.environ[k]
+    engine = pickle.dumps((model, kwargs, placeholders))
     record = {
         # The daemon reads the engine's arguments back from this file.
         "argv": [sys.executable, "-m", __package__, "daemon", path],
-        "engine": base64.b64encode(pickle.dumps((model, kwargs))).decode(),
+        "engine": base64.b64encode(engine).decode(),
         "cwd": os.getcwd(),
         "env": env,
         "cpus": sorted(os.sched_getaffinity(0)),
@@ -349,7 +391,38 @@ def _spawn_daemon(launch: str) -> dict:
     return {"pid": pid, "log": log, "created": created}
 
 
-def stop_daemon(path: str, timeout_s: float = 180) -> int | None:
+_STOP_S = 180
+
+
+def _stop_pid(main: int, running, timeout_s: float) -> bool:
+    """SIGTERM to a daemon's main process, then wait while ``running()``:
+    False when it still does ``timeout_s`` later."""
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(main, signal.SIGTERM)
+    deadline = time.monotonic() + timeout_s
+    while running():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
+def stop_started(started: dict) -> None:
+    """Stop the daemon `_spawn_daemon` started, by its main pid (it may hold
+    no GPU to be found by yet), and wait until it has gone, which it has once
+    its ranks have. Raises, as `stop_daemon`, when it has not."""
+    pid, created = started["pid"], started["created"]
+    # Gone as it was started, or since: its pid may name another process.
+    if created is None or not _pid_running(pid, created):
+        return
+    if not _stop_pid(pid, lambda: _pid_running(pid, created), _STOP_S):
+        raise RuntimeError(
+            f"the weight cache daemon (pid {pid}) has not exited {_STOP_S}s after "
+            "SIGTERM"
+        )
+
+
+def stop_daemon(path: str, timeout_s: float = _STOP_S) -> int | None:
     """Stop the daemon holding this GPU (SIGTERM to its main process) and wait
     until its process on this GPU has exited, so its device memory is free.
     Returns the main pid; None when no daemon holds the GPU."""
@@ -382,18 +455,13 @@ def stop_daemon(path: str, timeout_s: float = 180) -> int | None:
             "stop the container. Stop the container, or run the daemon under an init "
             "process"
         )
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(main, signal.SIGTERM)
-    deadline = time.monotonic() + timeout_s
     # The GPU's process lets go of the lock early in its shutdown; its device
     # memory is free only once the process has exited.
-    while daemon_alive(path) or _pid_running(proc):
-        if time.monotonic() > deadline:
-            raise RuntimeError(
-                f"the weight cache daemon (pid {main}) has not exited on this GPU "
-                f"{timeout_s:.0f}s after SIGTERM (process {proc})"
-            )
-        time.sleep(0.5)
+    if not _stop_pid(main, lambda: daemon_alive(path) or _pid_running(proc), timeout_s):
+        raise RuntimeError(
+            f"the weight cache daemon (pid {main}) has not exited on this GPU "
+            f"{timeout_s:.0f}s after SIGTERM (process {proc})"
+        )
     return main
 
 
@@ -419,8 +487,13 @@ def uncacheable(key: dict) -> list[str] | None:
         return None
 
 
+def uncacheable_marks() -> list[str]:
+    """The marks here (mark_uncacheable), whatever load each is of."""
+    return glob.glob(os.path.join(socket_dir(), "uncacheable_*"))
+
+
 def forget_uncacheable() -> int:
-    marks = glob.glob(os.path.join(socket_dir(), "uncacheable_*"))
+    marks = uncacheable_marks()
     _remove(*marks)
     return len(marks)
 

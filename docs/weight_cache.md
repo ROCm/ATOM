@@ -21,15 +21,73 @@ EPLB.
 | `ATOM_PRELOAD` | Effect |
 | --- | --- |
 | `1` (or `true`, `yes`, `on`) | The launch starts a daemon with its engine's arguments if there is none, and maps its weights when the [cache key](#cache-key) matches. A daemon whose key does not match is replaced once; if that one cannot be used either, the launch loads from disk. |
-| `daemon` | An API server launched so only loads the weights and serves them to `ATOM_PRELOAD=1` servers; it takes no requests. Only the API server reads this value: an engine built elsewhere runs as usual. |
+| `parallel` | As `1`, and a daemon the launch starts hands its weights out before it has loaded them. For launches that could take a `load` (so with `ATOM_MONO_ENABLE=0`) and have no EPLB: see [A parallel first start](#a-parallel-first-start). |
+| `daemon` | An API server launched so only loads the weights and serves them to `ATOM_PRELOAD=1` (or `parallel`) servers; it takes no requests. Only the API server reads this value: an engine built elsewhere runs as usual. |
 | unset, `0`, `false`, `no`, `off` | Off. |
 
-- The first launch waits for the daemon's load. The restarts are what it
-  speeds up.
+- The first launch waits for the daemon's load (with `parallel` it starts
+  meanwhile). The restarts are what it speeds up.
 - The daemon exits after an hour without a connected server.
 - `python -m atom.model_loader.weight_cache status|shutdown [--force]` shows
   or stops this user's daemons. Their sockets and logs are in
   `/tmp/atom_weight_cache_<uid>`.
+
+## A parallel first start
+
+With `ATOM_PRELOAD=parallel` the daemon a launch starts loads placeholder
+values for the model (the loader's dummy weights), laid out as the
+checkpoint's are after their post-load processing, and hands them to that
+launch's ranks at once (a drafter it loads from its checkpoint first). The server maps them and starts as usual
+(what it reads from the checkpoint itself, its warm-up, its KV pool, its
+graphs) while the daemon writes the checkpoint into them, as a
+[`load`](#load) writes one. The server serves once that is done, however
+long it takes, and it has followed it as it follows a `load`: the KV and
+cached prefixes of its start are dropped, and its post-load hooks run again.
+
+Only the launch that starts the daemon starts this way. On a daemon it
+finds, a launch is as with `1` (what `parallel` refuses at startup is still
+refused): one that comes while the checkpoint is written waits for it as for
+a `load`, 15 minutes at most; then that launch fails (`ATOM_PRELOAD cannot
+use or replace the weight cache daemon`: the launch that started it uses it).
+
+It is for a launch that could take a `load` and has no EPLB. Any other
+exits and serves nothing (a launch that goes without the cache, below,
+still loads from disk):
+
+- Refused at startup, before anything is started: EPLB (`--eplb-enable`),
+  which would move experts under the write; mono kernels serving, which they
+  do by default (set `ATOM_MONO_ENABLE=0`); `--load_dummy`; a drafter that
+  is a checkpoint of its own, which the write does not write; a KV connector
+  (P/D, an offload tier).
+- What its engines can tell only once they run that they refuse of a `load`
+  (a post-load hook not declared in place; a drafter its ranks read from
+  disk) ends the launch once the checkpoint is written, with that reason.
+  Started again, it finds its daemon and starts as with `1`.
+- What else a `load`'s write processes refuse (see [`load`](#load): as a
+  model whose modules combine each other's weights at load) ends it with
+  that reason in the daemon's log. So does a parameter the checkpoint does
+  not write: it would keep its placeholder value.
+- If writing it fails, or the daemon goes while the launch starts (before
+  the checkpoint is written, or after and before the launch's main process
+  has attached to it), the launch exits, naming the daemon's log; a daemon
+  whose writing failed gives its weights to no launch, and stops once none
+  is connected. The same when the launch's ranks could not use the daemon's
+  weights (they stop it and load from disk): so with a model that builds
+  other modules for the loader's dummy weights, which the placeholders are,
+  than for a checkpoint's. Start it again without `parallel`.
+
+What nothing checks, and is the caller's to keep:
+
+- What the checkpoint's load sets and the placeholders' load does not, other
+  than parameters (a buffer the checkpoint fills, a flag a weight loader
+  sets): the daemon does not hold it, and its servers keep what they built,
+  that launch and every later one on that daemon.
+- A copy of a weight that a module makes in a forward, with no post-load hook
+  (see "Copies made after the load" in [Known limits](#known-limits)): the
+  warm-up runs on the placeholders, so the copy stays theirs.
+
+The KV pool is sized while the writing processes hold memory of their own on
+each GPU: it is a little smaller than a serial start's.
 
 ## What goes through the daemon
 
@@ -82,13 +140,18 @@ The server also falls back to a disk load:
   daemon records that and exits, and later launches with the same key load
   from disk at once, until the `shutdown` command.
 
+The launch that started its daemon with `parallel` exits where its daemon's
+weights cannot be used or its daemon has gone: see
+[A parallel first start](#a-parallel-first-start).
+
 Any other configuration whose launches all end on a disk load pays the
 daemon's load before its own: run it without `ATOM_PRELOAD`.
 
 The launch fails instead, with the reason:
 
 - when a daemon that would have to be replaced has other servers connected or
-  cannot be stopped;
+  cannot be stopped, or the one the launch started itself cannot be stopped
+  once the launch goes without the cache;
 - when applying the process state the daemon's load recorded, or setting up
   the model's MoE communication, fails after its weights were mapped;
 - when the daemon was started by an ATOM whose weight cache speaks another
@@ -248,6 +311,7 @@ A `load` is refused:
 - when a GPU has too little free memory for the largest group of modules, or
   for a drafter the daemon holds (see [Known limits](#known-limits));
 - while the daemon, or a server that has the weights, is still starting;
+- while the daemon is stopping;
 - for a server started with mono kernels on (`ATOM_MONO_ENABLE`, the
   default): they may keep copies of the weights. Start the servers with
   `ATOM_MONO_ENABLE=0` to use `load`;

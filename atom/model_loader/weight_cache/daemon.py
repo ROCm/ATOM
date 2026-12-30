@@ -4,7 +4,8 @@
 """The daemon (``ATOM_PRELOAD=daemon``): one process per GPU that builds
 and loads its shard as a server does (``init_model_env``, ``get_model``, and
 the drafter's own weights) and holds it, and a main process whose socket
-serves them all.
+serves them all. For a parallel first start a rank loads placeholders for the
+model and hands them out, and `_fill` writes the checkpoint into them.
 
 No engine, runner, scheduler or HTTP server: the daemon shares no port, store
 or communicator with the servers that use it, and serving features need no
@@ -111,6 +112,10 @@ logger = logging.getLogger("atom")
 
 # Without a connected server: an idle daemon still holds every GPU's weights.
 _IDLE_TIMEOUT_S = 3600
+# What a parallel first start's ranks hold until `_fill` has written their
+# checkpoint: the loader's dummy mode made to keep a forward finite
+# (`initialize_dummy_weights`): the server warms up on them.
+_PLACEHOLDERS = "xavier"
 
 
 def _config_json(model: str) -> dict | None:
@@ -204,13 +209,15 @@ def _launch(held, model: str):
     return store, ranks, [compute_key(cfg, rank) for rank, cfg in ranks]
 
 
-def run_daemon(engine_args) -> None:
+def run_daemon(engine_args, placeholders: bool) -> None:
     """Called in place of starting an engine (by the API server under
     ``ATOM_PRELOAD=daemon``, and by ``python -m atom.model_loader.weight_cache
     daemon`` with a launch's record): open the daemon's socket, start one
     process per GPU of the launch, report when all hold their weights, and
     stop them on SIGINT/SIGTERM (``python -m atom.model_loader.weight_cache
-    shutdown``), after the idle timeout or when one of them fails."""
+    shutdown``), after the idle timeout or when one of them fails.
+    ``placeholders``: the launch that starts it asked for a parallel first
+    start (its record says so; one started by hand has no such launch)."""
     model = engine_args.model
     config, _ = prepare_config(model, **engine_args._get_engine_kwargs())
     # What a `load` lays another checkpoint out from and compares it with
@@ -225,7 +232,7 @@ def run_daemon(engine_args) -> None:
     procs = [
         ctx.Process(
             target=_serve_rank,
-            args=(rank, cfg, ready, i, pipes[i][1], keys[i]),
+            args=(rank, cfg, ready, i, pipes[i][1], keys[i], placeholders),
             name=f"WeightCache{i}",
         )
         for i, (rank, cfg) in enumerate(ranks)
@@ -245,13 +252,24 @@ def run_daemon(engine_args) -> None:
     # The GPU each rank holds, and the processes of a `load` under way.
     gpus, loaders = [None] * n, []
     server.load = lambda model, only=None, said=None: _load(
-        held, model, server, gpus, keys, loaders, only, said
+        held, model, server, gpus, keys, loaders, only, said, fill=None
     )
     server.restore = lambda said: _restore(server, gpus, said)
+    # A parallel first start: its ranks hand out placeholders, written meanwhile.
+    server.filling = placeholders
+    if placeholders:
+        server._changing.acquire()  # before a rank holds any: `_fill` lets go
     # They copy the checkpoint to their GPUs as a model runner does.
     with scoped_env(**pageable_copy_env()):
         for p in procs:
             p.start()
+    if placeholders:
+        threading.Thread(
+            target=_fill,
+            args=(held, server, gpus, keys, loaders, all_serving),
+            name="weight-cache-fill",
+            daemon=True,
+        ).start()
     serving: set[int] = set()
     exited = []
     while not (signaled or idle):
@@ -265,8 +283,9 @@ def run_daemon(engine_args) -> None:
             server.serves(gpus[i])
             if len(serving) == n:
                 all_serving.set()
+                held_as = "placeholders" if placeholders else "weights"
                 logger.info(
-                    f"{_TAG} daemon ready: {n} rank(s) hold their weights "
+                    f"{_TAG} daemon ready: {n} rank(s) hold their {held_as} "
                     f"({time.monotonic() - t0:.0f}s)"
                 )
         exited = [p for p in procs if p.exitcode is not None]
@@ -281,13 +300,36 @@ def run_daemon(engine_args) -> None:
         names = [p.name for p in gone]
         say(f"{_TAG} daemon process(es) {names} exited; stopping the daemon")
     server.stopping = True  # no server gets weights that are about to go
+    # A load's write processes are `_load`'s to reap: only ended from here.
+    for p in loaders:
+        with contextlib.suppress(ValueError):  # closed: it has reaped that one
+            if p.pid:
+                p.terminate()
     # Each lets go of its GPU and exits.
-    shutdown_all_processes(procs + loaders, 60)
+    shutdown_all_processes(procs, 60)
     server.close()
     del store
     logger.info(f"{_TAG} daemon stopped")
     if failed:
         raise SystemExit(1)
+
+
+def _fill(held, server, gpus, keys, loaders, all_serving) -> None:
+    """A parallel first start: write the checkpoint into the placeholders the
+    ranks hand out, as a `load` writes one, under ``server._changing``
+    (`run_daemon` took it). One that fails leaves them stopped for good."""
+    try:
+        why = _load(held, None, server, gpus, keys, loaders, fill=all_serving)
+    except Exception as e:  # said with its traceback, and the weights stopped
+        logger.exception(f"{_TAG} daemon: writing its checkpoint raised")
+        why = [repr(e)]
+    try:
+        if why:
+            logger.error(f"{_TAG} daemon: its weights stay placeholders: {why}")
+            server.stop(firm=True)
+    finally:  # whatever the stop does: the launch that waits is answered
+        server.filling = False
+        server._changing.release()
 
 
 def _restore(server, gpus, said: dict) -> list[str]:
@@ -332,7 +374,9 @@ def _restore(server, gpus, said: dict) -> list[str]:
     return failed * bool(why) + why
 
 
-def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> list[str]:
+def _load(
+    held, model, server, gpus, keys, loaders, only=None, said=None, *, fill
+) -> list[str]:
     """`load`: write the checkpoint at ``model`` into the storages this
     daemon's ranks hold, for the servers that have them and for launches to
     come: a group of modules at a time (_load_rank), with the servers stopped
@@ -340,16 +384,18 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
     daemon started with (run_daemon); ``model`` None: the checkpoint it
     holds, written again where a load leaves it; ``only``: just the groups of
     modules these storages are in ({GPU: their keys}); ``said``: told that it
-    began to write (``writing``) and how many bytes it wrote."""
+    began to write (``writing``) and how many bytes it wrote; ``fill``: `_fill`
+    writes placeholders, held by every rank once it is set: no server is asked
+    or stopped."""
     again, model = model is None, model or server.model
     if model != server.model and not (os.path.isabs(model) and os.path.isdir(model)):
         # Nothing but a local directory: no Hub lookup, and no path that
         # means another one to the daemon than to the server that was asked.
         why = f"{model} is not the absolute path of a directory here"
         return [f"{why}: a load takes a local checkpoint"]
-    if None in gpus:
+    if None in gpus and not fill:
         return ["the daemon's ranks have not all taken their GPUs yet"]
-    why = server.cannot_stop()
+    why = [] if fill else server.cannot_stop()
     if why:
         return why
     try:
@@ -378,7 +424,7 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
         # could not take other weights.
         waits = server.stopped or server.unfollowed
         return server.resume(changed=False) if waits else []
-    why = server.cannot_stop(rewrite=True)
+    why = [] if fill else server.cannot_stop(rewrite=True)
     if why:
         return ["a server that has the weights cannot take others:"] + why
     t0 = time.monotonic()
@@ -395,10 +441,14 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
         with scoped_env(**pageable_copy_env()):
             for p in loaders:
                 p.start()
+        if server.stopping:  # started past its notice (run_daemon): reaped below
+            return ["the daemon is shutting down"]
         # Theirs alone from here: one that dies ends its pipe, so no send to
         # it waits for good.
         for _, theirs in pipes:
             theirs.close()
+        if fill:
+            fill.wait()  # they started up while the ranks loaded their placeholders
         for gpu, conn in zip(gpus, conns):
             payload = server._ask(gpu, "payload")
             with contextlib.suppress(OSError):  # it has gone: _loaded says why
@@ -411,13 +461,14 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
         # Every rank writes the same ones: a group's load may be collective.
         groups = None if only is None else sorted(set().union(*needs))
         t1 = time.monotonic()
-        why = [] if server.stopped else server.stop(load=model, restore=again)
+        why = [] if fill or server.stopped else server.stop(load=model, restore=again)
         if why:
             return ["a server that has the weights cannot stop using them:"] + why
         if said is not None:
             said["writing"] = True  # from here a failure, no longer a refusal
         for gpu, conn in zip(gpus, conns):
-            server._tell(gpu, "writing")
+            if not fill:
+                server._tell(gpu, "writing")
             with contextlib.suppress(OSError):  # it has gone: _loaded says why
                 conn.send(groups)  # the go
         # The keys they are under now, and the storages each wrote.
@@ -444,7 +495,8 @@ def _load(held, model, server, gpus, keys, loaders, only=None, said=None) -> lis
         why = server.resume(changed=True, keys=dict(zip(gpus, new)), model=model)
         logger.info(
             f"{_TAG} daemon: loaded {model} into the weights it holds (ready in "
-            f"{t1 - t0:.1f}s, servers stopped for {time.monotonic() - t1:.1f}s)"
+            f"{t1 - t0:.1f}s, {'written in' if fill else 'servers stopped for'} "
+            f"{time.monotonic() - t1:.1f}s)"
         )
         if why:
             return ["the weights are loaded, but a server cannot go on:"] + why
@@ -625,7 +677,7 @@ class _HeldLoad:
     """get_model's loader for a `load`: build on meta, and write the
     checkpoint into the storages the daemon's rank holds (``held``: their
     payload), a group of modules at a time (_Groups), once the main process
-    says the servers are stopped. So the model's weights are never there
+    says no server serves on them. So the model's weights are never there
     twice; its drafter's are, until `_write_draft` has written them.
     ``only``: write just the groups these storages lie in (the main process
     says which, once it has every rank's); ``wrote``: what was written then."""
@@ -702,6 +754,10 @@ class _HeldLoad:
         export, process = held["export"], held["process"]
         with params_on_meta():
             model = build_model(config, model_class, device)
+        # A parameter built under several names (tied) is written under any.
+        aliases: dict[int, set] = {}
+        for name, p in model.named_parameters(remove_duplicate=False):
+            aliases.setdefault(id(p), set()).add(name)
         why = _diff_key(held["structure"], exported_structure(structure(model), export))
         if why:
             raise RuntimeError(f"it builds another model than the one held: {why[:8]}")
@@ -753,7 +809,7 @@ class _HeldLoad:
                 needs.append(self.DRAFT)
         states = [process_snapshot(config)]
         self.conn.send((None, needs))  # ready
-        chosen = self.conn.recv()  # the go: the servers are stopped
+        chosen = self.conn.recv()  # the go: no server serves on the weights now
         if chosen is not None:
             groups.select(chosen)
             self.wrote = groups.storages(groups.order())
@@ -766,6 +822,7 @@ class _HeldLoad:
         changed = process_export(states)
         # What the held load wrote and this one did not keeps the old values.
         lacks = set(held["loaded"]) - loaded
+        lacks -= set().union(*(a for a in aliases.values() if a & loaded))
         _same_state_left(
             "it",
             _leftover_meta(model) + changed["unshippable"],
@@ -846,11 +903,14 @@ def _loaded(procs, conns) -> tuple[list[str], list]:
     return [], [s[1] for s in sent]
 
 
-def _serve_rank(rank: int, config, ready, index: int, conn, launch_key) -> None:
+def _serve_rank(
+    rank: int, config, ready, index: int, conn, launch_key, placeholders: bool
+) -> None:
     """One GPU's daemon process: load this rank's shard, then give it to the
     main process when that asks on ``conn``, until stopped. ``index``: this
     rank on ``ready``, where it reports the GPU it holds and that it serves;
-    ``launch_key``: what a launch's main process knows this load by."""
+    ``launch_key``: what a launch's main process knows this load by;
+    ``placeholders``: a parallel first start's, which `_fill` writes."""
     gpu = _rank_process(rank, config, "WeightCache")
     t0 = time.perf_counter()
     # Hold the GPU first: until then servers and `shutdown` cannot see this daemon.
@@ -871,7 +931,9 @@ def _serve_rank(rank: int, config, ready, index: int, conn, launch_key) -> None:
     # MoE communication setup is left to the servers that take the weights.
     loader.MOE_PREPARE_FINALIZE = False
     device = _init_env(config, rank)
-    holder, pool = _load_and_serve(config, rank, device, conn, lock, t0, launch_key)
+    holder, pool = _load_and_serve(
+        config, rank, device, conn, lock, t0, launch_key, placeholders
+    )
     # A flag: a handler that takes a lock could land inside its holder.
     signaled = []
     signal.signal(signal.SIGTERM, lambda *_: signaled.append(1))
@@ -913,19 +975,33 @@ def _load_and_export(config, build, load) -> SimpleNamespace:
 class _DaemonLoad:
     """get_model's loader in the daemon: the disk load and what it changed;
     then the drafter's own weights, apart (each client binds them to its own
-    target)."""
+    target). ``placeholders``: the model's load reads nothing and leaves
+    those, laid out as the checkpoint's are."""
 
-    def __init__(self, rank: int):
-        self.rank = rank
+    def __init__(self, rank: int, placeholders: bool):
+        self.rank, self.placeholders = rank, placeholders
         self.draft = None
 
     def __call__(self, config, model_class, device):
         self.key = compute_key(config, self.rank)
+        dummy = config.load_dummy
+        if self.placeholders:
+            # After the key, the checkpoint's as the launch has it. On this
+            # process's Config: what the model builds and loads by.
+            config.load_dummy = _PLACEHOLDERS
+
+        def load(model):
+            # Placeholders overwrite every parameter: the fill, as any load after
+            # it, writes each or fails.
+            names = model.named_parameters() if self.placeholders else ()
+            built = {name for name, _ in names}
+            return load_weights(model, config) | built
+
         self.rec = _load_and_export(
-            config,
-            lambda: build_model(config, model_class, device),
-            lambda model: load_weights(model, config),
+            config, lambda: build_model(config, model_class, device), load
         )
+        # The model's only: what a drafter loaded decides what it shares.
+        config.load_dummy = dummy
         if config.speculative_config:
             try:
                 drafter = _build_draft(config, device, self.rec.model, self.rank)
@@ -1030,11 +1106,12 @@ def _own_device_memory(device) -> int:
     return max(own or 0, torch.cuda.memory_reserved(device))
 
 
-def _load_and_serve(config, rank, device, conn, lock, t0, launch_key):
+def _load_and_serve(config, rank, device, conn, lock, t0, launch_key, placeholders):
     """Load this rank's shard and export it: (what gives it to the main
-    process on ``conn``, the pool that holds it)."""
+    process on ``conn``, the pool that holds it). ``placeholders``: in place
+    of the shard, handed out unchecked until `_fill` has written it."""
     label = worker_process_name(config, rank)
-    load = _DaemonLoad(rank)
+    load = _DaemonLoad(rank, placeholders)
     get_model(config, device, load)
     rec = load.rec
     export, process = rec.export, rec.process
@@ -1078,6 +1155,8 @@ def _load_and_serve(config, rank, device, conn, lock, t0, launch_key):
             for p, keys in plan_storages(draft["export"]["plan"]).items()
         )
     holder = _Holder(conn, payload, views, label, lock, places)
+    if placeholders:
+        holder.filling = True
     lock.set_state("serving", bytes=total)
     entries = sum(
         len(i["params"]) + len(i["buffers"]) + len(i["attrs"])

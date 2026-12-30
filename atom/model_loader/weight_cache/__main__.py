@@ -58,6 +58,8 @@ def _status(launches: dict) -> None:
                     line += f", {st.get('bytes', 0) / (1 << 30):.1f} GiB, {r.get('clients', '?')} server(s) connected"
                     if r.get("clients") == 0:
                         line += f", idle {_age(r.get('idle_s', 0))}"
+                    if r.get("filling"):
+                        line += ", PLACEHOLDERS (its first load is being written)"
                     if r.get("poisoned"):
                         line += ", WEIGHTS NOT AS LOADED (a load under way or failed, or a server wrote them): not given out"
                     if r.get("stopped"):
@@ -134,14 +136,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.command == "daemon" and args.launch is None:
-        parser.error("daemon takes the file a launch recorded (ATOM_PRELOAD=1)")
+        parser.error("daemon takes the file a launch recorded (ATOM_PRELOAD)")
     if args.command != "daemon" and args.launch is not None:
         parser.error(f"unrecognized arguments: {args.launch}")
     if args.command == "daemon":
         # The GPU stack is behind it: `status` and `shutdown` run without.
         from atom.model_loader.weight_cache.daemon import run_daemon
 
-        run_daemon(launch_engine(args.launch))
+        engine = launch_engine(args.launch)
+        run_daemon(engine, engine.placeholders)
         return 0
     if args.command == "shutdown" and forget_uncacheable():
         print("forgot the loads found uncacheable")
