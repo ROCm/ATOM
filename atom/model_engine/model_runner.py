@@ -2677,8 +2677,24 @@ class ModelRunner:
             )
             available_for_kv_budget -= connector_bytes
         fixed_overhead = non_kv_overhead + extra_reserve + connector_bytes
+        groups = (
+            (get_tp_group(), get_pcp_group())
+            if torch.distributed.is_initialized()
+            else ()
+        )
         memory = None
         if measured_plan:
+            # Agreed, so every rank refuses a bad reading together.
+            readable = 0 <= free <= total
+            for group in groups:
+                if group.world_size > 1:
+                    readable = group_agree(readable, group.cpu_group)
+            if not readable:
+                raise RuntimeError(
+                    f"the driver reports {free} B free of {total} B here or on a "
+                    "peer rank; the KV pool cannot be sized from that "
+                    "(ATOM_KV_MEMORY_PLAN)"
+                )
             memory = self._measured_memory_plan(
                 total,
                 free,
@@ -2703,11 +2719,6 @@ class ModelRunner:
             fixed_overhead = memory.non_kv_peak
         # Every worker builds its pool at rank 0's count, so take the group
         # minimum before any rank raises alone and leaves the others waiting.
-        groups = (
-            (get_tp_group(), get_pcp_group())
-            if torch.distributed.is_initialized()
-            else ()
-        )
         free, available_for_kv_budget = agree_kv_budget(
             free, available_for_kv_budget, groups
         )
@@ -5838,11 +5849,6 @@ class ModelRunner:
     ) -> MemoryPlan:
         """`ATOM_KV_MEMORY_PLAN`: the KV budget's inputs, every byte measured or
         named; the margin is derived from the measurement, not a fixed share."""
-        if not 0 <= free <= total:
-            raise RuntimeError(
-                f"the driver reports {free} B free of {total} B; the KV pool "
-                "cannot be sized from that (ATOM_KV_MEMORY_PLAN)"
-            )
         memory = MemoryPlan(
             total=total,
             budget=int(total * self.config.gpu_memory_utilization),

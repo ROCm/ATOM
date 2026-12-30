@@ -18,9 +18,9 @@ from typing import Any
 
 logger = logging.getLogger("atom")
 
-# Skips that are about pressure on blocks or slots; every other skip is a
-# condition the request does not meet.
-LIMIT_REASONS = ("watermark", "max_frac", "pool_full", "seq_slots")
+# Skips that are about pressure on blocks, slots or stage memory; every other
+# skip is a condition the request does not meet.
+LIMIT_REASONS = ("watermark", "max_frac", "pool_full", "seq_slots", "stage_memory")
 
 
 class EarlyLoadState:

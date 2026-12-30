@@ -1890,6 +1890,32 @@ def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
         runner.get_num_blocks()
 
 
+def test_get_num_blocks_refuses_a_peers_bad_reading_with_the_plan(
+    monkeypatch, runner_module
+):
+    """With ATOM_KV_MEMORY_PLAN a rank whose own reading is fine still raises
+    when a peer's driver reports more free than total, so no rank raises alone."""
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    pair = SimpleNamespace(world_size=2, cpu_group=None)
+    monkeypatch.setattr(runner_module, "get_tp_group", lambda: pair)
+    monkeypatch.setattr(runner_module, "get_pcp_group", lambda: pair)
+    votes = []
+    monkeypatch.setattr(
+        runner_module, "group_agree", lambda ok, group: votes.append(ok) and False
+    )
+    with pytest.raises(RuntimeError, match="here or on a peer rank"):
+        runner.get_num_blocks()
+    assert votes and votes[0] is True  # this rank's own reading was fine
+
+
 _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 _CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
 

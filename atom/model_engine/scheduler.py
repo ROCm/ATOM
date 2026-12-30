@@ -7172,7 +7172,8 @@ class Scheduler:
         * The head is blocked while an early load is settled and waiting
           behind it. The head is the first entry Phase 2 would try; it is
           blocked on slots (`len(running) + parked >= max_num_seqs`) or on
-          blocks (`can_allocate_memoized(head) < 0`). Then the settled early
+          blocks (`can_allocate_memoized(head) < 0`), or the `stage_memory`
+          gate stops admission. Then the settled early
           loads move ahead too, so the owner can run and release its
           blocks/slot. This can happen on a later tick than the completion,
           after the completion event was consumed.
@@ -7232,8 +7233,12 @@ class Scheduler:
             slots_full = (
                 len(self.running) + self._num_parked_remote_kv >= self.max_num_seqs
             )
+            # A closed `stage_memory` gate counts too: the parked owner keeps it
+            # closed until it runs.
             head_blocked = head is not None and (
-                slots_full or self.block_manager.can_allocate_memoized(head) < 0
+                slots_full
+                or self.block_manager.can_allocate_memoized(head) < 0
+                or self._stage_memory_stops()
             )
         # A settled early load waiting behind a head that can run stays put.
         if not recving and not head_blocked:
