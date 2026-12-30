@@ -177,8 +177,10 @@ class ConnectorSourceTest(unittest.TestCase):
         self.assertIn("MoRIIOConstants.WRITE_REQ", body)
         self.assertIn("MoRIIOConstants.WRITE_DONE", body)
         # The listener thread must not touch the RDMA engine.
-        self.assertIn("self._write_requests.put(", body)
-        self.assertNotIn("_write_blocks", body)
+        self.assertIn("self._queue_write_request(", body)
+        queued = self.segment("_queue_write_request")
+        self.assertIn("self._write_requests.put(", queued)
+        self.assertNotIn("_write_blocks", body + queued)
 
     def test_a_bad_write_frame_cannot_kill_the_listener(self):
         body = self.segment("_handshake_listener")
@@ -246,7 +248,7 @@ class ConnectorSourceTest(unittest.TestCase):
             self.assertIn("_fail_before_transfer", caller, path)
 
     def test_a_rejected_request_does_not_take_down_the_rank(self):
-        body = self.segment("_issue_read_for_req")
+        body = self.segment("_post_read")
         # start_load_kv runs on the worker's busy_loop, so an escaping exception
         # takes down the async proc of the rank, not just the request.
         self.assertIn("except Exception:", body)

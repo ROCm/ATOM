@@ -154,6 +154,10 @@ class ConnectorBehaviourTest(unittest.TestCase):
         conn._failed_before_read = set()
         conn._recving_transfers = {}
         conn.request_id_to_transfer_id = {}
+        conn.remote_moriio_metadata = {
+            "engine_dp0": types.SimpleNamespace(server_id="")
+        }
+        conn._handshake_lock = threading.RLock()
         conn.moriio_wrapper = types.SimpleNamespace(
             lock=threading.Lock(),
             send_notify=lambda transfer_id, host, port: notified.append(transfer_id),
@@ -325,6 +329,7 @@ class WritePathTest(unittest.TestCase):
             )
             for name in names
         }
+        conn._server_id = ""
         conn._write_requests = queue.Queue()
         conn._pending_writes = []
         conn._write_handshakes = {}
@@ -625,18 +630,17 @@ class WritePathTest(unittest.TestCase):
 
     def test_a_malformed_push_request_is_dropped_not_raised(self):
         conn = self.make(producer=True)
-        for bad in (
-            {},
-            {"transfer_id": "not-an-id"},
-            ["not", "a", "dict"],
-            self.push_request(decode_host=None),
-        ):
-            conn._write_requests.put(bad)
-        # Raising here would take down the producer rank's worker loop.
+        # Queued, it would take down the producer rank's worker loop.
         with self.assertLogs("atom", "ERROR") as logs:
-            conn._service_write_requests()
+            for bad in (
+                {},
+                {"transfer_id": "not-an-id"},
+                ["not", "a", "dict"],
+                self.push_request(decode_host=None),
+            ):
+                conn._queue_write_request(bad)
         self.assertEqual(len(logs.output), 4)
-        self.assertEqual(conn._pending_writes, [])
+        self.assertTrue(conn._write_requests.empty())
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())
 
@@ -797,8 +801,9 @@ class WritePathTest(unittest.TestCase):
             "bad": (time.monotonic() + 300, meta),
             "good": (time.monotonic() + 300, meta),
         }
-        conn._ready_requests.put(("bad", meta, RuntimeError("producer gone")))
-        conn._ready_requests.put(("good", meta, None))
+        conn._remote_agents["10.0.0.1:7301_dp0"] = {"agent"}
+        conn._ready_requests.put(("bad", meta, True, RuntimeError("producer gone")))
+        conn._ready_requests.put(("good", meta, True, None))
         with self.assertLogs("atom", "ERROR"):
             conn._issue_ready_reads()
         self.assertEqual(issued, ["good"])
@@ -820,7 +825,7 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(conn._failed_before_read, {"r"})
         self.assertEqual(len(conn.notified), 1)
         # A handshake finishing after that must not start a read for it.
-        conn._ready_requests.put(("r", self.recv_meta([4], [10]), None))
+        conn._ready_requests.put(("r", self.recv_meta([4], [10]), True, None))
         conn._issue_ready_reads()
         self.assertEqual(issued, [])
 
@@ -858,7 +863,12 @@ class WritePathTest(unittest.TestCase):
         self.assertIn("10.0.0.1:7301_dp0", conn._remote_agents)
 
     def test_a_read_that_fails_part_way_waits_for_what_it_posted(self):
+        import types
+
         conn = self.make(producer=False)
+        conn.remote_moriio_metadata["10.0.0.1:7301_dp0"] = types.SimpleNamespace(
+            server_id=""
+        )
         posted = FakeStatus("progress")
 
         def post_one_then_fail(**_kwargs):
@@ -1229,6 +1239,7 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.dp_rank = 0
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
+        sched._server_id = ""
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}
         return sched
@@ -1292,6 +1303,7 @@ class WrapperMessagingTest(unittest.TestCase):
         cls.module = moriio_engine
 
     def setUp(self):
+        import threading
         import types
 
         self.sockets = []
@@ -1314,6 +1326,7 @@ class WrapperMessagingTest(unittest.TestCase):
         self.module.make_zmq_socket = make_socket
         self.wrapper = object.__new__(self.module.MoRIIOWrapper)
         self.wrapper._sockets = {}
+        self.wrapper._sockets_lock = threading.Lock()
 
     def tearDown(self):
         self.module.make_zmq_socket = self.original

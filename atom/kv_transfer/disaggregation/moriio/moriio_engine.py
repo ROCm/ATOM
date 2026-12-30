@@ -42,9 +42,10 @@ class MoRIIOWrapper:
 
     Thread-safety:
         ``transfer_status``, ``done_req_ids``, ``done_write_cache_req_ids``,
-        and ``done_remote_allocate_req_dict`` are guarded by ``self.lock``.  The ZMQ socket cache ``self._sockets``
-        is *not* thread-safe — callers must ensure ``send_notify`` and
-        ``send_message`` are invoked from a single thread.
+        and ``done_remote_allocate_req_dict`` are guarded by ``self.lock``.
+        ``send_notify`` and ``send_message`` may be called from any thread: a
+        ZMQ socket is not thread-safe, so each looks its socket up and sends
+        under ``self._sockets_lock``.
 
     Args:
         moriio_engine: MoRIIO IOEngine instance.
@@ -82,6 +83,7 @@ class MoRIIOWrapper:
 
         # ZMQ socket cache keyed by endpoint path
         self._sockets: dict[str, zmq.Socket] = {}
+        self._sockets_lock = threading.Lock()
 
     def set_moriio_engine(self, moriio_engine: Any) -> None:
         """Assign the MoRIIO engine (must not be None)."""
@@ -337,33 +339,37 @@ class MoRIIOWrapper:
             logger.warning("Cannot send notification: missing remote_ip or remote_port")
             return
 
-        path, sock = self._dealer(remote_ip, remote_port)
         id_list = req_ids if isinstance(req_ids, list) else [req_ids]
-        try:
-            for rid in id_list:
-                rid_str = str(rid) if isinstance(rid, int) else rid
-                if not isinstance(rid_str, str):
-                    logger.warning("Skipping non-string req_id of type %s", type(rid))
-                    continue
-                sock.send_multipart(
-                    [MoRIIOConstants.POP_DONE_RECV, rid_str.encode("utf-8")]
-                )
-        except Exception as e:
-            logger.error("Failed to send notification to %s: %s", path, e)
-            self._sockets.pop(path, None)
-            raise
+        with self._sockets_lock:
+            path, sock = self._dealer(remote_ip, remote_port)
+            try:
+                for rid in id_list:
+                    rid_str = str(rid) if isinstance(rid, int) else rid
+                    if not isinstance(rid_str, str):
+                        logger.warning(
+                            "Skipping non-string req_id of type %s", type(rid)
+                        )
+                        continue
+                    sock.send_multipart(
+                        [MoRIIOConstants.POP_DONE_RECV, rid_str.encode("utf-8")]
+                    )
+            except Exception as e:
+                logger.error("Failed to send notification to %s: %s", path, e)
+                self._sockets.pop(path, None)
+                raise
 
     def send_message(
         self, frames: list[bytes], remote_ip: str, remote_port: str | int
     ) -> None:
         """Send one multipart message to a peer's handshake listener."""
-        path, sock = self._dealer(remote_ip, remote_port)
-        try:
-            sock.send_multipart(frames)
-        except Exception as e:
-            logger.error("Failed to send %s to %s: %s", frames[0], path, e)
-            self._sockets.pop(path, None)
-            raise
+        with self._sockets_lock:
+            path, sock = self._dealer(remote_ip, remote_port)
+            try:
+                sock.send_multipart(frames)
+            except Exception as e:
+                logger.error("Failed to send %s to %s: %s", frames[0], path, e)
+                self._sockets.pop(path, None)
+                raise
 
     def _dealer(self, remote_ip: str, remote_port: str | int) -> tuple[str, Any]:
         """The cached DEALER socket for a peer, created on first use."""
@@ -394,9 +400,10 @@ class MoRIIOWrapper:
         logger.debug(
             "Shutting down MoRIIOWrapper, closing %d sockets", len(self._sockets)
         )
-        for path, sock in self._sockets.items():
-            try:
-                sock.close(linger=0)
-            except Exception as e:
-                logger.warning("Error closing socket for %s: %s", path, e)
-        self._sockets.clear()
+        with self._sockets_lock:
+            for path, sock in self._sockets.items():
+                try:
+                    sock.close(linger=0)
+                except zmq.ZMQError as e:
+                    logger.warning("Error closing socket for %s: %s", path, e)
+            self._sockets.clear()

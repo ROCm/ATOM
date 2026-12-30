@@ -323,7 +323,7 @@ def scheduler(*, slots: int = 8, role: str = "kv_producer"):
         kv_transfer_config={"kv_role": role},
         tensor_parallel_size=8,
         parallel_config=types.SimpleNamespace(
-            data_parallel_size=1, data_parallel_rank=0
+            data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
         ),
         state_transfer_slots=slots,
     )
@@ -477,6 +477,7 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
     config = types.SimpleNamespace(
         kv_transfer_config={"kv_role": "kv_producer", "moriio_mode": "write"},
         kv_cache_block_size=2,
+        parallel_config=types.SimpleNamespace(server_instance_id=""),
         state_transfer_slots=transfer_slots,
     )
     with mock.patch.multiple(
