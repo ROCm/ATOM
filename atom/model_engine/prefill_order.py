@@ -451,14 +451,14 @@ class ShortestFirstAdmission(ArrivalOrder):
         in order, while it fits the reserve -- a head that would not finish in
         it, or that the long-prefill cap would cut (a tier resume is never
         cut), ends the count, as it would only become one more partial. Heads
-        Phase 2 walks past this step are not counted: up to its bypass limit,
-        one with a tier load coming or a pending lookup or shared prefix
-        (P/D, whose admission gate Phase 2 also walks past, is refused at
-        startup). The count stops where
-        admission's probe stops (an allocation refusal, the remote-KV slots,
-        an in-flight prefix wait). 0 when off, when no slot is free, or when
-        the partials would be left less than one aligned chunk unit. Probes
-        without recording."""
+        Phase 2 walks past this step are not counted: one with a tier load
+        coming, one held at a P/D connector's admission gate and, up to the
+        bypass limit, one with a pending lookup or shared prefix or, on a P/D
+        prefill server, one that does not fit the pool (`blocked_head_walk`).
+        The count stops where admission's probe stops (an allocation refusal,
+        the remote-KV slots, an in-flight prefix wait). 0 when off, when no
+        slot is free, or when the partials would be left less than one aligned
+        chunk unit. Probes without recording."""
         cap = self.reserve_tokens
         slots = sched.max_num_seqs - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
@@ -466,6 +466,7 @@ class ShortestFirstAdmission(ArrivalOrder):
         need = 0
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
+        now = time.monotonic()
         for seq in sched._waiting_prefills():
             if slots <= 0:
                 break
@@ -474,14 +475,21 @@ class ShortestFirstAdmission(ArrivalOrder):
                 # From where the load left it; Phase 2 resumes it uncapped.
                 tokens = max(0, seq.num_tokens - tier_waiter[1])
             else:
-                if bm.shared_prefix_pending(seq) or sched._head_waits_on_tier_lookup(
+                if sched._held_at_admission_gate(seq):
+                    continue  # and the heads behind it do not pay for it
+                parked = bm.shared_prefix_pending(
                     seq
-                ):
+                ) or sched._head_waits_on_tier_lookup(seq)
+                if not parked:
+                    cached_blocks = bm.can_allocate_memoized(seq)
+                    parked = cached_blocks < 0 and sched._blocked_head_skippable(
+                        seq, now
+                    )
+                if parked:
                     bypass -= 1
                     if bypass < 0:
                         break
                     continue
-                cached_blocks = bm.can_allocate_memoized(seq)
                 if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
                     break
                 resume = cached_blocks * bm.hash_block_size
@@ -542,25 +550,16 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # has been written or run for it.
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
-        # Refused where it has not been run: it was measured only with DP=1
-        # and an offload connector (whose tier resumes and parked remote-KV
-        # requests the sort and the reserve handle).
-        from atom.kv_transfer.disaggregation.factory import (
-            PD_TRANSFER_BACKENDS,
-            KVConnectorFactory,
-        )
+        from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 
         if config.parallel_config.data_parallel_size > 1:
             # The sort runs before the delayer reads the queue, so it would
             # change what a rank reports to the group.
             refusal = "data parallelism (DP > 1)"
-        # The factory's own walk (any role, `multi` at any depth); a config it
-        # cannot walk (None) is the factory's error, raised building it.
-        elif any(
-            name in PD_TRANSFER_BACKENDS
-            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
-        ):
-            refusal = "prefill/decode disaggregation (a P/D transfer connector)"
+        elif pd_roles(config).consumer:
+            # Its queue holds receives, which compute nothing here: neither the
+            # sort nor the reserve tells them from local prefills.
+            refusal = "a P/D decode instance (kv_role kv_consumer or kv_both)"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
     else:

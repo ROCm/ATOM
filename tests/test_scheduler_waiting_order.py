@@ -18,6 +18,7 @@ import types
 from unittest import mock
 
 import pytest
+from aiter_stub import atom_without_aiter
 from conftest import MockConfig
 
 from atom.model_engine.prefill_order import (
@@ -26,6 +27,9 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+
+with atom_without_aiter() as load:
+    moriio = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
 
 # The real `Config` always has `parallel_config`; the test stand-in carries it.
 _ONE_RANK = types.SimpleNamespace(data_parallel_size=1)
@@ -491,96 +495,194 @@ def test_runs_with_an_offload_connector(age_s, reserve):
         assert (order.age_s, order.reserve_tokens) == (age_s, reserve)
 
 
+def _multi(*connectors):
+    return {"kv_connector": "Multi", "connectors": list(connectors)}
+
+
 @SWITCHES
 @pytest.mark.parametrize(
-    ("setting", "what"),
+    "kv",
     [
-        (
-            {"parallel_config": types.SimpleNamespace(data_parallel_size=2)},
-            "DP > 1",
-        ),
-        (
-            {"kv_transfer_config": {"kv_connector": "mooncake"}},
-            "prefill/decode disaggregation",
-        ),
-        (
-            {"kv_transfer_config": {"kv_connector": "moriio"}},
-            "prefill/decode disaggregation",
-        ),
-        (  # no name: the default backend, moriio
-            {"kv_transfer_config": {"kv_role": "kv_producer"}},
-            "prefill/decode disaggregation",
-        ),
-        (  # kv_both: Mooncake builds a consumer for any role but kv_producer
-            {"kv_transfer_config": {"kv_connector": "mooncake", "kv_role": "kv_both"}},
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "Multi",
-                    "connectors": [
-                        {"kv_connector": " MoRIIO ", "kv_role": "kv_both"},
-                        {"kv_connector": "lmcache_mp", "kv_role": "offload"},
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "Multi",
-                    "connectors": [
-                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
-                        {"kv_connector": "lmcache_offload", "kv_role": "offload"},
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "moriio",
-                    "kv_role": "kv_consumer",
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "multi",
-                    "connectors": [
-                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
-                        {"kv_connector": "lmcache_offload", "kv_role": "offload"},
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (  # a nested `Multi`: the factory builds it, so it is walked as deep
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "multi",
-                    "connectors": [
-                        {
-                            "kv_connector": "Multi",
-                            "connectors": [
-                                {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
-                            ],
-                        }
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
+        {"kv_connector": "mooncake"},  # the default role is kv_producer
+        {"kv_role": "kv_producer"},  # no name: the default backend, moriio
+        {"kv_connector": " MoRIIO ", "kv_role": "kv_producer"},
+        _multi(
+            {"kv_connector": "moriio", "kv_role": "kv_producer"},
+            {"kv_connector": "lmcache_offload", "kv_role": "offload"},
         ),
     ],
 )
-def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
-    """DP (the sort runs before the delayer reads the queue) and P/D
-    disaggregation (classified by connector name) were never run with the
-    order."""
-    with pytest.raises(ValueError, match=what):
-        _choose(age_s, reserve, **setting)
+def test_runs_on_a_pd_prefill_server(age_s, reserve, kv):
+    order = _choose(age_s, reserve, kv_transfer_config=kv)
+    assert isinstance(order, ShortestFirstAdmission)
+    assert (order.age_s, order.reserve_tokens) == (age_s, reserve)
+
+
+@SWITCHES
+@pytest.mark.parametrize(
+    "kv",
+    [
+        {"kv_connector": "moriio", "kv_role": "kv_consumer"},
+        # Mooncake and MoRIIO build a consumer for any role but kv_producer.
+        {"kv_connector": "mooncake", "kv_role": "kv_both"},
+        _multi(
+            {"kv_connector": " MoRIIO ", "kv_role": "kv_both"},
+            {"kv_connector": "lmcache_mp", "kv_role": "offload"},
+        ),
+        # A nested `Multi`: the factory walks it as deep.
+        _multi(_multi({"kv_connector": "mooncake", "kv_role": "kv_consumer"})),
+        _multi(
+            {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+            {"kv_connector": "moriio", "kv_role": "kv_consumer"},
+        ),
+    ],
+)
+def test_refuses_a_pd_decode_instance(age_s, reserve, kv):
+    """Its queue holds receives, which compute nothing there."""
+    with pytest.raises(ValueError, match="does not apply with a P/D decode instance"):
+        _choose(age_s, reserve, kv_transfer_config=kv)
+
+
+@SWITCHES
+def test_refuses_data_parallelism(age_s, reserve):
+    """The sort runs before the delayer reads the queue."""
+    ranks = types.SimpleNamespace(data_parallel_size=2)
+    with pytest.raises(ValueError, match="DP > 1"):
+        _choose(age_s, reserve, parallel_config=ranks)
+
+
+class _Clock:
+    """The time the order and the blocked-head walk read, advanced by hand."""
+
+    def __init__(self, monkeypatch):
+        self.now = 1000.0
+        clock = types.SimpleNamespace(time=self.read, monotonic=self.read)
+        monkeypatch.setattr("atom.model_engine.prefill_order.time", clock)
+        monkeypatch.setattr("atom.model_engine.scheduler.time.monotonic", self.read)
+
+    def read(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    return _Clock(monkeypatch)
+
+
+@pytest.fixture
+def prefill_server(monkeypatch):
+    """Builds the scheduler of a P/D prefill server, over MoRIIO's connector."""
+    monkeypatch.setattr(
+        "atom.utils.forward_context.get_kvconnector",
+        lambda role, config: moriio.MoRIIOConnectorScheduler(config),
+    )
+
+    def build(**options):
+        config = {
+            "kv_transfer_config": {"kv_connector": "moriio", "kv_role": "kv_producer"},
+            "tensor_parallel_size": 1,
+            "parallel_config": types.SimpleNamespace(
+                data_parallel_size=1, data_parallel_rank=0
+            ),
+            "enable_prefix_caching": True,
+            "max_num_seqs": 16,
+        }
+        return _sched(BUDGET, **{**config, **options})
+
+    return build
+
+
+def _prompt(seq_factory, first_token, num_tokens, arrive_time):
+    """A prompt that shares no prefix with one of another `first_token`."""
+    seq = seq_factory([first_token, *range(100, 100 + num_tokens - 1)])
+    seq.arrive_time = arrive_time
+    return seq
+
+
+def _step(sched):
+    """One prefill step: the tokens each request got, by id."""
+    batch, _ = sched.schedule()
+    sched.postprocess(list(sched.running), _empty_output(), batch=batch)
+    return dict(zip(batch.req_ids, map(int, batch.num_scheduled_tokens)))
+
+
+class TestPrefillServer:
+    """The order on a P/D prefill server, whose Phase 2 also walks past a head
+    held at the connector's admission gate and one short of the pool."""
+
+    def test_short_requests_ride_beside_a_long_prefill(
+        self, prefill_server, seq_factory, clock
+    ):
+        sched = prefill_server(age_s=60.0, reserve=128)
+        long_seq = _prompt(seq_factory, 1, 900, clock.now)
+        sched.add(long_seq)
+        assert _step(sched) == {long_seq.id: BUDGET}
+        mid = _prompt(seq_factory, 2, 150, clock.now)
+        short = _prompt(seq_factory, 3, 64, clock.now)
+        _add(sched, (mid, short))
+        # The short one passes the 150, which does not fit the reserve.
+        assert _step(sched) == {long_seq.id: 192, short.id: 64}
+
+    @pytest.mark.parametrize("age_s,starts", [(5.0, True), (1e6, False)])
+    def test_a_stream_of_short_requests_starves_no_long_prompt(
+        self, prefill_server, seq_factory, clock, age_s, starts
+    ):
+        """Every step brings a request that fills it. The age cap alone lets
+        the long prompt start; from then on the reserve is all the stream
+        takes from it."""
+        sched = prefill_server(age_s=age_s, reserve=128, blocks=20000)
+        long_seq = _prompt(seq_factory, 1, 900, clock.now)
+        sched.add(long_seq)
+        got = []
+        for i in range(20):
+            sched.add(_prompt(seq_factory, 10 + 2 * i, BUDGET, clock.now))
+            sched.add(_prompt(seq_factory, 11 + 2 * i, 60, clock.now))
+            got.append(_step(sched).get(long_seq.id, 0))
+            sched.running = type(sched.running)(
+                seq for seq in sched.running if seq.is_partial_prefill
+            )
+            clock.now += 1.0
+        first = next((i for i, tokens in enumerate(got) if tokens), None)
+        assert first == (5 if starts else None)
+        if starts:
+            assert sum(got) == 900
+            assert got.index(0, first) - first <= 900 // (BUDGET - 128) + 1
+
+    def test_a_head_held_at_the_admission_gate_is_not_counted(
+        self, prefill_server, seq_factory
+    ):
+        """And the heads behind it pay for none of the ones held."""
+        sched = prefill_server(reserve=200)
+        *held, ready = _partial_running(sched, seq_factory, 64, 64, 64, 40)
+        sched.kv_connector.admission_ready = lambda seq: seq not in held
+        sched._prefix_bypass_limit = lambda: 1
+        assert _reserve(sched, BUDGET) == 40
+        assert ready.id in _step(sched)
+
+    def test_a_head_short_of_the_pool_is_passed_for_as_long_as_phase_2_does(
+        self, prefill_server, seq_factory, clock
+    ):
+        """900 tokens hold 225 of the 270 blocks: the 200-token head waits for
+        them, and the 40 behind it fit."""
+        sched = prefill_server(reserve=200, blocks=270)
+        big, small = _partial_running(sched, seq_factory, 200, 40)
+        assert _reserve(sched, BUDGET) == 40
+        assert small.id in _step(sched)  # Phase 2 starts the head's window
+        late = _prompt(seq_factory, 9, 24, clock.now)
+        sched.add(late)
+        clock.now += 4.9
+        assert _reserve(sched, BUDGET) == 24
+        clock.now += 0.2
+        assert _reserve(sched, BUDGET) == 0
+        got = _step(sched)
+        assert late.id not in got and big.id not in got
+
+    def test_heads_short_of_the_pool_are_passed_as_far_as_phase_2_walks(
+        self, prefill_server, seq_factory, clock
+    ):
+        sched = prefill_server(reserve=200, blocks=270)
+        _partial_running(sched, seq_factory, 200, 200, 40)
+        sched._prefix_bypass_limit = lambda: 1
+        assert _reserve(sched, BUDGET) == 0
+        sched._prefix_bypass_limit = lambda: 2
+        assert _reserve(sched, BUDGET) == 40
