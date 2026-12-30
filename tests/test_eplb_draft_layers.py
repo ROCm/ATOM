@@ -103,6 +103,7 @@ def _config(include_draft_layers):
             rebalance_min_balancedness=2.0,
             rebalance_balancedness_agg="min",
             placement_policy="naive",
+            slot_order="none",
             rebalance_layers_per_chunk=64,
             p2p_batch_chunk_size=32,
             include_draft_layers=include_draft_layers,
@@ -362,6 +363,34 @@ def test_initialize_refuses_target_layers_whose_moe_method_does_not_place_expert
     target[0].quant_method = types.SimpleNamespace(places_experts=False)
     with pytest.raises(RuntimeError, match="does not place experts"):
         eplb.initialize_eplb_runtime(_owner(None, target))
+
+
+def test_initialize_refuses_slot_order_on_a_moe_method_that_does_not_read_it(
+    runtime,
+):
+    """`slot_order` serves a kernel that reads a GPU's slot order (MegaMoE,
+    `reads_slot_order`); on any other method's layers it is refused at
+    startup, and taken where every placed layer's method reads it."""
+    cfg = runtime(False)
+    cfg.eplb_config.slot_order = "remote_first"
+    reads = types.SimpleNamespace(places_experts=True, reads_slot_order=True)
+    target = [_target_layer(i) for i in TARGET_IDS]
+    for layer in target:
+        layer.quant_method = reads
+    target[-1].quant_method = types.SimpleNamespace(
+        places_experts=True, reads_slot_order=False
+    )
+    with pytest.raises(RuntimeError, match="slot_order") as refused:
+        eplb.initialize_eplb_runtime(_owner(None, target))
+    assert f"[{TARGET_IDS[-1]}]" in str(refused.value)
+    # Refused before anything is placed: a second start is refused again.
+    assert eplb._MANAGER.live_metadata is None
+    with pytest.raises(RuntimeError, match="slot_order"):
+        eplb.initialize_eplb_runtime(_owner(None, target))
+    assert eplb._MANAGER.live_metadata is None
+    target[-1].quant_method = reads
+    assert eplb.initialize_eplb_runtime(_owner(None, target)) is not None
+    assert eplb._MANAGER.live_metadata is not None
 
 
 # --- the draft placement's plan, map and record ----------------------------
