@@ -255,6 +255,24 @@ def test_explicit_group_and_implicit_task_do_not_collide(tmp_path, api):
     assert metric["ci95_pp"] == [-100, 100]
 
 
+def test_keep_shared_groups_separate_across_strata(tmp_path, api):
+    url, _ = api
+    cases = [
+        exact(key, group="speaker", stratum=key[0]) for key in ("a1", "a2", "b1", "b2")
+    ]
+    out = tmp_path / "grouped"
+    assert main([*media_args(tmp_path, cases), *run_args(out, url=url)]) == 0
+    left = read(out)
+    right = deepcopy(left)
+    for case in cases:
+        key = digest(case["id"]) + ".0"
+        winner = left if case["stratum"] == "a" else right
+        winner["rows"][key]["scores"]["accuracy"] = [1, 1]
+    metric = compare(left, right)["metrics"]["accuracy"]
+    assert metric["clusters"] == 2 and metric["pairs"] == 4
+    assert metric["ci95_pp"] == [0, 0]
+
+
 def test_failed_requests_release_media_between_attempts(tmp_path):
     class ImageURL(str):
         pass
@@ -532,6 +550,18 @@ def test_inline_reasoning_is_part_of_protocol(tmp_path, monkeypatch, inline):
         main(args + ([] if inline else flag))
 
 
+def test_reject_changed_media_before_chat(tmp_path):
+    path = tmp_path / "frame.png"
+    path.write_bytes(b"first")
+    media_args(tmp_path, [dict(exact("q"), content=[{"image": path.name}])])
+    _, _, payload = next(multimodal.cases(tmp_path / "cases.jsonl"))
+    path.write_bytes(b"second")
+    chat = AsyncMock()
+    with pytest.raises(ValueError, match="media changed"):
+        asyncio.run(multimodal.evaluate(chat, payload))
+    chat.assert_not_awaited()
+
+
 def test_media_order_and_partial_wer(tmp_path):
     for name in ["a.png", "b.jpg", "c.wav"]:
         (tmp_path / name).write_bytes(name.encode())
@@ -574,6 +604,18 @@ def runs():
     right = deepcopy(left)
     right["rows"]["u.0"]["scores"]["wer"] = [3, 8]
     return left, right
+
+
+def test_bootstrap_interval_mirrors_when_swapping_runs():
+    left, right = runs()
+    for run, winner in [(left, "t.0"), (right, "u.0")]:
+        del run["plan"]["tasks"]["t.1"], run["rows"]["t.1"]
+        for key, row in run["rows"].items():
+            row["scores"] = {"accuracy": [int(key == winner), 1]}
+    for a, b in [(left, right), (right, left)]:
+        metric = compare(a, b, draws=2)["metrics"]["accuracy"]
+        assert metric["delta_pp"] == 0
+        assert metric["ci95_pp"] == [-100, 100]
 
 
 def test_cluster_bootstrap_and_corpus_denominator():
@@ -979,6 +1021,31 @@ sp.Popen(["bash", "-c", "sleep 1; touch late"], start_new_session=True,
     assert not (tmp_path / "late").exists()
 
 
+def test_pier_shell_exit_with_inherited_pipe(shell_environment, tmp_path, monkeypatch):
+    monkeypatch.setattr(deepswe, "COMMAND_SECONDS", 0.5)
+    # A detached child holding the combined output pipe must not turn the
+    # shell's exit status into a timeout.
+    command = """python3 -I -S -c '
+import subprocess
+subprocess.Popen(["bash", "-c", "sleep 1; touch late"], start_new_session=True)
+' && printf done && exit 7"""
+    assert asyncio.run(deepswe.run_command(shell_environment, command)) == (
+        "Exit 7\ndone",
+        False,
+    )
+    time.sleep(1)
+    assert not (tmp_path / "late").exists()
+
+
+def test_pier_closed_pipe_does_not_end_command(shell_environment, monkeypatch):
+    monkeypatch.setattr(deepswe, "COMMAND_SECONDS", 0.5)
+    command = "exec >/dev/null 2>&1; sleep 2"
+    assert asyncio.run(deepswe.run_command(shell_environment, command)) == (
+        "Command timed out.",
+        True,
+    )
+
+
 @pytest.mark.parametrize("status", [124, 137])
 def test_pier_preserves_command_exit_codes(shell_environment, status):
     output, timed_out = asyncio.run(
@@ -1049,6 +1116,48 @@ def pier_run():
         from atom.benchmarks.paired.pier_agent import PairedAgent
 
     return PairedAgent.run
+
+
+def test_pier_controller_compacts_after_tool_turn(pier_run):
+    call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
+    chat = AsyncMock(
+        side_effect=[
+            action([call]),
+            Reply({"content": "summary"}, "stop", 35, 2, {}),
+            Reply({"content": "done"}, "stop", 11, 2, {}),
+        ]
+    )
+    agent = SimpleNamespace(chat=chat, turns=2, compact_at=23, task_timeout=None)
+    environment = SimpleNamespace(
+        exec=AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="work\n0"))
+    )
+    context = SimpleNamespace()
+    asyncio.run(pier_run(agent, "task", environment, context))
+    row = context.metadata["evaluation"]
+    assert row["smoke_ok"] and row["counts"]["summaries"] == 1
+    assert row["counts"]["peak_prompt"] == 35
+    assert chat.await_count == 3
+    last = chat.await_args.args[0]
+    assert last[-2] == {"role": "assistant", "content": "summary"}
+    assert all(m["role"] != "tool" for m in last)
+    environment.exec.assert_awaited_once()
+
+
+@pytest.mark.parametrize("args", [{"command": " "}, {"command": "pwd", "extra": 1}])
+def test_pier_invalid_shell_arguments_fail_smoke(pier_run, args):
+    call = dict(CALL, function={"name": "shell", "arguments": json.dumps(args)})
+    chat = AsyncMock(
+        side_effect=[action([call]), Reply({"content": "done"}, "stop", 11, 2, {})]
+    )
+    agent = SimpleNamespace(chat=chat, turns=2, compact_at=0, task_timeout=None)
+    environment = SimpleNamespace(exec=AsyncMock())
+    context = SimpleNamespace()
+    asyncio.run(pier_run(agent, "task", environment, context))
+    environment.exec.assert_not_awaited()
+    row = context.metadata["evaluation"]
+    assert row["stop"] == "finished" and not row["smoke_ok"]
+    assert row["counts"]["invalid_arguments"] == 1
+    assert chat.await_args.args[0][-1]["role"] == "tool"
 
 
 def test_pier_cancellation_retains_partial_progress(pier_run):
@@ -1122,6 +1231,29 @@ def test_pier_timeout_before_first_reply(pier_run):
     plan["options"]["return_token_ids"] = True
     with pytest.raises(ValueError, match="token IDs"):
         compare(left, left)
+
+
+@pytest.mark.parametrize("error", ["failed", "redirected"])
+def test_reject_untrusted_patch_collection(tmp_path, error):
+    folder = tmp_path / "artifacts"
+    folder.mkdir()
+    patch_path = folder / "model.patch"
+    if error == "redirected":
+        if sys.platform != "linux":
+            pytest.skip("Linux task artifact symlink")
+        target = tmp_path / "other.patch"
+        target.touch()
+        patch_path.symlink_to(target)
+    else:
+        patch_path.touch()
+    entry = {
+        "destination": "artifacts/model.patch",
+        "type": "file",
+        "status": "failed" if error == "failed" else "ok",
+    }
+    (folder / "manifest.json").write_text(json.dumps([entry]))
+    with pytest.raises(ValueError, match="patch collection"):
+        deepswe.collect(SimpleNamespace(exception_info=None), tmp_path)
 
 
 def test_verifier_and_collection(tmp_path):

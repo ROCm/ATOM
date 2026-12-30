@@ -78,7 +78,8 @@ manifest could contain the following synthetic entries.
   results. Use `--stream` for SSE with usage, without `--token-ids`.
 - Word error rate (WER) is total edits divided by total reference words,
   including partial transcripts. Normalization uses Unicode NFKC, case folding
-  and word extraction. Numbers and abbreviations are left as written.
+  and word extraction. Periods split decimals and abbreviations, so
+  `3.14` and `U.S.` each yield two words.
 - Separate reasoning fields are excluded. Exact match and WER treat
   `<think>` and `</think>` in the content as ordinary text by default.
   For endpoints that prefix content with reasoning, use `--inline-thinking`
@@ -127,7 +128,9 @@ the task environment. Linux images need Bash, Python 3.8 or later, and
 access to the process's own `/proc` child list.
 Each command gets up to 60 seconds or the remaining task budget, whichever is
 shorter. A Linux child subreaper stops the command's remaining descendants,
-including detached processes, before returning the result. A transport failure
+including detached processes, before returning the result. The shell's
+exit determines completion even if a child inherits the output pipe.
+A transport failure
 or unconfirmed cleanup aborts the trial. Each command returns its exit status
 and at most 16,000 bytes of combined stdout and stderr. The `calls`
 counter includes all valid calls issued in a batch, even if the task expires
@@ -172,6 +175,8 @@ The bootstrap keeps repetitions together, resampling tasks or the supplied
 task with the same name stay separate. Use a speaker or video ID for
 correlated examples and subject for stratification. Small samples can yield
 degenerate intervals. Use `--draws` to change the default 2,000 resamples.
+The interval drops the same number of draws from each end of the sorted
+differences, rounding 2.5% of `draws - 1` down to a whole number.
 
 `plan.json` and `rows/` store fingerprints, settings, counters and scores.
 Row names use a hash of the JSON task ID and the zero-based repetition.

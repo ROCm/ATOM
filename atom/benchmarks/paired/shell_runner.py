@@ -5,6 +5,7 @@
 
 import ctypes
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -34,8 +35,21 @@ def reap_children(children):
     raise RuntimeError("task processes still running")
 
 
-def expire(signum, frame):
-    raise TimeoutError
+def read_until_exit(proc, seconds, limit, output):
+    # The shell can finish while a background child still owns the pipe.
+    # Conversely, closing stdout does not mean the shell has finished.
+    deadline = time.monotonic() + seconds
+    while proc.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, seconds)
+        if not select.select([proc.stdout], [], [], min(remaining, 0.05))[0]:
+            continue
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            return proc.wait(timeout=max(0, deadline - time.monotonic()))
+        output.extend(chunk[: limit - len(output)])
+    return proc.returncode
 
 
 def main(seconds, command, limit):
@@ -47,7 +61,6 @@ def main(seconds, command, limit):
     ):
         raise RuntimeError("Linux child subreaper support required")
 
-    signal.signal(signal.SIGALRM, expire)
     output = bytearray()
     proc = subprocess.Popen(
         ["bash", "-c", command],
@@ -56,22 +69,20 @@ def main(seconds, command, limit):
         stderr=subprocess.STDOUT,
     )
     try:
-        signal.setitimer(signal.ITIMER_REAL, seconds)
-        # Keep draining the pipe without buffering more than the response.
-        while chunk := os.read(proc.stdout.fileno(), 65536):
-            output.extend(chunk[: limit - len(output)])
-        code = proc.wait()
+        code = read_until_exit(proc, seconds, limit, output)
         status = str(code if code >= 0 else 128 - code)
-    except TimeoutError:
+    except subprocess.TimeoutExpired:
         status = "timeout"
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        proc.stdout.close()
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=3)
-        reap_children(children)
+        with proc.stdout:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=3)
+            reap_children(children)
+            # The shell may have exited before the last buffered bytes were read.
+            os.set_blocking(proc.stdout.fileno(), False)
+            output.extend(proc.stdout.read(limit - len(output)) or b"")
     # Only publish a result after cleanup. Real shell exit codes, including
     # 124 and 137, must never be mistaken for a timeout.
     sys.stdout.buffer.write(output + b"\n" + status.encode())

@@ -100,13 +100,16 @@ def metric_report(name, entries, draws):
                 total += count
         samples.append(100 * delta / total)
     samples.sort()
+    # Use mirrored order statistics so swapping the two runs reverses and
+    # negates the interval, even with very few bootstrap draws.
+    tail = (draws - 1) // 40
     return {
         "pairs": len(entries),
         "clusters": sum(map(len, groups)),
         "left": x / n,
         "right": y / n,
         "delta_pp": 100 * (x - y) / n,
-        "ci95_pp": [samples[int(q * (draws - 1))] for q in (0.025, 0.975)],
+        "ci95_pp": [samples[tail], samples[-1 - tail]],
         "left_wins": wins["left"],
         "right_wins": wins["right"],
         "ties": wins["tie"],
