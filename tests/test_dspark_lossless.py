@@ -26,6 +26,7 @@ The proposer wiring around these (arming, its refusals, the draft graphs) is
 """
 
 import inspect
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -46,9 +47,15 @@ LOSSLESS = (
 )
 
 
+# `DSparkDraftModel`'s default lossless hooks, which `FakeDraftModel` runs as
+# the real draft models do: set by the module's `m`.
+DEFAULT_HOOKS = SimpleNamespace()
+
+
 @pytest.fixture(scope="module")
 def m():
     with atom_without_aiter() as load:
+        DEFAULT_HOOKS.draft = load("atom.models.dspark_draft").DSparkDraftModel
         yield SimpleNamespace(
             consensus=load("atom.mono.runtime.consensus"),
             targets=load("atom.model_ops.spec_sampling.targets"),
@@ -80,7 +87,18 @@ class FakeDraftModel:
     """A bound draft as `DSparkLossless` reads it, sampling ``shard``."""
 
     lossless_block_verify = True
+    lossless_unpins_greedy_admission = False
+    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
+
+    def lossless_num_q_candidates(self):
+        return DEFAULT_HOOKS.draft.lossless_num_q_candidates(self)
+
+    def lossless_draft_unsupported(self, device):
+        return DEFAULT_HOOKS.draft.lossless_draft_unsupported(self, device)
+
+    def allocate_lossless_work(self, *args):
+        return DEFAULT_HOOKS.draft.allocate_lossless_work(self, *args)
 
     def __init__(self, shard=None):
         self.shard = shard
@@ -104,12 +122,24 @@ def drafter(model):
             torch_dtype=torch.bfloat16,
         ),
         speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
+        mtp_k=MTP_K,
         draft_tokens_per_seq=MTP_K,
         uses_confidence_schedule=False,
         device=torch.device("cpu"),
         model=model,
         metadata_buffers={},
         runner=SimpleNamespace(rank=1),
+    )
+
+
+def patch_markov_work(monkeypatch, m, allocate, cpu_group=None):
+    """The op and TP group `DSparkDraftModel.allocate_lossless_work` looks up
+    when it runs."""
+    monkeypatch.setattr(m.sample_launch, "dspark_markov_sample_work", allocate)
+    monkeypatch.setattr(
+        sys.modules["aiter.dist.parallel_state"],
+        "get_tp_group",
+        lambda: SimpleNamespace(cpu_group=cpu_group),
     )
 
 
@@ -300,7 +330,7 @@ def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch,
     through the sharded op, never one over gathered logits."""
     # The top-n op's work; the race's arming is the next test's.
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
-    real = m.lossless.dspark_markov_sample_work
+    real = m.sample_launch.dspark_markov_sample_work
     calls = []
     work = SimpleNamespace(nbytes=0)
 
@@ -313,10 +343,7 @@ def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch,
     cpu_group = object()
     # Disabled ranks still vote before any peer allocation.
     monkeypatch.setattr(m.consensus, "group_agree", lambda ok, group: ok)
-    monkeypatch.setattr(m.lossless, "dspark_markov_sample_work", allocate)
-    monkeypatch.setattr(
-        m.lossless, "get_tp_group", lambda: SimpleNamespace(cpu_group=cpu_group)
-    )
+    patch_markov_work(monkeypatch, m, allocate, cpu_group)
     vocab_shard = (
         None
         if shard is None
@@ -514,7 +541,7 @@ def test_a_verified_step_publishes_each_requests_id_as_its_noise_stream_id(
     other."""
     armed = drafter(FakeDraftModel())
     armed.lossless = lossless = m.lossless.DSparkLossless(armed)
-    monkeypatch.setattr(m.lossless, "dspark_markov_sample_work", lambda *args: ())
+    patch_markov_work(monkeypatch, m, lambda *args: ())
     lossless.bind_target(target_vars(m), armed)
     batch = scheduled_batch(m)
     counts = stage(m, armed, batch, verifies=True)
@@ -573,10 +600,8 @@ def test_bind_target_arms_the_race_only_where_its_layout_holds(m, monkeypatch, c
     `DraftSampling.race`) only with ``ATOM_SPEC_LOSSLESS_RACE`` set, on a
     TP-sharded head with no confidence schedule; elsewhere the draft keeps
     the top-n draft (``race`` None) and the drafter serves on."""
-    monkeypatch.setattr(
-        m.lossless,
-        "dspark_markov_sample_work",
-        lambda *args, **kwargs: (SimpleNamespace(nbytes=0),),
+    patch_markov_work(
+        monkeypatch, m, lambda *args, **kwargs: (SimpleNamespace(nbytes=0),)
     )
     monkeypatch.setattr(
         m.lossless, "get_tp_group", lambda: SimpleNamespace(cpu_group=None)
@@ -851,7 +876,7 @@ def test_only_staged_races_redecide_the_logits_verdict(m, monkeypatch, case):
     sampler = SimpleNamespace(
         _ratio_scratch=SimpleNamespace(work=SimpleNamespace(renorm="renorm")),
     )
-    logits = torch.zeros(1)
+    logits = torch.zeros(1, dtype=torch.bfloat16)
     out, outcome = rs.RejectionSampler._verify_by_ratio(
         sampler, metadata, logits, sampling, lossless
     )
@@ -941,7 +966,7 @@ def test_race_admission_precedes_peer_mapping(m, monkeypatch, case):
     if case == "masked":
         armed.config.enable_rapidserve = armed.config.disagg_constrained = True
     lossless = mod.DSparkLossless(armed)
-    monkeypatch.setattr(mod, "dspark_markov_sample_work", lambda *args: ())
+    patch_markov_work(monkeypatch, m, lambda *args: ())
     monkeypatch.setattr(mod, "get_tp_group", lambda: SimpleNamespace(cpu_group=None))
     monkeypatch.setattr(
         mod,

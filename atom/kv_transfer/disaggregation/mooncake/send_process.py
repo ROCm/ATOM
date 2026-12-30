@@ -32,7 +32,7 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-READY, SAVED, STOP = "ready", "saved", "stop"
+READY, SAVED, AWAITED, ABORTED, STOP = "ready", "saved", "awaited", "aborted", "stop"
 BOUND, DONE, FATAL = "bound", "done", "fatal"
 # Spawn to BOUND: the child's imports (25 s cold from NFS on a CPU host), engine,
 # staging, warm-up and bind. A child that dies is seen at once (EOF).
@@ -43,7 +43,8 @@ SEND_PROCESS_RESERVE_BYTES = 1 << 30
 # What the stage's config and registration set for the send path; the rest is
 # `_init_transfer_state`'s, as in the stage.
 STATE_KEYS = (
-    "tp_rank", "tp_size", "dp_rank", "pp_rank", "pp_size", "num_hidden_layers",
+    "tp_rank", "tp_size", "dp_rank", "dp_size", "pp_rank", "pp_size", "num_hidden_layers",
+    "base_handshake_port",
     "block_size", "dcp_size", "_start_layer", "_num_local_layers", "local_ip",
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
@@ -222,6 +223,15 @@ class StageLink:
     def ready(self, event, req_ids: list) -> None:
         self._queue.put((READY, (event, list(req_ids))))
 
+    def awaited(self, sources) -> None:
+        """A PP stage's finished prefills (transfer id -> request): the child
+        holds them, and on stage 0 also clocks them (`_await_release`)."""
+        self._queue.put((AWAITED, dict(sources)))
+
+    def aborted(self, req_ids) -> None:
+        """Behind the SAVED of the same step: the child knows the source."""
+        self._queue.put((ABORTED, list(req_ids)))
+
     def _relay_loop(self) -> None:
         try:
             while True:
@@ -324,6 +334,15 @@ def stage_class():
 
         def cache_saved_prefills(self, entries: dict) -> None:
             self._send_process.saved(entries)
+
+        def _await_release(self, sources) -> None:
+            # The send process serves the writes and hears the releases, so it
+            # keeps the holds and the clock.
+            self._send_process.awaited(sources)
+
+        def _abort_unpulled_sends(self, req_ids) -> None:
+            # The send process caches the saves, so it retires the source.
+            self._send_process.aborted(req_ids)
 
         def get_finished(self):
             released = self._send_process.poll_done()  # raises once it is gone
@@ -490,9 +509,9 @@ def _connector_class():
                 target, src_addrs, dst_addrs, sizes, req_id, label, **kwargs
             )
 
-        def _drop_completed_prefill(self, transfer_id) -> None:
-            super()._drop_completed_prefill(transfer_id)
-            self._ready.drop(transfer_id)
+        def _drop_ready_event(self, req_id) -> None:
+            super()._drop_ready_event(req_id)
+            self._ready.drop(req_id)
 
         def _mark_done_sending(self, transfer_id) -> None:
             self._done(transfer_id)
@@ -599,7 +618,8 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
 
 def _follow_stage(connector, from_stage) -> None:
-    """Apply the stage's READY and SAVED until STOP or the stage is gone."""
+    """Apply the stage's READY, SAVED, AWAITED and ABORTED until STOP or the
+    stage is gone."""
     while True:
         try:
             kind, payload = from_stage.recv()
@@ -609,5 +629,9 @@ def _follow_stage(connector, from_stage) -> None:
             connector._ready.mark(payload)
         elif kind == SAVED:
             connector.cache_saved_prefills(payload)
+        elif kind == AWAITED:
+            connector._await_release(payload)
+        elif kind == ABORTED:
+            connector._abort_unpulled_sends(payload)
         else:
             return

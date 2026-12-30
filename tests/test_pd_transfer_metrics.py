@@ -186,7 +186,8 @@ def test_a_sent_request_records_every_phase_from_its_receipt(monkeypatch):
 def test_the_write_listener_stamps_a_requests_receipt(monkeypatch):
     mc = importlib.import_module(MC)
     conn = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
-    conn._side_channel_port = 1
+    conn._side_channel_port, conn.pp_size = 1, 1
+    conn._expire_unpulled_sends = lambda: None
     conn._listener_bound, conn._listener_error = threading.Event(), None
     conn._completed_prefills_lock = threading.Lock()
     conn._pending_chunked_requests = []
@@ -239,6 +240,20 @@ def test_a_lookup_that_raises_records_only_the_queue_and_total(monkeypatch):
     conn._get_kv_cache_ready_event = MagicMock(
         side_effect=RuntimeError("the stage never reported the KV complete")
     )
+
+    conn._execute_transfer(_stateful_write_request(_received_at=10.0))
+
+    assert conn._send_write_done.call_args.kwargs["success"] is False
+    assert clock.done
+    _assert_one_send(registry, "failed", {"queue": 0.5, "total": 60.5})
+
+
+def test_a_refused_write_request_records_a_failed_send(monkeypatch):
+    """Its source was retired, which a PP stage may only know after a wait."""
+    registry = CollectorRegistry()
+    clock = _Clock(10.5, 70.5)
+    conn = _producer(monkeypatch, clock, registry)
+    conn._begin_send = lambda _transfer_id: False
 
     conn._execute_transfer(_stateful_write_request(_received_at=10.0))
 
