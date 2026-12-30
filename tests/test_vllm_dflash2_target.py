@@ -113,15 +113,6 @@ def test_text_only_contract_rejects_remote_prefill_media():
         )
 
 
-@pytest.mark.parametrize(
-    ("method", "draft_architecture", "is_dflash2"),
-    [
-        ("dflash", "DFlash2DraftModel", True),
-        ("dflash", "DFlashDraftModel", False),
-        ("eagle3", "DFlash2DraftModel", False),
-    ],
-    ids=["dflash2", "vllm-dflash", "other-method"],
-)
 def test_the_matcher_does_not_claim_a_config_without_a_draft_model():
     """vLLM's suffix decoding has no draft model (`draft_model_config` is
     None): the matcher, which every plugin run's input processor asks, says no."""
@@ -132,6 +123,15 @@ def test_the_matcher_does_not_claim_a_config_without_a_draft_model():
     )
 
 
+@pytest.mark.parametrize(
+    ("method", "draft_architecture", "is_dflash2"),
+    [
+        ("dflash", "DFlash2DraftModel", True),
+        ("dflash", "DFlashDraftModel", False),
+        ("eagle3", "DFlash2DraftModel", False),
+    ],
+    ids=["dflash2", "vllm-dflash", "other-method"],
+)
 def test_the_matcher_claims_only_a_dflash2_draft_under_dflash(
     method, draft_architecture, is_dflash2
 ):
