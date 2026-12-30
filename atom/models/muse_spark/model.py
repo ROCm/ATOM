@@ -74,6 +74,7 @@ from atom.models.muse_spark.math_ops import (
     residual_gate_coeffs,
 )
 from atom.models.muse_spark.slots import (
+    has_bf16_slots_ep,
     has_native_slot_rows_ep,
     has_native_slots,
     has_native_slots_ep,
@@ -678,11 +679,12 @@ class MuseSparkMoE(nn.Module):
             and get_gfx_runtime() == "gfx1250"
             and self.top_k == 8
             and self.expert_dim == 4096
-            and (self.experts.use_ep or self.experts.tp_size == 4)
+            and not self.experts.use_ep
+            and self.experts.tp_size == 4
             and self.experts.dp_size == 1
             and isinstance(method, Mxfp4MoEMethod)
             and method.quant_type.value == QuantType.per_1x32.value
-            and (self.experts.use_ep or method.intermediate_size == 1024)
+            and method.intermediate_size == 1024
             and not method.intermediate_pad
             and not method.static_input_scales
             and not self.experts.has_bias
@@ -701,19 +703,17 @@ class MuseSparkMoE(nn.Module):
                 f"inter={getattr(method, 'intermediate_size', None)}",
                 flush=True,
             )
-        if self.experts.use_ep and prefix.rsplit(".", 2)[-2] in {"0", "1", "61"}:
+        if self.experts.use_ep and not getattr(MuseSparkMoE, "_ep_logged", False):
+            MuseSparkMoE._ep_logged = True
             ex = self.experts
-            owned = torch.where(ex.expert_map >= 0)[0].tolist()
             logger.info(
-                "Muse EP placement %s rank=%d/%d expert_tp=%d owned=%d ids=%d..%d "
+                "Muse EP placement %s rank=%d/%d expert_tp=%d owned=%d "
                 "w13=%s w2=%s method=%s ep_slots=%s",
                 prefix,
                 ex.ep_rank,
                 ex.ep_size,
                 ex.tp_size,
-                len(owned),
-                owned[0],
-                owned[-1],
+                ex.local_num_experts,
                 tuple(ex.w13_weight.shape),
                 tuple(ex.w2_weight.shape),
                 type(ex.quant_method).__name__,
@@ -751,7 +751,7 @@ class MuseSparkMoE(nn.Module):
         from atom.models.muse_spark.bf16 import MuseSparkBF16MoEMethod
 
         if isinstance(method, MuseSparkBF16MoEMethod):
-            return "bf16"
+            return "bf16" if has_bf16_slots_ep() else ""
         if (
             isinstance(method, Mxfp4MoEMethod)
             and ex.expert_mask is not None
@@ -886,12 +886,7 @@ class MuseSparkMoE(nn.Module):
                 ex.w13_weight_scale,
                 ex.w2_weight_scale,
             )
-            # EP: slots of experts on other ranks come back as zero rows.
-            y = (
-                muse_native_slots_ep(*args, ex.expert_mask)
-                if ex.use_ep
-                else muse_native_slots(*args)
-            )
+            y = muse_native_slots(*args)
         else:
             slots = h.repeat_interleave(self.top_k, dim=0)
             y = self.experts(slots, ids.reshape(-1, 1).float())

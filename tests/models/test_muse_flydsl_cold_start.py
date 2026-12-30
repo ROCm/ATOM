@@ -68,6 +68,33 @@ def test_muse_fusions_require_all_three_ops(stub_stack, monkeypatch, missing):
         model._muse_fused_ops.cache_clear()
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_bf16_ep_slots_require_unit_weights(stub_stack, monkeypatch, available):
+    model = stub_stack("atom.models.muse_spark.model")
+    slots = stub_stack("atom.models.muse_spark.slots")
+    method = type("BF16Method", (), {})
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.models.muse_spark.bf16",
+        SimpleNamespace(MuseSparkBF16MoEMethod=method),
+    )
+    grouped = SimpleNamespace(GROUPED_RETURN_SLOTS_EP=True)
+    if available:
+        grouped._slot_unit_weights = torch.ones
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.grouped_moe_gfx1250", grouped)
+    monkeypatch.setattr(model, "get_gfx_runtime", lambda: "gfx1250")
+    experts = SimpleNamespace(
+        use_ep=True, tp_size=1, dp_size=1, expert_map=torch.arange(8), has_bias=False
+    )
+    layer = SimpleNamespace(experts=experts, top_k=8)
+    select = model.MuseSparkMoE._ep_slots_kind
+    monkeypatch.setenv("AITER_DISABLE_GROUPED_A8W4", "1")
+    assert not slots.has_native_slots_ep()
+    assert select(layer, method()) == ("bf16" if available else "")
+    experts.tp_size = 2
+    assert select(layer, method()) == ""
+
+
 @pytest.fixture(autouse=True)
 def _no_cuda_stream(monkeypatch):
     # CPU host: the kernel never runs, the stand-in launcher ignores the stream.

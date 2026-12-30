@@ -559,6 +559,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Use the unfused Muse path for comparisons or on older AITER builds.
     "ATOM_MUSE_FLYDSL": lambda: _flag_env("ATOM_MUSE_FLYDSL", "1"),
+    # Match AITER's exact opt-out when selecting the grouped slots backend.
+    "AITER_DISABLE_GROUPED_A8W4": lambda: (
+        os.getenv("AITER_DISABLE_GROUPED_A8W4") == "1"
+    ),
     # gfx1250 MLA decode, BF16 absorb + fp8 shuffled KV + prestored q_out:
     # one Gluon kernel for K-up GEMM + q_pe RoPE + KV-cache write (gfx1250 B0).
     # Default off; it only changes FP8 KV decode.
