@@ -333,6 +333,32 @@ def anthropic_to_openai_tools(tools: list[dict] | None) -> list[dict] | None:
     return result
 
 
+def validate_anthropic_tool_choice(tool_choice: Any, tools: list[dict] | None) -> None:
+    """A `tool` choice must name one of the request's tools, as Anthropic
+    requires: a 400, not a request run with the choice dropped."""
+    if not isinstance(tool_choice, dict) or tool_choice.get("type") != "tool":
+        return
+    name = tool_choice.get("name")
+    if not isinstance(name, str) or not name:
+        raise ValueError("tool_choice of type tool needs a name")
+    if name not in {tool.get("name") for tool in tools or ()}:
+        raise ValueError(f"tool_choice names tool {name!r}, which is not in tools")
+
+
+def anthropic_to_openai_tool_choice(tool_choice: Any) -> Any:
+    """Anthropic's `tool_choice` in Chat's spelling, for the tool-call grammar:
+    `auto` -> "auto", `any` -> "required", `tool` -> that function, `none` ->
+    "none". Absent or unknown is "auto": nothing required, nothing forbidden."""
+    kind = tool_choice.get("type") if isinstance(tool_choice, dict) else None
+    if kind == "any":
+        return "required"
+    if kind == "none":
+        return "none"
+    if kind == "tool":
+        return {"type": "function", "function": {"name": tool_choice.get("name")}}
+    return "auto"
+
+
 # ── Response Construction ──────────────────────────────────────────────
 
 

@@ -406,14 +406,16 @@ class KVTransferTensors:
     # Number of TP workers whose complete PAGE layout is byte-identical.
     # ``1`` means no cross-rank deduplication is safe.
     tp_replication_factor: int = 1
-    # The attention metadata builder, published by `ModelRunner` after the tier
-    # is built inside `register_kv_caches` -- the one place builder and connector
-    # are both in scope. The kimi_k3 state tier reads its `state_runtime.
-    # checkpoint_spec.layout_id` to fold the state geometry into every key. Typed
-    # `object` because `types` must not import the model engine; None on every
-    # layout that has no state tier to name. Declared here rather than set as a
-    # loose runtime attribute so the field the connector reads is part of the
-    # contract, not an undocumented assignment two layers away.
+    # The builder that holds the per-request state (`ModelRunner.state_builder`),
+    # published before `register_kv_caches` -- the one place builder and
+    # connector are both in scope. The kimi_k3 state tier reads its
+    # `state_runtime.checkpoint_spec.layout_id` to fold the state geometry into
+    # every key, Mooncake its `state_transfer()`, and MoRIIO its ReplaySSM cursor
+    # (`replay_cursor()`). Typed `object` because `types` must not import the
+    # model engine; None only on a layout built outside `ModelRunner`. Declared
+    # here rather than set as a loose runtime attribute so the field the
+    # connector reads is part of the contract, not an undocumented assignment
+    # two layers away.
     state_backend: object | None = None
     # Producer-side DSA index-page staging. The callback fills one pool slot
     # with compact destination pages and returns (base_addr, page_count).
@@ -455,6 +457,10 @@ class KVTransferTensors:
     # Per slot region, whether every TP rank holds the same unit (ReplaySSM's
     # cursor), so a peer at any TP size takes it whole instead of a shard.
     slot_region_tp_replicated: list[bool] | None = None
+    # Muse Spark's hybrid KV with the window checkpoint: the reader of a window image's PAGE units that the Store offload worker gathers a tail with
+    # (`SwaWindowExport`, bound by the worker to its tail codec). Untyped to keep this module free of model-engine imports; None elsewhere. Appended
+    # for positional compatibility.
+    window_export: object | None = None
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,
     # and a backend counts in its own page -- a different unit even where it is

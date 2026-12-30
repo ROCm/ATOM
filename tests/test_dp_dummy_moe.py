@@ -32,6 +32,7 @@ def _method(owner, name):
         "np": np,
         "torch": torch,
         "ScheduledBatch": ScheduledBatch,
+        "TokenLocations": object,
     }
     exec(  # noqa: S102 -- execute the repository method without its GPU imports
         compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"),
@@ -42,6 +43,7 @@ def _method(owner, name):
 
 dummy_execution = _method("ModelRunner", "dummy_execution")
 prepare_input_ids = _method("tokenIDProcessor", "prepare_input_ids")
+apply_carryover_status = _method("tokenIDProcessor", "apply_carryover_status")
 
 
 def _dummy(*, mtp_k=None, producer=False):
@@ -66,12 +68,16 @@ def _processor(draft_width):
         counts.gpu.copy_(torch.from_numpy(counts.np))
         return torch.from_numpy(batch.scheduled_tokens.copy()), None
 
-    return SimpleNamespace(
+    proc = SimpleNamespace(
         batch_info=counts,
         draft_tokens_per_seq=draft_width,
         _stage_input_ids=stage,
         recv_spec_status=Mock(return_value=(None, None)),
     )
+    proc.apply_carryover_status = lambda batch, locs, *, defer_spec_status=False: (
+        apply_carryover_status(proc, batch, locs, defer_spec_status=defer_spec_status)
+    )
+    return proc
 
 
 @pytest.mark.parametrize("max_seqlen_q", [1, 4, 16])

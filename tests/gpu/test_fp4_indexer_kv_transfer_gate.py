@@ -35,6 +35,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
 def _fp4_builder(kv_transfer_config, *, hf_config=None):
@@ -116,7 +117,10 @@ def test_fp4_indexer_serves_lmcache_mp():
 
 
 @pytest.mark.parametrize("heads,rope", [(32, 0), (32, 64), (64, 64)])
-@pytest.mark.parametrize("connector", [None, "lmcache_mp", "lmcache_offload", "multi"])
+@pytest.mark.parametrize(
+    "connector",
+    [None, "lmcache_mp", "lmcache_offload", "multi", HOST_FRAMEWORK_CONNECTOR],
+)
 def test_opus_constructor_admits_only_standalone_mp(
     monkeypatch, heads, rope, connector
 ):

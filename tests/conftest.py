@@ -18,6 +18,7 @@ import importlib
 import importlib.machinery
 import os
 import sys
+import threading
 import types
 from itertools import count
 from pathlib import Path
@@ -30,6 +31,7 @@ from unittest.mock import NonCallableMock
 # found yet; torch.profiler then records no HIP event in that process. Remove once
 # the image has ROCm/rocm-systems#17494.
 os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+os.environ.pop("HSA_TOOLS_ROCPROFILER_V1_TOOLS", None)
 
 import pytest
 import torch
@@ -234,6 +236,43 @@ def native(monkeypatch, aiter_shape):
     import mla_decode_layers
 
     return mla_decode_layers.native_config(monkeypatch)
+
+
+@pytest.fixture
+def refuse_next_thread(monkeypatch):
+    """Called, it makes the next `Thread.start` fail the way the OS refuses one,
+    after `first` ran. `ThreadPoolExecutor.submit` then raises with its job
+    already queued."""
+    real = threading.Thread.start
+
+    def refuse(first=lambda: None):
+        def start(_thread):
+            monkeypatch.setattr(threading.Thread, "start", real)
+            first()
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+
+    return refuse
+
+
+@pytest.fixture
+def refuse_once_taken(refuse_next_thread):
+    """Called with a pool of two threads and the event its next job sets as it
+    starts: the busy one of the two comes free and takes that job, and only then
+    the second is refused."""
+
+    def arrange(pool, started):
+        free = threading.Event()
+        pool.submit(free.wait, 60)
+
+        def first():
+            free.set()
+            assert started.wait(60)
+
+        refuse_next_thread(first)
+
+    return arrange
 
 
 @pytest.fixture(autouse=True)

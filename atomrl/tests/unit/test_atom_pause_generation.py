@@ -44,7 +44,7 @@ class Engine:
 
 
 def _server(core_mgr: CoreMgr) -> ATOMRayServer:
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, 0)
     server.engine = Engine(core_mgr)
     return server
 
@@ -157,8 +157,12 @@ def test_a_bucketed_sync_is_sent_inside_the_engines_session(use_shm) -> None:
     core_mgr = SessionCoreMgr()
     server = _server(core_mgr)
     seen = []
-    server._update_weights_from_ipc_sync = lambda version: seen.append(core_mgr.open)
-    server._update_weights_from_shm_sync = lambda version: seen.append(core_mgr.open)
+    server._update_weights_from_ipc_sync = lambda version, scope="policy": seen.append(
+        core_mgr.open
+    )
+    server._update_weights_from_shm_sync = lambda version, scope="policy": seen.append(
+        core_mgr.open
+    )
 
     asyncio.run(server.update_weights_from_ipc(use_shm, 3))
 
@@ -168,7 +172,9 @@ def test_a_bucketed_sync_is_sent_inside_the_engines_session(use_shm) -> None:
 def test_missing_weight_sync_session_fails_loudly() -> None:
     server = _server(CoreMgr())
     seen = []
-    server._update_weights_from_ipc_sync = lambda version: seen.append(version)
+    server._update_weights_from_ipc_sync = lambda version, scope="policy": seen.append(
+        version
+    )
 
     with pytest.raises(AttributeError, match="weight_sync_session"):
         asyncio.run(server.update_weights_from_ipc(False, 3))
@@ -181,7 +187,9 @@ def test_core_manager_session_is_used_when_the_engine_has_none() -> None:
     server = _server(core_mgr)
     server.engine = SimpleNamespace(core_mgr=core_mgr)
     seen = []
-    server._update_weights_from_ipc_sync = lambda version: seen.append(core_mgr.open)
+    server._update_weights_from_ipc_sync = lambda version, scope="policy": seen.append(
+        core_mgr.open
+    )
 
     asyncio.run(server.update_weights_from_ipc(False, 3))
 
