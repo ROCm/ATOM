@@ -4,11 +4,13 @@
 """Offline tests for the paired evaluation CLI and scoring contracts."""
 
 import asyncio
+import gc
 import json
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -19,7 +21,7 @@ import pytest
 from atom.benchmarks.paired import automation, deepswe, multimodal
 from atom.benchmarks.paired.__main__ import main
 from atom.benchmarks.paired.agent import interact
-from atom.benchmarks.paired.client import Chat, Reply, _stream
+from atom.benchmarks.paired.client import Chat, Reply, _stream, digest
 from atom.benchmarks.paired.report import compare
 from atom.benchmarks.paired.runner import read
 
@@ -62,6 +64,20 @@ def api():
             thread.join()
 
 
+def run_args(output, model="test", url="http://localhost/v1"):
+    return ["--url", url, "--model", model, "--output", str(output), "--revision", "v1"]
+
+
+def media_args(tmp_path, cases):
+    manifest = tmp_path / "cases.jsonl"
+    manifest.write_text("".join(json.dumps(case) + "\n" for case in cases))
+    return ["run", "multimodal", "--input", str(manifest)]
+
+
+def exact(name, **kwargs):
+    return dict(id=name, content=[name], metric="exact", answers=["yes"], **kwargs)
+
+
 def test_end_to_end_resume_comparison_and_replay(tmp_path, api):
     url, requests = api
     manifest = tmp_path / "cases.jsonl"
@@ -91,14 +107,7 @@ def test_end_to_end_resume_comparison_and_replay(tmp_path, api):
                 "multimodal",
                 "--input",
                 str(manifest),
-                "--url",
-                url,
-                "--model",
-                side,
-                "--output",
-                str(folder),
-                "--revision",
-                "v1",
+                *run_args(folder, side, url),
                 "--token-ids",
                 "--max-tokens",
                 str(budget),
@@ -125,9 +134,119 @@ def test_end_to_end_resume_comparison_and_replay(tmp_path, api):
     assert len(requests) == 10
     assert main(["compare", str(a), str(b), "--smoke"]) == 0
     assert read(left) == before
+    with pytest.raises(ValueError, match="original run first"):
+        launch("left", 32, "--replay", str(right), str(left))
+    for extra in ([], ["--seed", "9"]):
+        with pytest.raises(ValueError, match="original protocol"):
+            launch(
+                "left", 32 if extra else 8, "--replay", str(left), str(right), *extra
+            )
+    assert len(requests) == 10
+    # Both peers drifting to the same new token IDs would still match each other.
+    from atom.benchmarks.paired.client import post
+
+    def changed_echo(*args):
+        return dict(post(*args), prompt_token_ids=[4, 9])
+
+    with patch("atom.benchmarks.paired.client.post", changed_echo):
+        for side, original, peer in [("left", left, right), ("right", right, left)]:
+            with pytest.raises(ValueError, match="replay input changed"):
+                launch(side, 32, "--replay", str(original), str(peer))
+            assert not read(tmp_path / (side + "32"), complete=False)["rows"]
     image.write_bytes(b"changed")
     with pytest.raises(ValueError, match="resume"):
         launch("left")
+
+
+def test_checkpoints_reject_changed_plan_and_foreign_rows(tmp_path, api):
+    url, requests = api
+    args = media_args(tmp_path, [exact("one"), exact("two")])
+    first, second = tmp_path / "first", tmp_path / "second"
+    for out in (first, second):
+        assert main([*args, *run_args(out, url=url), "--revision", out.name]) == 0
+    a, b = (first / "rows").glob("*.json")
+    original = a.read_bytes()
+    a.write_bytes(b.read_bytes())
+    with pytest.raises(ValueError, match="different run or task"):
+        read(first)
+    a.write_bytes((second / "rows" / a.name).read_bytes())
+    with pytest.raises(ValueError, match="different run or task"):
+        read(first)
+    a.write_bytes(original)
+    plan = first / "plan.json"
+    data = json.loads(plan.read_text())
+    data["plan"]["options"]["seed"] += 1
+    plan.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="changed run plan"):
+        read(first)
+    assert len(requests) == 4
+
+
+def test_explicit_group_and_implicit_task_do_not_collide(tmp_path, api):
+    url, requests = api
+    args = media_args(tmp_path, [exact("one"), exact("two", group="one")])
+    out = tmp_path / "run"
+    assert main([*args, *run_args(out, url=url), "--seed", "7", "--repeats", "3"]) == 0
+    assert [body["seed"] for body in requests] == [7, 8, 9] * 2
+    left = read(out)
+    right = deepcopy(left)
+    for key, row in left["rows"].items():
+        win = key.startswith(digest("one") + ".")
+        row["scores"]["accuracy"] = [int(win), 1]
+        right["rows"][key]["scores"]["accuracy"] = [int(not win), 1]
+    metric = compare(left, right)["metrics"]["accuracy"]
+    assert metric["clusters"] == 2 and metric["pairs"] == 6
+    assert metric["ci95_pp"] == [-100, 100]
+
+
+def test_failed_requests_release_media_between_attempts(tmp_path, monkeypatch):
+    class Request:
+        pass
+
+    live, peaks = weakref.WeakSet(), []
+
+    def fail(url, body, timeout, pending):
+        body["marker"] = Request()
+        live.add(body["marker"])
+        if len(live) > 2:
+            gc.collect()
+        peaks.append(len(live))
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr("atom.benchmarks.paired.client.post", fail)
+    (tmp_path / "frame.png").write_bytes(b"x" * 65536)
+    case = dict(exact("a"), content=[{"image": "frame.png"}])
+    out = tmp_path / "run"
+    args = [*media_args(tmp_path, [case]), *run_args(out), "--repeats", "12"]
+    with pytest.raises(ConnectionError, match="offline"):
+        main(args)
+    assert len(peaks) == 12 and max(peaks) <= 2
+    assert not read(out, complete=False)["rows"]
+    attempts = list((out / "attempts").glob("*.json"))
+    assert len(attempts) == 12
+    assert all(json.loads(p.read_text()) == ["ConnectionError"] for p in attempts)
+    with (
+        patch("atom.benchmarks.paired.client.post", side_effect=asyncio.CancelledError),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        main(args)
+    assert sum("interrupted" in p.read_text() for p in attempts) == 1
+
+
+@pytest.mark.parametrize("finish", ["stop", "length"])
+def test_reject_tool_calls_with_text(tmp_path, finish):
+    message = {"content": "yes", "tool_calls": [{"index": 0}]}
+    data = {
+        "choices": [{"delta": message, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+    }
+    with pytest.raises(ValueError, match="unexpected tool calls"):
+        _stream([b"data: " + json.dumps(data).encode(), b"data: [DONE]"])
+    media_args(tmp_path, [exact("q")])
+    _, _, payload = next(multimodal.cases(tmp_path / "cases.jsonl"))
+    chat = AsyncMock(return_value=Reply(message, finish, 2, 1, {}))
+    with pytest.raises(ValueError, match="unexpected tool calls"):
+        asyncio.run(multimodal.evaluate(chat, payload))
 
 
 def test_incomplete_stream_and_usage():
@@ -212,6 +331,9 @@ def test_labels(text, expected):
         ("2**3", "2**3", 1),
         ("选择", "选择", 1),
         ("Answer: A", "A", 0),
+        ("<think>", "<think>", 1),
+        ("wrong</think>yes", "yes", 0),
+        ("<think>hidden</think>yes", "yes", 0),
     ],
 )
 def test_exact_preserves_literal_answers(tmp_path, text, reference, expected):
@@ -222,6 +344,42 @@ def test_exact_preserves_literal_answers(tmp_path, text, reference, expected):
     chat = AsyncMock(return_value=Reply({"content": text}, "stop", 4, 2, {}))
     row = asyncio.run(multimodal.evaluate(chat, payload))
     assert row["scores"]["accuracy"] == [expected, 1]
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_inline_reasoning_is_part_of_protocol(tmp_path, monkeypatch, inline):
+    def post(url, body, timeout, pending):
+        question = body["messages"][-1]["content"][0]["text"]
+        text = {
+            "inline": "<think>hidden</think>yes",
+            "separate": "yes",
+            "literal": "say <think> today",
+            "unfinished": "<think>\nyes",
+        }[question]
+        message = {"content": text, "reasoning_content": "hidden"}
+        return {
+            "choices": [{"message": message, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3},
+        }
+
+    monkeypatch.setattr("atom.benchmarks.paired.client.post", post)
+    cases = [
+        exact("inline"),
+        exact("separate"),
+        exact("unfinished"),
+        dict(exact("literal"), metric="wer", answers=["say <think> today"]),
+    ]
+    out = tmp_path / "run"
+    args = [*media_args(tmp_path, cases), *run_args(out)]
+    flag = ["--inline-thinking"]
+    assert main(args + (flag if inline else [])) == 0
+    rows = read(out)["rows"]
+    assert rows[digest("inline") + ".0"]["scores"]["accuracy"] == [int(inline), 1]
+    assert rows[digest("separate") + ".0"]["scores"]["accuracy"] == [1, 1]
+    assert rows[digest("literal") + ".0"]["scores"]["wer"] == [0, 3]
+    assert rows[digest("unfinished") + ".0"]["counts"]["empty"] == int(inline)
+    with pytest.raises(ValueError, match="resume"):
+        main(args + ([] if inline else flag))
 
 
 def test_media_order_and_partial_wer(tmp_path):
@@ -311,6 +469,63 @@ def action(calls, finish="tool_calls"):
     return Reply(
         {"tool_calls": calls}, finish, 20, 3, {"request": "x", "prompt_tokens": 20}
     )
+
+
+@pytest.mark.parametrize(
+    "suite,options,flag",
+    [
+        ("automation", ["--input", "ignored"], "--input"),
+        ("multimodal", ["--input", "cases", "--turns", "30"], "--turns"),
+        ("automation", ["--inline-thinking"], "--inline-thinking"),
+    ],
+)
+def test_reject_unused_options_before_planning(suite, options, flag, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["run", suite, "--dry-run", *options])
+    assert exc.value.code == 2 and flag in capsys.readouterr().err
+
+
+def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path):
+    package = tmp_path / "simulator"
+    package.mkdir()
+    schema = package / "tools.jsonc"
+    schema.write_text("{}")
+    rows = [
+        {"info": json.dumps({"task_name": "first"})},
+        {"info": {"task_name": "next"}},
+    ]
+    dataset = Mock(return_value=rows)
+    env = Mock()
+    modules = {
+        "automationbench": SimpleNamespace(__file__=str(package / "__init__.py")),
+        "automationbench.domains": SimpleNamespace(
+            PUBLIC_DOMAINS=["public"], get_combined_dataset=dataset
+        ),
+        "automationbench.rubric": SimpleNamespace(create_rubric=lambda: "rubric"),
+        "automationbench.runner": SimpleNamespace(AutomationBenchEnv=env),
+    }
+    out = tmp_path / "run"
+    args = ["run", "automation", *run_args(out), "--limit", "1"]
+    row = runs()[0]["rows"]["t.0"]
+    with (
+        patch.dict("sys.modules", modules),
+        patch("atom.benchmarks.paired.runner.version", return_value="0.2.1"),
+        patch.object(automation, "evaluate", return_value=row) as evaluate,
+    ):
+        assert main(args) == 0
+        dataset.assert_called_once_with(["public"])
+        env.assert_called_once_with(
+            dataset=rows, rubric="rubric", toolset="api", max_turns=30
+        )
+        assert evaluate.await_args.args[1:] == ((env.return_value, rows[0]), 30)
+        plan = read(out)["plan"]
+        assert list(plan["tasks"]) == [digest("first") + ".0"]
+        assert plan["verifiers"] == "0.2.1"
+        assert main(args) == 0
+        schema.write_text('{"required":["id"]}')
+        with pytest.raises(ValueError, match="resume"):
+            main(args)
+        evaluate.assert_awaited_once()
 
 
 def test_automation_tracks_runtime_schemas(tmp_path):
@@ -430,6 +645,127 @@ def test_compaction_never_executes_summary(accepted):
     assert result["smoke_ok"] == accepted
     assert result["counts"]["peak_prompt"] == 30
     execute.assert_awaited_once()
+
+
+@pytest.fixture
+def pier_task(tmp_path):
+    pytest.importorskip("tomllib")
+    root = tmp_path / "tasks"
+    folder = root / "example"
+    folder.mkdir(parents=True)
+    (folder / "task.toml").write_text(
+        '[agent]\nnetwork_mode = "no-network"\ntimeout_sec = 60\n'
+        '[verifier]\nnetwork_mode = "no-network"\nenvironment_mode = "separate"\n'
+        '[[verifier.collect]]\ncommand = "git diff HEAD > /logs/artifacts/model.patch"\n'
+    )
+    (folder / "test.sh").write_text("exit 0")
+    trial = SimpleNamespace(create=AsyncMock())
+    configs = SimpleNamespace(
+        TaskConfig=SimpleNamespace,
+        AgentConfig=SimpleNamespace,
+        EnvironmentConfig=SimpleNamespace,
+        TrialConfig=lambda **kwargs: SimpleNamespace(trial_name="trial", **kwargs),
+    )
+    modules = {
+        "pier.models.trial.config": configs,
+        "pier.trial.trial": SimpleNamespace(Trial=trial),
+    }
+    with (
+        patch.dict("sys.modules", modules),
+        patch("atom.benchmarks.paired.runner.version", return_value="0.3.1"),
+    ):
+        yield folder, trial.create
+
+
+@pytest.mark.parametrize("change", ["agent", "verifier", "shared", "collection"])
+def test_refuse_unsafe_task_before_pier(pier_task, tmp_path, change):
+    folder, create = pier_task
+    config = folder / "task.toml"
+    text = config.read_text()
+    if change == "collection":
+        text = text.split("[[verifier.collect]]")[0]
+    elif change == "shared":
+        text = text.replace("separate", "shared")
+    else:
+        text = text.replace(
+            f'[{change}]\nnetwork_mode = "no-network"',
+            f'[{change}]\nnetwork_mode = "online"',
+        )
+    config.write_text(text)
+    with pytest.raises(ValueError, match="separate offline"):
+        main(
+            [
+                "run",
+                "deepswe",
+                "--input",
+                str(folder.parent),
+                *run_args(tmp_path / "out"),
+            ]
+        )
+    create.assert_not_awaited()
+
+
+def test_pier_plan_and_controller_options(pier_task, tmp_path):
+    folder, create = pier_task
+    out = tmp_path / "run"
+    args = [
+        "run",
+        "deepswe",
+        "--input",
+        str(folder.parent),
+        *run_args(out),
+        "--compact-at",
+        "99",
+        "--turns",
+        "7",
+        "--timeout",
+        "11",
+    ]
+    with patch.object(
+        deepswe, "collect", return_value=runs()[0]["rows"]["t.0"]
+    ) as collect:
+        assert main(args) == 0
+    config = create.await_args.args[0]
+    assert config.task.path == folder.resolve()
+    assert config.environment.type == "docker"
+    assert config.agent.import_path == "atom.benchmarks.paired.pier_agent:PairedAgent"
+    assert config.agent.model_name == "test"
+    plan = read(out)["plan"]
+    assert list(plan["tasks"]) == [digest("example") + ".0"]
+    assert plan["pier"] == "0.3.1"
+    assert config.agent.kwargs == {
+        "task_timeout": 60,
+        "compact_at": 99,
+        "turns": 7,
+        "request_timeout": 11,
+        "endpoint": "http://localhost/v1",
+        "options": plan["options"],
+    }
+    collect.assert_called_once_with(
+        create.return_value.run.return_value, out.resolve() / "trials" / "trial"
+    )
+
+
+@pytest.mark.parametrize("during", [False, True])
+def test_pier_rechecks_grading_inputs(pier_task, tmp_path, during):
+    folder, create = pier_task
+    _, _, payload = next(deepswe.cases(folder.parent, 0))
+
+    def edit():
+        (folder / "test.sh").write_text("exit 1")
+
+    if during:
+        create.return_value.run.side_effect = edit
+    else:
+        edit()
+    chat = Chat("http://localhost/v1", "test", {}, 11)
+    with (
+        patch.object(deepswe, "collect") as collect,
+        pytest.raises(ValueError, match="task changed"),
+    ):
+        asyncio.run(deepswe.evaluate(chat, payload, 7, 99, tmp_path))
+    assert create.await_count == int(during)
+    collect.assert_not_called()
 
 
 @pytest.fixture

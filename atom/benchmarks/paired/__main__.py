@@ -39,13 +39,20 @@ def main(argv=None):
     evaluate.add_argument("--temperature", type=float, default=0)
     evaluate.add_argument("--workers", type=positive, default=1)
     evaluate.add_argument("--max-tokens", type=positive, default=2048)
-    evaluate.add_argument("--turns", type=positive, default=30)
+    evaluate.add_argument(
+        "--turns", type=positive, help="agent turn limit (default 30)"
+    )
     evaluate.add_argument("--timeout", type=positive, default=300)
     evaluate.add_argument(
         "--token-ids", action="store_true", help="require matching prompt token IDs"
     )
     evaluate.add_argument(
         "--stream", action="store_true", help="stream multimodal responses"
+    )
+    evaluate.add_argument(
+        "--inline-thinking",
+        action="store_true",
+        help="remove a leading <think> block before exact or WER scoring",
     )
     evaluate.add_argument(
         "--compact-at",
@@ -83,12 +90,22 @@ def main(argv=None):
             (args.url, args.model, args.revision, args.output)
         ):
             parser.error("run needs --url, --model, --revision and --output")
+        if args.suite == "automation" and args.input:
+            parser.error("--input is unsupported for automation")
         if args.suite != "automation" and not args.input:
             parser.error("this suite requires --input")
+        if args.suite == "multimodal":
+            if args.turns is not None:
+                parser.error("--turns requires an agent suite")
+        else:
+            if args.stream or args.replay or args.inline_thinking:
+                parser.error(
+                    "--stream, --replay and --inline-thinking require multimodal"
+                )
+            if args.turns is None:
+                args.turns = 30
         if args.compact_at and args.suite != "deepswe":
             parser.error("--compact-at requires deepswe")
-        if (args.stream or args.replay) and args.suite != "multimodal":
-            parser.error("--stream and --replay require multimodal")
         if args.stream and args.token_ids:
             parser.error("token echo requires non-streaming responses")
         result = asyncio.run(run(args))

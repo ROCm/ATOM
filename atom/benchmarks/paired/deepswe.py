@@ -19,13 +19,28 @@ COMMAND_SECONDS = 60
 _SHELL = Path(__file__).with_name("shell_runner.py").read_text(encoding="utf-8")
 
 
+def task_inputs(folder):
+    # Parse exactly the task.toml bytes included in the fingerprint.
+    config = (folder / "task.toml").read_bytes()
+    files = {"task.toml": hashlib.sha256(config).hexdigest()}
+    for path in folder.rglob("*"):
+        name = path.relative_to(folder).as_posix()
+        if path.is_symlink():
+            raise ValueError("expected a self-contained task without symlinks")
+        if name != "task.toml" and path.is_file():
+            files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digest(files), config
+
+
 def cases(root, seed):
     import tomllib
 
     tasks = sorted(root.resolve().glob("*/task.toml"))
     random.Random(seed).shuffle(tasks)
     for path in tasks:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        folder = path.parent
+        fingerprint, raw = task_inputs(folder)
+        config = tomllib.loads(raw.decode("utf-8"))
         verifier = config["verifier"]
         if (
             verifier["environment_mode"] != "separate"
@@ -38,13 +53,11 @@ def cases(root, seed):
             raise ValueError(
                 "requires separate offline agent and verifier environments"
             )
-        folder = path.parent
-        files = {
-            p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in folder.rglob("*")
-            if p.is_file()
-        }
-        yield folder.name, digest(files), (folder, config["agent"].get("timeout_sec"))
+        yield folder.name, fingerprint, (
+            folder,
+            config["agent"].get("timeout_sec"),
+            fingerprint,
+        )
 
 
 async def run_command(environment, command, deadline=None):
@@ -156,7 +169,7 @@ async def evaluate(chat, payload, turns, compact_at, trials):
     )
     from pier.trial.trial import Trial
 
-    path, task_timeout = payload
+    path, task_timeout, expected = payload
     config = TrialConfig(
         task=TaskConfig(path=path),
         trials_dir=trials,
@@ -174,6 +187,10 @@ async def evaluate(chat, payload, turns, compact_at, trials):
             },
         ),
     )
+    if task_inputs(path)[0] != expected:
+        raise ValueError("task changed after planning")
     trial = await Trial.create(config)
     result = await trial.run()
+    if task_inputs(path)[0] != expected:
+        raise ValueError("task changed during trial")
     return collect(result, trials / config.trial_name)

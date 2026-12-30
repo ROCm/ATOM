@@ -42,7 +42,10 @@ def _stream(response):
         for choice in chunk.get("choices", []):
             if choice.get("index", 0) or finish:
                 raise ValueError("unexpected streamed choice")
-            text.append(choice["delta"].get("content") or "")
+            delta = choice["delta"]
+            if delta.get("tool_calls"):
+                raise ValueError("unexpected tool calls")
+            text.append(delta.get("content") or "")
             finish = choice.get("finish_reason")
     raise ValueError("incomplete stream")
 

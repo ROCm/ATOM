@@ -83,7 +83,9 @@ def plan_run(args):
         "client": digest(source),
     }
     baseline = {}
-    if args.suite == "automation":
+    if args.suite == "multimodal":
+        plan["inline_thinking"] = args.inline_thinking
+    elif args.suite == "automation":
         plan["verifiers"] = version("verifiers")
     elif args.suite == "deepswe":
         plan["pier"] = version("datacurve-pier")
@@ -133,48 +135,58 @@ async def run(args):
         done = {}
     (out / "rows").mkdir(exist_ok=True)
     (out / "attempts").mkdir(exist_ok=True)
-    limit = asyncio.Semaphore(args.workers)
 
     async def evaluate(key):
-        async with limit:
-            path = out / "attempts" / f"{key}.json"
-            attempts = json.loads(path.read_text()) if path.exists() else []
-            attempts.append("interrupted")
-            save(path, attempts)
-            options = dict(plan["options"])
-            options["seed"] += int(key.split(".")[1])
-            chat = Chat(args.url, args.model, options, args.timeout)
-            try:
-                payload = payloads[key]
-                if args.suite == "multimodal":
-                    result = await multimodal.evaluate(chat, payload)
-                elif args.suite == "automation":
-                    result = await automation.evaluate(chat, payload, args.turns)
-                else:
-                    result = await deepswe.evaluate(
-                        chat, payload, args.turns, args.compact_at, out / "trials"
-                    )
-                if baseline and result["first"] != baseline[key]:
-                    raise ValueError("replay input changed")
-                attempts[-1] = "scored"
-                result["counts"]["retries"] = len(attempts) - 1
-                save(
-                    out / "rows" / f"{key}.json",
-                    dict(result, key=key, run=digest([plan["id"], server])),
+        path = out / "attempts" / f"{key}.json"
+        attempts = json.loads(path.read_text()) if path.exists() else []
+        attempts.append("interrupted")
+        save(path, attempts)
+        options = dict(plan["options"])
+        options["seed"] += int(key.split(".")[1])
+        chat = Chat(args.url, args.model, options, args.timeout)
+        try:
+            payload = payloads[key]
+            if args.suite == "multimodal":
+                result = await multimodal.evaluate(
+                    chat, payload, inline_thinking=plan["inline_thinking"]
                 )
-            except Exception as exc:
-                attempts[-1] = type(exc).__name__
-                raise
-            finally:
-                save(path, attempts)
+            elif args.suite == "automation":
+                result = await automation.evaluate(chat, payload, args.turns)
+            else:
+                result = await deepswe.evaluate(
+                    chat, payload, args.turns, args.compact_at, out / "trials"
+                )
+            if baseline and result["first"] != baseline[key]:
+                raise ValueError("replay input changed")
+            attempts[-1] = "scored"
+            result["counts"]["retries"] = len(attempts) - 1
+            save(
+                out / "rows" / f"{key}.json",
+                dict(result, key=key, run=digest([plan["id"], server])),
+            )
+        except Exception as exc:
+            attempts[-1] = type(exc).__name__
+            raise
+        finally:
+            save(path, attempts)
 
-    # Let in-flight trials clean up even when one request fails. Each
-    # infrastructure failure remains unscored and is eligible for resume.
-    results = await asyncio.gather(
-        *(evaluate(k) for k in plan["tasks"] if k not in done), return_exceptions=True
-    )
-    for error in results:
-        if isinstance(error, BaseException):
-            raise error
+    # A traceback can retain an entire media request or tool conversation.
+    # Keep only the first failure while the other trials finish and clean up.
+    pending = (key for key in plan["tasks"] if key not in done)
+    first_error = None
+
+    async def worker():
+        nonlocal first_error
+        for key in pending:
+            try:
+                await evaluate(key)
+            except Exception as exc:  # noqa: BLE001 - re-raise after all trials
+                if first_error is None:
+                    first_error = exc
+
+    count = min(args.workers, len(plan["tasks"]) - len(done))
+    await asyncio.gather(*(worker() for _ in range(count)))
+    if first_error is not None:
+        raise first_error
     rows = read(out)["rows"]
     return {"tasks": len(rows), **diagnostics(rows)}

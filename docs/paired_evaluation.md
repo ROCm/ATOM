@@ -37,7 +37,9 @@ run_pair "$RUNS/full" multimodal --input "$MANIFEST" --workers 4
 A dry run enumerates tasks and fingerprints inputs without contacting a
 model. The two runs must match in task content, client code, generation
 settings, concurrency and initial request (excluding the model alias).
-Reported prompt token counts must match. With `--token-ids` both servers must also
+Reported prompt token counts must match. A graded DeepSWE agent timeout
+before the first reply permits a request-only check as described below.
+With `--token-ids` both servers must also
 return identical first-turn prompt IDs via `return_token_ids`. After a tool
 call the conversations may diverge. Endpoints must provide token usage.
 If an endpoint returns `reasoning` or `reasoning_content` on a tool call,
@@ -77,6 +79,12 @@ manifest could contain the following synthetic entries.
 - Word error rate (WER) is total edits divided by total reference words,
   including partial transcripts. Normalization uses Unicode NFKC, case folding
   and word extraction. Numbers and abbreviations are left as written.
+- Separate reasoning fields are excluded. Exact match and WER treat
+  `<think>` and `</think>` in the content as ordinary text by default.
+  For endpoints that prefix content with reasoning, use `--inline-thinking`
+  on both sides to remove one leading `<think>...</think>` block. An
+  unclosed block leaves an empty answer. Choice parsing already filters
+  inline reasoning. Multimodal replies containing tool calls are rejected.
 
 To revisit examples truncated on either server, run each side with
 `--replay ORIGINAL PEER`, giving that side's run first. Increase
@@ -89,7 +97,9 @@ Install the [public simulator](https://github.com/zapier/AutomationBench)
 in a separate Python 3.13 environment using its frozen lock file. The adapter
 uses its API tool definitions, a fresh world per rollout and the simulator's
 partial-credit rubric. It reports mean reward and the fraction receiving
-full credit. Use a server configured for structured tool calls.
+full credit. Use a server configured for structured tool calls. This suite
+selects public tasks directly and rejects `--input`. Both agent suites
+accept `--turns` (default 30). Multimodal runs are single-turn.
 
 ```bash
 (cd "$AUTOMATIONBENCH" && uv sync --frozen)
@@ -133,7 +143,9 @@ run_pair "$RUNS/compact" deepswe --input "$TASKS" --limit 30 --turns 80 --compac
 paired compare "$RUNS/compact/left" "$RUNS/history/left" --policy
 ```
 
-`TASKS` contains one subdirectory per task. A seeded shuffle precedes
+`TASKS` contains one self-contained subdirectory per task without symlinks.
+Keep task files unchanged throughout a run. Their fingerprints are checked
+before trial creation and again before accepting the grade. A seeded shuffle precedes
 `--limit`. By default the agent retains full history. With `--compact-at`,
 the same endpoint summarizes after a tool turn whose reported input plus
 output reaches the threshold. Leave room for tool results and summary
@@ -154,7 +166,8 @@ of all tests passing per task.
 Scores are ratios. Differences and paired 95% percentile bootstrap
 intervals are in percentage points, left minus right. Lower WER is better.
 The bootstrap keeps repetitions together, resampling tasks or the supplied
-`group` within each optional `stratum`. Use a speaker or video ID for
+`group` within each optional `stratum`. An explicit group and an ungrouped
+task with the same name stay separate. Use a speaker or video ID for
 correlated examples and subject for stratification. Small samples can yield
 degenerate intervals. Use `--draws` to change the default 2,000 resamples.
 

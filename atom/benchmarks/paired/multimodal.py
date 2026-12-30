@@ -87,7 +87,6 @@ def edits(reference, hypothesis):
 
 
 def _choice_answer(text):
-    text = text.rsplit("</think>", 1)[-1].split("<think>", 1)[0].strip()
     if not text:
         return ""
     last = text.splitlines()[-1].replace("**", "").strip()
@@ -114,7 +113,7 @@ def choice_label(text, labels):
     return ""
 
 
-async def evaluate(chat, payload):
+async def evaluate(chat, payload, *, inline_thinking=False):
     root, case, expected = payload
     request = messages(root, case)
     if digest(request) != expected:
@@ -122,13 +121,13 @@ async def evaluate(chat, payload):
     reply = await chat(request)
     if reply.finish == "tool_calls" or reply.message.get("tool_calls"):
         raise ValueError("unexpected tool calls")
-    text = (
-        (reply.message.get("content") or "")
-        .rsplit("</think>", 1)[-1]
-        .split("<think>", 1)[0]
-        .strip()
-    )
+    text = (reply.message.get("content") or "").strip()
     metric, refs = case["metric"], case["answers"]
+    if metric == "choice":
+        text = text.rsplit("</think>", 1)[-1].split("<think>", 1)[0].strip()
+    elif inline_thinking and text.startswith("<think>"):
+        # An unfinished reasoning block contains no visible answer.
+        text = text.partition("</think>")[2].strip()
     capped = reply.finish == "length"
     if metric == "wer":
         ref = words(refs[0])
@@ -147,7 +146,9 @@ async def evaluate(chat, payload):
         "first": reply.identity,
         "scores": scores,
         "stop": reply.finish,
-        "group": digest(case.get("group", case["id"])),
+        "group": digest(
+            ["group", case["group"]] if "group" in case else ["task", case["id"]]
+        ),
         "stratum": digest(case.get("stratum", "")),
         "counts": {
             "output_tokens": reply.completion,
