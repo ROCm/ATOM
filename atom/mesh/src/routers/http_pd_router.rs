@@ -308,13 +308,13 @@ impl WorkerResponse {
     ) -> impl futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send {
         let Self { inner, outcome } = self;
         futures_util::stream::unfold(
-            (Box::pin(inner.bytes_stream()), outcome),
-            |(mut stream, mut outcome)| async move {
+            (Box::pin(inner.bytes_stream()), outcome, Vec::new()),
+            |(mut stream, mut outcome, mut tail)| async move {
                 match stream.next().await {
                     Some(result) => {
                         outcome.kv_lost |= result
                             .as_ref()
-                            .is_ok_and(|b| memmem::find(b, ATOM_KV_LOST_FIELD).is_some());
+                            .is_ok_and(|b| ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, b));
                         if result
                             .as_ref()
                             .is_ok_and(|b| memmem::find(b, b"data: [DONE]").is_some())
@@ -323,7 +323,7 @@ impl WorkerResponse {
                         } else if result.is_err() {
                             outcome.finish(false);
                         }
-                        Some((result, (stream, outcome)))
+                        Some((result, (stream, outcome, tail)))
                     }
                     None => {
                         outcome.finish(true);
@@ -333,6 +333,22 @@ impl WorkerResponse {
             },
         )
     }
+}
+
+/// Whether `needle` ends in `chunk`, the next part of a body that is cut
+/// anywhere. `tail`, empty at first, keeps the bytes before it that can begin
+/// one.
+fn ends_in_chunk(needle: &[u8], tail: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let keep = needle.len() - 1;
+    tail.extend_from_slice(&chunk[..chunk.len().min(keep)]);
+    let found = memmem::find(tail, needle).is_some() || memmem::find(chunk, needle).is_some();
+    if chunk.len() > keep {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+    } else {
+        tail.drain(..tail.len().saturating_sub(keep));
+    }
+    found
 }
 
 /// Set by an ATOM prefill that answered before its prefill ended (early
@@ -3145,6 +3161,23 @@ mod tests {
         (StatusCode::SERVICE_UNAVAILABLE, header, "Request aborted").into_response()
     }
 
+    #[test]
+    fn a_mark_is_found_wherever_the_body_is_cut() {
+        let body = format!("data: {{\"error\":{{{}}}}}\n\n", r#""kv_lost":true"#).into_bytes();
+        for size in 1..=body.len() {
+            let mut tail = Vec::new();
+            let hits = body
+                .chunks(size)
+                .filter(|chunk| ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, chunk));
+            assert_eq!(hits.count(), 1, "chunks of {size}");
+        }
+        let mut tail = Vec::new();
+        for chunk in [&b"\"kv_lost\":"[..], b"false,\"kv_lost\"", b":tru", b""] {
+            assert!(!ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, chunk));
+        }
+        assert!(ends_in_chunk(ATOM_KV_LOST_FIELD, &mut tail, b"e}"));
+    }
+
     #[tokio::test]
     async fn an_answer_that_the_kv_is_lost_counts_neither_way_for_the_decode() {
         let url = serve(
@@ -3156,6 +3189,21 @@ mod tests {
                 .route(
                     "/stream",
                     axum::routing::get(|| async { kv_lost_answer(true) }),
+                )
+                // The error event in two chunks, cut inside the mark.
+                .route(
+                    "/cut",
+                    axum::routing::get(|| async {
+                        let parts = [
+                            "data: {\"error\":{\"message\":\"\",\"kv_lost\":",
+                            "true}}\n\ndata: [DONE]\n\n",
+                        ];
+                        let chunks = futures_util::stream::iter(parts).then(|part| async move {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Ok::<_, std::convert::Infallible>(part)
+                        });
+                        Body::from_stream(chunks)
+                    }),
                 )
                 // The same words in a completion's text are no mark.
                 .route(
@@ -3172,6 +3220,7 @@ mod tests {
             ("503", true, 0),
             ("503", false, 0),
             ("stream", true, 0),
+            ("cut", true, 0),
             ("text", true, 1),
         ] {
             let decode: Arc<dyn Worker> = Arc::new(
