@@ -131,8 +131,10 @@ def test_a_request_stores_its_own_prompt_only_without_the_switch(lazy, monkeypat
         scheduler.update_state_after_alloc(seq)
         seq.num_cached_tokens = 4 * CHUNK
         # In a drain too, as before.
-        stored = scheduler.build_drain_meta().requests
-        assert bool(stored) is (scheduler is eager)
+        drained, stepped = scheduler.build_drain_meta().requests, _step(scheduler)
+        assert bool(drained) is (scheduler is eager)
+        assert bool(drained + stepped) is (scheduler is eager)
+        assert scheduler.should_defer_free(seq) is (scheduler is eager)
     eager.close()
 
 
@@ -543,8 +545,10 @@ def test_beside_a_pd_producer_a_request_is_stored_after_its_send(cluster, monkey
     engine.postprocess([seq], output, batch=batch)
     assert seq.id in engine.deferred_free_blocks
     engine._update_from_kv_xfer_finished(KVConnectorOutput(finished_sending={seq.id}))
+    assert seq.id not in engine.deferred_free_blocks  # no save of its own holds it
     assert not stored(both.build_drain_meta)
     [request] = stored(both.build_connector_meta)
+    assert request.req_id == lazy_save.LAZY_SAVE_REQ_ID
     assert len(request.block_ids) == 4 * SIZE
     scheduler.close()
 

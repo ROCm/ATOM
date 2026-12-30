@@ -588,8 +588,9 @@ reverse).
   so a hit is the run of chunks the Store holds from where HBM's ends. A failed
   save pauses them all for 1 s, doubling to 30 s. `[OFFLOAD-LAZY]` counts these
   saves (`in_flight`), the `save_inflight` of `[KV-OCC]` does not. An engine that
-  stops, sleeps or pauses waits for the saves in flight and starts none: the rest
-  of HBM is not stored. More may start while `POST /recapture` drains; it waits for
+  stops waits up to 2 s for the saves in flight, one whose KV is changed or released
+  until they end; neither starts one, nor does a paused or sleeping one: the rest of
+  HBM is not stored. More may start while `POST /recapture` drains; it waits for
   them before it writes to KV blocks. Refused with pipeline
   parallelism; the other limits and refusals are in
   `docs/environment_variables.md`.

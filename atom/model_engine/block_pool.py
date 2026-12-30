@@ -562,10 +562,10 @@ class BlockPool(KVBlockPool):
             prev[after] = before
             prev[block_id] = -1
             cached.size -= 1
-        # Only `free` puts an id in `_protected`, and only one in `_reused`;
-        # every path that drops it from `_reused` drops it from there too. The
-        # set lookup skips a call on every hit and allocation, and under
-        # plain LRU `_reused` is always empty.
+        # Only `free` and `PinningBlockPool.unpin` put an id in `_protected`, and
+        # only one in `_reused`; every path that drops it from `_reused` drops it
+        # from there too. The set lookup skips a call on every hit and allocation,
+        # and under plain LRU `_reused` is always empty.
         if block_id in self._reused:
             self._protected.discard(block_id)
 
