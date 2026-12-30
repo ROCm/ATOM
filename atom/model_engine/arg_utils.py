@@ -1100,7 +1100,9 @@ class EngineArgs:
                 '  - "rebalance_layers_per_chunk": int, MoE layers migrated '
                 "per EPLB rebalance chunk (ignored with use_async).\n"
                 '  - "num_redundant_experts": int, extra physical expert '
-                "slots per MoE layer for EPLB replicas.\n"
+                "slots per MoE layer for EPLB replicas. Values above 0 "
+                "require --enable-dp-attention and an all-to-all MoE "
+                "backend.\n"
                 '  - "rebalance_min_balancedness": float, skip EPLB '
                 "rebalance when balancedness is at least this value.\n"
                 '  - "rebalance_balancedness_agg": "min"|"mean", layer '

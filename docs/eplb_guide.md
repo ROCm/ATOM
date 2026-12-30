@@ -22,7 +22,7 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
+| `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). Above `0` needs DP attention and an all-to-all MoE backend (below). |
 | `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
 | `slot_order` | `"none"` | The order of each GPU's slots on top of `naive` or `biased`, MegaMoE only: `none` (the policy's) or `remote_first` (below). Refused with `swap` and on other MoE backends. |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
@@ -39,6 +39,15 @@ Startup refuses a layer EPLB would place, the target's or the draft's, whose
 MoE method does not place experts (only the MXFP4 method maps routes to the
 placement and records their load; an FP8 or BF16 layer would never be
 balanced).
+
+Startup also refuses redundant experts, the slots that pad a fused shared expert
+included, where EP ranks run the same rows: TP attention (with or without PCP,
+and inside each DP rank), and DP attention without an all-to-all MoE backend
+(`--all2all-backend none`; or, without `--all2all-backend rccl`, MoRI not
+installed or turned off by `ATOM_DISABLE_MORI_EP=1`). Each rank would run its
+own replica of an expert there, and the sum over the ranks would count that
+expert more than once. Simulated DP (`--fake-eplb` on fewer devices) is refused
+too: the ranks that would hold the replicas are not launched.
 
 `ATOM_EPLB_MAX_REBALANCES` stops rebalancing after that many rebalances and
 keeps the placement from then on (see
@@ -93,8 +102,8 @@ them back on.
 
 | Policy | What a rebalance does | Needs |
 |---|---|---|
-| `naive` | Re-places every expert from the window's load (greedy replication plus balanced packing, the DeepSeek reference algorithm). With `num_redundant_experts=0` it permutes the experts. | Any EP layout. |
-| `biased` | Like `naive`, but replicates the K hottest experts onto every GPU (K = `num_redundant_experts / GPUs`), trading memory for their cross-GPU traffic. With `num_redundant_experts=0`, K is 0 and it behaves as `naive`. | `num_redundant_experts > 0` to differ from `naive`. |
+| `naive` | Re-places every expert from the window's load (greedy replication plus balanced packing, the DeepSeek reference algorithm). With `num_redundant_experts=0` it permutes the experts. | `-dp 1` (with PCP, `ATOM_PCP_MOE_MERGE=1`, the default) or DP attention; with `num_redundant_experts > 0`, DP attention and an all-to-all MoE backend. |
+| `biased` | Like `naive`, but replicates the K hottest experts onto every GPU (K = `num_redundant_experts / GPUs`), trading memory for their cross-GPU traffic. With `num_redundant_experts=0`, K is 0 and it behaves as `naive`. | `num_redundant_experts > 0`, so DP attention and an all-to-all MoE backend, to differ from `naive`. |
 | `swap` | Makes at most 16 cross-rank expert swaps a layer from the live placement, then re-sorts a moved layer's ranks cold first. It plans on the load since the start (every pure-prefill pass and one pure-decode pass a rank in 8, never decayed), plans only after new prefill load, and freezes the placement for good at the first plan in which no swap gains. It places every EP MoE layer (not a model's `eplb_layer_end`) and does not read `load_window_size` or `rebalance_min_balancedness`. | `num_redundant_experts=0`, `dp_size == ep_size`, the EP group on one host (not checked). |
 
 Memory: redundant slots each hold one more expert's weights; `0` costs nothing.

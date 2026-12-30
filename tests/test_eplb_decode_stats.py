@@ -289,19 +289,15 @@ def test_eplb_init_runs_the_group_check():
 # ------------------------------- decode statistics need each rank's own rows
 
 
-class _PastTheCheck(Exception):
-    """EPLB start-up went on past the decode-stats check."""
+# EPLB start-up went on past the decode-stats check: what it needs next is the
+# EP group, and no process group is up here.
+_PAST_THE_CHECK = "EP process group is unavailable"
 
 
 class _MoELayer(SimpleNamespace):
     """An EP MoE layer judged by FusedMoE's own gather-path predicate."""
 
     gathers_dp_rows = moe.FusedMoE.gathers_dp_rows
-
-    @property
-    def global_num_experts(self):
-        # The first thing EPLB start-up reads off a layer after the check.
-        raise _PastTheCheck
 
 
 def _moe_layer(
@@ -380,7 +376,7 @@ def test_decode_stats_allowed_with_an_all2all_backend(monkeypatch, backend, has_
     monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
     layer = _moe_layer(monkeypatch, backend, has_mori=has_mori)
     assert not layer.gathers_dp_rows
-    with pytest.raises(_PastTheCheck):
+    with pytest.raises(RuntimeError, match=_PAST_THE_CHECK):
         _bind(monkeypatch, layer)
 
 
@@ -403,10 +399,10 @@ def test_decode_stats_refused_under_simulated_dp_whatever_the_backend(
 
 def test_gather_path_unchanged_without_decode_stats(monkeypatch):
     """Flag off, the DP gather path is still the gather path and EPLB (the
-    prefill schedule) starts up on it as before."""
+    prefill schedule, with no redundant slots) starts up on it as before."""
     layer = _moe_layer(monkeypatch, "none")
     assert layer.gathers_dp_rows
-    with pytest.raises(_PastTheCheck):
+    with pytest.raises(RuntimeError, match=_PAST_THE_CHECK):
         _bind(monkeypatch, layer)
 
 

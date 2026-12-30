@@ -337,8 +337,8 @@ on the rank that owns the rows, before any of them move: the MORI dispatch, the
 DP gather (DP attention without the all2all kernels), the PCP gather
 (`ATOM_PCP_MOE_MERGE`, inside `FusedMoE._run_experts`) and the comm-fused DPA
 gather all carry top-k weights and ids rather than router logits. Rows are
-placed after every gather, so a gathered row -- held alike by every rank --
-picks the same EPLB replica on each (`gathered`); and where the legacy layout
+placed after every gather; EPLB refuses redundant experts where every rank then
+holds the same rows (each would run its own replica). Where the legacy layout
 widens in the prefilled shared column (`LEGACY_AITER`), whose ids say by row
 position which rank runs a row's shared expert, a gather is followed by
 `reassign_gathered_shared_ids`, which gives the rows this rank's ids for their

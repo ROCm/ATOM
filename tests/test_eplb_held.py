@@ -4,7 +4,7 @@
 
 """EPLB over expert weights a weight cache daemon holds: the placement it
 starts from, what its move listener hears, and how a `load` and a `restore`
-put the placement back."""
+put the placement back. Also which EP layouts redundant slots start on."""
 
 from types import SimpleNamespace
 
@@ -99,6 +99,7 @@ def _owner():
         layer.layer_id, layer.use_ep = layer_id, True
         layer.global_num_experts, layer.num_redundant_experts = 6, 2
         layer.ep_size, layer.ep_rank = 2, 0
+        layer.moe_parallel_config = SimpleNamespace(use_all2all_kernels=True)
         layer.w13_weight, layer.w2_weight = torch.zeros(3, 1), torch.zeros(3, 1)
         layer.quant_method = SimpleNamespace(places_experts=True)
         model.layers.append(layer)
@@ -297,3 +298,64 @@ def test_no_manager_or_eplb_off_leaves_nothing_to_undo(eplb, monkeypatch):
     manager.enabled = False
     eplb.reset_eplb_placement()
     assert eplb.restore_eplb_placement() == []
+
+
+@pytest.mark.parametrize(
+    "backend, has_mori, ep_ranks, dp_ranks, starts",
+    [
+        pytest.param("rccl", False, [0, 1], [0, 1], True, id="dp-attention-rccl"),
+        pytest.param("auto", True, [0, 1], [0, 1], True, id="dp-attention-mori"),
+        pytest.param("auto", False, [0, 1], [0, 1], False, id="dp-attention-no-mori"),
+        pytest.param("none", True, [0, 1], [0, 1], False, id="dp-attention-gather"),
+        pytest.param("rccl", False, [0, 1], [0], False, id="tp-attention"),
+        # -dp 2 -tp 2: all-to-all, but a DP rank's TP ranks hold the same rows.
+        pytest.param(
+            "rccl", False, [0, 1, 2, 3], [0, 2], False, id="tp-in-each-dp-rank"
+        ),
+    ],
+)
+def test_redundant_slots_need_every_ep_rank_to_route_its_own_rows(
+    eplb, stack, monkeypatch, backend, has_mori, ep_ranks, dp_ranks, starts
+):
+    moe = stack("atom.model_ops.moe")
+    monkeypatch.setattr(moe, "_has_module", lambda name: has_mori)
+    monkeypatch.delenv("ATOM_DISABLE_MORI_EP", raising=False)
+    config = moe.FusedMoEParallelConfig(
+        tp_size=1,
+        dp_size=len(dp_ranks),
+        ep_size=2,
+        tp_rank=0,
+        dp_rank=0,
+        ep_rank=0,
+        use_ep=True,
+        local_ep_size=2,
+        requested_all2all_backend=backend,
+    )
+    ranks = {"ep": ep_ranks, "dp": dp_ranks}
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", ranks.get)
+
+    def start(num_redundant):
+        """The layers whose redundant slots a start fills."""
+        manager, migrated = _manager(eplb, monkeypatch)
+        owner = _owner()
+        for layer in owner.model.layers:
+            layer.num_redundant_experts = num_redundant
+            layer.moe_parallel_config = config
+        manager.bind_runtime_owner(owner)
+        return migrated
+
+    # No redundant slots, nothing to refuse.
+    assert start(num_redundant=0) == []
+    if starts:
+        assert start(num_redundant=2) == [[0], [1]]
+        return
+    with pytest.raises(
+        RuntimeError, match=r"redundant experts \(2 slots a layer"
+    ) as err:
+        start(num_redundant=2)
+    group = "is" if ep_ranks == dp_ranks else "is not"
+    assert f"the DP group {group} the EP group" in str(err.value)
+    assert f"backend is {config.selected_all2all_backend}." in str(err.value)
+    assert "with --enable-dp-attention" in str(err.value)
+    # Refused before anything is placed: a second start is refused again.
+    assert eplb._MANAGER.live_metadata is None

@@ -1799,8 +1799,8 @@ def add_eplb_commit_listener(listener: Callable[[int], None]) -> None:
 def _replica_spread(gathered: bool = False) -> tuple[int, int]:
     """`(dp_size, dp_rank)` the forced-remote spread mixes into a row's hash
     (see `EPLBManager.replica_spread`). `gathered` rows are the DP group's,
-    held alike by every rank: hashed by the row alone, every rank picks the
-    same replica for one."""
+    held alike by every rank, and hashed by the row alone; EPLB refuses
+    replicas there (`EPLBManager._check_replica_rows`)."""
     if gathered or _MANAGER is None:
         return 1, 0
     return _MANAGER.replica_spread
@@ -2196,8 +2196,7 @@ class EPLBManager:
         self._dp_is_migration_group: bool = False
         # (dp_size, dp_rank): the forced-remote replica spread hashes this DP
         # rank's row r as r * dp_size + dp_rank, so the ranks' rows stay apart
-        # (each routes its own rows) and a DP group's TP peers, which hold the
-        # same rows, agree. Resolved in bind_runtime_owner.
+        # (each routes its own rows). Resolved in bind_runtime_owner.
         self.replica_spread: tuple[int, int] = (1, 0)
         # Where the experts of some layers already are (`set_start_placement`).
         self._start_placement: dict = {}
@@ -2311,6 +2310,37 @@ class EPLBManager:
             f"{layout}. Launch DP attention with TP=1 per DP rank and EP over "
             "the same ranks (--enable-dp-attention), or unset "
             "ATOM_EPLB_DECODE_STATS."
+        )
+
+    def _check_replica_rows(self, layers: dict[int, Any]) -> None:
+        """Redundant slots need every EP rank to route rows of its own.
+
+        A rank maps an expert to its own replica where it holds one. EP ranks
+        that run the same rows would each run that replica, and the sum over
+        the ranks would count the expert once per rank holding it. Only DP
+        attention over the EP group with an all-to-all kernel gives each rank
+        its own rows; other layouts are refused at EPLB init."""
+        layer = layers[min(layers)]
+        num_redundant = layer.num_redundant_experts
+        if num_redundant == 0 or (
+            self._dp_is_migration_group
+            and layer.moe_parallel_config.use_all2all_kernels
+        ):
+            return
+        group = "is" if self._dp_is_migration_group else "is not"
+        backend = layer.moe_parallel_config.selected_all2all_backend
+        raise RuntimeError(
+            f"EPLB with redundant experts ({num_redundant} slots a layer, any "
+            "that pad a fused shared expert included) needs every EP rank to "
+            "route rows of its own. Ranks that run the same rows would each run "
+            "their own replica of an expert, and the sum over the ranks would "
+            "count that expert more than once. Here the DP group "
+            f"{group} the EP group and the all-to-all MoE backend is {backend}. "
+            "Launch every DP rank with --enable-dp-attention (no -pcp or -pp), and "
+            "with MoRI (installed, without --all2all-backend none or "
+            "ATOM_DISABLE_MORI_EP=1) or, on --moe-backend standard, "
+            "--all2all-backend rccl. With TP attention at -dp 1 and no -pcp, "
+            "num_redundant_experts 0 also works."
         )
 
     def _place(self, p: ExpertPlacement, layers: dict[int, Any]) -> None:
@@ -2486,7 +2516,6 @@ class EPLBManager:
                     f"{sorted(others)} run {sorted(set(others.values()))}, "
                     "which does not. Set slot_order to 'none'."
                 )
-        self._place(self.target, layers)
 
         try:
             from aiter.dist.parallel_state import get_ep_group
@@ -2517,6 +2546,8 @@ class EPLBManager:
             ) from exc
 
         self._check_decode_stats_group(len(ep_global_ranks))
+        self._check_replica_rows(layers)
+        self._place(self.target, layers)
 
         draft = self._draft_placement(owner)
         if draft is not None:
