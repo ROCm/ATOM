@@ -16,6 +16,7 @@ modules reads ``_run_compiled`` as a module global.
 import ast
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -35,6 +36,36 @@ MODULES = (
 def stub_stack():
     with atom_under_stubs() as load:
         yield load
+
+
+@pytest.mark.parametrize("missing", [None, "combine", "gate", "split"])
+def test_muse_fusions_require_all_three_ops(stub_stack, monkeypatch, missing):
+    model = stub_stack("atom.models.muse_spark.model")
+    config = SimpleNamespace(
+        torch_dtype=torch.bfloat16, hf_config=SimpleNamespace(hidden_size=8192)
+    )
+    monkeypatch.setattr(model, "get_gfx_runtime", lambda: "gfx1250")
+    ops = {
+        "combine": (
+            "flydsl.muse_post_expert_combine",
+            "flydsl_muse_post_expert_combine",
+        ),
+        "gate": ("flydsl.muse_residual_gate", "flydsl_muse_residual_gate_rmsnorm"),
+        "split": ("topk", "biased_grouped_topk_split"),
+    }
+    for key, (path, name) in ops.items():
+        module = SimpleNamespace()
+        if key != missing:
+            setattr(module, name, object())
+        monkeypatch.setitem(sys.modules, f"aiter.ops.{path}", module)
+    model._muse_fused_ops.cache_clear()
+    try:
+        monkeypatch.delenv("ATOM_MUSE_FLYDSL", raising=False)
+        assert model._use_muse_flydsl(config) is (missing is None)
+        monkeypatch.setenv("ATOM_MUSE_FLYDSL", "0")
+        assert not model._use_muse_flydsl(config)
+    finally:
+        model._muse_fused_ops.cache_clear()
 
 
 @pytest.fixture(autouse=True)

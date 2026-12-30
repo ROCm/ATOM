@@ -557,6 +557,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_TRITON_MLA_SHUFFLE_KV": lambda: (
         os.getenv("ATOM_USE_TRITON_MLA_SHUFFLE_KV", "0") == "1"
     ),
+    # Use the unfused Muse path for comparisons or on older AITER builds.
+    "ATOM_MUSE_FLYDSL": lambda: _flag_env("ATOM_MUSE_FLYDSL", "1"),
     # gfx1250 MLA decode, BF16 absorb + fp8 shuffled KV + prestored q_out:
     # one Gluon kernel for K-up GEMM + q_pe RoPE + KV-cache write (gfx1250 B0).
     # Default off; it only changes FP8 KV decode.

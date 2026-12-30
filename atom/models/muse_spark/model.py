@@ -26,7 +26,7 @@ out below:
 """
 
 import logging
-import os
+from functools import cache
 from typing import ClassVar
 
 import torch
@@ -171,15 +171,37 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
 # ── modules ────────────────────────────────────────────────────────────────
 
 
+@cache
+def _muse_fused_ops():
+    """Resolve the optional AITER operators once, before tracing any layer."""
+    try:
+        from aiter.ops.flydsl.muse_post_expert_combine import (
+            flydsl_muse_post_expert_combine,
+        )
+        from aiter.ops.flydsl.muse_residual_gate import (
+            flydsl_muse_residual_gate_rmsnorm,
+        )
+        from aiter.ops.topk import biased_grouped_topk_split
+    except ImportError as exc:
+        logger.warning("Using unfused Muse operators: %s", exc)
+        return None
+    return (
+        flydsl_muse_post_expert_combine,
+        flydsl_muse_residual_gate_rmsnorm,
+        biased_grouped_topk_split,
+    )
+
+
 def _use_muse_flydsl(atom_config: Config) -> bool:
     """gfx1250's fused Muse operators (AITER's FlyDSL residual gate and expert
     combine, the split-router top-k); ``ATOM_MUSE_FLYDSL=0`` keeps the
     unfused ops."""
     return (
-        os.environ.get("ATOM_MUSE_FLYDSL", "1") == "1"
+        envs.ATOM_MUSE_FLYDSL
         and get_gfx_runtime() == "gfx1250"
         and atom_config.torch_dtype == torch.bfloat16
         and atom_config.hf_config.hidden_size == 8192
+        and _muse_fused_ops() is not None
     )
 
 
@@ -584,11 +606,7 @@ class MuseSparkMoE(nn.Module):
             and self.top_k == 8
         )
         if self.use_muse_flydsl:
-            from aiter.ops.flydsl.muse_post_expert_combine import (
-                flydsl_muse_post_expert_combine,
-            )
-
-            self._flydsl_combine = flydsl_muse_post_expert_combine
+            self._flydsl_combine, _, self._split_topk = _muse_fused_ops()
 
         self.gate = MuseRouter(config.hidden_size, config.num_local_experts)
         self.pre_expert_proj = ReplicatedLinear(
@@ -690,9 +708,7 @@ class MuseSparkMoE(nn.Module):
         ):
             # The split GEMM's two halves go straight into AITER's top-k, which
             # adds them and applies the output multiplier before the sigmoid.
-            from aiter import biased_grouped_topk_split
-
-            return biased_grouped_topk_split(
+            return self._split_topk(
                 self.gate(x, return_split=True),
                 self.gate.e_score_correction_bias,
                 self.top_k,
@@ -915,11 +931,7 @@ class MuseSparkDecoderLayer(nn.Module):
             config.hidden_size, temperature
         )
         if _use_muse_flydsl(atom_config):
-            from aiter.ops.flydsl.muse_residual_gate import (
-                flydsl_muse_residual_gate_rmsnorm,
-            )
-
-            self._flydsl_gate = flydsl_muse_residual_gate_rmsnorm
+            _, self._flydsl_gate, _ = _muse_fused_ops()
 
     def forward(self, positions: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
         attn_in = self.input_layernorm(stream).to(torch.bfloat16)
