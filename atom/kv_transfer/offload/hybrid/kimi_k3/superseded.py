@@ -124,7 +124,8 @@ class DemoteSuperseded(StateRetention):
 
     def stats(self) -> dict[str, int]:
         return {
-            # Images demoted because the session moved two turns past them.
+            # Images demoted: the session moved two turns past them, or a
+            # path-cap retirement (`demote`).
             "superseded_demoted": self.superseded_demoted,
             # Demoted images used again, whose rewarm was handed to the
             # workers.
