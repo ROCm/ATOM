@@ -70,7 +70,7 @@ def cut_slab(allocate, sizes, align=1):
 def zero_floor_resume(floors) -> bool:
     """A prefill resume whose floors are all zero keeps zero bounds, as on main,
     fused or not: the one place that rule lives."""
-    return floors is None or not np.any(floors)
+    return not floors.any()
 
 
 class PagedAttentionCache:
