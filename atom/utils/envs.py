@@ -1186,8 +1186,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MiniMax-M3: the router GEMM and the biased sigmoid top-k run as one
     # aiter launch (gfx1250 FlyDSL `flydsl_moe_router_topk`) in place of the
-    # gate GEMM + topk_gating pair; bitwise the same routing. Row counts whose
-    # tuned router GEMM is not the FlyDSL kernel keep the pair. Default off.
+    # gate GEMM + topk_gating pair; bitwise the same routing. Steps past 2048
+    # rows, where the pair is faster, and row counts whose tuned router GEMM is
+    # not the FlyDSL kernel keep the pair. Default off.
     "ATOM_MINIMAX_M3_MOE_FRONT_FUSION": lambda: _flag_env(
         "ATOM_MINIMAX_M3_MOE_FRONT_FUSION"
     ),
@@ -1641,7 +1642,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MiniMax-M3 at TP 1 with one rank a MoE on gfx1250, with ATOM_MINIMAX_M3_FLY_NORM: a
     # MoE layer's post-attention norm also writes its row as MXFP4, and the routed experts
     # read that instead of quantizing the bf16 row in a launch of their own (aiter
-    # `moe_quantized_input`; steps past 8192 rows). The same bytes. Opt-in for A/B.
+    # `moe_quantized_input`; steps past 512 rows, where the call takes them). The same
+    # bytes. Opt-in for A/B.
     "ATOM_MINIMAX_M3_NORM_FP4_ROWS": lambda: _flag_env("ATOM_MINIMAX_M3_NORM_FP4_ROWS"),
     # MiniMax-M3 at TP 1 with one rank a MoE on gfx1250, with ATOM_MINIMAX_M3_FLY_NORM
     # and ATOM_MINIMAX_M3_MOE_GLUE_FUSION: the routed MoE's gather-reduce (+ routed scale

@@ -28,10 +28,10 @@ MAX_ROWS = 65536
 _RUNS: dict = {}
 _TAIL_RUNS: dict = {}
 
-#: ATOM_MINIMAX_M3_NORM_FP4_ROWS: the fewest rows of a step whose MoE norm writes the experts' MXFP4 rows. aiter's
-#: tables quantize in a launch of its own from the 16384-token bucket on (past 8192 tokens), and in the scatter below.
-FP4_MIN_ROWS = 8193
-#: rows of a step -> False once a MoE call of that many rows did not take them
+#: ATOM_MINIMAX_M3_NORM_FP4_ROWS: the fewest rows of a step whose MoE norm writes the experts' MXFP4 rows. Up to 512
+#: aiter's quant carries the route in one launch and takes no rows; past them it depends on the op and its tables.
+FP4_MIN_ROWS = 513
+#: rows of a step -> False once a MoE call of that many rows did not take them: the norm writes none from then on
 _FP4_TAKEN: dict[int, bool] = {}
 #: the last norm's (normalised row, E2M1 payload, E8M0 scale) until the MoE layer behind it takes them; the row
 #: is held, so its storage names no other tensor meanwhile

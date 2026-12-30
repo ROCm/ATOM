@@ -22,7 +22,7 @@ from aiter_stub import atom_under_stubs
 with atom_under_stubs() as _load:
     mm = _load("atom.models.minimax_m3.model")
 G = mm.gemma_norm
-H, MIN = G.HIDDEN, 4
+H, MIN = G.HIDDEN, 513
 
 
 @pytest.fixture
@@ -30,7 +30,6 @@ def norm(monkeypatch):
     """``norm(rows)`` runs the MoE layer's norm op, its launch recorded: (the bf16 row, the MXFP4 outputs or None)."""
     launches = []
     monkeypatch.setattr(G, "_launch", lambda *args: launches.append(args))
-    monkeypatch.setattr(G, "FP4_MIN_ROWS", MIN)
     monkeypatch.setattr(G, "_FP4_TAKEN", {})
     monkeypatch.setattr(G, "_FP4_ROWS", [None])
     monkeypatch.setattr(G, "_FP4", {"on": True})
