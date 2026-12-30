@@ -325,6 +325,33 @@ class RankDeathTest(unittest.TestCase):
         self.assertEqual(stopped, [0, 1, 2, 3])
         self.assertEqual([p.is_alive() for p in procs], [False] * 4)
 
+    def test_an_engine_that_survives_sigterm_is_killed_after_the_grace(self):
+        # An EngineCore traps SIGTERM (exit() and return); blocked on a dead
+        # peer it would then live on until the server closes.
+        import multiprocessing
+
+        ctx = multiprocessing.get_context("spawn")
+        ready = [ctx.Event() for _ in range(2)]
+        # `exec` keeps the child from importing this module (and atom).
+        code = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "ready.set()\n"
+            "time.sleep(60)\n"
+        )
+        procs = [ctx.Process(target=exec, args=(code, {"ready": r})) for r in ready]
+        for proc in procs:
+            proc.start()
+        self.assertTrue(all(r.wait(timeout=60) for r in ready))
+        self.addCleanup(lambda: [p.kill() or p.join() for p in procs])
+        mgr, _ = self._manager(enable_dwdp=False, pp=2)
+        mgr.engine_core_processes = procs
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "1"}):
+            mgr._on_engine_rank_dead(1)
+            for proc in procs:
+                proc.join(timeout=15)
+        self.assertEqual([p.is_alive() for p in procs], [False] * 2)
+
     def test_without_dwdp_pp_or_dp_no_process_watch_is_started(self):
         import threading
 

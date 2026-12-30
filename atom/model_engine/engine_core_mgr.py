@@ -2951,6 +2951,14 @@ class CoreManager:
                         f"{self.label}: {proc.name} ignored SHUTDOWN; terminating"
                     )
                     proc.terminate()
+                    # An EngineCore's SIGTERM handler runs exit() and returns; one
+                    # blocked on a peer then keeps waiting. Kill it, as close() does.
+                    # Wait on the sentinel, not join(): close() may reap it too.
+                    if not multiprocessing.connection.wait([proc.sentinel], 1):
+                        logger.error(
+                            f"{self.label}: {proc.name} survived SIGTERM; killing"
+                        )
+                        proc.kill()
             except ValueError:  # already closed by close()
                 return
 
