@@ -13,6 +13,8 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.models.minimax_m3.mono.gfx1250 import block_topk
+
 
 @pytest.fixture(scope="module")
 def m():
@@ -374,13 +376,8 @@ class TestOneWaveSelector:
         assert self._launch(m, monkeypatch, decode=1) == 1
         assert not fly.calls
 
-    @pytest.mark.parametrize(
-        "blocks, queries, stands_in",
-        [(64, QUERIES, True), (65, QUERIES, False), (64, QUERIES - 1, False)],
-    )
-    def test_stands_in_for_the_fused_op(
-        self, m, monkeypatch, fly, blocks, queries, stands_in
-    ):
+    def _stands_in(self, m, monkeypatch, blocks, queries):
+        """Whether the scorer + this selector run where aiter prefers its fused op."""
         op = ModuleType("aiter.ops.flydsl.index_score_prefill")
         op.index_topk_prefill_nvfp4 = lambda *args, **kw: None
         op.index_topk_prefill_nvfp4_supported = lambda *args: True
@@ -405,7 +402,30 @@ class TestOneWaveSelector:
             blocks,
             True,
         )
-        assert (fused is None, chunk) == ((True, 0) if stands_in else (False, 32))
+        assert chunk == (0 if fused is None else 32)
+        return fused is None
+
+    @pytest.mark.parametrize(
+        "blocks, queries, stands_in",
+        [(64, QUERIES, True), (65, QUERIES, False), (64, QUERIES - 1, False)],
+    )
+    def test_stands_in_for_the_fused_op(
+        self, m, monkeypatch, fly, blocks, queries, stands_in
+    ):
+        assert self._stands_in(m, monkeypatch, blocks, queries) is stands_in
+
+    @pytest.mark.parametrize(
+        "blocks, queries, stands_in",
+        [
+            (4097, 2048, True),
+            (8192, 32768, True),  # 1M tokens, the model's longest context
+            (8193, 32768, False),
+            (8192, 2047, False),
+        ],
+    )
+    def test_its_own_bounds(self, m, monkeypatch, fly, blocks, queries, stands_in):
+        fly.MAX_BLOCKS, fly.MIN_ROWS = block_topk.MAX_BLOCKS, block_topk.MIN_ROWS
+        assert self._stands_in(m, monkeypatch, blocks, queries) is stands_in
 
     @pytest.mark.parametrize("fused, later_ties", [((None, 0), True), (None, False)])
     def test_the_caller_says_when_it_is_in_the_fused_ops_place(

@@ -1511,10 +1511,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS": lambda: os.getenv(
         "ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS", ""
     ),
-    # MiniMax-M3's prefill block selection on gfx1250, from 4096 queries at 4 index
+    # MiniMax-M3's prefill block selection on gfx1250, from 2048 queries at 4 index
     # heads: one wave a row selects its 16 blocks and writes its row of the block
     # table (mono/gfx1250/block_topk.py), where aiter's topk_per_row_small_k or the
-    # Triton selector and the table's own launch ran; up to 4096 blocks the scorer +
+    # Triton selector and the table's own launch ran; up to 8192 blocks the scorer +
     # this selector also run instead of aiter's fused scorer + top-16. The same blocks
     # in the same order, equal scores included.
     "ATOM_MINIMAX_M3_FLY_BLOCK_TOPK": lambda: _flag_env(

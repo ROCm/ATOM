@@ -2565,7 +2565,8 @@ def _flydsl_prefill_topk(
         and idx_q.shape[0] * idx_q.shape[1] >= fly.MIN_ROWS
     ):
         # The scorer + the one-wave selector: ahead of the fused op up to there, most
-        # where a step holds several requests of different lengths.
+        # where a step holds several requests of different lengths. Rows x blocks is no
+        # better a bound: it counts every request as long as the longest.
         return None, 0
     opts = dict(_flydsl_prefill_topk_opts(envs.ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL_OPTS))
     if "chunk_blocks" not in opts:
