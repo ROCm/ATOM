@@ -7,19 +7,19 @@ from fork_gpu import decide
 
 class ForkGPU(unittest.TestCase):
     def setUp(self):
-        self.pr = dict(
-            state="open",
-            draft=False,
-            changed_files=1,
-            head=dict(sha="h", repo=dict(id=2, fork=True)),
-            base=dict(sha="b", ref="main", repo=dict(id=1)),
-        )
+        self.pr = {
+            "state": "open",
+            "draft": False,
+            "changed_files": 1,
+            "head": {"sha": "h", "repo": {"id": 2, "fork": True}},
+            "base": {"sha": "b", "ref": "main", "repo": {"id": 1}},
+        }
         self.files = [{"filename": "atom/config.py"}]
         self.reviews = [
-            dict(user=dict(login="reviewer"), state="APPROVED", commit_id="h")
+            {"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": "h"}
         ]
         self.permissions = {"maintain": True}
-        self.merge = dict(sha="m", parents=[dict(sha="b"), dict(sha="h")])
+        self.merge = {"sha": "m", "parents": [{"sha": "b"}, {"sha": "h"}]}
 
     def check(self):
         def get(path, pages=False):
