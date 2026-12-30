@@ -3988,7 +3988,7 @@ class MooncakeConnector(KVConnectorBase):
         """A write request's note: its transfer key, consumer TP rank << 32 | value,
         by default the number of its destination blocks (the consumer TP ranks
         writing one transfer each send their own). A field of the wrong type counts
-        as 0: it fails the request where that is served, not here in the listener."""
+        as 0 and never raises here, in the listener."""
         if value is None:
             blocks = request_data.get("dst_block_ids")
             value = len(blocks) if isinstance(blocks, list) else 0
