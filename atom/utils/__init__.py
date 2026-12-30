@@ -91,34 +91,6 @@ def set_ulimit(target_soft_limit: int = 65535) -> None:
         )
 
 
-def raise_memlock_limit() -> None:
-    """Raise the RLIMIT_MEMLOCK soft limit to the hard limit. RDMA drivers charge a
-    GPU ``ibv_reg_mr`` against it before their peer-memory fallback. It holds for
-    every ``mlock`` of the process, Engram's host tables included."""
-    import resource
-
-    soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
-    if soft == hard:
-        return
-    try:
-        resource.setrlimit(resource.RLIMIT_MEMLOCK, (hard, hard))
-        logger.info("Raised RLIMIT_MEMLOCK soft limit %d -> %d", soft, hard)
-    except (ValueError, OSError) as e:
-        logger.warning(
-            "Failed to raise RLIMIT_MEMLOCK soft limit %d to the hard limit %d: %s",
-            soft,
-            hard,
-            e,
-        )
-
-
-def raise_process_limits() -> None:
-    """Raise the soft limits a server needs, before it spawns the engine processes,
-    which inherit them."""
-    set_ulimit()  # many concurrent connections
-    raise_memlock_limit()  # RDMA registration of the KV pool
-
-
 @contextlib.contextmanager
 def set_device_control_env_var(config: "Config", local_dp_rank: int):
     """Publish this engine's GPU slice under the RLHF device-map variable.

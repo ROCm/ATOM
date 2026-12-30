@@ -13,7 +13,7 @@ if __name__ == "__main__":
 
     setup_api_server_metrics()
 
-from atom.utils import envs, raise_process_limits
+from atom.utils import envs
 
 if envs.USE_ATOMESH_ENTRYPOINTS:
     from atom.entrypoints.atomesh.server import main
@@ -21,5 +21,4 @@ else:
     from atom.entrypoints.openai.api_server import main
 
 if __name__ == "__main__":
-    raise_process_limits()
     main()

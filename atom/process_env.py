@@ -221,6 +221,31 @@ def setup_api_server_metrics() -> None:
         os.environ[_METRICS_DIR_ENV] = metrics_directory()
 
 
+def raise_memlock_limit() -> None:
+    """Raise this process's soft limit for locked memory to the hard limit, before
+    it registers memory for RDMA. The drivers charge a GPU ``ibv_reg_mr`` against
+    it before their peer-memory fallback. It holds for every ``mlock`` of the
+    process, Engram's host tables included."""
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    if soft == hard:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (hard, hard))
+        logger.info("Raised RLIMIT_MEMLOCK soft limit %d -> %d", soft, hard)
+    except (ValueError, OSError) as e:
+        logger.warning(
+            "Failed to raise the RLIMIT_MEMLOCK soft limit %d to the hard limit %d "
+            "(error: %s). RDMA memory registration (Mooncake, MoRIIO, the Mooncake "
+            "Store) then fails with ENOMEM. Raise the limit where the server is "
+            "launched (docker `--ulimit memlock=-1:-1`), or grant CAP_IPC_LOCK.",
+            soft,
+            hard,
+            e,
+        )
+
+
 def setup_model_runner_process(
     *,
     master_addr: str,
@@ -230,13 +255,14 @@ def setup_model_runner_process(
     mono_poll_sleep_units: int | None,
     fly_ar_pull: bool = False,
 ) -> None:
-    """A model runner worker (``AsyncIOProc``), before it builds its runner:
-    torch.distributed's rendezvous, AITER's all-reduce options, which its
+    """A model runner worker (``AsyncIOProc``), before it builds its runner: its
+    limit for locked memory, torch.distributed's rendezvous, AITER's all-reduce options, which its
     communicators read when they are built (INT4 quick reduce; the Gluon
     fused all-reduce; the FlyDSL pull all-reduce unless ``AITER_FLY_AR_PULL`` is
     set), and the Mono mailbox retry spacing, which
     ``atom.mono.polling`` reads once, when the runner's model code imports it
     (``Config.mono_poll_sleep_units``; None: as inherited)."""
+    raise_memlock_limit()
     os.environ["MASTER_ADDR"] = master_addr
     os.environ["MASTER_PORT"] = master_port
     if quick_reduce_int4:

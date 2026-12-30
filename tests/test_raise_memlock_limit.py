@@ -3,16 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 import resource
-import runpy
-import subprocess
-import sys
-from types import ModuleType
+from types import SimpleNamespace
 
 import pytest
 
-import atom.process_env
-import atom.utils
-from atom.utils import raise_memlock_limit
+from atom.model_engine import encoder_only
+from atom.process_env import raise_memlock_limit, setup_model_runner_process
 
 
 def _limits(monkeypatch, soft, hard):
@@ -41,7 +37,7 @@ def test_a_soft_limit_already_at_the_hard_limit_is_left_alone(monkeypatch):
     assert calls == []
 
 
-def test_a_refused_raise_only_warns(monkeypatch, caplog):
+def test_a_refused_raise_says_what_fails_and_the_remedy(monkeypatch, caplog):
     monkeypatch.setattr(resource, "getrlimit", lambda kind: (8 << 20, 64 << 30))
 
     def refuse(kind, lim):
@@ -51,73 +47,31 @@ def test_a_refused_raise_only_warns(monkeypatch, caplog):
 
     raise_memlock_limit()
 
-    assert "Failed to raise RLIMIT_MEMLOCK" in caplog.text
+    assert "fails with ENOMEM" in caplog.text
+    assert "--ulimit memlock=-1:-1" in caplog.text
 
 
-@pytest.mark.parametrize(
-    "atomesh, server",
-    [
-        ("0", "atom.entrypoints.openai.api_server"),
-        ("1", "atom.entrypoints.atomesh.server"),
-    ],
-)
-def test_the_entry_point_raises_the_limit_before_the_server(
-    monkeypatch, atomesh, server
-):
-    """The engine processes inherit it only if it is raised before they spawn."""
-    calls = []
-    stub = ModuleType(server)
-    stub.main = lambda: calls.append("main")
-    monkeypatch.setitem(sys.modules, server, stub)
-    monkeypatch.setenv("USE_ATOMESH_ENTRYPOINTS", atomesh)
-    monkeypatch.setattr(atom.process_env, "setup_api_server_metrics", lambda: None)
-    monkeypatch.setattr(
-        atom.utils, "raise_process_limits", lambda: calls.append("raise")
+def test_a_model_runner_worker_raises_its_limit(monkeypatch):
+    for name in ("MASTER_ADDR", "MASTER_PORT"):
+        monkeypatch.setenv(name, "")  # so what the setup writes is undone
+    calls = _limits(monkeypatch, 8 << 20, 64 << 30)
+
+    setup_model_runner_process(
+        master_addr="127.0.0.1",
+        master_port="8006",
+        quick_reduce_int4=False,
+        gluon_fused_ar=False,
+        mono_poll_sleep_units=None,
     )
 
-    runpy.run_module("atom.entrypoints.openai_server", run_name="__main__")
-
-    assert calls == ["raise", "main"]
+    assert calls == [(resource.RLIMIT_MEMLOCK, (64 << 30, 64 << 30))]
 
 
-@pytest.mark.parametrize(
-    "start",
-    [
-        'runpy.run_module("atom.entrypoints.openai.api_server", run_name="__main__")',
-        'runpy.run_module("atom.entrypoints.atomesh.server", run_name="__main__")',
-        "atom.entrypoints.openai.main()",
-    ],
-)
-def test_a_server_not_started_through_openai_server_raises_the_limits(start):
-    """In a process of its own: a server module sets its metrics up as it loads.
-    Its `main` ends in the argument parser, so the limits were raised before it."""
-    _, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
-    low = 4096
-    if hard != resource.RLIM_INFINITY and hard <= low:
-        pytest.skip(f"the hard limit is {hard}: no room to raise a soft limit")
-    code = f"""
-import resource, runpy, sys, types
-import atom.entrypoints.openai
-resource.setrlimit(resource.RLIMIT_MEMLOCK, ({low}, {hard}))
-sys.modules["atomesh_runner"] = types.ModuleType("atomesh_runner")
-sys.argv = ["server", "--help"]
-try:
-    {start}
-except SystemExit:
-    assert resource.getrlimit(resource.RLIMIT_MEMLOCK) == ({hard}, {hard})
-else:
-    raise AssertionError("the server did not stop in its argument parser")
-"""
-    subprocess.run([sys.executable, "-c", code], check=True, timeout=120)
+def test_the_encoder_only_server_raises_its_limit(monkeypatch):
+    calls = _limits(monkeypatch, 8 << 20, 64 << 30)
+    config = SimpleNamespace(hf_config=SimpleNamespace(architectures=["NoSuchModel"]))
 
+    with pytest.raises(ValueError, match="does not serve NoSuchModel"):
+        encoder_only.create_encoder_only(config)
 
-def test_the_process_limits_are_open_files_and_locked_memory(monkeypatch):
-    calls = []
-    monkeypatch.setattr(atom.utils, "set_ulimit", lambda: calls.append("nofile"))
-    monkeypatch.setattr(
-        atom.utils, "raise_memlock_limit", lambda: calls.append("memlock")
-    )
-
-    atom.utils.raise_process_limits()
-
-    assert calls == ["nofile", "memlock"]
+    assert calls == [(resource.RLIMIT_MEMLOCK, (64 << 30, 64 << 30))]

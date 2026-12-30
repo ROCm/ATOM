@@ -92,7 +92,7 @@ from atom.structured_output.validation import (
     validate_responses_output,
     validate_tool_calls,
 )
-from atom.utils import envs, raise_process_limits
+from atom.utils import envs, set_ulimit
 from atom.utils.arg_parser import FlexibleArgumentParser
 from atom.utils.gc_utils import (
     arm_reclaim_watch,
@@ -5003,6 +5003,10 @@ def main():
     """Main entry point for the server."""
     global engine, encoder, _stop_grpc_server
 
+    # Before anything is started, so that the engine processes inherit it: many
+    # concurrent connections would exhaust the open files.
+    set_ulimit()
+
     parser = FlexibleArgumentParser(description="ATOM OpenAI API Server")
     EngineArgs.add_cli_args(parser)
     parser.add_argument("--host", type=str, default=DEFAULT_HOST, help="Server host")
@@ -5544,5 +5548,4 @@ def _serve(args) -> None:
 
 
 if __name__ == "__main__":
-    raise_process_limits()
     main()

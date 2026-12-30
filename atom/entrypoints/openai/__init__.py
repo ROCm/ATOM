@@ -10,11 +10,8 @@ def main():
     from atom.process_env import setup_api_server_metrics
 
     setup_api_server_metrics()
-    from atom.utils import raise_process_limits
-
     from .api_server import main as _main
 
-    raise_process_limits()
     _main()
 
 
