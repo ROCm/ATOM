@@ -219,7 +219,6 @@ class _GCCallback:
         if self._started is None:
             return  # installed inside this collection
         seconds = time.perf_counter() - self._started
-        self._started = None
         if self._record is not None:
             self._record(info["generation"], seconds)
         if self._is_logging:

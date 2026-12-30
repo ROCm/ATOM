@@ -183,8 +183,8 @@ def test_no_two_processes_of_a_deployment_share_a_series(monkeypatch):
     dp_and_pp = [
         start
         for pp_rank in (0, 1)
-        for dp_rank in (0, 1)
-        for start in _engine(engine_cls, _config(2, pp_rank, 2, dp_rank))
+        for dp_rank in (0, 1, 2)
+        for start in _engine(engine_cls, _config(2, pp_rank, 3, dp_rank))
     ]
     halves = (
         (engine_core.PrefillEngineCore, _config(rapidserve=True)),
@@ -193,7 +193,7 @@ def test_no_two_processes_of_a_deployment_share_a_series(monkeypatch):
     rapidserve = [start for half in halves for start in _engine(*half)]
     names = ("process", "dp_rank", "pp_rank", "tp_rank", "engine_role")
     for starts, one in (
-        (dp_and_pp, ("model_runner", 1, 0, 0, "default")),
+        (dp_and_pp, ("model_runner", 2, 1, 0, "default")),
         (rapidserve, ("engine_core", 0, 0, "", "decode")),
     ):
         seen = [_labels(monkeypatch, start) for start in starts]
