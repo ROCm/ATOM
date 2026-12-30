@@ -58,6 +58,7 @@ SHARED_FOLDER = {
     "timing/weight_sync_export_s": 9.0,
     "weight_sync/bytes": 6.1e10,
     "weight_sync/backend_shared_folder": 1.0,
+    "weight_sync/joint_version": 3.0,
 }
 
 
@@ -94,6 +95,7 @@ def test_shared_folder_keys() -> None:
     assert mapped["backend"] == BACKEND_SHARED_FOLDER
     assert mapped["phases"] == {"transfer": 9.0}
     assert mapped["fields"] == {"bytes": 6.1e10}
+    assert mapped["raw"] == {"weight_sync/joint_version": 3.0}
 
 
 def test_other_metrics_are_ignored() -> None:

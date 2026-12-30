@@ -18,12 +18,12 @@ import logging
 import queue
 import threading
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 
 import torch
 
+from atom.kv_transfer.disaggregation.types import ConnectorCompletion
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import (
     _SAVE_ABANDON_MARGIN_S,
@@ -31,6 +31,8 @@ from atom.kv_transfer.offload._offload_common import (
 )
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     _SAVE_STALL_DEFAULT_S,
+    STATE_TOUCH_CHANNEL,
+    STATE_TOUCH_REFRESH_CHANNEL,
     KimiK3OffloadConnector,
     KimiK3StateScheduling,
 )
@@ -42,6 +44,10 @@ from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
     monotonic_clock_id,
+)
+from atom.kv_transfer.offload.mooncake_store.superseded_images import (
+    StateProbeId,
+    SupersededImages,
 )
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
@@ -57,9 +63,8 @@ STATE_LANES = 2
 #: Seconds a state transfer waits for a free lane before it fails.
 LANE_WAIT_S = 30.0
 _HASH_MASK = (1 << 64) - 1
-# ATOM_STORE_STATE_DROP_SUPERSEDED: requests, successors and retired images
-# remembered at once, and hashes a worker queues while a remove batch is out.
-_RETENTION_CAP = 1 << 14
+# ATOM_STORE_STATE_DROP_SUPERSEDED: hashes a worker queues while a remove batch
+# is out.
 _REMOVE_QUEUE_CAP = 4096
 
 
@@ -84,159 +89,6 @@ def state_key_prefixes(
 
 def _image_key(key_prefix: str, h: int) -> str:
     return f"{key_prefix}/{int(h) & _HASH_MASK:016x}"
-
-
-class SupersededImages:
-    """``ATOM_STORE_STATE_DROP_SUPERSEDED``: the Store tier's retention policy
-    on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
-
-    A request that resumed from image H (an HBM checkpoint, or a Store load
-    that landed for it) and left newer images makes H superseded: the next
-    turn of its conversation resumes from one of those, and H only holds Store
-    capacity the KV chunks could use. H is retired -- dropped from the index,
-    kept out of discovery, and removed (non-force) by every holder -- once a
-    successor is fresh in the Store: its store or a load of it landed within
-    the index's verified window (touch verdicts are not evidence: an
-    unanswered touch reads as present). Until then H stays the fallback, so a
-    resume always has one of the two. An image more than one request resumed
-    from -- HBM restores (`restored`) and Store loads (`load_landed`) counted
-    together, as they happen -- is a shared prefix and stays; that is checked again when a
-    deferred retirement comes due. An image stored again is live again: its
-    unsent removal and any pending retirement of it are dropped.
-    """
-
-    def __init__(self) -> None:
-        self._resumed_from: OrderedDict = OrderedDict()
-        # image -> requests that resumed from it (HBM restores + Store loads).
-        self._uses: OrderedDict[int, int] = OrderedDict()
-        # superseded image -> (successors any of which retires it, is_shared)
-        self._waiting: OrderedDict[int, tuple[set[int], Callable]] = OrderedDict()
-        self._by_successor: dict[int, set[int]] = {}
-        # Store residency evidence of this policy's own: landed stores, loads.
-        self._fresh: OrderedDict[int, float] = OrderedDict()
-        self.retired: OrderedDict[int, None] = OrderedDict()
-        self._pending: dict[int, None] = {}
-        self.images_retired = 0
-
-    # -- index events ------------------------------------------------------
-    def load_landed(self, index, req_id, h: int) -> None:
-        h = int(h)
-        self._resumed_from[req_id] = h
-        # A load that settles after its request was released is never taken.
-        while len(self._resumed_from) > _RETENTION_CAP:
-            self._resumed_from.popitem(last=False)
-        self._count_use(h)
-        self._resident(index, h)
-
-    def restored(self, index, h: int) -> None:
-        self._count_use(h)
-
-    def stored(self, index, h: int) -> None:
-        # Stored again: live, whatever was planned for it.
-        self.retired.pop(h, None)
-        self._pending.pop(h, None)
-        self._drop_waiting(h)
-        self._resident(index, h)
-
-    def released(self, index, req_id, resumed: int, stored, is_shared) -> None:
-        loaded = self._resumed_from.pop(req_id, -1)
-        if resumed == -1:
-            resumed = loaded
-        newer = {int(h) for h in stored if h != resumed}
-        if resumed == -1 or not newer or self._shared(resumed, is_shared):
-            return
-        resumed = int(resumed)
-        if any(self._is_fresh(index, h) for h in newer):
-            self._retire(index, resumed)
-            return
-        successors = self._waiting.pop(resumed, (set(), None))[0] | newer
-        self._waiting[resumed] = (successors, is_shared)
-        for h in newer:
-            self._by_successor.setdefault(h, set()).add(resumed)
-        while len(self._waiting) > _RETENTION_CAP:
-            self._drop_waiting(next(iter(self._waiting)))
-
-    def stats(self) -> dict[str, int]:
-        """Counters for the periodic `state checkpoints:` line."""
-        return {"images_retired": self.images_retired}
-
-    def forgotten(self, h: int) -> None:
-        # Out of the index: earlier residency evidence no longer holds, and a
-        # later discovery (`note_stored(found=True)`) does not restore it.
-        self._fresh.pop(h, None)
-
-    def has_removes(self) -> bool:
-        """Whether retired images wait for the next metadata."""
-        return bool(self._pending)
-
-    def take_removes(self) -> list[int]:
-        removes = list(self._pending)
-        self._pending.clear()
-        return removes
-
-    # -- internals ---------------------------------------------------------
-    def _count_use(self, h: int) -> None:
-        self._uses[h] = self._uses.pop(h, 0) + 1
-        while len(self._uses) > _RETENTION_CAP:
-            self._uses.popitem(last=False)
-
-    def _shared(self, h: int, is_shared) -> bool:
-        """More than one request resumed from `h`: the HBM restores and
-        Store loads this policy counted, or HBM's own record while it holds
-        the image."""
-        return self._uses.get(h, 0) > 1 or is_shared(h)
-
-    def _is_fresh(self, index, h: int) -> bool:
-        # Still indexed too: a failed load or a negative touch since the
-        # evidence has taken it out, and it is no fallback then.
-        at = self._fresh.get(h)
-        window = index.verified_for_s
-        return (
-            at is not None
-            and window > 0
-            and time.monotonic() - at <= window
-            and h in index.hashes
-        )
-
-    def _resident(self, index, h: int) -> None:
-        if h not in index.hashes:
-            # A failed load (or a negative touch) dropped h meanwhile: as at
-            # release (`_is_fresh`), an unindexed image is no fallback.
-            return
-        self._fresh[h] = time.monotonic()
-        self._fresh.move_to_end(h)
-        while len(self._fresh) > _RETENTION_CAP:
-            self._fresh.popitem(last=False)
-        for old in list(self._by_successor.get(h, ())):
-            entry = self._waiting.get(old)
-            if entry is not None and not self._shared(old, entry[1]):
-                self._retire(index, old)
-            else:
-                self._drop_waiting(old)
-
-    def _drop_waiting(self, old: int) -> None:
-        entry = self._waiting.pop(old, None)
-        if entry is None:
-            return
-        for h in entry[0]:
-            olds = self._by_successor.get(h)
-            if olds is not None:
-                olds.discard(old)
-                if not olds:
-                    del self._by_successor[h]
-
-    def _retire(self, index, h: int) -> None:
-        self._drop_waiting(h)
-        # Images waiting on h keep waiting: h leaves the index here, so a load
-        # of it that lands later is no evidence (`_resident`); only h stored
-        # again -- live again -- retires them.
-        index.forget(h)
-        self.retired[h] = None
-        self.retired.move_to_end(h)
-        while len(self.retired) > _RETENTION_CAP:
-            self.retired.popitem(last=False)
-        self._pending[h] = None
-        self.images_retired += 1
 
 
 class StoreImageProbe:
@@ -486,12 +338,23 @@ class StoreStateCodec:
         return self.touch_many([h])[0]
 
     def touch_many(self, hashes) -> list[TouchResult]:
-        # `exists` grants a short read lease but does not reorder eviction.
-        # A negative code (`RPC_FAIL`) is unanswered: kept, as a raising touch.
+        # `exists` grants a read lease, which also moves the image back in the
+        # Store's eviction order (oldest lease first).
         found = self._client.exists([self.key(h) for h in hashes])
-        return [
-            TouchResult.GONE if code == 0 else TouchResult.PRESENT for code in found
-        ]
+        return [self._touch_result(code) for code in found]
+
+    def probe_many(self, hashes) -> list[TouchResult]:
+        """`touch_many` without the lease. An image found reads as refreshed too:
+        on that channel it means answered."""
+        found = self._client.probe([self.key(h) for h in hashes])
+        return [self._touch_result(code) for code in found]
+
+    @staticmethod
+    def _touch_result(code: int) -> TouchResult:
+        if code > 0:
+            return TouchResult.REFRESHED
+        # A negative code (`RPC_FAIL`) is unanswered: kept, as a raising touch.
+        return TouchResult.GONE if code == 0 else TouchResult.PRESENT
 
     def remove_many(self, hashes) -> list[int]:
         """Remove this worker's part of each superseded image in one batched
@@ -534,10 +397,14 @@ class NullStateCodec:
         return True
 
     def touch(self, h: int) -> TouchResult:
-        return TouchResult.PRESENT
+        return TouchResult.REFRESHED
 
     def touch_many(self, hashes) -> list[TouchResult]:
-        return [TouchResult.PRESENT] * len(hashes)
+        # Never PRESENT: one stage's unanswered touch is the whole image's.
+        return [TouchResult.REFRESHED] * len(hashes)
+
+    def probe_many(self, hashes) -> list[TouchResult]:
+        return self.touch_many(hashes)
 
     def remove_many(self, hashes) -> list[int]:
         return [0] * len(hashes)
@@ -553,11 +420,14 @@ class MooncakeStoreStateConnector(
 
     def __init__(self, config) -> None:
         super().__init__(config)
-        # A Store `exists` has no timeout: touches run off the step thread, on
-        # a daemon a hung call cannot hold the process's exit with.
+        # A Store `exists` or `probe` has no timeout: touches and questions run
+        # off the step thread, on a daemon a hung call cannot hold the process's
+        # exit with.
         self._touch_executor = DaemonExecutor("state-touch")
         self._touch_queue: list = []
+        self._probe_queue: list[StateProbeId] = []
         self._touch_inflight: tuple[list, Future] | None = None
+        self._probed_last = True  # the kind of the last batch (`_send_touches`)
         # ATOM_STORE_STATE_DROP_SUPERSEDED: one remove batch at a time on its
         # own thread (touches never wait behind it); hashes asked while one is
         # out ride the next, up to `_REMOVE_QUEUE_CAP` (the rest are left to
@@ -573,6 +443,7 @@ class MooncakeStoreStateConnector(
         self._remove_inflight: Future | None = None
         self.state_images_removed = 0
         self.state_image_removes_refused = 0
+        self.state_image_removes_leased = 0  # those refused for a read lease
         self.state_image_removes_dropped = 0
         self._warned_remove_failure = False
 
@@ -607,19 +478,21 @@ class MooncakeStoreStateConnector(
             self.state_images_removed,
             self.state_image_removes_refused,
             self.state_image_removes_dropped,
+            self.state_image_removes_leased,
         )
         # On the base's cadence, as a line of its own, once any is non-zero.
         if self._next_stats_log_at != logged_at and any(removes):
             logger.info(
                 "[OFFLOAD-STORE-STATS] rank=%s state_images_removed=%d "
-                "state_image_removes_refused=%d state_image_removes_dropped=%d",
+                "state_image_removes_refused=%d state_image_removes_dropped=%d "
+                "state_image_removes_leased=%d",
                 self._rank,
                 *removes,
             )
 
     def _store_calls_done(self) -> bool:
-        # A touch still inside `exists`, or the remove batch still inside the
-        # Store, keeps the client open.
+        # A batch of touches or questions, or the remove batch, still inside the
+        # Store keeps the client open.
         inflight = self._touch_inflight
         remove = self._remove_inflight
         return (inflight is None or inflight[1].done()) and (
@@ -634,8 +507,8 @@ class MooncakeStoreStateConnector(
             super()._client_kept_open()
             return
         logger.warning(
-            "Mooncake Store state tier: a touch or remove is still inside the "
-            "Store; the Store client stays open"
+            "Mooncake Store state tier: a touch, question or remove is still inside "
+            "the Store; the Store client stays open"
         )
 
     def _pushes_load_terminal(self, completion) -> bool:
@@ -646,21 +519,27 @@ class MooncakeStoreStateConnector(
     def _touch_states(self, metadata) -> None:
         """A step's touches in one `exists` on the touch thread: on the Store
         each is a master round trip with no timeout, not a dict move as on
-        LMCache. Touches made while one batch is out ride the next, one per
+        LMCache. Queued touches go with the next batch of their kind, one per
         hash: another for a queued hash is answered as a failed touch is, kept
-        unrefreshed, so a hung master cannot grow the queue."""
+        unrefreshed, so a hung master cannot grow the queue. The retention
+        policy's questions (`StateProbeId`) have a queue of their own and go in
+        one `probe`; touches and questions take turns (`_send_touches`)."""
         self._remove_states(metadata)
         touches = getattr(metadata, "state_touches", None)
         if not touches or self._state_tier is None:
             super()._touch_states(metadata)
             return
-        queued = {touch.prefix_hash for touch in self._touch_queue}
+        touched = {touch.prefix_hash for touch in self._touch_queue}
+        probed = {probe.prefix_hash for probe in self._probe_queue}
         for touch in touches:
+            queue, queued = self._touch_queue, touched
+            if isinstance(touch, StateProbeId):
+                queue, queued = self._probe_queue, probed
             if touch.prefix_hash in queued:
                 self._touch_verdicts[touch] = TouchResult.PRESENT
             else:
                 queued.add(touch.prefix_hash)
-                self._touch_queue.append(touch)
+                queue.append(touch)
         self._send_touches()
 
     def _remove_states(self, metadata) -> None:
@@ -725,6 +604,9 @@ class MooncakeStoreStateConnector(
             codes = future.result()
             self.state_images_removed += sum(1 for code in codes if code == 0)
             self.state_image_removes_refused += sum(1 for code in codes if code != 0)
+            self.state_image_removes_leased += codes.count(
+                store_client.OBJECT_HAS_LEASE
+            )
         elif not self._warned_remove_failure:
             self._warned_remove_failure = True
             logger.warning(
@@ -734,18 +616,31 @@ class MooncakeStoreStateConnector(
             )
 
     def _send_touches(self) -> None:
-        if self._touch_inflight is not None or not self._touch_queue:
+        if self._touch_inflight is not None:
             return
-        touches, self._touch_queue = self._touch_queue, []
-        hashes = [touch.prefix_hash for touch in touches]
+        if not (self._touch_queue or self._probe_queue):
+            return
+        # One kind a batch, so that neither fails with the other, and by turns when
+        # both are queued: a touch, which an admission may wait for, waits for one
+        # batch of the policy's questions at most, and a question for one of touches.
+        self._probed_last = bool(self._probe_queue) and not (
+            self._touch_queue and self._probed_last
+        )
         codec = self._state_tier.codec
-        future = self._touch_executor.submit(codec.touch_many, hashes)
+        if self._probed_last:
+            touches, self._probe_queue = self._probe_queue, []
+            ask = codec.probe_many
+        else:
+            touches, self._touch_queue = self._touch_queue, []
+            ask = codec.touch_many
+        hashes = [touch.prefix_hash for touch in touches]
+        future = self._touch_executor.submit(ask, hashes)
         self._touch_inflight = (touches, future)
 
     def _emit_touch_verdicts(self, out) -> None:
-        """Also the verdicts of a touch batch that finished since the last
-        call. The engine's admission hold (`OFFLOAD_LOOKUP_DEFER_S`) bounds
-        how long a request waits for one."""
+        """Also the verdicts of a batch of touches or questions that finished
+        since the last call. The engine's admission hold
+        (`OFFLOAD_LOOKUP_DEFER_S`) bounds how long a request waits for a touch's."""
         inflight = self._touch_inflight
         if inflight is not None and inflight[1].done():
             touches, future = inflight
@@ -757,8 +652,8 @@ class MooncakeStoreStateConnector(
                 if not self._warned_touch_failure:
                     self._warned_touch_failure = True
                     logger.warning(
-                        "Mooncake Store state tier: a touch failed; failed "
-                        "touches keep the images indexed",
+                        "Mooncake Store state tier: a touch or a question about "
+                        "a newer image failed; the images stay indexed",
                         exc_info=True,
                     )
                 found = [TouchResult.PRESENT] * len(touches)
@@ -841,7 +736,30 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def enqueue_state_stores(self, stores) -> bool:
         self._stamp_state_dispatch(stores)
+        if self._superseded is not None:
+            self._superseded.store_enqueued(op.prefix_hash for op, _units in stores)
         return super().enqueue_state_stores(stores)
+
+    def process_completions(self, output):
+        if self._superseded is not None:
+            self._take_probe_verdicts(output.connector_completions)
+        return super().process_completions(output)
+
+    def _take_probe_verdicts(self, completions: set) -> None:
+        """Take the answers to the retention policy's questions out of a step's
+        completions. Both touch channels report one once every worker has, in the
+        same output; an image a worker found gone is not reported unrefreshed."""
+        verdicts = {c for c in completions if isinstance(c.operation_id, StateProbeId)}
+        completions.difference_update(verdicts)
+        index = self._block_manager.state_offload
+        for verdict in verdicts:
+            if verdict.channel != STATE_TOUCH_CHANNEL:
+                continue
+            probe, resident = verdict.operation_id, verdict.succeeded
+            answered = ConnectorCompletion(STATE_TOUCH_REFRESH_CHANNEL, probe, True)
+            if resident and answered not in verdicts:
+                resident = None  # a worker did not answer
+            self._superseded.apply_probe_verdict(index, probe, resident)
 
     def has_pending_work(self) -> bool:
         policy = self._superseded
@@ -854,6 +772,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         policy = self._superseded
         if policy is not None:
             meta.state_removes = policy.take_removes()
+            meta.state_touches += policy.take_probes()
         if meta.state_stores or meta.state_loads:
             meta.state_dispatched_at = self._state_dispatched_at
             meta.state_dispatch_clock = monotonic_clock_id()
@@ -872,19 +791,32 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             and index.can_store
         ):
             dp_size = self._config.parallel_config.data_parallel_size
-            if dp_size > 1:
+            if dp_size > 1 and not envs.ATOM_DP_SESSION_AFFINITY:
                 # Every DP rank reads and writes the same image keys, and the
                 # policy sees only this engine's resumes: an image another
-                # rank resumes from would not count as shared.
+                # rank resumes from would not count as shared. Session affinity
+                # leaves that to the images conversations share, and to
+                # conversations whose requests carry no session id.
                 logger.warning(
                     "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
                     "is off: %d DP ranks share the Store namespace, and the "
-                    "policy counts only this engine's resumes",
+                    "policy counts only this engine's resumes; "
+                    "ATOM_DP_SESSION_AFFINITY=1 turns it on",
                     dp_size,
                 )
             else:
-                # A producer stores without loading: retention needs no probe.
+                # A producer never loads: retention needs no `StoreImageProbe` (below).
                 self._superseded = index.retention = SupersededImages()
+                if dp_size > 1:
+                    logger.info(
+                        "Mooncake Store state tier: superseded state images are "
+                        "dropped over %d DP ranks; a conversation stays on one "
+                        "rank only if its requests carry X-Dynamo-Session-ID, "
+                        "X-Session-ID or X-Correlation-ID (`dp_session_id` over "
+                        "gRPC), and without one a turn may find its image removed, "
+                        "fail the load and recompute",
+                        dp_size,
+                    )
         if envs.ATOM_STORE_WINDOW_STORES_PER_SLOT:
             self._bound_window_stores(block_manager)
         if coordinator is None or index is None or not index.can_load:

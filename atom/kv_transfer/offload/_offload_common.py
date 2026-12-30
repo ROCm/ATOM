@@ -20,7 +20,7 @@ import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -299,10 +299,47 @@ def build_offload_engine(
     return engine, cfg, meta
 
 
-class LoadExecutor(ThreadPoolExecutor):
+class OffloadExecutor(ThreadPoolExecutor):
+    """An offload pool: a job whose `submit` raises never runs later.
+
+    `ThreadPoolExecutor.submit` queues the job before it starts a thread for it,
+    which the OS may refuse. The queued job would then still run on a later
+    thread, after it was reported failed and its memory went to another request.
+    So a refusal cancels the job's own future, the one `submit` returns. That
+    fails once a thread has taken the job: no raise then, the job reports for
+    itself. `shutdown(cancel_futures=True)` or a failing initializer would leave
+    that future pending.
+    """
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        job: Future = Future()
+
+        def run() -> None:
+            if not job.set_running_or_notify_cancel():
+                return
+            try:
+                job.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                job.set_exception(exc)
+                # Into the pool's inner future, which nobody reads: ruff's BLE001
+                # fails a blind except that does not re-raise.
+                raise
+
+        try:
+            super().submit(run)
+        except Exception:
+            if job.cancel():
+                raise
+            logger.warning(
+                "KV offload: submit raised for a job that runs", exc_info=True
+            )
+        return job
+
+
+class LoadExecutor(OffloadExecutor):
     """The load pool: every job rings the KV progress doorbell when it ends
-    (where the worker's engine serves one, `progress_doorbell.connect`; a plain
-    pool otherwise).
+    (where the worker's engine serves one, `progress_doorbell.connect`; an
+    `OffloadExecutor` otherwise).
 
     A load job records its terminal result (`_done_load` / `_failed_load`)
     before it returns, so the ring follows the record; `get_finished` rearms
@@ -377,7 +414,7 @@ class OffloadWorkerMixin:
         # workers busy-wait in every rank at once: a token-keyed save then
         # stalls the decode steps beside it, and under GNU libgomp a tier load
         # whose team is the process's only one takes twice as long.
-        self._save_executor = ThreadPoolExecutor(
+        self._save_executor = OffloadExecutor(
             max_workers=n_save,
             thread_name_prefix=f"{thread_name_prefix}-save",
             initializer=one_omp_thread,
@@ -387,7 +424,7 @@ class OffloadWorkerMixin:
         if progress_doorbell.connect(config.kv_progress_doorbell_addr):
             load_pool = LoadExecutor
         else:
-            load_pool = ThreadPoolExecutor
+            load_pool = OffloadExecutor
         self._load_executor = load_pool(
             max_workers=n_load,
             thread_name_prefix=f"{thread_name_prefix}-load",

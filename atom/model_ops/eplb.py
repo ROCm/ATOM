@@ -27,6 +27,7 @@ from atom.model_ops.eplb_policy import (
     PlanContext,
     physical_load_to_logical_load,
 )
+from atom.model_ops.eplb_slot_order import SlotOrderPolicy
 from atom.model_ops.eplb_swap import SwapPolicy
 from atom.utils import envs
 
@@ -430,11 +431,23 @@ class RebalancePolicy(PlacementPolicy):
         )
 
 
-def make_placement_policy(name: str | None) -> PlacementPolicy:
-    """The `PlacementPolicy` named by `EPLBConfig.placement_policy`."""
+def make_placement_policy(
+    name: str | None, slot_order: str = "none"
+) -> PlacementPolicy:
+    """The `PlacementPolicy` named by `EPLBConfig.placement_policy`, its
+    slots within a GPU in `EPLBConfig.slot_order` (``"none"``: the policy's
+    own order, the policy itself). `EPLBConfig` refuses an order with
+    `swap`, which keeps its own."""
+    if slot_order not in ("none", "remote_first"):
+        raise ValueError(f"unknown eplb slot_order {slot_order!r}")
     if name == "swap":
+        if slot_order != "none":
+            raise ValueError("eplb slot_order needs 'naive' or 'biased', not 'swap'")
         return SwapPolicy()
-    return RebalancePolicy(resolve_placement_policy(name))
+    policy = RebalancePolicy(resolve_placement_policy(name))
+    if slot_order == "remote_first":
+        return SlotOrderPolicy(policy)
+    return policy
 
 
 def _rebalance_single_layer_global(
@@ -2116,6 +2129,7 @@ class EPLBManager:
         placement_policy: str = "naive",
         communicator: str = "rccl",
         use_async: bool = False,
+        slot_order: str = "none",
     ):
         self.enabled = enabled
         self.rebalance_interval = int(rebalance_interval)
@@ -2126,12 +2140,13 @@ class EPLBManager:
         # (`create_eplb_communicator`) and whether it runs in the background.
         self.communicator_name = communicator
         self.use_async = use_async
+        self.slot_order = slot_order  # EPLBConfig's, normalized there
         # The target model's placed layers; with ``include_draft_layers`` the
         # drafter's are a second placement (`_draft_placement`). Every one is
         # driven the same way: arm, reset, restore, the forward hooks, the
         # start placement and the schedule.
         self.target = ExpertPlacement(
-            monitor, make_placement_policy(self.placement_policy)
+            monitor, make_placement_policy(self.placement_policy, self.slot_order)
         )
         self.placements: list[ExpertPlacement] = [self.target]
         assert self.rebalance_interval > 0, "eplb_rebalance_interval must be > 0"
@@ -2426,6 +2441,8 @@ class EPLBManager:
         self._check_decode_stats_layers(layers)
         monitor = ExpertLoadMonitor(enabled=True, window_size=self.monitor.window_size)
         monitor.count_all_steps = self.monitor.count_all_steps
+        # No replicas in a draft layer: `naive`'s order is already the one
+        # ``slot_order`` "remote_first" would give.
         draft = ExpertPlacement(monitor, RebalancePolicy(_placement_naive), "draft ")
         self._place(draft, layers)
         m = draft.meta
@@ -2454,6 +2471,21 @@ class EPLBManager:
                 "were found; check enable_expert_parallel and model wiring"
             )
         self._check_decode_stats_layers(layers)
+        if self.slot_order != "none":
+            # The order serves a kernel that reads a GPU's slot order
+            # (`reads_slot_order`: MegaMoE); refused on any other method.
+            others = {
+                layer_id: type(layer.quant_method).__name__
+                for layer_id, layer in layers.items()
+                if not layer.quant_method.reads_slot_order
+            }
+            if others:
+                raise RuntimeError(
+                    f"eplb slot_order {self.slot_order!r} orders the slots for "
+                    "a MoE kernel that reads them (MegaMoE); the MoE layers "
+                    f"{sorted(others)} run {sorted(set(others.values()))}, "
+                    "which does not. Set slot_order to 'none'."
+                )
         self._place(self.target, layers)
 
         try:
@@ -3555,6 +3587,7 @@ def get_eplb_manager(
     placement_policy: str = "naive",
     communicator: str = "rccl",
     use_async: bool = False,
+    slot_order: str = "none",
 ) -> EPLBManager:
     global _MANAGER, _PLACED_LAYERS
     if (
@@ -3569,6 +3602,7 @@ def get_eplb_manager(
         or _MANAGER.placement_policy != str(placement_policy).lower().strip()
         or _MANAGER.communicator_name != communicator
         or _MANAGER.use_async != use_async
+        or _MANAGER.slot_order != slot_order
     ):
         if _MANAGER is not None:
             _MANAGER.close()
@@ -3581,6 +3615,7 @@ def get_eplb_manager(
             placement_policy=placement_policy,
             communicator=communicator,
             use_async=use_async,
+            slot_order=slot_order,
         )
         # The layers the manager before placed route by it no more.
         _PLACED_LAYERS = {}
@@ -3603,6 +3638,7 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         placement_policy=cfg.eplb_config.placement_policy,
         communicator=cfg.eplb_config.communicator,
         use_async=cfg.eplb_config.use_async,
+        slot_order=cfg.eplb_config.slot_order,
     )
 
 
