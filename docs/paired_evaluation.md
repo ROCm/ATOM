@@ -80,7 +80,10 @@ manifest could contain the following synthetic entries.
   the chat messages. Use a separate manifest for each split you want scored.
 - For direct answers or reasoning prompts, ask for the final answer on its
   own line. Choice scoring accepts a label or a leading labeled option,
-  preferring the final line. Exact match compares the last nonempty line
+  preferring the final line. An explicit final answer such as `Final answer: A or B`
+  or an out-of-range label scores zero and fails smoke. The first line is
+  considered only when the last line has no answer marker or recognized label.
+  Exact match compares the last nonempty line
   with each listed answer after case folding and whitespace trimming. It
   preserves punctuation, markup and prefixes such as `Answer:`. Both
   metrics count length stops as incorrect.

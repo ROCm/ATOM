@@ -86,32 +86,34 @@ def edits(reference, hypothesis):
     return previous[-1]
 
 
-def _choice_answer(text):
-    if not text:
-        return ""
-    last = text.splitlines()[-1].replace("**", "").strip()
-    last = re.sub(
+def _choice_answer(line):
+    candidate, marked = re.subn(
         r"^(?:(?:final answer|answer)(?:\s+is\b\s*[:：]?|\s*[:：])|(?:答案(?:是)?|选)\s*[:：]?)\s*",
         "",
-        last,
+        line.replace("**", "").strip(),
         flags=re.IGNORECASE,
     )
-    box = re.fullmatch(r"\\boxed\{([^{}]+)\}[.。]?", last)
-    return box.group(1).strip() if box else last
+    box = re.fullmatch(r"\\boxed\{([^{}]*)\}[.。]?", candidate)
+    if box:
+        return box.group(1).strip(), True
+    return candidate, bool(marked) or candidate.startswith(r"\boxed{")
 
 
 def choice_label(text, labels):
-    for line in (
-        _choice_answer(text),
-        _choice_answer(text.splitlines()[0]) if text else "",
-    ):
+    lines = text.strip().splitlines()
+    if not lines:
+        return ""
+    for raw in (lines[-1], lines[0]):
+        line, explicit = _choice_answer(raw)
         match = re.fullmatch(r"\(?([a-zA-Z])\)?[.。]?", line)
         if not match:
             match = re.match(r"^\(?([A-Z])(?:[).、:]|\s*-|\s+is correct\b)", line)
         if match:
-            # An out-of-range final choice still overrides an earlier option.
             label = match.group(1).upper()
             return label if label in labels else ""
+        if explicit:
+            # Never substitute a listed option for an unparseable final answer.
+            return ""
     return ""
 
 

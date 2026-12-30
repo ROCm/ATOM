@@ -756,6 +756,12 @@ def test_labels(text, expected):
         ("Final answer: C", "A", False),
         ("Answer is: (c)", "A", False),
         (r"\boxed{C}", "A", False),
+        ("Final answer: A or B", "A", False),
+        ("Final answer: unsure", "A", False),
+        ("Answer:", "A", False),
+        ("答案是：无法判断", "A", False),
+        (r"\boxed{AB}", "A", False),
+        (r"\boxed{", "A", False),
     ],
 )
 def test_explicit_final_choice_overrides_listed_options(
