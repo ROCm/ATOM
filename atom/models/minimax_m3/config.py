@@ -101,8 +101,8 @@ def _fp4_kv_refusal(config) -> str | None:
 
 def _mha_page_region_refusal(config) -> str | None:
     """Why MiniMax-M3 cannot run over a transport declaring
-    ``restricts_mha_page_regions``, or None. Only KV and index keys both fp8 or both
-    nvfp4, and no speculative draft, are admitted on that path."""
+    ``restricts_mha_page_regions``, or None. Only KV and index keys both fp8, or over
+    RDMA both nvfp4, and no speculative draft, are admitted on that path."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
     if config.kv_cache_dtype in FP4_CACHE_DTYPES or not config.kv_transfer_config:
