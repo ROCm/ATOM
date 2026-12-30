@@ -15,6 +15,7 @@ from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
 from atom.model_ops.minimax_m3.index_buffers import allocate_index_scorers
+from atom.model_ops.minimax_m3.score_plan import score_planner
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     make_sparse_decode_metadata,
@@ -235,6 +236,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # `__init__`, unsharded for a builder made without it.
     _index_shards = 1
     _index_shard_rank = 0
+    # The planner of a prefill's index scores (`score_plan.score_planner`); set in
+    # `__init__`, none for a builder made without it.
+    _plan_scores = None
 
     def __init__(
         self,
@@ -355,6 +359,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             )
             if self._has_sparse_attention
             else {}
+        )
+        self._plan_scores = (
+            score_planner(config.index_cache_dtype, self._num_idx_heads, self.device)
+            if self._has_sparse_attention
+            else None
         )
         self._index_shard_rank = 0
         if self._index_shards > 1:
@@ -1240,6 +1249,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
                 index_scorer=self._index_scorers.get(""),
                 nvfp4_kv=self.model_runner.config.kv_cache_dtype == "nvfp4",
+                score_plan=(
+                    self._plan_scores(batch.seqlens_q, batch.context_lens)
+                    if self._plan_scores
+                    else None
+                ),
             )
             self._shard_prefill_index(
                 attn_metadata.sparse_attention_metadata, batch, prefix

@@ -2694,8 +2694,12 @@ def minimax_m3_index_topk(
     score_reserve: tuple[int, int] | None = None,
     score_block_table: torch.Tensor | None = None,
     step_rows: int | None = None,
+    score_plan=None,
 ):
     """Index block-score + top-k selection. block_size_q == 1 (per-token).
+
+    ``score_plan``: this batch's plan (`score_plan.score_planner`), by which aiter's
+    FlyDSL scorer is launched where that is the scorer; the scores do not change.
 
     ``score_block_table``: where the scorer finds each block's index page when
     that is not ``block_table``'s (a sharded index cache's gathered replica,
@@ -2855,6 +2859,7 @@ def minimax_m3_index_topk(
             sm_scale,
             index_kv_scale,
             score_reserve,
+            score_plan,
         )
 
     _launch_select(
@@ -2895,6 +2900,7 @@ def _triton_prefill_score(
     sm_scale,
     index_kv_scale=None,
     score_reserve=None,
+    score_plan=None,
 ):
     total_q, num_idx_heads, head_dim = idx_q.shape
     batch = cu_seqlens_q.shape[0] - 1
@@ -2944,6 +2950,9 @@ def _triton_prefill_score(
         # aiter's FlyDSL scorer (ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL): the same
         # scores bit for bit -- the same scaled WMMA for every dot -- with its
         # own data movement (tensor DMA pages, 16 B LDS operand reads).
+        if score_plan is not None:
+            # Only then: an aiter that makes no plans does not know the argument.
+            flydsl_score = functools.partial(flydsl_score, plan=score_plan)
         flydsl_score(
             idx_q,
             index_kv_cache,
