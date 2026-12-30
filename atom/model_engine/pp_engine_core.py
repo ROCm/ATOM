@@ -54,7 +54,6 @@ class PPEngineCoreProc(EngineCore):
         pc = config.parallel_config
         self.pp_rank = pc.pipeline_parallel_rank
         self.pp_size = config.pipeline_parallel_size
-        self.dp_rank = pc.data_parallel_rank
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
@@ -541,7 +540,7 @@ class PPEngineCoreProc(EngineCore):
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
         unreported: deque = deque()
         laps = (
-            PPLoopMetrics(self.pp_rank, dp_rank=self.dp_rank)
+            PPLoopMetrics(self.pp_rank)
             if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
             else UntimedLoop()
         )

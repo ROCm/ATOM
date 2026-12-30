@@ -250,11 +250,11 @@ class PPLoopMetrics:
         self,
         pp_rank,
         *,
-        dp_rank=0,
         clock=time.perf_counter,
         registry=None,
     ):
-        labels = {"dp_rank": str(dp_rank), "pp_rank": str(pp_rank)}
+        # No data parallelism beside pipeline stages (`layout_engines`).
+        labels = {"dp_rank": "0", "pp_rank": str(pp_rank)}
         self._seconds = _seconds_by_part(labels, LOOP_PARTS, registry)
         self._sums = SummedCounters()
         self._clock = clock

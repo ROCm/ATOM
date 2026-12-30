@@ -446,7 +446,7 @@ def _downstream_loop(monkeypatch, script, *, kv=True, last=True, async_last=Fals
     timed = functools.partial(PPLoopMetrics, clock=clock, registry=registry)
     monkeypatch.setattr(pp_core_module, "PPLoopMetrics", timed)
     proc = pp_core_module.PPEngineCoreProc.__new__(pp_core_module.PPEngineCoreProc)
-    proc.pp_rank, proc.dp_rank = 3, 0
+    proc.pp_rank = 3
     proc.is_last = last
     proc.pp_last_async_out = async_last
     proc.kv_transfer_enabled = kv
@@ -609,11 +609,10 @@ def test_the_device_timer_times_a_stages_runners_and_a_later_stages_loop(
         kv_transfer_config={},
         parallel_config=SimpleNamespace(
             pipeline_parallel_rank=pp_rank,
-            data_parallel_rank=3,
             pp_meta_addrs=[],
             pp_token_addr="",
         ),
     )
     core(config, "in", "out").busy_loop()
     assert calls == ["time_pp_stage"] * timer + ["flush_pp_send"]
-    assert loops == [((1,), {"dp_rank": 3})] * (pp_rank * timer)
+    assert loops == [((1,), {})] * (pp_rank * timer)
