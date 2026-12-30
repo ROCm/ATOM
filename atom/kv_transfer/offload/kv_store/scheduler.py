@@ -262,8 +262,6 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         # is one, this the later ones: sid -> operations in emission order.
         self._overlapping_saves = envs.ATOM_STORE_UNCAPPED_SAVES
         self._save_followers: dict[str, list[SaveOperationId]] = {}
-        # sid -> the request, while a retry set up for it has not gone out.
-        self._unsent_retries: dict[str, Any] = {}
         # Unbounded unless asked for, in the connector config or through
         # OFFLOAD_MAX_PENDING_SAVES. A bound counts saves in flight.
         self._max_pending_saves = (
@@ -396,6 +394,12 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             return
         super()._block_retry(sid, operation)
 
+    def _ensure_save_retry_state(self) -> None:
+        super()._ensure_save_retry_state()
+        if not hasattr(self, "_unsent_retries"):
+            # sid -> the request, while a retry set up for it has not gone out.
+            self._unsent_retries: dict[str, Any] = {}
+
     def _retry_covers(self, sid: str, seq: Any) -> bool:
         """A save in flight with the one that set the retry up failed too: the
         retry goes out from the lower of the two starts."""
@@ -405,17 +409,17 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         """A retry goes out with its request's next save: it starts below what was
         sent, so it waits until none of them is in flight (`_may_overlap_save`),
         and none goes out before it."""
-        self._unsent_retries.pop(sid, None)
         super()._note_save_dispatch(sid, seq, frontier)
+        self._unsent_retries.pop(sid, None)
 
     def _forget_save_retries(self, sid: str, seq: Any) -> None:
+        super()._forget_save_retries(sid, seq)
         if self._unsent_retries.get(sid) is seq:
             del self._unsent_retries[sid]
-        super()._forget_save_retries(sid, seq)
 
     def abandon_save(self, req_id: Any) -> None:
-        self._unsent_retries.pop(str(getattr(req_id, "req_id", req_id)), None)
         super().abandon_save(req_id)
+        self._unsent_retries.pop(str(getattr(req_id, "req_id", req_id)), None)
 
     def _retry_or_retire_failed_save(self, operation: SaveOperationId) -> bool:
         """Pace the retry the base sets up; see `_SAVE_RETRY_BASE_S`.

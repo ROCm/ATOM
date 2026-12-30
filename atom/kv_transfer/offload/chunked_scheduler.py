@@ -1760,10 +1760,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         """
         if hasattr(self, "_failed_save_retries"):
             return
-        # sid -> [seq, retries set up since its last stored save, whether the
-        # last one set up has yet to go out]. With overlapping saves several
-        # of a request's saves can fail before its retry goes out; that one
-        # retry covers them all and counts once.
+        # sid -> [seq, retries set up since its last stored save].
         self._failed_save_retries: dict[str, list] = {}
         # sid -> [seq, highest frontier dispatched, when its save last made
         # progress: a new range dispatched or a save stored]. A retry of the
