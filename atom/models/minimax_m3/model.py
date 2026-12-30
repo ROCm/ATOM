@@ -3994,8 +3994,11 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         )
         # A sparse layer's decode reads neither the dense `kv_indices` nor the
         # FlyDSL work plan: its pages come from the indexer's top-k and its plans
-        # are its own. A dense layer (M3's original checkpoints) reads both.
+        # are its own. A dense layer (M3's original checkpoints) reads both. So with
+        # a prefill's `batch_id_per_k_token`: a sparse layer reads a cached prefix off
+        # its pages, a dense one gathers it into dense K/V.
         self.reads_dense_decode_metadata = not every_attention_layer_sparse(config)
+        self.reads_dense_prefill_metadata = self.reads_dense_decode_metadata
         self._mono = MonoDecode(self, atom_config)
         # Set by a VL model with a vision tower: its compiled MiniMaxM3Model is
         # captured once, so it must always see inputs_embeds -- a text-only
@@ -4100,6 +4103,9 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
         )
         self.reads_dense_decode_metadata = (
             self.language_model.reads_dense_decode_metadata
+        )
+        self.reads_dense_prefill_metadata = (
+            self.language_model.reads_dense_prefill_metadata
         )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:

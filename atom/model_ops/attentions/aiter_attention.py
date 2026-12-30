@@ -58,10 +58,23 @@ def _dense_decode_metadata_read(model_runner) -> bool:
     whose attention layers all find their pages another way, or a drafter that
     builds its own, says no. One that does not say reads them.
     """
+    return _model_or_drafter(model_runner, "reads_dense_decode_metadata")
+
+
+def _dense_prefill_metadata_read(model_runner) -> bool:
+    """Whether a prefill's `batch_id_per_k_token` has a reader: the gather of a
+    cached prefix into dense K/V (`PagedAttentionImpl.prefill_attention`), in the
+    model or in a draft that prefills under the target's metadata. Each says
+    (`reads_dense_prefill_metadata`), as for a decode step's.
+    """
+    return _model_or_drafter(model_runner, "reads_dense_prefill_metadata")
+
+
+def _model_or_drafter(model_runner, reads: str) -> bool:
     model = getattr(model_runner, "model", None)
     drafter = getattr(model_runner, "drafter", None)
-    return getattr(model, "reads_dense_decode_metadata", True) or (
-        drafter is not None and getattr(drafter, "reads_dense_decode_metadata", True)
+    return getattr(model, reads, True) or (
+        drafter is not None and getattr(drafter, reads, True)
     )
 
 
@@ -247,6 +260,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             logger.info(
                 "decode steps build no kv_indices / FlyDSL work plan: neither "
                 "the model nor its drafter reads them"
+            )
+        self._dense_prefill_metadata_read = _dense_prefill_metadata_read(model_runner)
+        if not self._dense_prefill_metadata_read:
+            logger.info(
+                "prefill steps build no batch_id_per_k_token: neither the model "
+                "nor its drafter reads it"
             )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
