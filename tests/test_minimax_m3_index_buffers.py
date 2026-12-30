@@ -2,21 +2,24 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The workspace MiniMax-M3's prefill block scores of a bf16 / FP8 index cache go to:
-its size, the builder's hand-off and the scorer's use of it. Kernels are stand-ins, so
-it runs in the CPU suite; tests/test_minimax_m3_mxfp4_decode_batch.py covers the
+its size, the builder that allocates it and hands it to a step's metadata, and the
+scorer's use of it. Kernels are stand-ins, so it runs in the CPU suite; tests/test_minimax_m3_mxfp4_decode_batch.py covers the
 attention's hand-off and tests/gpu/test_minimax_m3_index_topk.py the selection."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.config import DCPConfig
 from atom.model_ops.minimax_m3.index_buffers import (
     IndexScoreBuffers,
     allocate_prefill_scores,
 )
 from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace
+from atom.utils import CpuGpuBuffer
 
 HEADS, CHUNK = 4, 256
 
@@ -47,34 +50,79 @@ def test_an_fp4_record_scores_into_its_own_workspace():
     )
 
 
-def test_a_prefill_steps_metadata_carries_the_builders_workspace(load, monkeypatch):
+def _builder(mod, monkeypatch, index_cache_dtype):
+    """A MiniMax-M3 deployment's metadata builder, from its own constructor."""
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="minimax_m3",
+            num_attention_heads=16,
+            num_key_value_heads=HEADS,
+            sparse_attention_config={"sparse_block_size": 128},
+        ),
+        max_num_batched_tokens=CHUNK,
+        max_model_len=4096,
+        kv_cache_dtype="fp8",
+        index_cache_dtype=index_cache_dtype,
+        speculative_config=None,
+        decode_context_parallel_size=1,
+        dcp_config=DCPConfig(),
+        enable_tbo=False,
+        enable_tbo_decode=False,
+    )
+    runner = SimpleNamespace(
+        config=config,
+        device="cpu",
+        block_size=128,
+        max_bs=4,
+        max_num_batched_tokens=CHUNK,
+        forward_vars={},
+    )
+    backends = importlib.import_module("atom.model_ops.attentions.backends")
+    for module in (backends, mod):
+        monkeypatch.setattr(module, "CpuGpuBuffer", _unpinned)
+    atom_config = importlib.import_module("atom.config")
+    monkeypatch.setattr(atom_config, "_current_atom_config", config)
+    monkeypatch.setattr(backends, "attn_head_shard_size", lambda: 1)
+    monkeypatch.setattr(mod, "local_num_kv_heads", lambda heads: heads)
+    sizes = [(8, torch.int32)] * 6
+    monkeypatch.setattr(mod.aiter, "get_pa_metadata_info_v1", lambda *a: sizes)
+    return mod.AiterAttentionMetadataBuilder(model_runner=runner)
+
+
+def _unpinned(*size, **kwargs):
+    return CpuGpuBuffer(*size, **kwargs, pin_memory=False)
+
+
+@pytest.mark.parametrize("index_cache_dtype", ["bf16", "fp8"])
+def test_every_prefill_step_carries_the_workspace_the_builder_allocated(
+    load, monkeypatch, index_cache_dtype
+):
+    """From the constructor, which the memory profile counts, to the metadata the
+    sparse layers read."""
     mod = load("atom.model_ops.attentions.aiter_attention")
-    base = mod.AiterAttentionMetadataBuilder.__mro__[1]
+    builder = _builder(mod, monkeypatch, index_cache_dtype)
+    base = type(builder).__mro__[1]
     monkeypatch.setattr(base, "_finish_prefill_batch", lambda self, *a: None)
-    seen = []
-    monkeypatch.setattr(
-        mod, "make_sparse_prefill_metadata", lambda **kw: seen.append(kw)
-    )
-    builder = object.__new__(mod.AiterAttentionMetadataBuilder)
-    builder._has_sparse_attention, builder._num_idx_heads = True, HEADS
-    builder._muse_expand_pages = lambda *a: None
-    builder._get_sparse_attention_block_tables = lambda table, *a: table
-    builder._index_scorers = {}
-    builder._prefill_score_workspace = _workspace()
-    builder.model_runner = SimpleNamespace(config=SimpleNamespace(kv_cache_dtype="fp8"))
-    ids = torch.zeros(3, dtype=torch.int32)
-    attn = SimpleNamespace(
-        block_tables=ids,
-        context_lens=ids,
-        cu_seqlens_q=ids,
-        slot_mapping=ids,
-        max_seqlen_q=1,
-        max_seqlen_k=1,
-    )
-    builder._finish_prefill_batch(
-        SimpleNamespace(scheduled_bs=2, scheduled_tokens=2), attn
-    )
-    assert seen[0]["score_workspace"] is builder._prefill_score_workspace
+    sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
+    monkeypatch.setattr(sparse_attn, "build_n_valid_column_per_row", lambda *a, **k: 0)
+    arange = torch.arange  # the metadata's rows are made on "cuda"
+    monkeypatch.setattr(torch, "arange", lambda *a, device=None, **kw: arange(*a, **kw))
+    planes = []
+    for context in (300, 3000):
+        attn = SimpleNamespace(
+            block_tables=torch.zeros(1, 32, dtype=torch.int32),
+            context_lens=torch.tensor([context], dtype=torch.int32),
+            cu_seqlens_q=torch.tensor([0, CHUNK], dtype=torch.int32),
+            slot_mapping=torch.zeros(CHUNK, dtype=torch.int64),
+            max_seqlen_q=CHUNK,
+            max_seqlen_k=context,
+        )
+        batch = SimpleNamespace(scheduled_bs=1, scheduled_tokens=CHUNK)
+        builder._finish_prefill_batch(batch, attn)
+        workspace = attn.sparse_attention_metadata.prefill.score_workspace
+        assert workspace.capacity == HEADS * CHUNK * 32
+        planes.append(workspace.packed_logits().data_ptr())
+    assert planes[0] == planes[1]
 
 
 def _score_chunk(m, monkeypatch, arch, context, workspace):
