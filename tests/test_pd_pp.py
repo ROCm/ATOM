@@ -3141,6 +3141,10 @@ def _run_listener(monkeypatch, mc, listener, messages):
     conn._chunked_local_ids = {}
     conn._listener_bound = threading.Event()
     conn._listener_error = None
+    if listener.__name__ == "_write_listener":
+        # A producer's: each poll also sweeps its unpulled sources.
+        conn.is_producer = True
+        conn._unpulled = mc._UnpulledSends()
     monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *_a, **_k: nullcontext(_Socket()))
     with pytest.raises(_Stop):
         listener()
