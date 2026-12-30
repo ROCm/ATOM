@@ -73,6 +73,7 @@ from atom.model_ops.dspark_markov_stage1 import (
     markov_logits_tile_of,
     publish_tile_argmax,
 )
+from atom.model_ops.lm_head_argmax import argmax_gather
 from atom.model_ops.packed_argmax import (
     EMPTY,
     EMPTY_K,
@@ -201,70 +202,6 @@ def _dspark_markov_argmax_stage2(
     # block is int32, and the copy this replaces was narrowing as well as
     # moving -- doing one and not the other would just relocate the cast.
     tl.store(out_ptr + row * stride_out, winner.to(out_ptr.dtype.element_ty))
-
-
-@triton.jit
-def _argmax_gather_kernel(
-    pairs_ptr,
-    out_ptr,
-    num_rows,
-    stride_out,
-    NUM_J: tl.constexpr,
-    BLOCK_ROW: tl.constexpr,
-):
-    """``out[i] = ids[argmax_j vals[j, i], i]`` over ``pairs`` ``[J, N, 2]``
-    fp32 ``(val, id)``: ``torch.argmax`` over ``j``, the gather of the ids at
-    the winner and the copy into a strided, integer ``out`` in one launch.
-
-    The same pick as ``torch.argmax``: the lowest ``j`` among equal values,
-    and the first NaN if any (``torch.argmax`` takes NaN as the max).
-    """
-    rows = tl.program_id(0) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
-    mask = rows < num_rows
-    best = tl.load(pairs_ptr + rows * 2, mask=mask, other=0.0)
-    best_id = tl.load(pairs_ptr + rows * 2 + 1, mask=mask, other=0.0)
-    best_nan = best != best  # noqa: PLR0124 -- NaN test in Triton
-    for j in tl.static_range(1, NUM_J):
-        base = pairs_ptr + (j * num_rows + rows) * 2
-        val = tl.load(base, mask=mask, other=0.0)
-        idx = tl.load(base + 1, mask=mask, other=0.0)
-        val_nan = val != val  # noqa: PLR0124
-        # strict `>`: an equal value keeps the lower j
-        take = (~best_nan) & (val_nan | (val > best))
-        best = tl.where(take, val, best)
-        best_id = tl.where(take, idx, best_id)
-        best_nan = best_nan | val_nan
-    tl.store(
-        out_ptr + rows * stride_out,
-        best_id.to(out_ptr.dtype.element_ty),
-        mask=mask,
-    )
-
-
-def argmax_gather(pairs: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """``out[i] = pairs[argmax_j pairs[j, i, 0], i, 1]`` for fp32 ``pairs``
-    ``[J, N, 2]`` of ``(value, id)``, written into integer ``out`` ``[N]``
-    (strided is fine); see ``_argmax_gather_kernel``."""
-    num_j, num_rows = pairs.shape[0], pairs.shape[1]
-    if pairs.shape != (num_j, num_rows, 2) or pairs.dtype != torch.float32:
-        raise ValueError(
-            f"pairs {tuple(pairs.shape)} {pairs.dtype} is not [J, N, 2] fp32"
-        )
-    if out.shape != (num_rows,):
-        raise ValueError(f"out {tuple(out.shape)} is not [{num_rows}]")
-    if num_rows:
-        pairs = pairs if pairs.is_contiguous() else pairs.contiguous()
-        block_row = min(1024, triton.next_power_of_2(num_rows))
-        _argmax_gather_kernel[(triton.cdiv(num_rows, block_row),)](
-            pairs,
-            out,
-            num_rows,
-            out.stride(0),
-            NUM_J=num_j,
-            BLOCK_ROW=block_row,
-            num_warps=1 if block_row <= 64 else 4,
-        )
-    return out
 
 
 def _dspark_markov_argmax_fake(

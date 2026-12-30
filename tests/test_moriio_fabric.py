@@ -97,6 +97,7 @@ def make_config(kv_transfer_config: dict, **overrides) -> SimpleNamespace:
                 data_parallel_size=1, data_parallel_rank=0, server_instance_id=""
             ),
             "state_transfer_slots": 0,
+            "hf_config": SimpleNamespace(architectures=None),
             **overrides,
         }
     )

@@ -1683,6 +1683,7 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
+    pad_align = 256
     apply_takes_out = True
     places_experts = True
 
@@ -1710,7 +1711,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.is_guinterleave = (
             envs.ATOM_MOE_GU_ITLV or self.fp8_activations or self.is_gfx1250
         )
-        self.pad_align = 256
         self.block_quant = (
             self.quant_type == QuantType.per_1x128
             or self.quant_type == QuantType.per_1x32
@@ -2951,6 +2951,22 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             _log_draft_keeps_checkpoint_quant(checkpoint, quant)
         return checkpoint
 
+    @staticmethod
+    def mega_dims(layer: torch.nn.Module) -> tuple[int, int]:
+        """The ``(model_dim, inter_dim)`` ``layer``'s MegaMoEV2 is built with:
+        its sizes padded as ``create_weights`` pads the weights. Experts that
+        quantize online hold their source method until they do; the Mega method
+        they switch to keeps the class's alignment."""
+        method = layer.quant_method
+        if not isinstance(method, MegaMxfp4MoEMethod):
+            method = MegaMxfp4MoEMethod
+        return (
+            padded_partition_size(layer.hidden_size, method.pad_align),
+            padded_partition_size(
+                layer.intermediate_size_per_partition, method.pad_align
+            ),
+        )
+
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
         # Mega owns the weight layout and the complete routed-MoE execution.
@@ -2975,9 +2991,8 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # The shared expert's weights are loaded by now (their own processing
         # keeps their sizes and dtypes): AITER's limits decide whether the
         # routed call computes it.
-        check_mega_shared_expert(
-            layer, model_dim=self.hidden_size, inter_dim=self.intermediate_size
-        )
+        model_dim, inter_dim = self.mega_dims(layer)
+        check_mega_shared_expert(layer, model_dim=model_dim, inter_dim=inter_dim)
 
         # Mega reads only _mega_* weights. Release the raw AITER weight copies
         # and skip the standard shuffle so both layouts are not retained.
@@ -3010,10 +3025,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        model_dim, inter_dim = self.mega_dims(layer)
         self.fused_experts = MegaFusedExperts(
             layer,
-            model_dim=self.hidden_size,
-            inter_dim=self.intermediate_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
             mtpr=self.moe.max_num_tokens,
             quant=self.mega_quant(self.moe),
         )
@@ -4006,6 +4022,7 @@ class FusedMoE(torch.nn.Module):
         enable_comm_fused: bool = False,
         mxfp4_fp8_activations: bool = False,
         enable_eplb: bool = True,
+        swiglu_limit: float | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -4231,6 +4248,9 @@ class FusedMoE(torch.nn.Module):
             del self.e_score_correction_bias
             self.e_score_correction_bias = torch.zeros_like(e_score_correction_bias)
         self.activation = activation
+        # The SwiGLU clamp. Left unset without one: each reader has its own default.
+        if swiglu_limit is not None:
+            self.swiglu_limit = swiglu_limit
         if config is not None:
             self.activation_situ_beta = getattr(config, "activation_situ_beta", None)
             self.activation_situ_linear_beta = getattr(
@@ -4379,8 +4399,12 @@ class FusedMoE(torch.nn.Module):
             isinstance(self.quant_method, MegaMxfp4MoEMethod)
             or self._online_quant_method_cls() is MegaMxfp4MoEMethod
         ):
-            from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+            from atom.model_ops.fused_moe.flydsl_mega_experts import (
+                refuse_unsupported_mega_layer,
+                register_mega_layer,
+            )
 
+            refuse_unsupported_mega_layer(self)
             register_mega_layer(self)
 
         # Interleave the synthetic logits across the token-shard (DP) axis only

@@ -62,13 +62,13 @@ class RemotePrefillLookupTest(unittest.TestCase):
     def test_a_held_back_request_is_still_a_remote_load(self):
         import types
 
-        # The consumer's mode and paging too, which a kept-prefix receive reads.
+        # Whether a push keeps a prefix, and the paging that takes, too.
         sched = types.SimpleNamespace(
             is_producer=False,
             transfer_id_to_request_id={},
             request_id_to_transfer_id={},
             _reqs_need_recv={},
-            transfer_mode="write",
+            _push_keeps_prefix=True,
             block_size=4,
             dcp_size=1,
             hash_block_size=4,
@@ -240,7 +240,6 @@ class ConnectorSourceTest(unittest.TestCase):
 
     def test_unimplemented_transfer_subsets_are_not_ignored(self):
         body = self.segment("_rejects_transfer_subset")
-        self.assertIn("num_computed_blocks", body)
         self.assertIn("src_block_skip_factor", body)
         for path in ("_issue_read_for_req", "_request_write"):
             caller = self.segment(path)
