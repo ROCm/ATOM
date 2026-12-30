@@ -561,9 +561,9 @@ What a server's Sessions did with each is in `GetServerInfo`'s
 
 ## KV pool backend
 
-No variables. The paged KV pool is the engine's own unless a KV connector
+No variables of its own. The paged KV pool is the engine's own unless a KV connector
 provides it (`KVConnectorBase.kv_pool_memory`,
-`KVConnectorSchedulerBase.make_block_pool`). `ATOM_STORE_LAZY_SAVE` provides the
+`KVConnectorSchedulerBase.make_block_pool`). `ATOM_STORE_LAZY_SAVE` (below) provides the
 scheduler's side alone, over the engine's own memory. The `umbp_pool` connector hands it to
 a MORI-UMBP standalone server so DP ranks share cached prefixes. At
 `share_ratio` 0 it hands UMBP no HBM and is the KV offload tier instead

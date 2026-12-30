@@ -401,9 +401,16 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         if usable == 0:
             # A load an earlier, longer answer armed is no longer there.
             self._load_specs.pop(sid, None)
-        return super()._answer_from_tier_hit(
+        answer = super()._answer_from_tier_hit(
             seq, sid, hit if usable is None else usable
         )
+        if answer[1] and sid not in self._lookup_results:
+            # Nothing was armed while HBM held the prefix, so a metadata build
+            # dropped the answer. An armed load keeps one: past the memo, a look
+            # without it would admit `seq` to compute the blocks the load writes.
+            self._lookup_results[sid] = (seq, hit)
+            self._lookup_in_step.append(sid)
+        return answer
 
     def peek_prefix_for_order(self, seq):
         usable = self._hit_past_hbm(seq, str(seq.id))

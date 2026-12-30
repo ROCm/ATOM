@@ -412,6 +412,34 @@ def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
     assert sid not in scheduler._presence
 
 
+@m3_too
+def test_an_armed_load_keeps_its_answer(lazy, make_worker):
+    """HBM and the Store hold the prefix when its request arrives, and HBM loses it
+    while the request waits for blocks, for longer than an answer is remembered. A
+    load armed without an answer would go out under a request admitted to compute
+    the blocks it writes."""
+    scheduler, pool, chains = lazy
+    first = _released(lazy)
+    worker, _ = make_worker(config=scheduler._config, namespace=scheduler._namespace)
+    _save(scheduler, worker, _demotion(lazy))  # chunks 1 to 3
+    waiting = _seq(2, 4 * CHUNK + 3, status=SequenceStatus.WAITING)
+    chains[waiting.id] = chains[first.id]
+    offload._await_store_lookup(scheduler, waiting)
+    assert scheduler.get_num_new_matched_tokens(waiting) == (0, False)
+    scheduler.build_connector_meta()
+    _evict(pool, first.block_table[SIZE:])
+    for _ in range(envs.OFFLOAD_LOOKUP_MEMO_STEPS + 2):
+        assert not scheduler.lookup_pending(waiting)
+        assert scheduler.get_num_new_matched_tokens(waiting) == (4 * CHUNK, True)
+        scheduler.build_connector_meta()
+    waiting.block_table = list(range(4 * SIZE + 1))
+    waiting.num_cached_tokens = CHUNK
+    scheduler.update_state_after_alloc(waiting)
+    requests = scheduler.build_connector_meta().requests
+    assert [r.req_id for r in requests if r.load_spec] == [waiting.id]
+    assert str(waiting.id) not in scheduler._lookup_results  # spent
+
+
 @pytest.mark.parametrize("by", ["prefetch_lookups", "lookup_pending"])
 def test_an_answer_older_than_its_lease_is_asked_for_again(lazy, monkeypatch, by):
     scheduler, _, _ = lazy
