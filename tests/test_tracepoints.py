@@ -269,6 +269,7 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
         d.request_finished(d_seq)  # D's own finish hands nothing off
         # A second producer on the same host: its own handshake port, same seq.id.
         p2 = _connector_scheduler(monkeypatch, is_producer=True, handshake_port=7100)
+        p2.pp_size = 2  # its transfer ids are not its sequence ids
         p2_seq = seq_factory([1, 2, 3, 4, 5], id=p_seq.id)
         p2_seq.kv_transfer_params = {"do_remote_decode": True}
         p2_seq.block_table = new_block_table([3, 4])
@@ -279,11 +280,13 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
         mc.tracepoints.disarm()
 
     transfer_key = tp.key("10.0.0.1", 7000, p_seq.id)
+    p2_transfer_id = p2_seq.kv_transfer_params_output["transfer_id"]
+    assert p2_transfer_id != p2_seq.id
     assert notes == [
         (tp.PD_HANDOFF, p_seq.id, transfer_key),
         (tp.D_RECV, transfer_key, d_seq.id),
         (tp.D_RECV, transfer_key, d_seq.id),
-        (tp.PD_HANDOFF, p_seq.id, tp.key("10.0.0.1", 7100, p_seq.id)),
+        (tp.PD_HANDOFF, p_seq.id, tp.key("10.0.0.1", 7100, p2_transfer_id)),
     ]
     assert notes[-1][2] != transfer_key
     # P's send worker keys D's write request (which echoes transfer_id) alike,
@@ -294,8 +297,8 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
     assert {"local_ip", "base_handshake_port"} <= set(send_process.STATE_KEYS)
 
 
-@pytest.mark.parametrize("ok", [True, False])
-def test_pd_send_notes_exec_then_done(ok):
+@pytest.mark.parametrize("outcome", ["ok", "failed", "refused"])
+def test_pd_send_notes_exec_then_done(outcome):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
     c.local_ip, c.base_handshake_port = "10.0.0.1", 7000
     c.tp_size = c.dcp_size = 1
@@ -306,7 +309,10 @@ def test_pd_send_notes_exec_then_done(ok):
     c._transfer_refcount, c._transfer_refcount_lock = {}, threading.Lock()
     c._get_kv_cache_ready_event = lambda transfer_id: None
     c._execute_block_transfer = lambda *args, **kwargs: True
-    c._drop_completed_prefill = lambda transfer_id: None
+    c._ready_key = lambda transfer_id: transfer_id
+    c._drop_ready_event = lambda key: None
+    c._begin_send = lambda transfer_id: outcome != "refused"  # its source retired
+    c._end_send = lambda transfer_id: None
     request = {
         "request_id": "r",
         "transfer_id": 11,
@@ -315,6 +321,7 @@ def test_pd_send_notes_exec_then_done(ok):
         "consumer_tp_rank": 3,
         "dst_block_ids": [5, 6],
     }
+    ok = outcome == "ok"
     if ok:  # without the head's source pages a PP stage fails the send
         request["src_block_ids"] = [1, 2]
     notes = []
@@ -330,11 +337,12 @@ def test_pd_send_notes_exec_then_done(ok):
 def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
     c.local_ip, c.base_handshake_port = "10.0.0.1", 7000
-    c._side_channel_port = 1
+    c._side_channel_port, c.pp_size = 1, 1
     c._listener_bound, c._listener_error = threading.Event(), None
     c._completed_prefills_lock = threading.Lock()
     c._pending_chunked_requests = []
     c._dispatch_ready_chunked_requests = lambda: None
+    c._expire_unpulled_sends = lambda: None
     c._send_executor = SimpleNamespace(submit=lambda fn, request: None)
     request = {
         "request_id": "r",

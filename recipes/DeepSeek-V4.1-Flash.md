@@ -26,7 +26,8 @@ The reference revision is `dba1be0a40aa45a94ad051997016db3960a90277`, AITER is
 pinned to `a53213dc474521a52ace1cecc079b70e3a0afafb` (it was
 `2039d2b96cd547ebc52f8d55f5f29ec1b8290796` until the
 [gfx942 (MI308X)](#gfx942-mi308x) section; the other sections' numbers predate
-the change), and Engram builds on
+the change; gfx1250 needs a newer AITER, see
+[gfx1250 (MI455X)](#gfx1250-mi455x)), and Engram builds on
 ROCm/ATOM PR #2185. The primary deployment scope is TP4 with whole-expert EP
 on MI355X GPUs. For measured TP2/TP4 no-EP, level-3 FULL AgentX performance,
 see the [AgentX benchmark recipe](DeepSeek-V4.1-Flash-Agentic.md), using
@@ -51,7 +52,7 @@ for MI308X, [gfx942 (MI308X)](#gfx942-mi308x).
 | Fused decode (mono) for decode and DSpark verify steps and the draft backbone | On by default (`ATOM_MONO_ENABLE`) on the deployments `config.config_refusal` and `config.atom_refusal` admit; see [Fused decode](#fused-decode-mono) |
 | Decoder SWA bounded replay (the decoder on each prompt's last window rows) | On by default (`--no-decoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#decoder-swa-bounded-replay) |
 | Encoder SWA bounded replay (no state checkpoints; a hit rebuilds one PAGE) | On by default (`--no-encoder-swa-bounded-replay`); see [the runtime guide](../docs/deepseek_v41_runtime.md#encoder-swa-bounded-replay) |
-| P/D disaggregation (Mooncake) | 1P1D TP2+TP2 validated with DSpark (gsm8k and AgentX c32); MoRI-IO not yet admitted. See [the PD guide](pd_disaggregation_guide.md#deepseek-v41-flash) |
+| P/D disaggregation (Mooncake, MoRIIO fabric) | Mooncake 1P1D TP2+TP2 validated with DSpark (gsm8k and AgentX c32); standalone MoRIIO with `moriio_backend: fabric`, explicit `kv_role`, and consumer `moriio_mode: write` validated on 2-node MI455X 1P1D DEP4+DEP4 (TP1 DP4 EP4 per side, fp4 KV/index, CUDA graphs, `ATOM_MORI_V2=1`, DSpark 5, `ATOM_ENGRAM_UVA=0` to skip memfd page-locking during accuracy validation — not required by fabric; GSM8K 3-shot 0.9227 strict / 0.9227 flexible ± 0.0074; RDMA MoRIIO and `multi` with MoRIIO stay refused). See [the PD guide](pd_disaggregation_guide.md#deepseek-v41-flash) |
 | TP4 with routed experts sharded across TP instead of whole-expert EP | Supported; relative throughput is workload-dependent |
 | TP2 no EP | GPU benchmark completed at level 3 FULL; see the [AgentX recipe](DeepSeek-V4.1-Flash-Agentic.md) for commands and measured points |
 | Other TP sizes | Configuration tests cover TP1/2/4/8 and dimension divisibility; this does not establish GPU or quality validation for TP1. TP8 starts on gfx950 through the shared expert's in-place K pad, 288 -> 320 (`fp8_group32_k_pad_align`; the pad goes away with ROCm/aiter#7967). GSM8K at TP8 (MI355X, 1,319 questions, 64 in flight, real acceptance): 0.9727 strict / 0.9719 flexible on ATOM's path |
@@ -159,10 +160,14 @@ DSpark, and at DEP4 (EP + DP attention). On gfx1250 its FP8 linears, the grouped
 - FP8 index scoring: `flydsl_fp8_paged_mqa_logits`, over the same packed,
   preshuffled 8-row-page cache.
 
-gfx1250 needs a newer AITER than the pin above, one with
-[#10032](https://github.com/ROCm/aiter/pull/10032): its mxfp8_32 GEMM takes an N
-that is a multiple of 32 but not of 128, and its all-gather falls back when the
-custom communicator is unusable.
+gfx1250 needs a newer AITER than the pin above, at least
+`c1dc1e6400288576b9390043524a39db2407c1f5` (which includes
+[#10032](https://github.com/ROCm/aiter/pull/10032) — its mxfp8_32 GEMM takes an
+N that is a multiple of 32 but not of 128, and its all-gather falls back when
+the custom communicator is unusable — and
+[#10359](https://github.com/ROCm/aiter/pull/10359), whose fused `gate_up`
+SwiGLU + MXFP8 quant names the shared expert imports at construction; building
+V4.1 on gfx1250 against an older AITER fails with an `ImportError`).
 
 What differs from gfx950:
 

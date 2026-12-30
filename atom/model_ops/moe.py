@@ -14,7 +14,7 @@ from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
@@ -658,6 +658,10 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     # Whether `place_experts` maps routes to EPLB's placement and records
     # their load; EPLB refuses to place the layers of a method that does not.
     places_experts: bool = False
+    # Whether the method's kernel reads the order of a GPU's slots
+    # (`EPLBConfig.slot_order`); EPLB refuses that key on the layers of a
+    # method that does not.
+    reads_slot_order: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()
@@ -1699,7 +1703,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.quant_method = quant_config.quant_method or ""
         self.static_input_scales = not quant_config.is_dynamic
         self.fp8_activations = moe.mxfp4_fp8_activations
-        gfx = get_gfx()
+        gfx = get_gfx_runtime()
         self.is_gfx1250 = is_gfx1250_family(gfx)
         # aiter's gfx1250 fused_moe rejects the separated gate/up layout for every
         # G1U1 MoE, so on gfx1250 GU interleave is required, not opt-in.
@@ -2912,6 +2916,10 @@ def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
 
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
+
+    # MegaMoEV2's large-input kernel sends a destination's rows by their lowest
+    # local expert and claims GEMM1's m-tiles in slot order.
+    reads_slot_order = True
 
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:

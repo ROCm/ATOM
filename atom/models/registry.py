@@ -68,7 +68,7 @@ mono_decode_installers = {
         "atom.models.minimax_m3.mono.dispatch.install_mono_decode"
     ),
     "MuseSparkForConditionalGeneration": (
-        "atom.models.muse_mono.dispatch.install_mono_decode"
+        "atom.models.muse_spark.mono.dispatch.install_mono_decode"
     ),
 }
 # Snapshot of ATOM's built-in installers before any extension's `load()` runs,
