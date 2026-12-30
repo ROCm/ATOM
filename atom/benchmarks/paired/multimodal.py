@@ -101,11 +101,15 @@ def _choice_answer(line):
 
 _LABEL = re.compile(r"(?:[a-zA-Z]|\([a-zA-Z]\))[.。]?")
 # Use the same grammar for the leading option and any following options.
-_OPTION = re.compile(r"\([a-zA-Z]\)|(?<!\w)[A-Z](?:[.、:：]|\s*[-–—]|\s+is correct\b)")
+_OPTION = re.compile(
+    r"\([a-zA-Z]\)|(?<!\w)[a-zA-Z](?:[.、:：]|\s*[-–—]|\s+is correct\b)"
+)
 _JOIN = r"(?i:\bor\b|\band\b)|或|和|[,，、/;&+|]"
 _CONTINUED = re.compile(rf"(?:{_JOIN})$")
+# Keep the article in "and a circle". A line break after "or a" ends
+# the candidate even when a sign-off follows on the next line.
 _ALTERNATIVE = re.compile(
-    rf"(?<!\w)[A-Z](?:\)|$)|(?:{_JOIN})\s*(?:[A-Z](?![a-zA-Z])|[a-z][.。]?$)"
+    rf"(?<!\w)[a-zA-Z](?:\)|$)|(?:{_JOIN})\s*(?!a[ \t]+\w)[a-zA-Z](?![a-zA-Z])"
 )
 
 
@@ -156,7 +160,7 @@ def choice_label(text, labels):
     match = _LABEL.fullmatch(first) or _OPTION.match(first)
     if not match:
         return ""
-    tail = " ".join([first[match.end() :], *lines[1:]])
+    tail = "\n".join([first[match.end() :], *lines[1:]])
     if _ambiguous_option(tail) or any(_LABEL.fullmatch(s) for s in lines[1:]):
         return ""
     label = first.lstrip("(")[0].upper()
