@@ -732,9 +732,11 @@ class KVConnectorFactory:
         """Is every transport that reads the PAGE region map a whole-block copier?
 
         Such a transport takes any number of regions per role and layer, so a
-        backend may publish planes a P/D parser could not place (the FP4
-        indexer's e8m0 scale). Declared as `copies_whole_block_regions` on the
-        registration. False when nothing reads the map -- there is no reader
+        backend may publish extra planes (the FP4 indexer's e8m0 scale)
+        without the transport knowing their role; a P/D backend places that
+        plane only if it declares `moves_fp4_index_planes`
+        (`topology_region_readers_move_fp4_index`). Declared as
+        `copies_whole_block_regions` on the registration. False when nothing reads the map -- there is no reader
         to publish to -- or when the topology cannot be parsed.
         """
 
