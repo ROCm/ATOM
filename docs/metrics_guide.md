@@ -226,8 +226,9 @@ wait is `atom:pd_kv_transfer_seconds` (Scheduler).
 and multiprocess storage. Timing a send and queueing it takes 0.8 µs of the send
 worker. The process's `metrics-observer` thread makes the observations once a
 second, 10 µs a send, so a send reaches `/metrics` up to a second late. Each scrape
-reads every sample: a rank's 150 add 1.8 ms to it, a TP8 PP2 producer's 16 ranks
-29 ms. Without a metrics directory (`PROMETHEUS_MULTIPROC_DIR`) nothing is recorded.
+reads every sample: a rank's 150 add about 2 ms to it, a TP8 PP2 producer's 16
+ranks about 30 ms. Without a metrics directory (`PROMETHEUS_MULTIPROC_DIR`)
+nothing is recorded.
 
 ### Prefix cache and KV reuse
 
