@@ -6,12 +6,13 @@
 `ThreadPoolExecutor.submit` can raise with the job queued, and a later thread
 runs it. An offload job must not: its memory was handed on.
 
-The dense connector and Kimi-K3's state tier are covered here, DSV4 in
-`test_lmcache_offload_v4_page_slot`, Muse Spark's tails in
+The dense connector, Kimi-K3's state tier and the vLLM plugin's KDA tier are
+covered here, DSV4 in `test_lmcache_offload_v4_page_slot`, Muse Spark's tails in
 `test_swa_tail_from_image`.
 """
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 from test_offload_load_fence import (
@@ -36,6 +37,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     KimiK3OffloadConnector,
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
+from atom.plugin.vllm.kv_transfer.kda_state import KdaLoad, KdaStateTier, KdaStore
 
 
 @pytest.fixture
@@ -172,3 +174,32 @@ def test_a_k3_state_store_whose_submit_raised_reads_no_units(
         ConnectorCompletion(STATE_INDEX_CHANNEL, later, True),
         ConnectorCompletion(STATE_SOURCE_CHANNEL, later, True),
     }
+
+
+@pytest.mark.parametrize("leg", ["load", "store"])
+def test_a_kda_job_whose_submit_raised_raises_and_never_runs(refuse_next_thread, leg):
+    """The vLLM plugin's twin of Kimi-K3's state tier."""
+    moved = []
+
+    def move(prefix_hash, _block_ids):
+        moved.append(prefix_hash)
+        return True
+
+    tier = KdaStateTier(SimpleNamespace(get=move, put=move))
+    if leg == "load":
+        submit = tier.submit_load
+        refused, later = KdaLoad("refused", 77, (3,)), KdaLoad("later", 78, (5,))
+    else:
+        submit = tier.submit_store
+        refused, later = KdaStore(1, 77, (3,)), KdaStore(2, 78, (5,))
+    fence = SimpleNamespace(synchronize=lambda: None)
+    refuse_next_thread()
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        submit(refused, fence)
+    assert tier._inflight == {}
+
+    submit(later, fence)
+    tier.close()
+    assert moved == [78] and tier._inflight == {}
+    assert set(tier.take_load_results()) == ({"later"} if leg == "load" else set())
+    assert tier.take_store_reports() == ({} if leg == "load" else {2: 1}, {})
