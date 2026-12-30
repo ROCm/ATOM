@@ -309,14 +309,14 @@ def _weight_sync_senders(cfg: AtomRLConfig) -> set[str]:
 
 
 def _sends_weights(cfg: AtomRLConfig, path: TrainerPath) -> bool:
-    """Whether the driver sends the actor's weights to the rollout: on the Ray
-    path, unless weight_sync.enabled is off for an ATOM rollout, which keeps the
-    checkpoint's weights. A vLLM rollout is synced either way."""
-    if not path.on_ray:
+    """Whether the driver sends the actor's weights through weight_sync.backend:
+    to a ray_http rollout, unless weight_sync.enabled is off for ATOM, which then
+    keeps the checkpoint's weights (a vLLM rollout is synced either way). The
+    FIFO engine takes them through get_state_dict, which every actor has."""
+    if path.rollout != "ray_http":
         return False
     return bool(
         cfg.weight_sync.enabled
-        or path.rollout != "ray_http"
         or cfg.policy.generation_backend.lower() != GenerationBackend.ATOM.value
     )
 

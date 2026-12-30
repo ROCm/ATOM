@@ -6953,6 +6953,33 @@ class RLTrainer:
             }
         return True
 
+    def _sync_before_first_step(self, start_step: int, use_ray_rollout: bool) -> None:
+        """Before the first rollout, a resume reloads the restored weights into a
+        Ray rollout. On a fresh start an actor class from another package, which
+        holds its own conversion of the checkpoint the rollout loaded, sends its
+        weights to either rollout, the ray_http or the FIFO engine."""
+        if start_step > 0:
+            logger.info(
+                "Skipping global steps 1..%d (resuming from checkpoint).", start_step
+            )
+            if use_ray_rollout and (
+                not self._ray_use_atom or self.config.weight_sync.enabled
+            ):
+                logger.info(
+                    "Resume: syncing restored actor weights to Ray rollout before first rollout."
+                )
+                self._ensure_resumed_rollout_refit()
+        elif self._sync_before_first_rollout:
+            logger.info(
+                "Syncing the actor's initial weights to the rollout before the first "
+                "rollout."
+            )
+            if use_ray_rollout:
+                # As on a resume, a rollout that sleeps does so before it reloads.
+                self._ensure_resumed_rollout_refit()
+            else:
+                self._sync_rollout_weights()
+
     def _train_with_ray_controller(self) -> None:
         """Ray worker orchestration path (no torch.distributed collectives)."""
         if self._algorithm is None or self._actor_wg is None:
@@ -6977,24 +7004,7 @@ class RLTrainer:
             )
             and self._ray_vllm_engine is not None
         )
-        if start_step > 0:
-            logger.info(
-                "Skipping global steps 1..%d (resuming from checkpoint).", start_step
-            )
-            if use_ray_rollout and (
-                not self._ray_use_atom or self.config.weight_sync.enabled
-            ):
-                logger.info(
-                    "Resume: syncing restored actor weights to Ray rollout before first rollout."
-                )
-                self._ensure_resumed_rollout_refit()
-        elif use_ray_rollout and self._sync_before_first_rollout:
-            logger.info(
-                "Syncing the actor's initial weights to the Ray rollout before the "
-                "first rollout."
-            )
-            # As on a resume, a rollout that sleeps does so before it reloads.
-            self._ensure_resumed_rollout_refit()
+        self._sync_before_first_step(start_step, use_ray_rollout)
 
         # Policy version loaded in the rollout engine, counted in optimizer steps.
         rollout_version = start_step

@@ -8,6 +8,7 @@ none of the built-in actor's settings for it."""
 
 from __future__ import annotations
 
+import inspect
 import re
 from types import SimpleNamespace
 
@@ -188,6 +189,18 @@ def test_an_atom_rollout_left_unsynced_needs_no_sender(tmp_path) -> None:
         check_setup(_config(tmp_path, **unsynced), _path(no_sender))
 
 
+def test_the_fifo_rollout_takes_the_weights_without_a_sender(tmp_path) -> None:
+    """It takes them through get_state_dict, which every actor has."""
+    cfg = _config(
+        tmp_path,
+        **{
+            "policy.generation_backend": "atom",
+            "controller.ray.rollout.num_workers": 0,
+        },
+    )
+    check_setup(cfg, _path(frozenset({"loss:grpo", "ref_in_actor"}), rollout="fifo"))
+
+
 def test_another_actor_runs_only_on_rl_trainers_ray_path(tmp_path) -> None:
     cfg = _config(tmp_path)
     with pytest.raises(ValueError, match="assembly.role_impl_keys.actor needs"):
@@ -216,6 +229,37 @@ class _ActorGroup:
     def execute_all_sync(self, method: str) -> list[dict]:
         self.calls.append(method)
         return self.infos
+
+
+@pytest.mark.parametrize(
+    ("actor_cls", "start_step", "use_ray_rollout", "sent"),
+    [
+        (_Declaring, 0, True, ["refit"]),
+        (_Declaring, 0, False, ["fifo sync"]),
+        (None, 0, True, []),
+        (None, 0, False, []),
+        (None, 3, True, ["refit"]),
+    ],
+)
+def test_another_actor_sends_its_weights_before_the_first_rollout(
+    actor_cls, start_step, use_ray_rollout, sent
+) -> None:
+    """It holds its own conversion of the checkpoint the rollout loaded, which
+    the built-in actor shares; a resume reloads the restored weights for any
+    actor."""
+    trainer = RLTrainer(AtomRLConfig(), actor_cls=actor_cls)
+    calls: list[str] = []
+    trainer._ensure_resumed_rollout_refit = lambda: calls.append("refit")
+    trainer._sync_rollout_weights = lambda: calls.append("fifo sync")
+    trainer._sync_before_first_step(start_step, use_ray_rollout)
+    assert calls == sent
+
+
+def test_the_ray_loop_sends_the_weights_before_its_first_rollout() -> None:
+    loop = inspect.getsource(RLTrainer._train_with_ray_controller)
+    assert loop.index("self._sync_before_first_step(") < loop.index(
+        "self._collect_rollout_batch("
+    )
 
 
 def test_megatron_native_is_the_built_in_actors_alone() -> None:
