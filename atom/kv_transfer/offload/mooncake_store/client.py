@@ -111,6 +111,10 @@ _ERROR_NAMES = {
 # it: the Store takes a slice past that for one still under way.
 BATCH_WAIT_S = 60.0
 
+# Seconds after its start that the master takes the memory of a put that has not
+# ended and gives it to another key (its flag put_start_release_timeout_sec).
+PUT_RELEASE_S = 600.0
+
 # Seconds after which Mooncake closes the socket of a TCP transfer that makes no
 # progress (MC_TCP_PROGRESS_TIMEOUT_SEC), or of a put the owner has not
 # acknowledged once all of it is sent (MC_TCP_STATUS_TIMEOUT_SEC).
@@ -414,9 +418,12 @@ class MooncakeStoreClient:
         read, but the kernel still delivers what it had copied, and the owner
         writes that to memory the Store has since given to another key. A put
         that fails sooner got no connection, or the owner refused or reset it.
+        One whose bytes arrived may have written another key's memory if the
+        master refused its end after ``PUT_RELEASE_S``.
         """
         return self.buffer_settled(rc, call_seconds, nbytes) and (
-            _ended(rc) or call_seconds < self.put_wait_s
+            int(rc) >= 0
+            or call_seconds < (PUT_RELEASE_S if _ended(rc) else self.put_wait_s)
         )
 
     def submission_bytes(self, keys: list[str], codes: list[int], nbytes: int) -> int:

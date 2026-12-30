@@ -1326,6 +1326,8 @@ def test_a_put_that_stalled_may_still_write_its_owner(
         assert client.buffer_settled(code, wait, 4096) is (protocol == "tcp")
     for code in (0, store_client.ILLEGAL_CLIENT, store_client.NO_AVAILABLE_HANDLE):
         assert client.put_settled(code, wait, 4096)
+        # The master may have given its memory away before it arrived.
+        assert client.put_settled(code, store_client.PUT_RELEASE_S, 4096) == (code == 0)
 
 
 def test_call_clock_counts_a_wall_clock_step(monkeypatch):
