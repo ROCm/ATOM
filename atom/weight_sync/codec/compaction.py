@@ -68,7 +68,19 @@ def compact(current, previous, profile):
         if not k:
             return "skip", current.new_zeros(1)
         bitmap_bytes = (n + 7) // 8
-        if profile == "bitmap" or (profile == "auto" and bitmap_bytes < 4 * k):
+        bitmap = profile == "bitmap" or (
+            profile in ("auto", "compact") and bitmap_bytes < 4 * k
+        )
+        if profile == "gap12d4" or (profile == "compact" and not bitmap):
+            from . import gap12d4
+
+            if 4 + 2 * k >= current.numel():
+                return "full", current
+            positions = words.new_empty(k, dtype=torch.int32)
+            values = words.new_empty(k)
+            _pack[grid](words, old, ends, positions, values, n, block)
+            return gap12d4.select(profile, positions, values, old, current)
+        if bitmap:
             size = bitmap_bytes + 2 * k
             if size >= current.numel():
                 return "full", current

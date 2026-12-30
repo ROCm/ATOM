@@ -24,7 +24,8 @@ from atom.rollout.reload_policy import (
     requantises_in_place,
     requantizes_synced_experts,
 )
-from atom.rollout.sparse_loader import BucketWrite, SparseWrite
+from atom.rollout.expert_batch import ExpertBatch, batches
+from atom.rollout.sparse_loader import BucketWrite, DirectWeights, SparseWrite
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord
 
@@ -1538,6 +1539,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         parameter for at all.
         """
         param_to_module = self._get_param_to_module_mapping()
+        direct = isinstance(named_tensors, DirectWeights)
         named_tensors = list(named_tensors)
         if self._weight_update_scope == "draft":
             with _refused_if_it_raises(self.label):
@@ -1582,7 +1584,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         ignored_scales = 0
         unwritten: list[str] = []
 
+        if direct and prepare is None and self._weight_update_scope != "draft":
+            named_tensors = batches(self, named_tensors, param_to_module)
         for name, tensor in named_tensors:
+            if isinstance(tensor, ExpertBatch):
+                tensor.apply(self)
+                updated += tensor.count
+                continue
             if isinstance(tensor, BucketWrite):
                 tensor.apply(self, param_to_module)
                 updated += len(tensor.parts)

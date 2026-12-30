@@ -13,7 +13,7 @@ from math import prod
 import torch
 
 from atom.rollout.weight_bucket import decode_bucket
-from atom.weight_sync.codec import decode_sparse
+from atom.weight_sync.codec import ADDITIVE, decode_sparse
 
 
 @dataclass(frozen=True)
@@ -274,6 +274,10 @@ class ResidentBucket:
     table: torch.Tensor | None = None
 
 
+class DirectWeights(list):
+    """Validated checkpoint views eligible for batched expert loading."""
+
+
 class DirectLoader:
     """One stream. Validate every entry before handing any writes to the updater."""
 
@@ -330,7 +334,7 @@ class DirectLoader:
                     raise ValueError("sparse layout changed, full resync required")
                 self.direct += len(entries)
                 batch = BucketWrite(
-                    previous.parts, previous.table, pos, values, mode == "gap_delta"
+                    previous.parts, previous.table, pos, values, mode in ADDITIVE
                 )
                 state = ResidentBucket(epoch, size, previous.parts, previous.table)
                 publication.pending.buckets.append((entries, state))
@@ -359,14 +363,14 @@ class DirectLoader:
                     entry = entries[i]
                     if self.plan(entry) != part:
                         raise ValueError("sparse layout changed, full resync required")
-                    update = SparseWrite(part, indices, patch, mode == "gap_delta")
+                    update = SparseWrite(part, indices, patch, mode in ADDITIVE)
                     self.direct += 1
                     weights.append((entry["name"], update))
                 else:
                     if hi > lo:
                         words = part.words
                         words[indices] = (
-                            words[indices] + patch if mode == "gap_delta" else patch
+                            words[indices] + patch if mode in ADDITIVE else patch
                         )
                     weights.extend(part.unpack(entries[i:stop]))
                 i = stop
@@ -375,4 +379,4 @@ class DirectLoader:
         )
         state = ResidentBucket(epoch, size, parts, table)
         publication.pending.buckets.append((entries, state))
-        return weights
+        return DirectWeights(weights)

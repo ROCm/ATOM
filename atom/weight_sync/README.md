@@ -27,6 +27,17 @@ the rollout loader maps them to inference shards.
   new BF16 words. `index32` and `bitmap` force the representation.
 * `gap_delta` stores position gaps and modular differences of 16-bit words
   with escapes for large values. No floating-point rounding is involved.
+* `gap12d4` packs a positive gap and a signed word difference into one
+  16-bit pair. Gaps start relative to position -1. The upper 12 bits
+  hold 1 through 4095, the lower four hold -7 through 7 except zero.
+  A zero field consumes the next value from its own escape stream.
+  The payload is an int32 count, that many pairs, then int32 gaps and
+  int16 differences in encounter order, without padding. The decoder
+  checks the exact lengths, canonical escapes and bounds before writing.
+* `compact` uses the bitmap when it costs less than the index array.
+  Otherwise it tries `gap12d4` and keeps `index32` when the packed pairs
+  and escapes save no bytes. This is a size heuristic. Extra GPU work
+  and synchronization can outweigh bandwidth savings on fast links.
 * Unchanged buckets use a skip token. Mixed-dtype buckets use the raw path.
   Dense changes fall back to full buckets when compression saves no bytes.
 
@@ -42,10 +53,20 @@ the fence before each resident write stay in the loader. A stale direct
 baseline requires a full resync. Restart the sync session when changing
 modes. FP8 sync is unsupported with delta codecs.
 
+For native unquantized BF16 experts at inference TP1/EP1, the direct
+loader can group regularly spaced views from one checkpoint allocation.
+Each projection uses its explicit expert IDs, including interleaved
+training ranks. Each grouped write waits for readers. The normal
+per-expert coverage and final layout conversion still run. Irregular
+storage, padding, custom loaders and unsupported mappings fall back
+to the original per-tensor path before any write in that group.
+
 For GPU buckets with at least 1,048,576 BF16 elements, `auto`, `index32`
 and `bitmap` use a block count and prefix sum. A second pass emits the
 wire bytes in checkpoint order without materializing an element mask or
 a list of 64-bit indices. One host count read determines the payload size.
+The large-bucket `gap12d4` path shares that count and compaction pass,
+then looks up the old words at changed positions and packs the escapes.
 
 Buckets with at least four contiguous, unsharded, non-overlapping direct
 destinations can share one GPU scatter launch. The receiver builds the

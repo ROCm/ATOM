@@ -87,7 +87,7 @@ def _step(runner, weights, version, bases, codec, require_full=False):
 
 
 @pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("codec", ["index32", "bitmap", "gap_delta"])
+@pytest.mark.parametrize("codec", ["index32", "bitmap", "gap_delta", "gap12d4", "compact"])
 def test_direct_shards_match_dense_loader(rank, codec):
     runner, reference = _Runner(_model(rank)), _Runner(_model(rank))
     weights = {
@@ -144,7 +144,7 @@ def test_direct_rejects_invalid_resident_base(reason):
         _step(runner, weights, 2, bases, "auto", reason == "require_full")
 
 
-@pytest.mark.parametrize("codec", ["index32", "bitmap", "gap_delta"])
+@pytest.mark.parametrize("codec", ["index32", "bitmap", "gap_delta", "gap12d4", "compact"])
 def test_adjacent_shadows_survive_loader_mutation_and_padding(codec):
     runner = _Runner(_dense_model())
     sender = receiver = None

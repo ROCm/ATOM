@@ -3,6 +3,6 @@
 
 """Model- and transport-independent weight codecs."""
 
-from .bf16 import PROFILES, decode, decode_sparse, encode
+from .bf16 import ADDITIVE, PROFILES, decode, decode_sparse, encode
 
-__all__ = ["PROFILES", "decode", "decode_sparse", "encode"]
+__all__ = ["ADDITIVE", "PROFILES", "decode", "decode_sparse", "encode"]

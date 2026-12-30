@@ -9,7 +9,10 @@ here. Decode into independent storage: loaders may transform the result in place
 
 import torch
 
-PROFILES = ("index32", "bitmap", "auto", "gap_delta")
+from . import gap12d4
+
+ADDITIVE = ("gap_delta", "gap12d4")
+PROFILES = ("index32", "bitmap", "auto", "compact", *ADDITIVE)
 
 
 def _words(data):
@@ -74,7 +77,7 @@ def encode(current, previous, profile):
     old = _words(previous)
     if words.shape != old.shape or words.device != old.device:
         raise ValueError("incompatible BF16 baseline")
-    if words.is_cuda and n >= 1 << 20 and profile in ("auto", "index32", "bitmap"):
+    if words.is_cuda and n >= 1 << 20 and profile != "gap_delta":
         from .compaction import compact
 
         return compact(current, previous, profile)
@@ -89,7 +92,13 @@ def encode(current, previous, profile):
             return "gap_delta", packed
         return "full", current
     bitmap_bytes = (n + 7) // 8
-    bitmap = profile == "bitmap" or (profile == "auto" and bitmap_bytes < 4 * k)
+    bitmap = profile == "bitmap" or (
+        profile in ("auto", "compact") and bitmap_bytes < 4 * k
+    )
+    if profile == "gap12d4" or (profile == "compact" and not bitmap):
+        if 4 + 2 * k >= 2 * n:
+            return "full", current
+        return gap12d4.select(profile, indices, words[indices], old, current)
     if 2 * k + (bitmap_bytes if bitmap else 4 * k) >= 2 * n:
         return "full", current
     values = words[indices].view(torch.uint8)
@@ -111,7 +120,7 @@ def decode(mode, data, previous):
     words = _words(output)
     indices, values = decode_sparse(mode, data, words.numel())
     if indices.numel():
-        words[indices] = words[indices] + values if mode == "gap_delta" else values
+        words[indices] = words[indices] + values if mode in ADDITIVE else values
     return output
 
 
@@ -124,6 +133,8 @@ def decode_sparse(mode, data, n):
     size = data.numel()
     if size >= n * 2:
         raise ValueError("oversize delta")
+    if mode == "gap12d4":
+        return gap12d4.unpack(data, n)
     if mode == "gap_delta":
         return _unpack_gaps(data, n)
     if mode == "index32":

@@ -16,7 +16,7 @@ with stubbed_aiter():
     from atom.weight_sync.publication import Publication
 
 
-@pytest.mark.parametrize("codec", ["index32", "bitmap", "auto", "gap_delta"])
+@pytest.mark.parametrize("codec", ["index32", "bitmap", "auto", "gap_delta", "gap12d4", "compact"])
 @pytest.mark.parametrize("size", [1, 8, 65, 1025])
 def test_three_updates(codec, size):
     entries = [{"name": "q", "dtype": "bfloat16", "shape": [size]}]
@@ -91,3 +91,48 @@ def test_initial_check(omit_zero):
     else:
         check.verify(params)
         assert check.state == "passed"
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="GPU required"))])
+@pytest.mark.parametrize("codec", ["gap12d4", "compact"])
+def test_independent_escapes_and_wrapping(codec, device):
+    n = (1 << 20) + 1
+    old = torch.zeros(n, dtype=torch.int16, device=device)
+    old[0] = 32767
+    new = old.clone()
+    pos = [0, 4095, 8191, 8192, 8193, 8194, n - 1]
+    new[pos] = new.new_tensor([-32768, -7, 7, -8, 8, -32768, 310])
+    mode, wire = encode(new.view(torch.uint8), old.view(torch.uint8), codec)
+    assert mode == "gap12d4"
+    assert wire.numel() == 4 + 14 + 2 * 4 + 4 * 2
+    assert torch.equal(decode(mode, wire, old.view(torch.uint8)).view(torch.int16), new)
+    assert encode(new.view(torch.uint8), new.view(torch.uint8), codec)[0] == "skip"
+    assert encode((old + 1).view(torch.uint8), old.view(torch.uint8), codec)[0] == "full"
+
+
+@pytest.mark.parametrize("words", [
+    [0, 0, 17], [1, 0, 24], [1, 0, 1], [1, 0, 16], [1, 0, 17, 0],
+    [1, 0, 1, -1, -1], [1, 0, 1, 20, 0], [1, 0, 16, 7], [1, 0, 1617],
+])
+def test_gap12d4_invalid_frame(words):
+    wire = torch.tensor(words, dtype=torch.int16).view(torch.uint8)
+    with pytest.raises(ValueError):
+        decode("gap12d4", wire, torch.zeros(200, dtype=torch.uint8))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="GPU required"))])
+def test_compact_fallbacks(device):
+    old = torch.zeros(1 << 20, dtype=torch.int16, device=device)
+    for stride, change, expected in (
+        (5000, 90, "index32"),
+        (65, -3, "gap12d4"),
+        (13, 2, "bitmap"),
+        (1, 4, "full"),
+    ):
+        new = old.clone()
+        new[::stride] = change
+        mode, data = encode(new.view(torch.uint8), old.view(torch.uint8), "compact")
+        assert mode == expected
+        assert torch.equal(decode(mode, data, old.view(torch.uint8)).view(torch.int16), new)
