@@ -60,10 +60,11 @@ def allocate_prefill_scores(
 
     As large as the widest prefill step: ``num_idx_heads * max_num_batched_tokens`` rows
     over the model length's blocks. A tensor per layer call would follow the longest
-    context of the step, which the memory profile's short warmup prefill does not show,
-    and each new longest one would add a segment to the caching allocator that no later,
-    longer one fits in. Shared by every layer, as the FP4 record's workspace, and
-    allocated in the builder's constructor, so the memory profile counts it.
+    context of the step, and each new longest one would add a segment to the caching
+    allocator that no later, longer one fits in. The memory profile does not show such
+    tensors: its warmup is a dummy run, which skips the attention. Shared by every layer,
+    as the FP4 record's workspace, and allocated in the builder's constructor, so the
+    memory profile counts it.
     """
     if "" in index_scorers:
         return None
