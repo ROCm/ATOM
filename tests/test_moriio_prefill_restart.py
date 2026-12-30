@@ -479,7 +479,7 @@ def test_a_decode_reads_only_what_the_running_prefill_answered(worker):
 
     def shaken_again(req_id, _, receive):
         shaken(NEXT_ID)
-        d_rank._ready_requests.put((req_id, receive, None))
+        d_rank._ready_requests.put((req_id, receive, True, None))
 
     d_rank._initiate_background_handshake = shaken_again
     shaken(P_ID)
@@ -509,7 +509,7 @@ def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(worker):
         d_rank._remote_agents[peer] = {"agent"}
         while asked:
             req_id, _, receive = asked.pop(0)
-            d_rank._ready_requests.put((req_id, receive, None))
+            d_rank._ready_requests.put((req_id, receive, True, None))
 
     def arrives(req_id, server_id):
         meta = ConnectorMetadata()
@@ -530,9 +530,10 @@ def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(worker):
     assert read.kwargs["request_id"] == "new"
 
 
-def test_a_read_does_not_fail_with_the_handshake_begun_for_the_prefill_before(worker):
-    """The first prefill takes the request for its metadata and stops before it
-    answers; the next one answers a request while the decode still waits."""
+@pytest.mark.parametrize("ended", ["failed", "shaken"])
+def test_a_read_does_not_take_the_handshake_begun_for_the_prefill_before(worker, ended):
+    """The first prefill stops before or after it answers the handshake; the next one
+    answers a request while the decode still waits."""
     d_rank = worker("kv_consumer", mode="read")
     d_rank._read_blocks = mock.MagicMock()
     begun = []
@@ -549,14 +550,35 @@ def test_a_read_does_not_fail_with_the_handshake_begun_for_the_prefill_before(wo
     d_rank.start_load_kv(meta)
     (first,) = begun
     deadline, _ = d_rank._awaiting_handshake["new"]
-    first.set_exception(TimeoutError("no reply"))
-    assert d_rank.get_finished().failed_recving == {"old"}
+    if ended == "failed":
+        first.set_exception(TimeoutError("no reply"))
+    else:
+        first.set_result(shake_hands(d_rank, worker("kv_producer")))
+    failed = d_rank.get_finished().failed_recving
+    read = [call.kwargs["request_id"] for call in d_rank._read_blocks.mock_calls]
+    assert (failed, read) == (({"old"}, []) if ended == "failed" else (set(), ["old"]))
     assert d_rank._awaiting_handshake["new"][0] == deadline
     _, second = begun
     second.set_result(shake_hands(d_rank, worker("kv_producer", server_id=NEXT_ID)))
     assert not d_rank.get_finished().failed_recving
-    (read,) = d_rank._read_blocks.call_args_list
-    assert read.kwargs["request_id"] == "new"
+    assert d_rank._read_blocks.call_args.kwargs["request_id"] == "new"
+
+
+def test_an_old_answer_that_joined_the_handshake_with_the_next_prefill_fails(worker):
+    d_rank = worker("kv_consumer", mode="read")
+    d_rank._read_blocks = mock.MagicMock()
+    shake_hands(d_rank, worker("kv_producer"))  # dropped when a read failed
+    begun = Future()
+    d_rank._handshake_executor = mock.MagicMock(**{"submit.return_value": begun})
+    meta = ConnectorMetadata()
+    for req_id, server_id in (("new", NEXT_ID), ("old", P_ID)):
+        seq = prefilled(prefill_scheduler(server_id))
+        meta.reqs_to_recv[req_id] = receive_of(seq)
+    d_rank.start_load_kv(meta)
+    begun.set_result(shake_hands(d_rank, worker("kv_producer", server_id=NEXT_ID)))
+    assert d_rank.get_finished().failed_recving == {"old"}
+    assert d_rank._read_blocks.call_args.kwargs["request_id"] == "new"
+    d_rank._handshake_executor.submit.assert_called_once()
 
 
 def test_a_read_fails_with_the_handshake_begun_for_its_own_prefill(worker):
@@ -633,7 +655,7 @@ def test_a_prefill_put_back_to_a_version_without_a_server_id_is_read_again(worke
 
     def shaken_again(req_id, _, receive):
         shaken("")
-        d_rank._ready_requests.put((req_id, receive, None))
+        d_rank._ready_requests.put((req_id, receive, True, None))
 
     def shaken(server_id):
         shake_hands(d_rank, worker("kv_producer", server_id=server_id))

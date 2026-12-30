@@ -246,8 +246,10 @@ class MoRIIOConnector(KVConnectorBase):
         # begun for, and the requests waiting on one with their deadlines.
         self._read_handshakes: dict[EngineId, tuple[str, Future[set[str]]]] = {}
         self._awaiting_handshake: dict[ReqId, tuple[float, ReqMeta]] = {}
+        # Those whose handshake ended, whether it was begun for the server that
+        # answered them, and its error.
         self._ready_requests: queue.Queue[
-            tuple[ReqId, ReqMeta, BaseException | None]
+            tuple[ReqId, ReqMeta, bool, BaseException | None]
         ] = queue.Queue()
         # The server each peer was at our last handshake with it ("" for one of an
         # older version), and those that a later handshake found replaced.
@@ -793,14 +795,14 @@ class MoRIIOConnector(KVConnectorBase):
         """Issue the reads whose handshake finished; fail those that cannot start."""
         while True:
             try:
-                req_id, meta, error = self._ready_requests.get_nowait()
+                req_id, meta, own, error = self._ready_requests.get_nowait()
             except queue.Empty:
                 break
             # Gone if it already timed out below.
             waiting = self._awaiting_handshake.pop(req_id, None)
             if waiting is None:
                 continue
-            if error is not None:
+            if own and error is not None:
                 logger.error(
                     "req %s: handshake with %s failed (%s); failing it",
                     req_id,
@@ -810,12 +812,18 @@ class MoRIIOConnector(KVConnectorBase):
                 self._fail_before_transfer(req_id, meta)
                 continue
             peer = self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
+            _, server_id = read_transfer_id(meta.transfer_id)
             with self._handshake_lock:
-                known = peer in self._remote_agents
+                # One begun for another server says nothing of this request's, unless
+                # it found that one or that one is known to be gone.
+                known = peer in self._remote_agents and (
+                    own
+                    or self._is_server(peer, server_id)
+                    or server_id in self._replaced_servers
+                )
             if not known:
-                # A request another prefill answered dropped it since, or it failed
-                # and was begun for another: wait for the next one, no longer than
-                # before.
+                # Also if a request another prefill answered dropped it since: wait
+                # for the next one, no longer than before.
                 self._awaiting_handshake[req_id] = waiting
                 self._initiate_background_handshake(req_id, meta.remote_engine_id, meta)
                 continue
@@ -2229,10 +2237,8 @@ class MoRIIOConnector(KVConnectorBase):
         """Queue the request for its reads once its producer rank is handshaken.
 
         Requests for a rank whose handshake is already running share it. The
-        outcome goes on ``_ready_requests`` for ``get_finished``: the error only if
-        it was begun for the server that answered this request, since the one of a
-        restarted producer says nothing of the next. ``get_finished`` then finds no
-        handshake and begins another.
+        outcome goes on ``_ready_requests`` for ``get_finished``, which begins
+        another for a request whose producer restarted since this one was begun.
         """
         logger.debug(
             "Initiating background handshake for req %s -> %s",
@@ -2249,7 +2255,7 @@ class MoRIIOConnector(KVConnectorBase):
             begun_for, future = self._read_handshakes[peer]
 
         def _on_done(f: Future[set[str]], own=begun_for == server_id):
-            self._ready_requests.put((req_id, meta, f.exception() if own else None))
+            self._ready_requests.put((req_id, meta, own, f.exception()))
 
         future.add_done_callback(_on_done)
 

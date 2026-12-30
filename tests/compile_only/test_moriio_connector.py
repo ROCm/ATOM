@@ -809,8 +809,8 @@ class WritePathTest(unittest.TestCase):
             "good": (time.monotonic() + 300, meta),
         }
         conn._remote_agents["10.0.0.1:7301_dp0"] = {"agent"}
-        conn._ready_requests.put(("bad", meta, RuntimeError("producer gone")))
-        conn._ready_requests.put(("good", meta, None))
+        conn._ready_requests.put(("bad", meta, True, RuntimeError("producer gone")))
+        conn._ready_requests.put(("good", meta, True, None))
         with self.assertLogs("atom", "ERROR"):
             conn._issue_ready_reads()
         self.assertEqual(issued, ["good"])
@@ -832,7 +832,7 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(conn._failed_before_read, {"r"})
         self.assertEqual(len(conn.notified), 1)
         # A handshake finishing after that must not start a read for it.
-        conn._ready_requests.put(("r", self.recv_meta([4], [10]), None))
+        conn._ready_requests.put(("r", self.recv_meta([4], [10]), True, None))
         conn._issue_ready_reads()
         self.assertEqual(issued, [])
 
