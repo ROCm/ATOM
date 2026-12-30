@@ -142,17 +142,38 @@ def test_fused_matches_the_two_launches(n, scale):
     )
 
 
+@pytest.mark.parametrize("n", [1, 33, 128, 200])
+def test_prefetch_build_writes_the_same_bytes(n, monkeypatch):
+    """ATOM_M3_EP_TAIL_PREFETCH: the ``_pf`` build, which issues a row's reads at
+    the row's start, writes the default build's bytes, rows past n included."""
+    c = make_case(n, 2.5, seed=n * 13 + 1)
+    monkeypatch.delenv("ATOM_M3_EP_TAIL_PREFETCH", raising=False)
+    ref = fused(c)
+    monkeypatch.setenv("ATOM_M3_EP_TAIL_PREFETCH", "1")
+    got = fused(c)
+    assert any(k[-1] == "pf" for k in T._RUNS)  # the _pf build ran
+    for a, b in zip(ref, got):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
 def test_zero_rows_launch_writes_nothing():
     c = make_case(0, 1.0, seed=5)
     q, qs, ro = fused(c)
     assert (q == 0x7F).all() and (qs == 0x7F).all() and (ro == -3.0).all()
 
 
-def test_production_builds_compile():
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_production_builds_compile(prefetch, monkeypatch):
     """The builds production launches, each behind the cross-device barrier: the plain tail and the fused one.
     The tests above build the fused launch without the barrier, so this is what traces ``_arrive_and_wait``.
-    Compile-only (no peers on one GPU): nothing runs."""
+    Compile-only (no peers on one GPU): nothing runs. ``prefetch``: the ``_pf`` build.
+    """
     from atom.mono.runtime.compile import compile_only
+
+    if prefetch:
+        monkeypatch.setenv("ATOM_M3_EP_TAIL_PREFETCH", "1")
+    else:
+        monkeypatch.delenv("ATOM_M3_EP_TAIL_PREFETCH", raising=False)
 
     c = make_case(8, 2.5, seed=7)
     q = torch.empty(c.n, H, dtype=torch.uint8, device="cuda")

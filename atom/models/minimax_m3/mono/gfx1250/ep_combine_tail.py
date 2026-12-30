@@ -55,6 +55,13 @@ def _early_push() -> bool:
     return bool(envs.ATOM_M3_EP_TAIL_EARLY_PUSH)
 
 
+def _prefetch() -> bool:
+    """ATOM_M3_EP_TAIL_PREFETCH: the norm launch issues a row's reads up front (kernels/ep_combine_tail.py)."""
+    from atom.utils import envs
+
+    return bool(envs.ATOM_M3_EP_TAIL_PREFETCH)
+
+
 def _counter(device: torch.device) -> torch.Tensor:
     """The launch's arrival counter (one int32 a device; the last workgroup re-arms it to 0)."""
     c = _COUNTERS.get(device)
@@ -273,11 +280,12 @@ def _norm_launch(
 ) -> None:
     from .kernels.ep_combine_tail import MAX_BLOCKS, make_ep_combine_tail_norm
 
-    key = call.key("norm", barrier)
+    pf = _prefetch()
+    key = call.key("norm", barrier, *(("pf",) if pf else ()))
     run = _RUNS.get(key)
     if run is None:
         run = _RUNS[key] = make_ep_combine_tail_norm(
-            **call.build_kwargs(), barrier=barrier
+            **call.build_kwargs(), barrier=barrier, **({"prefetch": True} if pf else {})
         )
 
     import flydsl.expr as fx

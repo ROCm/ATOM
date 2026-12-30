@@ -148,6 +148,47 @@ def test_a_declined_call_is_not_recorded(launches):
     assert not T._PENDING and launches == {"plain": [], "norm": []}
 
 
+class _Key(Exception):
+    """Stops ``_norm_launch`` where it looks its build up (or builds it), carrying what it was given."""
+
+
+class _KeyProbe(dict):
+    def get(self, key, default=None):
+        raise _Key(key)
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_prefetch_has_its_own_build_key(monkeypatch, prefetch):
+    """ATOM_M3_EP_TAIL_PREFETCH: off, the norm launch looks its build up under the key
+    it had before the switch and builds it as before (no ``prefetch`` argument); on,
+    under that key + "pf" with ``prefetch=True``: a ``_pf`` build never serves the
+    default launch, nor the reverse."""
+    if prefetch:
+        monkeypatch.setenv("ATOM_M3_EP_TAIL_PREFETCH", "1")
+    else:
+        monkeypatch.delenv("ATOM_M3_EP_TAIL_PREFETCH", raising=False)
+    monkeypatch.delenv("ATOM_M3_EP_TAIL_EARLY_PUSH", raising=False)
+    call = T._Call(args=_args(96), out=None, n=96, hidden=H, bound=256, scale=1.0)
+    default = call.key("norm", True)
+
+    monkeypatch.setattr(T, "_RUNS", _KeyProbe())
+    with pytest.raises(_Key) as looked_up:
+        T._norm_launch(call, None, None, 1e-6, None, None, None)
+    assert looked_up.value.args[0] == (default + ("pf",) if prefetch else default)
+
+    def build(**kw):
+        raise _Key(kw)
+
+    monkeypatch.setattr(T, "_RUNS", {})
+    monkeypatch.setattr(K, "make_ep_combine_tail_norm", build)
+    with pytest.raises(_Key) as built:
+        T._norm_launch(call, None, None, 1e-6, None, None, None)
+    want = {**call.build_kwargs(), "barrier": True}
+    if prefetch:
+        want["prefetch"] = True
+    assert built.value.args[0] == want
+
+
 # ---- the model side ----
 
 

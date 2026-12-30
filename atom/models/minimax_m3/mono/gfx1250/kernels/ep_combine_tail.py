@@ -358,6 +358,7 @@ def make_ep_combine_tail_norm(
     max_polls: int,
     barrier: bool = True,
     early_push: bool = False,
+    prefetch: bool = False,
 ):
     """The combine tail with the next decoder layer's input norm in the same launch: after the barrier, a
     workgroup takes whole token rows (grid-strided) and, a lane 16 bytes of the row at a time,
@@ -374,7 +375,12 @@ def make_ep_combine_tail_norm(
 
     No ``out`` row is written: the launch serves a combine whose only reader is the next layer's input norm.
     ``barrier`` False builds the same launch without the phase / arrival / cross-device barrier (no peers: the
-    op test's single-GPU build); production always builds it with the barrier."""
+    op test's single-GPU build); production always builds it with the barrier.
+
+    ``prefetch`` (ATOM_M3_EP_TAIL_PREFETCH): all of a row's reads -- its comb slots, addend and residual -- are
+    issued at the row's start, instead of one pack group at a time, where each group's reads wait behind the
+    previous group's ``residual_out`` store (three dependent round trips a row). The same values, the same bytes.
+    """
     comb_bytes, out_bytes = _check_geometry(hidden, slot_stride, npes, max_tokens, topk)
     if hidden % 32:
         raise ValueError(
@@ -389,6 +395,7 @@ def make_ep_combine_tail_norm(
     sc_tag = "_sc" if has_scale else ""
     bar_tag = "" if barrier else "_nobar"
     bar_tag += "_ep" if (barrier and early_push) else ""
+    bar_tag += "_pf" if prefetch else ""
     kname = f"ep_combine_tail_norm_r{rank}n{npes}_k{topk}_h{hidden}_s{slot_stride}{sc_tag}{bar_tag}"
 
     @flyc.kernel(name=kname, known_block_size=[BLOCK, 1, 1])
@@ -457,6 +464,37 @@ def make_ep_combine_tail_norm(
         while t < n_tok:
             s = []  # per pack: 8 fp32 values of out + residual
             sq = fx.Float32(0.0)
+            if const_expr(prefetch):
+                # every read of the row in flight before its first store
+                offs_o = [
+                    (t * fx.Int32(packs_per_tok) + p) * fx.Int32(PACK // 4)
+                    for p in packs
+                ]
+                pre_add = [
+                    Vec(buffer_load(rs_add, o, vec_width=4, dtype=T.i32))
+                    for o in offs_o
+                ]
+                pre_res = [
+                    Vec(buffer_load(rs_res, o, vec_width=4, dtype=T.i32))
+                    for o in offs_o
+                ]
+                pre_comb = [
+                    [
+                        Vec(
+                            buffer_load(
+                                rs_comb,
+                                (t * fx.Int32(topk) + fx.Int32(k))
+                                * fx.Int32(slot_stride // 4)
+                                + p * fx.Int32(PACK // 4),
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=SCOPE_SYS,
+                            )
+                        )
+                        for k in range_constexpr(topk)
+                    ]
+                    for p in packs
+                ]
             for j in range_constexpr(ppl):
                 p = packs[j]
                 acc_lo = [fx.Float32(0.0) for _ in range_constexpr(4)]
@@ -465,22 +503,28 @@ def make_ep_combine_tail_norm(
                     off_w = (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(
                         slot_stride // 4
                     ) + p * fx.Int32(PACK // 4)
-                    v = Vec(
-                        buffer_load(
-                            rs_comb,
-                            off_w,
-                            vec_width=4,
-                            dtype=T.i32,
-                            cache_modifier=SCOPE_SYS,
+                    if const_expr(prefetch):
+                        v = pre_comb[j][k]
+                    else:
+                        v = Vec(
+                            buffer_load(
+                                rs_comb,
+                                off_w,
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=SCOPE_SYS,
+                            )
                         )
-                    )
                     for c in range_constexpr(4):
                         w_ = fx.Int32(v[c])
                         acc_lo[c] = acc_lo[c] + _bf_lo(w_)
                         acc_hi[c] = acc_hi[c] + _bf_hi(w_)
                 off_o = (t * fx.Int32(packs_per_tok) + p) * fx.Int32(PACK // 4)
-                av = Vec(buffer_load(rs_add, off_o, vec_width=4, dtype=T.i32))
-                rv = Vec(buffer_load(rs_res, off_o, vec_width=4, dtype=T.i32))
+                if const_expr(prefetch):
+                    av, rv = pre_add[j], pre_res[j]
+                else:
+                    av = Vec(buffer_load(rs_add, off_o, vec_width=4, dtype=T.i32))
+                    rv = Vec(buffer_load(rs_res, off_o, vec_width=4, dtype=T.i32))
                 sj = []
                 ro = []
                 for c in range_constexpr(4):
