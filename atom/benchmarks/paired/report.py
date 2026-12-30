@@ -18,9 +18,11 @@ def validate(run, *, complete=True):
     ):
         raise ValueError("incomplete or unexpected tasks")
     for row in rows.values():
-        first = row["first"]
-        if not first["request"] or not row["scores"]:
+        first = row.get("first") or {}
+        if not first.get("request") or not row.get("scores"):
             raise ValueError("missing first request or score")
+        if "prompt_tokens" not in first:
+            raise ValueError("missing first prompt usage")
         if first["prompt_tokens"] is None:
             if not (
                 plan.get("suite") == "deepswe"
@@ -30,7 +32,7 @@ def validate(run, *, complete=True):
                 and not row["smoke_ok"]
             ):
                 raise ValueError("missing first prompt usage")
-        elif first["prompt_tokens"] <= 0:
+        elif type(first["prompt_tokens"]) is not int or first["prompt_tokens"] <= 0:
             raise ValueError("invalid first prompt usage")
         elif plan["options"].get("return_token_ids") and not first.get("tokens"):
             raise ValueError("missing prompt token fingerprint")

@@ -62,7 +62,15 @@ def cases(root, seed):
         )
 
 
-async def run_command(environment, command, deadline=None):
+def _command_timeout(counts):
+    # A cancelled tool call never returns to the agent's execution loop.
+    # Account for the timeout where it is confirmed, including during cleanup.
+    if counts is not None:
+        counts["command_timeouts"] = counts.get("command_timeouts", 0) + 1
+    return "Command timed out.", True
+
+
+async def run_command(environment, command, deadline=None, *, counts=None):
     """Return the shell tool response and whether the command timed out."""
     # The Linux controller and local Docker task share CLOCK_MONOTONIC.
     # Charge dispatch and interpreter startup to this same deadline.
@@ -71,7 +79,7 @@ async def run_command(environment, command, deadline=None):
     if deadline is not None:
         command_deadline = min(command_deadline, deadline)
     if command_deadline <= now:
-        return "Command timed out.", True
+        return _command_timeout(counts)
     script = shlex.join(
         [
             "python3",
@@ -93,20 +101,20 @@ async def run_command(environment, command, deadline=None):
         result = await asyncio.shield(job)
     except asyncio.CancelledError:
         # Do not let Pier collect the patch while a command can still write.
-        _command_result(await job)
+        _command_result(await job, counts)
         raise
     finally:
         # Break the task -> exception -> frame -> task reference cycle.
         del job
-    return _command_result(result)
+    return _command_result(result, counts)
 
 
-def _command_result(result):
+def _command_result(result, counts):
     output, sep, status = (result.stdout or "").rpartition("\n")
     if result.return_code or not sep or not (status.isdecimal() or status == "timeout"):
         raise RuntimeError("could not confirm container command completion")
     if status == "timeout":
-        return "Command timed out.", True
+        return _command_timeout(counts)
     return f"Exit {status}\n{output}"[:OUTPUT_LIMIT], False
 
 

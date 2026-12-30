@@ -322,6 +322,99 @@ def test_checkpoints_reject_changed_plan_and_foreign_rows(tmp_path, api):
     assert len(requests) == 4
 
 
+def test_matching_corruption_cannot_make_saved_rows_a_pair(tmp_path, api):
+    url, requests = api
+    args = [*media_args(tmp_path, [exact("q")]), "--token-ids"]
+    left, right = tmp_path / "a", tmp_path / "b"
+    paths = []
+    for out in (left, right):
+        assert main([*args, *run_args(out, out.name, url)]) == 0
+        (path,) = (out / "rows").glob("*.json")
+        paths.append((path, json.loads(path.read_text())))
+    assert main(["compare", str(left), str(right)]) == 0
+
+    # Corrupt both peers identically so equality alone cannot catch the error.
+    for field, value, error in [
+        ("request", "", "missing first request"),
+        ("tokens", None, "missing prompt token fingerprint"),
+        ("prompt_tokens", None, "missing first prompt usage"),
+        ("prompt_tokens", 0, "invalid first prompt usage"),
+        ("prompt_tokens", -1, "invalid first prompt usage"),
+        ("prompt_tokens", True, "invalid first prompt usage"),
+        ("scores", {}, "missing first request or score"),
+        ("scores", {"accuracy": [-1, 1]}, "invalid score"),
+        ("scores", {"accuracy": [2, 1]}, "invalid score"),
+        ("scores", {"accuracy": [1, 2]}, "invalid score"),
+        ("scores", {"accuracy": [0, 0]}, "invalid score"),
+    ]:
+        for path, original in paths:
+            row = deepcopy(original)
+            if field == "scores":
+                row[field] = value
+            elif field == "tokens":
+                del row["first"][field]
+            else:
+                row["first"][field] = value
+            path.write_text(json.dumps(row))
+        with pytest.raises(ValueError, match=error):
+            main(["compare", str(left), str(right)])
+        with pytest.raises(ValueError, match=error):
+            main([*args, *run_args(right, right.name, url)])
+    assert len(requests) == 2
+
+
+def test_refuse_unrelated_output_directory(tmp_path, api):
+    url, requests = api
+    out = tmp_path / "out"
+    out.mkdir()
+    sentinel = out / "keep.txt"
+    sentinel.write_text("keep")
+    with pytest.raises(ValueError, match="empty output directory"):
+        main([*media_args(tmp_path, [exact("q")]), *run_args(out, url=url)])
+    assert not requests and list(out.iterdir()) == [sentinel]
+    assert sentinel.read_text() == "keep"
+
+
+@pytest.mark.parametrize(
+    "cases,error",
+    [
+        ([], "no tasks selected"),
+        ([dict(exact("q"), id="")], "non-empty task ID"),
+        ([dict(exact("q"), id=3)], "non-empty task ID"),
+    ],
+)
+def test_reject_invalid_selection_before_execution(tmp_path, cases, error):
+    out = tmp_path / "out"
+    with (
+        patch("atom.benchmarks.paired.client.post") as send,
+        pytest.raises(ValueError, match=error),
+    ):
+        main([*media_args(tmp_path, cases), *run_args(out)])
+    assert not out.exists()
+    send.assert_not_called()
+
+
+def test_replay_requires_a_capped_pair(tmp_path, api):
+    url, requests = api
+    args = media_args(tmp_path, [exact("q")])
+    a, b, replay = tmp_path / "a", tmp_path / "b", tmp_path / "replay"
+    for out in (a, b):
+        assert main([*args, *run_args(out, out.name, url)]) == 0
+    with pytest.raises(ValueError, match="no capped pairs"):
+        main(
+            [
+                *args,
+                *run_args(replay, a.name, url),
+                "--max-tokens",
+                "4096",
+                "--replay",
+                str(a),
+                str(b),
+            ]
+        )
+    assert len(requests) == 2 and not replay.exists()
+
+
 def test_explicit_group_and_implicit_task_do_not_collide(tmp_path, api):
     url, requests = api
     args = media_args(tmp_path, [exact("one"), exact("two", group="one")])
@@ -606,6 +699,20 @@ def test_token_echo_required(monkeypatch):
 )
 def test_labels(text, expected):
     assert multimodal.choice_label(text, "ABC") == expected
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["Final answer is: B", "Answer is: B", "Answer is ： (B)", "Final answer is B"],
+)
+def test_explicit_final_choice_overrides_listed_options(tmp_path, answer):
+    case = dict(exact("q"), metric="choice", labels="AB", answers=["B"])
+    media_args(tmp_path, [case])
+    _, _, payload = next(multimodal.cases(tmp_path / "cases.jsonl"))
+    text = f"A. square\nB. circle\n{answer}"
+    chat = AsyncMock(return_value=Reply({"content": text}, "stop", 5, 10, {}))
+    row = asyncio.run(multimodal.evaluate(chat, payload))
+    assert row["smoke_ok"] and row["scores"]["accuracy"] == [1, 1]
 
 
 @pytest.mark.parametrize(
@@ -1049,6 +1156,11 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
         ([CALL], "length"),
         ([CALL, CALL], "tool_calls"),
         ([], "tool_calls"),
+        ([dict(CALL, type="other")], "tool_calls"),
+        ([dict(CALL, id="")], "tool_calls"),
+        ([dict(CALL, id=42)], "tool_calls"),
+        ([dict(CALL, function={"name": "lookup", "arguments": "[]"})], "tool_calls"),
+        ([dict(CALL, function={"name": "lookup", "arguments": "1"})], "tool_calls"),
         ([dict(CALL, function={"name": "lookup", "arguments": "["})], "tool_calls"),
         ([dict(CALL, function={"name": "unknown", "arguments": "{}"})], "tool_calls"),
     ],
@@ -1057,6 +1169,7 @@ def test_no_execution_on_partial_or_invalid_calls(calls, finish):
     execute = AsyncMock()
     chat = AsyncMock(return_value=action(calls, finish))
     result = asyncio.run(interact(chat, [], TOOLS, execute, 2))
+    assert result["stop"] == ("length" if finish == "length" else "malformed")
     assert not result["smoke_ok"]
     execute.assert_not_awaited()
 
@@ -1394,8 +1507,11 @@ def test_pier_rejects_unconfirmed_cleanup():
 
 def test_pier_expired_budget_never_starts_a_command():
     environment = SimpleNamespace(exec=AsyncMock())
-    _, timed_out = asyncio.run(deepswe.run_command(environment, "pwd", deadline=0))
-    assert timed_out
+    counts = {"command_timeouts": 1}
+    _, timed_out = asyncio.run(
+        deepswe.run_command(environment, "pwd", deadline=0, counts=counts)
+    )
+    assert timed_out and counts["command_timeouts"] == 2
     environment.exec.assert_not_awaited()
 
 
@@ -1418,30 +1534,48 @@ def test_pier_dispatch_delay_consumes_budget(shell_environment, tmp_path):
     "code,stdout,expected",
     [
         (0, "\ntimeout", asyncio.CancelledError),
+        (0, "done\n0", asyncio.CancelledError),
         (1, "\ntimeout", RuntimeError),
         (0, "incomplete", RuntimeError),
     ],
 )
-def test_pier_cancellation_waits_for_cleanup(code, stdout, expected):
+def test_pier_cancellation_waits_for_cleanup(pier_run, code, stdout, expected):
     async def cancel():
         started = asyncio.Event()
         cleaned = asyncio.Event()
+        finish = asyncio.Event()
 
         async def execute(script, *, timeout_sec):
             started.set()
-            await asyncio.sleep(0)
+            await finish.wait()
             cleaned.set()
             return SimpleNamespace(return_code=code, stdout=stdout)
 
         environment = SimpleNamespace(exec=execute)
-        job = asyncio.create_task(deepswe.run_command(environment, "pwd"))
-        await started.wait()
+        call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
+        agent = SimpleNamespace(
+            chat=AsyncMock(return_value=action([call])),
+            turns=1,
+            compact_at=0,
+            task_timeout=10,
+        )
+        context = SimpleNamespace()
+        job = asyncio.create_task(pier_run(agent, "task", environment, context))
+        await asyncio.wait_for(started.wait(), timeout=5)
         job.cancel()
+        await asyncio.sleep(0)
+        assert not job.done()
+        finish.set()
         with pytest.raises(
             expected, match="confirm" if expected is RuntimeError else None
         ):
             await job
         assert cleaned.is_set()
+        row = context.metadata["evaluation"]
+        assert row["counts"]["command_timeouts"] == int(
+            code == 0 and stdout == "\ntimeout"
+        )
+        assert row["counts"]["calls"] == 1 and not row["smoke_ok"]
 
     asyncio.run(cancel())
 
@@ -1607,6 +1741,35 @@ def test_pier_timeout_before_first_reply(pier_run):
     plan["options"]["return_token_ids"] = True
     with pytest.raises(ValueError, match="token IDs"):
         compare(left, left)
+
+
+def test_only_a_pre_reply_timeout_can_lack_saved_usage(pier_task, tmp_path):
+    folder, _ = pier_task
+    out = tmp_path / "output"
+    args = ["run", "deepswe", "--input", str(folder.parent), *run_args(out)]
+    timeout = {
+        "first": {"request": "hash", "prompt_tokens": None},
+        "counts": {"missing_first_reply": 1},
+        "stop": "agent_timeout",
+        "scores": {"reward": [0, 1]},
+        "smoke_ok": False,
+    }
+    with patch.object(deepswe, "evaluate", return_value=timeout) as evaluate:
+        assert main(args) == 0
+        assert main(args) == 0
+        evaluate.assert_awaited_once()
+    (path,) = (out / "rows").glob("*.json")
+    original = json.loads(path.read_text())
+    for changes in [
+        {"stop": "finished"},
+        {"counts": {"turns": 1, "missing_first_reply": 1}},
+        {"counts": {}},
+        {"smoke_ok": True},
+        {"first": {"request": "hash"}},
+    ]:
+        path.write_text(json.dumps(dict(original, **changes)))
+        with pytest.raises(ValueError, match="missing first prompt usage"):
+            read(out)
 
 
 @pytest.mark.parametrize("error", ["failed", "redirected"])

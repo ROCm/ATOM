@@ -59,11 +59,11 @@ class PairedAgent(BaseAgent):
         deadline = (
             monotonic() + self.task_timeout if self.task_timeout is not None else None
         )
-        timeouts = 0
         invalid = 0
+        row = {}
 
         async def execute(calls):
-            nonlocal timeouts, invalid
+            nonlocal invalid
             results = []
             for call in calls:
                 data = loads(call["function"]["arguments"])
@@ -77,10 +77,9 @@ class PairedAgent(BaseAgent):
                     invalid += 1
                     output = "Expected a non-empty command string without NUL."
                 else:
-                    output, timed_out = await run_command(
-                        environment, command, deadline
+                    output, _ = await run_command(
+                        environment, command, deadline, counts=row["counts"]
                     )
-                    timeouts += int(timed_out)
                 results.append(
                     {
                         "role": "tool",
@@ -98,7 +97,6 @@ class PairedAgent(BaseAgent):
             },
             {"role": "user", "content": instruction},
         ]
-        row = {}
         try:
             await interact(
                 self.chat,
@@ -120,8 +118,7 @@ class PairedAgent(BaseAgent):
                     "prompt_tokens": None,
                 }
                 row["counts"]["missing_first_reply"] = 1
-            row["counts"] = dict(
-                row["counts"], command_timeouts=timeouts, invalid_arguments=invalid
-            )
+            timeouts = row["counts"].setdefault("command_timeouts", 0)
+            row["counts"] = dict(row["counts"], invalid_arguments=invalid)
             row["smoke_ok"] &= not (invalid or timeouts)
             context.metadata = {"evaluation": row}

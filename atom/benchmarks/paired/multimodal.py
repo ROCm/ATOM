@@ -91,7 +91,7 @@ def _choice_answer(text):
         return ""
     last = text.splitlines()[-1].replace("**", "").strip()
     last = re.sub(
-        r"^(?:(?:final answer|answer)(?:\s+is\b|\s*[:：])|(?:答案(?:是)?|选)\s*[:：]?)\s*",
+        r"^(?:(?:final answer|answer)(?:\s+is\b\s*[:：]?|\s*[:：])|(?:答案(?:是)?|选)\s*[:：]?)\s*",
         "",
         last,
         flags=re.IGNORECASE,
