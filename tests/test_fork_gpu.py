@@ -745,6 +745,10 @@ docker() {
         action = yaml.safe_load(
             Path(".github/actions/setup-gpu-container/action.yml").read_text()
         )
+        # Existing callers such as MMStar omit this input and need host mounts.
+        isolation = action["inputs"]["isolated"]
+        self.assertIs(isolation["required"], False)
+        self.assertEqual(isolation["default"], "false")
         launch = action["runs"]["steps"][0]
         self.assertEqual(launch["env"]["ISOLATED"], "${{ inputs.isolated }}")
         script = launch["run"]
