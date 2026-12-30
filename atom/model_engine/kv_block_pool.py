@@ -228,8 +228,8 @@ class KVBlockPool(ABC):
     def take_removals(self) -> list[tuple[str, list[int]]]:
         """Blocks the backend found gone from a tier it does not evict itself,
         since the last call: `(medium, hashes)` pairs for the event stream.
-        What the pool itself evicts is told through `on_evict`. Empty for a
-        backend with no such tier."""
+        What the pool itself evicts is told through `on_evict`, or returned by
+        `take_fresh`. Empty for a backend with no such tier."""
         return []
 
     def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:

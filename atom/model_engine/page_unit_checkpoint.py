@@ -1801,9 +1801,9 @@ class PagedStateCheckpointCoordinator:
 
     @property
     def names_no_image(self) -> bool:
-        """Whether no hash names an image here, READY, being stored or waiting
-        to be: then no block has to be weighed against one, and none goes when
-        a block's content does."""
+        """Whether no hash names an image here, READY or being stored: then no
+        block has to be weighed against one, and none goes when a block's
+        content does. An image still to be planned has no name yet."""
         store = self.store
         return not (
             self._pending

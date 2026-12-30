@@ -203,7 +203,8 @@ class UmbpL1Pool(KVBlockPool):
         self._on_evict = on_evict
         self._on_remap = on_remap
         # Told (block id, hash, tokens) before UMBP's grant destroys indexed
-        # content, while the block still holds it (`UmbpBlockPool` keeps it).
+        # content, while the block still holds it (`UmbpBlockPool` keeps it). Not
+        # by `take_fresh`, which only a pool with nothing to keep calls.
         self.on_reclaim: Callable[[int, int, bytes], None] | None = None
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self._hash_to_block_id: dict[int, int] = {}
