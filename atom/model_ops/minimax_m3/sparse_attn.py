@@ -90,6 +90,9 @@ class MiniMaxM3SparsePrefillMetadata:
     step_rows: int | None = None
     """The rows of the step that these are some of (`last_rows.read_rows`), which picks
     the launches of their selection; None where these are all of them."""
+    score_plan: object | None = None
+    """aiter's plan of this batch's index scores (`score_plan.score_planner`), by which
+    a layer launches the scorer; None: on the scorer's own grid."""
 
 
 @dataclass
@@ -175,12 +178,14 @@ def make_sparse_prefill_metadata(
     index_scorer: IndexScoreBuffers | None = None,
     nvfp4_kv: bool = False,
     step_rows: int | None = None,
+    score_plan: object | None = None,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache); a prefill step uses only its score workspace, so the map
     is dropped. ``nvfp4_kv`` (an NVFP4 KV cache) also builds the per-row request id and
     key count the NVFP4 sparse PA reads, once here for every layer of the step.
-    ``step_rows``: `MiniMaxM3SparsePrefillMetadata.step_rows`.
+    ``step_rows``: `MiniMaxM3SparsePrefillMetadata.step_rows`; ``score_plan``: its
+    ``score_plan``.
     """
     query_lens = cu_seqlens_q[1 : num_prefills + 1] - cu_seqlens_q[:num_prefills]
     prefix_lens = seq_lens - query_lens
@@ -199,6 +204,7 @@ def make_sparse_prefill_metadata(
             else None
         ),
         step_rows=step_rows,
+        score_plan=score_plan,
     )
     return MiniMaxM3SparseMetadata(
         seq_lens=seq_lens,
