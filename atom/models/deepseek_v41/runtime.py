@@ -334,7 +334,7 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         it (`Config.min_final_prefill_rows`)."""
         return self.replay
 
-    def decoder_peer_graph_sizes(self) -> frozenset[int]:
+    def decoder_peer_graph_sizes(self) -> frozenset[int | tuple[int, int]]:
         """Recorded tails a mixed-phase DP group can replay on every rank."""
         if not self.replay:
             return frozenset()

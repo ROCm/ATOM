@@ -4,7 +4,7 @@
 
 import logging
 import threading
-from collections.abc import Container
+from collections.abc import Callable, Container
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -20,7 +20,7 @@ from atom.model_engine.capabilities import forward_dp_size
 # and `envs` reads a variable each time it is asked.
 from atom.utils import envs, region_graph
 from atom.utils.tbo.ubatch_splitting import UBatchSlice, decode_bucket_splits
-from atom.utils.tbo.ubatching import sync_dp_metadata
+from atom.utils.tbo.ubatching import DPSyncResult, sync_dp_metadata
 
 if TYPE_CHECKING:
     from atom.distributed.pcp_utils import PcpBalGroup
@@ -197,6 +197,8 @@ class ForwardMode:
     # recorded prefill decoder's two stages. A decode-only peer gathers one
     # row per request into its tail and still samples its ordinary decode rows.
     uniform_decoder_tail: bool = False
+    # Only the recording backend interprets the selected key.
+    request_graph_key: object | None = None
     # The step's TBO micro-batches, cut once on the settled shape
     # (`ModelRunner._cut_ubatches`): the attention backends lay each
     # micro-batch's metadata out from it and the wrapper runs it. None when
@@ -231,7 +233,9 @@ class ForwardMode:
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
         backend_rows: int | None = None,
-        decoder_peer_graph_sizes: Container[int] = (),
+        select_request_graph: (
+            Callable[[int, DPSyncResult], object | None] | None
+        ) = None,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -374,11 +378,14 @@ class ForwardMode:
         # With a decode-only peer the common token bucket is also needed.
         # All-prefill groups can use a recorded tail independently. A mixed
         # rank must choose the request bucket before publishing its rows.
-        uniform_decoder_tail = bool(
-            sync.any_rank_has_prefill
+        request_graph_key = None
+        if (
+            select_request_graph is not None
+            and sync.any_rank_has_prefill
             and (token_graph or req_graphs)
-            and running_bs in decoder_peer_graph_sizes
-        )
+        ):
+            request_graph_key = select_request_graph(running_bs, sync)
+        uniform_decoder_tail = request_graph_key is not None
         if token_graph:
             running_tokens = token_graph
         if unified:
@@ -399,6 +406,7 @@ class ForwardMode:
             prefill_token_graph=bool(token_graph),
             req_graphs=req_graphs or uniform_decoder_tail,
             uniform_decoder_tail=uniform_decoder_tail,
+            request_graph_key=request_graph_key,
         )
 
     @staticmethod

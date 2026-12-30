@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 """DeepSeek-V4.1's decoder on a replayed prefill's tail, as a request graph.
 
-`bounded_replay` lays a tail out for the step's ``running_bs`` requests, at
-addresses every step of that request bucket shares, so the decoder -- layer
-20's attention and FFN, layers 21-38, layer 39 -- records once per bucket as a
+`bounded_replay` publishes live rows at fixed addresses. The key is the
+request count for a full-window recording or (requests, rows) for a mixed
+recording. Layers 20-39 record once per key as a
 `ReqGraph` and replays with no Python. All ranks replay the same recording.
 An empty tail publishes zero row counts and joins its peers' collectives.
 Gathering the tail's rows in and scattering layer 39's out stay outside the
@@ -58,7 +58,7 @@ class DecoderGraph:
         requests = plan.last.numel()
         # Captured collectives can read their peers' recorded addresses. A
         # rank with no tail must launch the same recording with zero live rows.
-        key = requests
+        key = (requests, plan.bucket_rows) if plan.bucket_rows else requests
         # A fused-quant `normed` (BF16 rows, their FP8 and e8m0 scales) travels
         # as three tensors, the scales as bytes: a gather moves bytes.
         fused = isinstance(normed, tuple)
@@ -84,7 +84,8 @@ class DecoderGraph:
                 stages = decoder_stages(
                     forward,
                     self.model.parallel_config,
-                    tail_width(bucket, self.model.window, self.model.tail_capacity),
+                    plan.bucket_rows
+                    or tail_width(bucket, self.model.window, self.model.tail_capacity),
                     bucket,
                     replaying=True,
                 )
@@ -103,8 +104,8 @@ class DecoderGraph:
         return decode(*tail_rows())
 
     def _replays(self, forward, key) -> bool:
-        """A recording serves the step: one exists for its bucket (the
-        group's `running_bs`), no token-bucket pass is recording around it,
+        """A recording serves the step if its complete key matches,
+        no token-bucket pass is recording around it,
         and the DP group replays request graphs as one, as a decode's whole
         forward does (`ForwardMode.req_graphs`) -- an image prefill, whose rows
         the MoE router routes on their mask, being a step the group refuses a

@@ -133,14 +133,15 @@ quantizes the query itself. The published model instead FP4-rounds query and
 key alike whatever it holds (`inference/model.py`, `fp4_act_quant` on both
 sides of the index score).
 
-`enforce_eager=True` remains the baseline. Two graph modes are accepted, both
-with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
+With `enforce_eager=False`, compilation level 0 supports both graph modes
+below. Level 3 requires `CUDAGraphMode.FULL`.
 
 - `cudagraph_mode=CUDAGraphMode.FULL` captures the whole decode forward, one
   graph per `(batch size, query bucket)`, and a decode step is one replay of
   it. The scorer reads its bounds off the device, so there is nothing here for
-  a capture to freeze. Prefill stays eager -- the runner only ever captures
-  decode shapes.
+  a capture to freeze. The native runner separately records eligible
+  prefill token graphs and bounded decoder request graphs. A stage without
+  a matching recording runs eagerly.
 - `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
   graphs, attention running eagerly between their segments.
 
@@ -410,6 +411,32 @@ When every rank runs a prefill or mixed extend, it can replay a matching
 decoder request graph even if the encoder has no matching token bucket.
 With an FP8 index the decoder runs its bounded stages directly because its
 score tile tables depend on the live context.
+
+By default each decoder request graph reserves a window per request. With
+128 rows per window and a 2,048-token limit, 16 requests fill the buffer.
+For native mixed scheduling with bounded decoder replay, FP8 KV and a
+gfx950 OPUS FP4 index layout (`ATOM_V4_UNIFIED_MQA=opus`),
+`ATOM_MIXED_DECODER_GRAPH_SIZES=64x64,64x192` additionally records two
+graphs for 64 request slots with a total of 64 and 192 rows respectively.
+This leaves the token limit and pure decode FULL capture unchanged.
+
+A mixed rank contributes the last window of each finishing prompt and one
+row per decode. A decode-only peer contributes its scheduled rows. A pure
+prefill peer finishing a prompt contributes its unpadded input length as a
+safe upper bound. An idle peer or a prefill with no final output contributes
+zero. Each rank uses the same DP exchange to pick the smallest recorded width
+that covers the maximum. For example, 100 live rows select `64x192` when the
+group request bucket is 64. More than 192 rows fall back to the existing
+path. Groups with no locally mixed rank use no extra recordings.
+
+Keep request counts with a full-window recording out of the mixed list.
+The server rejects overlaps at startup. Extra recordings use GPU memory
+even when a workload never selects them, so this option defaults to empty.
+Choose the shape list from observed tail sizes and available memory.
+Extra recordings need at least two request slots (a prefill and a decode)
+and at most 576 rows. Wider mixed tails fall back because their numerical
+agreement is still under investigation. This limit leaves full-window
+recordings unchanged.
 
 An image prefill or multiple score-workspace bands on any rank make the
 entire group run eagerly. Startup measures

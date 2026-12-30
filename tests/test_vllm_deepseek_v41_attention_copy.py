@@ -40,9 +40,10 @@ CORE = ROOT / "atom/models/deepseek_v41/attention.py"
 PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 
 # sha256 of core's attention forward/preparation helpers, comments and blank
-# lines stripped. vLLM keeps preparation inside its existing attention break;
-# native TokenGraph's fixed/live placement does not change the copied math.
-CORE_PREPARE_DIGEST = "855779000baf2c0d"
+# lines stripped. The vLLM bridge calls its own _prepare directly. It never
+# selects native mixed decoder graphs, so _prepare_step keeps its defaults
+# for uniform_decoder_tail and decoder_tail_rows on that path.
+CORE_PREPARE_DIGEST = "8742e9b52dcf6b97"
 # Native fused FP8 decode can share AITER tail plans on its step. The vLLM
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
 # Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);

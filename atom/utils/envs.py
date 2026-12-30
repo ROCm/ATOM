@@ -30,6 +30,22 @@ from typing import Any
 logger = logging.getLogger("atom")
 
 
+def _mixed_decoder_graph_sizes() -> tuple[tuple[int, int], ...]:
+    name = "ATOM_MIXED_DECODER_GRAPH_SIZES"
+    shapes = []
+    for spec in os.getenv(name, "").split(","):
+        if not spec.strip():
+            continue
+        try:
+            requests, rows = map(int, spec.split("x"))
+        except ValueError as exc:
+            raise ValueError(f"{name} expects requestsxrows, got {spec!r}") from exc
+        if requests <= 0 or rows < requests:
+            raise ValueError(f"{name} requires rows >= requests > 0, got {spec!r}")
+        shapes.append((requests, rows))
+    return tuple(shapes)
+
+
 def _positive_float_env(name: str, default: str) -> float:
     raw_value = os.getenv(name, default)
     try:
@@ -1031,11 +1047,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # DeepSeek-V4.1's decoder on a bounded-replay prefill's tail, recorded as a
     # request graph (`models/deepseek_v41/decoder_graph.py`): the comma-separated
-    # `running_bs` to record at. Any other runs the same tail eagerly; empty
-    # records none. `ForwardMode.decide` rounds a step's batch up the cudagraph
-    # capture ladder, so `running_bs` is always a capture size: the default is
-    # the usual ladder (1..8, 12, 16, ...) up to 16. Without 5, 6, 7 and 12,
-    # steps of 5-7 and 9-12 requests ran the decoder eagerly.
+    # full-window request counts. Empty disables only these recordings.
+    # Mixed steps can also select an explicit (requests, rows) pair below.
+    # Batches round up to the next capture size when one fits, so the
+    # defaults follow the usual ladder up to 16.
     "ATOM_DECODER_GRAPH_SIZES": lambda: tuple(
         int(s)
         for s in os.getenv("ATOM_DECODER_GRAPH_SIZES", "1,2,3,4,5,6,7,8,12,16").split(
@@ -1043,6 +1058,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         )
         if s.strip()
     ),
+    # Experimental V4.1 mixed decoder recordings, e.g. 64x64,64x192.
+    "ATOM_MIXED_DECODER_GRAPH_SIZES": _mixed_decoder_graph_sizes,
     # Kimi-K3 DSpark draft: fuse the per-layer context-row KV write
     # (K3DSparkMLAAttention.write_context_kv) into one Triton kernel --
     # RMSNorm(kv_c) + rope(k_pe) + concat + paged-cache store, versus today's

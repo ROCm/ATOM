@@ -142,7 +142,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         sync=SimpleNamespace(any_rank_has_prefill=True, ub_tokens_across_dp=None),
         ubatch_slices=None,
         pcp_groups=None,
-        uniform_decoder_tail=False,
+        request_graph_key=None,
         decode_ubatch_slices=None,
     )
     monkeypatch.setattr(module.ForwardMode, "decide", lambda **kw: mode)
@@ -427,7 +427,7 @@ def test_prepare_inputs_uses_the_prepared_spec_indices(monkeypatch, phase, verif
         max_seqlen_q=3,
         ubatch_slices=None,
         pcp_groups=None,
-        uniform_decoder_tail=False,
+        request_graph_key=None,
         scheduled_bs=2,
     )
     indices = (np.array([0, 2]), 2) if verify else None
