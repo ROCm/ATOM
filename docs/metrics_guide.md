@@ -225,7 +225,8 @@ wait is `atom:pd_kv_transfer_seconds` (Scheduler).
 **Cost**: medians, measured on one CPU core with the real `prometheus_client` 0.25
 and multiprocess storage. Timing a send and queueing it takes 0.8 µs of the send
 worker. The process's `metrics-observer` thread makes the observations once a
-second, 10 µs a send, so a send reaches `/metrics` up to a second late. Each scrape
+second, 10 µs a send, so a send reaches `/metrics` up to a second late, and what the last
+second before a process exits held is lost. Each scrape
 reads every sample: a rank's 150 add about 2 ms to it, a TP8 PP2 producer's 16
 ranks about 30 ms. Without a metrics directory (`PROMETHEUS_MULTIPROC_DIR`)
 nothing is recorded.
