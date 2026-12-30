@@ -14,8 +14,14 @@ weight_sync:
 ```
 
 The first publication seeds a full baseline. Only a committed version can
-serve as the next base. The sender still gathers HF tensors and retains
-the previous eligible BF16 buckets. Budget memory for this snapshot.
+serve as the next base. Budget sender memory for a snapshot of the previous
+eligible BF16 buckets.
+
+Full and sparse publication share the same training export. The training
+engine handles resharding and streams complete, named Hugging Face (HF)
+tensors to the sender. The sender packs these tensors into buckets before
+computing a diff. Sparse positions refer to the HF bucket layout. Only
+the rollout loader maps them to inference shards.
 
 * `auto` chooses 32-bit indices or a bitmap by byte count. Both store the
   new BF16 words. `index32` and `bitmap` force the representation.
@@ -47,21 +53,3 @@ retain their per-entry loader.
 Direct writes can reduce receiver snapshot memory even when latency is
 limited by packing or collective waits. Compare against the same codec
 with direct writes disabled before enabling it for a workload.
-
-### Experimental training-side TP diff
-
-For a single dense `megatron_native` TP group in global rank order, set
-`weight_sync.rdma.local_diff: true` with `codec: index32`. This requires
-BF16 export, complete KV groups on each TP rank and the ATOM Ray RDMA
-backend. Leave export integrity mode and FP8 disabled. The default stays
-off. This path keeps the actor allocator cache across sends, which may
-increase reserved memory. It does not change optimizer communication.
-
-Each actor uses its local GPT bridge to split GQA and gate/up, retaining
-one packed local baseline per bucket. Rank zero owns replicated tensors.
-Ranks exchange lengths and gather padded patches to rank zero, which maps
-row and column positions into sorted checkpoint indices for the existing
-rollout broadcast. A missing acknowledged baseline on any rank or a dense
-update forces the entire bucket through a full gather. Initial sync still
-transfers all weights. The sender gather timer includes local packing,
-diff, TP communication and sorting in this mode.

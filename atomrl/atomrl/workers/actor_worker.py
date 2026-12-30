@@ -1566,7 +1566,6 @@ class AtomActorWorker(BaseWorker):
         codec: str = "full",
         direct_sparse: bool = False,
         acknowledged_version: int | None = None,
-        local_diff: bool = False,
     ) -> dict[str, Any]:
         """Collect Megatron HF tensors on all ranks; rank zero broadcasts them.
 
@@ -1577,26 +1576,10 @@ class AtomActorWorker(BaseWorker):
         if self._engine is None:
             raise RuntimeError("init_model() must be called before RDMA weight sync")
         torch.cuda.synchronize()
-        # Dedicated TP actors reuse the allocator for the same local buckets
-        # next step. Releasing it here serializes HIP frees before the first send.
-        if local_diff:
-            from atomrl.engine.training.local_delta import send_local
-
-            if (
-                codec != "index32"
-                or fp8_quantize
-                or integrity_check
-                or os.environ.get("ATOMRL_SYNC_FP32") == "1"
-                or os.environ.get("ATOMRL_WEIGHT_SYNC_INTEGRITY") == "1"
-            ):
-                raise ValueError("local_diff requires BF16 index32 without integrity mode")
-            self._rdma_snapshot = None
-            return send_local(
-                self, version, acknowledged_version, bucket_size_mb, direct_sparse
-            )
         torch.cuda.empty_cache()
-        self._local_snapshot = None
-        # Only rank zero needs whole tensors for the original export path.
+        # Only rank zero sends, so only it needs the whole model: an engine that
+        # streams it across PP stages (megatron_native) sends the stages there
+        # alone instead of to every rank.
         params, _ = self._engine.get_per_tensor_param(sink_rank=0)
         params = _whole_tensors(params)
         if self.rank != 0:
@@ -1685,7 +1668,6 @@ class AtomActorWorker(BaseWorker):
         return stats
 
     def destroy_rdma_weight_group(self) -> bool:
-        self._local_snapshot = None
         group = getattr(self, "_rdma_weight_group", None)
         if group is not None:
             import torch.distributed as dist
