@@ -257,6 +257,42 @@ class TestEngineArgsSpeculativeValidation:
         ):
             args._get_engine_kwargs()
 
+    @pytest.mark.parametrize(
+        "kwargs,match",
+        [
+            ({"method": "eagle3"}, "--draft-model is required"),
+            ({"method": "mtp", "draft_model": "/d"}, "not supported with --method mtp"),
+        ],
+    )
+    def test_shared_builder_validates_the_draft_model(self, kwargs, match):
+        """``build_speculative_config`` is what EngineArgs and AtomRL's Ray
+        rollout server both call, so its checks reach both."""
+        from atom.model_engine.arg_utils import build_speculative_config
+
+        with pytest.raises(ValueError, match=match):
+            build_speculative_config(model="/m", num_speculative_tokens=2, **kwargs)
+
+    def test_shared_builder_forwards_the_spec_decode_flags(self):
+        from atom.model_engine.arg_utils import build_speculative_config
+
+        with patch("atom.model_engine.arg_utils.SpeculativeConfig") as mock_cls:
+            build_speculative_config(
+                model="/m",
+                method="dspark",
+                num_speculative_tokens=7,
+                draft_model="/d",
+                kv_cache_dtype="bf16",
+                synthetic_acceptance_length=3.0,
+            )
+        mock_cls.assert_called_once_with(
+            method="dspark",
+            model="/d",
+            num_speculative_tokens=7,
+            kv_cache_dtype="bf16",
+            synthetic_acceptance_rate=None,
+            synthetic_acceptance_length=3.0,
+        )
+
     def test_spec_decode_kv_cache_dtype_has_no_fp4(self, capsys):
         """No draft pool has an FP4 layout, so the flag does not offer one."""
         parser = EngineArgs.add_cli_args(FlexibleArgumentParser())

@@ -40,7 +40,9 @@ RUN pip install --no-deps \
         "regex>=2023.0.0"
 
 # Keep the AITER checkout from the base image only when it matches the
-# requested upstream ref.  A newer ref is fetched and rebuilt in this image.
+# requested upstream ref.  A newer ref is fetched, with its submodules, and
+# rebuilt in this image; the kernels the base compiled for its old revision are
+# dropped.
 ARG AITER_REPO=https://github.com/ROCm/aiter.git
 ARG AITER_REF=main
 ENV AITER_DIR=/app/aiter-test
@@ -59,9 +61,12 @@ RUN set -eux; \
             rm -rf "${AITER_DIR}" && \
             git clone --depth=1 --branch "${AITER_REF}" "${AITER_REPO}" "${AITER_DIR}"; \
         fi; \
+        git -C "${AITER_DIR}" submodule update --init --recursive; \
+        rm -rf "${AITER_DIR}"/aiter/jit/*.so "${AITER_DIR}"/aiter/jit/build; \
     fi; \
     flydsl_site="$(python -c 'import site; print(site.getsitepackages()[0])')"; \
     find "${flydsl_site}" -maxdepth 1 -iname 'flydsl*' -exec rm -rf {} +; \
+    export AITER_USE_SYSTEM_TRITON=1; \
     pip install -r "${AITER_DIR}/requirements.txt"; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
 

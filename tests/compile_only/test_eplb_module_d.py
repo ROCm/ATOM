@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from atom.model_ops import eplb
+from atom.model_ops import eplb, eplb_comm
 
 
 def test_assign_sender_for_receiver_even_split():
@@ -54,6 +54,11 @@ def test_plan_single_layer_migration_remote_plus_free_rider():
     assert sends == []
 
 
+def _no_peer_communicator():
+    groups = eplb_comm.EplbGroups(main=None, runtime=None)
+    return eplb_comm.RcclEplbCommunicator(groups=groups, p2p_batch_chunk_size=32)
+
+
 def test_migrate_single_layer_local_copy_only():
     # world_size=1, local-only migration path (no P2P).
     old_p2l = torch.tensor([0, 1], dtype=torch.int32)
@@ -71,9 +76,8 @@ def test_migrate_single_layer_local_copy_only():
         num_gpu_per_node=1,
         rank=0,
         world_size=1,
-        ep_group=None,
         num_logical_experts=2,
-        p2p_batch_chunk_size=32,
+        communicator=_no_peer_communicator(),
     )
 
     assert plan == [(0, 0), (1, 1)]
@@ -104,9 +108,8 @@ def test_migrate_single_layer_runs_local_copy_on_given_stream(monkeypatch):
         num_gpu_per_node=1,
         rank=0,
         world_size=1,
-        ep_group=None,
         num_logical_experts=2,
-        p2p_batch_chunk_size=32,
+        communicator=_no_peer_communicator(),
         cuda_stream=stream_obj,
     )
     assert seen["stream"] is stream_obj
@@ -115,11 +118,12 @@ def test_migrate_single_layer_runs_local_copy_on_given_stream(monkeypatch):
 def test_effective_p2p_chunk_size_clamp():
     # Chunk must stay < num_logical_experts (ROCm one-shot P2P constraint);
     # oversized requests clamp to num_logical_experts - 1.
-    assert eplb._effective_p2p_chunk_size(requested=999, num_logical_experts=8) == 7
+    clamp = eplb_comm._effective_p2p_chunk_size
+    assert clamp(requested=999, num_logical_experts=8) == 7
     # Within range: kept as-is.
-    assert eplb._effective_p2p_chunk_size(requested=4, num_logical_experts=8) == 4
+    assert clamp(requested=4, num_logical_experts=8) == 4
     # Degenerate num_logical_experts <= 1 -> 1.
-    assert eplb._effective_p2p_chunk_size(requested=999, num_logical_experts=1) == 1
+    assert clamp(requested=999, num_logical_experts=1) == 1
 
 
 def test_select_source_rank_prefers_same_node():
@@ -134,7 +138,7 @@ def test_select_source_rank_prefers_same_node():
     assert src == 0
 
 
-def test_migrate_experts_chunk_reads_config_and_returns_plan(monkeypatch):
+def test_migrate_experts_chunk_forwards_each_layer(monkeypatch):
     class _Meta:
         def __init__(self, p2l):
             self.physical_to_logical_map = p2l
@@ -144,38 +148,28 @@ def test_migrate_experts_chunk_reads_config_and_returns_plan(monkeypatch):
     new = _Meta(torch.tensor([[1, 0]], dtype=torch.int32))
     w = [torch.zeros((2, 1), dtype=torch.float32)]
     temp = [torch.zeros((2, 1), dtype=torch.float32)]
-
+    communicator = object()
     called = {}
 
     def _fake_migrate_single_layer(**kwargs):
-        called["chunk"] = kwargs["p2p_batch_chunk_size"]
+        called.update(kwargs)
         return []
 
     monkeypatch.setattr(eplb, "_migrate_single_layer", _fake_migrate_single_layer)
-    # Avoid touching real config state in this test.
-    monkeypatch.setattr(
-        eplb,
-        "get_current_atom_config",
-        lambda: type(
-            "Cfg",
-            (),
-            {"eplb_config": type("ECfg", (), {"p2p_batch_chunk_size": 17})()},
-        )(),
-    )
-
     ret = eplb.migrate_experts_chunk(
         layer_ids=[0],
         old_meta=old,
         new_meta=new,
         expert_weights_of_layer={0: w},
         temp_buffers=temp,
-        ep_group=None,
         nnodes=1,
         rank=0,
-        p2p_batch_chunk_size=None,
+        communicator=communicator,
     )
     assert ret == {0: []}
-    assert called["chunk"] == 17
+    assert called["communicator"] is communicator
+    assert called["num_logical_experts"] == 2
+    assert called["world_size"] == 1
 
 
 def test_collect_expert_weights_uses_quant_method_views():

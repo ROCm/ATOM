@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The compile cache key must change with every value baked into the graph."""
 
@@ -61,34 +62,20 @@ def test_hash_changes_with_kv_cache_dtype():
     assert _hash(kv_cache_dtype="bf16") != _hash()
 
 
-def test_the_m3_tp_small_moe_dispatch_keys_the_compile_cache(monkeypatch):
+def test_the_m3_tp_small_moe_switch_keys_the_compile_cache(monkeypatch):
     # The dispatch changes the traced graph (the paired layers' input norm op)
-    # where it resolves: the switch on, `--moe-backend mega`, and an aiter with
-    # the small-M entries. A restart with another setting, or after an aiter
-    # upgrade, must not reuse the compiled artifact.
-    from atom import config
-
-    has = {"entries": True}
-    monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda: has["entries"])
+    # where the switch is on; a restart with the other setting must not reuse
+    # the compiled artifact.
     monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "1")
     on = _hash(moe_backend="mega")
-    has["entries"] = False
-    old_aiter = _hash(moe_backend="mega")
-    assert old_aiter != on
-    has["entries"] = True
     monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
-    assert _hash(moe_backend="mega") == old_aiter
-    # Another backend never pairs: the switch does not move its hash.
-    assert _hash(moe_backend="standard") == _hash(moe_backend=None)
+    assert _hash(moe_backend="mega") != on
 
 
 def test_the_moe_backend_keys_the_compile_cache(monkeypatch):
     # TP MegaMoE traces another MoE op and other norms' all-reduces, with the
-    # small-M dispatch off or unavailable too.
-    from atom import config
-
-    for has_entries, switch in ((True, "0"), (False, "1")):
-        monkeypatch.setattr(config, "_aiter_has_tp_small_moe", lambda h=has_entries: h)
+    # small-M dispatch off too.
+    for switch in ("0", "1"):
         monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", switch)
         assert _hash(moe_backend="mega") != _hash(moe_backend="standard")
     assert _hash(moe_backend="standard") == _hash(moe_backend=None)
@@ -107,44 +94,37 @@ def test_hash_changes_with_mixed_prefill_decode():
     assert _hash(enable_mixed_prefill_decode=True) != _hash()
 
 
-def test_hash_changes_with_the_m3_mxfp8_hand_offs(monkeypatch):
-    # The attention's o_proj input (TP4 where aiter's decode attention writes
-    # it) and the AR + norm's QKV input (aiter's pull MXFP8 kernels, off under
-    # TBO) change the traced graph.
-    from atom import config
-
-    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
-    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
+def test_hash_changes_with_the_m3_mxfp8_norm_switches(monkeypatch):
+    # The AR + norm's QKV input (aiter's opt-in pull MXFP8 kernels, off under
+    # TBO) changes the traced graph.
+    monkeypatch.delenv("AITER_FLY_AR_PULL_MXFP8", raising=False)
     base = _hash()
-    tp8 = _hash(tensor_parallel_size=8)
-    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
-    qout = _hash()
-    assert _hash(tensor_parallel_size=8) == tp8  # TP8: never taken
-    # the capability, not the flag: an aiter that gains (or loses) the pull
-    # MXFP8 kernels under the same AITER_FLY_AR_PULL_MXFP8 changes the key
-    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: True)
-    pull = _hash()
-    assert len({base, qout, pull, _hash(enable_tbo=True)}) == 4
+    monkeypatch.setenv("AITER_FLY_AR_PULL_MXFP8", "1")
+    assert len({base, _hash(), _hash(enable_tbo=True)}) == 3
 
 
-def test_m3_attn_qout_factor_is_off_under_tr_hybrid(monkeypatch):
-    # TR_HYBRID token graphs keep the bf16 o_proj hand-off (_attn_qout), and the
-    # compilation config's own hash does not carry the cudagraph mode: the factor
-    # is the resolved decision, so FULL_DECODE_ONLY and FULL_AND_TR_HYBRID differ.
-    from atom import config
-    from atom.config import CUDAGraphMode
+def test_the_cudagraph_mode_keys_the_compile_cache():
+    # TR_HYBRID token graphs keep MiniMax-M3's bf16 attention -> o_proj
+    # hand-off (`_attn_qout`), another traced graph.
+    from atom.config import CompilationConfig, CUDAGraphMode
 
     def cc(mode):
-        return SimpleNamespace(cudagraph_mode=mode, compute_hash=lambda: "cc")
+        return CompilationConfig(cudagraph_mode=mode)
 
-    monkeypatch.setattr(config, "_m3_pull_mxfp8", lambda: False)
-    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: True)
     full = _hash(compilation_config=cc(CUDAGraphMode.FULL_DECODE_ONLY))
     hybrid = _hash(compilation_config=cc(CUDAGraphMode.FULL_AND_TR_HYBRID))
     assert full != hybrid
-    monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
-    # with the hand-off off either way, the mode alone does not split the key
-    assert _hash(compilation_config=cc(CUDAGraphMode.FULL_DECODE_ONLY)) == hybrid
+
+
+def test_the_m3_tp1_prefill_switch_keys_the_compile_cache(monkeypatch):
+    # The TP1 prefill path traces other ops on a P/D prefill producer where its
+    # switch is on (`tp1_prefill.model_enabled`).
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
+    on = _hash(tensor_parallel_size=1, kv_transfer_config=producer)
+    assert on != _hash(tensor_parallel_size=1)
+    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "0")
+    assert _hash(tensor_parallel_size=1, kv_transfer_config=producer) != on
 
 
 # -- extensions ---------------------------------------------------------------------

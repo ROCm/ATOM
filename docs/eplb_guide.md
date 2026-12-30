@@ -24,13 +24,16 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
 | `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
+| `slot_order` | `"none"` | The order of each GPU's slots on top of `naive` or `biased`, MegaMoE only: `none` (the policy's) or `remote_first` (below). Refused with `swap` and on other MoE backends. |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
 | `rebalance_balancedness_agg` | `"min"` | How per-layer balancedness is aggregated for that gate (`min` / `mean`). |
-| `rebalance_layers_per_chunk` | `64` | MoE layers migrated per chunk. |
-| `p2p_batch_chunk_size` | `32` | P2P batch size while migrating expert weights. |
+| `rebalance_layers_per_chunk` | `64` | MoE layers migrated per chunk (ignored when `use_async` is `true`, which commits 1 layer per step). |
+| `p2p_batch_chunk_size` | `32` | P2P batch size while migrating expert weights (`communicator="rccl"` only). |
 | `include_draft_layers` | `false` | Also place the drafter's EP MoE layers (DSpark / MTP draft models only): a second placement with its own load window and count, at the target's rebalance points, by the same gate. A draft placement is a permutation of the draft's experts over the slots it was loaded into (`naive` packing, whatever `placement_policy` says): no redundant slots and no routed shared expert in a draft layer (refused at startup, as are no drafter, a drafter without EP MoE layers, and draft layer ids shared with the target's EPLB layers). Turns DeepSeek-V4.1 mono decode off. |
+| `communicator` | `"rccl"` | Weight-migration transport. `rccl`: `batch_isend_irecv` on a dedicated RCCL group of the EP ranks, synchronous only. The others need MoRI installed and allocate their buffers before KV cache sizing, per placement: `mori_cco` one layer (two with `use_async`) plus a 2 MiB granule, `mori_io_fabric` / `mori_io_rdma` two layers (three with `use_async`). `mori_cco` copies rows straight into the peers' CCO windows and needs every EP rank in one LSA domain (one node, or one scale-up fabric); `mori_io_fabric` needs fabric-capable GPUs (refused on MI355X); `mori_io_rdma` needs RDMA NICs and keeps one CPU core per rank busy polling its completion queue for the server's lifetime. `symm_mem` takes the first of `mori_cco` -> `mori_io_fabric` -> `mori_io_rdma` every EP rank can build, agreed in lockstep; multi-node EP without one fabric domain lands on `mori_io_rdma`. A failure inside a MoRI collective (`mori_cco` init, window registration, DevComm) fails startup instead of falling back. |
+| `use_async` | `false` | Run weight transfers on a background thread/stream with 2-slot ping-pong pipelining and commit in-place on the main thread (1 layer/step). Requires a non-`rccl` communicator. |
 
 Startup refuses a layer EPLB would place, the target's or the draft's, whose
 MoE method does not place experts (only the MXFP4 method maps routes to the
@@ -96,13 +99,67 @@ them back on.
 
 Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
 
+### Slot order within a GPU
+
+A policy decides which experts a GPU holds and how many replicas each has; the
+order of a GPU's slots is free, and AITER's MegaMoEV2 large-input kernel
+(gfx950) reads it: a rank sends a destination's rows by their lowest expert
+there, and GEMM1 claims the m-tiles in slot order and waits for a claimed
+tile's rows. Two things decide the time:
+
+- A hot expert has many m-tiles. Claimed late, they end the GEMMs. At decode
+  size, where every row is sent before the GEMMs start, this one decides.
+- A GPU that holds a replica sends that expert's rows to itself. An expert with
+  a replica on most GPUs so gets its rows from its own GPU alone; in the first
+  slots, GEMM1 waits for that one sender while the other GPUs' rows are there.
+
+`"slot_order": "remote_first"` weighs both: it sorts each GPU's slots by
+per-replica load times `GPUs / 2` + the GPUs without a replica, most first. An
+expert on every GPU counts for a half (two GPUs) to a third (many) of its load.
+That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
+
+- It wraps `naive` and `biased`: which GPU holds an expert and its replica
+  counts stay the policy's (a kept layer keeps its live replica map). The load
+  is the plan's own. Only the layers EPLB places are ordered. `swap` keeps its
+  own order (a moved layer's ranks cold first) and refuses the key. A draft
+  placement (`include_draft_layers`) has no replicas, and `naive` already
+  writes it in this order.
+- Only a MoE method whose kernel reads the order takes the key (MegaMoE,
+  `reads_slot_order`); EPLB refuses it at startup on any other.
+- Without replicas the order is `naive`'s own, so there it changes nothing.
+- Keep `"none"` on an EP8 decode instance. AITER's EP8 decode schedule for
+  V4.1-Flash (up to 1024 rows a rank) sends every row before the GEMMs start,
+  so there is no sender to wait for, and the order can only put a hot expert
+  later than the policy did: +1.7% at 512 rows with `biased` and A4W4 (below).
+  Whether to set it is the deployment's choice; ATOM does not decide it
+  per launch. With EP2 the order also makes decode sizes faster.
+- A layer whose GPUs keep the same experts keeps its live order, so a load
+  change moves no expert within a GPU; a layer not yet ordered is ordered
+  once, by local copies only (no P2P).
+
+Measured on MI355X with V4.1-Flash, the MoE layer alone (recorded decode
+popularity, A4W4 and A8W4, AITER `012376cd0`): the change of the layer's time
+from the policy's own order, with bit-identical outputs.
+
+| Placement | EP8, 512-1024 rows a rank | EP8, 1536-8192 | EP2, 512-1024 | EP2, 1536-8192 |
+|---|---|---|---|---|
+| `naive`, 8 redundant | -0.8% to +0.1% | -0.2% to +0.2% | -1.0% to -8.5% | -8.4% to -11.9% |
+| `naive`, 32 redundant | -0.8% to +0.1% | -2.1% to -5.7% | -0.2% to -2.5% | -3.1% to -5.2% |
+| `biased`, 8 redundant | -2.5% to +0.1%, but +1.7% at 512 rows with A4W4 | -5.4% to -10.8% | -1.2% to -8.8% | -7.9% to -11.8% |
+
+The 1.7% is a decode size at which `biased`'s own order, its replicated experts
+first, is the faster one; the same order costs 5% at 4096 rows. An EP8
+decode instance keeps `"none"` (above). A server that also prefills and runs
+`biased` has one order for both sizes; use `naive` there, which is not slower
+at either.
+
 ## Which policy where
 
 | Deployment | Setting | Why |
 |---|---|---|
 | One node, DP attention over EP, aggregated serving | `naive`, `{"num_redundant_experts":0,"rebalance_interval":512,"load_window_size":128}` | No extra memory; measured +2.5% in the V4.1-Flash case below. |
 | Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200,"load_window_size":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
-| Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`) | Balances on early traffic, then keeps that placement and pays no further migrations. |
+| Prefill instance of a P/D pair | `naive`, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`); with MegaMoE and redundant experts `"slot_order":"remote_first"` (measured: P 4 x DEP2, `naive` with 32 redundant experts learned once, A8W4) | Balances on early traffic, then keeps that placement and pays no further migrations. The slot order made that P +1.6% prefill throughput, TTFT P50 -1.8% (see [Slot order within a GPU](#slot-order-within-a-gpu)). |
 | Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
 | Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | Without decode statistics the clock only counts prefill steps; a large interval is never reached. |

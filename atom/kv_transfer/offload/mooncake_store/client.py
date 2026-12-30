@@ -71,6 +71,11 @@ _ERROR_NAMES = {
 # wait_for_completion; timed on the wall clock).
 BATCH_WAIT_S = 60.0
 
+# Seconds the read lease lasts that a get, or an `exists` that found the key,
+# grants on the master: `--default_kv_lease_ttl=10000`, as the offload README and
+# the ATOMesh launcher start it. The client has no call that reads it.
+READ_LEASE_S = 10.0
+
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
@@ -178,6 +183,7 @@ class MooncakeStoreClient:
         master_server_addr: str,
         protocol: str,
         rdma_devices: str,
+        metrics_port: int | None = None,
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
@@ -193,6 +199,16 @@ class MooncakeStoreClient:
             protocol,
             rdma_devices,
             master_server_addr,
+            # Mooncake goes on without the endpoint, with a warning in its own
+            # log, when it cannot listen on the port.
+            **(
+                {}
+                if metrics_port is None
+                else {
+                    "enable_client_http_server": True,
+                    "client_http_port": metrics_port,
+                }
+            ),
         )
         if rc != 0:
             # The client exists from before `setup`, and so does whatever it

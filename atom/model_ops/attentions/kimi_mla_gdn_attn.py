@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import math
 
 import numpy as np
@@ -19,6 +20,7 @@ from atom.model_ops.glm5_next.geometry import (
     pooled_path_enabled,
     speculative_kpool_history_size,
 )
+from atom.models.kimi_k3.model import KDA_ROUTE_MAIN, KDA_ROUTE_PAGED, KDA_ROUTE_SPLIT
 from atom.spec_decode.dspark_window_ring import WindowRingPlanner, dspark_window_ring
 from atom.utils import CpuGpuBuffer, envs
 
@@ -147,6 +149,46 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     def spec_honours_state_fork(self) -> bool:
         # K3's KDA forward reads the fork table; glm5_next's does not.
         return self.model_runner.hf_text_config.model_type == "kimi_linear"
+
+    @functools.cached_property
+    def _kda_off_main(self) -> bool:
+        """Whether Kimi-K3.1's prefill may leave main's path: the tile conv and
+        FlashKDA on the fp32 state pool. Measured on Kimi-K3.1 only (its MLA
+        layers carry a DSA indexer) and without pipeline parallelism, so
+        Kimi-K3, GLM-5.3-Flash and PP stages (the P/D prefill) keep main's
+        path."""
+        runner = self.model_runner
+        return (
+            runner.hf_text_config.model_type == "kimi_linear"
+            and runner.has_mla_indexer
+            and runner.config.pipeline_parallel_size == 1
+            and self._state_dtypes()[1] == torch.float32
+        )
+
+    def _kda_leaves_main(self) -> bool:
+        """Whether this step's prefill may leave main's path, read by both the
+        split planning (`_checkpoint_targets`) and the route (`_kda_route`). A
+        state fork reads one slot and writes another, so it keeps main's."""
+        return self._kda_off_main and not self._has_state_fork
+
+    def _kda_route(self, gdn_metadata) -> str:
+        """This step's KDA prefill route (`kimi_k3.model._kda_route`), set on
+        its GDN metadata by `finish_prefill`. Interior checkpoints the builder
+        could not cut need the heads' final states, so they keep main's path."""
+        if not self._kda_leaves_main():
+            return KDA_ROUTE_MAIN
+        ckpt = gdn_metadata.ssm_checkpoints or {}
+        if "kda_split" in ckpt:
+            return KDA_ROUTE_SPLIT
+        return KDA_ROUTE_MAIN if "kda_tokens" in ckpt else KDA_ROUTE_PAGED
+
+    def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
+        super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
+        md = attn_metadata.gdn_metadata
+        if md is not None:
+            # Kimi's own attribute: the shared GDN metadata declares no field
+            # for it, and the model reads it with main's as the default.
+            md.kda_route = self._kda_route(md)
 
     def _module_kinds(self, module) -> tuple:
         """Two row spaces: the MLA pool's rows, and the KDA state slots.
@@ -459,8 +501,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         """Whether a checkpoint inside a prefill forward is written in it.
 
         `chunk_kimi_delta_attn` returns only the final state, so K3's forward
-        re-runs each interior target's head instead (`_checkpoint_targets`);
-        GLM-5.3's linear attention writes none. Without it the scheduler cuts
+        re-runs each interior target's head instead (`_checkpoint_targets`),
+        or, on Kimi-K3.1's fp32 pool, cuts the recurrence at it
+        (`kda_ckpt_split`); GLM-5.3's linear attention writes none. Without it the scheduler cuts
         the prefill at every checkpoint, and a prompt pays a second step for
         its prompt-end anchor. Not under PP: the scratch slot is handed back two
         scheduler passes after its forward, which no midstep path has checked
@@ -487,8 +530,10 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         forward's tokens before the target.
 
         Interior SSM images use the head re-run's final state, converted by
-        the shared checkpoint writer to the pool dtype (`ATOM_GDN_SSM_DTYPE`).
-        End targets copy the settled runtime state. PAGE storage and restore
+        the shared checkpoint writer to the pool dtype (`ATOM_GDN_SSM_DTYPE`),
+        or, where the builder cuts the recurrence at them (Kimi-K3.1 on an fp32
+        pool, `kda_ckpt_split`), the runtime state the block ending there left,
+        copied as an end target. End targets copy the settled runtime state. PAGE storage and restore
         preserve those slot bytes exactly. Both pool dtypes are named in the
         layout id, so a build that changed either cannot read another's images.
         """
@@ -551,6 +596,13 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             self.ring_planner.plan_checkpoints(found)
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
+        split = None
+        if head_ranges and self._kda_leaves_main():
+            from atom.model_ops.kimi_k3.kda_ckpt_split import plan_checkpoint_split
+
+            split = plan_checkpoint_split(found, batch)
+            if split is not None:
+                rows.update(split.values)
         # One small metadata transfer; token-sized ranges are built on the device.
         packed = torch.tensor(
             [value for values in rows.values() for value in values],
@@ -561,7 +613,13 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         for name, values in rows.items():
             result[name] = packed[offset : offset + len(values)]
             offset += len(values)
-        if head_ranges:
+        if split is not None:
+            # The heads stay in the transfer; a split step does not read them.
+            result["kda_split"] = split.bind(
+                {name: result.pop(name) for name in split.values}
+            )
+        if head_ranges and split is None:
+            # The head re-run's token list, read on main's route only.
             result["kda_tokens"] = torch.cat(
                 [torch.arange(sum(batch.num_scheduled_tokens), device=self.device)]
                 + [
