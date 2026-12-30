@@ -3279,8 +3279,8 @@ class MoE(nn.Module):
             enable_comm_fused=True,
             mxfp4_fp8_activations=args.moe_fp8_activations,
             enable_eplb=enable_eplb,
+            swiglu_limit=args.swiglu_limit,
         )
-        self.experts.swiglu_limit = args.swiglu_limit
         self._fuse_shared_into_routed = self.experts.num_fused_shared_experts > 0
 
         if not self._fuse_shared_into_routed:
