@@ -62,6 +62,8 @@ def snapshot(sched) -> dict:
     for seq in running:
         running_ctx += len(getattr(seq, "block_table", ()) or ())
     pinned_fn = getattr(conn, "pinned_save_blocks", None)
+    stats_fn = getattr(conn, "get_statistics", None)
+    offload = stats_fn() if callable(stats_fn) else {}
     total = int(p.get("blocks_total", 0))
     free = int(p.get("blocks_free", 0))
     reusable = int(p.get("blocks_free_reusable", 0))
@@ -77,7 +79,7 @@ def snapshot(sched) -> dict:
         "save_pinned": int(pinned_fn()) if callable(pinned_fn) else -1,
         "cached_free": reusable,
         "vacant": free - reusable,
-        "save_inflight": len(getattr(conn, "_save_inflight", ()) or ()),
+        "save_inflight": int(offload.get("saves_pending", 0)),
         "budget_skips": int(getattr(conn, "f1_budget_skips", 0)),
         "held_dropped": int(getattr(conn, "f1_stale_dropped", 0)),
         "dec_blocked": int(getattr(sched, "f1_decode_blocked_steps", 0)),

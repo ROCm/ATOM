@@ -192,7 +192,7 @@ prompt's tokens, and the HBM prefix cache hashes with xxhash.
 | `load_pool_mib` | 1024 | HBM load staging per worker, MiB. |
 | `save_pool_mib` | 256 | HBM save staging per worker, MiB. |
 | `save_abandon_timeout_s` | 300 | Seconds before the engine reclaims the source blocks of a save that never reported. |
-| `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way); unprefixed, as for `mooncake_store`. `OFFLOAD_MAX_PENDING_SAVES` sets it too. |
+| `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most, unless `ATOM_STORE_UNCAPPED_SAVES`; a set cap counts saves, not requests); unprefixed, as for `mooncake_store`. `OFFLOAD_MAX_PENDING_SAVES` sets it too. |
 
 Keys that are neither the offload's nor the pool's, such as `max_pending_saves`, are other parts of ATOM's.
 

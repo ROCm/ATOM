@@ -5631,7 +5631,8 @@ class Scheduler:
         process-wide `OFFLOAD_MAX_PENDING_SAVES` setting and
         `OFFLOAD_COPY_WORKERS`, and the exact bound the KV leg's
         `_may_emit_save` enforces, unless the state tier raised its stores'
-        (`ATOM_STORE_WINDOW_STORES_PER_SLOT`). Falls back to the env reader for a connector
+        (`ATOM_STORE_WINDOW_STORES_PER_SLOT`) or took it off the KV leg's
+        (`ATOM_STORE_UNCAPPED_SAVES`). Falls back to the env reader for a connector
         (or test double) that never bounded its save queue (`max_pending_saves`
         is None, as on dense) and, under `kv_connector: multi`, reaches the
         bound through the state-tier sub -- `MultiConnectorScheduler` bounds

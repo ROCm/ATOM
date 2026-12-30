@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import itertools
 import random
+from types import SimpleNamespace
 
 import pytest
 import test_mooncake_store_offload as offload
@@ -33,6 +34,7 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
 from atom.kv_transfer.offload.mooncake_store.state_tier import (
     MooncakeStoreStateScheduler,
 )
+from atom.model_engine import f1_diag
 
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
@@ -479,6 +481,17 @@ def test_a_reused_ids_save_waits_for_the_earlier_requests(store_scheduler):
     _stored(scheduler, slow)
     [request] = scheduler.build_connector_meta().requests
     assert request.save_spec.skip_leading_tokens == 0
+
+
+def test_the_occupancy_line_counts_saves_not_requests(store_scheduler):
+    """`[KV-OCC]`'s `save_inflight` shows the backlog the switch lets grow."""
+    scheduler = store_scheduler(offload._config("kv_producer"))
+    for req_id, ends in ((109, (8, 16, 24)), (110, (24,))):
+        seq = offload._seq(req_id, 24, offset=100 * req_id)
+        scheduler.update_state_after_alloc(seq)
+        _save_each_batch(scheduler, seq, ends)
+    engine = SimpleNamespace(kv_connector=scheduler)
+    assert f1_diag.snapshot(engine)["save_inflight"] == 4
 
 
 def test_the_pin_budget_counts_every_save_in_flight(store_scheduler):

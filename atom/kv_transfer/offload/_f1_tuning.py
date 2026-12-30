@@ -21,8 +21,8 @@ SAVE_PIN_FRACTION = 0.20
 # A budget below this many blocks (16k tokens of 64) is meaningless: smaller
 # than one prefill chunk's save. It also keeps toy pools out of the rule.
 SAVE_PIN_MIN_BLOCKS = 256
-# Saves in flight at once (one per request at most). None: unbounded; the pin
-# budget alone limits them.
+# Saves in flight at once (one per request at most, unless
+# `ATOM_STORE_UNCAPPED_SAVES`). None: unbounded; the pin budget alone limits them.
 MAX_PENDING_SAVES = None
 # A finished request's unsaved tail that stayed over budget this long is
 # dropped (its blocks are most likely evicted by then anyway), so a backlog of
