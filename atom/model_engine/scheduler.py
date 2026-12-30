@@ -1085,6 +1085,21 @@ class ScheduledBatchOutput:
         return self._req_id_to_idx.get(req_id)
 
 
+def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
+    """Say that a request gave its KV back; the first 16, then every 100th.
+    No other log line names it."""
+    if total > 16 and total % 100:
+        return
+    logger.warning(
+        "Preempted request %s: the KV blocks of its %d tokens were given back "
+        "(preemption %d, %d waiting)",
+        seq.id,
+        seq.num_tokens,
+        total,
+        num_waiting,
+    )
+
+
 class Scheduler:
     """Manages the lifecycle of inference requests through prefill and decode.
 
@@ -4010,12 +4025,11 @@ class Scheduler:
                 self._inflight_prefix_wait.pop(seq.id, None)
                 continue
 
-            # Refresh, not a duplicate of the set above: that one is guarded
-            # on the field being empty, so a seq re-admitted after `preempt()`
-            # would keep its previous admission's hit. Unconditional here, where
-            # the request is certain to prefill locally. The only path reaching
-            # this with an inherited PD hit is a *failed* remote recv, and there
-            # the local hit is the truthful number.
+            # Refresh, not a duplicate of the set above: that one keeps a hit
+            # the producer reported. Unconditional here, where the request is
+            # certain to prefill locally. What reaches this with an inherited
+            # P/D hit is a decode's request re-admitted after `preempt()`: it
+            # recomputes here, so the local hit is the truthful number.
             seq.prefix_cache_hit_tokens = seq.num_cached_tokens
             self._resume_prefill(
                 seq,
@@ -5483,9 +5497,12 @@ class Scheduler:
         # under DCP, and is what EngineStats uses, so the user-visible number
         # and the internal hit rate cannot disagree.
         #
-        # Guard: PD decode consumer inherits hit from prefill node;
-        # don't clobber with the local hit (always 0 on consumer).
-        if not seq.prefix_cache_hit_tokens:
+        # Guard: a P/D decode reports the hit its producer sent, 0 included, not
+        # its own, which only saved a transfer.
+        if (
+            not seq.kv_transfer_params
+            or "prefix_cache_hit_tokens" not in seq.kv_transfer_params
+        ):
             # The gated HBM hit, not the chunk floor `allocate` may have
             # lowered `num_cached_tokens` to. `[floor, hbm)` is refilled
             # from CPU but was already resident; recording the floor makes
@@ -6324,6 +6341,7 @@ class Scheduler:
             # A ready request preempted before its first batch has discarded
             # its received KV; its subsequent replay is no longer a PD load.
             self.pd_admission.release(seq)
+        _log_preemption(seq, self.total_preemptions, self.get_request_counts()[1])
         return True
 
     def _settle_prefill_chunks(
@@ -8228,7 +8246,6 @@ class DecodeScheduler(Scheduler):
                         seq, self.mtp_k + 1, self.draft_lookahead
                     )
                 ):
-                    logger.warning("Cannot allocate")
                     if self.running:
                         self.preempt(self.running.pop())
                     else:

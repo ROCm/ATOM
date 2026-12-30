@@ -861,8 +861,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # Pack-ahead (write direction): with pinned slots a window is packed
         # by one kernel that writes them over PCIe, enqueued without a wait; the
         # put of an earlier window overlaps it, and the save waits for a pack only
-        # when `_SAVE_PACK_AHEAD` are in flight. Without the sender (it overlaps
-        # puts its own way).
+        # when `_SAVE_PACK_AHEAD` are in flight, or when it needs their slots.
+        # Without the sender (it overlaps puts its own way).
         ahead = sender is None and self._host_unpack
         pending: deque = deque()
 
@@ -906,9 +906,21 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     held_chunks += len(segment)
                     continue
                 try:
-                    slots = pool.acquire("save", len(segment))
+                    # Only this thread frees the windows it has packed. It puts
+                    # the oldest rather than wait for slots while it holds any,
+                    # so save threads never wait for each other in a circle.
+                    while (
+                        slots := pool.acquire(
+                            "save", len(segment), blocking=not pending
+                        )
+                    ) is None:
+                        drain_to(len(pending) - 1)
+                        if failure is not None:
+                            break
                 except SlotPoolExhausted as exc:
                     failure, detail = "pool_exhausted", str(exc)
+                    break
+                if slots is None:  # that put failed
                     break
                 # Checked after the wait for slots, right before the GPU read.
                 if deadline is not None and time.monotonic() >= deadline:
