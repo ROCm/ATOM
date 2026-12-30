@@ -15,9 +15,11 @@ import contextlib
 import torch
 
 from atom.model_ops.attentions.token_layout.gather import gather_rows
+from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import ReqGraph
 
 from .bounded_replay import (
+    decoder_runs,
     decoder_stages,
     release_outer,
     rows_of,
@@ -48,6 +50,15 @@ class DecoderGraph:
         specs = model.decoder_specs
         read = {s.topk_owner for s in specs} | {s.candidate_source for s in specs}
         self.records = not (read - {None} - {s.layer_id for s in specs})
+
+    @staticmethod
+    def expert_load_rows(num_tokens: int) -> tuple[int, int, bool]:
+        """Tail rows, final queries and whether the whole group skipped decode."""
+        forward = get_forward_context()
+        plan = forward.attn_metadata.step.replay
+        if plan is None:
+            return num_tokens, num_tokens, False
+        return plan.filled, len(plan.tail.requests), not decoder_runs(forward)
 
     def run(self, forward, plan, normed, seam):
         """Layer 39's output rows, one per tail request (`ReplayPlan.last`),

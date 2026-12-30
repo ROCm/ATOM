@@ -942,6 +942,16 @@ class tokenIDProcessor:
         return ret
 
 
+def _stop_ep_load(runner):
+    # Exit can also run before the model and profiler hooks were installed.
+    dump = getattr(runner, "ep_load_dump", None)
+    if dump is not None:
+        try:
+            dump.close()
+        except Exception:
+            logger.exception("Failed to close EP load dump; output may be incomplete")
+
+
 def _profile_runner_stage(method):
     """Annotate runner stages only while its torch profiler is active."""
     name = method.__name__
@@ -1300,13 +1310,16 @@ class ModelRunner:
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
+        mono_decode_installed = False
         if installer is not None:
-            self.model = resolve_obj_by_qualname(installer)(
+            decode_model = resolve_obj_by_qualname(installer)(
                 self.model,
                 config,
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
+            mono_decode_installed = decode_model is not self.model
+            self.model = decode_model
         self._bind_step_override()
         self._bind_verify_head()
         self._init_dp_argmax_head()
@@ -1331,7 +1344,7 @@ class ModelRunner:
             # Before warmup's memory profile, so the KV budget counts them.
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
-        initialize_eplb_runtime(self)
+        self._init_expert_load(mono_decode_installed)
         if config.enable_dwdp:
             from atom.model_ops.fused_moe.dwdp import init_dwdp_runtime
 
@@ -1375,6 +1388,14 @@ class ModelRunner:
                     else "default"
                 ),
             )
+
+    def _init_expert_load(self, mono_decode_installed: bool) -> None:
+        """Bind the target's placement before attaching any profiler consumer."""
+        manager = initialize_eplb_runtime(self)
+        if self.config.torch_profiler_dir is not None:
+            from atom.model_ops.ep_load import attach_ep_load
+
+            attach_ep_load(self, manager, mono_decode_installed=mono_decode_installed)
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -1640,6 +1661,7 @@ class ModelRunner:
         if not self.still_running:
             return
         self.still_running = False
+        _stop_ep_load(self)
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
@@ -1773,6 +1795,9 @@ class ModelRunner:
                 on_trace_ready=_on_trace_ready,
             )
             self.profiler.__enter__()
+            dump = getattr(self, "ep_load_dump", None)
+            if dump is not None:
+                dump.start(self.profiler_dir)
             logger.info(
                 "Rank %d: profiler started "
                 "(record_shapes=%s, with_stack=%s, profile_memory=%s, dir=%s)",
@@ -1794,6 +1819,7 @@ class ModelRunner:
             return {"trace_dir": self.profiler_dir, "elapsed": 0.0}
         t0 = time.monotonic()
         logger.info("Rank %d: stopping profiler...", self.rank)
+        _stop_ep_load(self)
         try:
             self.profiler.__exit__(None, None, None)
         except Exception:

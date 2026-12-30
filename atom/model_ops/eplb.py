@@ -1424,7 +1424,8 @@ class ExpertLoadMonitor:
         self._expert_load_window: torch.Tensor | None = None
         self._logged_first_record: bool = False
         self._logged_logical_without_metadata: bool = False
-        # The route kernels read the device flag at runtime, including on replay.
+        # Host state gates EPLB alone. The shared device flag also lets a
+        # profiler window read a pass after the placement has frozen.
         self._recording: bool = True
         self._record_on: torch.Tensor | None = None
         self._load_group: Any | None = None
@@ -4051,7 +4052,7 @@ def _route_tables(
     # Record buffer (== the placement window's _cur_pass_count[layer_id]);
     # None disables it. The placement is fixed for the server's lifetime, so
     # RECORD is a compile-time constexpr -> cudagraph capture fixes it, no
-    # per-step host branch; the device flag `record_on` gates the record.
+    # per-step host branch; the device flag `record_on` tracks both consumers.
     monitor = placement.monitor
     load = _record_buffer(placement, layer_id)
     record_on = monitor.record_flag() if load is not None else None
