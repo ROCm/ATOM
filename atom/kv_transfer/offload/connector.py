@@ -353,8 +353,8 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         return callback(seq, chunk) if callback is not None else chunk
 
     def cap_resumed_prefill_chunk(self, seq, start, chunk):
-        callback = getattr(self._impl, "cap_resumed_prefill_chunk", None)
-        return callback(seq, start, chunk) if callback is not None else chunk
+        # Plain forward: every _impl inherits it from OffloadSchedulerMixin.
+        return self._impl.cap_resumed_prefill_chunk(seq, start, chunk)
 
     def should_park_partial_prefill_for_load(self, seq) -> bool:
         callback = getattr(self._impl, "should_park_partial_prefill_for_load", None)

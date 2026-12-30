@@ -671,8 +671,6 @@ class OffloadSchedulerMixin(ABC):
     # The smallest tier hit worth loading; a scheduler sets its configuration's
     # value (`offcfg.min_load_tokens`) in `__init__`.
     _min_load_tokens: int = offcfg.DEFAULT_MIN_LOAD_TOKENS
-    # OFFLOAD_KEEP_UNALIGNED_HIT, read once in `_init_offload_statistics`.
-    _keep_unaligned_hit = False
     _tier_memo_steps = 32
     _tier_retry_steps = 32
     total_lookups_skipped_by_memo = 0
@@ -721,7 +719,6 @@ class OffloadSchedulerMixin(ABC):
         # tier hit instead of a fresh external-tier lookup.
         self.total_lookups_skipped_by_memo = 0
         self._init_tier_hit_memo()
-        self._keep_unaligned_hit = envs.OFFLOAD_KEEP_UNALIGNED_HIT
         # Early block-release observability. Populated by layouts that support
         # exact source-block leases; unsupported layouts leave these at 0.
         self.total_early_released_blocks = 0  # freed at request-finish, not save-gated
@@ -1157,22 +1154,44 @@ class OffloadSchedulerMixin(ABC):
         """
         return max(int(hbm), int(lmc))
 
+    def _handoff_chunk_limit(self, seq, start: int) -> int | None:
+        """Tokens a hand-off prefill chunk from `start` may run before its
+        boundary; None when no hand-off is armed or the prefill reached it.
+
+        Every chunk of a hand-off prefill stops at the boundary: one that
+        crossed it would leave the HBM prefix inside a tier chunk again. Asked
+        against `num_cached_tokens`, not `start`, so a replay start below the
+        cached prefix still gets a chunk that reaches past it.
+        """
+        if str(seq.id) not in self._handoff_loads:
+            return None
+        boundary = int(seq.offload_handoff_boundary_tokens)
+        if boundary <= int(seq.num_cached_tokens):
+            return None
+        return boundary - int(start)
+
+    def _handoff_or_skip(self, seq, load_spec, reason, hbm, lmc, need, chunk) -> bool:
+        """A refused load: an unaligned HBM prefix hands off at its next
+        boundary (True); any other refusal, or a remainder too small to load,
+        drops the tier hit (False)."""
+        if reason == "unaligned_hbm_prefill" and self._maybe_start_unaligned_handoff(
+            seq, load_spec, hbm, lmc, chunk
+        ):
+            return True
+        self._mark_load_skip(seq, reason, hbm, lmc, need, chunk)
+        self._clear_pending_load(str(seq.id))
+        return False
+
     def cap_resumed_prefill_chunk(self, seq, start: int, chunk: int) -> int:
-        """A resumed prefill chunk from `start`, cut at its unaligned hand-off's
-        boundary (OFFLOAD_KEEP_UNALIGNED_HIT); unchanged for any other request.
+        """A resumed prefill chunk from `start`, cut at its hand-off boundary.
 
         Admission cuts the hand-off's first chunk there, but a step with less
-        prefill budget left than the gap to the boundary admits a shorter one,
-        and the next chunk would cross it: the HBM prefix then ends inside a
-        chunk again and the whole tier hit is dropped. Reads state only, so the
-        scheduler's preview and its execution get the same cut.
+        prefill budget left than the gap admits a shorter one, and the next
+        chunk must stop there too. Reads state only, so the scheduler's preview
+        and its execution get the same cut.
         """
-        if not self._keep_unaligned_hit or str(seq.id) not in self._handoff_loads:
-            return chunk
-        boundary = getattr(seq, "offload_handoff_boundary_tokens", None)
-        if boundary is None or boundary <= seq.num_cached_tokens:
-            return chunk
-        return min(chunk, int(boundary) - start)
+        limit = self._handoff_chunk_limit(seq, start)
+        return chunk if limit is None else min(chunk, limit)
 
     def should_park_partial_prefill_for_load(self, seq) -> bool:
         if not self._do_load:
@@ -1193,17 +1212,10 @@ class OffloadSchedulerMixin(ABC):
             seq, load_spec
         )
         if not should_load:
-            if (
-                reason == "unaligned_hbm_prefill"
-                and self._keep_unaligned_hit
-                and self._maybe_start_unaligned_handoff(seq, load_spec, hbm, lmc, chunk)
-            ):
-                # The prefill ran past its boundary: hand off at the next one
-                # rather than recompute the whole hit.
+            # A prefill that ran past its boundary (restore slots full) hands
+            # off at the next one rather than recompute the whole hit.
+            if self._handoff_or_skip(seq, load_spec, reason, hbm, lmc, need, chunk):
                 self._perf_bump("handoff_restarted")
-                return False
-            self._mark_load_skip(seq, reason, hbm, lmc, need, chunk)
-            self._clear_pending_load(sid)
             return False
 
         load_spec.can_load = True
@@ -1317,13 +1329,7 @@ class OffloadSchedulerMixin(ABC):
             seq, load_spec
         )
         if not should_load:
-            if (
-                reason == "unaligned_hbm_prefill"
-                and self._maybe_start_unaligned_handoff(seq, load_spec, hbm, lmc, chunk)
-            ):
-                return False
-            self._mark_load_skip(seq, reason, hbm, lmc, need, chunk)
-            self._clear_pending_load(sid)
+            self._handoff_or_skip(seq, load_spec, reason, hbm, lmc, need, chunk)
             return False
         seq.offload_loaded_tokens = self._claim_after_load(seq, hbm, lmc)
         return True

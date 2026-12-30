@@ -1398,15 +1398,21 @@ flowchart TB
     A["hbm not chunk-aligned<br/>boundary = ceil(hbm / chunk) · chunk"] --> B{"lmc − boundary<br/>≥ MIN_LOAD_TOKENS?"}
     B -- no --> R["recompute the whole gap<br/>(handoff not worth it)"]
     B -- yes --> C["mark handoff · set boundary"]
-    C --> D["adjust_prefill_chunk_after_alloc<br/>cap this prefill chunk to stop AT the boundary"]
+    C --> D["adjust_prefill_chunk_after_alloc (first chunk)<br/>cap_resumed_prefill_chunk (resumed chunks)<br/>every chunk stops AT the boundary"]
     D --> E["prefill [hbm, boundary)<br/>HBM now chunk-aligned"]
     E --> F["should_park_partial_prefill_for_load<br/>re-decide load from the boundary"]
     F --> G["park + load [boundary, lmc)<br/>from CPU/NVMe"]
+    F -- "ran past it (restore slots full)" --> A
 ```
 
 So the handoff splits the request: a tiny recomputed segment to reach alignment
 (≤ one chunk), followed by a large reload — only taken when the post-boundary
 remainder still clears `OFFLOAD_MIN_LOAD_TOKENS`, otherwise plain recompute wins.
+The hand-off prefill may take several chunks (a step with less prefill budget
+left than the gap admits a shorter one); every one of them stops at the
+boundary. One that still runs past it (a native-state tier keeps prefilling
+while its restore slots are full) hands off again at the next boundary
+(`handoff_restarted`), under the same `OFFLOAD_MIN_LOAD_TOKENS` rule.
 
 ### Save alignment
 

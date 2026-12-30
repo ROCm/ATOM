@@ -192,17 +192,11 @@ def test_state_touches_round_trip_through_the_scheduler_shells(
     assert not idx.could_serve(7), "the verdict came back"
 
 
-@pytest.mark.parametrize("keep", [False, True])
-def test_the_keep_unaligned_hit_switch_cuts_a_resumed_handoff_chunk_through_the_shell(
-    monkeypatch, keep
+def test_a_resumed_handoff_chunk_is_cut_at_its_boundary_through_the_shell(
+    monkeypatch,
 ):
-    """OFFLOAD_KEEP_UNALIGNED_HIT, read from the environment by the real shell:
-    a hand-off armed at an HBM prefix of 6 (boundary 8) resumed at 7 is cut at
-    the boundary with the switch on and left alone with it off."""
-    if keep:
-        monkeypatch.setenv("OFFLOAD_KEEP_UNALIGNED_HIT", "1")
-    else:
-        monkeypatch.delenv("OFFLOAD_KEEP_UNALIGNED_HIT", raising=False)
+    """Through the real shell: a hand-off armed at an HBM prefix of 6
+    (boundary 8) resumed at 7 is cut at the boundary."""
     monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "8")
     monkeypatch.setattr(
         offcfg,
@@ -228,4 +222,4 @@ def test_the_keep_unaligned_hit_switch_cuts_a_resumed_handoff_chunk_through_the_
     assert shell.should_park_for_load_after_alloc(seq) is False
     assert seq.offload_handoff_boundary_tokens == 8
     seq.num_cached_tokens = 7
-    assert shell.cap_resumed_prefill_chunk(seq, 7, 8) == (1 if keep else 8)
+    assert shell.cap_resumed_prefill_chunk(seq, 7, 8) == 1

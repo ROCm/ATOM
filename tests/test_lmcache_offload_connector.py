@@ -4648,11 +4648,10 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     assert lookup.cleared == []
 
 
-def _overshot_handoff(keep: bool, min_load: int = 4):
+def _overshot_handoff(min_load: int = 4):
     """A hand-off armed at an HBM prefix of 6 (boundary 8, tier hit 24, chunk
     4) whose prefill then ran to an unaligned 10."""
     sched = _scheduler()
-    sched._keep_unaligned_hit = keep
     sched.chunk_size = 4
     sched._min_load_tokens = min_load
     sched._lookup_client = _LookupClient(hit=24)
@@ -4670,24 +4669,21 @@ def _overshot_handoff(keep: bool, min_load: int = 4):
     assert seq.offload_handoff_boundary_tokens == 8
     sched.build_connector_meta()
     seq.num_cached_tokens = 7
-    # Resumed at 7: cut at the boundary 8 only with the switch on.
-    assert sched.cap_resumed_prefill_chunk(seq, 7, 8) == (1 if keep else 8)
+    # Resumed at 7: cut at the boundary 8.
+    assert sched.cap_resumed_prefill_chunk(seq, 7, 8) == 1
+    # A replay start below the cached prefix still runs up to the boundary.
+    assert sched.cap_resumed_prefill_chunk(seq, 5, 8) == 3
     seq.num_cached_tokens = 10
     return sched, seq
 
 
-@pytest.mark.parametrize("keep", [False, True])
-def test_a_prefill_past_its_handoff_boundary_hands_off_again(keep):
-    """OFFLOAD_KEEP_UNALIGNED_HIT: a hand-off prefill that ran past its boundary
-    (to an unaligned 10) hands off at the next one, 12, then loads; off, the
-    whole tier hit is dropped."""
-    sched, seq = _overshot_handoff(keep)
+def test_a_prefill_past_its_handoff_boundary_hands_off_again():
+    """A hand-off prefill that ran past its boundary (to an unaligned 10)
+    hands off at the next one, 12, then loads, instead of dropping the whole
+    tier hit."""
+    sched, seq = _overshot_handoff()
     assert sched.should_park_partial_prefill_for_load(seq) is False
-    if not keep:
-        assert str(seq.id) not in sched._handoff_loads
-        assert str(seq.id) not in sched._load_specs
-        assert sched._perf_counters["skip_tokens_unaligned_hbm_prefill"] == 14
-        return
+    assert sched._perf_counters["handoff_restarted"] == 1
     assert str(seq.id) in sched._handoff_loads
     assert seq.offload_handoff_boundary_tokens == 12
     assert sched.cap_resumed_prefill_chunk(seq, 10, 8) == 2
@@ -4710,13 +4706,45 @@ def test_a_prefill_past_its_handoff_boundary_hands_off_again(keep):
 def test_a_prefill_past_its_handoff_boundary_drops_a_hit_below_min_load():
     """The restart needs a loadable remainder: past the next boundary 12 only
     12 tokens of the 24-token hit are left, one below the minimum load of 13,
-    so the hit is dropped as without the switch."""
-    sched, seq = _overshot_handoff(True, min_load=13)
+    so the hit is dropped."""
+    sched, seq = _overshot_handoff(min_load=13)
     assert sched.should_park_partial_prefill_for_load(seq) is False
     assert str(seq.id) not in sched._handoff_loads
     assert str(seq.id) not in sched._load_specs
     assert sched._perf_counters["skip_tokens_unaligned_hbm_prefill"] == 14
     assert "handoff_restarted" not in sched._perf_counters
+
+
+def test_a_refusal_for_another_reason_arms_no_handoff_at_an_unaligned_prefix():
+    """Only an `unaligned_hbm_prefill` refusal hands off: another one at an
+    unaligned prefix (a native-state replay, say) drops the hit, arming
+    nothing."""
+    sched = _scheduler()
+    sched.chunk_size = 4
+    sched._min_load_tokens = 4
+    sched._lookup_client = _LookupClient(hit=24)
+    seq = SimpleNamespace(
+        id=660,
+        num_prompt_tokens=28,
+        token_ids=list(range(28)),
+        num_cached_tokens=0,
+        block_table=list(range(1, 8)),
+    )
+    sched.get_num_new_matched_tokens(seq)
+    seq.num_cached_tokens = 6
+    sched.update_state_after_alloc(seq)
+    sched._decide_load_after_alloc = lambda seq, ls: (
+        False,
+        "replay_unaligned_hbm",
+        6,
+        24,
+        18,
+        4,
+    )
+    assert sched.should_park_for_load_after_alloc(seq) is False
+    assert str(seq.id) not in sched._handoff_loads
+    assert str(seq.id) not in sched._load_specs
+    assert not hasattr(seq, "offload_handoff_boundary_tokens")
 
 
 def test_unaligned_handoff_skips_if_boundary_remainder_is_too_small():
@@ -7000,9 +7028,8 @@ def test_the_shells_no_impl_fallbacks_match_what_the_caller_unpacks():
     Drive the shell with an `_impl` that defines nothing, and hold each
     remaining fallback against the contract its caller relies on. The set is
     exactly the tier/policy methods that are OPTIONAL on an impl: the state face
-    (`take_state_reports`, `enqueue_state_*`), `chunk_size`, and the prefill
-    hints (`should_park_partial_prefill_for_load`,
-    `adjust_prefill_chunk_after_alloc`, `cap_resumed_prefill_chunk`). The save/load lifecycle is no longer here -- it is declared abstract
+    (`take_state_reports`, `enqueue_state_*`), `chunk_size`, and the two prefill
+    hints. The save/load lifecycle is no longer here -- it is declared abstract
     on `OffloadSchedulerMixin`, so those forwards are unconditional and every
     real impl defines them (proven by the two sibling sweeps); a no-`_impl`
     stub is not a valid impl for them.
@@ -7022,7 +7049,6 @@ def test_the_shells_no_impl_fallbacks_match_what_the_caller_unpacks():
     assert shell.should_park_partial_prefill_for_load(None) is False
     # Unchanged, so a connector with no opinion does not shrink the chunk.
     assert shell.adjust_prefill_chunk_after_alloc(None, 7) == 7
-    assert shell.cap_resumed_prefill_chunk(None, 0, 7) == 7
 
 
 def test_every_unconditional_shell_forward_exists_on_every_impl():
