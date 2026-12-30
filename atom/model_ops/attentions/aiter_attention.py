@@ -476,7 +476,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             if self._has_sparse_attention
             else {}
         )
-        # bf16 / FP8 index caches only: an FP4 record scores into its own workspace
+        # bf16 / FP8 index caches only: an FP4 record scores into its own workspace.
+        # A pipeline stage can hold dense layers only.
         self._prefill_score_workspace = (
             allocate_prefill_scores(
                 self.model_runner.config,
@@ -485,6 +486,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
             )
             if self._has_sparse_attention
+            and any(map(_is_indexed_sparse_attention, model_runner.model.modules()))
             else None
         )
         self._pa_decode_bf16_asm_enabled = (

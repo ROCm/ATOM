@@ -54,7 +54,7 @@ def test_an_fp4_record_scores_into_its_own_workspace():
     )
 
 
-def _builder(mod, monkeypatch, index_cache_dtype, **overrides):
+def _builder(mod, monkeypatch, index_cache_dtype, sparse_layer=True, **overrides):
     """A MiniMax-M3 deployment's metadata builder, from its own constructor."""
     config = SimpleNamespace(
         hf_config=SimpleNamespace(
@@ -75,8 +75,12 @@ def _builder(mod, monkeypatch, index_cache_dtype, **overrides):
         disagg_is_decode=False,
     )
     vars(config).update(overrides)
+    model = torch.nn.Module()
+    model.layer = torch.nn.Module()
+    model.layer.impl = SimpleNamespace(is_indexed_sparse_attention=sparse_layer)
     runner = SimpleNamespace(
         config=config,
+        model=model,
         device="cpu",
         block_size=128,
         max_bs=4,
@@ -135,6 +139,12 @@ def test_a_rapidserve_decode_process_allocates_no_workspace(load, monkeypatch):
     """It builds the same builder on the GPU it shares with the prefill process."""
     mod = load("atom.model_ops.attentions.aiter_attention")
     builder = _builder(mod, monkeypatch, "fp8", disagg_is_decode=True)
+    assert builder._prefill_score_workspace is None
+
+
+def test_a_stage_without_a_sparse_layer_allocates_no_workspace(load, monkeypatch):
+    mod = load("atom.model_ops.attentions.aiter_attention")
+    builder = _builder(mod, monkeypatch, "fp8", sparse_layer=False)
     assert builder._prefill_score_workspace is None
 
 
