@@ -814,6 +814,10 @@ class GDNStateMixin(PoolRowsMixin):
             + self.state_transfer_slots(),
         )
 
+    def replay_cursor(self) -> torch.Tensor | None:
+        """The runner's ReplaySSM cursor, `[num_slots]` int32; None without it."""
+        return self.model_runner.replayssm_write_pos if self.replayssm else None
+
     def _checkpoint_interval(self) -> int:
         cfg = self.model_runner.config
         return snapped_checkpoint_interval(
