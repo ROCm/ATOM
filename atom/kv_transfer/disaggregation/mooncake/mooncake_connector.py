@@ -3709,12 +3709,22 @@ class MooncakeConnector(KVConnectorBase):
         answer it."""
         transfer_id = self._own_transfer_id(request_data.get("transfer_id"))
         if transfer_id is None:
-            self._notify_transfer_result(
-                request_data, success=False, started_writes=False
-            )
+            self._tell_refused(request_data)
             return
         request_data["transfer_id"] = transfer_id
         self._execute_transfer(request_data)
+
+    def _tell_refused(self, request_data: dict) -> None:
+        """Tell decode that nothing was or will be written for its request."""
+        try:
+            self._notify_transfer_result(
+                request_data, success=False, started_writes=False
+            )
+        except Exception:
+            logger.exception(
+                "[PRODUCER] telling decode that write request %s was refused failed",
+                request_data.get("request_id"),
+            )
 
     def _execute_transfer(self, request_data: dict) -> None:
         """Serve one write request, unless its source was retired.
@@ -3732,16 +3742,7 @@ class MooncakeConnector(KVConnectorBase):
                 request_data.get("request_id"),
                 transfer_id,
             )
-            try:
-                self._notify_transfer_result(
-                    request_data, success=False, started_writes=False
-                )
-            except Exception:
-                logger.exception(
-                    "[PRODUCER] telling decode that write request %s was "
-                    "refused failed",
-                    request_data.get("request_id"),
-                )
+            self._tell_refused(request_data)
             return
         try:
             self._serve_transfer(request_data, transfer_id)
