@@ -7081,12 +7081,11 @@ class Scheduler:
                 stream_finished = True
 
         if stream_output_queue is not None and stream_outputs:
-            # Looked up on the type: a test's Mock sink answers any attribute.
-            put_step = getattr(type(stream_output_queue), "put_step", None)
+            put_step = getattr(stream_output_queue, "put_step", None)
             if put_step is None:
                 stream_output_queue.put_nowait(stream_outputs)
             else:
-                put_step(stream_output_queue, stream_outputs, stream_finished)
+                put_step(stream_outputs, stream_finished)
 
         if need_placeholder:
             # placeholder for the each decode step

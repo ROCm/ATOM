@@ -76,7 +76,7 @@ class TestMTPMaxTokens:
                 ),
             ),
         )
-        stream_queue = mock.Mock()
+        stream_queue = mock.Mock(spec=["put_nowait"])
         finished = self._accept_all(sched, seq, [10, 11, 12, 13], stream_queue)
 
         assert len(finished) == 1
@@ -119,7 +119,7 @@ class TestMTPMaxTokens:
             # first decode result.
             seq.append_token(injected_t0)
         seq._injected_t0 = injected_t0
-        stream_queue = mock.Mock()
+        stream_queue = mock.Mock(spec=["put_nowait"])
         finished = self._accept_all(sched, seq, [10, 11, 12, 13], stream_queue)
 
         assert len(finished) == 1
@@ -143,7 +143,7 @@ class TestMTPMaxTokens:
                 sampling_params=SamplingParams(max_tokens=3, ignore_eos=False),
             ),
         )
-        stream_queue = mock.Mock()
+        stream_queue = mock.Mock(spec=["put_nowait"])
         finished = self._accept_all(
             sched, seq, [10, sched.eos_token_id, 12, 13], stream_queue
         )
@@ -162,7 +162,7 @@ class TestMTPMaxTokens:
                 sampling_params=SamplingParams(max_tokens=2, ignore_eos=False),
             ),
         )
-        stream_queue = mock.Mock()
+        stream_queue = mock.Mock(spec=["put_nowait"])
         finished = self._accept_all(
             sched, seq, [10, 11, sched.eos_token_id, 13], stream_queue
         )
@@ -254,7 +254,7 @@ class TestUndeferredSpecPlaceholders:
         # 1 token from prefill + 4 accepted against max_tokens=3.
         sched = self._scheduler()
         seq = self._prefilled(sched, seq_factory, max_tokens=3)
-        stream_queue = mock.Mock()
+        stream_queue = mock.Mock(spec=["put_nowait"])
         finished = self._step(
             sched, seq, [10, 11, 12, 13], num_rejected=0, stream_queue=stream_queue
         )
@@ -311,7 +311,7 @@ def test_bad_logprobs_do_not_terminate_sibling_requests(seq_factory, injected):
     sched.schedule()
     if injected:
         bad._injected_t0 = 99
-    queue = mock.Mock()
+    queue = mock.Mock(spec=["put_nowait"])
     finished = sched.postprocess(
         list(sched.running),
         ScheduledBatchOutput(
