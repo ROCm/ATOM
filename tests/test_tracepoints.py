@@ -331,7 +331,7 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
     assert sender._transfer_key({"request_id": params["transfer_id"]}) == transfer_key
 
 
-@pytest.mark.parametrize("outcome", ["ok", "failed", "refused"])
+@pytest.mark.parametrize("outcome", ["ok", "failed", "refused", "malformed"])
 def test_pd_send_notes_exec_then_done(outcome):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
     c.local_ip, c.base_handshake_port = "10.0.0.1", 7000
@@ -358,6 +358,8 @@ def test_pd_send_notes_exec_then_done(outcome):
     ok = outcome == "ok"
     if ok:  # without the head's source pages a PP stage fails the send
         request["src_block_ids"] = [1, 2]
+    if outcome == "malformed":
+        del request["dst_block_ids"]
     notes = []
     mc.tracepoints.arm(lambda kind, a, b: notes.append((kind, a, b)))
     try:
@@ -365,7 +367,11 @@ def test_pd_send_notes_exec_then_done(outcome):
     finally:
         mc.tracepoints.disarm()
     key = tp.key("10.0.0.1", 7000, 11)
-    assert notes == [(tp.PD_EXEC, key, 3 << 32 | 2), (tp.PD_DONE, key, 3 << 32 | ok)]
+    pages = len(request.get("dst_block_ids", ()))
+    assert notes == [
+        (tp.PD_EXEC, key, 3 << 32 | pages),
+        (tp.PD_DONE, key, 3 << 32 | ok),
+    ]
 
 
 def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
@@ -387,6 +393,7 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
     messages = [  # two consumer TP ranks write transfer 11
         {**request, "transfer_id": 11, "dst_block_ids": [5, 6]},
         {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 1},
+        {**request, "transfer_id": 13},  # malformed: refused where it is served
         {**request, "transfer_id": 12, "dst_block_ids": [7], "chunked_transfer": True},
     ]
 
@@ -408,6 +415,7 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
     assert notes == [
         (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 11), 2),
         (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 11), 1 << 32 | 2),
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 13), 0),
         (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 12), 1),  # chunked: noted on arrival
     ]
 

@@ -3568,7 +3568,7 @@ class MooncakeConnector(KVConnectorBase):
                             self._write_note(
                                 tracepoints.PD_SUBMIT,
                                 request_data,
-                                len(request_data["dst_block_ids"]),
+                                len(request_data.get("dst_block_ids", ())),
                             )
                         if not request_data.get("chunked_transfer"):
                             request_data["_deadline"] = (
@@ -3714,7 +3714,7 @@ class MooncakeConnector(KVConnectorBase):
             self._write_note(
                 tracepoints.PD_EXEC,
                 request_data,
-                len(request_data["dst_block_ids"]),
+                len(request_data.get("dst_block_ids", ())),
             )
         transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
         if not self._begin_send(transfer_id):
