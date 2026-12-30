@@ -342,7 +342,7 @@ def test_the_lookup_window_passes_the_requests_waiting_for_a_lane(monkeypatch):
     tier.held.clear()  # a free lane: they are asked for again
     asked.clear()
     sched._prefetch_waiting_lookups()
-    assert asked == [loading, *set_aside[:2]]
+    assert asked == set_aside
 
 
 # -- the chunked tiers -------------------------------------------------------------
