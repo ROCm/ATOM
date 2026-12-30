@@ -23,18 +23,38 @@ def simulator_fingerprint(root):
     )
 
 
+def _search_index(search):
+    # AutomationBench 1.5.0.1 ranks endpoints using the cached lines unless
+    # a schema is newer. Reconstruct a cold index without writing during
+    # planning, so a normal cache fill doesn't invalidate the next resume.
+    index = search.INDEX_FILE
+    if index.is_file():
+        modified = index.stat().st_mtime
+        if all(
+            p.stat().st_mtime <= modified for p in search.SCHEMAS_DIR.glob("*.jsonc")
+        ):
+            return index.read_text().splitlines()
+    return [
+        search._build_index_line(name, endpoint)
+        for name, schema in sorted(search._load_schemas().items())
+        for endpoint in schema["endpoints"]
+    ]
+
+
 def cases(turns):
     import automationbench
     from automationbench.domains import PUBLIC_DOMAINS, get_combined_dataset
     from automationbench.rubric import create_rubric
     from automationbench.runner import AutomationBenchEnv
+    from automationbench.tools.api import search
 
     dataset = get_combined_dataset(PUBLIC_DOMAINS)
     env = AutomationBenchEnv(
         dataset=dataset, rubric=create_rubric(), toolset="api", max_turns=turns
     )
 
-    simulator = simulator_fingerprint(Path(automationbench.__file__).parent)
+    source = simulator_fingerprint(Path(automationbench.__file__).parent)
+    simulator = digest([source, _search_index(search)])
     for row in dataset:
         info = row["info"]
         if isinstance(info, str):

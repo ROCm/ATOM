@@ -119,8 +119,9 @@ run_pair "$RUNS/tools-smoke" automation --limit 3 --smoke
 run_pair "$RUNS/tools" automation --repeats 5 --temperature 0.7 --workers 4
 ```
 
-Resume and comparison check the AutomationBench Python sources and JSONC
-API schemas alongside the selected tasks and the verifiers version.
+Resume and comparison check the AutomationBench Python sources, JSONC API
+schemas and effective API search index alongside the selected tasks and the
+verifiers version. Generating the normal search cache leaves the plan unchanged.
 For reproducibility the adapter was checked with AutomationBench 1.5.0.1
 and verifiers 0.2.1. Repeats use consecutive seeds starting at `--seed`.
 The server controls whether it honors them.

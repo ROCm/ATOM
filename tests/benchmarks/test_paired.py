@@ -7,6 +7,7 @@ import asyncio
 import gc
 import http.client
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -892,6 +893,13 @@ def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path):
     ]
     dataset = Mock(return_value=rows)
     env = Mock()
+    index = package / "index.txt"
+    search = SimpleNamespace(
+        INDEX_FILE=index,
+        SCHEMAS_DIR=package,
+        _load_schemas=lambda: {"tools": {"endpoints": ["first", "second"]}},
+        _build_index_line=lambda name, endpoint: f"{name}\t{endpoint}",
+    )
     modules = {
         "automationbench": SimpleNamespace(__file__=str(package / "__init__.py")),
         "automationbench.domains": SimpleNamespace(
@@ -899,6 +907,7 @@ def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path):
         ),
         "automationbench.rubric": SimpleNamespace(create_rubric=lambda: "rubric"),
         "automationbench.runner": SimpleNamespace(AutomationBenchEnv=env),
+        "automationbench.tools.api": SimpleNamespace(search=search),
     }
     out = tmp_path / "run"
     args = ["run", "automation", *run_args(out), "--limit", "1"]
@@ -917,11 +926,23 @@ def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path):
         plan = read(out)["plan"]
         assert list(plan["tasks"]) == [digest("first") + ".0"]
         assert plan["verifiers"] == "0.2.1"
+        assert not index.exists()
+        index.write_text("tools\tfirst\ntools\tsecond\n")
+        assert main(args) == 0
+        index.write_text("tools\tsecond\ntools\tfirst\n")
+        with pytest.raises(ValueError, match="resume"):
+            main(args)
+        other = tmp_path / "other"
+        assert main([*args, "--output", str(other)]) == 0
+        with pytest.raises(ValueError, match="different inputs"):
+            compare(read(out), read(other))
+        # A stale cache is ignored by the simulator, even if still on disk.
+        os.utime(index, (1, 1))
         assert main(args) == 0
         schema.write_text('{"required":["id"]}')
         with pytest.raises(ValueError, match="resume"):
             main(args)
-        evaluate.assert_awaited_once()
+        assert evaluate.await_count == 2
 
 
 def test_automation_tracks_runtime_schemas(tmp_path):
