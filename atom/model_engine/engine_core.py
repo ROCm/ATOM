@@ -600,8 +600,10 @@ class EngineCore:
             self._advance_idle_kv_transfer(dispatch_new=False)
 
     def pause_generation(self, deadline: float) -> None:
-        """Schedule nothing until ``resume_generation``; what runs stays put."""
+        """Schedule nothing until ``resume_generation``; what runs stays put.
+        No admission gate is charged for what the pause's command waits for."""
         self._generation_paused = True
+        self.scheduler.metrics.report_gates(())
 
     def resume_generation(self) -> None:
         self._generation_paused = False

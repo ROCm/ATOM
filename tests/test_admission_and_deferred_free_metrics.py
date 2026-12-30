@@ -567,6 +567,36 @@ def test_a_loop_that_runs_no_pass_charges_no_gate(
     assert _gates(registry) == {"pp_inflight": 1.0}
 
 
+@pytest.mark.parametrize("pp_head", [False, True])
+def test_a_pause_ends_the_gates_before_its_command_waits(
+    clock, monkeypatch, engines, pp_head
+):
+    """A weight stop pauses the engine, then waits for its forwards; a PP head
+    empties its pipeline first."""
+    sched, registry = _sched()
+    sched.add(_seq(8))
+    sched.count_skipped_pass("pp_inflight")
+    clock[0] += 1.0
+
+    def wait(*_, **__):
+        clock[0] += 300.0
+        engine._in_flight.clear()
+        return {}
+
+    monkeypatch.setattr("atom.model_engine.engine_utility.time.monotonic", _always(0.0))
+    cls = engines[1].PPEngineCoreProc if pp_head else engines[0].EngineCore
+    engine = cls.__new__(cls)
+    engine.scheduler, engine.is_head = sched, True
+    engine._in_flight = deque([(None, {}, False)])
+    engine._collect_pp_completions = wait
+    handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
+    handler.engine, handler._utility_on_every_rank = engine, wait
+    handler._handle_weights_stopped({})
+    assert engine._generation_paused
+    sched.metrics.report_gates(())
+    assert _gates(registry) == {"pp_inflight": 1.0}
+
+
 def test_a_metrics_push_keeps_a_blocked_requests_gate(clock):
     """An idle DP rank runs no pass; a request that still waits is as blocked as
     its last pass left it."""

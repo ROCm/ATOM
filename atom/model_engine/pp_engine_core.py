@@ -202,7 +202,9 @@ class PPEngineCoreProc(EngineCore):
 
     def _drain_pipeline(self, deadline: float) -> None:
         """Retire the batches in the pipeline; raise if some are left at
-        *deadline*. Schedules none, so the pipeline only empties."""
+        *deadline*. Schedules none, so the pipeline only empties and the wait
+        is no admission gate's."""
+        self.scheduler.metrics.report_gates(())
         logged = time.monotonic()
         while self._in_flight and time.monotonic() < deadline:
             self._collect_pp_completions(_PP_IDLE_POLL_MS)
