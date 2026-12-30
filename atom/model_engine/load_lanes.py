@@ -11,10 +11,11 @@ sooner. With ATOM_MAX_PARKED_LOADS a request takes one of a bounded number of
 lanes when it is admitted with a load and gives it back when the load is done on
 every pipeline stage. One that admission comes to and that needs a lane while all
 are held is set aside: it keeps its place in `waiting` and holds no KV block and
-no seat (LMCache keeps its hit pinned), and the requests behind it are still
-admitted. The next lane goes to the first request set aside, in the order admission
-takes the queue in. Without a free seat, or KV blocks for its prompt, admission
-stops at it first, as ever. A request that loads a state image alone takes no lane.
+no seat, and the requests behind it are still admitted. The next lane goes to the
+first request set aside, in the order admission takes the queue in. Without a free
+seat, or KV blocks for its prompt, admission stops at it first, as ever. A request
+that loads a state image alone takes no lane. Only the Mooncake Store's loads are
+bounded: the others have not been run with it.
 """
 
 from __future__ import annotations
