@@ -6,7 +6,10 @@ best columns by score, then by the larger column, in that order, with the forced
 row's live ones. Rows of one to several windows, ragged and empty, with random, tied, sorted and flat scores.
 The block table it writes on the way is the one ATOM's own launch makes of the ids. Where it stands in for aiter's
 selector, equal scores at the 16th place included, the ids are that one's, and `_launch_select` writes the same bytes
-with the switch as without."""
+with the switch as without. On contexts of up to 1M tokens the whole indexer is held against aiter's fused scorer +
+top-16, whose place the scorer and this selector take there."""
+
+import itertools
 
 import pytest
 import torch
@@ -60,7 +63,7 @@ def reference(scores, lens, init, local):
 
 
 @pytest.mark.parametrize("kind", ["scores", "tied", "few", "rising", "flat"])
-@pytest.mark.parametrize("width", [16, 37, 256, 801, 1024, 1300, 4096, 8191])
+@pytest.mark.parametrize("width", [16, 37, 256, 801, 1024, 1300, 4096, 8191, 8192])
 def test_matches_the_exact_selection(width, kind):
     g = torch.Generator(device="cuda").manual_seed(width)
     scores = make_scores(kind, width, g)
@@ -221,6 +224,92 @@ def test_writes_the_table_the_emission_writes(requests, local):
         pages_per_block=1,
     )
     assert torch.equal(got, want) and torch.equal(got_tokens, want_tokens)
+
+
+def wide_prefill(requests, pages, g):
+    """`minimax_m3_index_topk`'s arguments for ``requests`` = [(new tokens, blocks)] and four heads, over an NVFP4
+    index of random keys. The blocks share its ``pages`` pages, and blocks of one page score the same; every seventh
+    query is zero, and so are its scores."""
+
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    def codes(low, high, *shape):
+        return torch.randint(low, high, shape, generator=g, device="cuda").byte()
+
+    new, blocks = zip(*requests)
+    q = torch.randn(sum(new), 4, 128, generator=g, device="cuda").bfloat16()
+    q[::7] = 0
+    table = torch.randint(
+        0, pages, (len(new), max(blocks)), generator=g, device="cuda"
+    ).int()
+    starts, seq = ints([0, *itertools.accumulate(new)]), ints(blocks) * 128 - 5
+    prefix = seq - ints(new)
+    lens = [
+        (int(p) + torch.arange(n, device="cuda")) // 128 + 1
+        for p, n in zip(prefix, new)
+    ]
+    args = (q, codes(0, 256, pages, 128, 64), table, starts, seq, prefix, max(new))
+    return (*args, int(seq.max()), 16, 0, 1, 4, 128**-0.5), {
+        "n_valid_column_per_row": torch.cat(lens * 4).int(),
+        "index_kv_scale": codes(0x20, 0x40, pages, 128, 8),
+    }
+
+
+@pytest.mark.parametrize("pages_per_block", [1, index_topk.PAGES_PER_SPARSE_BLOCK])
+@pytest.mark.parametrize(
+    "requests, pages",
+    [
+        ([(4096, 8192)], 8192),
+        ([(2048, 8192)], 40),
+        ([(300, 3), (2100, 8192), (9, 1), (2600, 4097), (1500, 900)], 40),
+        ([(8192, 700), (20480, 8192), (4096, 5000)], 40),  # 4 GiB of scores
+    ],
+)
+def test_long_contexts_get_the_fused_ops_selection(
+    monkeypatch, requests, pages, pages_per_block
+):
+    """Blocks, block table and tokens, with the switch and without. With 40 pages the 16th place of nearly every long
+    row is a tie of more blocks than there are places."""
+    for name in (
+        "TOPK_FLYDSL_PREFILL",
+        "SCORE_FLYDSL_PREFILL",
+        "SCORE_FLYDSL_MIN_ROWS",
+    ):
+        monkeypatch.delenv(f"ATOM_M3_INDEX_{name}", raising=False)
+    g = torch.Generator(device="cuda").manual_seed(len(requests))
+    args, kw = wide_prefill(requests, pages, g)
+    merges, merge = [], index_topk._launch_prefill_merge
+    monkeypatch.setattr(
+        index_topk,
+        "_launch_prefill_merge",
+        lambda *a: (merges.append(1), merge(*a)),
+    )
+
+    def run(on):
+        serves = selector if on else None
+        monkeypatch.setattr(index_topk, "_fly_block_topk", lambda topk: serves)
+        merges.clear()
+        out = index_topk.minimax_m3_index_topk(
+            *args,
+            emit_sparse_block_table=True,
+            pages_per_block=pages_per_block,
+            block_page_stride=pages_per_block,
+            **kw,
+        )
+        torch.cuda.synchronize()
+        assert bool(merges) is not on  # the fused op's keys are merged
+        return out
+
+    got, want = run(True), run(False)
+    for a, b in zip(got, want):
+        assert torch.equal(a, b)
+    if pages == 40:
+        blocks = [b for _, b in requests]
+        r = blocks.index(max(blocks))
+        ids = got[0][0, int(args[3][r]) : int(args[3][r + 1])].long()
+        held = args[2][r][ids[:, 1:]]  # past the query's own block, which goes first
+        assert (held == held[:, :1]).all(1).float().mean() > 0.8
 
 
 def test_strided_rows():

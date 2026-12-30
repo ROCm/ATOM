@@ -12,11 +12,12 @@ from typing import NamedTuple
 
 import torch
 
-#: The widest score matrix the scorer + this selector are chosen for over aiter's fused scorer + top-16, whose
-#: scores never reach memory: 4096 blocks (512K tokens) of 16384 queries x 4 heads are 1 GiB of scores.
-MAX_BLOCKS = 4096
+#: The longest context, in blocks, the scorer + this selector take from aiter's fused scorer + top-16, whose scores
+#: never reach memory: 1M tokens, the model's longest, 4 GiB of scores for 32768 queries x 4 heads. The fused op stays
+#: 2 to 8 % ahead where contexts past 512K tokens fill a step of 32768 queries (near 1M: of 16384) by themselves.
+MAX_BLOCKS = 8192
 #: The fewest rows (queries x index heads) of a prefill that runs here: below, the rows do not fill the GPU.
-MIN_ROWS = 16384
+MIN_ROWS = 8192
 _MAX_COLUMNS = 1 << 16
 
 _RUNS: dict = {}
