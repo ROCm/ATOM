@@ -1619,6 +1619,7 @@ def test_blank_cache_write_targets_failure_seals_h2d_owner(model_runner, monkeyp
                 max_num_seqs=1,
                 max_num_batched_tokens=1,
                 enable_tbo_decode=False,
+                enforce_eager=False,
             ),
             forward_vars={
                 "input_ids": SimpleNamespace(gpu=None),

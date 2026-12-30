@@ -149,6 +149,15 @@ OPTIONS: dict[str, Option] = {
         "policy.training_backend='megatron_native', whose training forward "
         "gives the old log-probs",
     ),
+    "rollout_correction.rollout_is": Option(
+        lambda cfg: bool(cfg.quantization.rollout_correction.rollout_is),
+        _rollout_log_probs,
+        "the rollout log-probs, which only the Ray rollout with "
+        "transport=ray_http returns, and only with "
+        "policy.generation.vllm_cfg.calculate_log_probs; without them the "
+        "loss would run uncorrected. And GRPO or DAPO, the losses that weight "
+        "a token by them",
+    ),
     "rollout_correction.rollout_is_batch_normalize with "
     "algorithm.force_on_policy_ratio": Option(
         _with_force_on_policy_ratio(
