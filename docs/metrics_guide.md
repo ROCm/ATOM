@@ -366,6 +366,6 @@ it on the event loop before rendering in a worker thread.
 | `entrypoints/openai/streaming_dispatch.py` | Streaming delivery, observation timing and live stream silence. |
 | `metrics/scheduler.py` | Scheduler observations using standard Histograms, plus the deferred-free and admission Counters. |
 | `metrics/gpu.py` | Bounded device-event lifecycle and standard Histograms. |
-| `metrics/summed_counters.py` | Counter increments summed in process and written at most once a second. |
+| `metrics/summed_counters.py` | Counter increments summed in process and written at most once a second, or when forced. |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |

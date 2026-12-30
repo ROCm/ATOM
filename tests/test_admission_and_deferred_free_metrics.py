@@ -369,8 +369,9 @@ def test_a_spent_bypass_names_a_prefix_waiters_reason(clock, monkeypatch):
     assert _gates(registry) == {"inflight_prefix_wait": 1.0, "decode_not_ready": 1.0}
 
 
-def test_a_bypass_bound_spent_on_a_parked_load_stops_as_other(monkeypatch):
-    """The load was admitted already: it set no waiter aside to name."""
+def test_a_bypass_bound_spent_on_a_parked_load_stops_as_other(clock, monkeypatch):
+    """The load was admitted already: it set no waiter aside to name. The
+    request behind it is the one the gate holds."""
     sched, registry = _sched()
     sched.kv_connector = _Connector()
     parked = _seq(8)
@@ -381,6 +382,9 @@ def test_a_bypass_bound_spent_on_a_parked_load_stops_as_other(monkeypatch):
     sched.schedule()
     assert len(sched.waiting) == 2
     assert _stops(registry) == {"other": 1}
+    clock[0] += 1.0
+    sched.metrics.report_gates(())
+    assert _gates(registry) == {"other": 1.0}
 
 
 def test_a_stop_with_a_waiter_behind_it_wins_over_a_set_aside(clock, monkeypatch):
