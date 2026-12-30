@@ -364,7 +364,6 @@ class TokenBridge:
         _validate_pool_capacity(
             seq.num_prompt_tokens,
             getattr(self.engine.core_mgr, "max_pool_tokens", None),
-            getattr(self.engine, "config", None),
         )
 
     def _forget(self, seq_ids: list[int]) -> None:

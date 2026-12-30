@@ -1340,21 +1340,18 @@ class Scheduler:
             # The block backbone writes the anchor as well as K predictions.
             self.draft_lookahead += 1
         self.block_manager.draft_lookahead = self.draft_lookahead
-        # What a step reaches past the last token a drafting request may emit:
-        # it is scheduled at most one token short of that (two where the
-        # in-flight hold applies), with a verify's `mtp_k + 1` tokens in flight
-        # (deferred output), `mtp_k` drafts to verify and the draft round.
-        self._draft_reach = (
+        # What a step reaches past the last token a request may emit: it is
+        # scheduled at most one token short of that (two where the in-flight
+        # hold applies), with a verify's `mtp_k + 1` tokens in flight (deferred
+        # output), `mtp_k` drafts to verify and the draft round. -1 without
+        # drafts: the last token is emitted, never fed.
+        self._step_reach = (
             2 * self.mtp_k + self.draft_lookahead - int(self.holds_inflight_budget)
         )
         # What it reaches past its prompt at the least, with `max_tokens` 1: the
-        # prefill's own draft round, or, without the hold, one more decode. A
-        # P/D receive always decodes once: T0, `mtp_k` slots to verify, a round.
-        self._prompt_reach = (
-            self.draft_lookahead
-            if self.holds_inflight_budget
-            else self._draft_reach + 1
-        )
+        # prefill's own draft round. A P/D receive always decodes once: T0,
+        # `mtp_k` slots to verify, a round.
+        self._prompt_reach = self.draft_lookahead
         self._received_prompt_reach = 1 + self.mtp_k + self.draft_lookahead
         # Positions a row of the builders' block tables covers. The builder's
         # width can be a block short of an uneven context (`block_table_columns`)
@@ -2987,8 +2984,7 @@ class Scheduler:
     def add(self, seq: Sequence):
         if self.caps_handoff_output:
             self._cap_handoff_output(seq)
-        if self.mtp_k:
-            self._cap_drafting_output(seq)
+        self._cap_output_to_table(seq)
         tracing.enqueue(seq)
         self.metrics.enqueue(seq)
         self._warn_if_unschedulable(seq)
@@ -3001,8 +2997,7 @@ class Scheduler:
         for seq in seqs:
             if self.caps_handoff_output:
                 self._cap_handoff_output(seq)
-            if self.mtp_k:
-                self._cap_drafting_output(seq)
+            self._cap_output_to_table(seq)
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
@@ -3023,9 +3018,9 @@ class Scheduler:
         ):
             seq.max_tokens = 1
 
-    def _drafting_prompt_limit(self, received: bool) -> int:
-        """Longest prompt of a drafting engine whose steps stay in the block
-        table; ``received``: a P/D receive's."""
+    def _table_prompt_limit(self, received: bool) -> int:
+        """Longest prompt whose steps stay in the block table; ``received``: a
+        P/D receive's."""
         reach = self._received_prompt_reach if received else self._prompt_reach
         return self._block_table_tokens - reach
 
@@ -3033,26 +3028,26 @@ class Scheduler:
     def max_prompt_tokens(self) -> int:
         """Longest prompt admission takes (`_unschedulable_reason`). The engine
         reports it, so the front end refuses a longer one with an error."""
-        limit = self.block_manager.max_pool_tokens
-        if self.mtp_k:
-            received = pd_roles(self.config).consumer
-            limit = min(limit, self._drafting_prompt_limit(received))
-        return limit
+        received = pd_roles(self.config).consumer
+        return min(
+            self.block_manager.max_pool_tokens, self._table_prompt_limit(received)
+        )
 
-    def _cap_drafting_output(self, seq: Sequence) -> None:
-        """End a drafting request early enough that its last steps stay in the
-        block table, which has no column past `max_model_len`. A step runs its
-        whole verify and draft width however few tokens are left to emit
-        (`_draft_reach`), so a request that asks for all of `max_model_len`
-        ends up to that many tokens short of it."""
-        room = self._block_table_tokens - self._draft_reach - seq.num_prompt_tokens
+    def _cap_output_to_table(self, seq: Sequence) -> None:
+        """End a request early enough that its last steps stay in the block
+        table. A step runs its whole verify and draft width however few tokens
+        are left to emit (`_step_reach`), so with drafts a request for all of
+        `max_model_len` ends up to that many tokens short of the table's end.
+        Without drafts only a table shorter than the context ends one early."""
+        room = self._block_table_tokens - self._step_reach - seq.num_prompt_tokens
         if seq.max_tokens > max(1, room):
             logger.info(
-                "Request %s: max_tokens %d -> %d, to keep its last speculative "
-                "steps within max_model_len=%d",
+                "Request %s: max_tokens %d -> %d, to keep its last steps within "
+                "the %d positions of a block table (max_model_len=%d)",
                 seq.id,
                 seq.max_tokens,
                 max(1, room),
+                self._block_table_tokens,
                 self.max_model_len,
             )
             seq.max_tokens = max(1, room)
@@ -3388,8 +3383,8 @@ class Scheduler:
             `max_model_len // block_size` cols and would crash with a
             broadcast error at prepare-time. (Checked first since it's the
             usual actionable cause.)
-          - drafting, and a prompt so close to `max_model_len` that the steps
-            it always runs leave those cols (`_drafting_prompt_limit`)
+          - prompt so long that the steps it always runs leave those cols
+            (`_table_prompt_limit`)
           - prompt longer than `max_num_batched_tokens` AND chunked prefill
             disabled → no single prefill forward can ever fit it (with chunked
             prefill enabled, the prompt is split across steps and this is fine)
@@ -3409,17 +3404,17 @@ class Scheduler:
                 f"input tokens={num_tokens} > max_model_len={self.max_model_len}. "
                 f"Increase --max-model-len or shorten the prompt."
             )
-        if self.mtp_k:
-            limit = self._drafting_prompt_limit(
-                bool((seq.kv_transfer_params or {}).get("do_remote_prefill"))
+        # On the prompt alone: a preempted request recomputes tokens that
+        # `_cap_output_to_table` made room for.
+        limit = self._table_prompt_limit(
+            bool((seq.kv_transfer_params or {}).get("do_remote_prefill"))
+        )
+        if seq.num_prompt_tokens > limit:
+            return (
+                f"input tokens={seq.num_prompt_tokens} > {limit}, past which its "
+                f"steps leave the block table (max_model_len={self.max_model_len}). "
+                f"Increase --max-model-len or shorten the prompt."
             )
-            if num_tokens > limit:
-                return (
-                    f"input tokens={num_tokens} > {limit}, which leaves the "
-                    f"speculative steps their positions within max_model_len="
-                    f"{self.max_model_len}. Increase --max-model-len or shorten "
-                    f"the prompt."
-                )
         # Only processors with explicit spans and request leases can chunk.
         is_multimodal = self._requires_atomic_prefill(seq)
         if (
@@ -8114,7 +8109,7 @@ class DecodeScheduler(Scheduler):
     uses_waiting_retention = False
 
     def abort_request(self, req_id: int) -> bool:
-        # RapidServe does not drain the standard scheduler's rejection queue.
+        # RapidServe drains the rejection queue only behind `allocate_waiting`.
         # Preserve its mark-only cancellation path.
         with self._prefill_lock:
             for seq in (*self.running, *self.waiting):
@@ -8149,6 +8144,11 @@ class DecodeScheduler(Scheduler):
             config,
             state_runtime=state_runtime,
         )
+        # With `max_tokens` 1, T0 from the prefill process does not end the
+        # request, only a decode's output does, and by then the next decode is
+        # scheduled. So one starts with all of `max_tokens` out, a token later
+        # than `_step_reach` allows for: prompt + 1 + 1 + `_step_reach`.
+        self._prompt_reach = self._step_reach + 2
         # seq_id → Sequence; blocks allocated, BlockAssignment sent, awaiting PrefillDone.
         self.prefill_waiting: dict[int, Sequence] = {}
         self.prefill_done: deque[Sequence] = deque()
@@ -8189,13 +8189,19 @@ class DecodeScheduler(Scheduler):
         """Allocate KV blocks for sequences in waiting; move them to prefill_waiting.
 
         Returns newly allocated sequences so DecodeEngineCore can send a
-        BlockAssignment message to the prefill process for each one.
+        BlockAssignment message to the prefill process for each one. One that
+        can never run is finished instead (`take_rejected`).
         Called from the main busy_loop thread only.
         """
         newly_allocated = []
         while self.waiting:
             seq = self.waiting[0]
             with self._prefill_lock:
+                reason = self._unschedulable_reason(seq)
+                if reason is not None:
+                    self.waiting.popleft()
+                    self._finish_rejected_waiting(seq, f"unschedulable: {reason}")
+                    continue
                 if self.block_manager.can_allocate(seq) < 0:
                     logger.warning("Cannot allocate prefill")
                     break

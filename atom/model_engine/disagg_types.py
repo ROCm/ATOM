@@ -34,7 +34,7 @@ class BlockAssignment:
     """
 
     seq_id: int
-    block_table: list  # list[int] — physical block IDs owned by decode
+    block_table: list  # list[int] — block IDs owned by decode; empty: refused
     num_cached_tokens: int  # prefix-cache hits; prefill skips these blocks
     context_len: int  # total token count (prompt length)
 

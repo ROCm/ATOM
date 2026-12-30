@@ -1886,9 +1886,12 @@ class PrefillEngineCore(EngineCore):
         with self.scheduler._pending_lock:
             if not self._pending_assignments:
                 return
-            for seq in self.scheduler.waiting:
+            for seq in list(self.scheduler.waiting):
                 if seq.id in self._pending_assignments:
                     assignment = self._pending_assignments.pop(seq.id)
+                    if not assignment.block_table:  # decode refused the request
+                        self.scheduler.waiting.remove(seq)
+                        continue
                     seq.block_table = new_block_table(assignment.block_table)
                     seq.num_cached_tokens = assignment.num_cached_tokens
 
@@ -2165,6 +2168,13 @@ class DecodeEngineCore(EngineCore):
             self.scheduler.extend(recv_reqs)
         for seq in self.scheduler.allocate_waiting():
             self._send_block_assignment(seq)
+        rejected = self.scheduler.take_rejected()
+        if rejected:
+            self._release_request_resources(rejected)
+            self.output_queue.put_nowait(rejected)
+            for seq in rejected:
+                # Without blocks: the prefill process drops its copy.
+                self._send_block_assignment(seq)
         return False
 
     def _process_engine_step_inner(self):
