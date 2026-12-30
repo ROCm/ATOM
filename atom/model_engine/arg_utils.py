@@ -889,8 +889,10 @@ class EngineArgs:
             default=None,
             help="Size the per-request state pools (recurrent state, compressor "
             "rings, draft windows) for this many sequences, at least "
-            "--max-num-seqs. The slots no running request uses keep state "
-            "checkpoints. Default: --max-num-seqs.",
+            "--max-num-seqs. More slots than running requests help a P/D prefill "
+            "whose finished requests wait for the decode, and a model that keeps "
+            "its state checkpoints in slots; elsewhere they only take memory from "
+            "the KV pool. Default: --max-num-seqs.",
         )
         parser.add_argument(
             "--gpu-memory-utilization",

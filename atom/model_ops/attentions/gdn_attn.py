@@ -769,8 +769,8 @@ class GDNStateMixin(PoolRowsMixin):
         `max_num_seqs`, so how many can be kept is set by concurrency rather
         than by how much reuse the traffic has — which is why a *lower*
         max_num_seqs measures a *worse* hit rate on prefix-reusing traffic
-        unless `--max-num-state-seqs` holds the slots. Decoupling the two is what the PAGE path does,
-        by keeping the image in KV blocks instead of a slot; a flat cushion
+        unless `--max-num-state-seqs` holds the slots. Decoupling the two is
+        what the PAGE path does, by keeping the image in KV blocks instead of a slot; a flat cushion
         here would buy the same thing for `fork` at the cost of a knob nobody
         can size without measuring, so it is not offered for that.
         """
@@ -780,7 +780,8 @@ class GDNStateMixin(PoolRowsMixin):
             math.prod(shape_k) * dt_k.itemsize + math.prod(shape_v) * dt_v.itemsize
         )
         cfg = self.model_runner.config
-        # Decode images are built in scratch, which a full batch leaves none of.
+        # Decode images are built in scratch, which a full batch leaves none of
+        # where the pool has a slot per seat.
         scratch = (
             self.state_transfer().decode_keep == KEEP_SNAPSHOT
             and cfg.enable_prefix_caching

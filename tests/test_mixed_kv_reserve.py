@@ -1919,6 +1919,8 @@ def test_get_num_blocks_sizes_the_state_pools_apart_from_the_seat_cap(
     [
         (None, r"reduce --max-num-seqs \(currently 4\)"),
         (9, r"reduce --max-num-state-seqs \(currently 9\)"),
+        # No slot past the seats: only fewer seats can help.
+        (4, r"reduce --max-num-seqs \(currently 4\)"),
     ],
 )
 def test_a_state_pool_over_budget_names_the_flag_that_sized_it(

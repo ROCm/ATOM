@@ -769,7 +769,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         index KDA's state is, or a request would read another's partial pool.
 
         Midstep checkpoints are written into scratch slots borrowed from this
-        pool, which otherwise holds exactly one slot per admitted request:
+        pool, which by default otherwise holds one slot per admitted request:
         with every request in, there would be none to borrow.
         """
         base = super().state_spec()

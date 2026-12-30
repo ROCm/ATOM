@@ -2735,10 +2735,11 @@ class ModelRunner:
                 non_kv_overhead + extra_reserve + connector_bytes + exc.reserved_bytes
             ) / total
             min_util_hint = math.ceil(min_util * 100) / 100
+            # Only the slots past the seats can go without giving up seats.
             sized_by = (
-                "--max-num-seqs"
-                if config.max_num_state_seqs is None
-                else "--max-num-state-seqs"
+                "--max-num-state-seqs"
+                if config.state_pool_seqs > config.max_num_seqs
+                else "--max-num-seqs"
             )
             base_msg = (
                 f"Per-request cache tensor "
