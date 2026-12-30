@@ -230,13 +230,19 @@ def num_vocab_tiles(vocab_size: int, num_vocab_shards: int) -> int:
 
 
 def _verify_work(
-    num_slots: int, vocab_size: int, num_tiles: int, wave_size: int
+    num_slots: int,
+    vocab_size: int,
+    num_tiles: int,
+    wave_size: int,
+    num_q_candidates: int | None = None,
 ) -> VerifyWork:
     """The regions of ``num_slots`` slots of ``num_tiles`` tiles a token
     over a ``vocab_size`` vocab, for kernels traced for a target of
     ``wave_size`` lanes (the floor queue's parts,
-    `pending_floor_queue.queue_parts`)."""
-    num_q_candidates = num_q_candidates_for(vocab_size)
+    `pending_floor_queue.queue_parts`). ``num_q_candidates`` sizes the
+    sparse-q regions (the store's width; default `num_q_candidates_for`)."""
+    if num_q_candidates is None:
+        num_q_candidates = num_q_candidates_for(vocab_size)
     return VerifyWork(
         tile_stats_layout(num_slots * num_tiles),
         renormed_probs(num_slots, num_tiles, num_q_candidates),
@@ -251,6 +257,7 @@ def ratio_verify_scratch(
     vocab_size: int,
     device,
     vocab_shard_counts: tuple[int, ...] = (1,),
+    num_q_candidates: int | None = None,
 ) -> VerifyScratch:
     """The scratch of any ratio verify of up to ``max_bs`` requests of
     ``num_spec_steps`` drafts each over ``vocab_size`` ids, a token's logits
@@ -258,10 +265,13 @@ def ratio_verify_scratch(
     its work regions allocated and carved once for the most tiles a token's
     logits cut (a smaller verify uses each region's leading slots, `VerifyWork`,
     so no step carves), the sync words zeroed, and the filtered launches'
-    count."""
+    count. ``num_q_candidates`` is the q store's width (default
+    `num_q_candidates_for(vocab_size)`)."""
     num_tiles = max(num_vocab_tiles(vocab_size, n) for n in vocab_shard_counts)
     num_slots = max_bs * (num_spec_steps + 1)
-    spec = _verify_work(num_slots, vocab_size, num_tiles, target.wave_size())
+    spec = _verify_work(
+        num_slots, vocab_size, num_tiles, target.wave_size(), num_q_candidates
+    )
     work = carve_scratch_regions(scratch_buffer(spec, device), spec)
     zero_floor_sync(work.sync)
     return VerifyScratch(work, FilteredLaunchCount(), {})
