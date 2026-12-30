@@ -365,9 +365,10 @@ def _kv_splits_heuristic(
     if topk < 512:
         return 1
     base_ctas = max(1, T * kv_heads)
-    if use_mi308x_tuned_decode:
-        # MI308X (80 CU) BF16 decode/verify: measured 8/4 split-K buckets.
-        return 8 if base_ctas <= 512 else 4
+    if use_mi308x_tuned_decode and base_ctas <= 512:
+        # MI308X (80 CU) BF16 decode/verify: 8 splits up to 512 base CTAs;
+        # larger grids keep the generic 1 split (L1 still applies, no partial buffer).
+        return 8
     if num_cu is None:
         num_cu = get_cu_num()
     target_wg = max(1, int(target_wg_per_cu * num_cu))

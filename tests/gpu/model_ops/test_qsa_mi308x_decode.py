@@ -141,8 +141,8 @@ def _observe_launch(monkeypatch, expected_splits, expected_modifier, inputs):
         (33, 8, 4, ""),
         (128, 8, 1, ""),
         (256, 8, 1, ""),
-        (257, 4, 1, ""),
-        (512, 4, 1, ""),
+        (257, 1, 1, ""),
+        (512, 1, 1, ""),
     ],
 )
 def test_qsa_sparse_paged_gqa_split_k_and_l1_parity(

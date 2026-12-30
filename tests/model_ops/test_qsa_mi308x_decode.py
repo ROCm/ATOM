@@ -22,8 +22,8 @@ def qsa():
         (128, 1, 2051, 80, True, 8),
         (128, 2, 2051, 80, True, 8),
         (256, 2, 2051, 80, True, 8),
-        (257, 2, 2051, 80, True, 4),
-        (512, 2, 2051, 80, True, 4),
+        (257, 2, 2051, 80, True, 1),
+        (512, 2, 2051, 80, True, 1),
         (128, 2, 1024, 80, True, 8),
         (16384, 2, 2051, 80, False, 1),
         (128, 2, 2051, 80, False, 1),
@@ -50,7 +50,7 @@ def test_kv_splits_heuristic_mi308x_and_others(
     "expected_modifier, expected_splits, expect_is_mi308x_calls",
     [
         (128, 2051, 32, False, True, 80, "", 8, 1),
-        (512, 2051, 128, False, True, 80, "", 4, 1),
+        (512, 2051, 128, False, True, 80, "", 1, 1),
         (32, 2051, 8, False, True, 80, ".cg", 4, 0),
         (128, 1023, 32, False, True, 80, ".cg", 1, 0),
         (128, 1024, 32, False, True, 80, "", 8, 1),
@@ -61,7 +61,7 @@ def test_kv_splits_heuristic_mi308x_and_others(
     ],
     ids=[
         "mi308x-bf16-decode-8split",
-        "mi308x-bf16-decode-4split",
+        "mi308x-bf16-decode-large-grid-l1-1split",
         "mi308x-bf16-decode-low-grid",
         "mi308x-bf16-decode-narrow-topk",
         "mi308x-bf16-decode-topk-1024",
