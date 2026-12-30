@@ -82,7 +82,7 @@ class _Consumer:
         return True
 
 
-def _manager(monkeypatch, shape, num_blocks, *, runs, client=None):
+def _manager(monkeypatch, shape, num_blocks, *, runs, client=None, events=True):
     monkeypatch.setenv("ATOM_KV_BLOCK_RUNS", str(int(runs)))
     monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", "slru" if shape == "slru" else "lru")
     overrides, kwargs = {}, {}
@@ -107,7 +107,7 @@ def _manager(monkeypatch, shape, num_blocks, *, runs, client=None):
             enable_prefix_caching=True,
             max_num_seqs=32,
             state_checkpoint_interval_tokens=-1,
-            kv_events_config=SimpleNamespace(enable=True),
+            kv_events_config=SimpleNamespace(enable=events),
             **overrides,
         ),
         retain_waiting_prefix=shape == "retained",
@@ -401,6 +401,22 @@ def test_a_run_of_evictions_is_refused_while_an_image_is_held(monkeypatch, image
     with pytest.raises(AssertionError):
         images.unindex_many([14])
     assert images.store.generation == changes
+
+
+@pytest.mark.parametrize("shape", RUNS)
+def test_a_run_evicts_without_an_event_stream(monkeypatch, shape):
+    """KV events are off by default: a run then has nobody to report to."""
+    client = _Spy(FakeL1(), [])
+    bm = _manager(monkeypatch, shape, 40, runs=True, client=client, events=False)
+    size = bm.kv.num_usable_blocks
+    stateful = "checkpoints" in shape
+    for start in (0, 1000):
+        tokens = list(range(start, start + size * BLOCK))
+        seq = Sequence(tokens, BLOCK, has_per_req_cache=stateful)
+        assert admit(bm, seq) == 0 and len(seq.block_table) == size
+        receive(bm, seq)
+        finish(bm, seq)
+    assert bm.total_evicted_blocks == size and bm.take_events() == []
 
 
 def _evictions_of_two_admissions(bm, stateful):
