@@ -14,9 +14,9 @@ import torch
 
 from atom.process_env import expandable_segments
 from atom.utils.tbo import ubatching
+from gpu.parked_stream import ParkedStream, run_until_staged
 
 N = 1 << 20
-MAX_TRIES = 5
 
 
 def _next_comm_allocation_takes_it(monkeypatch, mark: bool) -> bool:
@@ -26,12 +26,13 @@ def _next_comm_allocation_takes_it(monkeypatch, mark: bool) -> bool:
     lands first also depends on how the two streams share hardware queues.
     A host stall can outlast the compute stream's work, which rightly ends the
     hold: that try shows nothing and is run again."""
-    for _ in range(MAX_TRIES):
+
+    def trial():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()  # no other free block of this size
         comm, compute = torch.cuda.Stream(), torch.cuda.Stream()
         ctx = SimpleNamespace(compute_stream=compute)
-        monkeypatch.setattr(ubatching, "_get_current_tbo_context", lambda ctx=ctx: ctx)
+        monkeypatch.setattr(ubatching, "_get_current_tbo_context", lambda: ctx)
         with torch.cuda.stream(comm):
             gathered = torch.empty((N,), device="cuda")
         ptr = gathered.data_ptr()
@@ -39,16 +40,16 @@ def _next_comm_allocation_takes_it(monkeypatch, mark: bool) -> bool:
         with torch.cuda.stream(compute):
             if mark:
                 ubatching._tbo_mark_used_on_compute(gathered)
-            torch.cuda._sleep(100_000_000)  # the attention kernel, still queued
+            parked = ParkedStream(compute)  # the attention kernel, still queued
             gathered.sum()
         del gathered  # the forward returns; the host frees it
         with torch.cuda.stream(comm):  # the other ubatch's next gather
             taken = torch.empty((N,), device="cuda").data_ptr() == ptr
-        unread = not compute.query()
+        staged = parked.is_parked()
         torch.cuda.synchronize()
-        if unread:
-            return taken
-    pytest.fail(f"the compute stream finished before the host in {MAX_TRIES} tries")
+        return staged, taken
+
+    return run_until_staged(trial)[-1][1]
 
 
 def test_marked_tensor_is_held_until_the_compute_stream_reads_it(monkeypatch):
