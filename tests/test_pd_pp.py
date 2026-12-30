@@ -13,6 +13,7 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import msgpack
 import pytest
 from aiter_stub import stubbed_aiter
 
@@ -342,6 +343,7 @@ def test_consumer_preserves_producer_final_slot_before_setting_destination(
 
 def _mooncake_consumer_scheduler(mc, block_size=64, dcp_size=1):
     sched = object.__new__(mc.MooncakeConnectorScheduler)
+    sched._aborted_sends = set()
     sched.is_producer = False
     sched.block_size = block_size
     sched.dcp_size = dcp_size
@@ -1578,6 +1580,7 @@ def _make_connector(**overrides):
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     conn = object.__new__(mc.MooncakeConnector)
+    conn._unpulled = mc._UnpulledSends()
     conn._completion_lock = threading.Lock()
     conn._fence_lock = threading.Lock()
     conn._pending_recv_expected = {}
@@ -1618,6 +1621,7 @@ def _make_transfer_connector(prefill_data, captured):
     conn._transfer_refcount_lock = threading.Lock()
     conn._transfer_refcount = {}
     conn._completed_prefills_lock = threading.Lock()
+    conn._completed_prefills_cv = threading.Condition(conn._completed_prefills_lock)
     conn._completed_prefills = {}
     conn._kv_cache_ready_events = {}
     conn.done_sending = set()
@@ -1630,6 +1634,13 @@ def _make_transfer_connector(prefill_data, captured):
     )
     conn._send_write_done = lambda *_args, **_kwargs: None
     return conn
+
+
+def _pp_stage(conn, pp_rank=0, req_id="prefill-1"):
+    """Make ``conn`` a stage of a PP=2 prefill that saved source "prefill-1"
+    of request ``req_id``."""
+    conn.pp_size, conn.pp_rank = 2, pp_rank
+    conn._await_release({"prefill-1": req_id})
 
 
 def _stateful_write_request(**overrides):
@@ -1702,17 +1713,48 @@ def test_stateful_transfer_without_final_source_slot_fails_closed(caplog, invali
 def test_only_a_pp_stage_past_0_frees_its_ready_event_once_served(pp_rank):
     captured = []
     conn = _make_transfer_connector({}, captured)
-    conn.pp_size = 2
-    conn.pp_rank = pp_rank
-    conn._kv_cache_ready_events["prefill-1"] = MagicMock()
+    # The source has a transfer id of its own; the ready event is its request's.
+    _pp_stage(conn, pp_rank, req_id="req-1")
+    event = conn._kv_cache_ready_events["req-1"] = MagicMock()
 
     conn._execute_transfer(_stateful_write_request(src_block_ids=[3]))
 
     assert len(captured) == 1
     assert captured[0][4]["slot_index"] == 7  # the consumer's src_slot_index
+    assert captured[0][7]["kv_cache_ready_event"] is event
     # Stage 0 keeps its event for the release, which only it receives.
-    assert ("prefill-1" in conn._kv_cache_ready_events) == (pp_rank == 0)
+    assert ("req-1" in conn._kv_cache_ready_events) == (pp_rank == 0)
     assert conn._completed_prefills == {} and conn.done_sending == set()
+
+
+def test_a_release_right_after_the_last_write_done_leaves_no_fan_out_count():
+    """Decode may release the source as soon as its last write-done arrives.
+    The stage's fan-out count must be updated before that write-done, or the
+    write recreates the entry the release dropped."""
+    conn = _make_transfer_connector({}, [])
+    _pp_stage(conn)
+    conn.dp_rank = conn.tp_rank = 0
+    conn.dp_size = 1
+    conn.base_handshake_port, conn.local_ip = 6301, "127.0.0.1"
+    conn._release_count = {}
+    notices = []
+    conn._send_on_socket = lambda addr, parts: notices.append(
+        (addr, msgpack.loads(parts[1]))
+    )
+    conn._kv_cache_ready_events["prefill-1"] = MagicMock()
+    # Decode's release, the moment this write-done reaches it.
+    conn._send_write_done = lambda *args, **kwargs: conn._record_release("prefill-1", 1)
+
+    conn._execute_transfer(
+        _stateful_write_request(src_block_ids=[3], consumer_tp_size=2)
+    )
+
+    assert conn.done_sending == {"prefill-1"}
+    assert conn._transfer_refcount == {}
+    # Stage 1 hears of the release on its write listener.
+    assert notices == [
+        ("tcp://127.0.0.1:6302", {"transfer_id": "prefill-1", "answer": False})
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1725,7 +1767,7 @@ def test_slot_transfer_refuses_only_a_sharded_producer_of_another_dcp(
 ):
     captured = []
     conn = _make_transfer_connector({}, captured)
-    conn.pp_size = 2
+    _pp_stage(conn)
     conn.dcp_size = producer_dcp
 
     conn._execute_transfer(
@@ -1778,7 +1820,8 @@ def _slot_write(conn, ret):
 
 
 def _asymmetric_dcp(conn, request):
-    conn.pp_size, conn.dcp_size = 2, 2
+    _pp_stage(conn)
+    conn.dcp_size = 2
     request.update(src_block_ids=[3, 4, 5, 6], consumer_dcp_size=4)
 
 
@@ -1787,7 +1830,7 @@ _PRE_WRITE_FAILURES = {
     "prefill-data-timeout": lambda conn, request: setattr(
         conn, "_wait_for_prefill_data", lambda _transfer_id: None
     ),
-    "pp-missing-src-blocks": lambda conn, request: setattr(conn, "pp_size", 2),
+    "pp-missing-src-blocks": lambda conn, request: _pp_stage(conn),
     "block-count-mismatch": lambda conn, request: request.update(dst_block_ids=[9, 10]),
     "asymmetric-dcp": _asymmetric_dcp,
     "deadline-before-post": lambda conn, request: request.update(_deadline=0),
@@ -3366,6 +3409,7 @@ def test_ready_events_age_out_while_prefill_is_idle(monkeypatch):
     for name, value in vars(_make_connector()).items():
         setattr(connector, name, value)
     connector.done_sending = set()
+    connector.pp_size = 1
     connector.record_kv_cache_ready(["a"])
     clock[0] += mc.KV_CACHE_READY_EVENT_TTL_S + 1
     connector.get_finished()
@@ -3542,6 +3586,7 @@ def _matched_rail_producer():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
     conn = object.__new__(mc.MooncakeConnector)
+    conn._unpulled = mc._UnpulledSends()
     conn.dp_rank = 2
     conn.pp_rank = 0
     conn.pp_size = conn.tp_size = 1
