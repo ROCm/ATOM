@@ -302,7 +302,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode holds a failed receive's KV pages this long before reporting the
     # failure, unless every failed producer rank reported it never started
     # writing (Mooncake); a Mooncake prefill keeps a landing slot whose write failed out
-    # of use this long. 0 = release at once.
+    # of use this long. 0 = release at once. A MoRIIO prefill keeps a source no
+    # decode took this long after the last push of it could start (0: 60 s).
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
@@ -312,6 +313,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the blocks and state slot. A write request arriving later is refused, so
     # decode fails that receive rather than read reused pages. As vLLM's NIXL
     # abort timeout. 0 = no idle timeout: only decode's write or an abort ends it.
+    # MoRIIO P/D producer: seconds after its answer in which decode may start to
+    # take the source, freed ATOM_MORIIO_WRITE_TIMEOUT_S +
+    # ATOM_PD_FAILED_WRITE_HOLD_S later. 0 = kept until decode releases it.
     "ATOM_PD_SEND_TIMEOUT_S": lambda: float(os.getenv("ATOM_PD_SEND_TIMEOUT_S", "480")),
     # Mooncake P/D consumer: order each receive's write request after the GPU
     # work pending on its destination memory (pages and staging row) with one
@@ -358,7 +362,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_MORIIO_HANDSHAKE_TIMEOUT_S", "300")
     ),
     # MoRIIO P/D write mode: a prefill starts no push this long after the
-    # decode asked for it.
+    # decode asked for it. In both modes also part of how long a source no
+    # decode took is kept (ATOM_PD_SEND_TIMEOUT_S).
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
