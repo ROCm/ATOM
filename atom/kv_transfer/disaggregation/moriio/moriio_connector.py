@@ -736,12 +736,12 @@ class MoRIIOConnector(KVConnectorBase):
             _, server_id = read_transfer_id(meta.transfer_id)
             with self._handshake_lock:
                 known = peer in self._remote_agents
-            if known and not self._is_server(peer, server_id):
-                # The answer or our handshake is from before a restart: ask, unless
-                # a later handshake has shown that it is the answer.
-                if server_id not in self._replaced_servers:
-                    self._forget_peer(peer)
-                    known = False
+            other = known and not self._is_server(peer, server_id)
+            if other and server_id not in self._replaced_servers:
+                # The answer or our handshake is from before a restart, and no later
+                # handshake has shown that it is the answer: ask.
+                self._forget_peer(peer)
+                known = False
             if known:
                 self._issue_read_for_req(req_id, meta)
                 continue
