@@ -271,8 +271,14 @@ def test_lmcache_offload_takes_nvfp4_by_any_name(kvt):
         # what this rests on: tests/test_moriio_nvfp4_pages.py
         MORIIO,
         FABRIC,
-        {"kv_connector": "multi", "connectors": [MORIIO, OFFLOAD]},
-        {"kv_connector": "multi", "connectors": [FABRIC, STORE]},
+        {
+            "kv_connector": "multi",
+            "connectors": [{**MORIIO, "kv_role": "kv_producer"}, OFFLOAD],
+        },
+        {
+            "kv_connector": "multi",
+            "connectors": [{**FABRIC, "kv_role": "kv_producer"}, STORE],
+        },
     ],
 )
 def test_nvfp4_pages_run_under_pd_and_the_store(kvt):
