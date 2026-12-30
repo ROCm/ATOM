@@ -48,7 +48,8 @@ Kinds (readers store the number: never renumber one). a, b:
   PD_EXEC        P stage / pd-send: transfer key, consumer TP rank << 32 | blocks
                  (a send worker took it)
   PD_DONE        P stage / pd-send: transfer key, consumer TP rank << 32 | ok
-                 (written, write-done sent)
+                 (written, and write-done sent if the request names an address
+                 for it, as every decode's does)
   D_LANDED       D: seq.id, num_cached_tokens << 32 | prompt tokens (the receive
                  is complete; its first decode may still wait for a seat. The
                  cached prefix of its own that the receive's allocation kept)
