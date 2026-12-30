@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import time
 
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     StateStoreOperationId,
@@ -436,7 +437,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             # does not load (e.g. `kv_role: kv_consumer`) leaves the park unarmed
             # -- `_arm_joint_loads` returned early on the same predicate -- yet
             # still submits/fails these loads here. For a state-only load with no
-            # tier, `_fail_state_loads` -> `settle_state(req_id, False)` finds no
+            # tier, `_fail_state_load` -> `settle_state(req_id, False)` finds no
             # armed park (`need is None`) and emits nothing, so the request sits
             # in WAITING_FOR_REMOTE_KVS with nothing to wake it (the orphan
             # reclaimer frees the slot but never wakes a live parked request).
@@ -450,7 +451,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 "kimi_k3 offload: %d state load(s) with no tier; failing them.",
                 len(loads),
             )
-            self._fail_state_loads(loads)
+            for req_id, _h, _group in loads:
+                self._fail_state_load(req_id)
             return
         deadline = self._state_transfer_deadline(metadata)
         producer_event = self.producer_fence.record()
@@ -469,7 +471,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                     "kimi_k3 offload: submit_load failed for %s; failing it.",
                     req_id,
                 )
-                self._joint_park.settle_state(req_id, False)
+                self._fail_state_load(req_id)
 
     def _start_state_stores(self, metadata) -> None:
         """Hand this step's ready checkpoints to the tier's executor.
@@ -521,9 +523,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 )
                 self._store_failed_no_tier.add(op)
 
-    def _fail_state_loads(self, loads) -> None:
-        for req_id, _h, _group in loads:
-            self._joint_park.settle_state(req_id, False)
+    def _fail_state_load(self, req_id: str) -> None:
+        """End a state load no job runs for, and ring for it as a job would."""
+        self._joint_park.settle_state(req_id, False)
+        progress_doorbell.ring()
 
     # -- completions -------------------------------------------------------
     def get_finished(self):
@@ -554,7 +557,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         self._emit_touch_verdicts(out)
         if self._state_tier is None:
             # `_arm_joint_loads` armed these even with no tier and
-            # `_fail_state_loads` failed their state leg; drain the park here,
+            # `_fail_state_load` failed their state leg; drain the park here,
             # before the return, with empty tier reports. A joint load then owes
             # only the KV leg -- its arriving KV completion settles the pair into
             # `failed_loading` (recompute) and releases the entry, instead of

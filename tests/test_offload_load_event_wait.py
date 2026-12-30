@@ -5,7 +5,7 @@
 """Offload load wait (`atom/kv_transfer/offload/load_wait.py`).
 
 The early tier load runs ahead of `schedule()` and its loads are shipped at
-once; after a KV progress doorbell (a worker's load job ended) one completion
+once; after a KV progress doorbell (a load ended on a worker) one completion
 answer requested after the ring is fetched before `schedule()`
 (`ATOM_OFFLOAD_LOAD_EVENT_WAIT`, on). With `ATOM_OFFLOAD_LOAD_WAIT_HOLD` (on by
 default) the step is also held for the loads it started while holding pays:
@@ -584,10 +584,10 @@ def test_load_wait_hook_follows_its_envs(monkeypatch):
     ],
     ids=["store", "multi-store", "dense", "pd", "none"],
 )
-def test_one_decision_for_the_hook_the_channel_and_the_load_pool(
+def test_one_decision_for_the_hook_the_channel_and_the_rings(
     monkeypatch, kv_transfer_config, has_doorbell
 ):
-    """The engine's hook, its channel and its workers' load pools all follow
+    """The engine's hook, its channel and its workers' rings all follow
     `progress_doorbell.enabled`, read from the config before anything is built:
     a doorbell nobody consumes is never served, connected or rung."""
     from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks

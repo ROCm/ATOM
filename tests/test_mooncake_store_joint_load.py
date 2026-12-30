@@ -8,6 +8,7 @@ starts early (ATOM_STORE_STATE_EARLY_LOAD)."""
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +24,12 @@ from test_state_checkpoint import (
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
-from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
+from atom.kv_transfer.offload._offload_common import ProducerFence
+from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadConnector
+from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import (
+    StateOffloadTier,
+    _JointPark,
+)
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store.state_tier import (
@@ -328,3 +334,26 @@ def test_a_state_load_rings_the_doorbell_once_it_has_reported(monkeypatch):
     tier.submit_load("7", 123, 0, SimpleNamespace(synchronize=lambda: None))
     tier.shutdown()
     assert seen == [({"7"}, set())]
+
+
+@pytest.mark.parametrize("has_tier", [True, False])
+def test_a_state_load_no_job_runs_for_rings_too(monkeypatch, has_tier):
+    """A refused submit, or no tier to submit to, ends the load on the spot."""
+    worker = KimiK3OffloadConnector.__new__(KimiK3OffloadConnector)
+    worker._do_load, worker._source_read_window_s = True, 60.0
+    worker.producer_fence, worker._joint_park = ProducerFence(), _JointPark()
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("can't start new thread")
+
+    worker._state_tier = SimpleNamespace(submit_load=refuse) if has_tier else None
+    meta = state_tier._state_meta(time.monotonic(), loads=[("7", 123, 0)])
+    worker._arm_joint_loads(meta)
+    failed_at_ring = []
+    monkeypatch.setattr(
+        progress_doorbell,
+        "ring",
+        lambda: failed_at_ring.append(set(worker._joint_park._ready_failed)),
+    )
+    worker._start_state_loads(meta)
+    assert failed_at_ring == [{"7"}]

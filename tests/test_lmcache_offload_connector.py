@@ -7136,7 +7136,7 @@ def _k3_worker(*, tier: bool = True) -> KimiK3OffloadConnector:
     `_state_tier` is a stand-in with no load running by default: these tests
     drive `_arm_joint_loads`/`_settle_joint` directly. A joint load is armed
     with or without a tier -- with no tier the state leg is failed for recompute
-    (`_fail_state_loads`) and the park settles the pair into `failed_loading`
+    (`_fail_state_load`) and the park settles the pair into `failed_loading`
     once the KV leg lands, rather than letting the KV leg pass through as a
     phantom state-restore success. `tier=False` exercises that path.
     """
@@ -7441,7 +7441,7 @@ def test_with_no_tier_the_joint_load_fails_for_recompute():
     the engine as `failed_loading` (recompute), never as a phantom success.
 
     Arming a joint load with no tier and then failing its state leg
-    (`_fail_state_loads`) leaves the park owing only the KV leg; when the KV
+    (`_fail_state_load`) leaves the park owing only the KV leg; when the KV
     completion lands, `_settle_joint` releases the pair into `failed_loading`
     -- and the park does not leak the entry, because that same KV completion
     is what releases it. Skipping the arm instead let the KV leg pass through
