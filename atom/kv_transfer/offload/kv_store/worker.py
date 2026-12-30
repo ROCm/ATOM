@@ -909,7 +909,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     # the oldest rather than wait for slots while it holds any,
                     # so save threads never wait for each other in a circle.
                     while (
-                        slots := pool.acquire("save", len(segment), wait=not pending)
+                        slots := pool.acquire(
+                            "save", len(segment), blocking=not pending
+                        )
                     ) is None:
                         drain_to(len(pending) - 1)
                         if failure is not None:

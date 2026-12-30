@@ -1305,15 +1305,22 @@ def test_pool_refuses_a_region_without_a_slot(cluster):
         )
 
 
-def test_pool_acquire_without_waiting(cluster):
+def test_pool_acquire_without_blocking(cluster):
     pool = _pool(cluster)
-    held = pool.acquire("save", 1, wait=False)
-    assert pool.acquire("save", 2, wait=False) is None
+    held = pool.acquire("save", 1, blocking=False)
+    got = []
+    # On a thread of its own, so that a call that blocks fails the test.
+    asks = threading.Thread(
+        target=lambda: got.append(pool.acquire("save", 2, blocking=False)), daemon=True
+    )
+    asks.start()
+    asks.join(timeout=WAIT_S)
+    assert got == [None]
     pool.release(held)
-    assert len(pool.acquire("save", 2, wait=False)) == 2
+    assert len(pool.acquire("save", 2, blocking=False)) == 2
     pool.quarantine(pool.acquire("load", 3))
     with pytest.raises(SlotPoolExhausted):
-        pool.acquire("load", 1, wait=False)
+        pool.acquire("load", 1, blocking=False)
 
 
 def test_pool_acquire_waits_for_a_release(cluster):
@@ -3560,7 +3567,7 @@ def _run_saves(worker, *requests):
     assert not waiting, "a save waits for slots for ever"
     for save in saves:
         save.result()
-    slots = pool.acquire("save", pool.usable("save"), wait=False)
+    slots = pool.acquire("save", pool.usable("save"), blocking=False)
     assert slots is not None
     pool.release(slots)
 
@@ -3676,7 +3683,7 @@ def test_a_save_gives_back_more_when_another_took_the_slots(
     def settle_put_beside_another_save(*args):
         problem = settle_put(*args)
         if order.count("put") == 1:
-            taken.extend(pool.acquire("save", 2, wait=False))
+            taken.extend(pool.acquire("save", 2, blocking=False))
         elif order.count("put") == 2:
             pool.release(taken)
         return problem
