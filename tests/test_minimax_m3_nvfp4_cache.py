@@ -411,7 +411,7 @@ def test_the_store_namespace_hashes_the_draft_kv_dtype(monkeypatch):
 @pytest.mark.parametrize(
     "kvt",
     [
-        # these move NVFP4 pages, but no draft beside them
+        # MORIIO moves NVFP4 pages, but no draft beside them; FABRIC moves none
         MORIIO,
         FABRIC,
         # every leaf, not any: declaring transports beside one that does not declare
