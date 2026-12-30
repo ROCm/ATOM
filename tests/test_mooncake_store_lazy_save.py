@@ -7,14 +7,13 @@ Store: what is stored, when, from which blocks, and where a hit starts."""
 
 import time
 from dataclasses import replace
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import test_mooncake_store_offload as offload
 import test_multi_connector as multi
 import test_state_checkpoint as checkpoint
-from test_mooncake_store_offload import BLOCK, CHUNK, _seq, _store
+from test_mooncake_store_offload import BLOCK, CHUNK, _config, _extra, _seq, _store
 from test_mooncake_store_state_tier import _k3_config
 from test_muse_plan_c_sa import _muse_hybrid
 
@@ -36,11 +35,6 @@ make_worker = offload.make_worker
 SIZE = CHUNK // BLOCK  # blocks of a chunk
 DENSE = "glm_moe_dsa"
 m3_too = pytest.mark.parametrize("lazy", [DENSE, "minimax_m3"], indirect=True)
-_extra = partial(offload._extra, protocol="rdma")
-
-
-def _config(**fields):
-    return offload._config(**{"extra": _extra(), **fields})
 
 
 def _make(monkeypatch, config):
@@ -50,10 +44,8 @@ def _make(monkeypatch, config):
 
 @pytest.fixture
 def lazy(cluster, monkeypatch, request):
-    model = getattr(request, "param", DENSE)
-    protocol = "rdma" if model == DENSE else "tcp"  # refused for dense KV
-    config = _config(extra=_extra(protocol=protocol, lease_ttl_s=60))
-    config.hf_config.model_type = model
+    config = _config(extra=_extra(lease_ttl_s=60))
+    config.hf_config.model_type = getattr(request, "param", DENSE)
     scheduler = _make(monkeypatch, config)
     assert type(scheduler) is lazy_save.LazyMooncakeStoreScheduler
     scheduler._horizon, scheduler._min_load_tokens = 8, 0
@@ -617,7 +609,6 @@ def test_beside_a_pd_producer_a_request_is_stored_after_its_send(cluster, monkey
         ("COEVICT_ORPHANS", _config, {}),
         ("RETAIN_WAITING_PREFIX", _config, {}),
         ("margin", _config, {"extra": _extra(session_migrate_margin=0.5)}),
-        ("protocol tcp", _config, {"extra": _extra(protocol="tcp")}),
         ("share_cache", _config, {"dp_load_balance": "share_cache"}),
         ("prefix_spread", _config, {"dp_load_balance": "prefix_spread"}),
         ("state images", _k3_config, {}),
