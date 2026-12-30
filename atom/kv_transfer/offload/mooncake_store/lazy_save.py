@@ -351,15 +351,17 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         """Ask the Store again about a waiting `seq` whose answer `outdated(sid)`
         rejects, also one that armed a load no admission has taken yet."""
         sid, client = str(seq.id), self._lookup_client
+        asked = client.query_started(sid)
         if (
-            seq.status != SequenceStatus.WAITING  # its load is queued or out
+            asked is None
+            or seq.status != SequenceStatus.WAITING  # its load is queued or out
             or resumes_offload_prefill(seq)
             or self._load_failed_seqs.get(sid) is seq
             or client.is_pending(sid)
             or not outdated(sid)
         ):
             return
-        if time.monotonic() - client.query_started(sid) > envs.OFFLOAD_LOOKUP_DEFER_S:
+        if time.monotonic() - asked > envs.OFFLOAD_LOOKUP_DEFER_S:
             # The clock of a wait for the old answer is not the new query's. A young
             # answer keeps it: a tiny lease must not hold the request for good.
             self._lookup_defer_since.pop(sid, None)
@@ -395,20 +397,24 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         hit = self._loadable_hit(end * self.chunk_size, seq.num_prompt_tokens)
         return hit if hit > first * self.chunk_size else 0
 
+    def _get_num_new_matched_tokens(self, seq) -> tuple[int, bool]:
+        answer = super()._get_num_new_matched_tokens(seq)
+        if not answer[1]:
+            # `seq` may be admitted to compute now, with the Store's answer or
+            # before it: a load armed earlier would write the same blocks.
+            self._load_specs.pop(str(seq.id), None)
+            self._handoff_loads.discard(str(seq.id))
+        return answer
+
     def _answer_from_tier_hit(self, seq, sid: str, hit: int):
         """`hit` counts from chunk 0, the usable one from where HBM's ends."""
         # Remembered until its lease runs out, not for a number of looks: past
         # them a look has no answer, and HBM may lose the prefix just then.
         self._remember_tier_hit(seq, sid, hit)
         usable = self._hit_past_hbm(seq, sid)
-        answer = super()._answer_from_tier_hit(
+        return super()._answer_from_tier_hit(
             seq, sid, hit if usable is None else usable
         )
-        if not answer[1]:
-            # `seq` may be admitted to compute now: a load an earlier look armed
-            # would write the same blocks.
-            self._load_specs.pop(sid, None)
-        return answer
 
     def peek_prefix_for_order(self, seq):
         usable = self._hit_past_hbm(seq, str(seq.id))

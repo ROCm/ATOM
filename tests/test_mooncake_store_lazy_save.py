@@ -356,12 +356,14 @@ def test_a_hit_starts_where_hbms_ends(lazy):
     later = _seq(1, 4 * CHUNK + 3)
     chains[later.id] = chains[seq.id]
     sid = str(later.id)
+    scheduler._begin_load_lifecycle(later)
+    scheduler._remember_tier_hit(later, sid, 0)  # counted from chunk 0
 
     def answer(chunks_in_store):
         scheduler._presence[sid] = bytes(chunks_in_store)
         scheduler._hit_save_floors.pop(sid, None)
         ranked_by = scheduler.peek_prefix_for_order(later)
-        hit = scheduler._answer_from_tier_hit(later, sid, 0)[0]
+        hit = scheduler.get_num_new_matched_tokens(later)[0]
         assert ranked_by == hit
         return hit
 
@@ -374,7 +376,7 @@ def test_a_hit_starts_where_hbms_ends(lazy):
     assert sid not in scheduler._load_specs  # nor the load it armed
     assert answer([0, 0, 1, 1]) == 4 * CHUNK
     del scheduler._presence[sid]  # the row went to the cap
-    assert scheduler._answer_from_tier_hit(later, sid, 0) == (0, False)
+    assert scheduler.get_num_new_matched_tokens(later) == (0, False)
     assert sid not in scheduler._load_specs
 
 
@@ -444,6 +446,26 @@ def test_an_answer_lasts_however_often_it_is_looked_at(lazy, make_worker, looks)
     scheduler.update_state_after_alloc(waiting)
     requests = scheduler.build_connector_meta().requests
     assert [r.req_id for r in requests if r.load_spec] == [waiting.id]
+
+
+def test_a_request_preempted_before_its_load_asks_without_one(lazy, monkeypatch):
+    """HBM's run ends inside a chunk: the request is to compute the rest of it, then
+    load. Preempted on the way, it is looked at before the Store answered again."""
+    scheduler, pool, _ = lazy
+    first, waiting, sid = _waiting(lazy)
+    assert scheduler.get_num_new_matched_tokens(waiting) == (0, False)
+    scheduler.build_connector_meta()
+    _evict(pool, first.block_table[SIZE + 1 :])
+    scheduler._presence[sid] = bytes([0, 1, 1, 1])
+    assert scheduler.get_num_new_matched_tokens(waiting) == (4 * CHUNK, True)
+    waiting.num_cached_tokens = CHUNK + BLOCK
+    scheduler.update_state_after_alloc(waiting)
+    assert not scheduler.should_park_for_load_after_alloc(waiting)
+    assert sid in scheduler._load_specs and sid in scheduler._handoff_loads
+    waiting.num_cached_tokens = 0
+    monkeypatch.setattr(scheduler._lookup_client, "lookup", lambda *_, **__: None)
+    assert scheduler.get_num_new_matched_tokens(waiting) == (0, False)
+    assert sid not in scheduler._load_specs and sid not in scheduler._handoff_loads
 
 
 @pytest.mark.parametrize("by", ["prefetch_lookups", "lookup_pending"])
