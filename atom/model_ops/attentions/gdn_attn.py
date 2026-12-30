@@ -38,6 +38,7 @@ from atom.model_ops.mamba_ops.causal_conv1d import (
     PAD_SLOT_ID,
     compute_causal_conv1d_metadata,
 )
+from atom.model_ops.qwen4_exp.qsa_cache_rules import GDN_STATE_DTYPES
 from atom.utils import CpuGpuBuffer, envs
 from atom.utils.forward_context import (
     AttentionMetaData,
@@ -577,7 +578,27 @@ class GDNStateMixin(PoolRowsMixin):
         # The KDA recurrence accumulates in fp32 whatever the pool stores, so
         # the KDA models pick their storage dtype; everyone else keeps the
         # state at the model dtype.
-        if getattr(self.model_runner.config.hf_config, "model_type", None) in (
+        config = self.model_runner.config
+        hf = config.hf_config
+        text_config = getattr(hf, "text_config", hf)
+        model_type = getattr(text_config, "model_type", None)
+        if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
+            # Serving keeps the state at the model dtype, as it always has,
+            # whatever the checkpoint declares. A run that needs the
+            # recurrence's fp32 (an RL rollout scored against an fp32 trainer)
+            # asks for it with ``--hf-overrides '{"mamba_ssm_dtype":
+            # "float32"}'``: only that override is read, never the checkpoint's
+            # own ``mamba_ssm_dtype``.
+            requested = (config.hf_overrides or {}).get("mamba_ssm_dtype")
+            if requested is None:
+                return (config.torch_dtype, config.torch_dtype)
+            if requested not in GDN_STATE_DTYPES:
+                raise ValueError(
+                    f"unsupported mamba_ssm_dtype override: {requested!r} "
+                    f"(one of {sorted(GDN_STATE_DTYPES)})"
+                )
+            return (config.torch_dtype, GDN_STATE_DTYPES[requested])
+        if model_type in (
             "kimi_linear",
             "glm5_next_text",
         ):
@@ -588,10 +609,10 @@ class GDNStateMixin(PoolRowsMixin):
                     f"ATOM_GDN_SSM_DTYPE={requested!r} is not one of "
                     f"{sorted(_GDN_SSM_DTYPES)}."
                 )
-            return (self.model_runner.config.torch_dtype, temporal_dtype)
+            return (config.torch_dtype, temporal_dtype)
         return (
-            self.model_runner.config.torch_dtype,
-            self.model_runner.config.torch_dtype,
+            config.torch_dtype,
+            config.torch_dtype,
         )
 
     def _state_shape_for_runner(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -2315,13 +2336,14 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         result["flydsl_work_plan"] = self.refresh_flydsl_plan(
             var["context_lens"].gpu[:running_bs]
         )
-        # Where the draft token this step writes goes. Returned, because a
-        # builder that returns no `slot_mapping` sends `EagleProposer` down its
-        # MLA branch, `kv_indices[kv_indptr[1:] - 1]`: a token slot at page
-        # size 1, but here a PAGE id, which the draft's KV write then treats as
-        # a token slot. That lands the MTP layer's K/V in block `id //
+        # Where the draft token this step writes goes: the slot of each row's
+        # newest token, -1 on a pad row. `EagleProposer` writes the draft's KV
+        # at exactly the `slot_mapping` a builder returns and has no fallback,
+        # so a builder returning none would leave the verify step's slots
+        # there. (The fallback it once had, `kv_indices[kv_indptr[1:] - 1]`, is
+        # a PAGE id here and put the MTP layer's K/V in block `id //
         # block_size` -- some other request's KV, or the units of a PAGE state
-        # checkpoint, whose image then restores corrupted.
+        # checkpoint, whose image then restores corrupted.)
         # A warmup's fabricated context_lens can point past block_tables, and
         # an idle rank's draft writes nowhere anyway: every row is padding.
         dummy = get_forward_context().context.is_dummy_run

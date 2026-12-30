@@ -25,9 +25,10 @@ import shutil
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import torch
 
@@ -59,6 +60,7 @@ from atomrl.insight.api.identity import (
     RESPONSE_ID_COLUMN,
     drop_id_columns,
 )
+from atomrl.insight.api.launch import LaunchPatch, WorkerSpec
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
 from atomrl.trainer.option_paths import TrainerPath, check_setup
@@ -592,10 +594,26 @@ class RLTrainer:
     observer: Observer = NULL_OBSERVER
     launch_hook: LaunchHook = NULL_LAUNCH_HOOK
     _insight_sync_id: int = 0
+    # Weight-sync bookkeeping; class defaults so a trainer built without
+    # __init__ starts at version 0 with nothing pending.
+    _rollout_weight_version: int = 0
+    _pending_rollout_weight_version: int | None = None
+    _joint_weight_sync_fail_stop: bool = False
+    _ray_use_atom: bool = False
+    _gen_backend: str = ""
 
     def __init__(self, config: AtomRLConfig) -> None:
         self.config = config
         self.global_step: int = 0
+        # Rollout refits are independent of optimizer/global steps. A joint
+        # target+draft proposal stays pending until both scopes commit; a
+        # failed one is fail-stop (the run restarts and resumes via refit).
+        self._rollout_weight_version: int = 0
+        self._pending_rollout_weight_version: int | None = None
+        self._joint_resume_refit_required = False
+        self._resume_rollout_refit_completed = False
+        self._joint_weight_sync_fail_stop = False
+        self._joint_weight_sync_fail_stop_reason: str | None = None
         self.last_metrics: dict[str, float] = {}
         self.callbacks: list[Callback] = []
         self._algorithm: Any = None
@@ -658,6 +676,10 @@ class RLTrainer:
         self._ray_vllm_engine: Any = None
         self._ray_rollout_mgr: Any = None
         self._last_weight_sync_metrics: dict[str, float] = {}
+        self._last_rollout_spec_metrics: dict[str, float]
+        self._last_rollout_spec_snapshot: dict[str, Any] | None
+        self._reset_rollout_spec_tracking()
+        self._last_sync_rollout_gen_time = 0.0
         self._is_distributed: bool = torch.distributed.is_initialized()
         self._rank: int = torch.distributed.get_rank() if self._is_distributed else 0
         self._world_size: int = (
@@ -667,6 +689,49 @@ class RLTrainer:
         self._device = torch.device(
             f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
         )
+
+    def _configure_tokenizer(self, tokenizer: Any) -> None:
+        """Install the tokenizer and align trainer scoring to its real vocabulary."""
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        tokenizer.padding_side = "left"
+        vocab_size = len(tokenizer)
+        configured = int(
+            getattr(
+                self.config.policy.training,
+                "sampled_logprob_vocab_size",
+                0,
+            )
+            or 0
+        )
+        if configured not in (0, vocab_size):
+            raise ValueError(
+                "policy.training.sampled_logprob_vocab_size="
+                f"{configured} does not match tokenizer vocabulary {vocab_size}"
+            )
+        masks_tail = self._gen_backend == "atom" and self._rollout_kind == "ray_http"
+        if configured and not masks_tail:
+            raise ValueError(
+                "policy.training.sampled_logprob_vocab_size="
+                f"{configured} masks the padded vocabulary tail, which only the "
+                "ATOM Ray rollout (transport ray_http) blanks; got "
+                f"generation_backend={self._gen_backend!r}, rollout "
+                f"{self._rollout_kind!r}. Leave it at 0."
+            )
+        # Only the ATOM Ray rollout blanks the padded vocabulary tail
+        # (``true_vocab_size``, passed to its engines from this number); other
+        # rollouts, the non-Ray ATOM engine included, sample from the full
+        # logits, so masking the trainer would make it disagree with them. The
+        # config field is what every Ray worker arms its mask from
+        # (``BaseWorker``), so it is written for that rollout only.
+        if masks_tail:
+            self.config.policy.training.sampled_logprob_vocab_size = vocab_size
+            from atomrl.engine.training.packing import (
+                configure_sampled_logprob_vocab,
+            )
+
+            configure_sampled_logprob_vocab(vocab_size)
+        self._tokenizer = tokenizer
 
     def setup(self) -> None:
         """Initialize models, optimizer, dataset, and algorithm."""
@@ -789,12 +854,9 @@ class RLTrainer:
 
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
-        self._tokenizer = AutoTokenizer.from_pretrained(
-            model_name, trust_remote_code=True
+        self._configure_tokenizer(
+            AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
         )
-        if self._tokenizer.pad_token is None:
-            self._tokenizer.pad_token = self._tokenizer.eos_token
-        self._tokenizer.padding_side = "left"
 
         kl_coeff = 0.0
         algo_name = self.config.algorithm.name.lower()
@@ -1118,43 +1180,212 @@ class RLTrainer:
         )
 
     def _release_actor_cached_memory(
-        self, release_runtime_caches: bool = False
+        self, before: str | None = None, release_runtime_caches: bool = False
     ) -> None:
         """Drop the actors' cached-but-unused device memory before a colocated
         rollout engine wakes; with ``release_runtime_caches``, also the engines'
         rotary tables and FP8 weight copies (``free_cached_memory``).
 
-        Both engines wake into what the driver reports free. ATOM subtracts
-        everything occupied on the device (``non_torch``) from
-        ``gpu_memory_utilization x total`` when it sizes its KV cache, so the
-        post-shard allocator cache of a colocated FSDP2 actor -- 113.6 GiB for
-        Qwen3-30B-A3B -- would drive that budget negative; vLLM on ROCm wakes its
-        KV cache into the same free memory, which a Megatron actor's training
-        peak in the cache (198 GiB reserved, 53 GiB live for Qwen3-30B-A3B at
-        EP=8) leaves too small.
+        Both engines size their allocations from driver-visible free memory.
+        The driver can take time to clear a large release. For ATOM, an early
+        weight wake can overlap that work with synchronization. Wait for the
+        release before waking the KV cache. A vLLM rollout does not wait for
+        the driver, as before these waits were added for ATOM.
         """
         if self._actor_wg is None:
             return
-        stats = self._actor_wg.execute_all_sync(
-            "free_cached_memory", release_runtime_caches=release_runtime_caches
-        )
+        kwargs: dict[str, Any] = {}
+        if not self._ray_use_atom:
+            kwargs["wait"] = False
+        elif before == "kv_cache":
+            kwargs["drain"] = True
+        elif before == "weights":
+            need = self._atom_weight_wake_bytes()
+            if need is not None:
+                kwargs["need_free_bytes"] = need
+        if release_runtime_caches:
+            kwargs["release_runtime_caches"] = True
+        stats = self._actor_wg.execute_all_sync("free_cached_memory", **kwargs)
         freed_gb = sum(
             (s.get("reserved_before_bytes", 0.0) - s.get("reserved_after_bytes", 0.0))
             for s in stats
         ) / (1 << 30)
-        logger.info(
-            "Released actor allocator cache before a wake: %.2f GiB over %d ranks.",
+        timeouts = sum(bool(s.get("free_wait_timed_out")) for s in stats)
+        log = logger.warning if timeouts else logger.info
+        log(
+            "Released actor allocator cache before the %s wake: %.2f GiB over %d "
+            "ranks, waited %.1f s for the driver (%d timed out).",
+            before or "rollout",
             freed_gb,
             len(stats),
+            max((float(s.get("free_wait_s", 0.0)) for s in stats), default=0.0),
+            timeouts,
         )
+
+    @staticmethod
+    def _rollout_spec_metrics(
+        before: dict[str, Any], after: dict[str, Any]
+    ) -> dict[str, float]:
+        """Convert two cumulative snapshots into exact rollout-local metrics."""
+        before_enabled = bool(before.get("enabled", False))
+        after_enabled = bool(after.get("enabled", False))
+        if not before_enabled and not after_enabled:
+            return {"rollout/spec_enabled": 0.0}
+        if before_enabled and not after_enabled:
+            raise RuntimeError(
+                "speculative counters regressed: statistics became disabled"
+            )
+
+        before_replicas = before.get("replica_statistics")
+        after_replicas = after.get("replica_statistics")
+        if before_replicas is not None or after_replicas is not None:
+            if (
+                before_replicas is None
+                or after_replicas is None
+                or len(before_replicas) != len(after_replicas)
+            ):
+                raise RuntimeError(
+                    "speculative counters regressed: replica set changed"
+                )
+            for replica, (replica_before, replica_after) in enumerate(
+                zip(before_replicas, after_replicas)
+            ):
+                try:
+                    RLTrainer._rollout_spec_metrics(replica_before, replica_after)
+                except RuntimeError as exc:
+                    raise RuntimeError(
+                        f"speculative replica {replica} counters regressed: {exc}"
+                    ) from exc
+
+        before_distribution = {
+            int(position): int(count)
+            for position, count in before.get("distribution", {}).items()
+        }
+        after_distribution = {
+            int(position): int(count)
+            for position, count in after.get("distribution", {}).items()
+        }
+        counter_names = ("total_draft_tokens", "total_accepted_tokens")
+        deltas: dict[str, int] = {}
+        for name in counter_names:
+            old = int(before.get(name, 0)) if before_enabled else 0
+            new = int(after.get(name, 0))
+            if new < old:
+                raise RuntimeError(
+                    f"speculative counter {name} regressed from {old} to {new}"
+                )
+            deltas[name] = new - old
+
+        distribution_delta: dict[int, int] = {}
+        for position in sorted(set(before_distribution) | set(after_distribution)):
+            old = before_distribution.get(position, 0) if before_enabled else 0
+            new = after_distribution.get(position, 0)
+            if new < old:
+                raise RuntimeError(
+                    "speculative distribution counter "
+                    f"{position} regressed from {old} to {new}"
+                )
+            distribution_delta[position] = new - old
+
+        total_steps = sum(distribution_delta.values())
+        draft_tokens = deltas["total_draft_tokens"]
+        accepted_tokens = deltas["total_accepted_tokens"]
+        metrics = {
+            "rollout/spec_enabled": 1.0,
+            "rollout/spec_total_steps": float(total_steps),
+            "rollout/spec_total_draft_tokens": float(draft_tokens),
+            "rollout/spec_total_accepted_tokens": float(accepted_tokens),
+            "rollout/spec_acceptance_rate": (
+                accepted_tokens / draft_tokens if draft_tokens else 0.0
+            ),
+            "rollout/spec_acceptance_length": (
+                1 + accepted_tokens / total_steps if total_steps else 0.0
+            ),
+        }
+        for position, count in distribution_delta.items():
+            metrics[f"rollout/spec_distribution_count/{position}"] = float(count)
+            metrics[f"rollout/spec_distribution_percent/{position}"] = (
+                count / total_steps if total_steps else 0.0
+            )
+        return metrics
+
+    def _reset_rollout_spec_tracking(self) -> None:
+        """Start a new rollout-server cumulative-counter lifetime."""
+        self._last_rollout_spec_metrics = {}
+        self._last_rollout_spec_snapshot = None
+
+    def _get_rollout_spec_statistics(self) -> dict[str, Any]:
+        manager = getattr(self, "_ray_rollout_mgr", None)
+        get_statistics = getattr(manager, "get_mtp_statistics", None)
+        if get_statistics is None:
+            return {"enabled": False}
+        return get_statistics()
+
+    def _collect_sync_rollout_and_sleep(self, step: int, num_generations: int) -> tuple:
+        """Collect rollout *step* on the pair produced by updates ``< step``.
+
+        Thus step 0 measures the initial policy and initial draft, while step 1
+        measures the pair published by update 0. MTP counters are cumulative
+        across sleep/refit, so snapshots immediately around collection are
+        subtracted without resetting any server.
+        """
+        if self.config.policy.draft.enabled:
+            self._release_actor_cached_memory()
+        before = self._get_rollout_spec_statistics()
+        previous_after = getattr(self, "_last_rollout_spec_snapshot", None)
+        if previous_after is not None:
+            try:
+                self._rollout_spec_metrics(previous_after, before)
+            except RuntimeError as exc:
+                self._last_rollout_spec_metrics = {
+                    "rollout/spec_enabled": 0.0,
+                    "rollout/spec_valid": 0.0,
+                }
+                message = (
+                    f"speculative counters before rollout step {step} regressed: {exc}"
+                )
+                if not self.config.policy.draft.enabled:
+                    # Speculative statistics are only telemetry here: a server
+                    # whose counters restarted must not end a run that never
+                    # asked for draft co-training.
+                    logger.warning("%s; skipping this step's spec metrics", message)
+                    previous_after = None
+                else:
+                    logger.error(message)
+                    self._ray_vllm_engine.sleep()
+                    raise RuntimeError(message) from exc
+        generation_start = time.time()
+        rollout = self._collect_rollout_batch(step, num_generations)
+        self._last_sync_rollout_gen_time = time.time() - generation_start
+        after = self._get_rollout_spec_statistics()
+        self._ray_vllm_engine.sleep()
+        try:
+            self._last_rollout_spec_metrics = self._rollout_spec_metrics(before, after)
+        except RuntimeError as exc:
+            self._last_rollout_spec_metrics = {
+                "rollout/spec_enabled": 0.0,
+                "rollout/spec_valid": 0.0,
+            }
+            if self.config.policy.draft.enabled:
+                raise
+            logger.warning(
+                "speculative counters regressed during rollout step %d: %s; "
+                "skipping its spec metrics",
+                step,
+                exc,
+            )
+        self._last_rollout_spec_snapshot = after
+        return rollout
 
     @property
     def _releases_memory_for_rollout(self) -> bool:
         """``release_grads_between_updates`` (megatron_native) also hands a
         colocated rollout the actors' allocator cache, rotary tables and FP8
         weight copies, before it is set up and before every weight sync."""
+        if not self._megatron_native:
+            return False
         meg = self.config.policy.training.megatron_cfg
-        return bool(self._megatron_native and meg.release_grads_between_updates)
+        return bool(meg.release_grads_between_updates)
 
     def _release_actor_memory_for_colocated_rollout(self) -> None:
         """With ``release_grads_between_updates``, release the actors' device
@@ -1170,10 +1401,55 @@ class RLTrainer:
         ):
             self._release_actor_cached_memory(release_runtime_caches=True)
 
+    def _atom_weight_wake_bytes(self) -> float | None:
+        """What one GPU needs free before ATOM wakes its weights, or None.
+
+        The checkpoint's size over the replica manager's TP, with a quarter on
+        top, plus the IPC buckets and 8 GiB. None for vLLM, whose release does
+        not wait. None (wait for the whole release) when the checkpoint's or the
+        export's size cannot be read; that is memoized and logged once.
+        """
+        if not self._ray_use_atom:
+            return None
+        if hasattr(self, "_atom_wake_bytes"):
+            return self._atom_wake_bytes
+        gen = self.config.policy.generation
+        value = None
+        try:
+            root = Path(self.config.policy.model_name)
+            index = root / "model.safetensors.index.json"
+            if index.exists():
+                total = float(json.loads(index.read_text())["metadata"]["total_size"])
+            else:
+                total = float(sum(p.stat().st_size for p in root.glob("*.safetensors")))
+            if total > 0:
+                tp = int(self._ray_rollout_mgr.tensor_parallel_size)
+                # The sender floors the bucket at its largest export. ATOM
+                # reads it in place and repacks it into whole MiB on GPU 0.
+                # TP also allocates a per-device copy, including on GPU 0 itself.
+                sizes = self._actor_wg.execute_all_sync("atom_export_size")
+                if sizes and all(size is not None and size > 0 for size in sizes):
+                    configured = int(gen.vllm_cfg.update_weights_bucket_megabytes) << 20
+                    bucket = max(configured, max(sizes))
+                    repacked = ((bucket + (1 << 20) - 1) >> 20) << 20
+                    buffers = bucket + (2 if tp > 1 else 1) * repacked
+                    value = 1.25 * total / tp + buffers + 8 * (1 << 30)
+        except (OSError, KeyError, TypeError, ValueError):
+            value = None
+        if value is None:
+            logger.warning(
+                "ATOM weight-wake budget unknown (checkpoint or export size "
+                "unreadable): every weight wake waits for the actors' whole "
+                "release."
+            )
+        self._atom_wake_bytes = value
+        return value
+
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
     ) -> None:
         """Build colocated ATOM rollout replicas + client on the Ray controller path."""
+        self._reset_rollout_spec_tracking()
         from atomrl.engine.inference.atom_ray_server import ATOMReplicaManager
         from atomrl.engine.inference.vllm_http_engine import VLLMHttpEngine
 
@@ -1182,6 +1458,13 @@ class RLTrainer:
             vcfg, "max_model_len", None
         )
         quant_cfg = getattr(atom_cfg, "online_quant_config", None)
+        socket_timeout_ms = str(int(self.config.weight_sync.timeout_s) * 1000)
+        if self.config.policy.draft.enabled:
+            os.environ["LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS"] = socket_timeout_ms
+        else:
+            os.environ.setdefault(
+                "LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS", socket_timeout_ms
+            )
         vllm_quant = str(getattr(vcfg, "quantization", "") or "")
         if quant_cfg is None and vllm_quant in {"fp8_per_block", "per_block_fp8"}:
             quant_cfg = {"global_quant_config": "per_block_fp8"}
@@ -1217,11 +1500,28 @@ class RLTrainer:
         if quant_cfg:
             engine_kwargs["online_quant_config"] = quant_cfg
 
+        # The rollout blanks the padded lm_head tail from the same number the
+        # trainer masks scoring with: one source, no second tokenizer lookup.
+        mask_vocab = int(
+            getattr(self.config.policy.training, "sampled_logprob_vocab_size", 0) or 0
+        )
+        if mask_vocab:
+            engine_kwargs["true_vocab_size"] = mask_vocab
+
         extra = getattr(atom_cfg, "engine_kwargs", {}) or {}
         if extra:
             engine_kwargs.update(dict(extra))
 
         colocation_wg = getattr(self, "_rollout_wg", None) or self._actor_wg
+        # IPC maps actors to replicas by TP alone. Use the same effective
+        # DP value as the replica manager, including engine_kwargs overrides.
+        if (
+            colocation_wg is self._actor_wg
+            and int(engine_kwargs["data_parallel_size"] or 1) != 1
+        ):
+            raise ValueError(
+                "Colocated ATOM requires data_parallel_size=1 within each replica."
+            )
         if colocation_wg is not self._actor_wg:
             logger.info(
                 "ATOM replicas will be placed on rollout workers (separation mode)."
@@ -1232,7 +1532,9 @@ class RLTrainer:
             engine_kwargs,
             max_concurrency=max(8, int(vcfg.max_num_seqs)),
             base_seed=(int(seed) if seed is not None else None),
-            launch_hook=self.launch_hook,
+            launch_hook=self._weight_sync_launch_hook(),
+            draft_cotraining_enabled=bool(self.config.policy.draft.enabled),
+            initial_weight_version=int(self._rollout_weight_version),
         )
         mgr.create()
         self._ray_rollout_mgr = mgr
@@ -1242,7 +1544,7 @@ class RLTrainer:
             enable_sleep=bool(vcfg.enable_sleep_mode),
         )
         weight_backend = str(getattr(self.config.weight_sync, "backend", "auto"))
-        if weight_backend == "rdma":
+        if self.config.weight_sync.enabled and weight_backend == "rdma":
             # Built once at startup and held for the run: the RCCL group is
             # persistent, so per-step sync is a broadcast rather than a
             # rendezvous. Mirrors _setup_ray_vllm_rollout.
@@ -1297,6 +1599,10 @@ class RLTrainer:
         ``[batch, seq_len-1, num_layers, top_k]`` and align with the left-padded
         token/log-prob positions.
         """
+        if getattr(self, "_joint_resume_refit_required", False):
+            raise RuntimeError(
+                "generation is guarded until the resumed joint rollout refit completes"
+            )
         want_lp = bool(self.config.policy.generation.vllm_cfg.calculate_log_probs)
         expanded = [
             ids
@@ -1671,43 +1977,317 @@ class RLTrainer:
         """Can every actor find an IPC peer sitting on its own GPU?
 
         The sender addresses ``replica rank//TP, tp-rank rank%TP``
-        (``actor_worker.update_weights_ipc_send``), so what matters is whether
-        the rollout side publishes a socket per TP worker:
+        (``actor_worker.update_weights_ipc_send``), so what matters is how the
+        rollout side maps its sockets to TP workers:
 
         * vLLM's ``vLLMColocateWorkerExtension._get_zmq_handle`` keys on
           ``self.local_rank``, so a TP=N replica exposes N endpoints and any
           ``replicas * TP == actors`` layout pairs up one-to-one.
         * ATOM's ``ATOMRayServer._get_zmq_handle`` is hardcoded to ``rank-0``,
-          i.e. one endpoint per replica whatever TP is, so only TP=1 works
-          there. That single-backend limitation used to gate both engines,
-          which silently sent every TP>1 vLLM run down the safetensors path --
-          54.8 GB through /dev/shm per step on the 4-layer DSv4 slice.
+          i.e. one endpoint per replica whatever TP is, and ATOM's weight loader
+          copies every bucket to each GPU of its replica. So the actor on the
+          replica's first GPU sends and the others send nothing
+          (``actor_worker.update_weights_ipc_send``), and the same
+          ``replicas * TP == actors`` layout pairs up.
+
         """
         workers = int(self._actor_wg.num_workers)
         replicas = int(getattr(mgr, "num_replicas", 0) or 0)
         if replicas == workers:
             return True
         tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
-        return bool(getattr(self, "_ray_use_vllm", False)) and replicas * tp == workers
+        return replicas * tp == workers
+
+    def _join_weight_sync_refs(
+        self,
+        refs: list[tuple[str, Any]],
+        *,
+        phase: str,
+    ) -> list[tuple[str, Any]]:
+        """Drain every started transfer task before surfacing the first failure."""
+        import ray
+
+        pending = {ref: role for role, ref in refs}
+        results: list[tuple[str, Any]] = []
+        first_error: Exception | None = None
+        timeout_s = float(getattr(self.config.weight_sync, "timeout_s", 600))
+        deadline = time.monotonic() + timeout_s
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if first_error is None:
+                    first_error = TimeoutError(
+                        f"{phase} weight sync timed out after {timeout_s:.1f}s"
+                    )
+                break
+            done, _ = ray.wait(
+                list(pending),
+                num_returns=1,
+                timeout=remaining,
+            )
+            if not done:
+                continue
+            ref = done[0]
+            role = pending.pop(ref)
+            try:
+                results.append((role, ray.get(ref)))
+            except Exception as exc:  # noqa: BLE001 - drain every peer first
+                if first_error is None:
+                    first_error = exc
+                    # A failed receiver parks its sender in recv(); give the
+                    # peers a bounded window to unwind instead of waiting out
+                    # the whole transfer deadline before the error surfaces.
+                    deadline = min(deadline, time.monotonic() + 30.0)
+
+        # Ask only timed-out tasks to cancel, then give actor methods and their
+        # ZMQ timeout handlers a bounded chance to unwind.
+        for ref in pending:
+            try:
+                ray.cancel(ref, force=False)
+            except Exception:
+                logger.warning(
+                    "Could not cooperatively cancel timed-out %s task",
+                    phase,
+                    exc_info=True,
+                )
+        grace_s = min(5.0, max(0.1, timeout_s * 0.1))
+        grace_deadline = time.monotonic() + grace_s
+        while pending:
+            remaining = grace_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, _ = ray.wait(
+                list(pending),
+                num_returns=1,
+                timeout=remaining,
+            )
+            if not done:
+                continue
+            ref = done[0]
+            role = pending.pop(ref)
+            try:
+                results.append((role, ray.get(ref)))
+            except Exception as exc:  # noqa: BLE001 - drain every peer first
+                if first_error is None:
+                    first_error = exc
+        if pending:
+            reason = (
+                f"{phase} weight sync left {len(pending)} task(s) running after "
+                f"timeout and {grace_s:.1f}s cancellation grace"
+            )
+            joint = bool(self.config.policy.draft.enabled)
+            if joint:
+                self._mark_joint_weight_sync_fail_stop(reason)
+            if joint:
+                # Only a joint sync has a fail-stop contract (the run restarts
+                # its actors); a plain policy sync must not have its trainer
+                # actors killed because a transfer ran long.
+                for ref in pending:
+                    try:
+                        ray.cancel(ref, force=True)
+                    except Exception:
+                        logger.warning(
+                            "Could not force-cancel fail-stop %s task",
+                            phase,
+                            exc_info=True,
+                        )
+            if joint:
+                raise RuntimeError(
+                    f"joint weight sync entered fail-stop: {reason}; restart actor "
+                    "and rollout servers before retrying"
+                ) from first_error
+            raise first_error or TimeoutError(reason)
+        if first_error is not None:
+            raise first_error
+        return results
+
+    def _mark_joint_weight_sync_fail_stop(self, reason: str) -> None:
+        if bool(self.config.policy.draft.enabled):
+            self._joint_weight_sync_fail_stop = True
+            self._joint_weight_sync_fail_stop_reason = str(reason)
+
+    def _commit_rollout_weight_version(self, version: int) -> None:
+        self._rollout_weight_version = int(version)
+        self._pending_rollout_weight_version = None
+        self._joint_resume_refit_required = False
+
+    def _reconcile_joint_weight_status(self, mgr, version: int) -> str:
+        """Return ``committed``, ``draft``, or ``target`` for one exact state."""
+        import ray
+
+        statuses = []
+        first_error: Exception | None = None
+        for server in mgr.servers:
+            try:
+                statuses.append(ray.get(server.get_joint_weight_status.remote()))
+            except Exception as exc:  # noqa: BLE001 - query every server
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise RuntimeError(
+                f"could not reconcile joint weight version {version} on every server"
+            ) from first_error
+        if not statuses:
+            raise RuntimeError("joint weight reconciliation found no rollout servers")
+
+        fingerprints = {
+            (
+                int(status.get("target_version", -1)),
+                int(status.get("draft_version", -1)),
+                int(status.get("active_version", -1)),
+                bool(status.get("in_progress")),
+                bool(status.get("failed")),
+            )
+            for status in statuses
+        }
+        if len(fingerprints) != 1:
+            reason = (
+                f"mixed joint weight states for proposed version {version}: {statuses}"
+            )
+            self._mark_joint_weight_sync_fail_stop(reason)
+            raise RuntimeError(
+                f"{reason}; fail-stop rather than guessing which scope to resend"
+            )
+
+        target, draft, active, in_progress, failed = next(iter(fingerprints))
+        if active == version and not in_progress and not failed:
+            return "committed"
+        if target == version and draft < version and active < version:
+            return "draft"
+        baseline = int(self._rollout_weight_version)
+        if (
+            target == draft == active == baseline
+            and baseline < version
+            and not in_progress
+        ):
+            return "target"
+
+        reason = (
+            f"ambiguous joint weight state for proposed version {version}: "
+            f"{statuses[0]}"
+        )
+        self._mark_joint_weight_sync_fail_stop(reason)
+        raise RuntimeError(f"{reason}; restart actor and rollout servers")
+
+    def _ensure_resumed_rollout_refit(self) -> bool:
+        """Perform a resumed rollout reconstruction at most once."""
+        if self._resume_rollout_refit_completed:
+            return False
+        rollout_engine = self._ray_vllm_engine
+        if not bool(getattr(rollout_engine, "is_sleeping", False)):
+            rollout_engine.sleep()
+        self._sync_weights_ipc()
+        self._resume_rollout_refit_completed = True
+        return True
+
+    def _validate_joint_weight_sync_runtime(self, mgr, *, sleeping: bool) -> None:
+        workers = int(getattr(self._actor_wg, "num_workers", 0) or 0)
+        replicas = int(getattr(mgr, "num_replicas", 0) or 0)
+        tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
+        dp = int(getattr(mgr, "data_parallel_size", 1) or 1)
+        separated = getattr(self, "_rollout_wg", None) is not None
+        if separated:
+            backend = str(getattr(self.config.weight_sync, "backend", "auto"))
+            controller = getattr(self.config, "controller", None)
+            ray_config = getattr(controller, "ray", None)
+            one_step = bool(getattr(ray_config, "one_step_off_policy", False))
+            manager_actor_wg = getattr(mgr, "actor_wg", None)
+            if (
+                not one_step
+                or backend != "shared_folder"
+                or workers < 1
+                or workers != replicas
+                or tp != 1
+                or dp != 1
+                or manager_actor_wg is not self._rollout_wg
+            ):
+                raise ValueError(
+                    "separated online draft co-training currently requires the "
+                    "one-step topology with as many ATOM replicas as trainer "
+                    "workers, ATOM TP=1/DP=1, and "
+                    "weight_sync.backend='shared_folder'; got "
+                    f"one_step={one_step}, actors={workers}, replicas={replicas}, "
+                    f"TP={tp}, DP={dp}, backend={backend!r}"
+                )
+            if sleeping:
+                raise ValueError(
+                    "separated one-step online draft co-training cannot sleep"
+                )
+            return
+        manager_actor_wg = getattr(mgr, "actor_wg", self._actor_wg)
+        if (
+            workers < 1
+            or workers != replicas
+            or tp != 1
+            or dp != 1
+            or manager_actor_wg is not self._actor_wg
+        ):
+            raise ValueError(
+                "online draft co-training requires one actor per ATOM replica "
+                "from the same colocated worker group, with TP=1 and DP=1; got "
+                f"actors={workers}, replicas={replicas}, TP={tp}, DP={dp}"
+            )
+        if not sleeping or int(self.config.policy.generation.vllm_cfg.sleep_level) != 2:
+            raise ValueError(
+                "online draft co-training requires rollout "
+                "enable_sleep_mode=true and sleep_level=2"
+            )
+
+    def _complete_joint_rollout_sync(self, version: int, *, sleeping: bool) -> None:
+        """Publish a verified joint version only after generation residency returns."""
+        if sleeping:
+            self._ray_vllm_engine.wake(tags=["kv_cache"])
+        self._commit_rollout_weight_version(version)
 
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
 
-        The training actors (senders) and colocated vLLM workers (receivers) run
-        concurrently: each actor all-gathers its full BF16 weights and streams
-        them over CUDA IPC to its own replica's socket.
-
-        When the rollout engine cannot expose one IPC endpoint per actor, falls
-        back to a safetensors-on-disk path: actors export HF weights, the engine
-        reloads. See ``_ipc_endpoints_match_actors`` for when that applies.
+        Auto uses IPC for colocated layouts that match the actors. vLLM
+        exposes one endpoint per TP worker. ATOM uses one per replica, with
+        its first actor sending and the other actors joining the gathers.
+        A colocated layout mismatch falls back to local safetensors.
+        Separate ATOM workers need explicit shared_folder or supported RDMA.
+        The cross-node auto fallback requires an HTTP reload method that
+        only the vLLM manager provides.
         """
-        import ray
-
         mgr = self._ray_rollout_mgr
         if mgr is None or self._actor_wg is None:
             return
 
+        # A sleeping or resumed rollout also enters here outside the
+        # post-update sync. With sync disabled, keep ATOM's original weights.
+        if not self.config.weight_sync.enabled and self._ray_use_atom:
+            if self._ray_vllm_engine.is_sleeping:
+                # The KV cache wakes on the actors' GPUs only when colocated.
+                if getattr(self, "_rollout_wg", None) is None:
+                    self._release_actor_cached_memory(
+                        before="kv_cache",
+                        release_runtime_caches=self._releases_memory_for_rollout,
+                    )
+                self._ray_vllm_engine.wake(tags=["kv_cache"])
+            return
+
+        # check_setup has already refused trainer-side FP8 for ATOM.
+        fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
+
+        joint = bool(self.config.policy.draft.enabled)
+        rollout_engine = self._ray_vllm_engine
+        sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
+        if joint:
+            if getattr(self, "_joint_weight_sync_fail_stop", False):
+                raise RuntimeError(
+                    "joint weight sync is fail-stop and cannot retry safely; "
+                    "restart actor and rollout servers. Reason: "
+                    f"{self._joint_weight_sync_fail_stop_reason}"
+                )
+            self._validate_joint_weight_sync_runtime(mgr, sleeping=sleeping)
         backend = str(getattr(self.config.weight_sync, "backend", "auto"))
+        if joint and backend not in {"auto", "shared_folder"}:
+            raise ValueError(
+                "online draft co-training supports colocated IPC/SHM or the "
+                "separated one-step shared-folder transport, "
+                f"weight sync, got backend={backend!r}"
+            )
         if backend == "rdma":
             self._sync_weights_rdma(mgr)
             return
@@ -1720,9 +2300,14 @@ class RLTrainer:
                 "expected auto, shared_folder, or rdma"
             )
 
-        fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
         separated = getattr(self, "_rollout_wg", None) is not None
         if separated or not self._ipc_endpoints_match_actors(mgr):
+            if joint:
+                raise RuntimeError(
+                    "online draft co-training requires one colocated actor GPU "
+                    "and one TP1 ATOM draft checkpoint; safetensors fallback is "
+                    "not supported"
+                )
             if fp8_sync:
                 # The safetensors fallback exports BF16 through disk and has no
                 # quantization hook, so honouring fp8_quantize here would silently
@@ -1748,20 +2333,29 @@ class RLTrainer:
         vcfg = self.config.policy.generation.vllm_cfg
         bmb = int(vcfg.update_weights_bucket_megabytes)
         use_shm = bool(vcfg.use_shm)
-        sleeping = bool(getattr(self._ray_vllm_engine, "enable_sleep", False))
-
-        rollout_engine = self._ray_vllm_engine
 
         # Same numbering as the RDMA path, so a mismatch between the two ends is
         # an error here instead of a slow train/rollout divergence later.
-        version = int(self.global_step) + 1
+        version = self._pending_rollout_weight_version
+        if version is None:
+            version = self._rollout_weight_version + 1
+            self._pending_rollout_weight_version = version
+        elif joint and not getattr(self, "_joint_resume_refit_required", False):
+            # Only a resume refit enters with a pending joint version. Anything
+            # else means an earlier joint sync in this process raised before it
+            # committed; the train loop never retries one (the run exits and
+            # resumes through the refit), so refuse rather than resend blindly.
+            raise RuntimeError(
+                f"joint weight version {version} never committed; restart actor "
+                "and rollout servers and resume from the last checkpoint"
+            )
 
         # 0) return the actors' training-peak allocator cache first: the receivers
         # allocate their reload buffers as soon as they start, in their own
         # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
         # The engines' runtime caches go too with release_grads_between_updates.
-        self._actor_wg.execute_all_sync(
-            "free_cached_memory",
+        self._release_actor_cached_memory(
+            before="weights" if sleeping else None,
             release_runtime_caches=self._releases_memory_for_rollout,
         )
         # 1) wake weight memory before loading (only when sleep is in use).
@@ -1776,6 +2370,8 @@ class RLTrainer:
         # ATOM on its existing two-arg call; on, it is a vLLM-only feature and
         # weight_sync.validate_fp8_quantization_location already requires a vLLM
         # fp8_per_block model.
+        send_results: list[dict] = []
+        recv_results: list[dict] = []
         recv_kw = {"prequantized_fp8": True} if fp8_sync else {}
         recv = [
             s.update_weights_from_ipc.remote(use_shm, version, **recv_kw)
@@ -1787,26 +2383,71 @@ class RLTrainer:
             use_shm=use_shm,
             version=version,
             fp8_quantize=fp8_sync,
+            rollout_tp=int(mgr.tensor_parallel_size),
+            is_atom=self._ray_use_atom,
         )
-        # Join as they finish rather than senders-then-receivers. The two sides
-        # are a ZMQ REQ/REP pair, so a receiver that raises leaves its socket
-        # closed with the sender parked in recv() forever: waiting on the
-        # senders first turns any receiver-side error into a silent hang that
-        # only a stack dump explains. Taking whichever finishes first re-raises
-        # the real exception within a bucket's time.
-        send_set = set(send)
-        send_results: list[dict] = []
-        recv_results: list[dict] = []
-        pending = list(send) + list(recv)
-        while pending:
-            done, pending = ray.wait(pending, num_returns=1)
-            val = ray.get(done[0])
-            if done[0] in send_set:
-                if isinstance(val, dict):
+        try:
+            joined = self._join_weight_sync_refs(
+                [("sender", ref) for ref in send] + [("receiver", ref) for ref in recv],
+                phase="target",
+            )
+        except Exception:
+            if not joint:
+                raise
+            if self._joint_weight_sync_fail_stop:
+                raise
+            # Production path: the post-update sync in train() (and the
+            # resume refit) lands here when a target sender or receiver
+            # raises. The receivers may still have committed the target
+            # (e.g. a sender failed after its last bucket was acked), so ask
+            # the servers instead of guessing: finish with the draft if they
+            # hold the target, otherwise re-raise and let the run fail.
+            reconciled = self._reconcile_joint_weight_status(mgr, version)
+            if reconciled == "committed":
+                self._complete_joint_rollout_sync(version, sleeping=sleeping)
+                return
+            if reconciled != "draft":
+                raise
+        else:
+            for role, val in joined:
+                if role == "sender" and isinstance(val, dict):
                     send_results.append(val)
-            elif isinstance(val, list):
-                recv_results.extend(
-                    r for r in val if isinstance(r, dict) and "total_s" in r
+                elif role == "receiver" and isinstance(val, list):
+                    recv_results.extend(
+                        r for r in val if isinstance(r, dict) and "total_s" in r
+                    )
+
+        if joint:
+            draft_recv = [
+                server.update_draft_weights_from_ipc.remote(use_shm, version)
+                for server in mgr.servers
+            ]
+            draft_send = self._actor_wg.execute_all_async(
+                "update_draft_weights_ipc_send",
+                bucket_size_mb=bmb,
+                use_shm=use_shm,
+                version=version,
+                rollout_tp=int(mgr.tensor_parallel_size),
+                is_atom=self._ray_use_atom,
+            )
+            try:
+                self._join_weight_sync_refs(
+                    [("sender", ref) for ref in draft_send]
+                    + [("receiver", ref) for ref in draft_recv],
+                    phase="draft",
+                )
+            except Exception:
+                if self._joint_weight_sync_fail_stop:
+                    raise
+                # Same production path for the draft phase: a reply can fail
+                # after the servers activated the joint version.
+                if self._reconcile_joint_weight_status(mgr, version) == "committed":
+                    self._complete_joint_rollout_sync(version, sleeping=sleeping)
+                    return
+                raise
+            if self._reconcile_joint_weight_status(mgr, version) != "committed":
+                raise RuntimeError(
+                    f"draft phase for version {version} returned without publishing it"
                 )
         if send_results:
 
@@ -1874,8 +2515,18 @@ class RLTrainer:
                     "\n        ".join(_fmt(r) for r in send_results),
                     "\n        ".join(_fmt(r) for r in recv_results),
                 )
-        # 3) wake KV cache so the next rollout can run.
-        if sleeping:
+        # 3) wake KV cache so the next rollout can run. The export's buckets and
+        # layout conversions went back to the actors' allocator caches after the
+        # release above; ATOM sized its KV cache without them, so they go back to
+        # the driver first. With them held, Qwen3-32B's KV wake overcommitted the
+        # device, KFD evicted the actors' memory, and RCCL deadlocked later.
+        if sleeping and self._ray_use_atom:
+            self._release_actor_cached_memory(before="kv_cache")
+        if joint:
+            self._complete_joint_rollout_sync(version, sleeping=sleeping)
+        else:
+            self._commit_rollout_weight_version(version)
+        if sleeping and not joint:
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_rdma(self, mgr) -> None:
@@ -1984,7 +2635,7 @@ class RLTrainer:
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_safetensors(self, mgr) -> None:
-        """Weight sync for TP>1 ATOM: export HF weights to /dev/shm, ATOM reloads."""
+        """Export HF weights to the configured shared folder or the local fallback."""
         t0 = time.time()
         rollout_engine = self._ray_vllm_engine
         sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
@@ -2000,6 +2651,105 @@ class RLTrainer:
         )
         sync_dir = Path(configured_dir)
         sync_dir.mkdir(parents=True, exist_ok=True)
+        joint = bool(self.config.policy.draft.enabled)
+        if joint:
+            version = self._pending_rollout_weight_version
+            if version is None:
+                version = self._rollout_weight_version + 1
+                self._pending_rollout_weight_version = version
+            run_id = getattr(self, "_joint_weight_sync_run_id", None)
+            if run_id is None:
+                run_id = uuid4().hex
+                self._joint_weight_sync_run_id = run_id
+            version_dir = sync_dir / f"run-{run_id}" / f"version-{version}"
+            manifest_path = version_dir / "manifest.json"
+            if not manifest_path.is_file():
+                if version_dir.exists():
+                    shutil.rmtree(version_dir)
+                policy_dir = version_dir / "policy"
+                draft_dir = version_dir / "draft"
+                policy_results = self._actor_wg.execute_all_sync(
+                    "export_state_dict_safetensors",
+                    sync_dir=str(policy_dir),
+                    publish_http=False,
+                )
+                draft_results = self._actor_wg.execute_all_sync(
+                    "export_draft_state_dict_safetensors",
+                    sync_dir=str(draft_dir),
+                )
+                policy_meta = next(
+                    result for result in policy_results if result.get("writer")
+                )
+                draft_meta = next(
+                    result for result in draft_results if result.get("writer")
+                )
+                manifest = {
+                    "format_version": 1,
+                    "run_id": run_id,
+                    "joint_version": int(version),
+                    "policy": {
+                        "path": "policy",
+                        "tensor_names": list(policy_meta["tensor_names"]),
+                        "total_bytes": int(policy_meta["total_bytes"]),
+                    },
+                    "draft": {
+                        "path": "draft",
+                        "tensor_names": list(draft_meta["tensor_names"]),
+                        "total_bytes": int(draft_meta["total_bytes"]),
+                    },
+                }
+                temporary_manifest = version_dir / "manifest.json.tmp"
+                temporary_manifest.write_text(
+                    json.dumps(manifest, indent=2),
+                    encoding="utf-8",
+                )
+                temporary_manifest.replace(manifest_path)
+            else:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest.get("run_id") != run_id:
+                    raise RuntimeError(
+                        f"joint snapshot run mismatch at {manifest_path}"
+                    )
+                policy_meta = {"total_bytes": int(manifest["policy"]["total_bytes"])}
+                draft_meta = {"total_bytes": int(manifest["draft"]["total_bytes"])}
+
+            try:
+                mgr.reload_joint_weights_from_path(
+                    str(version_dir),
+                    int(version),
+                    timeout_s=float(self.config.weight_sync.timeout_s),
+                )
+            except BaseException as exc:
+                self._mark_joint_weight_sync_fail_stop(
+                    f"joint shared-folder activation failed for version {version}: {exc}"
+                )
+                if version_dir.exists():
+                    shutil.rmtree(version_dir)
+                raise
+            self._commit_rollout_weight_version(version)
+            save_time = time.time() - t0
+            self._last_weight_sync_metrics = {
+                "timing/weight_sync_export_s": save_time,
+                "weight_sync/bytes": float(
+                    policy_meta["total_bytes"] + draft_meta["total_bytes"]
+                ),
+                "weight_sync/backend_shared_folder": 1.0,
+                "weight_sync/joint_version": float(version),
+            }
+            logger.info(
+                "Joint target+draft weight sync committed: version=%d path=%s "
+                "elapsed=%.1fs",
+                version,
+                version_dir,
+                save_time,
+            )
+            shutil.rmtree(version_dir)
+            try:
+                version_dir.parent.rmdir()
+            except OSError:
+                pass
+            return
+
         export_results = self._actor_wg.execute_all_sync(
             "export_state_dict_safetensors",
             sync_dir=str(sync_dir),
@@ -2062,29 +2812,49 @@ class RLTrainer:
         if sleeping:
             rollout_engine.wake(tags=["kv_cache"])
 
+    def _rdma_env(self) -> dict[str, str]:
+        if self.config.weight_sync.backend != "rdma":
+            return {}
+        rdma = self.config.weight_sync.rdma
+        env = {
+            "NCCL_IB_DISABLE": "0",
+            "NCCL_SOCKET_IFNAME": str(rdma.interface),
+            "NCCL_IB_HCA": str(rdma.hca),
+            "NCCL_IB_GID_INDEX": str(rdma.gid_index),
+        }
+        gdr_mode = str(rdma.gdr_mode).lower()
+        if gdr_mode == "required":
+            env["NCCL_NET_GDR_LEVEL"] = "PHB"
+        elif gdr_mode == "off":
+            env["NCCL_NET_GDR_LEVEL"] = "LOC"
+        elif gdr_mode != "auto":
+            raise ValueError(
+                f"weight_sync.rdma.gdr_mode must be off, auto, or required; got {rdma.gdr_mode!r}"
+            )
+        if str(rdma.online_staging) not in ("gpu", "cpu"):
+            raise ValueError(
+                f"weight_sync.rdma.online_staging must be gpu or cpu; got {rdma.online_staging!r}"
+            )
+        return env
+
+    def _weight_sync_launch_hook(self) -> LaunchHook:
+        # A prestarted Ray worker inherits the cluster environment, not
+        # changes made in the driver after the cluster started.
+        hook = self.launch_hook
+        env = self._rdma_env()
+        if not env:
+            return hook
+
+        class RDMALaunchHook:
+            def prepare_worker(self, spec: WorkerSpec) -> LaunchPatch:
+                patch = hook.prepare_worker(replace(spec, env={**spec.env, **env}))
+                return replace(patch, env={**patch.env, **env})
+
+        return RDMALaunchHook()
+
     def _setup_ray_controller(self) -> None:
         """Initialize Ray cluster + worker groups for actor/ref orchestration."""
-        if str(getattr(self.config.weight_sync, "backend", "auto")) == "rdma":
-            rdma_cfg = self.config.weight_sync.rdma
-            os.environ["NCCL_IB_DISABLE"] = "0"
-            os.environ["NCCL_SOCKET_IFNAME"] = str(rdma_cfg.interface)
-            os.environ["NCCL_IB_HCA"] = str(rdma_cfg.hca)
-            os.environ["NCCL_IB_GID_INDEX"] = str(rdma_cfg.gid_index)
-            gdr_mode = str(rdma_cfg.gdr_mode).lower()
-            if gdr_mode == "required":
-                os.environ["NCCL_NET_GDR_LEVEL"] = "PHB"
-            elif gdr_mode == "off":
-                os.environ["NCCL_NET_GDR_LEVEL"] = "LOC"
-            elif gdr_mode != "auto":
-                raise ValueError(
-                    f"weight_sync.rdma.gdr_mode must be off, auto, or required; "
-                    f"got {rdma_cfg.gdr_mode!r}"
-                )
-            if str(rdma_cfg.online_staging) not in ("gpu", "cpu"):
-                raise ValueError(
-                    f"weight_sync.rdma.online_staging must be gpu or cpu; "
-                    f"got {rdma_cfg.online_staging!r}"
-                )
+        os.environ.update(self._rdma_env())
         if RayCluster is None or RayWorkerGroup is None:
             raise RuntimeError(
                 "Ray controller modules are unavailable in this environment."
@@ -2100,6 +2870,11 @@ class RLTrainer:
         self._world_size = 1
 
         model_name = self.config.policy.model_name
+        from transformers import AutoTokenizer
+
+        self._configure_tokenizer(
+            AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
+        )
         cfg_dict = self._to_plain_dict(self.config)
         default_workers = max(
             1, self.config.cluster.num_nodes * self.config.cluster.gpus_per_node
@@ -2156,11 +2931,6 @@ class RLTrainer:
                 num_workers=rollout_role.num_workers,
                 worker_kwargs={},
             )
-            self._rollout_wg.start()
-            logger.info(
-                "Rollout placement workers started: %d workers (separation mode)",
-                rollout_role.num_workers,
-            )
 
         use_ref = kl_coeff > 0.0
         self._ref_in_actor = bool(use_ref and ray_cfg.ref_in_actor)
@@ -2192,7 +2962,7 @@ class RLTrainer:
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
                 role="actor+ref",
-                launch_hook=self.launch_hook,
+                launch_hook=self._weight_sync_launch_hook(),
             )
             fused_wg.start()
             self._rendezvous_ray_group(fused_wg)
@@ -2215,7 +2985,7 @@ class RLTrainer:
                 dispatch_mode=DispatchMode(actor_role.dispatch_mode),
                 detached=actor_role.detached,
                 role="actor",
-                launch_hook=self.launch_hook,
+                launch_hook=self._weight_sync_launch_hook(),
             )
             self._actor_wg.start()
             self._rendezvous_ray_group(self._actor_wg)
@@ -2227,6 +2997,17 @@ class RLTrainer:
             if self._ref_in_actor:
                 # Before _try_resume_ray_checkpoint: the reference is the initial model.
                 self._actor_wg.call_all("snapshot_reference_weights")
+
+        # Reserve actor GPUs first. On a one-node separated topology Ray assigns
+        # the remaining physical GPUs to these lightweight placement workers,
+        # which keeps actor ranks on 0..N-1 and rollout replicas on N..M-1.
+        if self._rollout_wg is not None:
+            self._rollout_wg.start()
+            logger.info(
+                "Rollout placement workers started after actors: %d workers "
+                "(separation mode)",
+                rollout_role.num_workers,
+            )
 
         # Megatron model-parallel (TP/PP/CP): the actor world is a
         # DP x (TP,PP,CP) mesh. All model-parallel members of one DP shard must
@@ -2284,15 +3065,6 @@ class RLTrainer:
             )
             return
 
-        from transformers import AutoTokenizer
-
-        self._tokenizer = AutoTokenizer.from_pretrained(
-            model_name, trust_remote_code=True
-        )
-        if self._tokenizer.pad_token is None:
-            self._tokenizer.pad_token = self._tokenizer.eos_token
-        self._tokenizer.padding_side = "left"
-
         vcfg = self.config.policy.generation.vllm_cfg
         atom_cfg = self.config.policy.generation.atom_cfg
         self._ray_use_vllm = self._use_vllm and self._rollout_kind == "ray_http"
@@ -2307,6 +3079,8 @@ class RLTrainer:
         elif self._ray_use_atom:
             self._release_actor_cached_memory()
             self._setup_ray_atom_rollout(model_name, vcfg, atom_cfg)
+            if self._joint_resume_refit_required:
+                self._ensure_resumed_rollout_refit()
             self._atom_engine = None
         else:
             from atomrl.engine.inference.atom_engine import AtomEngine
@@ -2636,11 +3410,18 @@ class RLTrainer:
             except ValueError:
                 continue
             actor_dir = child / "actor"
-            if actor_dir.is_dir() and (best is None or step > best[0]):
+            controller_metadata = child / f"checkpoint_{step}.pt"
+            if (
+                actor_dir.is_dir()
+                and controller_metadata.is_file()
+                and (best is None or step > best[0])
+            ):
                 best = (step, actor_dir)
         return (best[0], str(best[1])) if best else None
 
     def _try_resume_ray_checkpoint(self) -> None:
+        # A resumed rollout pool starts a new cumulative-counter lifetime.
+        self._reset_rollout_spec_tracking()
         if self._actor_wg is None:
             return
         if not getattr(self.config.checkpointing, "resume", True):
@@ -2656,11 +3437,60 @@ class RLTrainer:
             return
         step, actor_dir = latest
         logger.info("Resuming Ray actor checkpoint from %s (step=%d).", actor_dir, step)
+        from atomrl.utils.checkpoint import CheckpointManager
+
+        metadata_path = Path(actor_dir).parent / f"checkpoint_{step}.pt"
+        metadata_payload = CheckpointManager.load(metadata_path)
+        metadata = metadata_payload.get("state_dict", {})
+        if "actor_checkpoint_manifest" not in metadata:
+            # Checkpoints written before per-rank commit files existed carry no
+            # manifest; there is nothing to cross-check them against.
+            logger.warning(
+                "Checkpoint %s has no actor commit manifest; skipping the "
+                "controller/actor transaction check.",
+                metadata_path,
+            )
+        else:
+            expected_actor_commits = [
+                # The Megatron dist-checkpoint save path reports plain ``True``
+                # and writes no per-rank commit file.
+                None if commit is True else commit
+                for commit in metadata["actor_checkpoint_manifest"]
+            ]
+            actual_actor_commits = self._actor_wg.execute_all_sync(
+                "get_checkpoint_commit", actor_dir
+            )
+            if expected_actor_commits != actual_actor_commits:
+                raise RuntimeError(
+                    "controller/actor checkpoint transaction mismatch; "
+                    "refusing resume"
+                )
+        saved_rollout_version = int(metadata.get("rollout_weight_version", 0) or 0)
+        if saved_rollout_version < 0:
+            raise ValueError(
+                "checkpoint rollout_weight_version cannot be negative: "
+                f"{saved_rollout_version}"
+            )
+        if self.config.policy.draft.enabled:
+            self._rollout_weight_version = max(saved_rollout_version - 1, 0)
+            self._pending_rollout_weight_version = max(saved_rollout_version, 1)
+            self._joint_resume_refit_required = True
+        else:
+            self._rollout_weight_version = saved_rollout_version
+            self._pending_rollout_weight_version = None
+            self._joint_resume_refit_required = False
+        self._resume_rollout_refit_completed = False
         loaded = self._actor_wg.execute_all_sync("load_checkpoint", actor_dir)
         # Checkpoint directories use verl-style 1-based global steps. The
         # internal loop is 0-based, so global_step_N resumes at internal step N
         # and the next emitted callback line is step=N+1.
-        self._resume_step = int(max([step] + [int(x) for x in loaded]))
+        loaded_steps = [int(value) for value in loaded]
+        if any(value != int(step) for value in loaded_steps):
+            raise RuntimeError(
+                "actor checkpoint steps do not match controller metadata: "
+                f"controller={step}, actors={loaded_steps}"
+            )
+        self._resume_step = int(step)
         logger.info(
             "Ray resume complete. Next training log will be global_step=%d.",
             self._resume_step + 1,
@@ -3948,19 +4778,24 @@ class RLTrainer:
     def _fused_token_log_probs(
         logits: torch.Tensor, target_ids: torch.Tensor
     ) -> torch.Tensor:
-        """Per-token log-probs via row-chunked log_softmax to bound peak memory.
+        """Per-token log-probs, one sequence row at a time and each row chunked.
 
-        Uses F.log_softmax per sequence row, which avoids promoting the full
-        [S, V] logit tensor to float32 and is numerically stable for bf16.
-        Matches VERL's ``logprobs_from_logits_v2`` bf16 path.
+        The fp32 workspace is a few thousand rows of the vocabulary at a time,
+        never a whole batch (a row of up to 4096 tokens is one chunk). Scores
+        over the vocabulary rollout sampled from (the full one when the rollout
+        did not blank a padded tail).
         """
+        from atomrl.engine.training.packing import chunked_sampled_token_log_probs
+
         logits_shifted = logits[:, :-1]  # [B, S-1, V]  bf16 view
-        targets = target_ids[:, 1:].unsqueeze(-1)  # [B, S-1, 1]
-        lp_parts = []
-        for i in range(logits_shifted.shape[0]):
-            row_lp = torch.nn.functional.log_softmax(logits_shifted[i], dim=-1)
-            lp_parts.append(row_lp.gather(-1, targets[i]).squeeze(-1))
-        return torch.stack(lp_parts, dim=0).float()  # [B, S-1]
+        targets = target_ids[:, 1:]  # [B, S-1]
+        return torch.stack(
+            [
+                chunked_sampled_token_log_probs(logits_shifted[i], targets[i])
+                for i in range(logits_shifted.shape[0])
+            ],
+            dim=0,
+        ).float()  # [B, S-1]
 
     def _compute_log_probs_for_model(
         self,
@@ -5392,6 +6227,7 @@ class RLTrainer:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+        self._export_final_weights(total_steps)
         if self._rank == 0:
             for cb in self.callbacks:
                 cb.on_train_end(self)
@@ -5561,11 +6397,25 @@ class RLTrainer:
             metrics["mismatch/chi2_seq"] = seq_sum / max(n_seq, 1e-6)
 
     @staticmethod
+    def _enforce_mismatch_guard(metrics: dict[str, float], config: Any) -> None:
+        threshold = float(getattr(config, "mismatch_abs_diff_abort", 0.0) or 0.0)
+        if threshold <= 0:
+            return
+        value = metrics.get("mismatch/abs_diff")
+        if value is None:
+            return
+        if not math.isfinite(value) or value > threshold:
+            raise RuntimeError(
+                "mismatch/abs_diff fail-fast: " f"value={value!r} threshold={threshold}"
+            )
+
+    @staticmethod
     def _mismatch_by_response_position(
         old_log_probs: torch.Tensor,
         rollout_log_probs: torch.Tensor,
         response_mask: torch.Tensor,
         *,
+        generation_mask: torch.Tensor | None = None,
         bucket_edges: tuple[int, ...] = (128, 512, 1024, 2048, 4096),
     ) -> dict[str, float]:
         """Measure rollout/train drift in response-relative position buckets."""
@@ -5586,7 +6436,11 @@ class RLTrainer:
         response_mask = response_mask[..., :width]
 
         mask = response_mask.bool()
-        positions = response_mask.long().cumsum(dim=-1) - 1
+        # Loss masking can leave holes. Count positions on the original
+        # response. Compare the finite-filtered mask before rejection sampling.
+        if generation_mask is None:
+            generation_mask = response_mask
+        positions = generation_mask[..., :width].long().cumsum(dim=-1) - 1
         delta = rollout_log_probs.float() - old_log_probs.float()
         metrics: dict[str, float] = {}
         start = 0
@@ -6003,11 +6857,13 @@ class RLTrainer:
             logger.info(
                 "Skipping global steps 1..%d (resuming from checkpoint).", start_step
             )
-            if use_ray_rollout:
+            if use_ray_rollout and (
+                not self._ray_use_atom or self.config.weight_sync.enabled
+            ):
                 logger.info(
                     "Resume: syncing restored actor weights to Ray rollout before first rollout."
                 )
-                self._sync_weights_ipc()
+                self._ensure_resumed_rollout_refit()
 
         # Policy version loaded in the rollout engine, counted in optimizer steps.
         rollout_version = start_step
@@ -6093,9 +6949,7 @@ class RLTrainer:
                     ground_truths_expanded,
                     rollout_lp,
                     rollout_ragged,
-                ) = self._collect_rollout_batch(step, num_generations)
-                # free rollout KV so the FSDP training pass has GPU headroom.
-                self._ray_vllm_engine.sleep()
+                ) = self._collect_sync_rollout_and_sleep(step, num_generations)
             else:
                 prompts, ground_truths = self._get_batch_prompts(step)
                 sequences, seq_mask, prompt_lengths = self._rollout_with_atom(
@@ -6105,7 +6959,11 @@ class RLTrainer:
                 ground_truths_expanded = ground_truths * num_generations
                 rollout_ragged = {}
             if self._rollout_pipeline is None:
-                gen_time = time.time() - gen_t0
+                gen_time = (
+                    self._last_sync_rollout_gen_time
+                    if use_ray_rollout
+                    else time.time() - gen_t0
+                )
                 self._insight_span(insight_stages.STAGE_GEN, gen_t0, gen_time, step)
             else:
                 # The learner's starvation; generation itself overlaps training.
@@ -6195,6 +7053,7 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
+            generation_mask = response_mask
             (
                 response_mask,
                 old_log_probs,
@@ -6214,6 +7073,12 @@ class RLTrainer:
                 rollout_lp=rollout_lp,
                 rollout_ragged=rollout_ragged,
             )
+            if self.config.policy.draft.enabled:
+                from atomrl.draft_capture import build_full_width_draft_loss_mask
+
+                tensors["draft_loss_mask"] = build_full_width_draft_loss_mask(
+                    response_mask
+                )
             batch = DataProto(
                 tensors=tensors,
                 meta={
@@ -6291,6 +7156,7 @@ class RLTrainer:
                     old_log_probs,
                     _rlp_ray,
                     response_mask,
+                    generation_mask=generation_mask,
                 )
             if (
                 _rlp_ray is not None
@@ -6389,6 +7255,9 @@ class RLTrainer:
             metrics.update(nonfinite_metrics)
             self._finalize_score_centering_metrics(metrics)
             self._finalize_mismatch_metrics(metrics)
+            self._enforce_mismatch_guard(
+                metrics, self.config.quantization.rollout_correction
+            )
 
             if _rc_metrics_ray:
                 metrics.update(_rc_metrics_ray)
@@ -6396,6 +7265,8 @@ class RLTrainer:
                 metrics.update(_position_mismatch_metrics)
             if _r3_verify_metrics:
                 metrics.update(_r3_verify_metrics)
+            if use_ray_rollout and self._rollout_pipeline is None:
+                metrics.update(self._last_rollout_spec_metrics)
 
             total_tok = int(seq_mask.sum().item())
             prompt_tok = int(sum(prompt_lengths))
@@ -6452,6 +7323,17 @@ class RLTrainer:
                 metrics.update(async_metrics)
             t_sync = time.time()
             syncing = sync_now and getattr(self.config.weight_sync, "enabled", True)
+            if syncing and float(metrics.get("optimizer_step_applied", 1.0)) < 0.5:
+                # Co-training rejected this update (non-finite gradient or an
+                # empty draft batch). Neither the policy nor the draft changed,
+                # so publishing would only advance the joint version without
+                # new weights.
+                logger.warning(
+                    "step %d: optimizer step skipped; not publishing a new "
+                    "rollout weight version.",
+                    step,
+                )
+                syncing = False
             if syncing:
                 sync_id = self._insight_sync_id
                 self._insight_sync_id += 1
@@ -6546,6 +7428,7 @@ class RLTrainer:
         if self._rollout_pipeline is not None:
             self._rollout_pipeline.close()
             self._rollout_pipeline = None
+        self._export_final_weights(total_steps)
         for cb in self.callbacks:
             cb.on_train_end(self)
         logger.info(
@@ -6586,6 +7469,32 @@ class RLTrainer:
             return done
         with pipeline.submissions_paused() if pipeline is not None else nullcontext():
             return self.run_validation()
+
+    def _export_final_weights(self, total_steps: int) -> None:
+        """Optionally persist the post-RL policy (and co-trained draft) as HF safetensors.
+
+        Evaluation-only hook, enabled by ``ATOMRL_FINAL_EXPORT_DIR``: it lets
+        acceptance be re-measured on the final checkpoints without the full
+        per-rank sharded training checkpoint. Training is unaffected when the
+        variable is unset.
+        """
+        final_export = os.environ.get("ATOMRL_FINAL_EXPORT_DIR")
+        if not final_export or self._actor_wg is None:
+            return
+        root = Path(final_export)
+        logger.info("Final export: writing post-RL weights to %s", root)
+        self._actor_wg.execute_all_sync(
+            "export_state_dict_safetensors",
+            sync_dir=str(root / "policy"),
+            publish_http=False,
+        )
+        if self.config.policy.draft.enabled:
+            self._actor_wg.execute_all_sync(
+                "export_draft_state_dict_safetensors",
+                sync_dir=str(root / "draft"),
+            )
+        (root / "DONE").write_text(str(total_steps), encoding="utf-8")
+        logger.info("Final export done: %s", root)
 
     def _resume_prompt_cursor(self, start_step: int, num_generations: int) -> int:
         """Roughly where a run resumed at ``start_step`` left the prompt cursor.

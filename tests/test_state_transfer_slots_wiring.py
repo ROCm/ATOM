@@ -326,6 +326,8 @@ def scheduler(*, slots: int = 8, role: str = "kv_producer"):
             data_parallel_size=1, data_parallel_rank=0
         ),
         state_transfer_slots=slots,
+        kv_cache_block_size=16,
+        decode_context_parallel_size=1,
     )
     return moriio.MoRIIOConnectorScheduler(config)
 

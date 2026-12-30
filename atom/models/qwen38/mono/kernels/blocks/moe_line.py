@@ -35,6 +35,7 @@ from functools import partial
 from types import SimpleNamespace
 
 import flydsl.expr as fx
+from aiter.ops.flydsl.moe_common import GateMode
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 
 from atom.models.qwen38.mono.kernels.blocks import moe as M
@@ -46,6 +47,7 @@ from atom.models.qwen38.mono.kernels.device.ops import lane_max, pin_v, traced
 from atom.models.qwen38.mono.kernels.geometry import MoEGeometry
 from atom.models.qwen38.mono.kernels.program import PlanError, Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
+from atom.models.qwen38.mono.kernels.weights.aiter_moe import shares_scale_dword
 
 WAVES = MI355X.waves
 THREADS = MI355X.threads
@@ -177,7 +179,10 @@ class LineMoE(Block):
     """The target's experts as one expert-major line (module docstring): ``x`` the MXFP8 input rows, ``logits`` the
     Router's partials, ``hcw`` the combine's ``HCWrite``, ``args`` Atom's expert tensors (``moe.MoEArgs``, read in
     place). Knobs: ``dn_pre`` (down weight units in flight a wave), ``dn_issue`` (when the down's weights go out),
-    ``w_cpol``, ``cbase`` (the combine's first CTA, default ``base``), ``chunk_reg``."""
+    ``w_cpol``, ``cbase`` (the combine's first CTA, default ``base``), ``chunk_reg``. ``wfmt``: the experts' tensor
+    format, ``moe.MXFP4`` or ``moe.FP8BLK``; ``gate_mode``: their gate / up layout (aiter's ``GateMode``):
+    ``INTERLEAVE`` (MXFP4 only: Mono's own padded, gate / up interleaved copy) or ``SEPARATED`` (ATOM's own tensors
+    read in place: MXFP4 with the intermediate unpadded, and FP8BLK)."""
 
     def __init__(
         self,
@@ -194,19 +199,22 @@ class LineMoE(Block):
         cbase: int | None = None,
         chunk_reg: str = "s",
         wfmt: str = M.MXFP4,
+        *,
+        gate_mode: GateMode,
     ):
         from atom.models.qwen38.mono.kernels.weights.aiter_moe import padded
 
         if dn_issue not in ("epi", "gu"):
             raise ValueError(f"LineMoE {name}: dn_issue {dn_issue!r}")
+        if wfmt not in (M.MXFP4, M.FP8BLK):
+            raise ValueError(f"LineMoE {name}: unknown expert format {wfmt!r}")
         # block-FP8 experts are stored unpadded; their units are twice MXFP4's bytes (and VGPRs): half as many in
         # flight keep the bytes in flight
         fp8 = wfmt == M.FP8BLK
-        slots, tslots, p_ = (
-            geo.top_k + geo.shared,
-            geo.experts + geo.shared,
-            geo.inter if fp8 else padded(geo.inter),
-        )
+        # ATOM's own tensors (``GateMode.SEPARATED``: FP8BLK, or MXFP4 read in place) keep the intermediate unpadded;
+        # Mono's own MXFP4 copy (``GateMode.INTERLEAVE``) pads it
+        p_ = geo.inter if gate_mode == GateMode.SEPARATED else padded(geo.inter)
+        slots, tslots = geo.top_k + geo.shared, geo.experts + geo.shared
         self.name, self.geo, self.x, self.logits, self.hcw = name, geo, x, logits, hcw
         self.w13 = M.Experts(
             args.w13,
@@ -218,9 +226,18 @@ class LineMoE(Block):
             geo.hidden,
             True,
             wfmt,
+            gate_mode,
         )
         self.w2 = M.Experts(
-            args.w2, args.s2, tslots, geo.hidden, geo.inter, geo.hidden, p_, False, wfmt
+            args.w2,
+            args.s2,
+            tslots,
+            geo.hidden,
+            geo.inter,
+            geo.hidden,
+            p_,
+            False,
+            wfmt,
         )
         self.gu_pre = GU_PRE // 2 if fp8 else GU_PRE
         dn_pre = max(1, dn_pre // 2) if fp8 else dn_pre
@@ -272,7 +289,7 @@ class LineMoE(Block):
                 w=e.w,
                 s=e.s,
                 wfmt=e.fmt,
-                gu_sep=e.fmt == M.FP8BLK and e.gate_up,
+                gate_mode=e.gate_mode,
                 **route,
                 **kw,
             )
@@ -455,8 +472,10 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
     order = [
         (j, i, gl) for j in range(p.gu_max) for i in range(gu.c) for gl in range(gu.gw)
     ]
-    # (MXFP4: a scale dword holds two row groups' codes; FP8BLK: one fp32 block scale a unit)
-    pair = gu.gw % 2 == 0 and not gu.fp8
+    # (MXFP4: a scale dword holds two row groups' codes, the gate / up pair in ``GateMode.INTERLEAVE``; in ATOM's
+    # ``GateMode.SEPARATED`` halves two row groups of one half, so each row group reads its own dword:
+    # ``aiter_moe.shares_scale_dword``. FP8BLK: one fp32 block scale a unit)
+    pair = gu.gw % 2 == 0 and not gu.fp8 and shares_scale_dword(gu.gate_mode)
     dws = {}
 
     def unit(x):
@@ -468,9 +487,7 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
         if gu.fp8:
             dws[j, i, gl] = M._bs_issue(gu, r_s, e, rg, sst)
         elif not pair or gl % 2 == 0:
-            dws[j, i, gl // 2 if pair else gl] = M._s_issue(
-                gu, r_s, e, rg, sst // 2, lane
-            )
+            dws[j, i, gl // 2 if pair else gl] = M._s_issue(gu, r_s, e, rg, sst, lane)
         ok = (st < gu.eks) if gu.eks % gu.wk else None
         return M._w_issue(gu, r_w, e, rg, st, lane, ok, p.w_cpol)
 
@@ -502,7 +519,7 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
         if gu.fp8:
             ws = dws[j, i, gl]
         else:
-            ws = M._code(dws[j, i, gl // 2 if pair else gl], rg, st)
+            ws = M._code(gu, dws[j, i, gl // 2 if pair else gl], rg, st)
         acc[j, gl] = M._mma(gu, acc[j, gl], q[x_], ws, xb, xs, last.get((j, gl)))
         last[j, gl] = ws
     rocdl.sched_barrier(0)
@@ -587,7 +604,7 @@ def _down_issue(k, p, lo, hi, lane):
         if dn.fp8:
             dws[m, st] = M._bs_issue(dn, rs[1], e, hb, st)
         elif (m, st // 2) not in dws:
-            dws[m, st // 2] = M._s_issue(dn, rs[1], e, hb, st // 2, lane)
+            dws[m, st // 2] = M._s_issue(dn, rs[1], e, hb, st, lane)
         return M._w_issue(dn, rs[0], e, hb, st, lane, None, p.w_cpol)
 
     n_pre = min(p.dn_pre, len(order))
@@ -625,7 +642,7 @@ def _down_compute(k, p, lane, s, row0=0):
             rocdl.sched_barrier(0)
             while len(q) < min(x_ + 1 + p.dn_pre, n_units):
                 q.append(unit(len(q)))
-            ws = dws[m, st] if dn.fp8 else M._code(dws[m, st // 2], hb, st)
+            ws = dws[m, st] if dn.fp8 else M._code(dn, dws[m, st // 2], hb, st)
             acc, prev = M._mma(dn, acc, q[x_], ws, xb, xs, prev), ws
             x_ += 1
         rocdl.sched_barrier(0)

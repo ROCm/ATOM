@@ -4,16 +4,20 @@
 """CPU byte contracts for the production DCP FP4 metadata and staging path."""
 
 import ast
+import logging
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from atom.distributed.dcp_layout import dcp_padded_local_lens
 from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
 from atom.model_ops.indexer.layout import fp4_scale_byte
+from atom.model_ops.indexer.workspace import DcpGather, dcp_gather_index
 from atom.model_ops.sparse_indexer_fp4 import fp4_index_scale_rows
+from atom.utils import CpuGpuBuffer
 
 
 def _pool(layout, block=64):
@@ -43,11 +47,20 @@ def staging():
         "upload_numpy": lambda values, device: torch.from_numpy(values.copy()).to(
             device
         ),
+        "CpuGpuBuffer": CpuGpuBuffer,
+        "DcpGather": DcpGather,
+        "dcp_gather_index": dcp_gather_index,
+        "logger": logging.getLogger("atom"),
     }
     for filename, names in (
         (
             "attentions/aiter_mla.py",
-            {"_build_dcp_indexer_fp4_prefill_meta", "_build_dcp_indexer_prefill_meta"},
+            {
+                "_build_dcp_indexer_fp4_prefill_meta",
+                "_build_dcp_indexer_prefill_meta",
+                "_dcp_gathers",
+                "_dcp_prefill_staging",
+            },
         ),
         ("indexer/indexer_forward.py", {"_dcp_stage_indexer_fp4_prefill"}),
     ):
@@ -68,8 +81,9 @@ def staging():
 @pytest.mark.parametrize("layout", ["mfma", "preshuffle"])
 @pytest.mark.parametrize("world", [2, 8])
 @pytest.mark.parametrize("interleave", [1, 16])
+@pytest.mark.parametrize("prefix", ["", "ub0_"])
 def test_builder_and_staging_preserve_bytes_across_batches(
-    monkeypatch, staging, layout, world, interleave
+    monkeypatch, staging, layout, world, interleave, prefix
 ):
     generator = torch.Generator().manual_seed(91)
     data = [
@@ -102,18 +116,79 @@ def test_builder_and_staging_preserve_bytes_across_batches(
     allocated_cache.copy_(cache)
     allocated_scale.copy_(scale_cache)
     cache, scale_cache = allocated_cache, allocated_scale
+    # One set of staging buffers reused by every batch, as across a server's
+    # steps, unpinned as on a host without a GPU. The per-key ones are sized
+    # for the first batch: the second fits them, the longer last regrows them.
+    first_lengths = np.array([65, 1, 34])
+    num_keys = int(first_lengths.sum())
+    num_read_slots = int(dcp_padded_local_lens(first_lengths, world, interleave).sum())
+    # Keyed by the set's prefix: a step stages from its own set's buffers.
+    staged = {
+        prefix
+        + "dcp_gather_index": CpuGpuBuffer(
+            num_keys, dtype=torch.int32, device="cpu", pin_memory=False
+        ),
+        prefix
+        + "dcp_indexer_fp4_slots": CpuGpuBuffer(
+            num_read_slots + num_keys, dtype=torch.int32, device="cpu", pin_memory=False
+        ),
+        prefix
+        + "dcp_indexer_fp4_block_tables": CpuGpuBuffer(
+            3, 4, dtype=torch.int32, device="cpu", pin_memory=False
+        ),
+    }
+    homes = dict(staged)
     builder = SimpleNamespace(
-        model_runner=SimpleNamespace(block_size=64), device="cpu", block_table_cols=4
+        model_runner=SimpleNamespace(block_size=64, forward_vars=staged),
+        device="cpu",
+        block_table_cols=4,
+        dcp_world_size=world,
+        cp_kv_cache_interleave_size=interleave,
     )
+    for method in ("_dcp_gathers", "_dcp_prefill_staging"):
+        setattr(builder, method, MethodType(staging[method], builder))
     meta = SimpleNamespace()
     previous = None
-    for lengths in (np.array([139, 17, 0]), np.array([0, 0, 0]), np.array([65, 1, 34])):
-        lpad = -(-lengths // (world * interleave)) * interleave
+    for lengths, regrows in (
+        (first_lengths, False),
+        (np.array([0, 0, 0]), False),
+        (np.array([139, 17, 0]), True),
+    ):
+        lpad = dcp_padded_local_lens(lengths, world, interleave)
         cu_pad, g_cu = np.r_[0, lpad.cumsum()], np.r_[0, lengths.cumsum()]
         table = np.array([[7, 3, 0, 0], [11, 2, 9, 0], [5, 1, 0, 0]], dtype=np.int32)
         staging["_build_dcp_indexer_fp4_prefill_meta"](
-            builder, meta, 3, lpad, cu_pad, g_cu, lengths, table, layout
+            builder, meta, 3, prefix, lpad, cu_pad, g_cu, lengths, table, layout
         )
+        # The real gather, out of its own staging buffer.
+        ((local_total, local_cu, gather_index),) = builder._dcp_gathers(
+            [(0, 3)], cu_pad, g_cu, prefix
+        )
+        assert local_total == int(cu_pad[-1])
+        assert local_cu.tolist() == cu_pad.tolist()
+        # A view of the buffer (of its storage: an empty batch's has no data).
+        storage = staged[prefix + "dcp_gather_index"].gpu.untyped_storage()
+        assert gather_index.untyped_storage().data_ptr() == storage.data_ptr()
+        # A batch past the per-key buffers' rows regrows them to twice their
+        # rows, with the originals' device and pinning; the tables fit.
+        tables_name = prefix + "dcp_indexer_fp4_block_tables"
+        assert staged[tables_name] is homes[tables_name]
+        for name in (prefix + "dcp_gather_index", prefix + "dcp_indexer_fp4_slots"):
+            buf, home = staged[name], homes[name]
+            assert (buf is not home) == regrows, name
+            assert buf.cpu.shape[0] == home.cpu.shape[0] * (2 if regrows else 1)
+            assert buf.gpu.device == home.gpu.device
+            assert not buf.cpu.is_pinned()
+        # The staged tables come out of their own buffer: each request's
+        # pages from its first staged page, the tail zero.
+        pages = -(-lengths // 64)
+        first = np.r_[0, pages.cumsum()]
+        tables = meta.dcp_indexer_fp4_block_tables
+        assert tables.data_ptr() == staged[tables_name].gpu.data_ptr()
+        assert tables.tolist() == [
+            [int(first[b]) + c if c < pages[b] else 0 for c in range(4)]
+            for b in range(3)
+        ]
         if layout == "mfma":
             assert meta.dcp_indexer_fp4_read_scale_at is not previous
             previous = meta.dcp_indexer_fp4_read_scale_at
@@ -150,7 +225,8 @@ def test_builder_and_staging_preserve_bytes_across_batches(
                 wanted_data.append(data[rank].reshape(-1, 64)[slot])
                 wanted_scales.append(scales[rank].reshape(-1, 4)[slot])
             first_page += -(-length // 64)
-        meta.dcp_indexer_gather_index = torch.tensor(order, dtype=torch.int64)
+        assert gather_index.tolist() == order
+        meta.dcp_indexer_gather_index = gather_index
         calls = []
 
         def gather(
@@ -206,7 +282,7 @@ def test_builder_and_staging_preserve_bytes_across_batches(
 
 @pytest.mark.parametrize("layout", ["mfma", "preshuffle"])
 def test_prefill_builder_passes_the_active_layout(staging, layout):
-    seen = []
+    seen, gathered = [], []
     builder = SimpleNamespace(
         model_runner=SimpleNamespace(
             config=SimpleNamespace(index_cache_layout=layout),
@@ -219,13 +295,15 @@ def test_prefill_builder_passes_the_active_layout(staging, layout):
             np.array([1]),
             np.array([0, 1]),
         ),
-        _dcp_gathers=lambda *a: [(1, object(), object())],
+        _dcp_gathers=lambda *a: gathered.append(a) or [(1, object(), object())],
         _build_dcp_indexer_fp4_prefill_meta=lambda *args: seen.append(args),
     )
     staging["_build_dcp_indexer_prefill_meta"](
         builder, SimpleNamespace(), 1, "prefill_"
     )
     assert seen[0][-1] == layout
+    # The set's own prefix reaches both builders of its staged metadata.
+    assert gathered[0][-1] == seen[0][2] == "prefill_"
 
 
 @pytest.mark.parametrize("backend", ["aiter_mla", "kimi_mla_gdn_attn"])

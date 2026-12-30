@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
-import gc
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from typing import Any
 from unittest.mock import patch
+
+from atom.utils.gc_utils import gc_paused
 
 _CAPTURED_GRAPH_TRITON_KERNELS: list[Any] = []
 _PATCH_APPLIED = False
@@ -58,14 +59,8 @@ def _pause_gc_while_recording(
     pauses the collector there as well (sgl-project/sglang#49263).
     """
 
-    was_enabled = gc.isenabled()
-    gc.disable()
-    try:
-        with original_scope():
-            yield
-    finally:
-        if was_enabled:
-            gc.enable()
+    with gc_paused(), original_scope():
+        yield
 
 
 def apply_triton_kernel_retention_patch() -> None:

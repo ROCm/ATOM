@@ -50,6 +50,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     qsa_cache_formats,
     qsa_caches_rope_positions,
     qsa_paged_layout_id,
+    qsa_raw_rows_per_page,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import (
     check_kv_transfer,
@@ -449,7 +450,13 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
                 EntryField(
                     f"index_raw{sfx}",
                     layers,
-                    (block, 1, self._index_head_dim),
+                    (
+                        qsa_raw_rows_per_page(
+                            block, self._compress_ratio, self.num_spec
+                        ),
+                        1,
+                        self._index_head_dim,
+                    ),
                     torch.bfloat16,
                 ),
                 EntryField(
@@ -924,6 +931,10 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         slots = var["slot_mapping"].gpu[:running_bs]
         if getattr(self, "qsa_arena", None) is None:
             # Allocation profiling runs all draft steps before the pools exist.
+            # A pad row still writes nowhere, as `qsa_draft_decode_metadata`
+            # leaves it below.
+            if running_bs > bs:
+                slots[bs:] = -1
             return {
                 "slot_mapping": slots,
                 "qsa_metadata": None,

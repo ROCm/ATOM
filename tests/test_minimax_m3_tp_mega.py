@@ -544,19 +544,15 @@ def test_the_next_input_norm_reduces_only_a_partial_step(
     assert world.log == (["fused_allreduce_rmsnorm"] if small else [])
 
 
-@pytest.mark.parametrize("has_entry", [True, False])
 @pytest.mark.parametrize("fp8_qkv", [False, True])
 @pytest.mark.parametrize("backend", ["mega", "standard"])
 def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
-    m3, monkeypatch, world, backend, fp8_qkv, has_entry
+    m3, monkeypatch, world, backend, fp8_qkv
 ):
     """Layers 1-3 are MoE. Under TP MegaMoE the blocks of 1 and 2 pair with
     layers 2 and 3 (whose input norm then asks the block per step), the last
-    block with the final norm; a quantizing input norm takes no pair. On an
-    aiter without the small-M entries nothing is paired: the layers run
-    exactly as without this dispatch."""
+    block with the final norm; a quantizing input norm takes no pair."""
     world.backend["name"] = backend
-    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object() if has_entry else None)
     monkeypatch.setattr(
         m3, "_linear_consumes_per_token_fp8", lambda linear: fp8_qkv and linear == "qkv"
     )
@@ -565,7 +561,7 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
     for layer in layers:
         layer.block_sparse_moe = layer.block_sparse_moe if layer.is_moe_layer else None
     model = _wired_model(m3, monkeypatch, layers)
-    paired = backend == "mega" and not fp8_qkv and has_entry
+    paired = backend == "mega" and not fp8_qkv
     for i, layer in enumerate(layers):
         prev = layers[i - 1] if i else None
         expect = paired and i in (2, 3)
@@ -576,7 +572,7 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
             assert prev.block_sparse_moe.tp_small_layers == pair
     # (the final norm takes any TP-partial output: bf16 add + norm)
     last = layers[3].block_sparse_moe
-    final = backend == "mega" and has_entry
+    final = backend == "mega"
     assert (model.norm_tp_small_block == (last,)) is final
     if final:
         assert last.tp_small_layers == (layers[3], None, model.norm)
@@ -601,7 +597,6 @@ def _wired_model(m3, monkeypatch, layers, last_rank=True):
 def test_the_last_block_of_an_earlier_pp_stage_stays_unpaired(m3, monkeypatch, world):
     """No final norm on this stage: the last block keeps MegaMoE every step."""
     world.backend["name"] = "mega"
-    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
     config = _config([False, True])
     layers = [_layer(m3, config, i) for i in range(2)]
     model = _wired_model(m3, monkeypatch, layers, last_rank=False)
@@ -666,7 +661,6 @@ def test_the_final_norm_reduces_a_paired_last_block_and_serves_its_tap(
         "get_pp_group",
         lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
     )
-    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
 
     def make_layers(num, layer_fn, prefix, layer_num_offset=0):
         layers = [layer_fn(prefix=f"{prefix}.{i}", layer_num=i) for i in range(num)]
@@ -777,23 +771,30 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
 
 @pytest.mark.parametrize(
     "why",
-    ["built", "switched off", "unpaired", "old aiter", "other swiglu limit",
-     "other top-k", "other expert count", "softmax scores"],
-)  # fmt: skip
+    [
+        "built",
+        "switched off",
+        "unpaired",
+        "other swiglu limit",
+        "other top-k",
+        "other expert count",
+        "softmax scores",
+    ],
+)
 def test_the_chain_weights_come_from_aiter_only_where_a_step_would_use_them(
     m3, world, monkeypatch, why
 ):
     """`MegaMoeTP.small_weights` gets the shared expert's checkpoint tensors
     and the router's; its dict is kept as buffers. Nothing is built with the
-    switch off, for an unpaired block (the last layer's, or before a
-    quantizing input norm) or on an aiter without the entry."""
+    switch off or for an unpaired block (the last layer's, or before a
+    quantizing input norm)."""
     seen = []
 
     def small_weights(*tensors):
         seen.append(tensors)
         return {"gate": torch.ones(1)}
 
-    aiter = None if why == "old aiter" else SimpleNamespace(small_weights=small_weights)
+    aiter = SimpleNamespace(small_weights=small_weights)
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: aiter)
     if why == "switched off":
         monkeypatch.setenv("ATOM_M3_TP_SMALL_MOE", "0")
@@ -830,7 +831,6 @@ def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
     world.backend["name"] = "mega"
     config = _config([False, True, True])
     layers = [_layer(m3, config, i) for i in range(3)]
-    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
     _wired_model(m3, monkeypatch, layers)
     assert layers[2].prev_tp_small_block is not None  # paired while bf16
     moe = _small_moe(m3, world, monkeypatch, [])
@@ -844,23 +844,6 @@ def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
     monkeypatch.setattr(m3, "tp_mega_next_norm_op", None)  # must not be reached
     layers[2].forward(None, x, torch.zeros_like(x))
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm only
-
-
-@pytest.mark.parametrize("aiter", ["with entries", "without entries", "no module"])
-def test_the_small_m_entries_are_feature_detected(m3, monkeypatch, aiter):
-    """`_mega_moe_tp` is aiter's MegaMoeTP only where it has all three small-M
-    entries; an older aiter (or none) gives None, which pairs nothing."""
-    import sys
-    from types import ModuleType
-
-    names = ("small_weights", "small_ok", "forward_small")
-    have = names if aiter == "with entries" else names[:2]
-    cls = type("MegaMoeTP", (), dict.fromkeys(have))
-    module = ModuleType("aiter.ops.flydsl.mega_moe_tp")
-    if aiter != "no module":
-        module.MegaMoeTP = cls
-    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.mega_moe_tp", module)
-    assert m3._mega_moe_tp() is (cls if aiter == "with entries" else None)
 
 
 # -- ... before a layer whose input norm also quantizes to MXFP8 -----------------
@@ -898,7 +881,6 @@ def test_a_block_pairs_with_a_bf16_or_mxfp8_input_norm_and_the_layer_asks_it(
     fused AR + norm + MXFP8 (that layer then asks the block per step through
     the matching op), not with a per-token FP8 one (static, reduced)."""
     world.backend["name"] = "mega"
-    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
     monkeypatch.setattr(
         m3,
         "_linear_consumes_per_token_fp8",
