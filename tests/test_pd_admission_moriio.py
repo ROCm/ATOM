@@ -26,8 +26,10 @@ def build(monkeypatch, seq_factory):
         )
     monkeypatch.setattr(moriio_connector, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(moriio_connector, "get_open_port", lambda: 30000)
+    # As with MLA rows; the mode still decides (`_push_keeps_prefix`).
+    monkeypatch.setattr(moriio_connector, "_layout_keeps_prefix", lambda _: True)
 
-    def make(*, role="kv_consumer", budget_blocks=2, **overrides):
+    def make(*, role="kv_consumer", budget_blocks=2, mode="read", **overrides):
         config = MockConfig(
             num_kvcache_blocks=64,
             pool_entry_bytes={"kv": BLOCK_BYTES},
@@ -37,6 +39,7 @@ def build(monkeypatch, seq_factory):
             kv_transfer_config={
                 "kv_connector": "moriio",
                 "kv_role": role,
+                "moriio_mode": mode,
                 "pd_admission": {
                     "enabled": True,
                     "max_pending_kv_bytes": budget_blocks * BLOCK_BYTES,
@@ -59,6 +62,8 @@ def build(monkeypatch, seq_factory):
                 "remote_port": 30000,
                 "remote_handshake_port": 30000,
                 "tp_size": 1,
+                "block_size": 4,
+                "dcp_size": 1,
                 "first_token_id": 42,
             }
             return seq
@@ -107,8 +112,10 @@ def test_an_aborted_receive_keeps_blocks_and_credit_until_its_report(build, repo
     assert _received(batch) == {second.id}
 
 
-def test_a_cached_prefix_is_charged_as_the_receive_rewrites_it(build):
-    sched, receive = build(enable_prefix_caching=True, budget_blocks=5)
+@pytest.mark.parametrize("mode, charged", [("read", 3), ("write", 1)])
+def test_a_cached_prefix_is_charged_if_the_receive_rewrites_it(build, mode, charged):
+    """A read writes it again, and a push skips it."""
+    sched, receive = build(enable_prefix_caching=True, budget_blocks=5, mode=mode)
     cached = receive(12)
     sched.add(cached)
     sched.schedule()
@@ -119,10 +126,11 @@ def test_a_cached_prefix_is_charged_as_the_receive_rewrites_it(build):
     ahead, again = receive(8), receive(12)
     sched.extend([ahead, again])
     batch, _ = sched.schedule()
-    # Two blocks for `ahead`, and three, not one, for the prompt D still holds.
+    # Two blocks for `ahead`, and `charged` of the prompt whose first two D holds.
     assert _received(batch) == {ahead.id, again.id}
-    assert sched.pd_admission.pending_bytes == 5 * BLOCK_BYTES
-    assert not set(again.block_table) & set(cached.block_table)
+    assert sched.pd_admission.pending_bytes == (2 + charged) * BLOCK_BYTES
+    kept = set(again.block_table) & set(cached.block_table)
+    assert len(kept) == 3 - charged
 
 
 def test_a_producer_has_no_receives_to_admit(build):

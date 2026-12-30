@@ -46,7 +46,9 @@ rejected.
 | `num_reserved_decode_tokens` | Decode tokens kept free for each admitted request to grow by, for example `512`. A new receive is deferred if, after it takes its blocks, the free pool could not grow every receiving, ready and running request and itself by that many tokens, each capped by what it may still generate but never below what a P/D receive's first decode takes. Reusable cached blocks count as free, and a local prefix hit on a block another request holds takes nothing. That first decode appends the first token and `num_speculative_tokens` verify slots, then needs room for one decode step past them: `2 × (num_speculative_tokens + 1)` tokens with speculative decoding, 2 without. Startup rejects a smaller value. |
 
 The byte budget charges the blocks the transfer writes: a local prefix hit is
-charged only on a full transfer (offset 0), which every MoRIIO receive is.
+charged only on a full transfer (offset 0). With MoRIIO that is every receive
+that does not keep the local prefix: all in `read` mode or over `fabric`, and a
+`write` whose cache layout takes every block, such as separate K and V pools.
 Whole-prompt and chunked receives share the budget. A request
 holds its credit until its first local forward; preemption, a failed receive
 and a cancelled one (once its writes drain) return it. With nothing pending,
