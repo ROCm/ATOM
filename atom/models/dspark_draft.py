@@ -39,6 +39,7 @@ import torch
 from torch import nn
 
 from atom.config import QuantizationConfig
+from atom.model_ops import ext_kernels
 from atom.spec_decode.draft_kv import DraftKvPoolSpec
 from atom.utils import envs
 
@@ -431,7 +432,8 @@ class DSparkConfidenceHead(nn.Module):
         # aiter is imported here, not at module load: this module imports
         # without it.
         import aiter
-        from aiter.tuned_gemm import tgemm
+
+        tgemm = ext_kernels.aiter("tuned_gemm").tgemm
 
         if weight.dtype != x.dtype:
             weight = weight.to(x.dtype)

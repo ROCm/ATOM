@@ -2546,6 +2546,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_LANE": lambda: _finite_float_env(
         "ATOM_PREFILL_SHORT_LANE", 0.0, allow_zero=True
     ),
+    # One engine that prefills and decodes (no DP group, PP or RapidServe): how long, in
+    # ms, the schedule of the next pass waits behind the start of the last one
+    # (`model_engine.late_plan`), so that the requests which follow the outputs it
+    # brought are in it. For a pass of 16384 prefill tokens or more, less in proportion
+    # behind a shorter one. 0: it does not wait.
+    "ATOM_PREFILL_LATE_PLAN_MS": lambda: _finite_float_env(
+        "ATOM_PREFILL_LATE_PLAN_MS", 0.0, allow_zero=True
+    ),
     # Opt-in. Bound on the requests an engine admits with an offload tier load
     # not yet terminal (`Scheduler._parked_load_limit`): "auto" derives it on a
     # P/D producer from the tier's load lanes (2 x load threads x PP stages);

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import torch
 
+from atom.model_ops import ext_kernels
 from atom.utils.custom_register import direct_register_custom_op
 
 # What aiter's epilogue applies (gate * sigmoid(ALPHA * gate) * (up + BETA)).
@@ -20,9 +21,7 @@ _ALPHA, _BETA = 1.702, 1.0
 
 def _kernels():
     """aiter's module; one older than the epilogue fails here, at load, with the switch on."""
-    from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250
-
-    return mxfp8_bpreshuffle_gemm_gfx1250
+    return ext_kernels.aiter("ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250")
 
 
 def fused_weights(mlp) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -83,7 +82,9 @@ def minimax_m3_gate_up_swiglu(
         return _outputs(x, weight)
     gemm = _kernels()
     if not gemm.mxfp8_32_swiglu_supported(x.shape[0], *fused_weight.shape):
-        from aiter import gemm_a8w8_blockscale
+        gemm_a8w8_blockscale = ext_kernels.aiter(
+            "ops.gemm_op_a8w8"
+        ).gemm_a8w8_blockscale
 
         from atom.model_ops.swiglu_oai import swiglu_oai_split_mxfp8
 

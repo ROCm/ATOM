@@ -37,6 +37,7 @@ from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T
 
+from atom.model_ops import ext_kernels
 from atom.mono.device.ops import (
     CM_DEV,
     CM_SYS,
@@ -53,6 +54,9 @@ from atom.mono.plan.build_key import key_tuple, source_digest
 from atom.mono.plan.execution import BLOCKS, THREADS
 from atom.mono.plan.layout import EPOCH_MASK
 from atom.mono.polling import POLL_SLEEP_UNITS
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "ops.flydsl.kernels.tensor_shim", "_run_compiled")
 
 _CURRENT_STREAM = fx.Stream(None)
 

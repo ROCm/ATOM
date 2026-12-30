@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -74,7 +75,7 @@ class _Coll:
 
 
 def _tp():
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     return get_tp_group()
 

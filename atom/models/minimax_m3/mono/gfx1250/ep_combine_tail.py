@@ -28,6 +28,8 @@ import logging
 
 import torch
 
+from atom.model_ops import ext_kernels
+
 from . import gemma_norm
 
 logger = logging.getLogger("atom")
@@ -188,7 +190,8 @@ def _plain_launch(call: _Call) -> None:
         run = _RUNS[key] = make_ep_combine_tail(**call.build_kwargs())
 
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
 
     a, n, add = call.args, call.n, call.args.addend
     blocks = min(MAX_BLOCKS, max(1, -(-n * (call.hidden * 2 // PACK) // BLOCK)))
@@ -316,7 +319,8 @@ def _norm_launch(
         run = _RUNS[key] = make(**call.build_kwargs(), barrier=barrier)
 
     import flydsl.expr as fx
-    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    _run_compiled = ext_kernels.aiter("ops.flydsl.kernels.tensor_shim")._run_compiled
 
     a, n = call.args, call.n
     if a.before is not None:
@@ -344,8 +348,8 @@ def _norm_launch(
 
 def register_ep_combine_tail() -> None:
     """Hand the launcher to aiter's MegaMoE combine (model-free hook)."""
-    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused import (
-        register_combine_tail,
-    )
+    register_combine_tail = ext_kernels.aiter(
+        "ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused"
+    ).register_combine_tail
 
     register_combine_tail(launch_ep_combine_tail)

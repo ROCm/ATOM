@@ -45,6 +45,8 @@ def make_scores(kind, width, g):
         return column.expand(ROWS, width).clone()
     if kind == "flat":
         return torch.zeros_like(x)
+    if kind == "lanes":  # most of a row's best with three of the wave's lanes
+        return x + 3.0 * ((column // 4) % 32 < 3)
     return x + column / width  # later blocks score higher, as real ones do
 
 
@@ -76,6 +78,26 @@ def test_matches_the_exact_selection(width, kind):
         torch.cuda.synchronize()
         assert torch.equal(out[:ROWS], reference(scores, lens, init, local))
         assert (out[ROWS:] == 77).all()
+
+
+@pytest.mark.parametrize("kind", ["scores", "lanes", "tied", "rising", "flat"])
+@pytest.mark.parametrize("width", [256, 700, 1100, 1536, 1800, 3300])
+def test_rows_that_end_anywhere_in_the_window(width, kind):
+    """Rows of one launch that end at, just before and just behind every 128th column: a row does no work for the
+    columns past its end, where the buffer still holds other rows' scores, here larger ones than its own.
+    """
+    g = torch.Generator(device="cuda").manual_seed(width + 2)
+    edges = torch.arange(0, width + 128, 128, device="cuda")[:, None]
+    ends = (edges + torch.tensor([-1, 0, 1, 2, 18], device="cuda")).flatten()
+    lens = ends.clamp(0, width).repeat(ROWS // len(ends) + 1)[:ROWS].int()
+    scores = make_scores(kind, width, g)
+    past = torch.arange(width, device="cuda")[None] >= lens[:, None]
+    scores[past] = float("inf")
+    for init, local in ((0, 1), (0, 0), (2, 3)):
+        out = torch.full((ROWS, 16), 77, dtype=torch.int32, device="cuda")
+        assert block_topk(scores, lens, out, init, local)
+        torch.cuda.synchronize()
+        assert torch.equal(out, reference(scores, lens, init, local)), (init, local)
 
 
 @pytest.mark.parametrize("kind", ["scores", "tied", "few", "rising", "flat"])

@@ -24,7 +24,11 @@ from aiter.dist.parallel_state import (
 from aiter.ops.flydsl.grouped_moe_gfx1250 import (
     moe_output_epilogue as _moe_output_epilogue,
 )
-from aiter.ops.flydsl.moe_deferred_tail import moe_defer_tail as _moe_defer_tail
+
+try:
+    from aiter.ops.flydsl.moe_deferred_tail import moe_defer_tail as _moe_defer_tail
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
 from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 from aiter.rotary_embedding import get_rope
 from torch import nn
@@ -126,6 +130,24 @@ from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import token_graph
 from atom.utils.residual_taps import keeping_taps, tap_sink
 from atom.utils.tbo import ubatching
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "dist.communication_op",
+    "tensor_model_parallel_all_reduce",
+)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(
+    globals(),
+    "ops.flydsl.grouped_moe_gfx1250",
+    "moe_output_epilogue:_moe_output_epilogue",
+)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.flydsl.moe_deferred_tail",
+    "moe_defer_tail:_moe_defer_tail",
+)
 
 logger = logging.getLogger("atom")
 
@@ -234,7 +256,7 @@ TP_SMALL_TOP_K, TP_SMALL_EXPERTS = 4, 128
 def _tp_group_any(flag: bool) -> bool:
     """Whether any rank of the TP group passed a true ``flag`` (one collective
     on its CPU group; every rank must call it)."""
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     from atom.distributed.group_agreement import group_max
 
@@ -356,7 +378,9 @@ def _fused_qkv_chain_supported(attn: nn.Module) -> bool:
     (the token count among them) are rope_cache's."""
     if not envs.ATOM_M3_FUSED_QKV_CHAIN or attn.skip_index_topk:
         return False
-    from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import mxfp8_qkv_chain_supported
+    mxfp8_qkv_chain_supported = ext_kernels.aiter(
+        "ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250"
+    ).mxfp8_qkv_chain_supported
 
     served = mxfp8_qkv_chain_supported(
         1,
@@ -414,7 +438,9 @@ def _fast_oproj_conditions(o_proj: nn.Module) -> dict:
     settled by its ``process_weights_after_loading`` (after the attention's own,
     parents run first), so this is asked at the first call, not at
     construction."""
-    from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import mxfp8_decode_gemm_supported
+    mxfp8_decode_gemm_supported = ext_kernels.aiter(
+        "ops.flydsl.mxfp8_decode_gemm_gfx1250"
+    ).mxfp8_decode_gemm_supported
 
     weight = getattr(o_proj, "weight", None)
     scale = getattr(o_proj, "weight_scale", None)
@@ -457,10 +483,12 @@ def _o_proj_mxfp8(o_proj: nn.Module, x: torch.Tensor, x_scale: torch.Tensor):
         and x.dtype == torch.float8_e4m3fn
         and x_scale is not None
     ):
-        from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import (
-            mxfp8_decode_gemm,
-            mxfp8_decode_gemm_supported,
-        )
+        mxfp8_decode_gemm = ext_kernels.aiter(
+            "ops.flydsl.mxfp8_decode_gemm_gfx1250"
+        ).mxfp8_decode_gemm
+        mxfp8_decode_gemm_supported = ext_kernels.aiter(
+            "ops.flydsl.mxfp8_decode_gemm_gfx1250"
+        ).mxfp8_decode_gemm_supported
 
         k = x.shape[-1]
         x2 = x.reshape(-1, k)
@@ -1154,7 +1182,7 @@ class MiniMaxM3MoE(nn.Module):
         handed to MegaMoE, its output (written by MegaMoE before the combine) the
         glue epilogue's addend, so the combine tail adds it after the routed scale
         as it added the second stream's."""
-        from aiter.ops.flydsl.shared_expert import SharedExperts
+        SharedExperts = ext_kernels.aiter("ops.flydsl.shared_expert").SharedExperts
 
         from atom.model_ops.fused_moe.mega_shared_experts import mega_fused_shared
 
@@ -1609,10 +1637,12 @@ class MiniMaxM3MoE(nn.Module):
         expert. The routed experts take its routes and rows; its shared output is the
         gather's addend with no join, so the deferred tail may run in the next
         all-reduce's launch (aiter ``moe_tail_ar``). Production's bits."""
-        from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-            MoeRouterQuantRows,
-            moe_router_quant_rows,
-        )
+        MoeRouterQuantRows = ext_kernels.aiter(
+            "ops.flydsl.grouped_moe_gfx1250"
+        ).MoeRouterQuantRows
+        moe_router_quant_rows = ext_kernels.aiter(
+            "ops.flydsl.grouped_moe_gfx1250"
+        ).moe_router_quant_rows
 
         rows = MoeRouterQuantRows(front.xq, front.xs)
         routing = (front.topk_weights, front.topk_ids)
@@ -1750,7 +1780,9 @@ class MiniMaxM3MoE(nn.Module):
         owner = self._owner_layer() if self._owner_layer is not None else None
         if owner is None or not owner.tap_via_next_ar(output.shape[0]):
             return output
-        from aiter.ops.flydsl.moe_deferred_tail import register_residual_tap
+        register_residual_tap = ext_kernels.aiter(
+            "ops.flydsl.moe_deferred_tail"
+        ).register_residual_tap
         from atom.utils.forward_context import get_forward_context
 
         ctx = get_forward_context().context
@@ -2048,7 +2080,8 @@ class MiniMaxM3MoE(nn.Module):
         `gemm_a16w16_rows_of`), so the logits are the replicated GEMM's -- and one all-gather
         a launch hands every rank the routes."""
         from aiter import topk_gating
-        from aiter.tuned_gemm import gemm_a16w16_rows_of
+
+        gemm_a16w16_rows_of = ext_kernels.aiter("tuned_gemm").gemm_a16w16_rows_of
 
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
@@ -4012,8 +4045,11 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         )
         # A sparse layer's decode reads neither the dense `kv_indices` nor the
         # FlyDSL work plan: its pages come from the indexer's top-k and its plans
-        # are its own. A dense layer (M3's original checkpoints) reads both.
+        # are its own. A dense layer (M3's original checkpoints) reads both. So with
+        # a prefill's `batch_id_per_k_token`: a sparse layer reads a cached prefix off
+        # its pages, a dense one gathers it into dense K/V.
         self.reads_dense_decode_metadata = not every_attention_layer_sparse(config)
+        self.reads_dense_prefill_metadata = self.reads_dense_decode_metadata
         self._mono = MonoDecode(self, atom_config)
         # Set by a VL model with a vision tower: its compiled MiniMaxM3Model is
         # captured once, so it must always see inputs_embeds -- a text-only
@@ -4118,6 +4154,9 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
         )
         self.reads_dense_decode_metadata = (
             self.language_model.reads_dense_decode_metadata
+        )
+        self.reads_dense_prefill_metadata = (
+            self.language_model.reads_dense_prefill_metadata
         )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:

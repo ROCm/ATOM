@@ -8,6 +8,11 @@ import torch
 from aiter.dist.parallel_state import get_tp_group
 from torch import nn
 
+from atom.model_ops import ext_kernels
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+
 
 def _pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
     """`x` with `missing` zero rows appended on dim 0, for any rank."""

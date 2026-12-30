@@ -13,11 +13,15 @@ from aiter import (
     rmsnorm2d_fwd,
     rmsnorm2d_fwd_with_add,
 )
-from aiter.dist.communication_op import (
-    tensor_model_parallel_sp_allreduce_add_residual,
-    tensor_model_parallel_sp_fused_allreduce_rmsnorm,
-    tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant,
-)
+
+try:
+    from aiter.dist.communication_op import (
+        tensor_model_parallel_sp_allreduce_add_residual,
+        tensor_model_parallel_sp_fused_allreduce_rmsnorm,
+        tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant,
+    )
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
@@ -32,6 +36,7 @@ from torch import Tensor, nn
 from torch.overrides import handle_torch_function, has_torch_function_unary
 
 from atom.config import QuantizationConfig
+from atom.model_ops import ext_kernels
 from atom.model_ops.communication_op import (
     tensor_model_parallel_fused_allreduce_rmsnorm,
     tensor_model_parallel_fused_allreduce_rmsnorm_quant,
@@ -40,6 +45,27 @@ from atom.model_ops.utils import atom_parameter
 from atom.quant_spec import LayerQuantConfig, should_skip_online_quant
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.rmsnorm",
+    "rmsnorm2d_fwd",
+    "rmsnorm2d_fwd_with_add",
+)
+ext_kernels.take_aiter(
+    globals(),
+    "dist.communication_op",
+    "tensor_model_parallel_sp_allreduce_add_residual",
+    "tensor_model_parallel_sp_fused_allreduce_rmsnorm",
+    "tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant",
+)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.fused_qk_rmsnorm_group_quant",
+    "fused_qk_rmsnorm_group_quant",
+    "fused_qk_rmsnorm_per_token_quant",
+)
 
 
 def silu(input: Tensor, inplace: bool = False) -> Tensor:
@@ -245,7 +271,8 @@ def _aiter_rms_quant(
     value_dtype: torch.dtype | None = None,
     e8m0_scale: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    from aiter import add_rmsnorm_quant, rmsnorm_quant
+    add_rmsnorm_quant = ext_kernels.aiter("ops.rmsnorm").add_rmsnorm_quant
+    rmsnorm_quant = ext_kernels.aiter("ops.rmsnorm").rmsnorm_quant
 
     out, scale, out_res1 = _aiter_rms_quant_fake(
         x, weight, eps, quant_type_value, transpose_scale, res1, value_dtype, e8m0_scale
@@ -1317,11 +1344,13 @@ def _aiter_pull_mxfp8() -> bool:
     quant. Opt-in on the aiter side (``AITER_FLY_AR_PULL_MXFP8=1`` builds those
     kernels)."""
     try:
-        from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+        CustomAllreduce = ext_kernels.aiter(
+            "dist.device_communicators.custom_all_reduce"
+        ).CustomAllreduce
         from aiter.dist.device_communicators.flydsl_backends import (
             pull_mxfp8_enabled,
         )
-    except ImportError:
+    except (ImportError, AttributeError):
         return False
     return hasattr(CustomAllreduce, "fly_pull_rmsnorm_mxfp8") and pull_mxfp8_enabled()
 

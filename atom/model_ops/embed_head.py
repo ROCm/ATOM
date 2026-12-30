@@ -13,7 +13,7 @@ from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
-from atom.model_ops import dp_head_picks, lm_head_stream
+from atom.model_ops import dp_head_picks, ext_kernels, lm_head_stream
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_draw_pack
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
@@ -21,6 +21,15 @@ from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
 from atom.utils.tbo.ubatching import mark_dp_sync_point
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "dist.communication_op",
+    "tensor_model_parallel_all_gather",
+)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(globals(), "tuned_gemm", "tgemm")
 
 
 @triton.jit

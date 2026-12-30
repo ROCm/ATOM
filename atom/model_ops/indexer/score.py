@@ -31,11 +31,15 @@ from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logi
 from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
 from atom.distributed.dcp_utils import get_dcp_group
+from atom.model_ops import ext_kernels
 from atom.utils import forward_context
 from atom.utils.region_graph import eager_region
 
 from .layout import MFMA, NATURAL
 from .rows import IndexCache, IndexRows
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
 
 # gfx1250 scores the FP8 plane with FlyDSL's paged MQA logits (8-row pages
 # included); it reads the same packed preshuffled pages as the Triton kernel

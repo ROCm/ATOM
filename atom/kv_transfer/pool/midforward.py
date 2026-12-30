@@ -79,6 +79,9 @@ class PoolMidForward:
     def before_schedule(self) -> None:
         pass
 
+    def on_scheduled(self, batch) -> None:
+        pass
+
     def on_forward_done(self, seconds: float) -> None:
         now = self._replied_at = time.monotonic()
         if now - self._last_log < self.LOG_INTERVAL_S:

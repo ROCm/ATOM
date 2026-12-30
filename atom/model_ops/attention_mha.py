@@ -40,7 +40,18 @@ from .attention_mla import MLAModules
 
 if TYPE_CHECKING:
     from atom.model_ops.minimax_m3.sparse_attn import QkvChainCodes
-from aiter import reduce_splitk_partials, splitk_partials
+try:
+    from aiter import reduce_splitk_partials, splitk_partials
+except ImportError:  # not in this aiter; an extension provides it (take_aiter below)
+    pass
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.gemm_op_a8w8",
+    "reduce_splitk_partials",
+    "splitk_partials",
+)
 
 
 def claim_qkv_splitk_partials(qkv: torch.Tensor | None) -> torch.Tensor | None:
@@ -622,7 +633,7 @@ class PagedAttentionImpl(nn.Module):
             dtype=qkv.dtype,
             device=qkv.device,
         )
-        aiter.fused_qknorm_idxrqknorm(
+        ext_kernels.aiter("ops.fused_qknorm_idxrqknorm").fused_qknorm_idxrqknorm(
             qkv,
             self.q_norm.weight,
             self.k_norm.weight,
@@ -684,7 +695,7 @@ class PagedAttentionImpl(nn.Module):
                 dtype=qkv.dtype,
                 device=qkv.device,
             )
-            aiter.fused_qknorm_idxrqknorm(
+            ext_kernels.aiter("ops.fused_qknorm_idxrqknorm").fused_qknorm_idxrqknorm(
                 qkv,
                 self.q_norm.weight,
                 self.k_norm.weight,
@@ -2024,10 +2035,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         """The QKV GEMM + norm / RoPE + NVFP4 K/V and index inserts in one aiter
         launch, writing what fused_qknorm_idxrqknorm writes; (q_out, index_q), or
         None where the chain does not take the call."""
-        from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import (
-            mxfp8_qkv_chain_supported,
-            mxfp8_qkv_norm_rope_nvfp4_insert,
-        )
+        mxfp8_qkv_chain_supported = ext_kernels.aiter(
+            "ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250"
+        ).mxfp8_qkv_chain_supported
+        mxfp8_qkv_norm_rope_nvfp4_insert = ext_kernels.aiter(
+            "ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250"
+        ).mxfp8_qkv_norm_rope_nvfp4_insert
 
         self._aq1_scores = None
         linear = self.fused_qkv_linear[0]
@@ -2436,7 +2449,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             # declined, so nothing ran yet: the plain GEMM, and then its reader
             qkv = self.fused_qkv_linear[0](codes, x_scale=x_scale)
             return self.rope_cache(q, k, v, qkv, position, fwd_ctx)
-        aiter.fused_qknorm_idxrqknorm(
+        ext_kernels.aiter("ops.fused_qknorm_idxrqknorm").fused_qknorm_idxrqknorm(
             qkv,
             self.q_norm.weight,
             self.k_norm.weight,

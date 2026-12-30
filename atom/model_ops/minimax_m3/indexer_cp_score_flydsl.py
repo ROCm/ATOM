@@ -42,8 +42,17 @@ from flydsl._mlir import ir
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from atom.model_ops import ext_kernels
 from atom.model_ops.minimax_m3 import indexer_cp_deal
 from atom.model_ops.minimax_m3.indexer_cp_deal_flydsl import deal_blocks, live_blocks
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.flydsl.kernels.tensor_shim",
+    "_run_compiled",
+    "ptr_arg",
+)
 
 WAVE = 32
 WAVES = 4  # a workgroup; wave w owns key tiles 2w, 2w+1 of every block

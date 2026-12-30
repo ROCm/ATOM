@@ -31,6 +31,7 @@ from aiter.utility import fp4_utils
 from torch import nn
 
 from atom.config import QuantizationConfig, get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.model_ops.blockscale import dequantize_fp8_weight
 from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 from atom.model_ops.utils import (
@@ -58,6 +59,19 @@ from atom.quantization.quark.utils import (
 )
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "ops.gemm_op_a8w8",
+    "gemm_a8w8",
+    "gemm_a8w8_blockscale",
+    "gemm_a8w8_blockscale_bpreshuffle",
+    "gemm_a8w8_bpreshuffle",
+    "gemm_a8w8_bpreshuffle_splitk_deferred:aiter_gemm_a8w8_bpreshuffle_splitk_deferred",
+)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(globals(), "tuned_gemm", "tgemm")
 
 logger = logging.getLogger("atom")
 
@@ -168,7 +182,9 @@ def check_mxfp4_preshuffle_k(prefix: str, weight: torch.Tensor) -> None:
 def native_group32_runs_bf16() -> bool:
     """Whether native group32 FP8 linears run in BF16: AITER has no group32 GEMM
     for a 32x32 weight in the layout `weight_is_stored_preshuffled` keeps."""
-    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_group32_supported
+    gemm_a8w8_blockscale_group32_supported = ext_kernels.aiter(
+        "ops.gemm_op_a8w8"
+    ).gemm_a8w8_blockscale_group32_supported
 
     return not gemm_a8w8_blockscale_group32_supported(
         "32x32",

@@ -70,7 +70,7 @@ from torch import nn
 
 from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
-from atom.model_ops import dspark_draft_mono
+from atom.model_ops import dspark_draft_mono, ext_kernels
 from atom.model_ops.blockscale import native_quant_linear
 from atom.model_ops.dspark_markov_argmax import (
     dspark_markov_block_argmax_local,
@@ -121,6 +121,15 @@ from atom.models.minimax_m3.model import MiniMaxM3MLP
 from atom.spec_decode.dspark_proposer import stage_anchor_row
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(),
+    "dist.communication_op",
+    "tensor_model_parallel_all_gather",
+)
+ext_kernels.take_aiter(globals(), "dist.parallel_state", "get_tp_group")
+ext_kernels.take_aiter(globals(), "tuned_gemm", "tgemm")
 
 if TYPE_CHECKING:
     from atom.config import Config
@@ -1136,7 +1145,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 return self._ctx_fc_shard(x)
             ctx = linear_out(self.fc(x))
         else:
-            from aiter.tuned_gemm import gemm_a16w16_rows_of
+            gemm_a16w16_rows_of = ext_kernels.aiter("tuned_gemm").gemm_a16w16_rows_of
 
             x = self.concat_taps(taps, ring_rows.index)
             ctx = gemm_a16w16_rows_of(x, self.fc.weight, ring_rows.step_rows)

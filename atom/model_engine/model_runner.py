@@ -119,6 +119,7 @@ from atom.model_loader.weight_cache.client import (
 )
 from atom.model_loader.weight_cache.export import has_post_load, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
+from atom.model_ops import ext_kernels
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     InsufficientPoolBudget,
@@ -205,6 +206,11 @@ from atom.utils.tbo.ubatching import (
     DPSyncResult,
     mark_dp_sync_point,
     take_last_dp_vote,
+)
+
+# names an extension's aiter modules provide (ext_kernels.take_aiter)
+ext_kernels.take_aiter(
+    globals(), "dist.parallel_state", "get_tp_group", "graph_capture"
 )
 
 logger = logging.getLogger("atom")

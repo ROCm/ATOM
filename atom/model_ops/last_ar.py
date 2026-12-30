@@ -13,6 +13,8 @@ import os
 
 import torch
 
+from atom.model_ops import ext_kernels
+
 logger = logging.getLogger("atom")
 _SRC = os.path.join(os.path.dirname(__file__), "kernels", "last_ar_gfx1250.hip")
 HIDDEN = 6144
@@ -133,7 +135,7 @@ def _direct(
         return None
     operands = None
     if tail is not None:
-        from aiter.ops.flydsl.moe_deferred_tail import fused_tail
+        fused_tail = ext_kernels.aiter("ops.flydsl.moe_deferred_tail").fused_tail
 
         operands = tail.k5_operands()
         if operands is None:
@@ -162,7 +164,9 @@ def _direct(
     STATS["direct" if tapped else "direct_no_tap"] += 1
     if tapped:
         _dest[2] = None  # written by the launch
-        from aiter.dist.device_communicators.communicator_cuda import _tap_written
+        _tap_written = ext_kernels.aiter(
+            "dist.device_communicators.communicator_cuda"
+        )._tap_written
 
         _tap_written()
     else:
@@ -193,7 +197,7 @@ def _install() -> bool:
     global _hooked
     if _hooked is not None:
         return _hooked
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     comm = getattr(get_tp_group(), "device_communicator", None)
     ca = getattr(comm, "ca_comm", None)
@@ -207,7 +211,9 @@ def _install() -> bool:
             "off", "MiniMax-M3: no k5 all-reduce; the last all-reduce keeps its copies"
         )
         return False
-    from aiter.ops.flydsl.moe_deferred_tail import take_residual_tap
+    take_residual_tap = ext_kernels.aiter(
+        "ops.flydsl.moe_deferred_tail"
+    ).take_residual_tap
 
     plain, tailed, entry = (
         ca.k5_fused_ar_rms,
@@ -245,7 +251,9 @@ def _install() -> bool:
         if got[0].data_ptr() != _dest[0].data_ptr():
             STATS["aiter"] += 1
         if _dest[2] is not None:  # not written in place: aiter's copy
-            from aiter.dist.device_communicators.communicator_cuda import _tap_written
+            _tap_written = ext_kernels.aiter(
+                "dist.device_communicators.communicator_cuda"
+            )._tap_written
 
             (buf, rows), _dest[2] = _dest[2], None
             buf[rows] = got[1]

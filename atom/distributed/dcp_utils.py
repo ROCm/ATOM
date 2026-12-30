@@ -15,6 +15,7 @@ this module is only the distributed-access layer.
 import functools
 
 from atom.config import get_current_atom_config
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 
 
@@ -43,7 +44,8 @@ def get_dcp_group():
     group, so the same set ordered differently is not the same group. Cached:
     the groups are fixed once built (a call before then raises, uncached)."""
     from aiter.dist.parallel_state import get_dcp_group as _get_dcp_group
-    from aiter.dist.parallel_state import get_tp_group
+
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     dcp, tp = _get_dcp_group(), get_tp_group()
     return tp if list(tp.ranks) == list(dcp.ranks) else dcp

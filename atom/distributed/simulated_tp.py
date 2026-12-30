@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from atom.model_ops import ext_kernels
+
 if TYPE_CHECKING:
     from atom.config import Config
 
@@ -47,7 +49,7 @@ def apply_simulated_tp(config: "Config") -> None:
         return
 
     # Local import so the module stays importable (and testable) without aiter.
-    from aiter.dist.parallel_state import get_tp_group
+    get_tp_group = ext_kernels.aiter("dist.parallel_state").get_tp_group
 
     _reject_unsupported(config, logical, physical)
     group = get_tp_group()

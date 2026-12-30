@@ -328,7 +328,12 @@ def _kernels(monkeypatch, m, slots):
         out[:n] = (o / scale[:n, :, None]).to(out.dtype)
         out[n:], scale[n:] = 0, 1
 
-    monkeypatch.setattr(m.attention_mha.aiter, "fused_qknorm_idxrqknorm", write, False)
+    monkeypatch.setattr(
+        m.attention_mha.ext_kernels.aiter("ops.fused_qknorm_idxrqknorm"),
+        "fused_qknorm_idxrqknorm",
+        write,
+        False,
+    )
     writer = m.load("atom.model_ops.triton_fused_qkv_norm_rope_cache")
     monkeypatch.setattr(writer, "triton_fused_norm_rope_cache", write_triton)
     monkeypatch.setattr(m.index_topk, "minimax_m3_index_topk", top_k)
@@ -478,7 +483,7 @@ def test_the_cache_write_gets_the_layers_tensors_whatever_the_step(
     impl = _m3_impl(m.attention_mha)
     seen = []
     monkeypatch.setattr(
-        m.attention_mha.aiter,
+        m.attention_mha.ext_kernels.aiter("ops.fused_qknorm_idxrqknorm"),
         "fused_qknorm_idxrqknorm",
         lambda *args, **kw: seen.extend(args),
         False,
