@@ -224,9 +224,10 @@ conversion — point `--draft-model` at that directory.
 
 How ATOM runs it:
 
-- The draft's KV is a sibling pool with the target's page layout (5 layers, FP8 KV like the
-  target). Each target forward writes the context K/V rows for the tokens it processed; the
-  block attends that context plus its own K/V.
+- The draft's KV is a pool of its own (5 layers), not the target's NVFP4 pages. Its dtype is
+  `--spec-decode-kv-cache-dtype`: FP8 in the command above; without the flag the draft's KV
+  is BF16 under an NVFP4 target. Each target forward writes the context K/V rows for the
+  tokens it processed; the block attends that context plus its own K/V.
 - With `--dspark-config '{"draft_window_state": true}'` the draft keeps only its 4,096-row
   window: one ring of 33 128-token entries per request (35 on a P/D pair, 2 more for the
   prefill server's late prompt-end anchor), held as per-request state
