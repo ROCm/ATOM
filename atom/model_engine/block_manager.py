@@ -708,6 +708,9 @@ class BlockManager:
         # past its last whole hash block they did not compute again.
         self.prompt_end_resumes: int = 0
         self.prompt_end_tokens: int = 0
+        # Prompts whose anchor on the grid found no state slot and was left out for
+        # the image at their exact end (`plan_midstep`).
+        self.anchors_left_out: int = 0
         # The demand funnel: recorded at admission, cut for when a prefill
         # chunk is shortened to land on it, kept when the state pool files it.
         # Counted at all three because a gap between any two is a different
@@ -1770,6 +1773,17 @@ class BlockManager:
         answered: at their end, or past it at an earlier prompt's."""
         end = self._prompt_end_at(seq, blocks)
         return blocks * self.hash_block_size + (0 if end is None else end.tokens)
+
+    def _leaves_prompt_end(self, seq: Sequence, end: int) -> bool:
+        """Whether a forward of `seq` up to `end` leaves an image at its exact prompt
+        end (`checkpoint_prompt_end`)."""
+        return (
+            self.keeps_prompt_end
+            and end == seq.num_prompt_tokens == seq.num_tokens
+            and end > self.hash_block_size
+            and end % self.hash_block_size != 0
+            and seq.max_tokens > 1  # else its slot is gone before a batch can copy it
+        )
 
     def checkpoint_prompt_end(self, seq: Sequence) -> None:
         """Keep the state at `seq`'s exact prompt end, where its next turn goes on:
@@ -3861,9 +3875,16 @@ class BlockManager:
         ):
             # No borrowed slot: the next batch copies the runtime slot before
             # the suffix forward writes it. Keep the exact hash-block anchor.
-            seq.midstep_anchor_pos = anchor
-            self.chunks_cut_for_end += int(anchor < end)
-            return anchor
+            if not self._leaves_prompt_end(seq, end):
+                seq.midstep_anchor_pos = anchor
+                self.chunks_cut_for_end += int(anchor < end)
+                return anchor
+            # Unless this forward ends the prompt and leaves its image there, which
+            # needs no slot: then only the CPU tier goes without one, and the rest
+            # of the prompt does not wait for another prefill step.
+            seq.checkpoint_end_pos = seq.midstep_anchor_pos = 0
+            positions = [at for at in positions if at[0] != anchor]
+            self.anchors_left_out += 1
         seq.midstep_reservations = cache.reserve_midstep(seq, positions)
         return end
 
@@ -4020,6 +4041,7 @@ class BlockManager:
             "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
             "prompt_end_resumes": self.prompt_end_resumes,
             "prompt_end_tokens": self.prompt_end_tokens,
+            "anchors_left_out": self.anchors_left_out,
         } | self.state_checkpoint_fates()
 
     def pool_pressure(self) -> dict[str, int]:

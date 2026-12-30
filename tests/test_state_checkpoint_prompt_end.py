@@ -125,6 +125,54 @@ def test_the_next_turn_resumes_where_the_last_prompt_ended(engine):
     assert engine.block_manager.kv.num_used == 0
 
 
+def _three_prompts_and_one_slot(monkeypatch, on, max_tokens=4, tail=5):
+    monkeypatch.setenv(SWITCH, on)
+    engine = _engine(monkeypatch, max_num_seqs=3, pool_entries={"state": 4})
+    prompts = [list(range(1000 * k, 1000 * k + 16 + tail)) for k in (1, 2, 3)]
+    seqs = [_request(engine, p, max_tokens) for p in prompts]
+    batch, scheduled = engine.schedule()
+    engine.postprocess(list(scheduled.values()), _deferred_out([]), batch=batch)
+    return engine, prompts, seqs, [int(n) for n in batch.num_scheduled_tokens]
+
+
+def test_a_prompt_that_finds_no_slot_for_its_anchor_is_not_cut(
+    monkeypatch, storage_config  # noqa: F811
+):
+    """Three prompts end in one step and one state slot is free: all three end in it,
+    and the next turn of each resumes where it ended."""
+    engine, prompts, seqs, tokens = _three_prompts_and_one_slot(monkeypatch, "1")
+    bm = engine.block_manager
+    assert tokens == [21, 21, 21]
+    assert (bm.chunks_cut_for_end, bm.anchors_left_out) == (0, 2)
+    _run(engine, *seqs)
+    assert _kept(engine) == [-1, 5, 5, 5]
+    for k, prompt in enumerate(prompts):
+        turn = _request(engine, prompt + list(range(9000 + k * 50, 9030 + k * 50)))
+        batch, scheduled = engine.schedule()
+        assert batch.num_cached_tokens == [21]
+        engine.postprocess(list(scheduled.values()), _deferred_out([]), batch=batch)
+        _run(engine, turn)
+
+
+@pytest.mark.parametrize(
+    "on, max_tokens, tail",
+    [
+        ("0", 4, 5),  # no image at the exact end
+        ("1", 1, 5),  # the request is gone before its slot could be copied
+        ("1", 4, 0),  # the prompt ends with a block: the anchor is its only image
+    ],
+)
+def test_without_an_image_at_its_end_it_is_cut_as_before(
+    monkeypatch, storage_config, on, max_tokens, tail  # noqa: F811
+):
+    engine, _, _, tokens = _three_prompts_and_one_slot(
+        monkeypatch, on, max_tokens, tail
+    )
+    whole, cut = 16 + tail, 16 if tail else 8
+    assert tokens == [whole, cut, cut]
+    assert engine.block_manager.anchors_left_out == 0
+
+
 @pytest.mark.parametrize("on", (None, "0"))
 def test_off_by_default_it_resumes_on_the_grid(
     monkeypatch, storage_config, on  # noqa: F811
@@ -468,14 +516,16 @@ class _Run(traffic._Run):
 
 @pytest.mark.parametrize("seed", range(int(os.environ.get("SEEDS", "10"))))
 @pytest.mark.parametrize("block", (8, 4))  # as long as the tier's chunk, and half
+@pytest.mark.parametrize("spare", (2, 1, 0))  # state slots above one a seat
 @pytest.mark.parametrize("on", ("1", "0"))
 def test_random_traffic_reads_what_its_tokens_say(
-    monkeypatch, storage_config, on, block, seed  # noqa: F811
+    monkeypatch, storage_config, on, spare, block, seed  # noqa: F811
 ):
     monkeypatch.setenv(SWITCH, on)
     # Every other pool so small that blocks and images are evicted under way.
     blocks = {8: 230, 4: 420}[block] * (1 if seed % 2 else 4)
-    run = _Run(monkeypatch, seed, block, num_kvcache_blocks=blocks)
+    slots = {"state": traffic.SEATS + spare}
+    run = _Run(monkeypatch, seed, block, num_kvcache_blocks=blocks, pool_entries=slots)
     run.run(9000)
     bm = run.engine.block_manager
     if on == "0" or not seed % 2:  # a small pool may have lost every image in time
@@ -484,7 +534,8 @@ def test_random_traffic_reads_what_its_tokens_say(
     print(
         f"FUZZ {SWITCH}={on} block {block} seed {seed}: ticks {run.tick}, computed "
         f"{run.computed}, resumed {dict(run.resumed)}, {bm.prompt_end_resumes} at a "
-        f"prompt's end, {bm.prompt_end_tokens} tokens; loads {run.loaded}, "
+        f"prompt's end, {bm.prompt_end_tokens} tokens; {spare} spare slots, "
+        f"{bm.anchors_left_out} left out, {bm.chunks_cut_for_end} cut; loads {run.loaded}, "
         f"{bm.state_checkpoint_fates()}"
     )
     bm.clear_cache()

@@ -380,7 +380,8 @@ class _Run:
         left = {k: v for k, v in self.tier.locks.items() if v[1] > v[0]}
         assert not left, "read locks nobody gives back"
         # What is still lent holds a checkpoint the next batch will store.
-        assert engine.block_manager.free_state_groups() >= SEATS
+        lent = engine.block_manager.paged_state_checkpoints._scratch_queued
+        assert engine.block_manager.free_state_groups() + len(lent) >= SEATS
 
 
 @pytest.mark.parametrize("seed", range(int(os.environ.get("SEEDS", 12))))
