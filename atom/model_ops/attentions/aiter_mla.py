@@ -4629,7 +4629,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             ]
         if is_sparse_mtp:
             # Two sets: sparse_mtp for sparse layers, and the dense set, planned
-            # only where a dense layer reads it, as `finish_decode` decides.
+            # by `_sparse_verify_reads_dense_plan` alone (a block drafter's dense
+            # layer counts); ATOM_MLA_SKIP_UNREAD_DENSE_PLAN narrows only
+            # `finish_decode`'s steps that are not dummy runs.
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
                 bs, max_q_len, build=self._sparse_verify_reads_dense_plan
             )

@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """A sparse MTP verify step plans the per-token `sparse_mtp_` work its sparse
 layers read; the dense plan next to it is read only by a dense MLA layer
-decoding under the target's metadata. Main's rule (#4794) leaves it unplanned
+decoding under the target's metadata. #4794's rule leaves it unplanned
 when no dense MLA layer decodes on the persistent kernel; a block drafter's
 dense layer (DSpark) counts there. With ATOM_MLA_SKIP_UNREAD_DENSE_PLAN (off by
 default; the Kimi-K3.1 recipe sets it) the builder also leaves it unplanned when
@@ -52,10 +52,7 @@ def _runner(model, drafter=None):
     return runner
 
 
-def _finish(monkeypatch, runner, is_dummy_run=False, reads_dense=True):
-    """``reads_dense`` is main's rule (#4794, `_sparse_verify_reads_dense_plan`):
-    whether a dense MLA layer decodes on the persistent kernel at all. DSpark's
-    dense layer counts there, so it is True for every case below."""
+def _finish(monkeypatch, runner, is_dummy_run=False):
     monkeypatch.setattr(
         backends.CommonAttentionBuilder, "finish_decode", lambda *a: None
     )
@@ -68,7 +65,10 @@ def _finish(monkeypatch, runner, is_dummy_run=False, reads_dense=True):
     builder.block_ratio = 1
     built = []
     builder._attach_selection = lambda md: None
-    builder.__dict__["_sparse_verify_reads_dense_plan"] = reads_dense
+    # #4794's rule (`_sparse_verify_reads_dense_plan`): whether a dense MLA
+    # layer decodes on the persistent kernel at all. DSpark's dense layer
+    # counts there, so it is True for every case below.
+    builder.__dict__["_sparse_verify_reads_dense_plan"] = True
     builder.set_mla_persistent_worker_buffers = lambda bs, q, build=True: (
         built.append(("dense" if build else "unplanned", bs, q))
         or {"work_indptr": "dense" if build else "unplanned"}
