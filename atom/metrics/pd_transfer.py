@@ -13,32 +13,15 @@ from itertools import pairwise
 from prometheus_client import CollectorRegistry, Histogram
 
 from atom.metrics.background import BackgroundObserver
+from atom.metrics.histogram import LATENCY_BUCKETS
 
-# Finer than LATENCY_BUCKETS from 15 to 75 ms; the top bound is the producer's
-# transfer deadline (PD_TRANSFER_DEADLINE_S).
-SEND_PHASE_BUCKETS = (
-    0.0005,
-    0.001,
-    0.002,
-    0.005,
-    0.01,
-    0.015,
-    0.02,
-    0.03,
-    0.05,
-    0.075,
-    0.1,
-    0.15,
-    0.2,
-    0.3,
-    0.5,
-    0.75,
-    1.0,
-    2.0,
-    5.0,
-    10.0,
-    30.0,
-    120.0,
+# The shared bounds up to 10 s, made finer, then 30 s and the producer's transfer
+# deadline (PD_TRANSFER_DEADLINE_S), after which it starts no write.
+SEND_PHASE_BUCKETS = tuple(
+    sorted(
+        {bound for bound in LATENCY_BUCKETS if bound <= 10}
+        | {0.0005, 0.015, 0.03, 0.075, 0.15, 0.3, 0.75, 30, 120}
+    )
 )
 
 # Back to back from the listener's receipt; each ends where the next begins.

@@ -19,7 +19,12 @@ from prometheus_client import CollectorRegistry
 from test_pd_pp import _make_transfer_connector, _stateful_write_request
 
 from atom.metrics.background import BackgroundObserver
-from atom.metrics.pd_transfer import SEND_PHASES, PDSendMetrics, SendTimer
+from atom.metrics.pd_transfer import (
+    SEND_PHASE_BUCKETS,
+    SEND_PHASES,
+    PDSendMetrics,
+    SendTimer,
+)
 
 NAME = "atom:pd_send_phase_seconds"
 MC = "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
@@ -79,6 +84,12 @@ def test_nothing_is_recorded_without_a_metrics_directory():
     metrics = PDSendMetrics(None, dp_rank=1, pp_rank=2, tp_rank=3, registry=registry)
     metrics.record(SendTimer(0.0), ok=False)
     assert [s for metric in registry.collect() for s in metric.samples] == []
+
+
+def test_the_top_bucket_is_the_transfer_deadline():
+    """No RDMA write starts past it."""
+    mc = importlib.import_module(MC)
+    assert SEND_PHASE_BUCKETS[-1] == mc.PD_TRANSFER_DEADLINE_S
 
 
 def _producer(monkeypatch, clock, registry):
