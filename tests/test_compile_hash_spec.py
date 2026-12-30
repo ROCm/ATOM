@@ -22,7 +22,7 @@ def _hash(spec=None):
         index_cache_dtype="fp4",
         index_cache_layout=None,
         enable_decoder_swa_bounded_replay=True,
-        hf_config=SimpleNamespace(),
+        hf_config=SimpleNamespace(model_type="llama"),
         max_model_len=4096,
         max_num_seqs=256,
         max_num_batched_tokens=16384,

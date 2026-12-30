@@ -178,7 +178,7 @@ def _hash_with(indexer_dcp_only: bool) -> str:
         index_cache_dtype="fp8",
         kv_cache_dtype="fp8",
         index_cache_layout=None,
-        hf_config=SimpleNamespace(),
+        hf_config=SimpleNamespace(model_type="llama"),
         max_model_len=4096,
         max_num_seqs=256,
         max_num_batched_tokens=16384,

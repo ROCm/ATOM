@@ -38,7 +38,9 @@ def _self_ref(cfg):
 def _text_config(**fields):
     # A separate text_config, as a multimodal checkpoint's config carries it.
     return SimpleNamespace(
-        architectures=["SomeVLM"], text_config=PretrainedConfig(**fields)
+        model_type="some_vlm",
+        architectures=["SomeVLM"],
+        text_config=PretrainedConfig(**fields),
     )
 
 
@@ -110,12 +112,18 @@ def test_rope_dict_keys_the_compile_cache():
     assert _hash(_yarn()) == _hash(_yarn())
     # The value ATOM writes onto hf_config in __post_init__ is a plain dict on
     # a plain config too.
-    a = SimpleNamespace(rope_parameters={"factor": 32.0, "mscale_all_dim": 0})
-    b = SimpleNamespace(rope_parameters={"factor": 32.0, "mscale_all_dim": 1})
+    a = SimpleNamespace(
+        model_type="llama", rope_parameters={"factor": 32.0, "mscale_all_dim": 0}
+    )
+    b = SimpleNamespace(
+        model_type="llama", rope_parameters={"factor": 32.0, "mscale_all_dim": 1}
+    )
     assert _hash(a) != _hash(b)
     # Keying a dict must be order-independent: the same entries inserted in a
     # different order are the same config and must not force a recompile.
-    c = SimpleNamespace(rope_parameters={"mscale_all_dim": 0, "factor": 32.0})
+    c = SimpleNamespace(
+        model_type="llama", rope_parameters={"mscale_all_dim": 0, "factor": 32.0}
+    )
     assert _hash(a) == _hash(c)
 
 
@@ -138,7 +146,9 @@ def test_plain_dict_text_config_keys_the_compile_cache():
     # PretrainedConfig.from_dict leaves a nested ``text_config`` mapping as a
     # dict; it must be read like a config object, not silently skipped.
     def mm(**fields):
-        return SimpleNamespace(architectures=["SomeVLM"], text_config=fields)
+        return SimpleNamespace(
+            model_type="some_vlm", architectures=["SomeVLM"], text_config=fields
+        )
 
     assert _hash(mm(num_hidden_layers=4)) != _hash(mm(num_hidden_layers=61))
     assert _hash(mm(rope_parameters={"factor": 32.0})) != _hash(
@@ -161,14 +171,20 @@ def test_architecture_factor_is_logged_at_debug(caplog):
 def test_multimodal_text_config_keys_the_compile_cache():
     def mm(layers):
         return SimpleNamespace(
-            architectures=["SomeVLM"], text_config=_hf(num_hidden_layers=layers)
+            model_type="some_vlm",
+            architectures=["SomeVLM"],
+            text_config=_hf(num_hidden_layers=layers),
         )
 
     assert _hash(mm(4)) != _hash(mm(61))
 
     # A wrapper field the text config does not carry still keys it.
     def wrapper(layers):
-        return SimpleNamespace(text_config=SimpleNamespace(), num_hidden_layers=layers)
+        return SimpleNamespace(
+            model_type="some_vlm",
+            text_config=SimpleNamespace(),
+            num_hidden_layers=layers,
+        )
 
     assert _hash(wrapper(4)) != _hash(wrapper(61))
 
