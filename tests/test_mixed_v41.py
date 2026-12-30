@@ -58,6 +58,41 @@ def builder():
         yield b
 
 
+def test_mixed_capture_excludes_single_requests_and_wide_tails(builder, monkeypatch):
+    builder._decoder_replays = True
+    builder.max_bs = 80
+    builder.max_num_batched_tokens = 2048
+    builder.geometry = replace(
+        builder.geometry,
+        window_size=128,
+        kv_dtype="fp8",
+        index_fp4=True,
+        index_layout="mfma",
+        index_dim=128,
+        index_block_rows=8,
+    )
+    builder.model_runner.capture_sizes = [1, 16, 32, 48, 64]
+    monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "16")
+    monkeypatch.setenv(
+        "ATOM_MIXED_DECODER_GRAPH_SIZES",
+        "1x64,32x576,32x577,32x1088,32x2048,48x1088,64x2048",
+    )
+    keys = builder.prefill_req_graph_sizes
+    assert keys == (16, (32, 576))
+    builder.bind_request_graphs(SimpleNamespace(decoder_peer_graph_sizes=lambda: keys))
+    # The full-window graph is untouched. A wide mixed group falls back.
+    assert builder.select_request_graph(16, None) == 16
+    for live in (576, 592):
+        sync = SimpleNamespace(
+            backend_rows_per_dp_rank=np.array([live, 0, 0, 0]),
+            scheduled_tokens_per_dp_rank=np.array([live, 10, 8, 0]),
+            final_requests_per_dp_rank=np.array([22, 10, 8, 0]),
+        )
+        assert builder.select_request_graph(32, sync) == (
+            (32, 576) if live == 576 else None
+        )
+
+
 def test_mixed_capture_keys_follow_request_ladder_and_buffer_limits(
     builder, monkeypatch
 ):
@@ -166,7 +201,7 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
     runner._build_capture, runner._run_capture_prefill = build, capture
     mr.ModelRunner._record_prefill_req_graphs(runner)
     assert recorded == {(4, 7): [2, 2, 2, 1], (4, 4): [1] * 4, 1: [4]}
-    assert builder.select_request_graph(1, None) == 0
+    assert builder.select_request_graph(1, None) == 1
 
     # A finishing prompt with four live rows, two local decodes, a
     # decode-only peer and an idle peer share a seven-row recording.
@@ -205,7 +240,7 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
             select_request_graph=builder.select_request_graph,
             running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
         )
-        assert mode.uniform_decoder_tail and mode.decoder_tail_rows == 7
+        assert mode.uniform_decoder_tail and mode.request_graph_key == (4, 7)
         owner.begin()
         builder.publish_query_metadata(
             np.ones(batch.total_seqs_num_decode, np.int32), 4, 8
@@ -355,8 +390,7 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         12,
         6,
         is_prefill=True,
-        uniform_decoder_tail=recorded,
-        decoder_tail_rows=width,
+        request_graph_key=(4, width) if width else 4 if recorded else None,
     )
     builder.prepare_model_inputs(torch.arange(10), metadata)
     owner.finish()
@@ -414,8 +448,7 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         12,
         3,
         is_prefill=True,
-        uniform_decoder_tail=recorded,
-        decoder_tail_rows=width,
+        request_graph_key=(4, width) if width else 4 if recorded else None,
     )
     builder.prepare_model_inputs(torch.arange(12), metadata)
     owner.finish()
@@ -776,7 +809,7 @@ def test_choose_mixed_decoder_width(tails, scheduled, finals, expected):
     with atom_without_aiter() as load:
         selector = load("atom.models.deepseek_v41.bounded_replay").DecoderGraphSelector
     pick = selector([(64, w) for w in (64, 192, 512)])
-    assert pick(64, sync) == (expected or None)
+    assert pick(64, sync) == ((64, expected) if expected else None)
 
 
 @pytest.mark.parametrize("veto,expected", [(False, 192), (True, 0)])
@@ -795,6 +828,6 @@ def test_recorded_tail_uses_request_key_and_live_width(veto, expected):
         backend_rows=100,
         step_needs_eager=veto,
     )
-    assert mode.decoder_tail_rows == expected
+    assert mode.request_graph_key == ((64, expected) if expected else None)
     assert mode.uniform_decoder_tail == bool(expected)
     assert mode.running_bs == 64 and mode.running_tokens == 1024

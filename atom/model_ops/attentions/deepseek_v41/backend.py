@@ -1352,6 +1352,43 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             self, batch, is_prefill, running_tokens
         )
 
+    def prepare_request_graph(
+        self,
+        key,
+        batch,
+        running_bs,
+        running_tokens,
+        max_seqlen_q,
+        is_prefill,
+        ubatch_slices,
+        pcp_groups,
+    ):
+        """Stage the same decoder key on mixed, prefill, decode and idle peers."""
+        width = key[1] if isinstance(key, tuple) else 0
+        if batch.is_mixed:
+            return self.prepare_mixed(
+                batch,
+                running_bs,
+                running_tokens,
+                ubatch_slices,
+                uniform_decoder_tail=True,
+                decoder_tail_rows=width,
+            )
+        if is_prefill:
+            return self.prepare_prefill(
+                batch,
+                running_bs,
+                running_tokens,
+                ubatch_slices,
+                pcp_groups,
+                decoder_tail_rows=width,
+            )
+        metadata, positions = self.prepare_decode(
+            batch, running_bs, running_tokens, max_seqlen_q, ubatch_slices
+        )
+        self.prepare_decoder_peer(metadata, running_bs, decoder_tail_rows=width)
+        return metadata, positions
+
     def prepare_prefill(
         self,
         batch,
@@ -1927,8 +1964,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                         f"the full-window ATOM_DECODER_GRAPH_SIZES entry {bs}"
                     )
                 if (
-                    0 < bs <= self.max_bs
-                    and bs <= rows <= min(capacity, bs * window)
+                    # A mixed rank needs a prefill and a decode. Wider
+                    # padded tails still need numerical validation.
+                    2 <= bs <= self.max_bs
+                    and bs <= rows <= min(capacity, bs * window, 576)
                     and (bs in ladder or bs > largest)
                 ):
                     widths[bs, rows] = rows

@@ -197,8 +197,8 @@ class ForwardMode:
     # recorded prefill decoder's two stages. A decode-only peer gathers one
     # row per request into its tail and still samples its ordinary decode rows.
     uniform_decoder_tail: bool = False
-    # Zero for request-only graphs and the native compact eager path.
-    decoder_tail_rows: int = 0
+    # Only the recording backend interprets the selected key.
+    request_graph_key: object | None = None
     # The step's TBO micro-batches, cut once on the settled shape
     # (`ModelRunner._cut_ubatches`): the attention backends lay each
     # micro-batch's metadata out from it and the wrapper runs it. None when
@@ -233,7 +233,9 @@ class ForwardMode:
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
         backend_rows: int | None = None,
-        select_request_graph: Callable[[int, DPSyncResult], int | None] | None = None,
+        select_request_graph: (
+            Callable[[int, DPSyncResult], object | None] | None
+        ) = None,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -376,16 +378,14 @@ class ForwardMode:
         # With a decode-only peer the common token bucket is also needed.
         # All-prefill groups can use a recorded tail independently. A mixed
         # rank must choose the request bucket before publishing its rows.
-        # Only the backend interprets its row vote. None declines replay,
-        # zero selects a request-only graph, a positive count fixes its rows.
-        tail_rows = None
+        request_graph_key = None
         if (
             select_request_graph is not None
             and sync.any_rank_has_prefill
             and (token_graph or req_graphs)
         ):
-            tail_rows = select_request_graph(running_bs, sync)
-        uniform_decoder_tail = tail_rows is not None
+            request_graph_key = select_request_graph(running_bs, sync)
+        uniform_decoder_tail = request_graph_key is not None
         if token_graph:
             running_tokens = token_graph
         if unified:
@@ -406,7 +406,7 @@ class ForwardMode:
             prefill_token_graph=bool(token_graph),
             req_graphs=req_graphs or uniform_decoder_tail,
             uniform_decoder_tail=uniform_decoder_tail,
-            decoder_tail_rows=tail_rows or 0,
+            request_graph_key=request_graph_key,
         )
 
     @staticmethod

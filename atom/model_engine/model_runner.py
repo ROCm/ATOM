@@ -3457,8 +3457,6 @@ class ModelRunner:
         running_bs = forward_mode.running_bs
         running_tokens = forward_mode.running_tokens
         spec_decode_metadata = None
-        shared_tail = forward_mode.uniform_decoder_tail
-        width = forward_mode.decoder_tail_rows if shared_tail else 0
         attn_metadata, positions = self.attn_metadata_builder.build(
             batch=batch,
             running_bs=running_bs,
@@ -3467,13 +3465,12 @@ class ModelRunner:
             is_prefill=is_prefill,
             ubatch_slices=forward_mode.ubatch_slices,
             pcp_groups=forward_mode.pcp_groups,
-            uniform_decoder_tail=shared_tail,
-            decoder_tail_rows=width,
+            request_graph_key=(
+                forward_mode.request_graph_key
+                if forward_mode.uniform_decoder_tail
+                else None
+            ),
         )
-        if shared_tail and not is_prefill:
-            self.attn_metadata_builder.prepare_decoder_peer(
-                attn_metadata, running_bs, decoder_tail_rows=width
-            )
         if spec_decode_indices is not None:
             sampled_ids = (
                 input_ids[attn_metadata.sampled_token_indices]

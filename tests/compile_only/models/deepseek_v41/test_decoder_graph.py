@@ -58,7 +58,15 @@ def _run(
     graph = DecoderGraph(SimpleNamespace(decoder_specs=specs, parallel_config=None))
     width = bucket_rows or 256
     graph.graph = _Graph(recorded, width)
-    graph._decode = lambda forward, plan, stages, rows, fused: "decoded"
+
+    def decode(forward, plan, stages, rows, fused):
+        if bucket_rows and mode == "record_req":
+            tail, queries = stages
+            assert tail.tokens_across_dp == (bucket_rows,) * 4
+            assert queries.tokens_across_dp == (2,) * 4
+        return "decoded"
+
+    graph._decode = decode
     step = SimpleNamespace(indptrs={1: 0}, tiles={1: 0}, selected={}, candidates={})
     forward = SimpleNamespace(
         tr_graph=mode,
@@ -79,6 +87,15 @@ def _run(
         tail_rows=None,
         last=torch.zeros(2),
     )
+    if bucket_rows and mode == "record_req":
+        graph.model.parallel_config = SimpleNamespace(
+            data_parallel_size=4, data_parallel_rank=0
+        )
+        graph.model.window, graph.model.tail_capacity = 128, 2048
+        forward.dp_metadata = object()
+        forward.context.forward_mode = None
+        forward.context.running_bs = 2
+        forward.context.running_tokens_across_dp = (width,) * 4
     rows = torch.zeros(1, width, 4)
     out = graph.run(forward, plan, rows, [rows])
     return out, graph.graph.log, step

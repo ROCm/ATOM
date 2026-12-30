@@ -133,14 +133,14 @@ quantizes the query itself. The published model instead FP4-rounds query and
 key alike whatever it holds (`inference/model.py`, `fp4_act_quant` on both
 sides of the index score).
 
-`enforce_eager=True` remains the baseline. Two graph modes are accepted, both
-with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
+With `enforce_eager=False`, the runner can use either graph mode:
 
 - `cudagraph_mode=CUDAGraphMode.FULL` captures the whole decode forward, one
   graph per `(batch size, query bucket)`, and a decode step is one replay of
   it. The scorer reads its bounds off the device, so there is nothing here for
-  a capture to freeze. Prefill stays eager -- the runner only ever captures
-  decode shapes.
+  a capture to freeze. The native runner separately records eligible
+  prefill token graphs and bounded decoder request graphs. A stage without
+  a matching recording runs eagerly.
 - `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
   graphs, attention running eagerly between their segments.
 
@@ -432,6 +432,10 @@ Keep request counts with a full-window recording out of the mixed list.
 The server rejects overlaps at startup. Extra recordings use GPU memory
 even when a workload never selects them, so this option defaults to empty.
 Choose the shape list from observed tail sizes and available memory.
+Extra recordings need at least two request slots (a prefill and a decode)
+and at most 576 rows. Wider mixed tails fall back because their numerical
+agreement is still under investigation. This limit leaves full-window
+recordings unchanged.
 
 An image prefill or multiple score-workspace bands on any rank make the
 entire group run eagerly. Startup measures

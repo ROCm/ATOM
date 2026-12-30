@@ -163,8 +163,7 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         is_prefill: bool,
         ubatch_slices: tuple[UBatchSlice, ...] | None = None,
         pcp_groups: "tuple[PcpBalGroup, ...] | None" = None,
-        uniform_decoder_tail: bool = False,
-        decoder_tail_rows: int = 0,
+        request_graph_key: object | None = None,
     ):
         raise NotImplementedError
 
@@ -1754,8 +1753,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         is_prefill: bool,
         ubatch_slices: tuple[UBatchSlice, ...] | None = None,
         pcp_groups: "tuple[PcpBalGroup, ...] | None" = None,
-        uniform_decoder_tail: bool = False,
-        decoder_tail_rows: int = 0,
+        request_graph_key: object | None = None,
     ):
         """Build this step's metadata at the shape `prepare_inputs` settled.
 
@@ -1797,26 +1795,21 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             )
         if state_ops.block_copies:
             self.copy_paged_blocks(state_ops.block_copies)
-        if batch.is_mixed:
-            if uniform_decoder_tail:
-                return self.prepare_mixed(
-                    batch,
-                    running_bs,
-                    running_tokens,
-                    ubatch_slices,
-                    uniform_decoder_tail=True,
-                    decoder_tail_rows=decoder_tail_rows,
-                )
-            return self.prepare_mixed(batch, running_bs, running_tokens, ubatch_slices)
-        if is_prefill and decoder_tail_rows:
-            built = self.prepare_prefill(
+        if request_graph_key is not None:
+            built = self.prepare_request_graph(
+                request_graph_key,
                 batch,
                 running_bs,
                 running_tokens,
+                max_seqlen_q,
+                is_prefill,
                 ubatch_slices,
                 pcp_groups,
-                decoder_tail_rows=decoder_tail_rows,
             )
+            if batch.is_mixed:
+                return built
+        elif batch.is_mixed:
+            return self.prepare_mixed(batch, running_bs, running_tokens, ubatch_slices)
         elif is_prefill:
             built = self.prepare_prefill(
                 batch, running_bs, running_tokens, ubatch_slices, pcp_groups
@@ -1835,6 +1828,20 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
                 "batch_id_per_q_token"
             ].gpu[:running_tokens]
         return built
+
+    def prepare_request_graph(
+        self,
+        key,
+        batch,
+        running_bs,
+        running_tokens,
+        max_seqlen_q,
+        is_prefill,
+        ubatch_slices,
+        pcp_groups,
+    ):
+        """Build metadata for a key selected by this backend after DP sync."""
+        raise NotImplementedError
 
     # Whether a prefill replays token graphs (`ForwardMode.token_graph`): every
     # launch outside the model's eager regions is sized by the token count

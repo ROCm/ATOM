@@ -631,7 +631,7 @@ def test_only_a_group_with_both_buckets_shares_the_recorded_decoder_tail(
         dp_size=2,
         dp_group=object(),
         prefill_buckets=buckets,
-        select_request_graph=lambda n, sync: 0 if n in sizes else None,
+        select_request_graph=lambda n, sync: n if n in sizes else None,
     )
     assert mode.uniform_decoder_tail == mode.req_graphs == expected
     assert mode.is_prefill == local_prefill and not mode.use_cudagraph

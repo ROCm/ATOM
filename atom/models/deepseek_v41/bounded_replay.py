@@ -142,7 +142,7 @@ def replayable(forward, running_tokens: int) -> bool:
 
 
 class DecoderGraphSelector:
-    """Select a common decoder width from the actual recording keys."""
+    """Select the same recorded decoder key on every rank."""
 
     def __init__(self, keys):
         self.windows = set()
@@ -155,9 +155,9 @@ class DecoderGraphSelector:
                 widths.setdefault(requests, []).append(rows)
         self.widths = {n: sorted(values) for n, values in widths.items()}
 
-    def __call__(self, requests, sync) -> int | None:
+    def __call__(self, requests, sync) -> int | tuple[int, int] | None:
         if requests in self.windows:
-            return 0
+            return requests
         widths = self.widths.get(requests)
         if not widths:
             return None
@@ -173,7 +173,7 @@ class DecoderGraphSelector:
                 rows, sync.scheduled_tokens_per_dp_rank, sync.final_requests_per_dp_rank
             )
         )
-        return next((w for w in widths if w >= required), None)
+        return next(((requests, w) for w in widths if w >= required), None)
 
 
 def tail_width(requests: int, window: int, capacity: int) -> int:
