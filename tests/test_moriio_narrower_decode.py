@@ -203,14 +203,17 @@ def test_a_source_is_freed_once_the_last_decode_rank_has_its_kv(pair, mode, p_tp
     assert pd.told == {rank: 1 for rank in range(first, p_tp)}
 
 
-def test_a_decode_rank_past_the_prefills_tells_no_other_dp_rank(pair):
-    """The port it would tell is that of the prefill's next DP rank."""
-    pd = pair("read", 1, 2)
+@pytest.mark.parametrize("mode", ["read", "write"])
+def test_a_decode_rank_past_the_prefills_asks_and_tells_no_other_dp_rank(pair, mode):
+    """The port it would use is that of the prefill's next DP rank."""
+    pd = pair(mode, 1, 2)
     pd.receive()
-    for transfer in pd.transfers:
-        transfer.ended = True
+    past = pd.d_ranks[1]
+    assert past._failed_before_read and not past._awaiting_write
+    assert {port for port, _ in pd.wire} <= {P_PORT}
+    pd.transfers[0].ended = True
     pd.settle()
-    assert pd.told == {0: 1} and not pd.held
+    assert pd.told == ({0: 1} if mode == "read" else {}) and not pd.held
 
 
 def test_an_answer_without_a_tp_size_counts_as_one_of_the_decodes(pair):

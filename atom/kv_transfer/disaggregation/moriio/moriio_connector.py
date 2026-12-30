@@ -708,13 +708,18 @@ class MoRIIOConnector(KVConnectorBase):
             logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
+        receives = [
+            (req_id, meta)
+            for req_id, meta in metadata.reqs_to_recv.items()
+            if not self._rejects_wider_consumer(req_id, meta)
+        ]
 
         if self.transfer_mode == "write":
-            for req_id, meta in metadata.reqs_to_recv.items():
+            for req_id, meta in receives:
                 self._request_write(req_id, meta)
             return
 
-        for req_id, meta in metadata.reqs_to_recv.items():
+        for req_id, meta in receives:
             remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
             meta.remote_engine_id = remote_engine_id
             # _remote_agents is keyed by the dp-suffixed id.
@@ -732,6 +737,22 @@ class MoRIIOConnector(KVConnectorBase):
                 meta,
             )
             self._initiate_background_handshake(req_id, remote_engine_id, meta)
+
+    def _rejects_wider_consumer(self, req_id: ReqId, meta: ReqMeta) -> bool:
+        """Fail a receive this rank has no producer rank for. The port it would
+        ask is that of the producer's next DP rank, which may hold an unrelated
+        source under the same transfer id."""
+        producer_tp = int(meta.tp_size or 0) or self.tp_size
+        if self.tp_rank < producer_tp:
+            return False
+        logger.error(
+            "req %s: TP rank %d has no counterpart in a prefill of TP%d; failing it",
+            req_id,
+            self.tp_rank,
+            producer_tp,
+        )
+        self._fail_before_transfer(req_id, meta)
+        return True
 
     def _locate_transfer_slots(self) -> None:
         """A producer's transfer slots are the top `state_transfer_slots` of its
