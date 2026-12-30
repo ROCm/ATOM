@@ -186,6 +186,7 @@ class FrontendHub:
             "output_address": self.output_addresses[worker_index],
             "admin_uds": self.admin_uds,
             "max_pool_tokens": getattr(self.core_mgr, "max_pool_tokens", None),
+            "reports_dp_rank": self.core_mgr.reports_dp_rank,
             "stats": self.stats,
         }
 
@@ -375,12 +376,10 @@ class RemoteCoreManager:
     """Stands in for ``CoreManager`` in a worker: requests go to the hub, and
     the hub's outputs reach the same per-request callbacks."""
 
-    # The hub dispatches, so a worker never learns its requests' DP ranks.
-    reports_dp_rank = False
-
     def __init__(self, info: dict):
         self.index = info["index"]
         self.max_pool_tokens = info.get("max_pool_tokens")
+        self.reports_dp_rank = bool(info["reports_dp_rank"])
         self.ctx = zmq.Context.instance()
         self._send_socket = make_zmq_socket(
             self.ctx, info["request_address"], zmq.PUSH, bind=False

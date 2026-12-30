@@ -349,16 +349,17 @@ class FakeEarlyAnswers:
     expected callback at once, as a P that schedules the request on arrival would;
     while `held`, it keeps them for `fire`."""
 
-    def __init__(self):
+    def __init__(self, dp_rank=lambda: 2):
         self.held = False
         self.waiting: dict = {}
         self.forgotten: list = []
+        self._dp_rank = dp_rank
 
     def expect(self, transfer_id, callback):
         if self.held:
             self.waiting[transfer_id] = callback
         else:
-            callback()
+            callback(self._dp_rank())
 
     def forget(self, transfer_id):
         self.waiting.pop(transfer_id, None)
@@ -367,7 +368,7 @@ class FakeEarlyAnswers:
     def fire(self):
         waiting, self.waiting = self.waiting, {}
         for callback in waiting.values():
-            callback()
+            callback(self._dp_rank())
 
 
 @pytest.fixture
@@ -376,9 +377,9 @@ def early(serve, monkeypatch):
     request to DP rank 2 and scheduling it at once (`engine.early_answers`);
     (servicer, engine)."""
     monkeypatch.setattr(api_server, "_early_handoff_endpoint", lambda: EARLY_ENDPOINT)
-    answers = FakeEarlyAnswers()
-    monkeypatch.setattr(api_server, "_early_answers", lambda: answers)
     engine = FakeEngine()
+    answers = FakeEarlyAnswers(lambda: engine.early_rank)
+    monkeypatch.setattr(api_server, "_early_answers", lambda: answers)
     engine.early_answers = answers
     add_request = engine.core_mgr.add_request
 
