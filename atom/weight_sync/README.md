@@ -34,7 +34,11 @@ With `direct_sparse: false`, the receiver reconstructs full buckets.
 With it enabled, eligible contiguous BF16 parameters serve as their own
 baseline. The loader maps checkpoint positions to local rows, columns,
 packed Q/K/V (including replicated KV heads) and gate/up slices. Other
-entries retain a checkpoint copy for the regular loader. A stale direct
+entries retain a checkpoint copy for the regular loader. Adjacent fallback
+tensors share a private snapshot when their byte ranges are contiguous.
+The receiver patches and clones each range once, then passes separate
+tensor views to the regular loader. Expert routing, coverage checks and
+the fence before each resident write stay in the loader. A stale direct
 baseline requires a full resync. Restart the sync session when changing
 modes. FP8 sync is unsupported with delta codecs.
 

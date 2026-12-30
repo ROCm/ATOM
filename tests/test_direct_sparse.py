@@ -142,3 +142,42 @@ def test_direct_rejects_invalid_resident_base(reason):
         p.data = p.data.clone()
     with pytest.raises(ValueError, match="full resync"):
         _step(runner, weights, 2, bases, "auto", reason == "require_full")
+
+
+@pytest.mark.parametrize("codec", ["index32", "bitmap", "gap_delta"])
+def test_adjacent_shadows_survive_loader_mutation_and_padding(codec):
+    runner = _Runner(_dense_model())
+    sender = receiver = None
+    entries = [
+        dict(
+            name=f"model.experts.{i}.weight",
+            shape=[4, 32],
+            dtype="bfloat16",
+            offset=offset,
+            nbytes=256,
+        )
+        for i, offset in enumerate([4, 260, 520, 776])
+    ]
+    data = torch.zeros(1032, dtype=torch.uint8)
+    for version in range(1, 5):
+        runner._resident_epoch = version
+        loader = DirectLoader(runner, False)
+        pub = Publication(version, sender, direct=True)
+        recv = Publication(version, receiver, direct=True)
+        if version in (2, 3):
+            # Last and first words around both contiguous and padded boundaries.
+            data.view(torch.int16)[[129, 130, 257, 258, 260, 387, 388]] = version
+        frame, payload = pub.pack(entries, data.clone(), codec)
+        if version > 1:
+            assert frame["mode"] != "full"
+        weights = loader.unpack(recv, frame, payload.clone())
+        sender, receiver = pub.pending, recv.pending
+        assert len(receiver.buckets[0][1].parts) == 2
+        assert loader.shadow_bytes == 1024
+        assert len(weights) == len(entries)
+        for entry, (name, value) in zip(entries, weights):
+            assert name == entry["name"]
+            assert list(value.shape) == entry["shape"]
+            start = entry["offset"]
+            assert torch.equal(value.view(torch.uint8).flatten(), data[start:start + 256])
+            value.fill_(3)

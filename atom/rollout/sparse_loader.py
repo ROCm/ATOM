@@ -236,6 +236,37 @@ def _build_table(entries, parts, wire, mapping):
 
 
 @dataclass
+class _ShadowRun:
+    """Adjacent fallback tensors share one private checkpoint allocation."""
+
+    stop: int
+    words: torch.Tensor
+
+    def unpack(self, entries):
+        # Custom loaders can mutate their inputs. Keep the next baseline private.
+        data = self.words.clone().view(torch.bfloat16)
+        views = data.split([e["nbytes"] // 2 for e in entries])
+        return [(e["name"], t.view(e["shape"])) for e, t in zip(entries, views)]
+
+
+def _group_shadows(entries, plans, wire):
+    parts = []
+    i = 0
+    while i < len(entries):
+        if plans[i] is not None:
+            parts.append(plans[i])
+            i += 1
+            continue
+        start = entries[i]["offset"]
+        end = start
+        while i < len(entries) and plans[i] is None and entries[i]["offset"] == end:
+            end += entries[i]["nbytes"]
+            i += 1
+        parts.append(_ShadowRun(i, wire[start:end].clone().view(torch.int16)))
+    return parts
+
+
+@dataclass
 class ResidentBucket:
     epoch: int
     size: int
@@ -275,12 +306,11 @@ class DirectLoader:
             if wire.numel() % 2 or any(e["offset"] % 2 for e in entries):
                 raise ValueError("unaligned BF16 bucket")
             size = wire.numel() // 2
-            for entry, (_, tensor) in zip(entries, weights):
-                shard = self.plan(entry)
-                parts.append(shard if shard is not None else tensor.clone())
+            plans = [self.plan(entry) for entry in entries]
             table = _build_table(
-                entries, parts, wire, self.runner._get_param_to_module_mapping()
+                entries, plans, wire, self.runner._get_param_to_module_mapping()
             )
+            parts = _group_shadows(entries, plans, wire)
         else:
             if (
                 self.require_full
@@ -316,27 +346,32 @@ class DirectLoader:
             else:
                 cuts = torch.searchsorted(pos, pos.new_tensor(bounds)).tolist()
             weights = []
-            for i, (entry, part) in enumerate(zip(entries, previous.parts)):
-                lo, hi = cuts[2*i:2*i+2]
+            parts = previous.parts
+            i = 0
+            for part in parts:
+                stop = part.stop if isinstance(part, _ShadowRun) else i + 1
+                lo, hi = cuts[2 * i], cuts[2 * stop - 1]
                 indices = pos[lo:hi]
-                if bounds[2*i] and hi > lo:
-                    indices = indices - bounds[2*i]
+                if bounds[2 * i] and hi > lo:
+                    indices = indices - bounds[2 * i]
                 patch = values[lo:hi]
                 if isinstance(part, Shard):
+                    entry = entries[i]
                     if self.plan(entry) != part:
                         raise ValueError("sparse layout changed, full resync required")
                     update = SparseWrite(part, indices, patch, mode == "gap_delta")
                     self.direct += 1
+                    weights.append((entry["name"], update))
                 else:
-                    words = part.view(-1).view(torch.int16)
                     if hi > lo:
-                        words[indices] = words[indices] + patch if mode == "gap_delta" else patch
-                    # A custom loader may mutate its input.
-                    update = part.clone()
-                parts.append(part)
-                weights.append((entry["name"], update))
+                        words = part.words
+                        words[indices] = (
+                            words[indices] + patch if mode == "gap_delta" else patch
+                        )
+                    weights.extend(part.unpack(entries[i:stop]))
+                i = stop
         self.shadow_bytes += sum(
-            p.numel() * p.element_size() for p in parts if isinstance(p, torch.Tensor)
+            p.words.nbytes for p in parts if isinstance(p, _ShadowRun)
         )
         state = ResidentBucket(epoch, size, parts, table)
         publication.pending.buckets.append((entries, state))
