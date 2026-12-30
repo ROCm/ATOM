@@ -408,6 +408,24 @@ class TestPartialReserveCount:
         assert dict(zip(batch.req_ids, batch.num_scheduled_tokens))[b.id] == 64
         assert a.id not in batch.req_ids
 
+    @pytest.mark.parametrize("is_loaded", [True, False])
+    def test_a_request_whose_load_has_settled_is_counted(self, seq_factory, is_loaded):
+        """It owns its blocks and prefills from where the load left it, or from
+        its HBM hit after a failed one. The hit its lookup found in the tier
+        stays above that and is no load to wait for."""
+        sched = _reserve_sched(200)
+        a, b = _partial_running(sched, seq_factory, 112 if is_loaded else 64, 64)
+        tier = sched.kv_connector = FakeSchedSub(is_offload=True, offload_methods=True)
+        tier.admission_ready = lambda seq: True
+        bm = sched.block_manager
+        assert bm.allocate(a, bm.can_allocate(a))
+        a.num_cached_tokens = 48 if is_loaded else 0
+        a.offload_loaded, a.offload_load_failed = is_loaded, not is_loaded
+        a.offload_joint.kv_prefix_tokens = 56
+        assert _reserve(sched, BUDGET) == 128
+        got = _step(sched)
+        assert (got[a.id], got[b.id]) == (64, 64)
+
     def test_a_head_that_waits_for_an_in_flight_prefix_is_not_counted(
         self, seq_factory
     ):

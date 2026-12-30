@@ -519,8 +519,9 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             # change what a rank reports to the group.
             refusal = "data parallelism (DP > 1)"
         elif pd_roles(config).consumer:
-            # Its queue holds receives, which compute nothing here: neither the
-            # sort nor the reserve tells them from local prefills.
+            # Its queue holds receives, which compute nothing here: the sort
+            # would rank them as local prefills, and the reserve has nothing to
+            # serve.
             refusal = "a P/D decode instance (kv_role kv_consumer or kv_both)"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
