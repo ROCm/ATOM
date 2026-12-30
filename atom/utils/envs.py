@@ -303,7 +303,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # P/D prefill: a Mooncake stage with slot or swa_block_regions records each
     # final prefill's ready event, staging or not, and a request's slot and
     # swa_block_regions RDMA (after its pages) waits on it, so a step's late
-    # write of the slot lands first. Off until a GPU P/D run validates it.
+    # write of the slot lands first. A one-node P/D run with it on kept accuracy
+    # and TTFT; off until a cross-node, higher-load run shows the same.
     "ATOM_PD_SLOT_WRITE_READY": lambda: _flag_env("ATOM_PD_SLOT_WRITE_READY", "0"),
     # P/D decode side: serve /v1/pd/late_kv/chat/completions, the decode leg of
     # atomesh's concurrent dispatch (--atom-pd-concurrent). The router
