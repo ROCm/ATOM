@@ -480,13 +480,21 @@ def make_ep_combine_tail_norm(
                 ]
                 pre_comb = [
                     [
-                        Vec(buffer_load(rs_comb, (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(slot_stride // 4)
-                                        + p * fx.Int32(PACK // 4), vec_width=4, dtype=T.i32,
-                                        cache_modifier=SCOPE_SYS))
+                        Vec(
+                            buffer_load(
+                                rs_comb,
+                                (t * fx.Int32(topk) + fx.Int32(k))
+                                * fx.Int32(slot_stride // 4)
+                                + p * fx.Int32(PACK // 4),
+                                vec_width=4,
+                                dtype=T.i32,
+                                cache_modifier=SCOPE_SYS,
+                            )
+                        )
                         for k in range_constexpr(topk)
                     ]
                     for p in packs
-                ]  # fmt: skip
+                ]
             for j in range_constexpr(ppl):
                 p = packs[j]
                 acc_lo = [fx.Float32(0.0) for _ in range_constexpr(4)]
