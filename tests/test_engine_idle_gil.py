@@ -14,6 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 from test_dwdp import _engine_core, ec
@@ -282,6 +283,38 @@ def test_postprocess_tells_the_sender_which_steps_finished_without_a_rescan(
         )
 
     assert sender.steps == [False, False, True]
+
+
+@pytest.mark.parametrize("error", ["structured_output", "logprob"])
+def test_an_error_finish_tells_the_sender_its_step_finished(monkeypatch, error):
+    # The two error finishes build their own finished output, apart from the
+    # normal one: each must flag the step too.
+    steps = []
+
+    class _Sender(StreamSender):
+        __slots__ = ()
+
+        def put_step(self, stream_outputs, finished):
+            steps.append((finished, [o.finish_reason for _, o in stream_outputs]))
+
+    sched = _scheduler()
+    seq = Sequence(
+        list(range(10, 32)),
+        4,
+        sampling_params=SamplingParams(
+            max_tokens=16, logprobs=1 if error == "logprob" else None
+        ),
+    )
+    sched.add(seq)
+    batch, seqs = sched.schedule()
+    out = ScheduledBatchOutput([seq.id], [(40,)], None, None, None)
+    if error == "structured_output":
+        out.constraint_errors = {seq.id: "grammar rejected the token"}
+    sched.postprocess(
+        list(seqs.values()), out, stream_output_queue=_Sender(None), batch=batch
+    )
+
+    assert steps == [(True, [f"{error}_error"])]
 
 
 def test_engine_core_init_wires_the_switch(monkeypatch):

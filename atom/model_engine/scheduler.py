@@ -7066,7 +7066,6 @@ class Scheduler:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
-                stream_finished = stream_finished or request_output.finished
                 if debug:
                     logger.debug(
                         f"Scheduler: Created stream output for seq_id={seq.id}, "
@@ -7078,6 +7077,8 @@ class Scheduler:
                 #     f"Sequence {seq.id} finished with reason: {leave_reason}, {seq.token_ids[-8:]=}"
                 # )
                 finished_seqs.append(seq)
+                # Its stream output above is a finished one.
+                stream_finished = True
 
         if stream_output_queue is not None and stream_outputs:
             put_step = getattr(stream_output_queue, "put_step", None)

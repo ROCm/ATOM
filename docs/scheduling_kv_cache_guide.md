@@ -728,7 +728,7 @@ request_output = RequestOutput(
 | `finished` | `bool` | Whether the sequence is done |
 | `finish_reason` | `Optional[str]` | One of: `"eos"`, `"max_tokens"`, `"stop_sequence"`, `"stop_{token_id}"`, or `None` |
 
-Stream outputs are batched and put onto `stream_output_queue` via `put_nowait`.
+Stream outputs are batched and put onto `stream_output_queue` via `put_nowait`, or, on a sink that has it (`engine_core.StreamSender`, the default), via `put_step(stream_outputs, finished)`, where `finished` says whether the step built a finished output.
 
 ### Sequence cleanup
 
