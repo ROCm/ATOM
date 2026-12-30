@@ -1345,8 +1345,9 @@ class Scheduler:
         # scheduled at least one token short of that. Undeferred: the `mtp_k + 1`
         # slots its verify fills, then the draft round. Deferred: a verify's
         # `mtp_k + 1` tokens in flight, `mtp_k` drafts to verify, the round, less
-        # the token the in-flight hold keeps it from. -1 without drafts in both:
-        # the last token is emitted, never fed.
+        # the token the in-flight hold keeps it from. -1 without drafts in both,
+        # as the last token is emitted, never fed; 0 under RapidServe, which has
+        # no hold and feeds it once more.
         if self.is_deferred_out:
             self._step_reach = (
                 2 * self.mtp_k + self.draft_lookahead - int(self.holds_inflight_budget)
@@ -3033,7 +3034,7 @@ class Scheduler:
     @property
     def max_prompt_tokens(self) -> int:
         """Longest prompt the engine reports, so that the front end refuses a
-        longer one with an error: what `_unschedulable_reason` admits. A P/D
+        longer one with an error: the lower of its pool and position limits. A P/D
         decode engine reports a received prompt's limit for every request, so one
         it would prefill itself may be refused up to `1 + mtp_k` tokens early."""
         received = pd_roles(self.config).consumer
