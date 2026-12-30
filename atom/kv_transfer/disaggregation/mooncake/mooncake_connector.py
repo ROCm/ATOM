@@ -1530,8 +1530,8 @@ class _RdmaBatch:
 
 class _SendTransfer(threading.local):
     """Per send-worker thread: whether its current transfer posted an RDMA
-    write, and the transfer's `SendTimer`. The class default (True: it may have)
-    is what a read outside a transfer sees, on every thread."""
+    write. The class default (True: it may have) is what a read outside a
+    transfer sees, on every thread."""
 
     posted = True
 
@@ -3695,7 +3695,7 @@ class MooncakeConnector(KVConnectorBase):
         later PP stage, for its answer to stage 0), from before it looks the
         source up until it exits, on any outcome.
         """
-        timer = self._send_transfer.timer = SendTimer(request_data["_received_at"])
+        timer = SendTimer(request_data["_received_at"])
         transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
         if not self._begin_send(transfer_id):
             logger.warning(
@@ -3718,14 +3718,15 @@ class MooncakeConnector(KVConnectorBase):
             self._send_phase_metrics.record(timer, ok=False)
             return
         try:
-            self._serve_transfer(request_data, transfer_id)
+            self._serve_transfer(request_data, transfer_id, timer)
         finally:
             self._end_send(transfer_id)
 
-    def _serve_transfer(self, request_data: dict, transfer_id: TransferId) -> None:
+    def _serve_transfer(
+        self, request_data: dict, transfer_id: TransferId, timer: SendTimer
+    ) -> None:
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
-        timer = self._send_transfer.timer
         notified = False
         try:
             req_id = request_data["request_id"]
