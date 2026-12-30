@@ -9,9 +9,11 @@ from __future__ import annotations
 from atomrl.models.dflash import DFlashModel
 from atomrl.models.dspark import DSparkModel
 from atomrl.models.eagle3 import Eagle3Model
+from atomrl.models.qwen3_dspark import Qwen3DSparkModel
 
 __all__ = [
     "DFlashModel",
     "DSparkModel",
     "Eagle3Model",
+    "Qwen3DSparkModel",
 ]

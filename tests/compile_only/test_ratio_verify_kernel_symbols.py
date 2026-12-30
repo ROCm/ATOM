@@ -50,8 +50,9 @@ from atom.model_ops.spec_sampling.verify.renorm import (
 )
 from atom.mono.device.ops import SUPPORTED_WAVE_SIZES, WAVE32, WAVE64
 
-#: The vocabularies the verify serves (DeepSeek-V3 / V4.1, Kimi-K3).
-VOCAB_SIZES = (129280, 163840)
+#: The vocabularies the verify serves (DeepSeek-V3 / V4.1, Kimi-K3,
+#: MiniMax-M3.1).
+VOCAB_SIZES = (129280, 163840, 200064)
 #: Drafts a step verifies, up to the sequential drafters' default bound.
 SPEC_STEPS = range(1, 9)
 #: int32 or int64 input ids.
@@ -132,7 +133,7 @@ SHARDED = tuple(
     LogitShards(num_vocab_shards, -(-VOCAB_SIZES[0] // num_vocab_shards), TILE)
     for num_vocab_shards in (1, 2, 4, 8)
 )
-Q_CANDIDATE_COUNTS = (256, 512, 1024)
+Q_CANDIDATE_COUNTS = (16, 256, 512, 1024)
 #: A renorm key's ranges, in `RenormBuildParams`' field order.
 RENORM_RANGES = (
     SLOTS_PER_REQ,

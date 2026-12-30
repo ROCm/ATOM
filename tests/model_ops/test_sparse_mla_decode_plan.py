@@ -437,23 +437,91 @@ def test_verify_template_floor_reads_the_captured_width(runtime):
     assert builder._sparse_dcp_decode_plan(243, 96, capacity) is not None
 
 
-def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
+def mla_layer(is_sparse, is_persistent):
+    """A `static_forward_context` entry whose ``impl`` is an MLA layer; only
+    what the persistent-decode scan reads is set."""
+    impl = object.__new__(stub_aiter_mla.MLAAttention)
+    impl.__dict__.update(
+        is_sparse_mla=is_sparse, decode_is_persistent=lambda: is_persistent
+    )
+    return SimpleNamespace(impl=impl)
+
+
+SPARSE, DENSE = True, False
+PERSISTENT, NOT_PERSISTENT = True, False
+
+# Which MLA layers a model runs, and whether a sparse verify then has a reader
+# for the dense plan.
+DENSE_PLAN_READERS = pytest.mark.parametrize(
+    "layers,reads_dense",
+    [
+        # Every MLA layer sparse, the MTP layer included (GLM-5.x): no reader.
+        ([(SPARSE, PERSISTENT), (SPARSE, PERSISTENT)], False),
+        ([(DENSE, PERSISTENT)], True),
+        ([(DENSE, NOT_PERSISTENT)], False),
+        ([(SPARSE, PERSISTENT), (DENSE, PERSISTENT)], True),
+        ([(SPARSE, PERSISTENT), (DENSE, NOT_PERSISTENT)], False),
+    ],
+    ids=["all-sparse", "dense", "dense-not-persistent", "mixed", "mixed-no-reader"],
+)
+
+
+def layer_scan_runner(layers, **fields):
+    """A model runner whose `static_forward_context` holds the MLA ``layers``
+    (each ``(is_sparse, is_persistent)``) the real scan reads, beside a module
+    with no attention and an attention that is not MLA. The latter answers as
+    a dense layer on the persistent kernel would: only its type keeps it out."""
+    not_mla = SimpleNamespace(is_sparse_mla=False, decode_is_persistent=lambda: True)
+    forward_context = {
+        "model.embed_tokens": SimpleNamespace(impl=None),
+        "model.layers.0.linear_attn": SimpleNamespace(impl=not_mla),
+    }
+    for index, (is_sparse, is_persistent) in enumerate(layers, start=1):
+        forward_context[f"model.layers.{index}.self_attn.attn"] = mla_layer(
+            is_sparse, is_persistent
+        )
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=forward_context)
+        ),
+        **fields,
+    )
+
+
+def verify_builder(layers, dense, sparse, forward_vars=None, **fields):
+    """A sparse MTP builder over `layer_scan_runner` (``layers``, and the
+    runner's ``forward_vars``) whose dense and sparse plan calls append their
+    arguments to ``dense`` and ``sparse``; selection and index rows are no-ops.
+    ``fields`` add what the caller's own path reads (a step's ``block_ratio``,
+    a capture's DCP and capture fields)."""
+    builder = object.__new__(stub_aiter_mla.AiterMLAMetadataBuilder)
+    builder.__dict__.update(
+        is_sparse=True,
+        _attach_selection=lambda md: None,
+        set_mla_persistent_worker_buffers=lambda *a, **kw: dense.append((a, kw)) or {},
+        _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: sparse.append(a) or {},
+        _build_token_block_tables=lambda *a: None,
+        _decode_index_rows=lambda *a: None,
+        _mtp_index_rows=lambda rows: None,
+        **fields,
+    )
+    builder.model_runner = layer_scan_runner(layers, forward_vars=forward_vars)
+    return builder
+
+
+@DENSE_PLAN_READERS
+def test_finish_decode_plans_verify_at_the_captured_width(
+    monkeypatch, layers, reads_dense
+):
     cls = stub_aiter_mla.AiterMLAMetadataBuilder
     # The real finish_decode, its parent and the KV-index kernel stubbed.
     monkeypatch.setattr(cls.__mro__[1], "finish_decode", lambda *a: None)
     monkeypatch.setattr(stub_aiter_mla, "kv_indices_generate_triton", lambda *a: None)
-    calls = []
-    builder = object.__new__(cls)
-    builder.__dict__.update(
-        is_sparse=True,
-        block_ratio=1,
-        _attach_selection=lambda md: None,
-        set_mla_persistent_worker_buffers=lambda *a, **kw: {},
-        _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: calls.append(a) or {},
-        _build_token_block_tables=lambda *a: None,
-        _decode_index_rows=lambda *a: None,
-        _mtp_index_rows=lambda rows: None,
-    )
+    sparse = []
+    dense = []
+    # Only a dense MLA layer on the persistent kernel reads the verify-width
+    # dense plan; without one its buffers come unplanned.
+    builder = verify_builder(layers, dense, sparse, block_ratio=1)
     batch = SimpleNamespace(
         total_seqs_num_decode=3, total_tokens_num_decode=12, total_tokens_num=12
     )
@@ -462,7 +530,69 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
     )
     # Three requests verify 4 tokens each in a graph captured for 4 requests.
     builder.finish_decode(batch, md, 4, 16, 4)
-    assert calls == [(12, 16)]
+    assert sparse == [(12, 16)]
+    assert dense == [((4, 4), {"build": reads_dense})]
+
+
+@DENSE_PLAN_READERS
+def test_capture_plans_the_dense_verify_set_as_a_step_does(layers, reads_dense):
+    bs, width = 4, 4
+    num_tokens = bs * width
+    var = {
+        name: SimpleNamespace(gpu=torch.zeros(num_tokens + 1, dtype=torch.int32))
+        for name in (
+            "slot_mapping",
+            "context_lens",
+            "block_tables",
+            "cu_seqlens_q",
+            "kv_indptr",
+            "kv_indices",
+            "kv_last_page_lens",
+            "sparse_kv_indptr",
+            "sparse_cu_seqlens_q",
+            "sparse_kv_last_page_lens",
+            "batch_id_per_q_token",
+        )
+    }
+    var["mtp_k"] = width - 1
+    var["positions"] = SimpleNamespace(copy_to_gpu=lambda n: torch.zeros(n))
+    sparse = []
+    dense = []
+    builder = verify_builder(
+        layers,
+        dense,
+        sparse,
+        forward_vars=var,
+        dcp_world_size=1,
+        _publishes_dcp_local_lens=False,
+        _indexer_fp4=False,
+        dtype_q=torch.bfloat16,
+        kv_format=None,
+        _check_metadata_writable=lambda *a: None,
+        publish_capture_layout=lambda *a: None,
+    )
+    builder.build_for_cudagraph_capture(bs)
+    # The graph's dense set is planned exactly where a verify step plans it.
+    assert sparse == [(num_tokens,)]
+    assert dense == [((bs, width), {"build": reads_dense})]
+
+
+@pytest.mark.parametrize("max_q", [1, 4])
+def test_unbuilt_plan_attaches_the_same_buffers_unplanned(runtime, max_q):
+    builder, _, _ = setup(runtime, 16, max_q, allocation_q=4)
+    num_planned = len(runtime["calls"])
+    unbuilt = builder.set_mla_persistent_worker_buffers(16, max_q, build=False)
+    assert len(runtime["calls"]) == num_planned
+    built = builder.set_mla_persistent_worker_buffers(16, max_q)
+    assert len(runtime["calls"]) == num_planned + 1
+    assert unbuilt.keys() == built.keys()
+    for name in WORK:
+        assert unbuilt[name].data_ptr() == built[name].data_ptr()
+        assert unbuilt[name].shape == built[name].shape
+    # A single-token sparse DCP build returns its template; an unbuilt plan
+    # has none to describe.
+    assert (built["sparse_dcp_decode_plan"] is not None) == (max_q == 1)
+    assert unbuilt["sparse_dcp_decode_plan"] is None
 
 
 def test_non_dcp_plans_keep_their_whole_work_indptr(runtime):

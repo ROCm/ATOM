@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """What one DeepSeek-V4 KV row and one indexer block hold.
 
@@ -42,6 +43,12 @@ CSA_INDEXER_SCALE = "csa_indexer_scale"
 FP4_GFX950_PRESHUFFLE = "fp4-gfx950-preshuffle"
 FP4_GFX950_OPUS = "fp4-gfx950-opus"
 FP4_GFX1250_NATURAL = "fp4-gfx1250-natural"
+
+# The architectures with no FP4 index path: V4 keeps the FP8 index there, and
+# V4.1 refuses an FP4 one. MI450 A0 is aiter's exact `gfx1250-strict`, not
+# gfx1250: A0 has no F4 WMMA (aiter's A0 errata), which the gfx1250 FP4 scorer
+# runs on.
+NO_FP4_INDEX_ARCHS = ("gfx942", "gfx1250-strict")
 
 
 def fp4_indexer_layout_for_arch(arch: str, *, backend: str) -> str:

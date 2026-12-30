@@ -109,8 +109,10 @@ class KVConnectorBase(ABC):
 
         A connector that takes the pool over (`atom/kv_transfer/pool`) returns a
         `KVPoolMemory`: where the bytes come from, how they divide into blocks
-        and when the device has finished writing them. Asked once, before the
-        pool is allocated. Transfer and offload connectors keep None.
+        and when the device has finished writing them. A transfer connector that
+        needs exportable backing memory returns one with `transport_only = True`
+        (yielding under `multi` to a pool-owning sub); other transfer and
+        offload connectors return None. Asked once, before the pool is allocated.
         """
         return None
 
@@ -262,6 +264,16 @@ class KVConnectorSchedulerBase(ABC):
     def abort_send(self, seq: Any) -> None:
         """Retire an unsent abort; streaming senders must wait for reader drain."""
         self.send_finished(seq.id)
+
+    def abort_advertised_send(self, seq: Any) -> bool:
+        """An abort reached a finished request whose source a peer may read.
+
+        Unlike `abort_send`, the addresses are already out, so a read may be
+        running: a backend that can see its reads retires the claim through its
+        own completion report once none runs. True only when this backend
+        queued that retirement. The default keeps the claim.
+        """
+        return False
 
     @abstractmethod
     def request_finished(self, seq: Any) -> None:

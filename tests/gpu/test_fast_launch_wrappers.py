@@ -307,6 +307,7 @@ def _qsa_batch(tokens, context=8192, page=64, pool_pages=400, device="cuda"):
         compressed=torch.where((positions + 1) % 4 == 0, slots // 4, -1),
         seq_lens=torch.full((1,), context, dtype=torch.int32, device=device),
         raw_cache=_randn(pool_pages, page, 1, 128, seed=7, device=device),
+        window_cache=_randn(pool_pages, 16, 1, 128, seed=14, device=device),
         compressed_cache=_randn(pool_pages, page // 4, 1, 128, seed=8, device=device),
     )
 
@@ -314,16 +315,23 @@ def _qsa_batch(tokens, context=8192, page=64, pool_pages=400, device="cuda"):
 _KERNELS = {
     "_qsa_mrope": "_qsa_mrope_kernel",
     "_qsa_store_rows": "_qsa_store_rows_kernel",
+    "_qsa_store_window_rows": "_qsa_store_window_rows_kernel",
     "_qsa_compress_groups": "_qsa_compress_groups_kernel",
     "_expand_selected": "_expand_selected_groups",
     "_qsa_compressed_slots": "_qsa_compressed_slots_kernel",
+    "_qsa_norm_rope": "_qsa_norm_rope_kernel",
+    "_qsa_gqa_prologue_fp8": "_qsa_gqa_prologue_fp8_kernel",
 }
 
 
 def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
-    """name -> (launcher attribute, run) over one QSA layer's helper calls,
+    """name -> (launcher module, launcher attribute, run) over one QSA
+    layer's helper calls (the fused prologues' launchers live in
+    `qsa_prologue`),
     with the shapes and strides the layer passes them at TP2. A run returns
     every tensor it writes; the caches are written into copies."""
+    from atom.model_ops.qwen4_exp.ops import qsa_prologue as prologue
+
     b = _qsa_batch(tokens, device=device)
     rope = _rope(device)
     qkvg = _randn(tokens, 2 * 3072 + 512, offset=offset, seed=9, device=device)
@@ -348,6 +356,46 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
         qsa.qsa_store_rows(cache, slots, values)
         return [cache]
 
+    def store_window():
+        cache = b.window_cache.clone()
+        qsa.qsa_store_window_rows(
+            cache, b.slots, b.token_to_req, b.positions, 64, raw_key
+        )
+        return [cache]
+
+    norm_w = _randn(256, seed=19, device=device)
+    index_w = _randn(128, seed=20, device=device)
+
+    def norm_rope_keys():
+        cache = b.compressed_cache.clone()
+        prologue.qsa_norm_rope_store_rows(
+            pooled, index_w, 1e-6, rope, first, cache, b.compressed
+        )
+        return [cache]
+
+    def gqa_prologue():
+        # TP2's 12 Q / 1 KV heads into a page-64 FP8 cache with row scales.
+        dim, dtype, tail, scale_dtype = qsa.qsa_cache_row_layout("fp8", 256)
+        caches = [
+            torch.zeros(400, 64, 1, dim, dtype=dtype, device=device),
+            torch.zeros(400, 64, 1, *tail, dtype=scale_dtype, device=device),
+            torch.zeros(400, 64, 1, dim, dtype=dtype, device=device),
+            torch.zeros(400, 64, 1, *tail, dtype=scale_dtype, device=device),
+        ]
+        query = prologue.qsa_gqa_prologue_fp8(
+            qkvg[:, 3072:6144],
+            qkvg[:, 6144:6400],
+            qkvg[:, 6400:6656].view(tokens, 1, 256),
+            norm_w,
+            norm_w,
+            1e-6,
+            rope,
+            positions,
+            b.slots,
+            *caches,
+        )
+        return [query, *caches]
+
     def compressed_slots():
         out = torch.empty(tokens, dtype=torch.int64, device=device)
         qsa.qsa_compressed_slots(b.slots, b.positions, 4, out)
@@ -355,23 +403,33 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
 
     return {
         "mrope": (
+            qsa,
             "_qsa_mrope",
             lambda: list(qsa.qsa_apply_mrope(rope, positions, q, k)),
         ),
         "mrope_index_q": (
+            qsa,
             "_qsa_mrope",
             lambda: qsa.qsa_apply_mrope(rope, positions, index_q)[:1],
         ),
         "mrope_keys": (
+            qsa,
             "_qsa_mrope",
             lambda: qsa.qsa_apply_mrope(rope, first, pooled)[:1],
         ),
-        "store_raw": ("_qsa_store_rows", lambda: store(b.raw_cache, b.slots, raw_key)),
+        "store_raw": (
+            qsa,
+            "_qsa_store_rows",
+            lambda: store(b.raw_cache, b.slots, raw_key),
+        ),
+        "store_raw_window": (qsa, "_qsa_store_window_rows", store_window),
         "store_compressed": (
+            qsa,
             "_qsa_store_rows",
             lambda: store(b.compressed_cache, b.compressed, pooled),
         ),
         "compress": (
+            qsa,
             "_qsa_compress_groups",
             lambda: list(
                 qsa.qsa_compress_groups(
@@ -379,7 +437,24 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
                 )
             ),
         ),
+        "compress_windowed": (
+            qsa,
+            "_qsa_compress_groups",
+            lambda: list(
+                qsa.qsa_compress_groups(
+                    b.window_cache,
+                    b.table,
+                    b.token_to_req,
+                    b.positions,
+                    b.compressed,
+                    4,
+                    page_size=64,
+                    step_raw_key=raw_key,
+                )
+            ),
+        ),
         "expand": (
+            qsa,
             "_expand_selected",
             lambda: [
                 qsa.qsa_expand_block_indices(
@@ -393,7 +468,14 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
                 )
             ],
         ),
-        "compressed_slots": ("_qsa_compressed_slots", compressed_slots),
+        "compressed_slots": (qsa, "_qsa_compressed_slots", compressed_slots),
+        "norm_rope_index_q": (
+            prologue,
+            "_qsa_norm_rope",
+            lambda: [prologue.qsa_norm_rope(index_q, index_w, 1e-6, rope, positions)],
+        ),
+        "norm_rope_keys": (prologue, "_qsa_norm_rope", norm_rope_keys),
+        "gqa_prologue_fp8": (prologue, "_qsa_gqa_prologue_fp8", gqa_prologue),
     }
 
 
@@ -401,8 +483,8 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
 @pytest.mark.parametrize("tokens", [2112, 1056, 2096, 16, 2111, 3, 1])
 @torch.inference_mode()
 def test_qsa_helpers_match_plain_triton_bitwise(qsa, tokens, offset):
-    for attr, run in _qsa_helper_runs(qsa, tokens, offset).values():
-        _plain_vs_cached(run, (getattr(qsa, attr), getattr(qsa, _KERNELS[attr])))
+    for module, attr, run in _qsa_helper_runs(qsa, tokens, offset).values():
+        _plain_vs_cached(run, (getattr(module, attr), getattr(module, _KERNELS[attr])))
 
 
 @torch.inference_mode()
@@ -410,10 +492,10 @@ def test_qsa_helpers_replay_in_a_cuda_graph(qsa):
     """mRoPE and the cache writes also run in the decode graph."""
     runs = _qsa_helper_runs(qsa, 16)
     names = ("mrope", "store_raw", "store_compressed")
-    ref = [t for name in names for t in runs[name][1]()]
+    ref = [t for name in names for t in runs[name][2]()]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = [t for name in names for t in runs[name][1]()]
+        out = [t for name in names for t in runs[name][2]()]
     graph.replay()
     torch.cuda.synchronize()
     assert _bitwise_equal(out, ref)

@@ -205,6 +205,7 @@ def test_tp2_large_batch_keeps_native_layers_and_mono_indexer(
     ids = torch.arange(rows)
     assert torch.equal(wrapped(ids, ids), ids + 1)
     assert raw.calls == [lazy.runner]
+
     layer._mono.ready.assert_not_called()
     layer._mono.runner.forward.assert_not_called()
     lazy.runner.begin_step.assert_called_once_with(rows, md.cache, md.step, "rows")
@@ -293,6 +294,9 @@ def dispatch_module(monkeypatch):
     def plan(*args):
         return SimpleNamespace(tp=4, dp=1, max_rows=48)
 
+    def peer_embedding_fits(model, tp, dp):
+        return False
+
     runners = (
         ("runner", "V41MonoDecodeRunner", "target_plan"),
         ("draft_runner", "DraftMonoRunner", "draft_plan"),
@@ -309,6 +313,7 @@ def dispatch_module(monkeypatch):
         for _, cls, plan_name in runners:
             monkeypatch.setattr(dispatch, cls, object)
             monkeypatch.setattr(dispatch, plan_name, plan)
+        monkeypatch.setattr(dispatch, "peer_embedding_fits", peer_embedding_fits)
         yield dispatch
 
 
@@ -382,6 +387,16 @@ def test_workspace_is_shared_at_install_before_any_decode(
     import atom.models.deepseek_v41.mono.indexer_dispatch as fresh
 
     monkeypatch.setattr(fresh, "MonoIndexerModel", hook)
+    # the runners' preloader (``runner_aot``, imported at install): one,
+    # handed to the layers. The stand-in from sys.modules: the package's
+    # attribute, where an earlier import set it, dropped
+    preloader = object()
+    runner_aot = types.ModuleType("atom.models.deepseek_v41.mono.runner_aot")
+    runner_aot.start = Mock(return_value=preloader)
+    monkeypatch.setitem(sys.modules, runner_aot.__name__, runner_aot)
+    monkeypatch.delattr(
+        sys.modules["atom.models.deepseek_v41.mono"], "runner_aot", raising=False
+    )
     cfg = SimpleNamespace(
         max_model_len=163840,
         index_cache_dtype="fp4",
@@ -405,6 +420,9 @@ def test_workspace_is_shared_at_install_before_any_decode(
     create.assert_called_once_with(raw, plan)
     assert layer.call_args.kwargs["index_workspace"] is workspace
     assert hook.call_args.args[1:] == (raw, cfg, plan, workspace)
+    runner_aot.start.assert_called_once()
+    assert runner_aot.start.call_args.args[0] is cfg
+    assert layer.call_args.kwargs["preloader"] is preloader
 
 
 def test_preshuffle_index_cache_installs_no_indexer(monkeypatch, dispatch_module):
@@ -515,3 +533,32 @@ def test_dp_precompile_stops_at_dp_max_rows(monkeypatch):
         seen.clear()
         module.MonoIndexerModel(Model(), Model(), config(dp), key_plan(dp), object())
         assert seen == [[w for w in (6, 96, 192, 288, 384) if w <= widest]]
+
+
+def test_v41_picks_use_the_prepared_width_independently_of_the_layers(
+    dispatch_module, monkeypatch
+):
+    current = None
+    verify = dispatch_module.MonoVerifyHead(lambda: current)
+    hidden = torch.empty(12, 4)
+    assert verify.sample_token_ids(hidden) is None
+    current = SimpleNamespace(plan=SimpleNamespace(dp=1, max_rows=48), lm_head=None)
+    assert not verify.samples_top_p(12)
+
+    def layer_gate(*args, **kwargs):
+        pytest.fail("scheduled picks consulted the layer gate")
+
+    monkeypatch.setattr(dispatch_module, "step_supported", layer_gate)
+    prepared = set()
+    current.lm_head = SimpleNamespace(
+        serves=prepared.__contains__,
+        launch=lambda hidden: (
+            "picks" if hidden.is_contiguous() else pytest.fail("noncontiguous picks")
+        ),
+    )
+    assert verify.sample_token_ids(hidden) is None
+    prepared.add(12)
+    assert verify.sample_token_ids(hidden) == "picks"
+    assert verify.sample_token_ids(torch.empty(4, 12).T) == "picks"
+    assert verify.samples_top_p(12)
+    assert verify.sample_token_ids(hidden[:6]) is None
