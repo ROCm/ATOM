@@ -788,6 +788,9 @@ class CoreManager:
                     self.async_output_queue = None
                     self._output_handler_task = None
                     self._asyncio_mode = False
+                    # shortcut: no death watch or terminate-after-grace for these
+                    # engines (only the coordinator's own), add one if a remote
+                    # rank's death must stop the others.
                     for proc in self.engine_core_processes:
                         proc.join()
                     return

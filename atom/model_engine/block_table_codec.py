@@ -71,8 +71,9 @@ class BlockTableDelta:
     every step after a table was disturbed, travel.
 
     `seq` numbers the encoder's deltas. A row is relative to the last delta
-    that carried its request, at least `keep` deltas back, so a decoder must
-    read every delta: one that missed one raises instead of reading stale ids.
+    that carried its request, usually the one before and at most
+    ``2 * keep - 1`` deltas back, so a decoder must read every delta: one that
+    missed one raises instead of reading stale ids.
     `keep` is the encoder's window (`_forget_old`), which the decoder follows.
     """
 
