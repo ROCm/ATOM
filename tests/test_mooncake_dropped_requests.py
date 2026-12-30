@@ -75,6 +75,25 @@ def drop(decode, *seqs):
     return decode.kv_connector.build_connector_meta()
 
 
+def drained_idle(decode, d_seq):
+    """The metadata an engine sends its workers after ``d_seq``, its last request, was
+    aborted while it waited: no step follows, so the idle drain builds it, once."""
+    decode.add(d_seq)
+    assert decode.abort_request(d_seq.id)
+    core = object.__new__(EngineCore)
+    core.kv_transfer_enabled = True
+    core.scheduler = decode
+    core.runner_mgr = mock.MagicMock()
+    assert core.has_pending_kv_work()
+    core._dispatch_idle_offload_work()
+    assert not core.has_pending_kv_work()
+    core._dispatch_idle_offload_work()
+    core.runner_mgr.call_func.assert_called_once()
+    (name, meta), _ = core.runner_mgr.call_func.call_args
+    assert name == "process_kvconnector_output"
+    return meta
+
+
 def notices(meta, tp=1):
     """What the decode's ranks send for ``meta``."""
     sent = []
@@ -209,20 +228,5 @@ def test_params_naming_no_producer_do_not_stop_the_decode(decode, caplog):
 
 
 def test_an_idle_decode_still_sends_its_notices(decode):
-    """No step follows the abort: the idle drain builds the metadata."""
     d_seq = relayed(answered(*prefill()))
-    decode.add(d_seq)
-    assert decode.abort_request(d_seq.id)
-    core = object.__new__(EngineCore)
-    core.kv_transfer_enabled = True
-    core.scheduler = decode
-    core.runner_mgr = mock.MagicMock()
-    assert core.has_pending_kv_work()
-    core._dispatch_idle_offload_work()
-    (name, meta), _ = core.runner_mgr.call_func.call_args
-    assert name == "process_kvconnector_output"
-    assert set(meta.reqs_to_release) == {d_seq.id}
-    assert not core.has_pending_kv_work()
-    # Nothing left: the drain does not build for a decode again.
-    core._dispatch_idle_offload_work()
-    core.runner_mgr.call_func.assert_called_once()
+    assert set(drained_idle(decode, d_seq).reqs_to_release) == {d_seq.id}
