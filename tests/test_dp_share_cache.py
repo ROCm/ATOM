@@ -605,6 +605,10 @@ def _reference_scores(backlog, reqs, costs, loads):
         * p.DECODE_STEPS
         * _reference_rise(reqs, r, 1, p.LANE_TEMP)
         + (p.LOAD_MS_PER_TOKEN * loads[r] + p.PF_MS_PER_TOKEN * backlog[r]) / sharing
+        + min(
+            p.QUEUE_GUARD_CAP_MS,
+            p.QUEUE_GUARD_MS_PER_TOKEN * max(0, backlog[r] - p.QUEUE_GUARD_TOKENS),
+        )
         for r in range(len(backlog))
     ]
 
@@ -1009,3 +1013,63 @@ def test_offload_tier_records_the_loading_tiers():
     assert loading(leaf("lmcache_mp", "offload")) == {"lmcache_mp"}
     assert not loading(leaf("lmcache_mp", "offload")) & LOCKSTEP_TIERS
     assert not loading({})
+
+
+def test_queue_guard_diverts_small_arrivals_from_deep_backlog_rank():
+    """A rank draining a very deep uncached prompt with few in-flight requests
+    should not attract short arrivals away from lightly-queued peers below the
+    widest decode rank."""
+    # Rank 0 is draining a 300k prompt with 1 in-flight request; rank 1 is the
+    # widest decode rank (24); ranks 2..7 sit below it (20) with empty queues.
+    backlog = [300_000, 0, 0, 0, 0, 0, 0, 0]
+    reqs = [1, 24, 20, 20, 20, 20, 20, 20]
+    costs = [500] * 8
+    loads = [0] * 8
+    rank = _place(backlog, reqs, costs, owner=None, loads=loads)
+    assert rank not in (0, 1)
+
+
+def test_queue_guard_inactive_within_threshold_and_capped_below_decode_lane():
+    """Backlogs up to QUEUE_GUARD_TOKENS add zero guard penalty, and the cap
+    stays below a full decode-lane rise so the guard never widens the busiest
+    rank when every peer is already at the widest decode width."""
+    import pytest
+
+    p = LockstepCostPlacement()
+    assert p.QUEUE_GUARD_CAP_MS < p.DECODE_MS_PER_LANE * p.DECODE_STEPS
+
+    # Within QUEUE_GUARD_TOKENS: score equals the unguarded formula exactly.
+    backlog = [p.QUEUE_GUARD_TOKENS, 0, 0, 0]
+    reqs = [10, 10, 10, 10]
+    costs = [1_000] * 4
+    loads = [0] * 4
+    got = p.scores(backlog, reqs, costs, loads)
+    sharing = sum(reqs)
+    prefill = _smooth_max_rises(backlog, costs, p.TOKEN_TEMP)
+    decode = _smooth_max_rises(reqs, [1] * 4, p.LANE_TEMP)
+    decode_ms = p.DECODE_MS_PER_LANE * p.DECODE_STEPS
+    expected = [
+        p.PF_MS_PER_TOKEN * pf
+        + decode_ms * dc
+        + (p.LOAD_MS_PER_TOKEN * ld + p.PF_MS_PER_TOKEN * q) / sharing
+        for pf, dc, ld, q in zip(prefill, decode, loads, backlog)
+    ]
+    assert got == pytest.approx(expected, abs=1e-12)
+
+    # Past saturation, the guard term stays capped at QUEUE_GUARD_CAP_MS rather
+    # than growing unboundedly with backlog, so it stays below a full
+    # decode-lane rise when the only peer is already the sole widest rank.
+    backlog = [400_000, 0, 0, 0, 0, 0, 0, 0]
+    reqs = [1, 30, 30, 30, 30, 30, 30, 30]
+    costs = [500] * 8
+    loads = [0] * 8
+    # Subtract the unguarded score at rank 0 to isolate the guard contribution.
+    s0 = p.scores(backlog, reqs, costs, loads)[0]
+    prefill0 = _smooth_max_rises(backlog, costs, p.TOKEN_TEMP)[0]
+    decode0 = _smooth_max_rises(reqs, [1] * 8, p.LANE_TEMP)[0]
+    unguarded0 = (
+        p.PF_MS_PER_TOKEN * prefill0
+        + decode_ms * decode0
+        + (p.PF_MS_PER_TOKEN * backlog[0]) / sum(reqs)
+    )
+    assert s0 - unguarded0 == pytest.approx(p.QUEUE_GUARD_CAP_MS, abs=1e-12)

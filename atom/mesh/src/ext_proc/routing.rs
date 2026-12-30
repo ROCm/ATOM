@@ -12,7 +12,7 @@ use crate::{
     },
     observability::metrics::metrics_labels::WORKER_REGULAR,
     policies::LoadBalancingPolicy,
-    routers::ingress::{dp_ranked_body, IngressRouting},
+    routers::ingress::{dp_ranked, DpRanked, IngressRouting},
 };
 
 use super::{
@@ -25,6 +25,8 @@ pub(super) struct RoutingDecision {
     pub target: ExecutionTarget,
     pub address: SocketAddr,
     pub api_key: Option<String>,
+    /// The rank of a DP-aware worker whose backend takes it in a header.
+    pub dp_rank: Option<http::HeaderValue>,
 }
 
 pub(super) enum ExecutionTarget {
@@ -176,6 +178,7 @@ impl EndpointRouter {
                     )?),
                     address: executor.address,
                     api_key: None,
+                    dp_rank: None,
                 });
             }
         };
@@ -184,14 +187,21 @@ impl EndpointRouter {
             Some(address) => *address,
             None => Self::address(worker.as_ref()).await?,
         };
-        if let Some(body) = dp_ranked_body(
+        let dp_rank = match dp_ranked(
+            self.app.backend_profile.rank,
             worker.as_ref(),
             input.metadata.route,
             input.dp_rank_body.as_ref(),
             &request.raw,
         )? {
-            request.replace_body(body.into(), self.app.router_config.ext_proc.max_body_bytes)?;
-        }
+            DpRanked::Body(body) => {
+                request
+                    .replace_body(body.into(), self.app.router_config.ext_proc.max_body_bytes)?;
+                None
+            }
+            DpRanked::Header(rank) => Some(rank),
+            DpRanked::Unranked => None,
+        };
         let api_key = worker.api_key().clone();
         Ok(RoutingDecision {
             target: ExecutionTarget::Single {
@@ -202,6 +212,7 @@ impl EndpointRouter {
             },
             address,
             api_key,
+            dp_rank,
         })
     }
 

@@ -53,7 +53,9 @@ CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
 
 
 def _cfg(kv, pp=1):
-    return SimpleNamespace(pipeline_parallel_size=pp, kv_transfer_config=kv)
+    return SimpleNamespace(
+        pipeline_parallel_size=pp, kv_transfer_config=kv, enable_dwdp=False
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -100,7 +102,10 @@ def test_default_resolves_the_family_from_the_config(monkeypatch):
     `hf_config`, as the runner reads it."""
     monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
     config = SimpleNamespace(
-        pipeline_parallel_size=1, kv_transfer_config=PRODUCER, hf_config=object()
+        pipeline_parallel_size=1,
+        kv_transfer_config=PRODUCER,
+        hf_config=object(),
+        enable_dwdp=False,
     )
     with (
         mock.patch.object(sched_mod, "get_hf_text_config"),
@@ -159,6 +164,7 @@ def test_default_a_dsv41_flash_producer_does_not_defer(monkeypatch):
             ],
         },
         hf_config=hf,
+        enable_dwdp=False,
     )
     with mock.patch.object(sched_mod, "get_hf_text_config", side_effect=lambda c: c):
         assert sched_mod.attn_family(hf) is Family.CSA2
@@ -193,7 +199,10 @@ def test_default_matches_main_before_4289(monkeypatch, kv, family, pp):
     with the family passed (runner) or resolved from the config (scheduler)."""
     monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
     config = SimpleNamespace(
-        pipeline_parallel_size=pp, kv_transfer_config=kv, hf_config=object()
+        pipeline_parallel_size=pp,
+        kv_transfer_config=kv,
+        hf_config=object(),
+        enable_dwdp=False,
     )
     expected = _pre_4289_defers_output(config, family)
     assert defers_output(config, family) is expected
@@ -835,14 +844,6 @@ def engine_mod(_stand_ins):
     return _stand_ins["engine"]
 
 
-class _FakeGpuTensor:
-    def __init__(self, values):
-        self.values = values
-
-    def to(self, device, non_blocking=False):
-        return self.values.clone()
-
-
 @pytest.fixture
 def processor(runner_mod, monkeypatch):
     original_empty = torch.empty
@@ -873,7 +874,7 @@ def _batch(req_ids):
 
 def test_take_prev_output_hands_back_the_previous_steps_ids(processor):
     a = _batch([10, 11])
-    ids = _FakeGpuTensor(torch.tensor([5, 6], dtype=torch.int32))
+    ids = torch.tensor([5, 6], dtype=torch.int32)
     assert processor.prepare_sampled_ids(a, ids, mock.Mock()) == ({}, None)
     assert processor.take_prev_output() is not None
 
@@ -881,25 +882,25 @@ def test_take_prev_output_hands_back_the_previous_steps_ids(processor):
 def test_take_prev_output_then_the_next_step_owes_nothing(processor):
     a = _batch([10, 11])
     processor.prepare_sampled_ids(
-        a, _FakeGpuTensor(torch.tensor([5, 6], dtype=torch.int32)), mock.Mock()
+        a, torch.tensor([5, 6], dtype=torch.int32), mock.Mock()
     )
     taken = processor.take_prev_output()
     token_ids, logprobs, rejected, bonus, drafts = taken
     assert token_ids == {10: (5,), 11: (6,)}
     assert logprobs is None and drafts is None
     assert rejected.tolist() == [0, 0] and bonus.tolist() == [0, 0]
-    assert processor.token_ids_cpu == []
+    assert not processor.token_ids_cpu
     # Nothing is owed twice.
     assert processor.take_prev_output() is None
     # The next sampling step hands back nothing for `a` (already taken).
     b = _batch([12])
     got, _ = processor.prepare_sampled_ids(
-        b, _FakeGpuTensor(torch.tensor([7], dtype=torch.int32)), mock.Mock()
+        b, torch.tensor([7], dtype=torch.int32), mock.Mock()
     )
     assert got == {}
     got, _ = processor.prepare_sampled_ids(
         _batch([13]),
-        _FakeGpuTensor(torch.tensor([8], dtype=torch.int32)),
+        torch.tensor([8], dtype=torch.int32),
         mock.Mock(),
     )
     assert got == {12: (7,)}
@@ -916,7 +917,7 @@ def test_a_take_keeps_the_device_carryover_for_rows_that_continue(processor):
     flush. Dropping them sent it down the first-decode path, which stages
     neither its drafts nor its previous status."""
     a = _batch([10, 11])
-    ids = _FakeGpuTensor(torch.tensor([5, 6], dtype=torch.int32))
+    ids = torch.tensor([5, 6], dtype=torch.int32)
     processor.prepare_sampled_ids(a, ids, mock.Mock())
     drafts = object()
     processor.draft_token_ids = drafts
@@ -945,7 +946,7 @@ def test_a_take_keeps_the_device_carryover_for_rows_that_continue(processor):
 
 def test_take_prev_output_takes_the_status_queued_with_the_ids(processor):
     processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+        _batch([10]), torch.tensor([5], dtype=torch.int32), mock.Mock()
     )
     processor.spec_status_queue.send(torch.tensor([[1], [0]], dtype=torch.int32))
     _, _, rejected, bonus, _ = processor.take_prev_output()
@@ -961,7 +962,7 @@ def test_take_prev_output_takes_the_drafts_queued_with_the_ids(processor):
     take hands them back with the ids, so the next output step's
     `prepare_draft_ids` does not read `prev_batch`'s drafts as its own."""
     processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+        _batch([10]), torch.tensor([5], dtype=torch.int32), mock.Mock()
     )
     processor.send_draft_token_ids_to_cpu(torch.tensor([[7, 8]], dtype=torch.int32))
     processor.pre_num_decode_token_per_seq = 3
@@ -984,6 +985,7 @@ def _middle_chunk_runner(runner_mod, processor, monkeypatch):
         "_settle_target_pcp_split",
         "_finish_pp_aux",
         "_kv_after_forward",
+        "_run_post_forward_state_stores",
         "_record_forward_vars_event",
     ):
         setattr(runner, name, lambda *a: None)
@@ -1014,7 +1016,7 @@ def test_a_pure_middle_chunk_forward_hands_back_the_owed_ids(
     ids stay owed, as before."""
     runner = _middle_chunk_runner(runner_mod, processor, monkeypatch)
     processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+        _batch([10]), torch.tensor([5], dtype=torch.int32), mock.Mock()
     )
     middle = SimpleNamespace(
         req_ids=[20],
@@ -1046,7 +1048,7 @@ def test_flush_deferred_output_is_empty_when_nothing_is_owed(runner_mod, process
     out = runner.flush_deferred_output()
     assert out.req_ids == [] and out.token_ids == []
     processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+        _batch([10]), torch.tensor([5], dtype=torch.int32), mock.Mock()
     )
     out = runner.flush_deferred_output()
     assert out.req_ids == [10] and out.token_ids == [(5,)]
@@ -1064,7 +1066,7 @@ def test_a_flush_settles_the_ids_it_hands_out(runner_mod, processor):
     assert runner.flush_deferred_output().req_ids == []
     assert settled == []
     processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+        _batch([10]), torch.tensor([5], dtype=torch.int32), mock.Mock()
     )
     out = runner.flush_deferred_output()
     assert out.req_ids == [10] and settled == [True]
@@ -1079,7 +1081,7 @@ def test_a_timed_out_step_s_ids_do_not_leave_through_a_flush(runner_mod, process
 
     runner._settle_outputs = settle
     processor.prepare_sampled_ids(
-        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+        _batch([10]), torch.tensor([5], dtype=torch.int32), mock.Mock()
     )
     with pytest.raises(RuntimeError, match="stale step"):
         runner.flush_deferred_output()
@@ -1192,7 +1194,10 @@ def test_a_deferred_producer_runner_asks_for_finished_requests(
     runner = object.__new__(runner_mod.ModelRunner)
     runner.attn_metadata_builder = SimpleNamespace(keeps_request_state=lambda: False)
     config = SimpleNamespace(
-        state_transfer_slots=slots, kv_transfer_config=kv, pipeline_parallel_size=pp
+        state_transfer_slots=slots,
+        kv_transfer_config=kv,
+        pipeline_parallel_size=pp,
+        enable_dwdp=False,
     )
     runner._bind_state_transfer_slots(config)
     assert (runner._final_chunk_ready == {}) is keeps

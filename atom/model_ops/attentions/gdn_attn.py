@@ -31,12 +31,14 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_commit,
     replayssm_flush_wait,
     replayssm_materialize,
+    resolve_replayssm_route,
 )
 from atom.model_ops.gdn_midstep_snapshots import interior_state_snapshots
 from atom.model_ops.mamba_ops.causal_conv1d import (
     PAD_SLOT_ID,
     compute_causal_conv1d_metadata,
 )
+from atom.model_ops.qwen4_exp.qsa_cache_rules import GDN_STATE_DTYPES
 from atom.utils import CpuGpuBuffer, envs
 from atom.utils.forward_context import (
     AttentionMetaData,
@@ -303,7 +305,8 @@ class GDNStateMixin(PoolRowsMixin):
                 )
             logger.info(
                 "ReplaySSM enabled for linear attention (%s): cache_len=%d, "
-                "route=%s, verify window=%d (1 state slot per request instead "
+                "requested route=%s (fixed with the record pool), verify "
+                "window=%d (1 state slot per request instead "
                 "of %d).",
                 (
                     "ATOM_ENABLE_REPLAYSSM=1"
@@ -575,7 +578,27 @@ class GDNStateMixin(PoolRowsMixin):
         # The KDA recurrence accumulates in fp32 whatever the pool stores, so
         # the KDA models pick their storage dtype; everyone else keeps the
         # state at the model dtype.
-        if getattr(self.model_runner.config.hf_config, "model_type", None) in (
+        config = self.model_runner.config
+        hf = config.hf_config
+        text_config = getattr(hf, "text_config", hf)
+        model_type = getattr(text_config, "model_type", None)
+        if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
+            # Serving keeps the state at the model dtype, as it always has,
+            # whatever the checkpoint declares. A run that needs the
+            # recurrence's fp32 (an RL rollout scored against an fp32 trainer)
+            # asks for it with ``--hf-overrides '{"mamba_ssm_dtype":
+            # "float32"}'``: only that override is read, never the checkpoint's
+            # own ``mamba_ssm_dtype``.
+            requested = (config.hf_overrides or {}).get("mamba_ssm_dtype")
+            if requested is None:
+                return (config.torch_dtype, config.torch_dtype)
+            if requested not in GDN_STATE_DTYPES:
+                raise ValueError(
+                    f"unsupported mamba_ssm_dtype override: {requested!r} "
+                    f"(one of {sorted(GDN_STATE_DTYPES)})"
+                )
+            return (config.torch_dtype, GDN_STATE_DTYPES[requested])
+        if model_type in (
             "kimi_linear",
             "glm5_next_text",
         ):
@@ -586,10 +609,10 @@ class GDNStateMixin(PoolRowsMixin):
                     f"ATOM_GDN_SSM_DTYPE={requested!r} is not one of "
                     f"{sorted(_GDN_SSM_DTYPES)}."
                 )
-            return (self.model_runner.config.torch_dtype, temporal_dtype)
+            return (config.torch_dtype, temporal_dtype)
         return (
-            self.model_runner.config.torch_dtype,
-            self.model_runner.config.torch_dtype,
+            config.torch_dtype,
+            config.torch_dtype,
         )
 
     def _state_shape_for_runner(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -628,6 +651,32 @@ class GDNStateMixin(PoolRowsMixin):
             "kimi_linear",
             "glm5_next_text",
         )
+
+    def _resolve_replayssm_route(self, ckpt_dtype: torch.dtype, cache_len: int) -> None:
+        """Fix the verify kernel once the record pool is laid out:
+        `ATOM_REPLAYSSM_ROUTE` through `resolve_replayssm_route` (the verify
+        window, the per-rank head geometry, the pool dtypes and the record
+        ring length do not change per step). The metadata carries the result
+        to every layer call."""
+        hf = self.model_runner.config.hf_config
+        requested = envs.ATOM_REPLAYSSM_ROUTE
+        self.replayssm_route = resolve_replayssm_route(
+            requested,
+            max_query_len=self.replayssm_max_query_len,
+            num_v_heads=hf.linear_num_value_heads // get_tp_group().world_size,
+            head_k_dim=hf.linear_key_head_dim,
+            head_v_dim=hf.linear_value_head_dim,
+            ckpt_dtype=ckpt_dtype,
+            record_dtype=self.model_runner.config.torch_dtype,
+            cache_len=cache_len,
+            is_kda=self._is_kda(),
+        )
+        if self.replayssm_route != requested:
+            logger.info(
+                "ReplaySSM verify route: %s (ATOM_REPLAYSSM_ROUTE=%s).",
+                self.replayssm_route,
+                requested,
+            )
 
     def _replayssm_bytes_per_slot(self) -> int:
         """Record-buffer bytes per slot, summed over all linear-attn layers."""
@@ -826,6 +875,7 @@ class GDNStateMixin(PoolRowsMixin):
         shapes = self._replayssm_buffer_shapes()
         if shapes is not None:
             sk, su, sg = shapes
+            self._resolve_replayssm_route(dt_v, sk[1])
             self.replayssm_flush_wait = replayssm_flush_wait()
             tensors["replayssm_flush_arrivals"] = torch.zeros(
                 (n, num_slots, sk[0]), dtype=torch.int32, device="cuda"
@@ -2286,13 +2336,14 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         result["flydsl_work_plan"] = self.refresh_flydsl_plan(
             var["context_lens"].gpu[:running_bs]
         )
-        # Where the draft token this step writes goes. Returned, because a
-        # builder that returns no `slot_mapping` sends `EagleProposer` down its
-        # MLA branch, `kv_indices[kv_indptr[1:] - 1]`: a token slot at page
-        # size 1, but here a PAGE id, which the draft's KV write then treats as
-        # a token slot. That lands the MTP layer's K/V in block `id //
+        # Where the draft token this step writes goes: the slot of each row's
+        # newest token, -1 on a pad row. `EagleProposer` writes the draft's KV
+        # at exactly the `slot_mapping` a builder returns and has no fallback,
+        # so a builder returning none would leave the verify step's slots
+        # there. (The fallback it once had, `kv_indices[kv_indptr[1:] - 1]`, is
+        # a PAGE id here and put the MTP layer's K/V in block `id //
         # block_size` -- some other request's KV, or the units of a PAGE state
-        # checkpoint, whose image then restores corrupted.
+        # checkpoint, whose image then restores corrupted.)
         # A warmup's fabricated context_lens can point past block_tables, and
         # an idle rank's draft writes nowhere anyway: every row is padding.
         dummy = get_forward_context().context.is_dummy_run

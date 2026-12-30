@@ -19,8 +19,8 @@ HOST_ASSET_ROOT=${HOST_ASSET_ROOT:-/dev/shm/qwen3-30b-a3b}
 # must be set: see "Reproduction setup" in README.md.
 AITER_ROOT=${AITER_ROOT:-}
 FLYDSL_ROOT=${FLYDSL_ROOT:-/home/leiwu/FlyDSL}
-# ROCm Megatron-LM source. The release image's pip megatron has no
-# get_batch_on_this_cp_rank, so set this when that image is IMAGE_NAME.
+# Core 0.18.2 provides get_batch_on_this_cp_rank in megatron.core.utils.
+# Mount ROCm Megatron-LM for megatron.training and checkpoint conversion.
 # Mounted at /workspace/Megatron-LM, which is already on PYTHONPATH.
 MEGATRON_ROOT=${MEGATRON_ROOT:-}
 

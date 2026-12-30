@@ -257,6 +257,8 @@ def test_the_targets_build_hands_the_owner_its_state_work(load, is_prefill):
         checkpoint_stores=["store"],
         checkpoint_restores=[],
         block_copies=[],
+        window_stores=[],
+        window_restores=[],
     )
     batch = SimpleNamespace(state_maintenance_ops=ops, is_mixed=False)
     backends.CommonAttentionBuilder.build(target, batch, 2, 5, 1, is_prefill=is_prefill)

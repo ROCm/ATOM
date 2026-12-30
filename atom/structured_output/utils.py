@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Owned token transfers and packed mask buffers for structured decoding."""
 
@@ -45,12 +46,12 @@ class StructuredOutputMask:
                 self.copy_done = self.use_done = None
         return self.host_masks[:count]
 
-    def apply(self, logits, rows):
-        count = len(rows)
+    def apply(self, logits, token_indices):
+        count = len(token_indices)
         if not count:
             return
         if logits.device.type != "cuda":
-            apply_bitmask_reference(logits, self.host_masks, rows)
+            apply_bitmask_reference(logits, self.host_masks, token_indices)
             return
 
         from atom.model_ops.triton_structured_output import apply_packed_bitmask
@@ -59,7 +60,7 @@ class StructuredOutputMask:
         # A caller may change streams between batches. Order device-buffer reuse
         # after the prior kernel without making the host wait for that kernel.
         stream.wait_event(self.use_done)
-        self.row_array[:count] = rows
+        self.row_array[:count] = token_indices
         masks = self.device_masks[:count]
         indices = self.device_rows[:count]
         masks.copy_(self.host_masks[:count], non_blocking=True)
@@ -105,9 +106,14 @@ class AsyncTokenCopy:
         return self.value
 
 
-def apply_bitmask_reference(logits, masks, rows):
-    """Pure CPU oracle for the packed-mask GPU kernel."""
-    tokens = torch.arange(logits.shape[1])
-    for i, row in enumerate(rows):
+def apply_bitmask_reference(logits, masks, token_indices):
+    """Pure CPU oracle for the packed-mask GPU kernel, on the same
+    ``(num_tokens, num_vocab_shards, vocab_shard_size)`` logits: id ``i`` at
+    ``divmod(i, vocab_shard_size)``."""
+    num_vocab_shards, vocab_shard_size = logits.shape[1:]
+    tokens = torch.arange(num_vocab_shards * vocab_shard_size).view(
+        num_vocab_shards, vocab_shard_size
+    )
+    for i, token_index in enumerate(token_indices):
         allowed = ((masks[i, tokens // 32] >> (tokens % 32)) & 1).bool()
-        logits[row].masked_fill_(~allowed, float("-inf"))
+        logits[token_index].masked_fill_(~allowed, float("-inf"))

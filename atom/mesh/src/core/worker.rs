@@ -249,6 +249,14 @@ pub trait Worker: Send + Sync + fmt::Debug {
         None
     }
 
+    /// The DP rank as the instance at [`Self::base_url`] counts it: the index among
+    /// the ranks that instance serves. It is [`Self::dp_rank`] unless the instance's
+    /// ranks do not start at 0, as on the later nodes of a vLLM deployment with an
+    /// API server per node.
+    fn dp_local_rank(&self) -> Option<usize> {
+        self.dp_rank()
+    }
+
     /// Transform a request for DP-aware routing
     async fn prepare_request(&self, req: serde_json::Value) -> WorkerResult<serde_json::Value> {
         Ok(req)
@@ -944,6 +952,8 @@ pub struct DPAwareWorker {
     dp_size: usize,
     /// Base URL without DP suffix
     base_url: String,
+    /// The first DP rank of the instance at `base_url`
+    first_rank: usize,
 }
 
 impl DPAwareWorker {
@@ -960,7 +970,15 @@ impl DPAwareWorker {
             dp_rank,
             dp_size,
             base_url,
+            first_rank: 0,
         }
+    }
+
+    /// The first rank of the worker's instance, for one whose ranks do not start at 0.
+    /// A first rank above the worker's own is not taken.
+    pub fn with_first_rank(mut self, first_rank: usize) -> Self {
+        self.first_rank = first_rank.min(self.dp_rank);
+        self
     }
 }
 
@@ -1072,6 +1090,10 @@ impl Worker for DPAwareWorker {
 
     fn dp_size(&self) -> Option<usize> {
         Some(self.dp_size)
+    }
+
+    fn dp_local_rank(&self) -> Option<usize> {
+        Some(self.dp_rank - self.first_rank)
     }
 
     async fn prepare_request(&self, mut req: serde_json::Value) -> WorkerResult<serde_json::Value> {

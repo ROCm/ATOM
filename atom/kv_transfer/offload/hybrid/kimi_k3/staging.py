@@ -47,15 +47,15 @@ class StagedTransfer:
     callers make the source safe by different means:
 
     * KV -- `connector.py` records the fence commit 7427e05e added to fix KV
-      corruption on reload on the RPC thread and `synchronize()`s it through
-      `save_ready_event` before handing the blocks over.
+      corruption on reload on the RPC thread (`producer_fence`), and
+      `_do_save_req` `synchronize()`s it (`producer_event`) before it reads.
     * State -- the PAGE units are reserved out of the KV pool and
       engine-pinned for the whole transfer, so nothing writes them after the
-      copy that filled them; `connector._start_state_stores` records an event
-      behind that copy and `state_tier._do_store` synchronizes it before the
-      gather.
+      copy that filled them; `connector._start_state_stores` hands on the same
+      event, which is behind that copy, and `state_tier._do_store`
+      synchronizes it before the gather.
 
-    Do not delete the KV `save_ready_event` believing this class covers it:
+    Do not delete the KV `producer_event` believing this class covers it:
     without it the gather reads the staging entry's previous occupant, which is
     silent corruption.
     """
@@ -150,9 +150,9 @@ class StagedTransfer:
         reads the MemoryObj next must not see a D2H still in flight. It says
         nothing about the *producer* side -- this gather runs on a private
         stream and does not wait for the forward that wrote the entry. Keeping
-        the source quiescent is the caller's job (KV via `save_ready_event`,
-        state via pinned units and the `ready_event` `state_tier._do_store`
-        waits on); see the class docstring.
+        the source quiescent is the caller's job (KV via `producer_event`,
+        state via pinned units and the same event, which
+        `state_tier._do_store` waits on); see the class docstring.
         """
         from atom.kv_transfer.offload.dense.triton_kv_staging import (
             fused_pack_chunk_major,
@@ -225,7 +225,7 @@ class StagedTransfer:
                         launch(dst_tensor)
                     if state.pack_stream is not None:
                         state.pack_stream.synchronize()
-                except Exception:
+                except BaseException:
                     self._drain_device()
                     raise
                 return
@@ -245,10 +245,10 @@ class StagedTransfer:
                 with state.stream_ctx(state.copy_stream):
                     dst_tensor.copy_(
                         device_buf,
-                        non_blocking=dst_tensor.device.type != "cpu",
+                        non_blocking=dst_tensor.is_cuda or dst_tensor.is_pinned(),
                     )
                 self._finish(state, state.copy_stream)
-            except Exception:
+            except BaseException:
                 # The caller must release the source units on this path too --
                 # otherwise a failed store holds a whole image out of the KV
                 # pool. Draining the device first is what makes that safe: the
@@ -298,7 +298,7 @@ class StagedTransfer:
                         )
                     if state.pack_stream is not None:
                         state.pack_stream.synchronize()
-                except Exception:
+                except BaseException:
                     self._drain_device()
                     raise
                 return
@@ -309,13 +309,13 @@ class StagedTransfer:
                     device_buf = self.ensure_buffer(staging_buffer, nbytes)
                     device_buf.copy_(
                         src_tensor,
-                        non_blocking=src_tensor.device.type != "cpu",
+                        non_blocking=src_tensor.is_cuda or src_tensor.is_pinned(),
                     )
                 self._handoff(state, state.copy_stream, state.pack_stream)
                 with state.stream_ctx(state.pack_stream):
                     fused_unpack_chunk_major(device_buf, segments, seg_bytes, [1], [0])
                 self._finish(state, state.pack_stream)
-            except Exception:
+            except BaseException:
                 # Mirror of pack()'s except: the unpack kernel scatters into the
                 # caller's destination segments on pack_stream. Returning while
                 # that kernel is still queued would let the owner reuse the

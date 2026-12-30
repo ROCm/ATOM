@@ -3,7 +3,7 @@
 # Copyright (c) 2024-2025 ATOM Project Contributors
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""NUMA binding for GPU worker processes.
+"""CPU placement for GPU worker processes: NUMA binding and the ATen thread cap.
 
 Pin each GPU worker to the CPU cores and preferred memory of its GPU's local
 NUMA node: the node sysfs gives the PCI address HIP reports for the worker's
@@ -13,14 +13,20 @@ in, and its visible-device masks renumber them again, so the node is never
 derived from an ordinal. A GPU sysfs names no node for is left unbound, with
 the reason; an explicit per-device node list overrides the lookup.
 
-Public entry point: :func:`numa_bind_to_node`, called once at worker start.
-Knobs live in :mod:`atom.utils.envs` (``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``).
+Public entry points: :func:`numa_bind_to_node` and :func:`cap_worker_threads`,
+called once at worker start. The binding's knobs live in :mod:`atom.utils.envs`
+(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``). The thread cap runs whether or not
+the worker is bound; the launcher's ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS``
+override it.
 """
 
 import ctypes
 import logging
 import os
+import re
 from pathlib import Path
+
+import torch
 
 from atom.utils import envs
 from atom.utils.pci_topology import PCI_SYSFS_ROOT, gpu_pci_bdf
@@ -28,6 +34,10 @@ from atom.utils.pci_topology import PCI_SYSFS_ROOT, gpu_pci_bdf
 logger = logging.getLogger("atom")
 
 TASKS_DIR = Path("/proc/self/task")
+
+# ATen intra-op threads of a worker that shares its host with other ranks
+# (`cap_worker_threads`).
+WORKER_INTRA_OP_THREADS = 4
 
 
 def _parse_cpulist(s: str) -> set[int]:
@@ -154,4 +164,48 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
         logger.warning(
             f"NUMA bind{tag} failed for gpu {gpu_id}, left unbound: {e}. In "
             f"docker add --cap-add SYS_NICE, or set ATOM_NUMA_NODE explicitly."
+        )
+
+
+def _positive_int(value: str | None) -> bool:
+    """Whether OpenMP takes ``value`` as a thread count: the first entry of
+    its comma list, ASCII digits with an optional ``+``, above zero."""
+    m = re.fullmatch(r"\s*\+?([0-9]+)\s*", (value or "").split(",")[0])
+    return m is not None and int(m.group(1)) > 0
+
+
+def cap_worker_threads(config) -> None:
+    """Cap this worker's ATen intra-op threads at ``WORKER_INTRA_OP_THREADS``
+    when the deployment runs more than one GPU worker (TP x PCP x PP x DP, x2
+    under RapidServe, counted for the whole deployment, not per host) and the launcher set no
+    thread count (``OMP_NUM_THREADS`` or ``MKL_NUM_THREADS``, either of which
+    torch takes its default from).
+
+    By default every worker runs one thread per core it may use (118 on an
+    MI355X node under the NUMA bind), and ATen's parallel copy behind
+    ``pin_memory()`` (``upload_numpy`` past 512 KB) then cost 31-41 ms a call
+    with 8 ranks at once, against 0.05-0.6 ms at 4 threads (0.5-16 MB, copy to
+    the GPU included). A count the launcher set wins; an empty or invalid one,
+    which OpenMP ignores, does not; a worker torch already runs on fewer threads
+    keeps them. A thread keeps the team of its first ATen call, so this runs
+    before the worker makes one."""
+    ranks = (
+        config.tp_world_size
+        * config.pcp_group_size
+        * config.pipeline_parallel_size
+        * config.parallel_config.data_parallel_size
+        # RapidServe runs a prefill and a decode worker set on the same GPUs.
+        * (2 if config.enable_rapidserve else 1)
+    )
+    if ranks < 2 or any(
+        _positive_int(os.environ.get(name))
+        for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
+    ):
+        return
+    threads = torch.get_num_threads()
+    if threads > WORKER_INTRA_OP_THREADS:
+        torch.set_num_threads(WORKER_INTRA_OP_THREADS)
+        logger.info(
+            f"worker intra-op threads {threads} -> {WORKER_INTRA_OP_THREADS} "
+            f"({ranks} GPU workers; OMP_NUM_THREADS sets another count)"
         )

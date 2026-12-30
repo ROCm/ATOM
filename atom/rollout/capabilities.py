@@ -12,21 +12,35 @@ useful failure.
 import logging
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE,
     COLLECTIVE_RPC_PROTOCOL_VERSION,
+    DRAFT_WEIGHT_RELOAD_FEATURE,
+    KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
+    WEIGHT_RELEASE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
-from atom.model_engine.collective_rpc import COLLECTIVE_RPC_METHODS
+from atom.model_engine.collective_rpc import (
+    COLLECTIVE_RPC_METHODS,
+    WeightReloadRefused,
+)
+from atom.rollout.memory_manager import kv_release_refusal, sleep_keeps_memory_resident
 
 logger = logging.getLogger("atom")
 
 
 class CapabilityProviderMixin:
-    """Lets a ModelRunner describe itself to a negotiating caller."""
+    """Lets a ModelRunner describe itself to a negotiating caller.
+
+    Its host gives it the weight-sync refusals it reports: ``_reload_refusal`` and
+    ``_checkpoint_format_refusal`` (``ReloadPolicyMixin``) and
+    ``_rdma_receive_refusal`` (``RDMAWeightReceiverMixin``).
+    """
 
     def get_worker_capabilities(self) -> dict:
         """Report this rank's protocol version, position, and what it supports,
-        with the reason for each weight sync it cannot take (``unavailable``).
+        with the reason for each weight sync or release it cannot take
+        (``unavailable``).
 
         Returns a plain dict rather than a dataclass so the reply stays
         picklable across the worker boundary without the engine and the worker
@@ -52,19 +66,30 @@ class CapabilityProviderMixin:
         # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")
-        # A weight sync that rewrites this model in place (direct, SHM, IPC),
-        # and AsyncLLMEngine.receive_weights_rdma. The engine asks once, at
-        # startup, and refuses a sync these rule out with the reason.
         unavailable = {}
-        for feature, ask in (
-            (WEIGHT_RELOAD_FEATURE, self._reload_refusal),
-            (RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal),
-        ):
-            reason = ask()
+
+        def report(feature, reason):
             if reason is None:
                 features.add(feature)
             else:
                 unavailable[feature] = reason
+
+        reload_refusal = self._reload_refusal()
+        report(WEIGHT_RELOAD_FEATURE, reload_refusal)
+        report(RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal())
+        # Only a runner that drafts has a draft to reload; reporting it for the
+        # rest would put a refusal in every plain run's READY.
+        if getattr(self, "drafter", None) is not None:
+            report(DRAFT_WEIGHT_RELOAD_FEATURE, self._draft_reload_refusal())
+        report(
+            CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE, self._checkpoint_format_refusal()
+        )
+        # A resident sleep is allowed but frees neither resource. Only a
+        # sleep that discards weights needs a way to rewrite them on wake.
+        if not sleep_keeps_memory_resident(self):
+            report(KV_RELEASE_FEATURE, kv_release_refusal(self))
+            report(WEIGHT_RELEASE_FEATURE, reload_refusal)
+
         config = getattr(self, "config", None)
         parallel = getattr(config, "parallel_config", None)
         return {
@@ -75,6 +100,26 @@ class CapabilityProviderMixin:
             "features": sorted(features),
             "unavailable": unavailable,
         }
+
+    def _draft_reload_refusal(self) -> str | None:
+        """Why this rank cannot reload a draft in place, or None when it can.
+
+        A joint (target + draft) publication starts with the policy half, so a
+        rank that cannot take the draft half must refuse before the policy half
+        arms the joint fence it could never lift.
+
+        Only ``WeightReloadRefused`` is a refusal. Anything else the probe raises
+        propagates and fails READY: this runs only when a drafter exists, where
+        a broken draft lookup is a launch error, not a capability to report.
+        """
+        probe = getattr(self, "_draft_model_for_update", None)
+        if not callable(probe):
+            return "this runner has no draft weight update path"
+        try:
+            probe()
+        except WeightReloadRefused as exc:
+            return str(exc)
+        return None
 
     def _holds_fp8_weights(self) -> bool:
         """Whether any loaded parameter is one a weight update requantizes.

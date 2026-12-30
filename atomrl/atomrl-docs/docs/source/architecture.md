@@ -24,7 +24,7 @@ Workers (`atomrl/workers/`) encapsulate device-local logic:
 | Actor | Policy forward/backward under FSDP2 or Megatron |
 | Reference | Frozen reference policy for KL-regularized algorithms |
 | Reward | Rule or model-based scoring surfaced as `rewards` tensors |
-| Critic | Value heads for PPO-style advantage estimation |
+| Critic | Values for PPO-style advantage estimation; the FSDP2 critic has no value head and uses the model's token log-probs only with `critic.allow_log_prob_values` |
 | Hybrid | Colocated paths when memory or placement favors fused processes |
 
 Each worker receives CPU-staged tensors and moves them to GPU as needed; see {doc}`/api/protocol` for batching utilities.

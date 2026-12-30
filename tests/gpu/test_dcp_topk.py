@@ -39,6 +39,7 @@ last ``next_n``; handing it per-token lengths at ``next_n == 1`` instead is what
 makes it right. The last section pins the two pieces that substitution rests on.
 """
 
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -824,9 +825,16 @@ def test_merge_launches_the_fused_kernel_count(world):
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         merge()
         torch.cuda.synchronize()
-    launches = sum(
-        e.count
-        for e in prof.key_averages()
-        if e.device_type == torch.autograd.DeviceType.CUDA and e.self_device_time_total
+    # Count the launch calls, not the kernels' device records: ROCm 10.3's
+    # profiler drops device records now and then, never the calls.
+    events = {e.key: e.count for e in prof.key_averages()}
+    launches = sum(n for key, n in events.items() if "LaunchKernel" in key)
+    hint = (
+        ""
+        if events
+        else f" (the profiler recorded nothing; ROCPROFILER_REGISTER_ENABLED="
+        f"{os.environ.get('ROCPROFILER_REGISTER_ENABLED', 'unset')}, it must be 1)"
     )
-    assert launches == 2, f"merge launched {launches} kernels, expected 2"
+    assert (
+        launches == 2
+    ), f"merge launched {launches} kernels, expected 2: {events}{hint}"

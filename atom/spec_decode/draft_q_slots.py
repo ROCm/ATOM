@@ -1,7 +1,10 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which rows of the persistent draft-q store belong to which request.
 
 Lossless speculative sampling verifies each draft token against the q it was
-drawn from, a step after the propose that drew it. The scheduler reorders the
+sampled from, a step after the propose that sampled it. The scheduler reorders the
 batch in between and may run prefill-only steps that propose for other
 requests, so q cannot live at a batch slot: each request owns a block of
 ``rows_per_slot`` rows in the store for as long as it keeps drafting.
@@ -18,7 +21,7 @@ class DraftQSlots:
     finished, aborted or preempted request keeps its slot until the free list
     runs out and it is the stalest entry. Expiry is safe whoever the victim is:
     the victim drops out of the map, its next verify gets the -1 sentinel, and
-    the accept kernel rejects its first draft and draws that token from the
+    the accept kernel rejects its first draft and samples that token from the
     target alone. The output distribution is unchanged; the cost is one step of
     speculation for one request.
 
@@ -54,9 +57,9 @@ class DraftQSlots:
         before the forward; the verify's read is ordered before the propose
         that rewrites a slot because both run on the one compute stream.
         """
-        rows = self.rows_per_slot
+        q_rows = self.rows_per_slot
         found = map(self._slot_of.get, req_ids)
-        out[: len(req_ids)] = [-1 if slot is None else slot * rows for slot in found]
+        out[: len(req_ids)] = [-1 if slot is None else slot * q_rows for slot in found]
 
     def claim_bases(self, req_ids, out, skip=None) -> None:
         """Give every request a slot to draft into and write its first row.
@@ -75,7 +78,7 @@ class DraftQSlots:
         map hold ``num_slots`` minus the claiming members' own slots, and
         ``num_slots`` is at least the batch size.
         """
-        rows = self.rows_per_slot
+        q_rows = self.rows_per_slot
         slots = self._slot_of
         if skip is not None:
             keep = [i for i, s in enumerate(skip) if not s]
@@ -86,10 +89,21 @@ class DraftQSlots:
         # Re-inserted last, in batch order: the freshest entries.
         slots.update(zip(req_ids, claimed))
         if skip is None:
-            out[: len(req_ids)] = [slot * rows for slot in claimed]
+            out[: len(req_ids)] = [slot * q_rows for slot in claimed]
         else:
             for i, slot in zip(keep, claimed):
-                out[i] = slot * rows
+                out[i] = slot * q_rows
+
+    def expire(self, slots) -> None:
+        """Expire ``slots`` now, as `_claim` expires the stalest entry: each
+        slot's owner drops out of the map (its next verify gets the -1
+        sentinel) and the slot goes back on the free list. A slot no request
+        owns is left as it is."""
+        slots = set(slots)
+        if not slots:
+            return
+        owners = [req_id for req_id, slot in self._slot_of.items() if slot in slots]
+        self._free.extend(self._slot_of.pop(req_id) for req_id in owners)
 
     def _claim(self) -> int:
         if self._free:

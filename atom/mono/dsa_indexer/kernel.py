@@ -120,7 +120,7 @@ from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PeerLayout, Writers, byte_layout, pair_layout
 from atom.mono.runtime.abi import KernelAbi
-from atom.mono.runtime.code_objects import launcher_resources
+from atom.mono.runtime.code_objects import compiled_ctas_per_cu, launcher_resources
 from atom.mono.runtime.compile import compile_kernels
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.debug import region_ids
@@ -643,10 +643,6 @@ def build(key: IxBuild):
     tl_points = key.timeline_points
     why = unsupported(sh) or unfit(key)
     assert not why, why
-    if score_blocks > BLOCKS and not dual_score_device():
-        raise MonoUnsupported(
-            "512 indexer CTAs require an unmasked 256-CU gfx950 device"
-        )
     assert key.qtasks == BLOCKS
     lay = scratch_layout(key)
     plain_lay = plain_layout(key)
@@ -1065,26 +1061,12 @@ def build(key: IxBuild):
     if score_blocks > BLOCKS:
         compile_kernels([(launch, ABI)])
         resources = launcher_resources(launch)
-        if not dual_score_resources_fit(resources):
-            raise MonoUnsupported(f"512 indexer CTAs cannot all reside: {resources}")
+        ctas_per_cu = compiled_ctas_per_cu(launch)
+        if not dual_score_resources_fit(ctas_per_cu, resources):
+            raise MonoUnsupported(
+                f"512 indexer CTAs cannot all reside: {ctas_per_cu} a CU, {resources}"
+            )
     return launch
-
-
-def dual_score_device(device=None) -> bool:
-    import os
-
-    import torch
-
-    if not torch.cuda.is_available() or any(
-        os.environ.get(name)
-        for name in ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK")
-    ):
-        return False
-    props = torch.cuda.get_device_properties(device)
-    return (
-        getattr(props, "gcnArchName", "").split(":", 1)[0] == "gfx950"
-        and props.multi_processor_count == BLOCKS
-    )
 
 
 # ==== the DeepSeek V4 indexer (``dsa_indexer`` V4 modules)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Index scoring and top-k: the one entry every DSA indexer scores through.
 
@@ -24,7 +25,7 @@ FP8 launch, the top-k -- follows the rows alone and is recorded.
 import torch
 from aiter import cp_gather_indexer_k_quant_cache, dtypes
 from aiter.dist.parallel_state import get_tp_group
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits, flydsl_pa_mqa_logits_fp4
 from aiter.ops.topk import top_k_per_row_decode, top_k_per_row_prefill
 from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
@@ -42,7 +43,7 @@ from .rows import IndexCache, IndexRows
 # and takes the same arguments.
 _fp8_paged_mqa_logits = (
     flydsl_fp8_paged_mqa_logits
-    if get_gfx() == "gfx1250"
+    if get_gfx_runtime() == "gfx1250"
     else deepgemm_fp8_paged_mqa_logits
 )
 
@@ -247,12 +248,14 @@ def _score_paged(
                 scores.stride(1),
                 k=topk,
                 stable=stable,
+                max_row_len=rows.width,
             )
         elif band_topk is None or not band_topk(
             scores, span, out[span], offsets, rows.row_ends[span]
         ):
             # Packed: a row's logits start at its offset; the top-k is told
-            # the plane width the rows stand for, so it picks as that would.
+            # the plane width the rows stand for and bounded by it, so it
+            # picks the kernel the unpacked plane would.
             top_k_per_row_decode(
                 scores,
                 1,
@@ -265,6 +268,7 @@ def _score_paged(
                 stable=stable,
                 row_starts=offsets,
                 plane_width=rows.width,
+                max_row_len=rows.width,
             )
 
 
@@ -295,7 +299,8 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
                 out=scores,
                 out_offsets=offsets,
             )
-            # V4.1's packed consumer: a row's ids local to its offset.
+            # V4.1's packed consumer: a row's ids local to its offset. The
+            # width is the longest row, so it bounds every row.
             top_k_per_row_decode(
                 scores,
                 1,
@@ -308,6 +313,7 @@ def _score_concat_passes(query, weights, cache, rows, topk, stable, out):
                 stable=stable,
                 row_starts=offsets,
                 plane_width=rows.width,
+                max_row_len=rows.width,
             )
         if p.world > 1:
             _all_gather_slot(

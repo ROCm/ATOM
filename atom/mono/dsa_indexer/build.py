@@ -17,6 +17,7 @@ from atom.mono.dsa_indexer.plan import (
     local_len,
     unsupported,
 )
+from atom.mono.plan.arrival_count import ARRIVAL_UNIT
 from atom.mono.plan.build_key import kernel_symbol, source_digest
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import pair_layout
@@ -340,9 +341,9 @@ def unfit(key: IxBuild) -> str:
         return (
             f"top-{key.shape.topk} under {key.world} ranks' {key.interleave}-key runs"
         )
-    if key.row_keys >= isel.ARRIVED:
+    if key.row_keys >= ARRIVAL_UNIT:
         # a row histogram word holds a bin's count below its segments
-        return f"{key.row_keys} keys a row: the row histograms count < {isel.ARRIVED}"
+        return f"{key.row_keys} keys a row: the row histograms count < {ARRIVAL_UNIT}"
     if key.dc1 & ~DC1_ALL:
         return f"unknown DC1 bits {key.dc1:#x}"
     if key.packed_hist and (
@@ -373,11 +374,13 @@ def dual_score_shape(shape: IndexerShape) -> bool:
     )
 
 
-def dual_score_resources_fit(resources: list[dict]) -> bool:
-    """gfx950, 8 waves/CTA: two CTAs need <=128 VGPR and <=80 KiB LDS each."""
-    return bool(resources) and all(
-        r["vgpr"] <= 128 and r["lds"] <= 80 * 1024 and r["scratch"] == 0
-        for r in resources
+def dual_score_resources_fit(ctas_per_cu: int, resources: list[dict]) -> bool:
+    """Two CTAs resident on a CU (``ctas_per_cu``, HIP's occupancy of the
+    build's launch: ``code_objects.compiled_ctas_per_cu``), no scratch."""
+    return (
+        ctas_per_cu >= 2
+        and bool(resources)
+        and all(r["scratch"] == 0 for r in resources)
     )
 
 
