@@ -49,8 +49,9 @@ Kinds (readers store the number: never renumber one). a, b:
                  (a send worker took it)
   PD_DONE        P stage / pd-send: transfer key, consumer TP rank << 32 | ok
                  (written, write-done sent)
-  D_LANDED       D: seq.id, num_cached_tokens << 32 | prompt tokens (the cached
-                 prefix of its own that the receive's allocation kept)
+  D_LANDED       D: seq.id, num_cached_tokens << 32 | prompt tokens (the receive
+                 is complete; its first decode may still wait for a seat. The
+                 cached prefix of its own that the receive's allocation kept)
   D_FIRST        EngineCore: seq.id (first token; on the P head: the prefill's)
   PD_HANDOFF     P head: seq.id, transfer key (prefill done, handoff params built)
   D_RECV         D: transfer key, seq.id (blocks allocated for the receive; again
@@ -78,6 +79,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import zlib
 
 logger = logging.getLogger("atom")
@@ -128,6 +130,7 @@ NAMES = {
 }
 
 _sink = None
+_lock = threading.Lock()  # for `_sink` and `ON` together
 
 
 def note(kind: int, a: int = 0, b: int = 0) -> None:
@@ -140,8 +143,7 @@ def note(kind: int, a: int = 0, b: int = 0) -> None:
         sink(kind, a, b)
     except Exception:
         logger.exception("A tracepoint sink raised; it is disarmed")
-        if _sink is sink:
-            disarm()
+        _disarm(only=sink)
 
 
 def key(*parts) -> int:
@@ -156,15 +158,30 @@ def key(*parts) -> int:
 def arm(sink) -> None:
     """From the profiler's hook: notes go to sink(kind, a, b) from now on."""
     global _sink, ON
-    _sink = sink
-    ON = True
+    with _lock:
+        _sink = sink
+        ON = True
 
 
 def disarm() -> None:
+    _disarm()
+
+
+def _disarm(only=None) -> None:
+    """``only``: just that sink, if no other has been armed since."""
     global _sink, ON
-    ON = False
-    _sink = None
+    with _lock:
+        if only is None or _sink is only:
+            ON = False
+            _sink = None
 
 
-# A forked child must not write into its parent's sink.
-os.register_at_fork(after_in_child=disarm)
+def _disarm_child() -> None:
+    """A forked child must not write into its parent's sink. Another thread of the
+    parent may have held the lock."""
+    global _lock
+    _lock = threading.Lock()
+    disarm()
+
+
+os.register_at_fork(after_in_child=_disarm_child)

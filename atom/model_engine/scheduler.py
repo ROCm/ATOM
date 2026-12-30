@@ -4995,12 +4995,6 @@ class Scheduler:
 
     def _schedule_first_decode_after_remote_kv(self, seq: Sequence) -> None:
         """P/D path: a remote prefill completed, so schedule first decode."""
-        if tracepoints.ON:
-            tracepoints.note(
-                tracepoints.D_LANDED,
-                seq.id,
-                seq.num_cached_tokens << 32 | seq.num_prompt_tokens,
-            )
         # num_cached_tokens still describes this consumer's pre-existing prefix.
         # Received suffix blocks and the producer's inherited API hit are not
         # local hits. Record before appending the producer's first output token.
@@ -7552,6 +7546,17 @@ class Scheduler:
             for offset, seq in enumerate(parked):
                 self.waiting.insert(pos + offset, seq)
 
+    def _note_landed(self, req_id) -> None:
+        """Note a finished receive now: its first decode may wait for a seat."""
+        for seq in self.waiting:
+            if self._has_req_id([seq.id], req_id):
+                tracepoints.note(
+                    tracepoints.D_LANDED,
+                    seq.id,
+                    seq.num_cached_tokens << 32 | seq.num_prompt_tokens,
+                )
+                return
+
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """Reconcile scheduler state with completed KV transfers.
 
@@ -7581,6 +7586,8 @@ class Scheduler:
                 self.pd_admission.received(req_id)
             if metrics := getattr(self, "metrics", None):
                 metrics.finish_kv_wait(req_id, succeeded=True)
+            if tracepoints.ON:
+                self._note_landed(req_id)
             self.finished_recving_kv_req_ids.append(req_id)
 
         for req_id in kv_connector_output.failed_recving or ():

@@ -28,7 +28,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.model_engine import scheduler as scheduler_mod
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
-from atom.model_engine.sequence import new_block_table
+from atom.model_engine.sequence import SequenceStatus, new_block_table
 from atom.utils import tracepoints as tp
 
 with stubbed_aiter():
@@ -98,6 +98,17 @@ def test_a_raising_sink_leaves_the_one_armed_meanwhile(notes):
     tp.note(tp.REQ_ADMIT, 2, 6)
     assert tp.ON is True
     assert notes == [(tp.REQ_ADMIT, 2, 6)]
+
+
+def test_the_sink_and_its_switch_change_together(notes):
+    """One that is armed while another is being disarmed stays armed."""
+    armed = threading.Thread(target=tp.arm, args=(print,))
+    with tp._lock:
+        armed.start()
+        armed.join(timeout=0.1)
+        assert armed.is_alive() and tp._sink is not print
+    armed.join(timeout=10)
+    assert tp._sink is print and tp.ON is True
 
 
 def test_kinds_and_names_are_the_wire_numbers():
@@ -223,10 +234,16 @@ def test_scheduler_notes_arrive_admit_first_token_and_landing(seq_factory):
         ]
 
         # D: the KV landed over a 4-token prefix hit of its own.
+        # It is noted then, not once a seat is free.
         landed = seq_factory(list(range(10)))
         landed.num_cached_tokens = 4
+        landed.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched.waiting.append(landed)
+        sched.max_num_seqs = len(sched.running)
         notes.clear()
-        sched._schedule_first_decode_after_remote_kv(landed)
+        sched._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={landed.id})
+        )
         assert notes == [(tp.D_LANDED, landed.id, 4 << 32 | 10)]
     finally:
         scheduler_mod.tracepoints.disarm()
