@@ -145,6 +145,7 @@ logger = logging.getLogger("atom")
 
 # Read once at import: fixed for the process, and the builder plans every step.
 SKIP_UNREAD_DENSE_PLAN = envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
+LAZY_DCP_INDEX_GATHER = envs.ATOM_DCP_LAZY_INDEX_GATHER
 SPARSE_MTP_PLAN_REUSE = envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE
 SKIP_UNREAD_VERIFY_INDICES = envs.ATOM_MLA_SKIP_UNREAD_VERIFY_INDICES
 
@@ -2534,6 +2535,44 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.model_runner.config.index_cache_layout,
             )
 
+    def _defer_dcp_indexer_prefill_meta(self, attn_metadata, bs: int) -> None:
+        """`_build_dcp_indexer_prefill_meta` on a live FP4 step of
+        `ATOM_DCP_LAZY_INDEX_GATHER`: the staged keys' tables now, which every
+        scorer reads, and what only the gather in the layer reads
+        (`indexer_forward._index_cache`) when the first layer comes to it.
+
+        That part has an entry a context token, on the host and then on the
+        device, and stands between the step before and this one's first kernel.
+        A model whose keys reach its layers another way never reads it. The
+        host mirrors are the next step's to write, so what the build reads of
+        them is copied here: a length a request, an entry a local block."""
+        g_cu, g_lens, lpad, cu_pad = self._dcp_shard_lengths(attn_metadata, bs, "")
+        block = self.model_runner.block_size
+        blocks = int(lpad.max(initial=0) + block - 1) // block
+        block_tables = self.model_runner.forward_vars["block_tables"].np
+        shard = (
+            bs,
+            lpad,
+            cu_pad,
+            g_cu,
+            g_lens,
+            block_tables[:bs, :blocks].copy(),
+            self.model_runner.config.index_cache_layout,
+        )
+        self._build_dcp_indexer_fp4_prefill_meta(attn_metadata, *shard, gather=False)
+
+        def build(attn_metadata):
+            (
+                attn_metadata.dcp_indexer_local_total,
+                attn_metadata.dcp_indexer_local_cu_seqlens,
+                attn_metadata.dcp_indexer_gather_index,
+            ) = self._dcp_gathers([(0, bs)], cu_pad, g_cu)[0]
+            self._build_dcp_indexer_fp4_prefill_meta(
+                attn_metadata, *shard, tables=False
+            )
+
+        attn_metadata.dcp_indexer_gather_unbuilt = build
+
     def _build_dcp_indexer_fp4_prefill_meta(
         self,
         attn_metadata,
@@ -2544,11 +2583,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         g_lens,
         block_tables,
         layout,
+        tables=True,
+        gather=True,
     ):
         """Where FP4 staging reads this rank's shard and where it lays the
         gathered keys out: each request's from a page of its own, so a
         request's row of `dcp_indexer_fp4_block_tables` pages its keys as its
         own block table does and the scorer's columns are the request's own.
+        ``tables``: publish that table and the count of its pages; ``gather``:
+        the places the gather reads and writes by, an entry a key.
 
         `layout` selects PRESHUFFLE page/row/scale-row indices or MFMA int64
         page/row indices and full-plane offsets for each row's four scale bytes.
@@ -2560,48 +2603,55 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         cannot leave the allocation.
         """
         block = self.model_runner.block_size
-        seq_of = np.repeat(np.arange(bs, dtype=np.int64), lpad)
-        j = np.arange(int(cu_pad[bs]), dtype=np.int64) - np.repeat(cu_pad[:bs], lpad)
-        table = block_tables.astype(np.int64)
-        read = table[seq_of, j // block] * block + (j % block)
         pages = (g_lens + block - 1) // block
         first_page = np.zeros(bs + 1, dtype=np.int64)
         np.cumsum(pages, out=first_page[1:])
-        stage = np.repeat(first_page[:bs] * block - g_cu[:bs], g_lens) + np.arange(
-            int(g_cu[bs]), dtype=np.int64
-        )
-        # Upload both slot lists together; derive the layout-specific metadata
-        # once per forward, rather than rebuilding it in every layer.
-        slots = upload_numpy(
-            np.concatenate([read, stage]).astype(np.int32), self.device
-        )
-        lut = getattr(self, "_fp4_scale_row_lut", None)
-        if lut is not None:
-            parts = decompose_slots_triton(slots, 0, block, lut)[:3]
-        else:
-            # Torch fallback (CPU / test builders); also the kernel's reference.
-            page, row = slots // block, slots % block
-            parts = (page, row, fp4_index_scale_rows(row, block))
-        names = ("page", "row", "scale_row")
-        if layout == MFMA:
-            # Publish full-plane byte offsets and int64 indices once per forward.
-            chunk = torch.arange(4, device=slots.device)
-            parts = (
-                parts[0].long(),
-                parts[1].long(),
-                fp4_scale_byte(slots.long()[:, None], chunk),
+        if gather:
+            seq_of = np.repeat(np.arange(bs, dtype=np.int64), lpad)
+            j = np.arange(int(cu_pad[bs]), dtype=np.int64) - np.repeat(
+                cu_pad[:bs], lpad
             )
-            names = ("page", "row", "scale_at")
-            if self._fp4_stage_rows:
-                attn_metadata.dcp_indexer_fp4_stage_row_of = fp4_stage.stage_row_of(
-                    slots[len(read) :], int(first_page[bs]) * block
+            table = block_tables.astype(np.int64)
+            read = table[seq_of, j // block] * block + (j % block)
+            stage = np.repeat(first_page[:bs] * block - g_cu[:bs], g_lens) + np.arange(
+                int(g_cu[bs]), dtype=np.int64
+            )
+            # Upload both slot lists together; derive the layout-specific metadata
+            # once per forward, rather than rebuilding it in every layer.
+            slots = upload_numpy(
+                np.concatenate([read, stage]).astype(np.int32), self.device
+            )
+            lut = getattr(self, "_fp4_scale_row_lut", None)
+            if lut is not None:
+                parts = decompose_slots_triton(slots, 0, block, lut)[:3]
+            else:
+                # Torch fallback (CPU / test builders); also the kernel's reference.
+                page, row = slots // block, slots % block
+                parts = (page, row, fp4_index_scale_rows(row, block))
+            names = ("page", "row", "scale_row")
+            if layout == MFMA:
+                # Publish full-plane byte offsets and int64 indices once per forward.
+                chunk = torch.arange(4, device=slots.device)
+                parts = (
+                    parts[0].long(),
+                    parts[1].long(),
+                    fp4_scale_byte(slots.long()[:, None], chunk),
                 )
-        for side, cut in (
-            ("read", slice(0, len(read))),
-            ("stage", slice(len(read), None)),
-        ):
-            for part, tensor in zip(names, parts):
-                setattr(attn_metadata, f"dcp_indexer_fp4_{side}_{part}", tensor[cut])
+                names = ("page", "row", "scale_at")
+                if self._fp4_stage_rows:
+                    attn_metadata.dcp_indexer_fp4_stage_row_of = fp4_stage.stage_row_of(
+                        slots[len(read) :], int(first_page[bs]) * block
+                    )
+            for side, cut in (
+                ("read", slice(0, len(read))),
+                ("stage", slice(len(read), None)),
+            ):
+                for part, tensor in zip(names, parts):
+                    setattr(
+                        attn_metadata, f"dcp_indexer_fp4_{side}_{part}", tensor[cut]
+                    )
+        if not tables:
+            return
         attn_metadata.dcp_indexer_fp4_stage_pages = int(first_page[bs])
 
         # The block tables' own width: the scorer specializes on this table's
@@ -3269,7 +3319,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if self.dcp_world_size > 1 and passes is not None:
                 gathers = self._dcp_pass_gathers(attn_metadata, bs, prefix, passes)
             elif self.dcp_world_size > 1:
-                self._build_dcp_indexer_prefill_meta(attn_metadata, bs, prefix)
+                if (
+                    LAZY_DCP_INDEX_GATHER
+                    and self._indexer_fp4
+                    and not (prefix or batch.is_dummy_run)
+                ):
+                    self._defer_dcp_indexer_prefill_meta(attn_metadata, bs)
+                else:
+                    self._build_dcp_indexer_prefill_meta(attn_metadata, bs, prefix)
             # This rank's index rows, and a row-parallel step's rows.
             split = RowSplit.of(
                 staged.index_rows.rows, self.dcp_rank, self.dcp_world_size

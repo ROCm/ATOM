@@ -356,6 +356,7 @@ most say once in the log why.
 | **ATOM_SPEC_STATUS_FIRST** | bool | 0 (false) | Deferred output with a drafter: a step's accepted and rejected counts are copied to the host ahead of its sampled ids. The next step's preparation waits for the counts, so the host starts it about one copy earlier. Same values. |
 | **ATOM_MONO_LM_HEAD_MAX_ROWS** | int | unset | The widest verify step (rows) that the shared mono LM head (`atom/mono/lm_head`) takes; wider ones take ATOM's picks on the head's GEMM. 0: every step does. Unset: the crossovers measured in `atom/mono/lm_head/serves.py`, no cap where none was measured. |
 | **ATOM_GDN_PREFILL_NO_WAIT** | bool | 0 (false) | Prefill with GDN/KDA linear attention: prepare the state metadata without reading anything back from the device, so that a forward is launched while the one before it still runs. The ReplaySSM cursors are parked by a scatter minimum instead of a masked index, checkpoint targets go up from pinned memory, and the KDA kernels get the sequence bounds from the host. Same results. |
+| **ATOM_DCP_LAZY_INDEX_GATHER** | bool | 0 (false) | DCP prefill with an FP4 index cache: the places a layer reads its shard from and lays the gathered keys at, an entry a context token, are built and uploaded when a layer first gathers, not in the preparation of every step. A model whose cached keys reach its layers another way never reads them. Same values. |
 
 ### MiniMax-M3
 

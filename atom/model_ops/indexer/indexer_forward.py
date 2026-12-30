@@ -718,6 +718,10 @@ def _index_cache(indexer, kv_cache, attn_metadata, is_prefill) -> IndexCache:
     scales = indexer.k_cache.kv_cache_scale
     layout = indexer._index_cache_layout
     if is_prefill and get_dcp_world_size() > 1:
+        build = getattr(attn_metadata, "dcp_indexer_gather_unbuilt", None)
+        if build is not None:  # `ATOM_DCP_LAZY_INDEX_GATHER`: the step's first gather
+            attn_metadata.dcp_indexer_gather_unbuilt = None
+            build(attn_metadata)
         if (
             layout == MFMA
             and getattr(attn_metadata, "dcp_indexer_fp4_stage_row_of", None) is not None

@@ -1074,6 +1074,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # DCP prefill over an FP4 index: build the per-key places the indexer's gather
+    # in the layer reads and writes by when a layer first gathers, not in every
+    # step's preparation, where a step whose keys travel another way waits for
+    # them. Same values. Off by default: built every step.
+    "ATOM_DCP_LAZY_INDEX_GATHER": lambda: _flag_env("ATOM_DCP_LAZY_INDEX_GATHER", "0"),
     # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
     # layer decodes off it (no dense MLA layer in the target, nor in a drafter
     # that decodes under the target's metadata). Off by default.
