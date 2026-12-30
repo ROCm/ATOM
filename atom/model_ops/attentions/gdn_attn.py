@@ -615,6 +615,20 @@ class GDNStateMixin(PoolRowsMixin):
             config.torch_dtype,
         )
 
+    def _record_dtype(self) -> torch.dtype:
+        """Storage dtype of ReplaySSM's k and u records. They hold the newest
+        tokens' share of the state until a flush, so at the model dtype every
+        update of an fp32 state is rounded to it once. A KDA model keeps them in
+        fp32 under `ATOM_REPLAYSSM_RECORD_DTYPE=fp32`."""
+        requested = envs.ATOM_REPLAYSSM_RECORD_DTYPE
+        if not requested or not self._is_kda():
+            return self.model_runner.config.torch_dtype
+        if requested not in ("bf16", "fp32"):
+            raise ValueError(
+                f"ATOM_REPLAYSSM_RECORD_DTYPE={requested!r} is not 'bf16' or 'fp32'."
+            )
+        return _GDN_SSM_DTYPES[requested]
+
     def _state_shape_for_runner(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         hf = self.model_runner.config.hf_config
         return self._state_shape(
@@ -667,7 +681,7 @@ class GDNStateMixin(PoolRowsMixin):
             head_k_dim=hf.linear_key_head_dim,
             head_v_dim=hf.linear_value_head_dim,
             ckpt_dtype=ckpt_dtype,
-            record_dtype=self.model_runner.config.torch_dtype,
+            record_dtype=self._record_dtype(),
             cache_len=cache_len,
             is_kda=self._is_kda(),
         )
@@ -683,7 +697,7 @@ class GDNStateMixin(PoolRowsMixin):
         shapes = self._replayssm_buffer_shapes()
         if shapes is None:
             return 0
-        rec_dtype = self.model_runner.config.torch_dtype
+        rec_dtype = self._record_dtype()
         sk, su, sg = shapes
         per_layer = (
             math.prod(sk) * rec_dtype.itemsize
@@ -884,7 +898,15 @@ class GDNStateMixin(PoolRowsMixin):
             tensors["replayssm_flush_arrivals"] = torch.zeros(
                 (n, num_slots, sk[0]), dtype=torch.int32, device="cuda"
             )
-            rec_dtype = self.model_runner.config.torch_dtype
+            rec_dtype = self._record_dtype()
+            logger.info(
+                "ReplaySSM records: k and u in %s, log-decays in torch.float32, "
+                "beside a state pool in %s; %d slots with %d B of records each.",
+                rec_dtype,
+                dt_v,
+                num_slots,
+                self._replayssm_bytes_per_slot(),
+            )
             tensors["replayssm_buf_k"] = torch.zeros(
                 (n, num_slots) + sk, dtype=rec_dtype, device="cuda"
             )
