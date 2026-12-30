@@ -754,6 +754,9 @@ def test_a_consumers_request_says_which_regions_it_holds_part_of(monkeypatch, sl
     region = KVTransferRegion(base_addr=4096, total_bytes=1024, unit_bytes=128)
     split = replace(region, base_addr=1 << 20, unit_split=(4, 3))
     conn.transfer_engine.batch_register_memory.return_value = 0
+    # Registration starts the notification listener, which never stops: over
+    # this mocked socket it would spin, logging errors into later tests.
+    conn._notification_listener = conn._await_listener = lambda: None
     try:
         conn.register_kv_caches(
             {}, KVTransferTensors(pages=[PageRegion(region), PageRegion(split)]), 8
