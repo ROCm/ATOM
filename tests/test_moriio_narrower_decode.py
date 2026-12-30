@@ -100,12 +100,13 @@ class Pair:
         conn.register_kv_caches({"layer": layer})
         peer = conn._engine_name_with_dp(f"{P_HOST}:{P_PORT}", 0)
         conn._remote_agents[peer] = {"agent"}
+        conn.remote_moriio_metadata[peer] = conn.started_meta
         conn._get_or_build_sessions = lambda _: ([({(0, 0): None}, {})], None)
         conn._write_target_ready = lambda request: True
         if rank < len(self.transfers):
             wrapper.read_remote_data.return_value = self.transfers[rank]
             conn._write_blocks = lambda *_: [self.transfers[rank]]
-        real = object.__new__(moriio_engine.MoRIIOWrapper)
+        real = moriio_engine.MoRIIOWrapper()
         real._dealer = lambda host, port: (
             f"{host}:{port}",
             SimpleNamespace(send_multipart=lambda m: self.wire.append((int(port), m))),
