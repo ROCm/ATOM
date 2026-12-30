@@ -177,6 +177,13 @@ class StateOffloadIndex:
         """Whether a tier load of `h` is offered and not yet settled."""
         return h in self.pending_loads.values()
 
+    def is_touch_out(self, h: int) -> bool:
+        """Whether a touch of `h` was sent and its verdict has not come back:
+        the comparison `apply_touch_verdict` makes (a verdict that found it,
+        or a store since, marks `h` verified after the send)."""
+        sent = self._touch_sent_at.get(h)
+        return sent is not None and sent >= self._verified_at.get(h, -inf)
+
     def demote(self, h: int) -> bool:
         """Have the cap trim `h` before every image not demoted, after those
         demoted earlier; False if it is not indexed."""

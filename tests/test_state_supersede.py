@@ -179,7 +179,7 @@ class TestWhatIsDemoted:
         assert _codec_order(codec) == _order(ix)
 
     @pytest.mark.parametrize("sent", [True, False])
-    def test_the_cap_takes_the_demoted_image_first(self, sent):
+    def test_the_cap_takes_a_demoted_image_first_once_it_went_out(self, sent):
         # Once the demote went out; until then the codec, not yet told, trims
         # the LRU image, and so does the index.
         ix = _index(cap=4)
@@ -470,6 +470,7 @@ class TestFanOut:
                         self._superseded(index, x)
                         and self._demotable(index, x)
                         and not index.is_loading(x)
+                        and not index.is_touch_out(x)
                     ):
                         self._queue_demote(x)
 
@@ -545,30 +546,79 @@ class TestUsedAgain:
         assert _order(ix)[-1] == 11
 
     @pytest.mark.parametrize("verdict_first", [True, False])
-    def test_a_touch_crossing_a_demote_keeps_the_orders_equal(self, verdict_first):
+    def test_no_demote_crosses_a_touch_that_is_out(self, verdict_first):
         # 9, then 11 -> 22. A waiting request's touch of 11 goes out; the next
-        # turn stores 33 and demotes 11; then the touch's verdict comes back,
-        # before or after the next metadata.
+        # turn stores 33, which would demote 11, but the touch is out; then the
+        # touch's verdict comes back, before or after the next metadata.
         ix = _index(verified_for_s=1.0)
         ix.note_stored(9)
         _turns(ix, 11, 22)
         codec = _Codec([9, 11, 22])
         ix.want_touch(11)
         assert ix.take_touches() == [11]
+        assert ix.is_touch_out(11) and not ix.is_touch_out(22)
         codec._eviction.use(11)  # the worker applies the touch as it goes out
         ix.on_restore(22)
         ix.note_stored(33)
         codec._eviction.add(33)
+        _release(ix, "r33", 22, 33)
+        assert ix.retention.superseded_demoted == 0
+        reorders = []
+        if verdict_first:
+            ix.apply_touch_verdict(11, True)
+            reorders.append(ix.retention.take_reorders(ix))
+        else:
+            reorders.append(ix.retention.take_reorders(ix))
+            ix.apply_touch_verdict(11, True)
+            reorders.append(ix.retention.take_reorders(ix))
+        assert not ix.is_touch_out(11)
+        assert all(r == ([], []) for r in reorders) and not ix.retention._demoted
+        # 11 is warm on both sides, past 9 and 22. Whether it sits before or
+        # after 33 is main's touch timing (applied at the send on the codec
+        # and at the verdict on the index), with no demote in between.
+        assert _codec_order(codec)[:2] == _order(ix)[:2] == [9, 22]
+        assert set(_codec_order(codec)) == ix.hashes
+
+    @pytest.mark.parametrize("verdict_first", [True, False])
+    def test_a_full_tier_keeps_the_same_images_while_a_touch_is_out(
+        self, verdict_first
+    ):
+        # 9, then 11 -> 22 -> 33 fill the tier (33's store was put before the
+        # touch and reported after it). 11's touch goes out; 33's report would
+        # demote 11, but the touch is out. The next step puts 44, the codec
+        # trimming at its put; the verdict comes back before or after the
+        # next metadata. A demote of 11 that went out before the verdict
+        # would have the codec trim 11 at 44 and the index 9.
+        ix = _index(cap=4, verified_for_s=1.0)
+        ix.note_stored(9)
+        _turns(ix, 11, 22)
+        codec = _Codec([9, 11, 22], cap=4)
+        codec.put(33, ())
+        ix.want_touch(11)
+        assert ix.take_touches() == [11]
+        codec._eviction.use(11)  # the worker applies the touch as it goes out
+        ix.on_restore(22)
+        ix.note_stored(33)
         _release(ix, "r33", 22, 33)
         if verdict_first:
             ix.apply_touch_verdict(11, True)
             codec.apply(ix.retention.take_reorders(ix))
         else:
             codec.apply(ix.retention.take_reorders(ix))
+        codec.put(44, ())
+        if not verdict_first:
             ix.apply_touch_verdict(11, True)
+        ix.note_stored(44)
+        codec.apply(ix.retention.take_reorders(ix))
+        assert ix.hashes == set(_codec_order(codec)) == {11, 22, 33, 44}
+        assert _codec_order(codec) == _order(ix)
+        for h in (55, 66):  # and they stay equal
+            codec.put(h, ())
+            ix.note_stored(h)
             codec.apply(ix.retention.take_reorders(ix))
-        assert _codec_order(codec) == _order(ix) == [9, 22, 33, 11]
-        assert not ix.retention._demoted
+            assert _codec_order(codec) == _order(ix)
+        assert ix.hashes == {11, 44, 55, 66}
+        assert ix.retention.superseded_demoted == 0
 
     def test_a_store_reported_before_the_rewarm_goes_out_sits_before_it(self):
         # 11 demoted and sent; a failed touch forgets 33, which rewarms 11;
