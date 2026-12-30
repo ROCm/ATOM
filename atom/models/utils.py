@@ -307,22 +307,6 @@ def validate_aux_hidden_state_count(
         )
 
 
-def materialize_aux_hidden_state(
-    mlp_output: torch.Tensor,
-    residual: torch.Tensor,
-    reduce_results: bool = False,
-) -> torch.Tensor:
-    """A layer's completed post-FFN residual stream from its ``(mlp_output,
-    residual)``. ``reduce_results`` where the MLP left a TP-partial output
-    (built with ``reduce_results=False``) for the next layer's fused
-    all-reduce + norm to reduce: the TP all-reduce completes it here."""
-    if reduce_results:
-        from aiter.dist.communication_op import tensor_model_parallel_all_reduce
-
-        mlp_output = tensor_model_parallel_all_reduce(mlp_output)
-    return residual + mlp_output
-
-
 def ckpt_has_tensor_suffix(model_path: str, suffix: str) -> bool:
     """Return True if the checkpoint at ``model_path`` contains a tensor whose
     key ends with ``suffix``.

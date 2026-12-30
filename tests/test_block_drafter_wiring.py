@@ -184,14 +184,13 @@ def test_dflash2_proposer_names_the_profile_admission_resolved(monkeypatch):
     with atom_under_stubs() as load:
         proposer_module = load("atom.spec_decode.dspark_proposer")
         contract = load("atom.spec_decode.dflash2_contract")
-        utils = load("atom.utils")
     (profile,) = (p for p in contract.DFLASH2_PROFILES if p.profile_id == "qwen38")
 
     def resolve_again(*_args):
         raise AssertionError("the DFlash2 profile is resolved once, at admission")
 
     monkeypatch.setattr(contract, "resolve_dflash2_profile", resolve_again)
-    monkeypatch.setattr(utils, "resolve_obj_by_qualname", lambda name: name)
+    monkeypatch.setattr(proposer_module, "resolve_obj_by_qualname", lambda name: name)
     proposer_type = proposer_module.DFlash2Proposer
     proposer = proposer_type.__new__(proposer_type)
     proposer.speculative_config = SimpleNamespace(dflash2_profile=profile)

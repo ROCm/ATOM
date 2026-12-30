@@ -183,11 +183,8 @@ class RejectionSampler(nn.Module):
         allocate its scratch before the KV cache is sized, so the budget and
         the profiling run see it and no verify allocates, and compile every
         build a verify of ``logits_dtype`` at the store's ``num_q_candidates``
-        can launch: its q rows' width, which keys the chain's builds, read
-        from the draft's q store, the one place that sizes it (DSpark's
-        `num_q_candidates_for`, DFlash2's selector top-k).
-        `warmup_ratio_verify` builds each filter variant and vocab shard
-        count, the statistics at every share. The draft's ``spec`` fixes the
+        can launch (`warmup_ratio_verify`: each filter variant and vocab shard
+        count, the statistics at every share). The draft's ``spec`` fixes the
         rule and conditional acceptance rates for warmup and serving. No warmup
         or capture forward verifies, so without this the first sampled verify
         would compile.

@@ -79,29 +79,11 @@ def _draft_rows_per_seq(drafter) -> int:
 
 
 def lossless_unsupported_reason(drafter) -> str | None:
-    """Why this engine cannot arm the DSpark draft it was asked for, or None:
-    the engine's (`engine_lossless_unsupported_reason`), then the draft
-    model's sampled op (`lossless_draft_unsupported`: the Markov head's by
-    default).
+    """Why this engine cannot arm the feature it was asked for, or None.
 
     The text completes "ATOM_SPEC_LOSSLESS_SAMPLING ..."; the caller warns
     with it and keeps the greedy pair.
     """
-    reason = engine_lossless_unsupported_reason(drafter)
-    if reason is not None:
-        return reason
-    unsupported = drafter.model.lossless_draft_unsupported(drafter.device)
-    if unsupported is not None:
-        # Checked once here so the sampled op never has to fail mid-serve.
-        return f"cannot run the fused sampled draft ({unsupported})."
-    return None
-
-
-def engine_lossless_unsupported_reason(drafter) -> str | None:
-    """Why this engine cannot arm a sampled draft of any flavor, or None: the
-    draft width, the verify's ops, logits dtype and GPU, and the engine's
-    role and parallelism. The text completes "ATOM_SPEC_LOSSLESS_SAMPLING
-    ..." as `lossless_unsupported_reason`'s does."""
     config = drafter.config
     if _proposed_draft_tokens(drafter) != drafter.mtp_k:
         # The store holds one q row per proposed token but the verify walks
@@ -129,6 +111,10 @@ def engine_lossless_unsupported_reason(drafter) -> str | None:
             f"has kernels for {', '.join(IMPLEMENTED_ARCHS)} only; this GPU is "
             f"{arch}."
         )
+    unsupported = drafter.model.lossless_draft_unsupported(drafter.device)
+    if unsupported is not None:
+        # Checked once here so the sampled op never has to fail mid-serve.
+        return f"cannot run the fused sampled draft ({unsupported})."
     if _verifies_nothing(config):
         # A P/D producer drafts only for handoff and never verifies; the
         # consumer has no q for a handed-off request.
@@ -240,7 +226,7 @@ class DSparkLossless:
                 type(drafter.model).__name__,
             )
             return None
-        reason = cls.unsupported_reason(drafter)
+        reason = lossless_unsupported_reason(drafter)
         if reason is not None:
             _refuse_greedy_fallback(drafter, reason)
             logger.warning(
@@ -320,12 +306,6 @@ class DSparkLossless:
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
         )
-
-    @staticmethod
-    def unsupported_reason(drafter) -> str | None:
-        """Why ``drafter``'s engine cannot arm this flavor's sampled draft, or
-        None (`lossless_unsupported_reason`)."""
-        return lossless_unsupported_reason(drafter)
 
     @staticmethod
     def _q_store(drafter, num_q_slots: int) -> SparseQStore:

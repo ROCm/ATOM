@@ -1937,7 +1937,9 @@ class SpeculativeConfig:
         # Muse-Spark-Open DFlash2 draft (a standalone DSpark draft), under
         # --method dflash the native DFlash2 drafter. Decided here once; the
         # rest of ATOM reads the registered profile (`spec_uses_dflash2`,
-        # `is_muse_dflash2_draft`).
+        # `is_muse_dflash2_draft`), except the vLLM plugin, which applies the
+        # same predicate to vLLM's own draft config
+        # (`plugin/vllm/dflash2_target.py`).
         is_dflash2 = is_native_dflash2_draft(self.method, root_architectures)
         self.hf_config_override(
             self.draft_model_hf_config, self.model, is_dflash2=is_dflash2
@@ -1947,7 +1949,7 @@ class SpeculativeConfig:
             # only the native drafter is bound to DFlash2DraftModel.
             raise ValueError(
                 "--method dflash requires draft architecture "
-                f"{DFLASH2_ARCHITECTURE}, got {architectures}."
+                f"{DFLASH2_ARCHITECTURE}, got {tuple(root_architectures or ())}."
             )
         if is_dflash2:
             self.block_drafter_profile = DFLASH2_BLOCK_DRAFTER

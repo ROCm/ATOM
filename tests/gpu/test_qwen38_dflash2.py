@@ -15,6 +15,7 @@ import types
 import pytest
 import torch
 from dflash2_reference import dflash2_philox_counters, sample_and_publish
+from dflash2_reference import select_candidate_path as reference_select_candidate_path
 from torch import nn
 
 from gpu.dflash2_draw import dflash2_philox_select
@@ -474,13 +475,9 @@ def test_gpu_fused_path_matches_per_step_walk(batch, top_k):
     torch.testing.assert_close(store.probs, twin_store.probs, rtol=2e-6, atol=1e-7)
 
     greedy = mod.select_candidate_path(candidate_ids, edges)
-    previous = torch.zeros(batch, dtype=torch.long, device="cuda")
-    rows = torch.arange(batch, device="cuda")
-    for step in range(length):
-        chosen = edges[rows, step, previous].argmax(dim=-1)
-        assert torch.equal(greedy.candidate_slots[:, step], chosen)
-        assert torch.equal(greedy.token_ids[:, step], candidate_ids[rows, step, chosen])
-        previous = chosen
+    reference = reference_select_candidate_path(candidate_ids, edges, selector=mod)
+    assert torch.equal(greedy.candidate_slots, reference.candidate_slots)
+    assert torch.equal(greedy.token_ids, reference.token_ids)
 
 
 def test_gpu_dflash2_ratio_matches_dense_sequential_reference_for_mixed_rows():

@@ -109,7 +109,6 @@ from atom.models.utils import (
     is_neox_rope_style,
     make_empty_intermediate_tensors_factory,
     make_layers,
-    materialize_aux_hidden_state,
     maybe_prefix,
     validate_aux_hidden_state_count,
     validate_aux_hidden_state_layers,
@@ -2696,9 +2695,9 @@ class DeepseekV2DecoderLayer(nn.Module):
         reduction before adding the carried residual.
         """
         mlp_output, residual = output
-        return materialize_aux_hidden_state(
-            mlp_output, residual, reduce_results=self.fuse_ar_input_norm
-        )
+        if self.fuse_ar_input_norm:
+            mlp_output = tensor_model_parallel_all_reduce(mlp_output)
+        return residual + mlp_output
 
 
 def use_replicated_vocab_embed(config: PretrainedConfig) -> bool:

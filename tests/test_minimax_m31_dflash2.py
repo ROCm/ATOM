@@ -547,6 +547,12 @@ def test_lossless_arms_a_generic_minimax_draft(monkeypatch):
         supports_lossless_draft = True
         candidate_selector = SimpleNamespace(top_k=32)
 
+        def lossless_num_q_candidates(self):
+            return 32
+
+        def lossless_draft_unsupported(self, device):
+            return None
+
         def bind_dflash2_sampling(self, binding):
             self.binding = binding
 
@@ -565,6 +571,12 @@ def test_lossless_arms_with_a_selector_submodule(monkeypatch):
         def __init__(self):
             super().__init__()
             self.candidate_selector = Selector()
+
+        def lossless_num_q_candidates(self):
+            return 32
+
+        def lossless_draft_unsupported(self, device):
+            return None
 
         def bind_dflash2_sampling(self, binding):
             self.binding = binding

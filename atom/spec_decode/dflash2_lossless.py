@@ -12,11 +12,7 @@ import torch
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.model_ops.spec_sampling.verify.ratio_verify import RatioVerifySpec
 from atom.models.dflash2.selector import DFlash2SamplingBinding
-from atom.spec_decode.dspark_lossless import (
-    DSparkLossless,
-    _sampling_buffer,
-    engine_lossless_unsupported_reason,
-)
+from atom.spec_decode.dspark_lossless import DSparkLossless, _sampling_buffer
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -27,10 +23,9 @@ class DFlash2Lossless(DSparkLossless):
 
     @classmethod
     def arm(cls, drafter):
-        """`DSparkLossless.arm` over the engine's checks alone
-        (`engine_lossless_unsupported_reason`): where the engine cannot run
-        the sampled draft, a warning and the greedy pair, which DFlash2's
-        draft runs unbound (`DFlash2Model.head_and_sample`). Refuses to start
+        """`DSparkLossless.arm`: where the engine cannot run the sampled
+        draft, a warning and the greedy pair, which DFlash2's draft runs
+        unbound (`DFlash2Model.head_and_sample`). Refuses to start
         under forced acceptance, which admits DFlash2's requests greedy
         (`SpeculativeConfig.synthetic_forces_greedy`), and with relaxed MTP."""
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
@@ -43,21 +38,13 @@ class DFlash2Lossless(DSparkLossless):
         return super().arm(drafter)
 
     @staticmethod
-    def unsupported_reason(drafter) -> str | None:
-        # No Markov head: the selector samples on any engine that verifies.
-        return engine_lossless_unsupported_reason(drafter)
-
-    @staticmethod
     def _q_store(drafter, num_q_slots: int) -> SparseQStore:
-        """The selector's q store: its top-k candidates a row. The tail of
-        `max_num_seqs` blocks is a fixed graph sink: rows with q_row_base=-1
-        still execute the publication stores but can never overwrite
-        request-owned q."""
-        num_q_blocks = num_q_slots + drafter.config.max_num_seqs
-        return SparseQStore.allocate(
-            num_q_blocks * drafter.draft_tokens_per_seq,
-            int(drafter.model.candidate_selector.top_k),
-            drafter.device,
+        """The selector's q store, over the base's blocks of `mtp_k` rows. The
+        tail of `max_num_seqs` blocks is a fixed graph sink: rows with
+        q_row_base=-1 still execute the publication stores but can never
+        overwrite request-owned q."""
+        return DSparkLossless._q_store(
+            drafter, num_q_slots + drafter.config.max_num_seqs
         )
 
     def __init__(self, drafter):

@@ -54,7 +54,6 @@ class _LosslessDraft:
     supports_lossless_draft = True
     lossless_block_verify = False
     lossless_unpins_greedy_admission = False
-    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
 
     def __init__(self):

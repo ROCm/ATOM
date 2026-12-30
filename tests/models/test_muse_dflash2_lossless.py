@@ -236,7 +236,8 @@ def test_dspark_lossless_arm_still_checks_proposed_width_for_anchor_blocks(
     m, monkeypatch
 ):
     """An anchor block whose proposed count is not mtp_k is refused; the 8-row
-    block width with draft_block_has_anchor=True and mtp_k=7 is accepted."""
+    block width with its profile's draft_block_has_anchor=True and mtp_k=7 is accepted.
+    """
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(m.lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(m.lossless, "get_gfx_runtime", lambda: "gfx950")

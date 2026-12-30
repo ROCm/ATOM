@@ -2142,10 +2142,9 @@ class ModelRunner:
                 self.device,
                 spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
-                # The draft q store's own width, the one place that sizes it
-                # (DSpark's `num_q_candidates_for`, DFlash2's selector top-k, a
-                # narrower candidate set such as Muse Spark DFlash2's 16): the
-                # scratch's and the warmup's builds are keyed by it.
+                # The draft q store's own width: a narrower candidate set
+                # (Muse Spark DFlash2's 16) is the scratch's and the warmup's
+                # build too.
                 num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:

@@ -9,7 +9,7 @@ import pytest
 import torch
 from aiter_stub import atom_under_stubs
 
-from tests.dflash2_reference import install_cpu_references
+from tests.dflash2_reference import install_cpu_references, selector_model
 
 
 def _state(*, max_num_seqs=3, top_k=16, metadata_buffers=None):
@@ -19,7 +19,7 @@ def _state(*, max_num_seqs=3, top_k=16, metadata_buffers=None):
         config=SimpleNamespace(max_num_seqs=max_num_seqs),
         draft_tokens_per_seq=7,
         mtp_k=7,
-        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
+        model=selector_model(top_k),
         device=torch.device("cpu"),
         metadata_buffers={} if metadata_buffers is None else metadata_buffers,
     )
@@ -154,10 +154,10 @@ def _arm(monkeypatch, *, torch_dtype=torch.bfloat16, arch="gfx950"):
         ),
         draft_tokens_per_seq=7,
         mtp_k=7,
-        model=SimpleNamespace(
+        model=selector_model(
+            16,
             supports_lossless_draft=True,
             lossless_unpins_greedy_admission=False,
-            candidate_selector=SimpleNamespace(top_k=16),
         ),
         device=torch.device("cpu"),
         metadata_buffers={},
@@ -185,7 +185,7 @@ def test_what_the_verify_does_not_take_keeps_the_greedy_pair(
     monkeypatch, caplog, case, match
 ):
     """Logits the ratio verify cannot read, or a GPU its kernels do not run
-    on, refuse DFlash2 as they do DSpark (`engine_lossless_unsupported_reason`):
+    on, refuse DFlash2 as they do DSpark (`lossless_unsupported_reason`):
     a warning, and the greedy pair kept."""
     with caplog.at_level("WARNING"):
         _, state = _arm(monkeypatch, **case)
@@ -238,7 +238,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
         config=SimpleNamespace(max_num_seqs=4),
         draft_tokens_per_seq=7,
         mtp_k=7,
-        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=16)),
+        model=selector_model(16),
         device=torch.device("cpu"),
         metadata_buffers={},
     )

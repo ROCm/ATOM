@@ -376,6 +376,16 @@ class DFlash2Model(DSparkDraftModel):
             self.lm_head, hidden_states, self.candidate_selector.top_k
         )
 
+    def lossless_num_q_candidates(self) -> int:
+        """Each q row stores the selector's top_k candidates, not the vocab's
+        top-n a Markov head's would."""
+        return int(self.candidate_selector.top_k)
+
+    def lossless_draft_unsupported(self, device) -> str | None:
+        """None: the selector samples wherever the engine verifies, and has no
+        Markov head for the base's check to read."""
+        return None
+
     def bind_dflash2_sampling(self, binding: DFlash2SamplingBinding) -> None:
         """Bind runtime-owned sampled-selector state before graph capture."""
         if not isinstance(binding, DFlash2SamplingBinding):

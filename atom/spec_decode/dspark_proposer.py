@@ -21,7 +21,7 @@ from atom.spec_decode.drafter import (
 )
 from atom.spec_decode.dspark_lossless import DSparkLossless, _sampling_buffer
 from atom.spec_decode.dspark_verify import VerifyScheduler
-from atom.utils import envs
+from atom.utils import envs, resolve_obj_by_qualname
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import get_forward_context, set_forward_context
@@ -82,8 +82,6 @@ def flat_token_positions(positions: torch.Tensor) -> torch.Tensor:
     by plain position, and for text every plane carries it, so the first plane
     is the token position.
     """
-    if positions.dim() == 1:
-        return positions
     if positions.dim() == 2 and positions.shape[0] == 3:
         return positions[0]
     return positions.reshape(-1)
@@ -1836,8 +1834,6 @@ class DFlash2Proposer(DSparkProposer):
     def _draft_model_class(self) -> type[nn.Module]:
         """The model class of the profile `Config` admission resolved
         (`SpeculativeConfig.dflash2_profile`)."""
-        from atom.utils import resolve_obj_by_qualname
-
         return resolve_obj_by_qualname(
             self.speculative_config.dflash2_profile.model_class
         )
