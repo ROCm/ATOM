@@ -1869,8 +1869,11 @@ class Scheduler:
         goes on as if the request ran no load. `is_budget_stopped`: it stopped
         where the budget left cannot take the next request. `first_only`
         stops after the first prefill admitted. `parks_tier_loads`: a request
-        that will load from the offload tier (`BlockManager.expects_tier_load`)
-        parks for that, like a receive, instead of counting as a local prefill."""
+        whose tier hit, as the connector's match last recorded it, is past its
+        HBM hit parks for that load, like a receive, instead of counting as a
+        local prefill. That is an estimate: before its match a request counts as
+        a local prefill, and the tier's rules for a load (its minimum, its
+        chunks, one of a state image or a replay's KV alone) are not asked."""
         counts = self._dynamic_chunking_counts.copy()
         bm = self.block_manager
         try:
@@ -1956,7 +1959,7 @@ class Scheduler:
                     if decision.needs_remote_load or (
                         parks_tier_loads
                         and not decision.is_offload_resume
-                        and bm.expects_tier_load(seq, decision.resume)
+                        and seq.offload_joint.kv_prefix_tokens > decision.resume
                     ):
                         admission.num_parked_remote_kv += 1
                         continue

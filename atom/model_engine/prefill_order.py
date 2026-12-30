@@ -450,7 +450,8 @@ class ShortestFirstAdmission(ArrivalOrder):
         behind it until its last chunk: the whole prefill of the requests Phase
         2 would admit, in order, while it fits the reserve. Which those are is
         the admission walk's answer (`Scheduler._admission_walk`), so nobody is
-        counted that Phase 2 parks, passes over or does not reach. A request
+        counted that Phase 2 parks, passes over or does not reach, but for tier
+        loads, which the walk estimates (its `parks_tier_loads`). A request
         that would not finish in the reserve, or that the long-prefill cap
         would cut (a tier resume is never cut), ends the count, as it would
         only become one more partial. 0 when off, or when the partials would be

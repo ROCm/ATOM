@@ -1138,13 +1138,6 @@ class BlockManager:
         raw = tokens[start * hbs : end * hbs].tobytes()
         return hashes, [raw[o : o + step] for o in range(0, len(hashes) * step, step)]
 
-    def expects_tier_load(self, seq: Sequence, resume: int) -> bool:
-        """Whether `seq`, probed and resuming at `resume` in HBM, parks for a load
-        from the offload tier: its lookup found enough past that
-        (OFFLOAD_MIN_LOAD_TOKENS), or its bounded replay loads its KV first."""
-        found = int(seq.offload_joint.kv_prefix_tokens or 0) - resume
-        return seq.replay_kv_load or found >= max(1, self._min_load_tokens)
-
     def _replay_hit(self, seq: Sequence, compressed_hit: int, hit: int) -> int:
         """`hit` widened to `compressed_hit` when replaying is cheaper.
 
