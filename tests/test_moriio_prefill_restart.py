@@ -2,11 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""A MoRIIO prefill that restarts under a living decode.
+"""A MoRIIO prefill that restarts under a living decode, or a decode under a living
+prefill.
 
 Requests that wait on the decode still name the prefill they were answered by. Its
 request ids and its blocks start over with the restart, so theirs belong to other
-requests now.
+requests now. A decode's request ids and memory start over with it in the same way.
 
 The real schedulers and connectors, on the AITER stand-ins.
 """
@@ -113,8 +114,9 @@ def hear(conn, messages) -> list:
     return [list(call.args[0][1:]) for call in sends]
 
 
-def shake_hands(conn, other):
-    """``conn``'s handshake with ``other``, which registers one layer."""
+def shake_hands(conn, other, peer=PEER):
+    """``conn``'s handshake with ``other``, which registers one layer and which it
+    knows as ``peer``."""
     layer = SimpleNamespace(
         per_request_state=False, k_cache=torch.zeros(4, 8), v_cache=torch.zeros(4, 8)
     )
@@ -124,7 +126,7 @@ def shake_hands(conn, other):
         other, [[MoRIIOConstants.GET_META_MSG]]
     )
     with mock.patch.object(moriio_connector, "_zmq_ctx", return_value=socket):
-        return conn._execute_handshake(P_HOST, P_PORT, 1, PEER)
+        return type(conn)._execute_handshake(conn, P_HOST, P_PORT, 1, peer)
 
 
 def shaken(conn, other):
@@ -226,12 +228,174 @@ def test_a_report_counts_only_for_the_decode_that_asked(worker, cls, report_by):
     assert done == (set() if report_by == "restarted" else {"d1"})
 
 
-def test_a_new_handshake_leaves_no_session_with_the_one_before(d_rank, worker):
-    """Also when nothing dropped the last one."""
-    d_rank._built_sessions[PEER] = [("to the old prefill", None)]
-    shake_hands(d_rank, worker("kv_producer"))
-    assert PEER not in d_rank._built_sessions
-    assert len(d_rank._retired_sessions) == 1  # a read may still run over it
+class Decodes:
+    """Two decodes that run one after the other, and the prefill rank that pushes to
+    them and shakes hands with the one that is ``running``."""
+
+    def __init__(self, worker, cls=MoRIIOConnector):
+        self.p_rank = worker("kv_producer", cls)
+        self.ranks = {name: worker("kv_consumer") for name in ("first", "second")}
+        for name, rank in self.ranks.items():
+            rank._server_id = name
+        self.running, self.handshakes = "first", []
+        self.p_rank._execute_handshake = self.handshake
+        self.p_rank._handshake_executor = SimpleNamespace(submit=self.submit)
+        self.p_rank._write_blocks = mock.MagicMock(return_value=[])
+
+    def handshake(self, _host, _port, _tp_size, peer, _dp_rank):
+        self.handshakes.append(self.running)
+        return shake_hands(self.p_rank, self.ranks[self.running], peer)
+
+    @staticmethod
+    def submit(fn, *args):
+        future = Future()
+        try:
+            future.set_result(fn(*args))
+        except ValueError as exc:
+            future.set_exception(exc)
+        return future
+
+    def of_older_version(self, name):
+        """``name`` does not say who it is, in its handshake or its requests."""
+        self.ranks[name]._server_id = ""
+
+    def ask(self, name):
+        rank = self.ranks[name]
+        rank._request_write("d1", receive_of(prefilled(prefill_scheduler())))
+        kind, request = rank.sent.pop()
+        if not rank._server_id:
+            fields = msgpack.loads(request)
+            del fields["decode_server_id"]
+            request = msgpack.dumps(fields)
+        hear(self.p_rank, [[kind, request]])
+
+    def pushed_for(self, name):
+        """Whether what ``name`` asks for is pushed."""
+        rank = self.ranks[name]
+        self.ask(name)
+        pushes = self.p_rank._write_blocks.call_count
+        self.p_rank.get_finished()
+        report = msgpack.loads(self.p_rank.sent.pop()[1])
+        assert report["ok"] == (self.p_rank._write_blocks.call_count > pushes)
+        # So that a decode that runs after this one can tell.
+        assert (report["decode_server_id"] or "") == rank._server_id
+        return report["ok"]
+
+
+def test_a_push_goes_to_the_decode_that_asked_and_no_other(worker):
+    """A decode restarts while nothing is on its way to it, so no push fails and
+    tells the prefill."""
+    pd = Decodes(worker)
+    assert pd.pushed_for("first")
+    pd.running = "second"
+    assert pd.pushed_for("second")
+    # What the first one asked for goes to nobody, and the handshake stays.
+    assert not pd.pushed_for("first")
+    assert pd.pushed_for("second")
+    assert pd.handshakes == ["first", "second"]
+
+
+@pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])
+def test_a_new_handshake_leaves_no_session_with_the_one_before(worker, cls):
+    """Also when nothing used the last one, so that nothing dropped it: the fabric
+    connector builds its session as part of the handshake."""
+    p_rank = worker("kv_producer", cls)
+    fabric = cls is MoRIIOFabricConnector
+    sessions = p_rank._page_sessions if fabric else p_rank._built_sessions
+    sessions[PEER] = ("to the first decode", [], [])
+    p_rank._get_or_build_page_session = mock.MagicMock()
+    shake_hands(p_rank, worker("kv_consumer"))
+    assert PEER not in sessions
+    assert len(p_rank._retired_sessions) == 1  # a push may still run over it
+
+
+@pytest.mark.parametrize("ended", ["shaken", "failed", "incompatible"])
+def test_a_handshake_begun_for_a_decode_that_is_gone_is_made_again(worker, ended):
+    """Its pushes expired while the handshake ran, so nothing used the outcome."""
+    fabric = ended == "incompatible"
+    pd = Decodes(worker, MoRIIOFabricConnector if fabric else MoRIIOConnector)
+    page_session = pd.p_rank._get_or_build_page_session = mock.MagicMock()
+    begun = Future()
+    pd.p_rank._handshake_executor = SimpleNamespace(submit=lambda *_: begun)
+    pd.ranks["first"]._write_timeout_s = -1.0
+    pd.ask("first")
+    peer = pd.p_rank._write_engine_id(pd.p_rank._write_requests.queue[0])
+    assert pd.p_rank._write_target_ready(pd.p_rank._write_requests.queue[0]) is None
+    pd.p_rank.get_finished()
+    assert not msgpack.loads(pd.p_rank.sent.pop()[1])["ok"]
+    if ended == "shaken":
+        begun.set_result(pd.handshake(None, None, None, peer, 0))
+    elif ended == "failed":
+        begun.set_exception(TimeoutError("no reply"))
+    else:
+        page_session.side_effect = ValueError("no PAGE layout")
+        failed = pd.submit(pd.handshake, None, None, None, peer, 0)
+        begun.set_exception(failed.exception())
+        page_session.side_effect = None
+    pd.p_rank._handshake_executor = SimpleNamespace(submit=pd.submit)
+    pd.running = "second"
+    assert pd.pushed_for("second") and pd.pushed_for("second")
+
+
+def test_a_decode_is_not_refused_for_an_incompatible_one_before_it(worker):
+    pd = Decodes(worker, MoRIIOFabricConnector)
+    page_session = pd.p_rank._get_or_build_page_session = mock.MagicMock()
+    page_session.side_effect = ValueError("no PAGE layout")
+    assert not pd.pushed_for("first") and not pd.pushed_for("first")
+    assert pd.handshakes == ["first"]
+    page_session.side_effect = None
+    pd.running = "second"
+    assert pd.pushed_for("second") and pd.pushed_for("second")
+    assert pd.handshakes == ["first", "second"]
+
+
+def test_a_handshake_that_ends_as_the_next_decode_asks_is_not_its_own(worker):
+    pd = Decodes(worker)
+    # Ends, for the decode that is gone, right after the rank asked whether it did.
+    ends = mock.MagicMock(**{"done.side_effect": [False, True]})
+    ends.result.side_effect = TimeoutError("no reply")
+    pd.ask("second")
+    (request,) = pd.p_rank._write_requests.queue
+    peer = pd.p_rank._write_engine_id(request)
+    pd.p_rank._write_handshakes[peer] = ("first", ends)
+    pd.running = "second"
+    assert pd.p_rank._write_target_ready(request) is None
+    assert pd.p_rank._write_target_ready(request)
+
+
+def test_a_first_handshake_that_finds_another_decode_refuses_the_push(worker):
+    pd = Decodes(worker)
+    pd.running = "second"
+    assert not pd.pushed_for("first")
+    assert pd.handshakes == ["second"]
+
+
+@pytest.mark.parametrize("older", ["first", "second"])
+def test_a_decode_that_changes_its_version_gets_its_pushes(worker, older):
+    pd = Decodes(worker)
+    pd.of_older_version(older)
+    assert pd.pushed_for("first") and pd.pushed_for("first")
+    pd.running = "second"
+    assert pd.pushed_for("second") and pd.pushed_for("second")
+    assert pd.handshakes == ["first", "second"]
+
+
+def test_a_second_handshake_with_a_decode_does_not_replace_it(worker):
+    """A failed push drops the first one, while the handshake with another DP rank
+    may still be from before the decode restarted."""
+    pd = Decodes(worker)
+
+    def pushed_for(name, dp_rank):
+        pd.ranks[name].dp_rank = dp_rank
+        return pd.pushed_for(name)
+
+    assert pushed_for("first", 0) and pushed_for("first", 1)
+    pd.running = "second"
+    assert pushed_for("second", 0)
+    (dp0,) = (peer for peer in pd.p_rank._remote_agents if peer.endswith("_dp0"))
+    pd.p_rank._forget_peer(dp0)
+    assert pushed_for("second", 0) and pushed_for("second", 1)
+    assert pd.handshakes == ["first"] * 2 + ["second"] * 3
 
 
 def test_an_id_no_prefill_gave_is_dropped(worker):
@@ -243,6 +407,13 @@ def test_an_id_no_prefill_gave_is_dropped(worker):
     hear(p_rank, d_rank.sent)
     assert p_rank.get_finished().finished_sending == {seq.id}
     assert not p_rank.sent
+
+
+def test_a_push_request_whose_server_id_is_no_string_is_dropped(worker):
+    pd = Decodes(worker)
+    pd.ranks["first"]._server_id = ["first"]
+    pd.ask("first")
+    assert pd.p_rank._write_requests.empty()
 
 
 @pytest.mark.parametrize("use", ["send_message", "send_notify", "shutdown"])

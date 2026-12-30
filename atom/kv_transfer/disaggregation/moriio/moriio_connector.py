@@ -298,7 +298,8 @@ class MoRIIOConnector(KVConnectorBase):
         # handshake, and tracks the writes in flight.
         self._write_requests: queue.Queue[dict[str, Any]] = queue.Queue()
         self._pending_writes: list[tuple[dict[str, Any], float]] = []
-        self._write_handshakes: dict[EngineId, Future[set[str]]] = {}
+        # The handshake with each consumer, and the server it was begun for.
+        self._write_handshakes: dict[EngineId, tuple[str, Future[set[str]]]] = {}
         self._sending_writes: dict[int, tuple[list[Any], dict[str, Any]]] = {}
         # Transfers asked for: None while queued or pushing, else when the push
         # was reported (monotonic). The source blocks go once it is, so a
@@ -1876,6 +1877,7 @@ class MoRIIOConnector(KVConnectorBase):
             int(request.get("dst_slot_index", -1))
             valid = (
                 "decode_req_id" in request
+                and isinstance(request.get("decode_server_id", ""), str)
                 and isinstance(request["decode_host"], str)
                 and isinstance(request["dst_block_ids"], list)
                 and isinstance(request["src_block_ids"], list)
@@ -1902,24 +1904,29 @@ class MoRIIOConnector(KVConnectorBase):
 
         None means the handshake is still running. It runs on the handshake
         executor rather than here, so an unreachable consumer cannot freeze
-        this rank's worker loop.
+        this rank's worker loop. A consumer that restarted since our handshake
+        is shaken hands with again; one it replaced cannot be written to.
         """
         engine_id = self._write_engine_id(request)
+        # A consumer of an older version names itself neither here nor in its
+        # handshake.
+        asked_by = request.get("decode_server_id", "")
         with self._handshake_lock:
             if engine_id in self._remote_agents:
-                return True
-            future = self._write_handshakes.get(engine_id)
-            if future is None:
-                future = self._handshake_executor.submit(
-                    self._execute_handshake,
-                    request["decode_host"],
-                    int(request["decode_handshake_port"]),
-                    int(request.get("decode_tp_size") or self.tp_size),
-                    engine_id,
-                    int(request.get("decode_dp_rank", 0)),
-                )
-                self._write_handshakes[engine_id] = future
-            if not future.done():
+                if self._is_server(engine_id, asked_by):
+                    return True
+                if asked_by in self._replaced_servers:
+                    return self._refuse_replaced_consumer(request)
+                self._forget_peer(engine_id)
+            started_for, future = self._write_handshakes.get(engine_id, ("", None))
+            # Asked once: it may end at any moment.
+            done = future is not None and future.done()
+            if future is None or (done and started_for != asked_by):
+                # Begun, if at all, for the consumer that ran before this one,
+                # whose pushes expired before they used it.
+                future = self._start_write_handshake(request)
+                done = future.done()
+            if not done:
                 return None
             # Dropped either way: success is recorded in _remote_agents, and a
             # failure is retried by the next request on base RDMA (subclasses
@@ -1931,7 +1938,34 @@ class MoRIIOConnector(KVConnectorBase):
             except Exception:
                 logger.exception("Handshake with consumer %s failed", engine_id)
                 return False
-            return True
+            if self._is_server(engine_id, asked_by):
+                return True
+            return self._refuse_replaced_consumer(request)
+
+    def _start_write_handshake(self, request: dict[str, Any]) -> Future[set[str]]:
+        """Shake hands with the consumer that asks; caller holds ``_handshake_lock``."""
+        engine_id = self._write_engine_id(request)
+        future = self._handshake_executor.submit(
+            self._execute_handshake,
+            request["decode_host"],
+            int(request["decode_handshake_port"]),
+            int(request.get("decode_tp_size") or self.tp_size),
+            engine_id,
+            int(request.get("decode_dp_rank", 0)),
+        )
+        asked_by = request.get("decode_server_id", "")
+        self._write_handshakes[engine_id] = (asked_by, future)
+        return future
+
+    @staticmethod
+    def _refuse_replaced_consumer(request: dict[str, Any]) -> bool:
+        logger.error(
+            "transfer %s: the consumer that asked for it (%s) has been replaced by "
+            "another",
+            request["transfer_id"],
+            request.get("decode_server_id", ""),
+        )
+        return False
 
     def _build_write_done_report(
         self, request: dict[str, Any], ok: bool

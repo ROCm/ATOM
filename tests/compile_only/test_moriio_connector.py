@@ -639,6 +639,7 @@ class WritePathTest(unittest.TestCase):
             {"transfer_id": "not-an-id"},
             ["not", "a", "dict"],
             self.push_request(decode_host=None),
+            self.push_request(decode_server_id=["not", "a", "name"]),
         ):
             # Queued, it would take down the producer rank's worker loop.
             with self.assertLogs("atom", "ERROR"):
@@ -681,6 +682,10 @@ class WritePathTest(unittest.TestCase):
         self.assertIsNone(conn._write_target_ready(request))
         self.assertEqual(submitted, [("10.0.0.2", 7400, 8, "10.0.0.2:7400_dp0", 0)])
 
+        # What `_execute_handshake` leaves.
+        conn.remote_moriio_metadata["10.0.0.2:7400_dp0"] = types.SimpleNamespace(
+            server_id="d1d1"
+        )
         future.set_result({"agent"})
         self.assertTrue(conn._write_target_ready(request))
         self.assertEqual(conn._remote_agents["10.0.0.2:7400_dp0"], {"agent"})
