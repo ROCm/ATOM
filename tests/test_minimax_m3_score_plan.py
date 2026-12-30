@@ -79,6 +79,39 @@ def test_a_step_of_the_triton_scorer_has_none(m, op, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "step_rows, knows_tiles, new, planned",
+    [
+        ("128", True, [16] * 8, [{"short_tiles": True}]),
+        ("128", False, [16] * 8, [{}]),
+        ("129", True, [16] * 8, []),
+        ("0", True, [16] * 8, []),
+        ("0", True, [2048], [{}]),  # the switch off: as before it, the tiles too
+    ],
+)
+def test_short_requests_by_the_rows_of_the_step(
+    m, op, monkeypatch, step_rows, knows_tiles, new, planned
+):
+    """ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS: the plan is made where the scorer runs, and an
+    aiter that has workgroups of 128 rows is asked for them."""
+    made = []
+
+    def maker(new, seq, heads, device, *, short_tiles=False):
+        made.append({"short_tiles": True} if short_tiles else {})
+        return "plan"
+
+    def older(new, seq, heads, device):
+        made.append({})
+        return "plan"
+
+    op.index_score_prefill_plan = maker if knows_tiles else older
+    monkeypatch.setenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", step_rows)
+    plan = m.score_plan.score_planner("v4g_fp4", HEADS, "cuda")
+    new = np.array(new)
+    assert plan(new, new + 9000) == ("plan" if planned else None)
+    assert made == planned
+
+
+@pytest.mark.parametrize(
     "switches, index_cache, reason",
     [
         ({"ATOM_MINIMAX_M3_SCORE_PLAN": None}, "v4g_fp4", None),  # the default

@@ -1509,8 +1509,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # _MIN_ROWS bounds the rows of a step's longest request. _STEP_ROWS: the rows of
     # the whole step, all its requests together, from which that scorer runs however
     # short each of them is, and the one-wave selector behind it
-    # (ATOM_MINIMAX_M3_FLY_BLOCK_TOPK) with it. 0 (default): only _MIN_ROWS and the
-    # selector's own bound decide.
+    # (ATOM_MINIMAX_M3_FLY_BLOCK_TOPK) with it. The start then launches what such steps
+    # launch once, so that no request waits for a kernel to compile
+    # (`minimax_m3/short_steps.py`). 0 (default): only _MIN_ROWS and the selector's own
+    # bound decide.
     "ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS": lambda: int(
         os.getenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", "0")
     ),

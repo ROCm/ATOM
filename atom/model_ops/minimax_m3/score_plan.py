@@ -12,8 +12,12 @@ nothing to score, and start all the same. aiter's `index_score_prefill_plan` lis
 others from each request's own lengths, which the host has when it builds the step's
 metadata. So a step has one plan, and every layer that runs all of its rows launches by
 it.
+
+`scorer_takes` is the rule by which a step is that scorer's, here for the plan and in
+`index_topk` for the launch.
 """
 
+import inspect
 import logging
 
 from atom.config import M3_V4G_INDEX_DTYPE
@@ -21,6 +25,15 @@ from atom.model_ops import ext_kernels
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
+
+
+def scorer_takes(longest: int, rows: int) -> bool:
+    """Whether aiter's FlyDSL prefill scorer is for a step of ``rows`` rows, ``longest``
+    of them its longest request's: that request has
+    ``ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS``, or all together
+    ``ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS`` (0: off)."""
+    step_rows = envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS
+    return longest >= envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS or 0 < step_rows <= rows
 
 
 def score_planner(index_cache_dtype: str | None, num_idx_heads: int, device):
@@ -45,14 +58,22 @@ def score_planner(index_cache_dtype: str | None, num_idx_heads: int, device):
         except (ImportError, AttributeError):
             why = "this aiter has no index_score_prefill_plan"
         else:
-            min_rows = envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS
+            # Workgroups of 128 rows where they are the faster, short steps mostly; an
+            # aiter that does not know the argument has them of 256.
+            tiles = {}
+            if (
+                envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS > 0
+                and "short_tiles"
+                in inspect.signature(index_score_prefill_plan).parameters
+            ):
+                tiles["short_tiles"] = True
 
             def plan(new_tokens, seq_lens):
-                # Below it the step is the Triton scorer's.
-                if new_tokens.max() < min_rows:
+                # Else the step is the Triton scorer's.
+                if not scorer_takes(new_tokens.max(), new_tokens.sum()):
                     return None
                 return index_score_prefill_plan(
-                    new_tokens, seq_lens, num_idx_heads, device
+                    new_tokens, seq_lens, num_idx_heads, device, **tiles
                 )
 
             logger.info(

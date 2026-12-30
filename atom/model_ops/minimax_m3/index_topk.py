@@ -63,6 +63,7 @@ from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import (
     nvfp4_split_query,
 )
 from atom.model_ops.minimax_m3.nvfp4_pages import index_page_views as nvfp4_page_views
+from atom.model_ops.minimax_m3.score_plan import scorer_takes
 
 
 @functools.cache
@@ -2471,15 +2472,6 @@ def _flydsl_prefill_topk_opts(spec: str) -> tuple[tuple[str, int], ...]:
     return tuple(opts)
 
 
-def _flydsl_scorer_takes(longest: int, rows: int) -> bool:
-    """Whether aiter's FlyDSL prefill scorer is for a call of ``rows`` rows, ``longest``
-    of them its longest request's: that request has
-    ``ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS``, or all together
-    ``ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS`` (0: off)."""
-    step_rows = envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS
-    return longest >= envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS or 0 < step_rows <= rows
-
-
 def _flydsl_prefill_scorer(
     idx_q,
     index_kv_cache,
@@ -2494,7 +2486,7 @@ def _flydsl_prefill_scorer(
 ):
     """aiter's FlyDSL prefill scorer unless ``ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL``
     is off, when it serves the call (gfx1250, FP4 index cache, a prefill of
-    the rows `_flydsl_scorer_takes` asks for), else None.
+    the rows `score_plan.scorer_takes` asks for), else None.
 
     MI455X, one TP4 rank, 14336 new on 99968 cached: 97 us against Triton's 172
     (score + select + emit 141 against 216), bit for bit; short prefills (300
@@ -2503,7 +2495,7 @@ def _flydsl_prefill_scorer(
     if (
         index_kv_scale is None
         or not envs.ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL
-        or not _flydsl_scorer_takes(max_query_len, idx_q.shape[0])
+        or not scorer_takes(max_query_len, idx_q.shape[0])
     ):
         return None
     index_score_prefill_nvfp4 = ext_kernels.aiter(

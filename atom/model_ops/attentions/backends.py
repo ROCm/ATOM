@@ -641,6 +641,11 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return
 
+    def warm_up_prefill_attention(self) -> None:
+        """Launch, at the end of a start, kernels of a prefill's attention that would
+        else compile in the first requests: the start's own forwards skip it. Nothing
+        by default."""
+
 
 class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic[T]):
     # Whether a prefill's `batch_id_per_k_token` has a reader. A builder that

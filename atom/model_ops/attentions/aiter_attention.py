@@ -913,6 +913,27 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             v_scale=module.v_scale,
         )
 
+    def warm_up_prefill_attention(self) -> None:
+        """What short steps launch with ``ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS``
+        (`minimax_m3/short_steps.py`), on the first layer that selects its own blocks. Not
+        with a sharded index cache or index heads: those layers score another way."""
+        if (
+            envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS <= 0
+            or not self._has_sparse_attention
+            or self._index_shards > 1
+        ):
+            return
+        for module in self.pool_rows.get(INDEX_ROWS, ()):
+            impl = module.impl
+            if impl.kv_nvfp4 and not impl.skip_index_topk:
+                if impl.indexer_cp_group is None:
+                    from atom.model_ops.minimax_m3.short_steps import warm_up
+
+                    warm_up(
+                        module, self._plan_scores, envs.ATOM_MINIMAX_M3_PA_MXFP8_OUT
+                    )
+                return
+
     def _n_valid_column_per_row_buffer(self, prefix: str = "") -> torch.Tensor:
         """The decode buffer `make_sparse_decode_metadata` refills each step.
 
