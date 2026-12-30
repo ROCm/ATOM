@@ -103,7 +103,8 @@ the log) plus these 30 s. One call at a time: a second one while the first runs 
 record), `"failed"`, or `"unchanged"` (when no graph was dropped, e.g. a preflight wedge or a
 refused peer in a mixed DP 500 report). Other statuses: 409 `{"detail": reason}` when no graph was dropped (an
 engine cannot drain, DWDP is enabled, a rank is not ready to capture, a KV transfer does not end,
-a restart is required already; a held request whose KV was already loaded has given it back by then and recomputes);
+a restart is required already; a held request whose KV was already loaded has given it back by then and
+recomputes, unless a KV transfer did not end);
 504 the drain missed its deadline (nothing changed); 422 malformed body. **500 with the report
 above** when a capture did not end well: `recaptured` is false and each engine's `status` is
 `"failed"` (the graphs are gone on every rank of that engine, which serves eagerly;

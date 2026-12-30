@@ -110,8 +110,9 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             self._store_cfg.protocol == "tcp"
             and mooncake_codec_id(config) == DENSE_CODEC_ID
         ):
-            # A dense save packs four windows ahead there and waits for the slots of
-            # the fifth, which only it can free. A lazy save is that long.
+            # A dense save packs up to four windows ahead there. Where they leave too
+            # few slots for its next one, it waits for slots only it can free, and a
+            # lazy save is long enough for that.
             return "does not run with dense KV over mooncake_store.protocol tcp"
         routing = config.dp_load_balance
         ranks = config.parallel_config.data_parallel_size
