@@ -132,7 +132,7 @@ Four rules carry the module:
 | `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
 | `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
-| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
+| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks, worker metrics ports with prefill context parallelism or past 65535), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
 | `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over pinned host lanes for TCP or HBM lanes for RDMA), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/superseded_images.py` | `SupersededImages`: which state images the engine retires from the Store because a newer one of the same conversation is in it. |
@@ -498,9 +498,11 @@ reverse).
   chunks -- at most a quarter of a region, so a transfer whose slots are
   quarantined (below) leaves the rest working. A save packs a window (highest chunks
   first, like the dense tail-to-head order), then puts it; a load gets a
-  window (lowest first), then unpacks it.
-  With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender thread puts each
-  batch while the save packs the next. A non-integer or a value outside
+  window (lowest first), then unpacks it. With the dense codec, slots in pinned
+  host memory (TCP) and `ATOM_STORE_SAVE_BATCH_CHUNKS` unset, a save packs up to
+  four windows ahead of their puts, fewer when it needs the slots of the oldest
+  for the next one. With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender
+  thread puts each batch while the save packs the next. A non-integer or a value outside
   0-64 raises at connector init, and so, with the flag at 1-64, does
   `OFFLOAD_COPY_WORKERS` > 1: the sender's one preparing flag serves a
   single save thread.
@@ -771,6 +773,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
+| `mooncake_store.worker_metrics_port_base` | unset | Every worker serves its Mooncake client's own metrics over HTTP (`/metrics`), on port `base + dp_rank * W + rank`, where `W` is the workers of one DP replica (pipeline stages × TP) and `rank` the worker's place among them. Servers that share a host need ranges that do not overlap: Mooncake goes on without the endpoint when its port is taken, and says so only in its own log. The lookup clients serve none. The endpoint has no authentication, and Mooncake has to be new enough to offer it (v0.3.14 is). Refused with prefill context parallelism, whose workers share a Store rank. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
