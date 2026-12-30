@@ -443,6 +443,10 @@ class LMCacheMPConnector(KVConnectorBase):
         for req in saves:
             self._dispatch(self._submit_save, req, event, ready=event.query)
 
+    def saves_behind_forward(self) -> bool:
+        """Whether `after_forward` has saves of the step being run to hand out."""
+        return bool(self._after_forward_saves)
+
     def _flush_after_forward(self) -> None:
         """Submit held same-step saves; their forward is enqueued or done."""
         saves, self._after_forward_saves = self._after_forward_saves, []

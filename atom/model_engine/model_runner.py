@@ -109,6 +109,7 @@ from atom.model_engine.sequence import (
     Sequence,
     SequenceType,
 )
+from atom.model_engine.side_staging import SideStaging
 from atom.model_engine.state_offload import state_tier_capability
 from atom.model_engine.state_runtime import StateRuntime
 from atom.model_engine.token_constraints import (
@@ -337,6 +338,12 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
+    # A step staged on another stream (`SideStaging`) holds the launch that reads
+    # the last draft pass's ids back for the forward's own; there is none where
+    # that pass wrote them into `input_ids` itself.
+    holds_fill = False
+    drafts_in_place = False
+    _held_fill = None
     teller = None  # ATOM_OUTPUTS_BY_WORDS: `host_words.Teller`
 
     def __init__(
@@ -945,9 +952,6 @@ class tokenIDProcessor:
         src_np = self.decode_src.np[:bs]
         src_np.fill(NEW_SEQUENCE)
         src_np[deferred_curr_indices] = deferred_prev_indices
-        group = publication_group
-        group.set_counts({"input_ids": total_tokens, "decode_src": bs, "batch_info": 3})
-        group.publish()
         # How wide the forward reads: a replayed decode graph takes a fixed
         # `running_bs * tokens_per_seq` whatever the batch scheduled, and `bs`
         # sits between two captured buckets on most steps -- a 65-request batch
@@ -959,7 +963,25 @@ class tokenIDProcessor:
             )
             if gbs is not None:
                 fill_to = max(fill_to, int(gbs) * tokens_per_seq)
-        fill_deferred_decode_ids(
+        group = publication_group
+        counts = {"input_ids": total_tokens, "decode_src": bs, "batch_info": 3}
+        if (
+            self.drafts_in_place
+            and bs == len(deferred_prev_indices) == 1
+            and fill_to == total_tokens == 1 + self.draft_token_ids.shape[1]
+        ):
+            # One request whose drafts lie where this step reads them: the token
+            # ahead of them is all that is missing, and an upload would undo them.
+            del counts["input_ids"]
+            row = int(deferred_prev_indices[0])
+            self.input_ids.gpu[:1].copy_(self.prev_token_ids[row : row + 1])
+            group.set_counts(counts)
+            return self.input_ids.gpu[:total_tokens], locs
+        group.set_counts(counts)
+        if not self.holds_fill:  # else they go up with the step's metadata
+            group.publish()
+        self._held_fill = partial(
+            fill_deferred_decode_ids,
             (
                 self.input_ids.gpu[total_tokens_prefill:]
                 if total_tokens_prefill
@@ -972,6 +994,8 @@ class tokenIDProcessor:
             max_tokens_per_seq=int(lens.max()) if bs else 1,
             width=fill_to,
         )
+        if not self.holds_fill:
+            self.fill_held_ids()
 
         # Status remapping addresses the whole batch, while the shared gather
         # above addresses only its decode region.
@@ -982,6 +1006,15 @@ class tokenIDProcessor:
                 locs.new_curr + total_reqs_prefill,
             )
         return self.input_ids.gpu[:total_tokens], locs
+
+    def fill_held_ids(self) -> bool:
+        """The carried-over requests' ids into the staged `input_ids`, on the
+        current stream: the forward's, which has the last draft pass behind it.
+        Whether there was anything to fill."""
+        fill, self._held_fill = self._held_fill, None
+        if fill is not None:
+            fill()
+        return fill is not None
 
     def prepare_draft_ids(
         self, batch: ScheduledBatch, draft_token_ids: torch.Tensor
@@ -1083,6 +1116,10 @@ class ModelRunner:
     # Pipeline stages with ATOM_PP_LAUNCH_LEAD: when the GPU began each of the
     # last forwards, the oldest first.
     _fv_begun: "deque[torch.cuda.Event] | tuple[()]" = ()
+    # What the model uploads for a step with the step's inputs
+    # (`_hand_step_events`), and the steps staged on a stream of their own.
+    _stage_step = None
+    side_staging: SideStaging | None = None
     _enforce_eager: bool = False
     graphs_off: bool = False
 
@@ -1313,6 +1350,11 @@ class ModelRunner:
                 metadata_builder=self.attn_metadata_builder,
             )
         self._bind_verify_head()
+        # a draft that takes part in the verify's launch (its context write, its next
+        # block) puts a head of its own in front of the bound one
+        wrap = getattr(getattr(drafter, "model", None), "wrap_verify_head", None)
+        if wrap is not None and self.verify_head is not None:
+            self.verify_head = wrap(self.verify_head)
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
         # verification included); see run_model.
@@ -1335,6 +1377,8 @@ class ModelRunner:
             # Before warmup's memory profile, so the KV budget counts them.
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
+        self._stage_step = self._hand_step_events()
+        self.side_staging = SideStaging.declare(self)
         initialize_eplb_runtime(self)
         if config.enable_dwdp:
             from atom.model_ops.fused_moe.dwdp import init_dwdp_runtime
@@ -2119,9 +2163,15 @@ class ModelRunner:
             # `_gate_staging_reuse`.
             self._stage_h2d_done = torch.cuda.Event()
             if envs.ATOM_STAGING_DONE_WORD:
-                from atom.utils.host_words import StoredWord
+                # A stream can wait for the event, not for a word the host reads.
+                if envs.ATOM_STAGE_BESIDE_DRAFT or envs.ATOM_STEP_OVERRIDE_EVENTS:
+                    logger.warning(
+                        "ATOM_STAGING_DONE_WORD is off: a stream waits for the staging"
+                    )
+                else:
+                    from atom.utils.host_words import StoredWord
 
-                self._stage_h2d_done = StoredWord(self._stage_h2d_done)
+                    self._stage_h2d_done = StoredWord(self._stage_h2d_done)
             logger.info("forward_vars ring: 1 slot (staging reuse gated on its H2D)")
             return
 
@@ -2171,6 +2221,22 @@ class ModelRunner:
             self._h2d_groups.append(groups)
         self.h2d_owner = self._h2d_owners[self._fv_idx]
         self.h2d_groups = self._h2d_groups[self._fv_idx]
+
+    def _hand_step_events(self):
+        """Give a `StepOverrideModel` the runner's own events around a forward
+        and the stream of its output copies (ATOM_STEP_OVERRIDE_EVENTS); -> its
+        `stage_step`, None where it gets none. Not on a ring of staging slots,
+        whose completion is an event a slot."""
+        if (
+            self._step_override is None
+            or len(self._h2d_owners) != 1
+            or not envs.ATOM_STEP_OVERRIDE_EVENTS
+        ):
+            return None
+        self.model.inputs_ready = self.h2d_owner.completion
+        self.model.outputs_ready = self.forward_done_event
+        self.model.copy_stream = self.tokenID_processor.async_copy_stream
+        return self.model.stage_step
 
     def _arm_lossless(self, config) -> None:
         """Wire an armed lossless DSpark draft to this runner, after load and
@@ -4602,12 +4668,15 @@ class ModelRunner:
                 sampled_logprobs = get_tp_group().broadcast(sampled_logprobs, src=0)
 
         # A verify's small outputs go to the host by a launch (ATOM_OUTPUTS_BY_WORDS):
-        # then nothing waits for this event, which would hold the next launch up.
+        # then nothing waits for this event, which would hold the next launch up. A
+        # model that was handed it and the staging beside the draft do wait for it.
         told = None
         if (
             verified is not None
             and not need_logprobs
             and constraints is None
+            and self._stage_step is None
+            and self.side_staging is None
             and getattr(self.tokenID_processor, "teller", None) is not None
         ):
             told = self.tokenID_processor.tell_verdict(spec_counts, sampled_tokens)
@@ -4902,16 +4971,20 @@ class ModelRunner:
         # following real forward, allowing that real forward's CPU writes to
         # race the dummy's still-pending H2D copies.
         self._advance_forward_vars()
-        self._gate_staging_reuse()
-        (
-            input_ids,
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
-            needs_independent_noise,
-        ) = self.prepare_model(batch)
-        self._mark_staging_h2d_enqueued()
+        side = self.side_staging
+        with nullcontext() if side is None else side.staging(batch):
+            self._gate_staging_reuse()
+            (
+                input_ids,
+                temperatures,
+                top_ks,
+                top_ps,
+                all_greedy,
+                needs_independent_noise,
+            ) = self.prepare_model(batch)
+            if self._stage_step is not None:
+                self._stage_step(batch)
+            self._mark_staging_h2d_enqueued()
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
         )

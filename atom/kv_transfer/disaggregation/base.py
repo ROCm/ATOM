@@ -37,6 +37,12 @@ class KVConnectorBase(ABC):
         `RapidServeModelRunner` reports one, per forward. Only a connector that
         stages transfers on it (the Mooncake Store) keeps it."""
 
+    def saves_behind_forward(self) -> bool:
+        """Whether the step being run has saves that `after_forward` fences behind its
+        forward: they read what that forward writes, so all of it has to be enqueued by
+        then. True where a connector has that hook and says no more."""
+        return callable(getattr(self, "after_forward", None))
+
     @classmethod
     def kv_budget_reserve_bytes(cls, config: Any) -> int:
         """GPU bytes this backend allocates once the KV cache is sized.

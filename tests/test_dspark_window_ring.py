@@ -651,6 +651,18 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(split, monkeypatch
     assert [tag[0, 1, p % R].item() for p in (54, 55, 56)] == [54, 55, 56]
     assert store[-1].item() == 0  # the pad row's tag went to the dump
 
+    # A draft that writes rows and tags itself: asked first, with the ring's own tags.
+    asked, takes = [], [True, False]
+    model.writes_ring_tags = True
+    model.write_context_ring = lambda *a: asked.append(a) or takes[len(asked) - 1]
+    writes.clear()
+    for own in takes:
+        stage(np.array([57, 58, 59, 0]), batch, 4, 2)
+        write(np.array([57, 58, 59, 0]), 1)
+        assert len(writes) == (not own)
+        assert (tag[0, 1, 57 % R].item() == 57) is (not own)
+    assert all(a[3] is store and a[2].tolist() == writes[0][1] for a in asked)
+
 
 def test_copy_slots_moves_a_slots_ring_and_tags_only():
     m = _ring_mod()

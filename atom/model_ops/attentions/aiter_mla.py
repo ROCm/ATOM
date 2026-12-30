@@ -146,6 +146,7 @@ logger = logging.getLogger("atom")
 # Read once at import: fixed for the process, and the builder plans every step.
 SKIP_UNREAD_DENSE_PLAN = envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
 SPARSE_MTP_PLAN_REUSE = envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE
+SKIP_UNREAD_VERIFY_INDICES = envs.ATOM_MLA_SKIP_UNREAD_VERIFY_INDICES
 
 
 class TemplatePlans:
@@ -552,6 +553,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     # (`_sparse_mtp_plan`).
     _dense_plan_unread = None
     _sparse_mtp_held = None
+    # What the per-token block-table rows were gathered from
+    # (`_build_token_block_tables`).
+    _token_rows_source = None
 
     def _global_num_draft_layers(self) -> int:
         """Return draft layers in the target MLA pool across all PP stages."""
@@ -2833,6 +2837,25 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         impls = self._target_mla_layers
         return not impls or any(not impl.is_sparse_mla for impl in impls)
 
+    @functools.cached_property
+    def _verify_indices_unread(self) -> bool:
+        """``ATOM_MLA_SKIP_UNREAD_VERIFY_INDICES``: whether nothing reads the
+        `kv_indices` of a sparse MTP verify step. Under DCP the indexer's
+        exchange writes the selection itself, and a sparse layer attends over
+        that alone. A dense MLA layer, a pooled indexer, a KV format and a
+        drafter that steps on under the target's metadata may read them."""
+        if not SKIP_UNREAD_VERIFY_INDICES:
+            return False
+        drafter = getattr(self.model_runner, "drafter", None)
+        return (
+            self.is_sparse
+            and self.dcp_world_size > 1
+            and self.index_kpool == 1
+            and self.kv_format is None
+            and (drafter is None or drafter.is_block_drafter)
+            and not self._has_dense_mla_layer
+        )
+
     def _attach_selection(
         self,
         attn_metadata: AttentionMetaData,
@@ -3768,13 +3791,25 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.token_block_tables = block_tables
             return
         rows = self._token_block_tables_gpu[:running_tokens]
-        batch_ids = self.model_runner.forward_vars["batch_id_per_q_token"].gpu
+        attn_metadata.token_block_tables = rows
+        var = self.model_runner.forward_vars
+        batch_ids = var["batch_id_per_q_token"]
+        if SKIP_UNREAD_VERIFY_INDICES:
+            # The buffer keeps its rows while the table on the device and the
+            # tokens' sequences are those it was gathered from.
+            table = block_table_state(var["block_tables"])
+            source = None
+            if table.published is not None:
+                ids = batch_ids.np[:running_tokens].tobytes()
+                source = table, table.published[1], ids
+            if source is not None and source == self._token_rows_source:
+                return
+            self._token_rows_source = source
         # A padding token (`-1`) reads the first sequence's row; its row end
         # admits no key.
         torch.index_select(
-            block_tables, 0, batch_ids[:running_tokens].clamp(min=0), out=rows
+            block_tables, 0, batch_ids.gpu[:running_tokens].clamp(min=0), out=rows
         )
-        attn_metadata.token_block_tables = rows
 
     def _concat_prefill_scored(self) -> bool:
         """Whether a prefill scores FP8 index rows against its requests' keys
@@ -4640,7 +4675,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         scheduled_bs = batch.total_seqs_num_decode
         scheduled_tokens = batch.total_tokens_num_decode
         tail_one = self._takes_tail_one(batch)
-        if not (tail_one and self._kv_indices_unread):
+        if not (tail_one and self._kv_indices_unread) and (
+            max_seqlen_q == 1 or batch.is_dummy_run or not self._verify_indices_unread
+        ):
             kv_indices_generate_triton(
                 attn_metadata.block_tables,
                 attn_metadata.kv_indices,
@@ -4896,6 +4933,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 "sparse_kv_last_page_lens"
             ].gpu[:bs]
         self._build_token_block_tables(attn_metadata, scheduled_tokens, max_q_len)
+        self._token_rows_source = None  # a capture may record the gather, not run it
         self._attach_selection(attn_metadata)
         attn_metadata.index_rows = self._decode_index_rows(
             attn_metadata, bs, max_q_len, scheduled_tokens

@@ -1054,6 +1054,15 @@ def test_worker_forwards_kv_cache_ready_hook_to_capable_sub_connectors():
     assert ready_calls == [[11, 12]]
 
 
+@pytest.mark.parametrize("says", [[], [False], [False, True], [True, False]])
+def test_worker_has_saves_behind_the_forward_where_a_sub_connector_has(says):
+    subs = [FakeWorkerSub() for _ in says]
+    for sub, answer in zip(subs, says):
+        sub.saves_behind_forward = lambda answer=answer: answer
+
+    assert _worker(subs).saves_behind_forward() is any(says)
+
+
 # ---------------------------------------------------------------------------
 # Source-block ownership
 # ---------------------------------------------------------------------------

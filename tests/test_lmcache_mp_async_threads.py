@@ -517,7 +517,9 @@ def test_threaded_same_step_save_goes_out_once_its_forward_fence_completes():
         assert worker._transfer.drain(WAIT_S)
         # The earlier-step save goes out behind the pre-forward fence ...
         assert _submitted(adapter) == [("atom-offload-dp0:1", "fence0")]
+        assert worker.saves_behind_forward()  # the same-step one is still held
         worker.after_forward()
+        assert not worker.saves_behind_forward()
         time.sleep(0.02)
         # ... the same-step one waits for the fence recorded after the forward
         assert len(adapter.saves) == 1
@@ -536,6 +538,7 @@ def test_inline_same_step_save_goes_out_after_the_forward_returns():
     adapter = _RecordingAdapter()
     worker = _fenced_worker(adapter, threaded=False)
     worker.start_load_kv(_meta(_save(3, after_forward=True)))
+    assert worker.saves_behind_forward()
     worker.after_forward()  # inline: never submits mid-forward
     assert adapter.saves == []
     worker.get_finished()  # runs after the forward on the same thread
@@ -556,6 +559,15 @@ def test_same_step_saves_left_by_a_missing_hook_go_out_in_get_finished():
         assert worker._late_flush_logged
     finally:
         worker.close()
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("saves", [[], [_save(5, after_forward=False)]])
+def test_a_step_without_same_step_saves_has_none_behind_its_forward(saves):
+    worker = _fenced_worker(_RecordingAdapter(), threaded=False)
+    assert not worker.saves_behind_forward()
+    worker.start_load_kv(_meta(*saves))
+    assert not worker.saves_behind_forward()
 
 
 def test_transfer_thread_holds_later_submissions_behind_an_unready_one():

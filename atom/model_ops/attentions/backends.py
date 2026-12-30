@@ -212,6 +212,12 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         before it, alike on every TP rank."""
         return False
 
+    def expects_device_verdict(self, batch: ScheduledBatch) -> bool:
+        """True when `consumes_device_verdict` will find this step behind a
+        verdict on the device. Asked before the step's preparation, any number of
+        times: it changes nothing."""
+        return False
+
     def settles_spec_status(self, batch: ScheduledBatch, max_seqlen_q: int) -> bool:
         """True when this builder stages the step before the previous verify's
         host-side status and restages what the status moves once it is taken

@@ -639,6 +639,19 @@ class DSparkDraftModel(nn.Module):
     #: python, so a captured graph holds whichever side it was recorded with.
     draft_sampling: "DraftSampling | None" = None
 
+    #: Where the step behind a pass of one request reads its drafts, set before
+    #: any warmup or capture (`SideStaging`); None is nowhere. A head that writes
+    #: its ids there as well keeps, in ``drafts_written_ahead``, the tensor of its
+    #: own that it returns after every such block: the caller knows them by it.
+    next_step_drafts: "torch.Tensor | None" = None
+    drafts_written_ahead: "torch.Tensor | None" = None
+
+    #: Whether this step's block came out of the verify's own launch, said by a draft
+    #: that has one (``build_block_metadata``): nothing launched behind the verify then
+    #: reads a buffer the step uploaded, and its event stands for the pass's
+    #: (`SideStaging.metadata_read`).
+    block_with_verify: bool = False
+
     def init_block_fields(self, config) -> None:
         """The fields every standalone draft reads off its config alike: the
         block's mask id, the target layers it taps, and the Markov head.

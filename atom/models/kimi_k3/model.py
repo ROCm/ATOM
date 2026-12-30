@@ -38,7 +38,11 @@ from atom.model_ops.attention_mla import (
 )
 from atom.model_ops.attention_residual import AttnRes
 from atom.model_ops.base_attention import Attention
-from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
+from atom.model_ops.embed_head import (
+    ParallelLMHead,
+    ReplicatedEmbedding,
+    VocabParallelEmbedding,
+)
 from atom.model_ops.fla_ops.fused_sigmoid_gating import (
     fused_sigmoid_gating_delta_rule_update,
 )
@@ -3596,12 +3600,22 @@ class KimiLinearModel(nn.Module):
         self.config = config
         self.vocab_size = config.vocab_size
 
-        if pp_holds_embedding(atom_config):
-            self.embed_tokens = VocabParallelEmbedding(
+        if not pp_holds_embedding(atom_config):
+            self.embed_tokens = PPMissingLayer()
+        elif envs.ATOM_KIMI_REPLICATE_VOCAB_EMBED and not getattr(
+            config, "tie_word_embeddings", False
+        ):
+            # The whole table on every rank: the lookup of the target's step and
+            # of the DSpark block that shares it end without an all-reduce, on
+            # the values the shards' sum has (one shard holds a row, the others
+            # add zeros).
+            self.embed_tokens = ReplicatedEmbedding(
                 config.vocab_size, config.hidden_size
             )
         else:
-            self.embed_tokens = PPMissingLayer()
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size, config.hidden_size
+            )
 
         # Shared second stream for dual-stream MoE (shared-expert GEMMs overlap the
         # routed path) and a DSA layer's top-k exchange (overlaps its q path).

@@ -86,6 +86,7 @@ _ENV_VARS = (
     "ATOM_USE_TRITON_MXFP4_BMM",
     # Whether each rank holds the whole vocabulary embedding.
     "ATOM_REPLICATE_VOCAB_EMBED",
+    "ATOM_KIMI_REPLICATE_VOCAB_EMBED",
     # Whether loading builds an unsharded copy of each attention's output
     # projection, for a sequence-parallel prefill.
     "ATOM_M3_SP_PREFILL",

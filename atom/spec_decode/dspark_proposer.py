@@ -87,6 +87,10 @@ class DSparkProposer(Drafter):
     reads_dense_decode_metadata = False
     # Whether the window ring's block is staged and described in one launch.
     _ring_stages = False
+    # The draft's KV builder where its KV is the window ring (`_bind_kv_writers`).
+    _ring_kv = None
+    # The runner's `SideStaging`, told when a pass has read the step's buffers.
+    side_staging = None
 
     def __init__(self, atom_config, device: torch.device, runner):
         super().__init__(atom_config, device, runner)
@@ -611,6 +615,14 @@ class DSparkProposer(Drafter):
         return num_spec or self.dspark_block_size
 
     @property
+    def pass_reads_own_buffers(self) -> bool:
+        """Whether the block pass, once its metadata is built
+        (`_build_paged_block_metadata`), reads no buffer a step uploads anew: the
+        window ring's does not (its rows, lengths and pages are the drafter's), one
+        over a pool reads the step's page table."""
+        return self._ring_kv is not None
+
+    @property
     def _draft_is_dcp_sharded(self) -> bool:
         """Whether the DRAFT's KV is split across the DCP group, like the target's.
 
@@ -627,10 +639,13 @@ class DSparkProposer(Drafter):
 
         Under DCP one target block id covers `block_size * dcp_world_size`
         global positions; a draft whose declared pool stores all of them has
-        that pool's `entry_tokens` as its span. Any other draft addresses in
-        local terms, one `block_size` per id. Not readable from `__init__`: the pool
+        that pool's `entry_tokens` as its span. A window ring has no pool: an
+        entry is one page of the ring. Any other draft addresses in local
+        terms, one `block_size` per id. Not readable from `__init__`: the pool
         is built later.
         """
+        if self._ring_kv is not None:
+            return self._ring_kv.ring.page_tokens
         if self.model.kv_pool_spec is not None:
             return self.runner.draft_kv_builder.kv_pool.entry_tokens
         return self.runner.block_size
@@ -1610,6 +1625,10 @@ class DSparkProposer(Drafter):
             running_tokens_are_unified=True,
             scheduled_tokens_gpu=self.runner.forward_vars["batch_info"].gpu[2:3],
         )
+        if self.side_staging is not None:
+            self.side_staging.metadata_read(
+                staged["anchor_positions"], staged["anchor_ids"]
+            )
 
         # ---- 3. Block pass + Markov sampling ---------------------------------
         label = pass_.label(scheduled_bs, running_bs)

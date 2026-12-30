@@ -1087,6 +1087,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MLA_SPARSE_MTP_PLAN_REUSE": lambda: _flag_env(
         "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "0"
     ),
+    # DSA MTP verify decode under DCP: skip the step's `kv_indices` when no layer
+    # reads them (every MLA layer of the target sparse, a block drafter or none),
+    # and keep the indexer's per-token block-table rows while the block table
+    # stays the same. Off by default: both built every step.
+    "ATOM_MLA_SKIP_UNREAD_VERIFY_INDICES": lambda: _flag_env(
+        "ATOM_MLA_SKIP_UNREAD_VERIFY_INDICES", "0"
+    ),
     # DCP sparse prefill, "q" transport: use the non-persistent fp8 gqa64 MLA
     # kernel, which needs no work metadata; a "kv" step runs the dcp=1 kernel
     # and its plan regardless. On by default; needs an aiter with ROCm/aiter#6132.
@@ -1385,6 +1392,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_REPLICATE_VOCAB_EMBED": lambda: (
         os.getenv("ATOM_REPLICATE_VOCAB_EMBED", "1") == "1"
     ),
+    # The same for Kimi-K3 / K3.1 (2.35 GB a rank in place of a TP-th of it): the
+    # target's step and the DSpark block that shares the table lose an all-reduce each.
+    "ATOM_KIMI_REPLICATE_VOCAB_EMBED": lambda: _flag_env(
+        "ATOM_KIMI_REPLICATE_VOCAB_EMBED"
+    ),
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),
@@ -1425,6 +1437,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accepted-count padding, and advance the ReplaySSM record cursor, in one
     # launch instead of six. Same values. Read at builder construction.
     "ATOM_GDN_FUSED_SPEC_TAIL": lambda: _flag_env("ATOM_GDN_FUSED_SPEC_TAIL"),
+    # Kimi-K3 / K3.1, one request: a verify step is prepared before the host knows what
+    # the verify before it accepted, and takes that count on the device
+    # (`device_verdict`). Off by default; read at builder construction. _CHECK compares
+    # every such step's metadata with the host's own values (a device wait a step).
+    "ATOM_KIMI_DEVICE_VERDICT": lambda: _flag_env("ATOM_KIMI_DEVICE_VERDICT"),
+    "ATOM_KIMI_DEVICE_VERDICT_CHECK": lambda: _flag_env(
+        "ATOM_KIMI_DEVICE_VERDICT_CHECK"
+    ),
+    # A model that watches its own steps (`StepOverrideModel`) is handed the runner's
+    # events behind a forward's staged inputs and behind its outputs, and sends what it
+    # uploads for a step with the step's inputs (`stage_step`): it then needs no event of
+    # its own on the compute stream. Off by default; read once at startup.
+    "ATOM_STEP_OVERRIDE_EVENTS": lambda: _flag_env("ATOM_STEP_OVERRIDE_EVENTS"),
+    # A verify step that takes its verdict on the device (ATOM_KIMI_DEVICE_VERDICT) is
+    # staged on a stream of its own while the draft pass of the step before runs
+    # (`side_staging`): its uploads and metadata launches leave the compute stream. Off
+    # by default; read once at startup.
+    "ATOM_STAGE_BESIDE_DRAFT": lambda: _flag_env("ATOM_STAGE_BESIDE_DRAFT"),
     # A verify step of a linear-attention + sparse MLA model (Kimi-K3.1): that launch,
     # taken with this alone too, also fills the token block tables; the accepted counts
     # go up with the step's metadata, and KV indices that no layer reads are not

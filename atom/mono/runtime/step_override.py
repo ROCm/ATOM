@@ -11,8 +11,20 @@ class StepOverrideModel:
     verdict [3, bs])``, and ``output_stream``, the stream those outputs are ready on (the output copy waits for it, not
     for whatever the model queued after them)."""
 
+    # ``ModelRunner``'s own events, handed over once under ``ATOM_STEP_OVERRIDE_EVENTS`` (else None): what a model
+    # sends or reads beside a step waits for them on another stream, so it records none on the step's stream.
+    inputs_ready = None  # behind a forward's staged inputs, ahead of its first launch
+    outputs_ready = None  # behind a forward's outputs, ahead of ``settle_outputs``
+    copy_stream = None  # where the runner's copies of those outputs to the host wait for them: one more stream that
+    # is blocked at the same event slows the step's own launches
+
     def step_override(self, input_ids, running_bs: int, batch):
         raise NotImplementedError
+
+    def stage_step(self, batch) -> None:
+        """``ModelRunner.forward``, where the events are handed over: the step's inputs are staged, their completion is
+        not recorded yet. What the model itself uploads for the step goes up here on the current stream: ``inputs_ready``
+        covers it, and the next call comes only behind that event."""
 
     def settle_outputs(self, deferred: bool) -> None:
         """``ModelRunner.postprocess``, just before it hands token ids out (every forward, served by this model or

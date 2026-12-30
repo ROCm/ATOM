@@ -217,6 +217,27 @@ def test_a_draft_window_ring_table_reaches_the_fused_kernel(m):
     assert md.block_tables.data_ptr() == ring.data_ptr()
 
 
+def test_a_window_rings_draft_is_addressed_by_the_rings_page(m):
+    """The DSpark window ring (`DraftRingKvBuilder`) has no paged pool: asking
+    its builder for one raises. An entry is one page of the ring, and a pad
+    row's context the block's, at most that page."""
+    from atom.spec_decode.draft_kv import DraftRingKvBuilder
+
+    runner, p, _, _ = _setup(m)
+    builder = DraftRingKvBuilder.__new__(DraftRingKvBuilder)
+    p.model.kv_pool_spec = object()
+    runner.draft_kv_builder = p._ring_kv = builder
+    seen = []
+    p.model.build_block_metadata = lambda *a, **kw: seen.append(a[-2:])
+    for page in (64, 2):
+        builder.ring = SimpleNamespace(page_tokens=page)
+        _propose(p, scheduled_bs=1, running_bs=1)
+    assert seen == [(64, 1 + T), (2, 2)]
+    p._ring_kv = None
+    with pytest.raises(RuntimeError, match="no paged pool"):
+        _propose(p, scheduled_bs=1, running_bs=1)
+
+
 def test_an_unfused_drafter_stages_nothing(m):
     runner, p, group, _ = _setup(m)
     p._fused_meta = False

@@ -179,6 +179,13 @@ class LMCacheOffloadConnector(KVConnectorBase):
         if callable(callback):
             callback()
 
+    def saves_behind_forward(self) -> bool:
+        """The impl's answer; True for one that has the hook and gives none."""
+        says = getattr(self._impl, "saves_behind_forward", None)
+        if callable(says):
+            return says()
+        return callable(getattr(self._impl, "after_forward", None))
+
     def close(self) -> None:
         """Join the impl's save/load executors at worker teardown.
 

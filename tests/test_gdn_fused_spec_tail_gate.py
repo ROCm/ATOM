@@ -84,12 +84,19 @@ STEPS = {
 }
 
 
-@pytest.mark.parametrize("what", [*STEPS, "a state fork", "another indexer", "off"])
+ON_DEVICE = "a verify, its counts on the device"
+
+
+@pytest.mark.parametrize(
+    "what", [*STEPS, ON_DEVICE, "a state fork", "another indexer", "off"]
+)
 def test_a_step_takes_the_one_launch_only_as_a_verify_alone(gdn, what):
     """ATOM_DECODE_TAIL_ONE_LAUNCH: the staging, the KV indices, the token tables and
     the tail all ask `_takes_tail_one`, and the counts go up with the metadata on the
-    steps it takes and on no other, whose graphs find them by a copy of their own."""
+    steps it takes and on no other, whose graphs find them by a copy of their own; nor
+    where the device has them already and the host's may be an older step's."""
     builder = object.__new__(gdn.GDNAttentionMetadataBuilder)
+    builder._counts_on_device = lambda: what == ON_DEVICE
     builder._tail_one = what != "off"
     builder.use_spec_decode = builder.replayssm = True
     builder._has_state_fork = what == "a state fork"
@@ -113,15 +120,53 @@ def test_a_step_takes_the_one_launch_only_as_a_verify_alone(gdn, what):
     )
     counts = {}
     group = SimpleNamespace(set_count=lambda buffer, n: counts.update({id(buffer): n}))
-    taken = what == "a verify"
-    assert builder._takes_tail_one(batch) is taken
+    assert builder._takes_tail_one(batch) is (what in ("a verify", ON_DEVICE))
     builder._stage_decode_state_indices(batch, 4, group)
+    goes_up = what == "a verify"
     if what == "off":
         assert id(staged) not in counts
     else:
-        assert counts[id(staged)] == (4 if taken else None)
+        assert counts[id(staged)] == (4 if goes_up else None)
     # the last step's accepted drafts and the token behind them; 1 on the pad rows
-    assert staged.np.tolist() == ([4, 1, 1, 1] if taken else [-9] * 4)
+    assert staged.np.tolist() == ([4, 1, 1, 1] if goes_up else [-9] * 4)
+
+
+@pytest.mark.parametrize("on_device", [False, True])
+def test_the_one_launch_reads_the_counts_where_they_are(gdn, monkeypatch, on_device):
+    """In the step's upload, or where a launch behind it has stored them."""
+    launched = []
+
+    class Launch:
+        def __getitem__(self, grid):
+            return lambda *args, **shape: launched.append((grid, args))
+
+    monkeypatch.setattr(gdn, "_decode_tail_launch", Launch())
+    builder = object.__new__(gdn.GDNAttentionMetadataBuilder)
+    builder._counts_on_device = lambda: on_device
+    builder.max_bs, builder.replayssm = 4, False
+    builder.replayssm_max_query_len = builder.replayssm_cache_len = 0
+    builder.spec_sequence_masks = torch.ones(4, dtype=torch.bool)
+    builder.spec_query_start_loc = torch.zeros(5, dtype=torch.int32)
+    builder.num_accepted_tokens = torch.ones(4, dtype=torch.int32)
+    uploaded, slots, owners = (
+        SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32)) for _ in range(3)
+    )
+    builder.model_runner = SimpleNamespace(
+        forward_vars={
+            "staged_accepted_tokens": uploaded,
+            "batch_id_per_q_token": owners,
+            "non_spec_state_indices": slots,
+        }
+    )
+    tables = torch.zeros(4, 2, dtype=torch.int32)
+    attn_metadata = SimpleNamespace(token_block_tables=tables, block_tables=tables[:1])
+    metadata = SimpleNamespace(spec_query_start_loc=torch.zeros(5, dtype=torch.int32))
+    builder._spec_decode_tail(metadata, 1, attn_metadata)
+    ((grid, args),) = launched
+    assert grid == (5,)  # the tail and a program a token
+    source, target = args[3], args[4]
+    assert target is builder.num_accepted_tokens
+    assert source is (target if on_device else uploaded.gpu)
 
 
 @pytest.mark.parametrize("one", [True, False])

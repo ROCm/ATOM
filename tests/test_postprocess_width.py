@@ -760,15 +760,18 @@ def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
     assert torch.equal(handed["ids"], verified)
 
 
-@pytest.mark.parametrize("told", [False, True])
+@pytest.mark.parametrize("waits", [None, "_stage_step", "side_staging"])
+@pytest.mark.parametrize("teller", [False, True])
 @pytest.mark.parametrize("ids_agree", [True, False])
 def test_the_verifys_next_ids_go_on_unless_rank_0s_ids_replace_them(
-    monkeypatch, ids_agree, told
+    monkeypatch, ids_agree, teller, waits
 ):
     """A verify head's step at TP 2 with a drafter. ATOM_VERIFY_NEXT_IDS: the ids this
     rank's verify wrote seed the draft, but the ones gathered from rank 0's where those
     replaced this rank's. ATOM_OUTPUTS_BY_WORDS: the ids that count and the counts go to
-    the host by the launch, and no event is recorded; else by the event and a copy."""
+    the host by the launch, and no event is recorded; else by the event and a copy, and
+    so where another stream waits for that event: a model's that was handed it, or the
+    one of the staging beside the draft."""
     i32 = {"dtype": torch.int32}
     mine = torch.tensor([[1, 2, -1, -1], [3, -1, -1, -1]], **i32)
     rank_0s = torch.tensor([[1, 7, -1, -1], [8, -1, -1, -1]], **i32)
@@ -782,6 +785,9 @@ def test_the_verifys_next_ids_go_on_unless_rank_0s_ids_replace_them(
     group = types.SimpleNamespace(world_size=2, broadcast=lambda ids, src: rank_0s)
     monkeypatch.setattr(mod, "get_tp_group", lambda: group)
     runner, log, proposed = _runner({}), [], []
+    if waits is not None:
+        setattr(runner, waits, object())
+    told = teller and waits is None
     runner.verify_head = types.SimpleNamespace(ids_agree=ids_agree)
     runner.drafter = types.SimpleNamespace(context_kv_only=False)
     runner.forward_done_event.record = lambda stream=None: log.append("event")
@@ -790,7 +796,7 @@ def test_the_verifys_next_ids_go_on_unless_rank_0s_ids_replace_them(
     runner.tokenID_processor.__dict__.update(
         is_deferred_out=True,
         is_pd_producer=False,
-        teller=object() if told else None,
+        teller=object() if teller else None,
         tell_verdict=tell,
         prev_rejected_num=None,
         prev_bonus_num=None,

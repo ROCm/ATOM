@@ -186,6 +186,7 @@ def mla_builder_cls():
                 ATOM_MLA_KV_SHUFFLED=False,
                 ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=False,
                 ATOM_MLA_SPARSE_MTP_PLAN_REUSE=False,
+                ATOM_MLA_SKIP_UNREAD_VERIFY_INDICES=False,
                 ATOM_K31_KERN_DIR="",
             ),
             upload_numpy=noop,

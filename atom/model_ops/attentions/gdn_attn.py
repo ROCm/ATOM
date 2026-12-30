@@ -651,7 +651,7 @@ class GDNStateMixin(PoolRowsMixin):
             # (`prepare_num_accepted_tokens`): the tail's launch puts it where the
             # graphs read it.
             staged = self.model_runner.forward_vars["staged_accepted_tokens"]
-            taken = self._takes_tail_one(batch)
+            taken = self._takes_tail_one(batch) and not self._counts_on_device()
             if taken:
                 staged.np[:running_bs] = self._accepted_tokens(running_bs)
             group.set_count(staged, running_bs if taken else None)
@@ -1735,6 +1735,11 @@ class GDNStateMixin(PoolRowsMixin):
             and getattr(self, "indexes_by_token_table", False)
         )
 
+    def _counts_on_device(self) -> bool:
+        """Whether a launch behind the step's upload has stored its accepted counts in
+        `num_accepted_tokens`, ahead of the tail; the host may not know them yet."""
+        return False
+
     def _accepted_tokens(self, rows: int) -> np.ndarray:
         """``rows`` requests' `num_bonus + 1`, 1 past the ones that have it."""
         num_bonus = self.model_runner.tokenID_processor.num_bonus
@@ -2084,11 +2089,11 @@ class GDNStateMixin(PoolRowsMixin):
         `prepare_gdn_metadata` left to it, in one launch
         (ATOM_GDN_FUSED_SPEC_TAIL). With ``attn_metadata``
         (ATOM_DECODE_TAIL_ONE_LAUNCH) its token block tables too, and the
-        accepted counts from where the step's upload left them."""
+        accepted counts from where the step's upload left them, where it had any."""
         replay = self.replayssm
         slot_idx = self.non_spec_state_indices_tensor.gpu
         accepted = self.num_accepted_tokens
-        if attn_metadata is not None:
+        if attn_metadata is not None and not self._counts_on_device():
             accepted = self.model_runner.forward_vars["staged_accepted_tokens"].gpu
         args = (
             self.spec_sequence_masks,

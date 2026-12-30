@@ -30,6 +30,7 @@ from .aiter_mla import (
     aligned_index_cache_dim,
 )
 from .backends import AttentionBackend
+from .device_verdict import TABLE, DeviceVerdict
 from .gdn_attn import LINEAR_STATE_ROWS, GDNStateMixin, slot_indexed_caches
 from .pool_layout.page_unit_geometry import PageUnitGeometryMixin
 from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool, state_pool
@@ -83,6 +84,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         if ring is not None:
             self._check_window_ring()
         self._declare_draft_ctx_slots(model_runner)
+        # None: every step waits for the last verify's status on the host.
+        self.verdict = DeviceVerdict.declare(self)
 
     def _declare_draft_ctx_slots(self, model_runner) -> None:
         """A draft that declares a pool of its own stores every token of the
@@ -1053,7 +1056,46 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             if name in self.model_runner.forward_vars:
                 for phase in ("prefill_metadata", "decode_metadata"):
                     members[phase] = members.get(phase, ()) + (name,)
+        if TABLE in self.model_runner.forward_vars:
+            members["decode_metadata"] = members.get("decode_metadata", ()) + (TABLE,)
         return members
+
+    # ---- the last verify's verdict, taken on the device (`device_verdict`) ---
+
+    def consumes_device_verdict(self, batch, max_seqlen_q: int) -> bool:
+        return self.verdict is not None and self.verdict.consumes(batch, max_seqlen_q)
+
+    def expects_device_verdict(self, batch) -> bool:
+        return self.verdict is not None and self.verdict.expects(batch)
+
+    def commit_speculative_state(self, metadata, last_token_indices):
+        super().commit_speculative_state(metadata, last_token_indices)
+        if self.verdict is not None:
+            self.verdict.committed(last_token_indices)
+
+    def _counts_on_device(self) -> bool:
+        return self.verdict is not None and self.verdict.on  # `settle` stores them
+
+    def prepare_num_accepted_tokens(self, batch):
+        if not self._counts_on_device():
+            super().prepare_num_accepted_tokens(batch)
+
+    def finish_decode(
+        self, batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
+    ):
+        moved = False
+        if self.verdict is not None:
+            self.verdict.settle()
+            moved = self.verdict.on and self.verdict.moves_counts
+        if (
+            moved
+        ):  # the plan it keeps is keyed by the host's counts (`_sparse_mtp_plan`)
+            self._sparse_mtp_held = None
+        super().finish_decode(
+            batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
+        )
+        if moved:
+            self._sparse_mtp_held = None
 
     def stage_prefill(self, batch, running_bs, running_tokens, group):
         built = super().stage_prefill(batch, running_bs, running_tokens, group)
@@ -1073,6 +1115,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         )
         _, lengths, _ = self.decode_spans(batch)
         self._stage_draft_ctx_slots(batch, lengths, running_tokens, group, running_bs)
+        if self.verdict is not None:
+            self.verdict.stage(batch, running_bs, running_tokens, group)
         return built
 
     @property
