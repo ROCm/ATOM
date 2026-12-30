@@ -2,11 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""A MoRIIO prefill that restarts under a living decode.
+"""A MoRIIO prefill that restarts under a living decode, or a decode under a living
+prefill.
 
 Requests that wait on the decode still name the prefill they were answered by. Its
 request ids and its blocks start over with the restart, so theirs belong to other
-requests now.
+requests now. A decode's request ids and memory start over with it in the same way.
 
 The real schedulers and connectors, on the AITER stand-ins.
 """
