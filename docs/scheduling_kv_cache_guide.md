@@ -593,9 +593,9 @@ A P/D receive skips the state gate: its producer writes the per-request state
 whole (`supplies_state`). Admission then lowers its hit to the prefix the receive
 keeps (`pd_receive_block_offset`), and it gets private blocks for the rest. A
 Mooncake receive keeps the whole hit when the producer's paging allows it. So
-does a MoRIIO push over RDMA of an MLA model (dense, or Kimi-K3's hybrid) or of
-MiniMax-M3 to a decode without DCP, from a producer with the same `block_size` and
-`dcp_size`.
+does a MoRIIO push of MiniMax-M3 (over RDMA or `moriio_backend` `fabric`) or, over
+RDMA, of an MLA model (dense, or Kimi-K3's hybrid) to a decode without DCP, from a
+producer with the same `block_size` and `dcp_size`.
 Any other MoRIIO receive keeps none.
 
 The probes that run every tick (the delayer's head check and probe, the DP

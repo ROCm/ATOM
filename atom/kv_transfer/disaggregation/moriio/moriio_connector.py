@@ -2407,14 +2407,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.dcp_size = config.decode_context_parallel_size
         # Tokens one block-table entry covers: the unit of a kept prefix.
         self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
-        # Whether a receive may skip the prefix this decode holds: an RDMA push
-        # does, in the layouts a GPU run of it has covered. A read and the
-        # fabric backend receive every block.
-        self._push_keeps_prefix = (
-            resolve_moriio_mode(kv_transfer_config) == "write"
-            and resolve_backend(kv_transfer_config) == "moriio"
-            and _layout_keeps_prefix(config)
-        )
+        # Whether a receive may skip the prefix this decode holds: a push does,
+        # in the layouts `_layout_keeps_prefix` names. A read receives every block.
+        pushed = resolve_moriio_mode(kv_transfer_config) == "write"
+        self._push_keeps_prefix = pushed and _layout_keeps_prefix(config)
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -2740,17 +2736,23 @@ _POST_FAILED = _PostFailed()
 
 
 def _layout_keeps_prefix(config: Config) -> bool:
-    """Whether a push may skip the prefix a decode holds, in this cache layout.
+    """Whether a push may skip the prefix a decode holds, in this cache layout
+    and over this backend.
 
-    Only what a GPU run has covered, on a decode without DCP: MLA rows, moved
-    layer by layer (Kimi-K3's KDA state beside them goes whole), and
-    MiniMax-M3's pool, moved as regions. K and V pools, and other pools moved
-    as regions (`_moves_as_regions`: DeepSeek-V4's), receive every block.
+    On a decode without DCP: MiniMax-M3's pool, moved as regions, over RDMA and
+    the fabric (a slot region beside its PAGE regions goes whole), and over RDMA
+    MLA rows, moved layer by layer (Kimi-K3's KDA state beside them goes whole).
+    Any other receives every block, for want of a GPU run: K and V pools, other
+    pools moved as regions (DeepSeek-V4's and V4.1's), MLA rows over the fabric.
     """
-    covered = attn_family(
-        get_hf_text_config(config.hf_config)
-    ).is_mla or _is_minimax_m3_config(config.hf_config)
-    return covered and config.decode_context_parallel_size == 1
+    if config.decode_context_parallel_size != 1:
+        return False
+    if _is_minimax_m3_config(config.hf_config):
+        return True
+    return (
+        resolve_backend(config.kv_transfer_config) == "moriio"
+        and attn_family(get_hf_text_config(config.hf_config)).is_mla
+    )
 
 
 def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:

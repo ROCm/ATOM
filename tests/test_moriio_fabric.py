@@ -743,6 +743,87 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "equal TP"):
                 producer._write_blocks({**request, "decode_tp_size": bad_tp}, "engine")
 
+    @staticmethod
+    def pool_views(pool, offsets, blocks):
+        """The PAGE and the SLOT views of a `make_conn` side's pool."""
+        k, k_scale, slot = offsets
+        return [
+            pool[k : k + 16 * blocks].view(blocks, 16),
+            pool[k_scale : k_scale + 4 * blocks].view(blocks, 4),
+        ], [pool[slot : slot + 50 * blocks].view(blocks // 2, 100)]
+
+    def kept_prefix_receive(self):
+        """A receive of blocks 11, 4, 9, 2 and slot 5, of which the decode keeps
+        the first two, asked for under ATOM_MORIIO_VERIFY. The producer's table
+        also has the block of the token it generated. ``(producer, consumer,
+        request, the decode's pool)``; a push copies between the two pools."""
+        producer, _, dst_offsets = self.make_conn(producer=True, with_slot=True)
+        consumer, _, _ = self.make_conn(producer=False, with_slot=True)
+        source = torch.randint(256, (2400,), dtype=torch.uint8)
+        pool = torch.randint(256, (9800,), dtype=torch.uint8)
+        producer._page_views, producer._slot_views = self.pool_views(
+            source, producer._page_offsets, 8
+        )
+        consumer._page_views, consumer._slot_views = self.pool_views(
+            pool, dst_offsets, 16
+        )
+        producer._verify_kv = consumer._verify_kv = True
+
+        def copy(sizes, local_offsets, remote_offsets, _session):
+            for n, lo, ro in zip(sizes, local_offsets, remote_offsets, strict=True):
+                pool[ro : ro + n] = source[lo : lo + n]
+            return SimpleNamespace(Succeeded=lambda: True, Failed=lambda: False)
+
+        producer.moriio_wrapper.write_remote_data_status.side_effect = copy
+        meta = self.recv_meta(
+            [11, 4, 9, 2],
+            [3, 5, 6, 1, 7],
+            num_computed_blocks=2,
+            local_slot_index=5,
+            remote_slot_index=3,
+        )
+        consumer._request_write("r", meta)
+        return producer, consumer, msgpack.loads(consumer.sent[0][0][1]), pool
+
+    def test_a_push_past_a_kept_prefix_writes_the_rest_and_the_whole_slot(self):
+        producer, _, request, pool = self.kept_prefix_receive()
+        want = pool.clone()
+        pages, (slots,) = self.pool_views(want, [64, 5000, 9000], 16)
+        for ours, theirs in zip(pages, producer._page_views):
+            ours[[9, 2]] = theirs[[6, 1]]
+        slots[5] = producer._slot_views[0][3]
+        producer._write_blocks(request, "engine")
+        self.assertTrue(torch.equal(pool, want))
+
+    def test_verify_holds_a_kept_prefix_to_what_it_was(self):
+        for stray, level, message in (
+            (False, "INFO", "2 kept prefix rows unchanged"),
+            (True, "ERROR", "1 of 2 K/V planes changed in the 2 prefix rows"),
+        ):
+            with self.subTest(stray=stray):
+                producer, consumer, request, _ = self.kept_prefix_receive()
+                producer._write_blocks(request, "engine")
+                if stray:
+                    # Into the last kept block, which other requests may read.
+                    consumer._page_views[1][4, 0] ^= 0xFF
+                consumer._write_page_digests["r"] = request["page_digests"]
+                consumer._write_reports["r"] = True
+                with self.assertLogs("atom", "INFO") as logs:
+                    done = consumer.get_finished()
+                self.assertEqual(done.finished_recving, {"r"})
+                kept, pushed = logs.records
+                self.assertEqual(kept.levelname, level)
+                self.assertIn(message, kept.getMessage())
+                self.assertIn("(2 blocks, slot 5) match", pushed.getMessage())
+                self.assertEqual(consumer._verify_kept, {})
+
+    def test_a_failed_push_leaves_no_kept_prefix_digest(self):
+        _, consumer, _, _ = self.kept_prefix_receive()
+        self.assertEqual(list(consumer._verify_kept), ["r"])
+        consumer._held_failures["r"] = time.monotonic() - 1.0
+        self.assertEqual(consumer.get_finished().failed_recving, {"r"})
+        self.assertEqual(consumer._verify_kept, {})
+
     def test_region_digests_sensitivity(self):
         conn, _, _ = self.make_conn(producer=True, with_slot=True)
         p0 = torch.arange(320, dtype=torch.uint8).reshape(10, 32)

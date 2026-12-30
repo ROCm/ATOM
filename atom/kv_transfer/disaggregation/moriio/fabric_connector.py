@@ -304,12 +304,29 @@ class MoRIIOFabricConnector(MoRIIOConnector):
     ) -> None:
         self._verify_page_dst[req_id] = (dst, dst_slot)
 
+    def _note_kept_prefix(self, req_id: ReqId, kept_ids: list[int]) -> None:
+        if kept_ids:
+            rows = torch.as_tensor(
+                kept_ids, dtype=torch.int64, device=self._page_views[0].device
+            )
+            self._verify_kept[req_id] = (rows, self._verify_digest(rows))
+
+    def _verify_digest(self, rows: torch.Tensor) -> dict[str, int]:
+        """Position-weighted byte digest of the blocks ``rows`` in each PAGE
+        region, by the region's name."""
+        sums = [_select_sum(view, rows) for view in self._page_views]
+        names = [r.name for r in self._page_regions if r.kind == "page"]
+        return dict(zip(names, torch.stack(sums).tolist(), strict=True))
+
     def _discard_write_verify(self, req_id: ReqId) -> None:
         self._verify_page_dst.pop(req_id, None)
+        self._verify_kept.pop(req_id, None)
 
     def _verify_completed_recv(self, req_id: ReqId) -> None:
         """Compare destination PAGE blocks and SLOT bytes with the producer's
-        source digests."""
+        source digests, and the prefix blocks the push skipped with themselves
+        before it."""
+        self._verify_kept_prefix(req_id)
         entry = self._verify_page_dst.pop(req_id, None)
         with self._write_reports_lock:
             source = self._write_page_digests.pop(req_id, None)

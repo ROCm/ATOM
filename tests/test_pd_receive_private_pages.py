@@ -338,6 +338,8 @@ def _hf(model_type, *, arch="LlamaForCausalLM", latent=None):
 KIMI_K3 = _hf("kimi_linear", latent=512)
 DENSE_MLA = _hf("deepseek_v3", latent=512)
 MINIMAX_M3 = _hf("minimax_m3", arch="MiniMaxM3SparseForCausalLM")
+V41 = _hf("deepseek_v41_text", arch="DeepseekV41ForCausalLM", latent=512)
+FABRIC = {"moriio_backend": "fabric"}
 
 
 def _moriio_decode(monkeypatch, moriio, **overrides):
@@ -390,12 +392,19 @@ def _pushed(moriio, meta, *, regions=None):
 
 
 @pytest.mark.parametrize(
-    "hf_config, stateful",
-    [(KIMI_K3, True), (DENSE_MLA, False), (MINIMAX_M3, False)],
+    "hf_config, stateful, backend",
+    [
+        (KIMI_K3, True, {}),
+        (DENSE_MLA, False, {}),
+        (MINIMAX_M3, False, {}),
+        (MINIMAX_M3, False, FABRIC),
+        # With a draft window's ring, which the fabric moves as slot regions.
+        (MINIMAX_M3, True, FABRIC),
+    ],
 )
 @pytest.mark.parametrize("dcp", [1, 2])
 def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
-    monkeypatch, moriio, dcp, hf_config, stateful
+    monkeypatch, moriio, dcp, hf_config, stateful, backend
 ):
     if dcp > 1:
         # Kept out for want of a GPU run (`_layout_keeps_prefix`), not of the
@@ -404,7 +413,12 @@ def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     # In checkpoint mode: the hit needs no checkpoint of the decode's own, and
     # no restore goes into the slot the producer writes.
     sched = _moriio_decode(
-        monkeypatch, moriio, dcp=dcp, runtime=CHECKPOINT_RUNTIME, hf_config=hf_config
+        monkeypatch,
+        moriio,
+        dcp=dcp,
+        runtime=CHECKPOINT_RUNTIME,
+        hf_config=hf_config,
+        **backend,
     )
     holder = _local_holder(sched, stateful=stateful)
     seq = _moriio_receive(dcp=dcp, stateful=stateful)
@@ -431,9 +445,12 @@ def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     "decode, receive, warns",
     [
         ({"moriio_mode": "read"}, {}, False),
-        ({"moriio_backend": "fabric"}, {}, False),
-        # Layouts no GPU run covers: DCP, a K and V pool, and a pool moved as
-        # regions. DeepSeek-V4 has a latent rank too, and is no MLA model.
+        # Layouts no GPU run covers: over the fabric any but MiniMax-M3's; DCP, a
+        # K and V pool, and a pool moved as regions. DeepSeek-V4 has a latent
+        # rank too, and is no MLA model.
+        (FABRIC | {"hf_config": DENSE_MLA}, {}, False),
+        (FABRIC | {"hf_config": V41}, {}, False),
+        (FABRIC | {"hf_config": MINIMAX_M3}, {"block_size": 2 * BLOCK}, True),
         ({"dcp": 2}, {"dcp": 2}, False),
         ({"hf_config": _hf("qwen3_moe")}, {}, False),
         (
