@@ -109,8 +109,10 @@ from atom.kv_transfer.disaggregation.types import (
     PageUnitSpec,
     ReqId,
     TransferId,
+    answered_transfer_id,
     pair_units,
     produced_no_handoff,
+    read_transfer_id,
 )
 from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -551,6 +553,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._chunked_ready: set[ReqId] = set()
         self._pending_chunked_admissions: dict[ReqId, TransferId] = {}
         self.host_ip = get_ip()
+        self._server_id = config.parallel_config.server_instance_id
 
         # Pending requests: req_id -> (Sequence, block ids, state slot).
         # Recv and chunked save entries hold the full block table; build_connector_meta
@@ -983,6 +986,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if self.is_producer:
+            answer = seq.kv_transfer_params_output
+            answer["transfer_id"] = answered_transfer_id(
+                answer["transfer_id"], self._server_id
+            )
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -1557,6 +1565,7 @@ class MooncakeConnector(KVConnectorBase):
         self.dp_size = get_dp_group().world_size
         self.pp_rank = config.parallel_config.pipeline_parallel_rank
         self.pp_size = config.pipeline_parallel_size
+        self._server_id = config.parallel_config.server_instance_id
         self.num_hidden_layers = config.hf_config.num_hidden_layers
         self.block_size = config.kv_cache_block_size
         # The consumer ships its DCP topology in the write_request; the
@@ -1828,7 +1837,7 @@ class MooncakeConnector(KVConnectorBase):
         # PP-prefill: consumer stashes stage-0's release address per request, and
         # the producer (stage-0) counts releases to defer freeing the shared page
         # table until every stage has written the KV out.
-        self._release_targets: dict[ReqId, tuple[str, int, int]] = {}
+        self._release_targets: dict[ReqId, tuple[str, TransferId, int]] = {}
         self._release_count: dict[TransferId, int] = {}
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
@@ -3584,7 +3593,7 @@ class MooncakeConnector(KVConnectorBase):
                             self._dispatch_ready_chunked_requests()
                         else:
                             self._send_executor.submit(
-                                self._execute_transfer, request_data
+                                self._serve_write_request, request_data
                             )
 
                     elif msg_type == MSG_LANDING_CREDIT:
@@ -3601,9 +3610,11 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_RELEASE:
                         data = msgpack.loads(parts[2])
-                        self._record_release(
-                            data["transfer_id"], data.get("consumer_tp_size", 1)
-                        )
+                        transfer_id = self._own_transfer_id(data["transfer_id"])
+                        if transfer_id is not None:
+                            self._record_release(
+                                transfer_id, data.get("consumer_tp_size", 1)
+                            )
 
                     elif msg_type == MSG_RETIRE_SOURCE:
                         data = msgpack.loads(parts[2])
@@ -3678,6 +3689,32 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
     # Producer: execute RDMA write
     # -----------------------------------------------------------------
+
+    def _own_transfer_id(self, answered_id: Any) -> TransferId | None:
+        """The transfer id in that of a non-chunked answer (`read_transfer_id`);
+        None if this prefill did not give it."""
+        transfer_id, server_id = read_transfer_id(answered_id)
+        if server_id == self._server_id:
+            return transfer_id
+        logger.error(
+            "[PRODUCER] transfer_id=%s was not answered by this prefill (%s) but "
+            "by one before it; its KV is gone",
+            answered_id,
+            self._server_id,
+        )
+        return None
+
+    def _serve_write_request(self, request_data: dict) -> None:
+        """Serve a non-chunked write request, or fail it if this prefill did not
+        answer it."""
+        transfer_id = self._own_transfer_id(request_data.get("transfer_id"))
+        if transfer_id is None:
+            self._notify_transfer_result(
+                request_data, success=False, started_writes=False
+            )
+            return
+        request_data["transfer_id"] = transfer_id
+        self._execute_transfer(request_data)
 
     def _execute_transfer(self, request_data: dict) -> None:
         """Serve one write request, unless its source was retired.

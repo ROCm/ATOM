@@ -28,6 +28,23 @@ ReqId = str | int
 TransferId = str | int
 
 
+def answered_transfer_id(transfer_id: TransferId, server_id: str) -> str:
+    """The id a P/D producer's answer names a source by: ``transfer_id`` and the
+    producer's `server_instance_id`. Request ids start over with the producer and a
+    consumer can outlive it, so the first alone could name another request's KV. The
+    consumer sends the id back unchanged."""
+    return f"{transfer_id}@{server_id}"
+
+
+def read_transfer_id(answered_id: Any) -> tuple[TransferId, str]:
+    """The two parts of an `answered_transfer_id`; the second is empty for a
+    producer of an older version, which answered with the first alone."""
+    transfer_id, found, server_id = str(answered_id).rpartition("@")
+    if not found:
+        transfer_id, server_id = server_id, ""
+    return int(transfer_id) if transfer_id.isdecimal() else transfer_id, server_id
+
+
 def kv_config_has_producer(kv_config: object) -> bool:
     """Whether a KV config contains a P/D producer, including ``multi``.
 
