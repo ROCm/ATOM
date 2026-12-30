@@ -889,11 +889,11 @@ class EngineArgs:
             default=None,
             help="Size the per-request state pools (recurrent state, compressor "
             "rings, draft windows) for this many sequences, at least "
-            "--max-num-seqs. More slots than running requests help a P/D prefill "
-            "whose finished requests wait for the decode, a GDN / KDA model, which "
-            "keeps or builds its state checkpoints in free slots, and a "
-            "sliding-window pool; elsewhere they only take memory from the KV "
-            "pool. Default: --max-num-seqs.",
+            "--max-num-seqs. More slots than running requests help where finished "
+            "requests wait for their KV to be sent or saved (a P/D prefill), for a "
+            "GDN / KDA model, which keeps or builds its state checkpoints in free "
+            "slots, and for a sliding-window pool; elsewhere they only take memory "
+            "from the KV pool. Default: --max-num-seqs.",
         )
         parser.add_argument(
             "--gpu-memory-utilization",
