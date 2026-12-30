@@ -535,13 +535,18 @@ class ShortestFirstAdmission(ArrivalOrder):
         startup). The count stops where
         admission's probe stops (an allocation refusal, the remote-KV slots,
         an in-flight prefix wait). 0 when off, when no slot is free, or when
-        the partials would be left less than one aligned chunk unit. Probes
+        the partials would be left less than one aligned chunk unit. With
+        `skip_long`, one such unit where nothing is counted, a head has a tier
+        load coming and the first partial would fill the step: Phase 2 starts
+        the load, which computes nothing, only in a step with room left, and
+        `passes_over` keeps that room from a long prompt behind it. Probes
         without recording."""
         cap = self.reserve_tokens
         slots = sched.max_num_seqs - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
         need = 0
+        loads = False
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
         for seq in sched._waiting_prefills():
@@ -567,6 +572,7 @@ class ShortestFirstAdmission(ArrivalOrder):
                     seq.offload_joint.kv_prefix_tokens > resume
                     or self._tier_hit(sched, seq, resume) > resume
                 ):
+                    loads = True
                     continue  # Phase 2 loads it from the tier first
                 if (
                     sched._local_prefill_coalescing
@@ -584,6 +590,10 @@ class ShortestFirstAdmission(ArrivalOrder):
                 break
             need += tokens
             slots -= 1
+        if loads and not need and self.skip_long:
+            first = next(s for s in sched.running if s.is_partial_prefill)
+            if first.num_tokens - first.num_cached_tokens > budget:
+                need = sched._chunk_alignment()
         reserve = need
         # A partial's chunk is floored onto the grid: less room starves it.
         if budget - reserve < sched._chunk_alignment():

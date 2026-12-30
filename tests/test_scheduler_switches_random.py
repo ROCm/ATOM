@@ -8,12 +8,14 @@ reads, a store sends or a load fills holds what the prompt says it holds."""
 
 import os
 import random
+import time
 from types import SimpleNamespace
 
 import pytest
 from test_lmcache_mp_native_scheduler import (
     Adapter,
     _deferred_out,
+    _EarlyDelayer,
     engine_scheduler,
     storage_config,  # noqa: F401
 )
@@ -389,3 +391,68 @@ def test_random_traffic(monkeypatch, on, seed):
         f"prefills {len(run.waited)} wait mean {sum(run.waited) / len(run.waited):.1f} "
         f"max {max(run.waited)}"
     )
+
+
+def _beside_one_in_progress(monkeypatch, left, reserve="128"):
+    """One step of 256 tokens with a prompt in progress that has `left` tokens to
+    go. Behind it wait one of 900 tokens of which the tier holds 880, and one of 900
+    that nobody holds. Returns the three and what the step computes of each."""
+    for name, value in {
+        "ATOM_SCHED_SHORTEST_FIRST_AGE_S": "60",
+        "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": reserve,
+        "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT": "1",
+        "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": "1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    tier = _Tier(random.Random(0))
+    engine, _, _ = engine_scheduler(
+        monkeypatch,
+        adapter=tier,
+        pool_entries={"state": 12},
+        num_kvcache_blocks=1200,
+        max_num_seqs=8,
+        max_num_batched_tokens=256,
+        max_model_len=1024,
+        enable_rapidserve=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+    )
+    engine.set_prefill_delayer(delayer := _EarlyDelayer())
+    running, held, cold = (
+        Sequence(list(range(at, at + n)), BLOCK, has_per_req_cache=True)
+        for at, n in ((10_000, 256 + left), (20_000, 900), (30_000, 900))
+    )
+    tier.held.add(tuple(held.token_ids[:880]))
+
+    def step(*new):
+        for seq in new:
+            engine.add(seq)
+            seq.arrive_time = time.time()
+        delayer.allow = False
+        for _ in range(8):  # the lookups answer while the delayer holds
+            engine.schedule()
+        delayer.allow = True
+        batch, _ = engine.schedule()
+        return batch, dict(zip(batch.req_ids, batch.num_scheduled_tokens, strict=True))
+
+    batch, tokens = step(running)
+    assert tokens == {running.id: 256}
+    engine.postprocess([running], _deferred_out([]), batch=batch)
+    assert running.is_partial_prefill
+    _, tokens = step(cold, held)
+    return running, held, cold, tokens
+
+
+def test_a_cold_long_prompt_does_not_take_what_a_load_leaves(monkeypatch):
+    """The prompt in progress goes on after the step. The one the tier holds starts
+    its load, which computes nothing; the cold one behind it must not take the room
+    left and become a second prompt in progress, ahead of every shorter one."""
+    running, held, cold, tokens = _beside_one_in_progress(monkeypatch, 562)
+    assert tokens == {running.id: 192}
+    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert cold.status == SequenceStatus.WAITING and not cold.block_table
+
+
+def test_a_cold_long_prompt_starts_in_the_last_step_of_the_one_before(monkeypatch):
+    running, held, cold, tokens = _beside_one_in_progress(monkeypatch, 50)
+    assert tokens == {running.id: 50, cold.id: 192}
+    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
