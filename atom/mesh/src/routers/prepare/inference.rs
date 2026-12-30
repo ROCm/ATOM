@@ -34,6 +34,14 @@ impl InferenceMetadata {
         self.media_count > 0
     }
 
+    /// Puts the digest of the request's salt ([`PrefixCacheUse::salt_digest`]) in front
+    /// of its routing text, where it has one: a request without text stays without.
+    pub(crate) fn lead_with_salt_digest(&mut self, salt_digest: &str) {
+        if !self.text.is_empty() {
+            self.text.insert_str(0, salt_digest);
+        }
+    }
+
     /// What placement is told of the request, sent over HTTP with `headers`: its text
     /// and `tokens`, as the policies take them, and what ingress read of it.
     pub(crate) fn descriptor<'a>(
@@ -245,6 +253,23 @@ struct VllmCacheFields {
     logprobs: serde_json::Value,
 }
 
+impl VllmCacheFields {
+    /// The fields of a body that gives one of them more than once, which the reading
+    /// above refuses: the last of each, as a JSON parser that keeps the last of a
+    /// repeated name takes them (Python's, which the engine's server reads a body with).
+    fn last_given(body: &[u8]) -> Self {
+        let mut sent: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(body).unwrap_or_default();
+        let mut field = |name: &str| sent.remove(name).unwrap_or_default();
+        Self {
+            cache_salt: field("cache_salt"),
+            prompt_logprobs: field("prompt_logprobs"),
+            echo: field("echo"),
+            logprobs: field("logprobs"),
+        }
+    }
+}
+
 /// A media part's kind and URL; `None` for text.
 fn media_url(part: &ContentPart) -> Option<(&'static str, &str)> {
     match part {
@@ -326,23 +351,17 @@ fn media_digest(kind: &str, url: &str) -> String {
     )
 }
 
-/// A request's `cache_salt` in front of its routing text: an engine shares no block
-/// between two salts, and the text tree then shares no prefix between them.
-fn salt_digest(salt: &str) -> String {
-    format!(
-        "\u{1}salt:{:016x}\u{1}",
-        xxhash_rust::xxh3::xxh3_64(salt.as_bytes())
-    )
-}
-
-/// What an engine's prefix cache is to a request whose `cache_salt` is `cache_salt`, and
-/// the salt's digest: salted where it is a string that is not empty, as the engine takes
-/// one.
-fn salted(cache_salt: &serde_json::Value) -> (PrefixCacheUse, Option<String>) {
-    match cache_salt.as_str().filter(|salt| !salt.is_empty()) {
-        Some(salt) => (PrefixCacheUse::Salted, Some(salt_digest(salt))),
-        None => (PrefixCacheUse::ByTokens, None),
-    }
+/// What an engine's prefix cache is to a request whose `cache_salt` is `cache_salt`,
+/// which the engine reads cached blocks for or not, and the salt's digest
+/// ([`PrefixCacheUse::salt_digest`]): salted where it is a string that is not empty, as
+/// the engine takes one.
+fn prefix_cache_use(
+    cache_salt: &serde_json::Value,
+    is_read: bool,
+) -> (PrefixCacheUse, Option<String>) {
+    let salt = cache_salt.as_str().filter(|salt| !salt.is_empty());
+    let digest = salt.map(PrefixCacheUse::salt_digest);
+    (PrefixCacheUse::of(digest.is_some(), is_read), digest)
 }
 
 impl InferenceRequest for CompletionRequest {
@@ -581,7 +600,7 @@ impl ParsedInference {
 
     /// What a vLLM engine's prefix cache is to the request, sent as `body`, and for a
     /// request with a salt the digest that goes in front of its routing text
-    /// ([`salt_digest`]). The engine hashes the first block of a prompt with a
+    /// ([`PrefixCacheUse::salt_digest`]). The engine hashes the first block of a prompt with a
     /// `cache_salt` with the salt and every later block with the hash before it, so no
     /// block of it has the key its tokens give. It reads no cached block, on its device
     /// or from a store, for a request that asks for prompt logprobs: with
@@ -589,29 +608,31 @@ impl ParsedInference {
     /// its prompt's too (0 where left out, and in `8a13616` where null; 0.31.0 keeps a
     /// null, and such a chat is taken as unread for both); or with a completion's `echo`
     /// and `logprobs`. `echo` is set unless false or null, as the engine reads it. A
-    /// request that is both is unread. The body is read as sent: the typed chat keeps
-    /// neither the salt nor `prompt_logprobs` nor `echo`. A body that repeats one of
-    /// these fields, which the typed request accepts, cannot be read of them and is
-    /// taken as unread. A message and a response take a salt too, and no prompt
-    /// logprobs; `/generate` is not vLLM's. vLLM `8a13616` and 0.31.0 (`db9527a`).
+    /// request that is both is both: the blocks its engine then holds are its salt's, so
+    /// its digest is returned for it too. The body is read as sent: the typed chat keeps
+    /// neither the salt nor `prompt_logprobs` nor `echo`. Of a field the body gives more
+    /// than once, which the typed request accepts, the last counts
+    /// ([`VllmCacheFields::last_given`]). A message and a response take a salt too, and
+    /// no prompt logprobs; `/generate` is not vLLM's. vLLM `8a13616` and 0.31.0
+    /// (`db9527a`).
     pub(crate) fn vllm_prefix_cache(&self, body: &[u8]) -> (PrefixCacheUse, Option<String>) {
         let chat = match self {
             Self::Chat(_) => true,
             Self::Completion(_) => false,
-            Self::Messages(sent) | Self::Responses(sent) => return salted(&sent["cache_salt"]),
+            Self::Messages(sent) | Self::Responses(sent) => {
+                return prefix_cache_use(&sent["cache_salt"], true)
+            }
             Self::Generate(_) => return (PrefixCacheUse::ByTokens, None),
         };
-        let Ok(fields) = serde_json::from_slice::<VllmCacheFields>(body) else {
-            return (PrefixCacheUse::Unread, None);
-        };
+        let fields = serde_json::from_slice::<VllmCacheFields>(body)
+            .unwrap_or_else(|_| VllmCacheFields::last_given(body));
         let echo = !matches!(
             fields.echo,
             serde_json::Value::Null | serde_json::Value::Bool(false)
         );
-        if !fields.prompt_logprobs.is_null() || (echo && (chat || !fields.logprobs.is_null())) {
-            return (PrefixCacheUse::Unread, None);
-        }
-        salted(&fields.cache_salt)
+        let is_read =
+            fields.prompt_logprobs.is_null() && !(echo && (chat || !fields.logprobs.is_null()));
+        prefix_cache_use(&fields.cache_salt, is_read)
     }
 
     /// Routing metadata with its text and, for a chat with media, its
@@ -986,7 +1007,7 @@ mod tests {
 
     #[test]
     fn what_vllms_prefix_cache_is_to_a_request_is_told_from_its_body() {
-        use PrefixCacheUse::{ByTokens, Salted, Unread};
+        use PrefixCacheUse::{ByTokens, Salted, SaltedUnread, Unread};
         let chat = |fields: &str| {
             format!(r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}]{fields}}}"#)
         };
@@ -1031,17 +1052,34 @@ mod tests {
                 Unread,
             ),
             (completions, completion(r#","logprobs":5"#), ByTokens),
-            // Unread, whatever its salt.
+            // Both, with a salt and prompt logprobs.
             (
                 chats,
                 chat(r#","cache_salt":"tenant-a","prompt_logprobs":1"#),
-                Unread,
+                SaltedUnread,
             ),
-            // A field given twice: the typed request takes the body, the fields are not read.
+            (
+                chats,
+                chat(r#","cache_salt":"tenant-a","echo":true"#),
+                SaltedUnread,
+            ),
+            (
+                completions,
+                completion(r#","cache_salt":"tenant-a","echo":true,"logprobs":0"#),
+                SaltedUnread,
+            ),
+            // Of a field given twice, which the typed request takes, the last counts.
             (
                 chats,
                 chat(r#","cache_salt":"tenant-a","cache_salt":"tenant-b""#),
-                Unread,
+                Salted,
+            ),
+            (chats, chat(r#","echo":true,"echo":false"#), ByTokens),
+            (chats, chat(r#","echo":false,"echo":true"#), Unread),
+            (
+                completions,
+                completion(r#","prompt_logprobs":1,"prompt_logprobs":null"#),
+                ByTokens,
             ),
             // A message and a response take a salt, and no prompt logprobs.
             (
@@ -1069,12 +1107,39 @@ mod tests {
         ] {
             let (told, salt) = told(route, &body);
             assert_eq!(told, prefix_cache, "{body}");
-            assert_eq!(salt.is_some(), prefix_cache == Salted, "{body}");
+            assert_eq!(salt.is_some(), prefix_cache.is_salted(), "{body}");
         }
-        // A salt's digest is its own.
-        let digest = |salt: &str| told(chats, &chat(&format!(r#","cache_salt":"{salt}""#))).1;
-        assert_eq!(digest("tenant-a"), digest("tenant-a"));
-        assert_ne!(digest("tenant-a"), digest("tenant-b"));
+        // A salt's digest is its own, read for it or not.
+        let digest = |fields: &str| told(chats, &chat(fields)).1;
+        let salt_a = Some(PrefixCacheUse::salt_digest("tenant-a"));
+        assert_eq!(digest(r#","cache_salt":"tenant-a""#), salt_a);
+        assert_eq!(
+            digest(r#","cache_salt":"tenant-a","prompt_logprobs":1"#),
+            salt_a
+        );
+        let salt_b = digest(r#","cache_salt":"tenant-b""#);
+        assert!(salt_b.is_some() && salt_b != salt_a);
+        // Of a salt given twice, the last is the request's.
+        let repeated = digest(r#","cache_salt":"tenant-a","cache_salt":"tenant-b""#);
+        assert_eq!(repeated, salt_b);
+    }
+
+    /// A salt's digest goes in front of a request's routing text, and a request without
+    /// text stays without.
+    #[test]
+    fn a_salts_digest_leads_the_routing_text_where_there_is_one() {
+        let body = r#"{"model":"m","prompt":"hi"}"#;
+        let parsed = ParsedInference::parse("/v1/completions", body.as_bytes()).unwrap();
+        let digest = PrefixCacheUse::salt_digest("tenant-a");
+        let mut metadata = parsed.metadata();
+        metadata.lead_with_salt_digest(&digest);
+        assert_eq!(metadata.text, format!("{digest}hi"));
+        let mut without_text = InferenceMetadata {
+            text: String::new(),
+            ..parsed.metadata()
+        };
+        without_text.lead_with_salt_digest(&digest);
+        assert_eq!(without_text.text, "");
     }
 
     /// What ingress read of a request reaches placement: its media, and what its

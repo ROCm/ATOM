@@ -564,11 +564,13 @@ it, and a rule names one: the router would count blocks that engine does not loa
 Two kinds of request to a vLLM backend (`--backend vllm`) are matched against neither the
 index nor the stores. One with a `cache_salt`: the engine hashes its first block with the
 salt and each later block with the hash before it, so no block of it has the key its
-tokens give. It is placed by the text tree, where its text follows a digest of its salt:
-the requests of one salt match one another and no others. One that asks for prompt
-logprobs (`prompt_logprobs`, a chat's `echo`, or a completion's `echo` with `logprobs`):
-the engine reads no cached block for it, on its device or from a store. It is credited
-nothing a worker holds, placed by load and charged its whole prompt. Both keep their
+tokens give. It is placed by the text tree, where its text follows a digest of its salt
+and a match counts from after the digest: a request is matched to what the requests of
+its salt left, and to no other's. One that asks for prompt logprobs (`prompt_logprobs`,
+a chat's `echo`, or a completion's `echo` with `logprobs`): the engine reads no cached
+block for it, on its device or from a store. `cache_aware` and `agentic` credit it
+nothing a worker holds, place it by load and charge its whole prompt; the tree learns
+where its text went, behind its salt's digest where it has a salt too. Both keep their
 tokens, which size them. The router reads these fields from a request as it is sent over
 HTTP; over gRPC it sends an engine none of them. A worker that reads several stores, the
 one it reports and those declared that name it, is counted what the first of them that

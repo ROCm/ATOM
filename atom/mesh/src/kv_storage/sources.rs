@@ -422,10 +422,10 @@ impl StorageSources {
     /// it, what the first of them that adds to its device gives it, in the order the
     /// router heard of them (declared stores in the order they are declared), as vLLM's
     /// `MultiConnector` loads from the first of its connectors with a hit. A store that
-    /// could add nothing to a worker's device even if it held the whole prompt says
-    /// nothing of that worker, answered or not. None where a store that could add does
-    /// not answer before one that does add. Every store is
-    /// asked once a call, all at once: a request routed again, as on a retry, asks again.
+    /// could add nothing to a worker's device even if it held every block of the prompt
+    /// that has a key says nothing of that worker, answered or not. None where a store
+    /// that could add does not answer before one that does add. Every store is asked
+    /// once a call, all at once: a request routed again, as on a retry, asks again.
     /// A declared store is not asked for a reader whose engine hashes its blocks
     /// otherwise than the store's rule: it counts as reading none.
     pub async fn cached_tokens(&self, tokens: &[u32], workers: &[(&str, u32)]) -> Vec<Option<u32>> {
