@@ -632,17 +632,16 @@ class WritePathTest(unittest.TestCase):
 
     def test_a_malformed_push_request_is_dropped_not_raised(self):
         conn = self.make(producer=True)
-        # Queued, it would take down the producer rank's worker loop.
-        with self.assertLogs("atom", "ERROR") as logs:
-            for bad in (
-                {},
-                {"transfer_id": "not-an-id"},
-                ["not", "a", "dict"],
-                self.push_request(decode_host=None),
-                self.push_request(decode_server_id=["not", "a", "name"]),
-            ):
+        for bad in (
+            {},
+            {"transfer_id": "not-an-id"},
+            ["not", "a", "dict"],
+            self.push_request(decode_host=None),
+            self.push_request(decode_server_id=["not", "a", "name"]),
+        ):
+            # Queued, it would take down the producer rank's worker loop.
+            with self.assertLogs("atom", "ERROR"):
                 conn._queue_write_request(bad)
-        self.assertEqual(len(logs.output), 5)
         self.assertTrue(conn._write_requests.empty())
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())

@@ -340,23 +340,13 @@ class MoRIIOWrapper:
             return
 
         id_list = req_ids if isinstance(req_ids, list) else [req_ids]
-        with self._sockets_lock:
-            path, sock = self._dealer(remote_ip, remote_port)
-            try:
-                for rid in id_list:
-                    rid_str = str(rid) if isinstance(rid, int) else rid
-                    if not isinstance(rid_str, str):
-                        logger.warning(
-                            "Skipping non-string req_id of type %s", type(rid)
-                        )
-                        continue
-                    sock.send_multipart(
-                        [MoRIIOConstants.POP_DONE_RECV, rid_str.encode("utf-8")]
-                    )
-            except Exception as e:
-                logger.error("Failed to send notification to %s: %s", path, e)
-                self._sockets.pop(path, None)
-                raise
+        for rid in id_list:
+            rid_str = str(rid) if isinstance(rid, int) else rid
+            if not isinstance(rid_str, str):
+                logger.warning("Skipping non-string req_id of type %s", type(rid))
+                continue
+            frames = [MoRIIOConstants.POP_DONE_RECV, rid_str.encode("utf-8")]
+            self.send_message(frames, remote_ip, remote_port)
 
     def send_message(
         self, frames: list[bytes], remote_ip: str, remote_port: str | int

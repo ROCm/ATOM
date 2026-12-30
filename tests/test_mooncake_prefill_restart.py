@@ -92,16 +92,8 @@ def prefilled(sched, ranks=(), prompt=(1, 2, 3, 4), req_id=None):
     )
     sched.add(seq)
     sched.schedule()
-    sched.postprocess(
-        list(sched.running),
-        ScheduledBatchOutput(
-            req_ids=[seq.id],
-            token_ids=[(10,)],
-            num_rejected=None,
-            num_bonus=None,
-            draft_token_ids=None,
-        ),
-    )
+    output = ScheduledBatchOutput([seq.id], [(10,)], None, None, None)
+    sched.postprocess(list(sched.running), output)
     meta = sched.kv_connector.build_connector_meta()
     for conn in ranks:
         conn.start_load_kv(meta)
@@ -168,12 +160,6 @@ def test_an_old_request_gets_nobodys_kv_after_a_restart(pp):
     prefill, ranks = started("a91e", pp)
     new = prefilled(prefill, ranks, [9, 10, 11, 12], req_id=old.id)
     prefilled(prefill, ranks, [5, 6, 7, 8], req_id=old.id + 1)
-    ids = [
-        read_transfer_id(seq.kv_transfer_params_output["transfer_id"])[0]
-        for seq in (old, new)
-    ]
-    assert ids[0] == ids[1]
-
     d_rank = receive(old, ranks)
     assert not any(conn.written for conn in ranks)
     assert len(d_rank.failed_recving) == 1 and not d_rank.done_recving

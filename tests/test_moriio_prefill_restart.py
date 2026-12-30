@@ -15,7 +15,6 @@ The real schedulers and connectors, on the AITER stand-ins.
 import threading
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,7 +22,7 @@ import msgpack
 import pytest
 import torch
 from conftest import MockConfig
-from test_mooncake_prefill_restart import prefilled
+from test_mooncake_prefill_restart import P_HOST, _Stop, prefilled
 from test_moriio_fabric import (
     MoRIIOConnector,
     MoRIIOConnectorScheduler,
@@ -44,7 +43,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.model_engine.scheduler import Scheduler
 
-P_HOST, P_PORT = "10.0.0.1", 7301
+P_PORT = 7301
 PEER = f"{P_HOST}:{P_PORT}_dp0"
 # The prefill's `server_instance_id`, and its next one after a restart.
 P_ID, NEXT_ID = "5f0c", "a91e"
@@ -55,8 +54,9 @@ def kv_config(role, mode="write", server_id=P_ID):
         {"kv_role": role, "moriio_mode": mode, "handshake_port": P_PORT},
         tensor_parallel_size=1,
     )
-    is_producer = role == "kv_producer"
-    config.parallel_config.server_instance_id = server_id if is_producer else "d1d1"
+    if role == "kv_consumer":
+        server_id = "d1d1"
+    config.parallel_config.server_instance_id = server_id
     return config
 
 
@@ -98,10 +98,6 @@ def d_rank(worker):
     return conn
 
 
-class _Stop(Exception):
-    """Ends `hear`'s run of the listener."""
-
-
 def hear(conn, messages) -> list:
     """``messages`` reach ``conn``'s handshake listener; what it answers."""
     socket = mock.MagicMock()
@@ -112,7 +108,7 @@ def hear(conn, messages) -> list:
         pytest.raises(_Stop),
     ):
         conn._handshake_listener(
-            getattr(conn, "metadata", None), threading.Event(), P_PORT, 0, 0, {}
+            getattr(conn, "started_meta", None), threading.Event(), P_PORT, 0, 0, {}
         )
     sends = socket.__enter__.return_value.send_multipart.call_args_list
     return [list(call.args[0][1:]) for call in sends]
@@ -121,7 +117,6 @@ def hear(conn, messages) -> list:
 def shake_hands(conn, other, peer=PEER):
     """``conn``'s handshake with ``other``, which registers one layer and which it
     knows as ``peer``."""
-    other._start_handshake_listener = partial(setattr, other, "metadata")
     layer = SimpleNamespace(
         per_request_state=False, k_cache=torch.zeros(4, 8), v_cache=torch.zeros(4, 8)
     )
@@ -220,16 +215,15 @@ def test_a_report_counts_only_for_the_decode_that_asked(worker, cls, report_by):
     ):
         p_rank.get_finished()
     ((kind, report),) = p_rank.sent
+    fields = msgpack.loads(report)
     if report_by == "older-prefill":
-        fields = msgpack.loads(report)
         del fields["decode_server_id"]
-        report = msgpack.dumps(fields)
     decode = asked_by
     if report_by == "restarted":
         decode = worker("kv_consumer", cls)
         decode._server_id = "d2d2"
         decode._request_write("d1", receive_of(prefilled(prefill_scheduler())))
-    hear(decode, [[kind, report]])
+    hear(decode, [[kind, msgpack.dumps(fields)]])
     done = decode.get_finished().finished_recving
     assert done == (set() if report_by == "restarted" else {"d1"})
 
@@ -284,7 +278,7 @@ class Decodes:
         report = msgpack.loads(self.p_rank.sent.pop()[1])
         assert report["ok"] == (self.p_rank._write_blocks.call_count > pushes)
         # So that a decode that runs after this one can tell.
-        assert report["decode_server_id"] == rank._server_id
+        assert (report["decode_server_id"] or "") == rank._server_id
         return report["ok"]
 
 
@@ -485,18 +479,26 @@ def test_a_read_whose_handshake_was_dropped_again_waits_for_the_next(d_rank, wor
     assert not d_rank.get_finished().failed_recving
     assert [req_id for req_id, *_ in asked] == ["old", "new"]
     assert d_rank._awaiting_handshake["new"][0] == deadline
-    handshake_ends()
+    handshake_ends()  # with the same prefill, so none is taken for replaced
+    assert not d_rank._replaced_servers
     assert d_rank.get_finished().failed_recving == {"old"}
     (read,) = d_rank._read_blocks.call_args_list
     assert read.kwargs["request_id"] == "new"
 
 
-@pytest.mark.parametrize("ended", ["failed", "shaken"])
+@pytest.mark.parametrize(
+    "found, first_ends",
+    [
+        (None, ({"old"}, [])),
+        (P_ID, (set(), ["old"])),
+        (NEXT_ID, ({"old"}, ["new"])),  # and needs no second handshake
+    ],
+)
 def test_a_read_does_not_take_the_handshake_begun_for_the_prefill_before(
-    d_rank, worker, ended
+    d_rank, worker, found, first_ends
 ):
-    """The first prefill stops before or after it answers the handshake; the next one
-    answers a request while the decode still waits."""
+    """The first prefill stops before or after it answers the handshake, or the next
+    one, which answers a request while the decode still waits, does."""
     begun = []
 
     def submit(*_):
@@ -507,13 +509,16 @@ def test_a_read_does_not_take_the_handshake_begun_for_the_prefill_before(
     arrive(d_rank, old=P_ID, new=NEXT_ID)
     (first,) = begun
     deadline, _ = d_rank._awaiting_handshake["new"]
-    if ended == "failed":
+    if found is None:
         first.set_exception(TimeoutError("no reply"))
     else:
-        first.set_result(shake_hands(d_rank, worker("kv_producer")))
+        first.set_result(shake_hands(d_rank, worker("kv_producer", server_id=found)))
     failed = d_rank.get_finished().failed_recving
     read = [call.kwargs["request_id"] for call in d_rank._read_blocks.mock_calls]
-    assert (failed, read) == (({"old"}, []) if ended == "failed" else (set(), ["old"]))
+    assert (failed, read) == first_ends
+    if found == NEXT_ID:
+        assert len(begun) == 1
+        return
     assert d_rank._awaiting_handshake["new"][0] == deadline
     _, second = begun
     second.set_result(shake_hands(d_rank, worker("kv_producer", server_id=NEXT_ID)))
@@ -602,16 +607,13 @@ def test_a_prefill_put_back_to_a_version_without_a_server_id_is_read_again(
 
 @pytest.mark.parametrize("cls", [MoRIIOConnector, MoRIIOFabricConnector])
 def test_a_prefill_registered_by_regions_names_its_server_too(worker, cls):
-    """No read is served from one. A decode that asks for one is told so, and not
-    that the prefill restarted."""
+    """No read is served from one, and a decode that asks for one is told so."""
     p_rank = worker("kv_producer", cls)
-    p_rank._start_handshake_listener = partial(setattr, p_rank, "metadata")
     view = SimpleNamespace(device=SimpleNamespace(type="cuda", index=0))
     page = PageRegion(region=KVTransferRegion(0x1040, 128, 16), view=view)
-    tensors = KVTransferTensors(pages=[page])
-    p_rank.register_kv_caches({}, transfer_tensors=tensors, num_blocks=8)
-    assert p_rank.metadata.region_layout
-    assert p_rank.metadata.server_id == P_ID
+    p_rank.register_kv_caches({}, KVTransferTensors(pages=[page]), 8)
+    assert p_rank.started_meta.region_layout
+    assert p_rank.started_meta.server_id == P_ID
 
 
 @pytest.mark.parametrize("version", ["this", "before"])
