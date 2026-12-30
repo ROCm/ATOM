@@ -74,7 +74,7 @@ def _encode_bucket(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not weights:
         raise ValueError("cannot encode an empty weight bucket")
-    prepared: list[tuple[str, torch.Tensor]] = []
+    pieces: list[torch.Tensor] = []
     entries: list[dict[str, Any]] = []
     offset = 0
     for name, tensor in weights:
@@ -92,21 +92,30 @@ def _encode_bucket(
                 "nbytes": nbytes,
             }
         )
-        prepared.append((name, value))
+        pieces.append(value.reshape(-1).view(torch.uint8))
         offset += nbytes
 
-    device = prepared[0][1].device
-    payload = torch.empty(offset, dtype=torch.uint8, device=device)
-    for entry, (_, value) in zip(entries, prepared):
-        start = int(entry["offset"])
-        end = start + int(entry["nbytes"])
-        payload[start:end].copy_(value.view(torch.uint8).reshape(-1))
+    # A batched cat trades copy bandwidth for fewer launches. On MI355X
+    # with 1 GiB buckets it wins at 192+ expert pieces, but loses at 128.
+    # Keep large tensors on the copy path, including single-tensor snapshots.
+    device = pieces[0].device
+    if (
+        len(pieces) >= 192
+        and offset <= len(pieces) * (6 << 20)
+        and all(piece.device == device for piece in pieces)
+    ):
+        payload = torch.cat(pieces)
+    else:
+        payload = torch.empty(offset, dtype=torch.uint8, device=device)
+        for entry, piece in zip(entries, pieces):
+            start = entry["offset"]
+            payload[start : start + entry["nbytes"]].copy_(piece)
 
     frame = entries
     if publication is not None:
         frame, payload = publication.pack(entries, payload, codec)
     raw_meta = json.dumps(frame, separators=(",", ":")).encode("utf-8")
-    metadata = torch.tensor(list(raw_meta), dtype=torch.uint8, device=device)
+    metadata = torch.frombuffer(bytearray(raw_meta), dtype=torch.uint8).to(device)
     return metadata, payload
 
 

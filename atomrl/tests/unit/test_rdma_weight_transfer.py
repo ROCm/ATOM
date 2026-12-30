@@ -1002,3 +1002,28 @@ def test_lm_head_exact_mapping_requires_identical_shape():
     tracker.observe_source([(name, torch.ones(4))])
 
     assert tracker.finalize()["exact_name_mappings"] == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_bucket_payload_and_metadata_are_independent():
+    view = torch.arange(24, dtype=torch.bfloat16, device="cuda").view(4, 6).t()
+    scalar = torch.tensor(-3.0, device="cuda")
+    for weights in ([("view", view)], [("view", view), ("scalar", scalar)]):
+        meta, payload = rdma._encode_bucket(weights)
+        frames = json.loads(bytes(meta.cpu().tolist()))
+        assert [f["name"] for f in frames] == [name for name, _ in weights]
+        assert frames[0]["shape"] == [6, 4]
+        assert frames[-1]["offset"] == (0 if len(weights) == 1 else view.nbytes)
+        ref = torch.cat([v.contiguous().reshape(-1).view(torch.uint8) for _, v in weights])
+        assert torch.equal(payload, ref)
+        payload.zero_()
+        assert scalar.item() == -3 and view[1, 0].item() == 1
+    _, payload = rdma._encode_bucket([("scalar", scalar)])
+    scalar.zero_()
+    assert payload.view(torch.float32).item() == -3
+    shards = torch.arange(192 * 32, device="cuda").reshape(192, 32).bfloat16()
+    meta, payload = rdma._encode_bucket([(str(i), row) for i, row in enumerate(shards)])
+    assert json.loads(bytes(meta.cpu().tolist()))[-1]["offset"] == 191 * 64
+    assert torch.equal(payload, shards.flatten().view(torch.uint8))
+    payload.zero_()
+    assert shards[-1, -1].item() > 0
