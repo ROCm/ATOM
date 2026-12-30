@@ -675,6 +675,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fp8/fp4 MEGA_DISPATCH_WIRE; otherwise it is ignored and dispatch runs on
     # mori.
     "ATOM_MEGA_STAGE1_FUSED": lambda: (os.getenv("ATOM_MEGA_STAGE1_FUSED", "1") == "1"),
+    # 1: under ATOM_MORI_V2, MegaMoE runs a target layer's separate MXFP8 shared
+    # expert (DeepSeek-V4.1) inside its own call. Needs TP 1,
+    # ATOM_MEGA_STAGE2_FUSED=1 and an aiter with ROCm/aiter#7345; the shared
+    # expert stays apart, with a warning, where a layer cannot.
+    "ATOM_MEGA_LOCAL_SHARED_EXPERT": lambda: (
+        os.getenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "0") == "1"
+    ),
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4
     # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)

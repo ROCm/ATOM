@@ -87,6 +87,10 @@ from atom.model_ops.communication_op import (
 )
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.fused_moe.flydsl_mega_experts import attach_mega_shared_expert
+from atom.model_ops.fused_moe.mori_v2_shared_expert import (
+    attach_mori_shared_expert,
+    refresh_shared_weights,
+)
 from atom.model_ops.indexer import (
     MFMA,
     NATURAL,
@@ -3300,6 +3304,15 @@ class MoE(nn.Module):
             # custom_routing_function hook (added in atom/model_ops/moe.py).
             self.experts.custom_routing_function = self._hash_topk
 
+        # gfx1250's MegaMoE may run a target layer's shared expert inside its own
+        # call (ATOM_MEGA_LOCAL_SHARED_EXPERT). Before the stream choice below:
+        # such a layer has no shared expert left to put on a side stream.
+        mega_runs_shared = attach_mori_shared_expert(
+            self.experts,
+            self.shared_experts,
+            is_draft_layer=layer_id >= args.n_layers,
+            tp_size=self.tp_size,
+        )
         # Dual-stream: run shared_experts on `alt_stream` in parallel with
         # routed experts on the current stream. Mirrors V2's pattern. Only
         # active when shared_experts exist (not fused into routed) AND the
@@ -3309,6 +3322,7 @@ class MoE(nn.Module):
         # with more rows than its step's bound (set below) stays single-stream.
         self._use_dual_stream = (
             self.shared_experts is not None
+            and not mega_runs_shared
             and self.alt_stream is not None
             and envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
             and self.experts.allows_concurrent_shared_stream
@@ -3347,6 +3361,17 @@ class MoE(nn.Module):
             get_current_atom_config().compilation_config.static_forward_context[
                 prefix
             ] = self
+
+    # `refresh_shared_weights` rewrites its copies where they are, so a weight
+    # cache `load` may run the hook again (`post_load_refusal`).
+    post_load_in_place = True
+
+    def after_weight_update(self) -> None:
+        """The parameters were rewritten in place (a weight sync, or a weight
+        cache daemon's load): MegaMoE's copy of the shared expert follows."""
+        refresh_shared_weights(self.experts)
+
+    post_load = after_weight_update
 
     def _hash_topk(
         self,

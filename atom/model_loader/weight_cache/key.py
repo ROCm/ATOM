@@ -76,6 +76,8 @@ _ENV_VARS = (
     # Whether the shared expert runs on a side stream: post-load processing
     # goes by it where a layer hands that expert its input already quantized.
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD",
+    # MegaMoE running it takes it off that stream.
+    "ATOM_MEGA_LOCAL_SHARED_EXPERT",
     # What attention makes of its weights after loading.
     "ATOM_FORCE_ATTN_TRITON",
     "ATOM_USE_UNIFIED_ATTN",

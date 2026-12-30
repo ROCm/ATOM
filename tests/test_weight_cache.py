@@ -432,6 +432,7 @@ def test_the_tensors_of_the_checkpoint_held_are_read_once_from_what_was_loaded(
         # Whether the shared expert has a side stream, which a model's
         # post-load processing goes by.
         "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD",
+        "ATOM_MEGA_LOCAL_SHARED_EXPERT",
         # Read by the MoE method online quantization creates while loading,
         # which a server gets as the daemon built it.
         "AITER_FLYDSL_USE_HERD",

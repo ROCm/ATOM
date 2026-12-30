@@ -1193,6 +1193,7 @@ def _mxfp4_method_with_recording_experts(atom_modules):
         w13_bias=None,
         w2_bias=None,
         expert_mask=None,
+        _shared_in_expert=None,
     )
     return method, layer
 
@@ -1227,6 +1228,31 @@ def test_mxfp4_apply_hands_the_shared_output_to_fused_experts(
         assert passed["shared_ready"] is ready
     else:
         assert "shared_add" not in passed and "shared_ready" not in passed
+    assert "shared_experts" not in passed
+
+
+def test_mxfp4_apply_hands_an_attached_shared_expert_to_fused_experts(
+    monkeypatch, atom_modules
+):
+    """A shared expert MegaMoE runs itself (`attach_mori_shared_expert`) goes to
+    ``fused_experts`` prepared from this call's rows."""
+    method, layer = _mxfp4_method_with_recording_experts(atom_modules)
+    layer._shared_in_expert = object()
+    prepared = MagicMock(name="local_shared_experts")
+    monkeypatch.setattr(
+        "atom.model_ops.fused_moe.mori_v2_shared_expert.local_shared_experts", prepared
+    )
+    hidden_states = torch.randn(4, 8)
+    method.apply(
+        layer=layer,
+        x=hidden_states,
+        topk_weights=torch.rand(4, 2),
+        topk_ids=torch.zeros(4, 2, dtype=torch.int32),
+    )
+    prepared.assert_called_once_with(layer, hidden_states)
+    passed = method.fused_experts.call_args.kwargs
+    assert passed["shared_experts"] is prepared.return_value
+    assert "shared_add" not in passed
 
 
 @pytest.mark.parametrize(
