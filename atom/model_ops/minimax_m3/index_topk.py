@@ -1509,6 +1509,14 @@ def _fly_block_topk(topk):
     return block_topk if block_topk.enabled(topk) else None
 
 
+def _one_wave_rows(fly, heads: int) -> int:
+    """The fewest rows (queries x index heads) of a prefill the one-wave selector ``fly``
+    takes: its own bound, or those of ``ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS`` queries
+    where that is set and they are fewer."""
+    step_rows = envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS
+    return min(fly.MIN_ROWS, step_rows * heads) if step_rows > 0 else fly.MIN_ROWS
+
+
 def _launch_sparse_block_table_emit(
     topk_idx,
     *,
@@ -1605,7 +1613,7 @@ def _launch_select(
     rows = score.shape[0] * score.shape[1]
     if (
         fly is not None
-        and rows >= fly.MIN_ROWS
+        and rows >= _one_wave_rows(fly, score.shape[0])
         and n_valid_column_per_row is not None
         and n_valid_column_per_row.shape[0] == rows
     ):
@@ -2463,6 +2471,15 @@ def _flydsl_prefill_topk_opts(spec: str) -> tuple[tuple[str, int], ...]:
     return tuple(opts)
 
 
+def _flydsl_scorer_takes(longest: int, rows: int) -> bool:
+    """Whether aiter's FlyDSL prefill scorer is for a call of ``rows`` rows, ``longest``
+    of them its longest request's: that request has
+    ``ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS``, or all together
+    ``ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS`` (0: off)."""
+    step_rows = envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS
+    return longest >= envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS or 0 < step_rows <= rows
+
+
 def _flydsl_prefill_scorer(
     idx_q,
     index_kv_cache,
@@ -2477,15 +2494,16 @@ def _flydsl_prefill_scorer(
 ):
     """aiter's FlyDSL prefill scorer unless ``ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL``
     is off, when it serves the call (gfx1250, FP4 index cache, a prefill of
-    at least ``ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS`` rows), else None.
+    the rows `_flydsl_scorer_takes` asks for), else None.
 
     MI455X, one TP4 rank, 14336 new on 99968 cached: 97 us against Triton's 172
     (score + select + emit 141 against 216), bit for bit; short prefills (300
-    rows) run 2-4 us slower than Triton, hence the row bound."""
+    rows) run 2-4 us slower than Triton, hence the row bound. That is one index
+    head a rank: with four it is ahead from 128 rows a step."""
     if (
         index_kv_scale is None
         or not envs.ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL
-        or max_query_len < envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS
+        or not _flydsl_scorer_takes(max_query_len, idx_q.shape[0])
     ):
         return None
     index_score_prefill_nvfp4 = ext_kernels.aiter(

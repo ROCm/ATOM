@@ -387,6 +387,23 @@ class TestOneWaveSelector:
         assert self._launch(m, monkeypatch, decode=1) == 1
         assert not fly.calls
 
+    @pytest.mark.parametrize(
+        "queries, step_rows, one_wave",
+        [
+            (QUERIES - 1, "0", False),  # its own bound: QUERIES
+            (QUERIES - 1, str(QUERIES - 1), True),
+            (QUERIES - 2, str(QUERIES - 1), False),
+            (QUERIES, "100", True),  # never a higher bound than its own
+        ],
+    )
+    def test_the_rows_of_the_step_switch(
+        self, m, monkeypatch, fly, queries, step_rows, one_wave
+    ):
+        monkeypatch.setenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", step_rows)
+        assert self._launch(m, monkeypatch, queries=queries) == (not one_wave)
+        assert len(fly.calls) == one_wave
+        assert self._launch(m, monkeypatch, queries=queries, decode=1) == 1
+
     def _stands_in(self, m, monkeypatch, blocks, queries):
         """Whether the scorer + this selector run where aiter prefers its fused op."""
         op = ModuleType("aiter.ops.flydsl.index_score_prefill")
@@ -496,3 +513,45 @@ class TestOneWaveSelector:
             step_rows=step_rows,
         )
         assert seen == [step_rows, later_ties, step_rows]
+
+
+@pytest.mark.parametrize(
+    "longest, rows, step_rows, takes",
+    [
+        (2048, 2048, None, True),  # the longest request's rows, as before the switch
+        (2047, 16376, None, False),
+        (2047, 16376, "0", False),
+        (2048, 2048, "4096", True),
+        (18, 128, "128", True),  # the rows of the whole step
+        (127, 127, "128", False),
+    ],
+)
+def test_the_scorer_counts_the_longest_request_or_the_step(
+    m, monkeypatch, longest, rows, step_rows, takes
+):
+    """`ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS`. aiter's fused scorer + top-16 keeps to the
+    longest request: it settles equal scores another way than the launches a short
+    step has without the switch."""
+    op, asked = ModuleType("aiter.ops.flydsl.index_score_prefill"), []
+    op.index_score_prefill_nvfp4 = "the scorer"
+    op.index_score_prefill_nvfp4_supported = lambda *args: True
+    op.index_topk_prefill_nvfp4 = op.index_topk_prefill_chunk_blocks = None
+    op.index_topk_prefill_nvfp4_supported = lambda *args: asked.append(1)
+    op.index_topk_prefill_nvfp4_preferred = lambda *args: True
+    monkeypatch.setitem(sys.modules, op.__name__, op)
+    for name in (
+        "SCORE_FLYDSL_PREFILL",
+        "SCORE_FLYDSL_MIN_ROWS",
+        "TOPK_FLYDSL_PREFILL",
+    ):
+        monkeypatch.delenv(f"ATOM_M3_INDEX_{name}", raising=False)
+    if step_rows is None:
+        monkeypatch.delenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", step_rows)
+    idx_q = torch.zeros(rows, 1, 8)
+    args = (idx_q, None, "scale", None, None, None, None, None, 1.0, longest)
+    assert m._flydsl_prefill_scorer(*args) == ("the scorer" if takes else None)
+    fused = (idx_q, None, "scale", None, None, None, None, 1.0, longest, 16, 4000, True)
+    assert m._flydsl_prefill_topk(*fused) is None
+    assert len(asked) == (longest >= 2048)

@@ -1506,6 +1506,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS": lambda: int(
         os.getenv("ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS", "2048")
     ),
+    # _MIN_ROWS bounds the rows of a step's longest request. _STEP_ROWS: the rows of
+    # the whole step, all its requests together, from which that scorer runs however
+    # short each of them is, and the one-wave selector behind it
+    # (ATOM_MINIMAX_M3_FLY_BLOCK_TOPK) with it. 0 (default): only _MIN_ROWS and the
+    # selector's own bound decide.
+    "ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS": lambda: int(
+        os.getenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", "0")
+    ),
     # MiniMax-M3 prefill indexer over the NVFP4 index cache on gfx1250: aiter's
     # fused FlyDSL scorer + top-16 (`index_topk_prefill_nvfp4`) instead of a
     # scorer and a selector, the scores never written; the same selection.
