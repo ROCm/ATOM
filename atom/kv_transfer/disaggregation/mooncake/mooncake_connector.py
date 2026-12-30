@@ -1021,8 +1021,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def _source_transfer_id(self, req_id: ReqId) -> str:
         """A transfer id of a PP source's own, used by no other source of this
         engine: the request id, which comes round again, with the source's
-        number. Decode carries it back unchanged in its write requests and
-        releases."""
+        number. Decode carries it back in its write requests and releases, with
+        the server id the answer put on it (`answered_transfer_id`)."""
         return f"{req_id}.{next(self._source_numbers)}"
 
     def abort_advertised_send(self, seq: Sequence) -> bool:

@@ -194,3 +194,18 @@ def test_a_prefill_without_a_server_id_serves_its_own_requests():
     prefill, ranks = started("")
     seq = prefilled(prefill, ranks, [1, 2, 3, 4])
     assert receive(seq, ranks).done_recving and ranks[0].written
+
+
+def test_an_answer_of_an_older_version_gets_no_kv_after_the_update():
+    """It names the source by the bare transfer id, as a prefill did before."""
+    old = prefilled(*started("5f0c"), [1, 2, 3, 4])
+    bare, _ = read_transfer_id(old.kv_transfer_params_output["transfer_id"])
+    assert read_transfer_id(bare) == (bare, "")
+    old.kv_transfer_params_output["transfer_id"] = bare
+    prefill, ranks = started("a91e")
+    new = prefilled(prefill, ranks, [9, 10, 11, 12], req_id=old.id)
+
+    d_rank = receive(old, ranks)
+    assert not ranks[0].written and len(d_rank.failed_recving) == 1
+    poll(prefill, ranks)
+    assert new.id in prefill.deferred_free_blocks
