@@ -2,7 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import importlib
 import resource
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -75,3 +77,23 @@ def test_the_encoder_only_server_raises_its_limit(monkeypatch):
         encoder_only.create_encoder_only(config)
 
     assert calls == [(resource.RLIMIT_MEMLOCK, (64 << 30, 64 << 30))]
+
+
+@pytest.mark.parametrize(
+    "server", ["atom.entrypoints.openai.api_server", "atom.entrypoints.atomesh.server"]
+)
+def test_a_server_raises_its_open_files_before_all_else(monkeypatch, server):
+    """The engine processes it starts inherit the limit."""
+
+    class Raised(Exception):
+        pass
+
+    def raise_limit():
+        raise Raised
+
+    module = importlib.import_module(server)
+    monkeypatch.setattr(module, "set_ulimit", raise_limit)
+    monkeypatch.setattr(sys, "argv", ["server", "--version", "--no-such-option"])
+
+    with pytest.raises(Raised):
+        module.main()
