@@ -80,7 +80,8 @@ class DemoteSuperseded(StateRetention):
         if live:
             # A failed load or a touch miss took a live image: an ancestor
             # demoted for the chain through it may be the fallback again.
-            # (The cap trims a live image only once no demoted one is left.)
+            # (The cap trims a live image only once no demote that went out
+            # is left.)
             self._recheck_lost_child(index, parent)
 
     def load_offered(self, index, h: int) -> None:
