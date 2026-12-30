@@ -878,6 +878,20 @@ class KimiK3StateScheduling(StateOffloadFace):
         super().abandon_save(req_id)
         self._refresh_save_stall()
 
+    def _save_frontier(self, seq) -> int:
+        """Nothing while the request's state load is out.
+
+        If that load fails, the request gives back the cached blocks it was
+        admitted on (`BlockManager.disown_claimed_prefix`), whatever a save still
+        reads: one still queued would store their next owner's KV under this
+        prompt's keys. The save leaves once the load has reported; a request that
+        ends before that has none pending.
+        """
+        joint = getattr(seq, "offload_joint", None)
+        if joint is not None and joint.load_hash != -1:
+            return 0
+        return super()._save_frontier(seq)
+
     def _save_is_stall_escaped(self, seq) -> bool:
         """Whether a stalled, never-dispatched save lets these blocks go free.
 

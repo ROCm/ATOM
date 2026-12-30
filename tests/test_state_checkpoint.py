@@ -22,6 +22,9 @@ from test_state_offload_index import STALE
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
+from atom.kv_transfer.offload.dense.connector import DenseOffloadScheduler
+from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadScheduler
 from atom.model_engine.block_manager import (
     AdmissionProbe,
     BlockManager,
@@ -5752,15 +5755,13 @@ class _OffloadConnector:
         return None  # an offload tier receives no P/D KV
 
 
-def _state_only_park(stale):
+def _state_only_park(stale, connector=None):
     """A request admitted onto a state-only tier load at rung r, carrying the
     fields `stale` left over from an earlier restore. HBM still holds the KV
     below r; only the state image is a tier load. -> (scheduler, seq, r)"""
-    sched = make_scheduler(
-        ckpt_config(num_kvcache_blocks=160, pool_entries={"state": 8}),
-        state_runtime=PAGED_COPY_RUNTIME,
-    )
-    sched.kv_connector = _OffloadConnector()
+    config = ckpt_config(num_kvcache_blocks=160, pool_entries={"state": 8})
+    sched = make_scheduler(config, state_runtime=PAGED_COPY_RUNTIME)
+    sched.kv_connector = connector(config) if connector else _OffloadConnector()
     bm = sched.block_manager
     first = stateful_seq(list(range(24)))
     assert bm.allocate(first, bm.can_allocate(first))
@@ -5826,6 +5827,36 @@ def test_an_abort_after_a_failed_load_and_repark_waits_for_the_new_load():
     assert seq.id not in sched.deferred_free_blocks
     assert seq.id not in sched.finished_recving_kv_req_ids
     assert sched._num_parked_remote_kv == 0
+
+
+@pytest.mark.parametrize("load", ["lands", "fails", "outlives its request"])
+def test_no_save_is_out_beside_the_state_load_of_its_request(monkeypatch, load):
+    """The tier holds the image and none of the KV, so the resident blocks are worth
+    a save. If the image's load fails, the request gives them back, and a save still
+    queued would store what their next owner writes."""
+    monkeypatch.setattr(
+        DenseOffloadScheduler,
+        "__init__",
+        lambda self, config: ChunkedOffloadSchedulerBase.__init__(
+            self, config, chunk_size=2 * BLOCK, lookup_client=None
+        ),
+    )
+    sched, seq, r = _state_only_park({}, KimiK3OffloadScheduler)
+    assert not sched.kv_connector.has_pending_work(), "a save left with the load"
+    if load == "outlives its request":
+        assert sched.abort_request(seq.id)
+    report = "failed_loading" if load == "fails" else "finished_loading"
+    sched._update_from_kv_xfer_finished(KVConnectorOutput(**{report: [seq.id]}))
+    if load == "outlives its request":
+        # No save is pending, so none of its blocks waits on the save queue.
+        assert not sched.deferred_free_blocks
+        return
+    batch, _ = sched.schedule()
+    saves = [
+        (request.save_spec.skip_leading_tokens, len(request.token_ids))
+        for request in batch.connector_meta_output.requests
+    ]
+    assert saves == ([(0, r)] if load == "lands" else [])
 
 
 class TestPrefixResume:
