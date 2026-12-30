@@ -107,6 +107,8 @@ self.fc = ColumnParallelLinear(in_size, out_size, quant_config=quant_config)
 self.fc = ColumnParallelLinear(in_size, out_size, quant_config=quant_config, prefix=f"{prefix}.fc")
 ```
 
+Follow the [weight cache rules for model code](../../docs/weight_cache_rules.md) for the model, drafter and kernels.
+
 ### 6. Adding MTP (Speculative Decoding) Support
 
 If the model has native MTP layers in its checkpoint:
@@ -176,6 +178,8 @@ python -m atom.entrypoints.openai_server --model <model_path> --kv_cache_dtype f
 # Check: (1) output is coherent, (2) MTP Stats acceptance rate > 0%, (3) GSM8K score matches non-MTP baseline
 ```
 
+For weight cache support, follow the [validation steps](../../docs/weight_cache_rules.md#validation).
+
 ### 8. Add CI Test Entry
 
 Add to `.github/benchmark/models_accuracy.json`:
@@ -199,6 +203,7 @@ Add to `.github/benchmark/models_accuracy.json`:
 - [ ] `packed_modules_mapping` covers all fused weights
 - [ ] `weights_mapping` handles checkpoint ↔ model name differences
 - [ ] BF16 layers have correct `prefix` for quant exclusion
+- [ ] [Weight cache validation](../../docs/weight_cache_rules.md#validation) completed where applicable
 - [ ] `@support_torch_compile` NOT added unless verified with Dynamo
 - [ ] Smoke test passes (`simple_inference`)
 - [ ] Accuracy validated (`lm_eval gsm8k`)

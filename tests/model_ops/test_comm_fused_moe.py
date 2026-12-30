@@ -18,7 +18,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -1357,6 +1357,7 @@ def _v4_moe_built(
         experts.num_fused_shared_experts = 0
         experts._comm_fused_moe = None
         experts.moe_parallel_config = parallel
+        experts.swiglu_limit = kwargs["swiglu_limit"]
         return experts
 
     monkeypatch.setattr(v4, "FusedMoE", fused_moe)
@@ -1445,7 +1446,7 @@ def test_dsv4_moe_keeps_shared_experts_single_stream_when_its_experts_refuse(
 ):
     """Experts whose method refuses a concurrent shared-expert stream (a fused
     MegaMoEV2 route: its persistent kernels deadlock next to one) turn the V4
-    dual stream off. V4 asks once it set the experts' swiglu_limit."""
+    dual stream off. V4 asks experts that hold its swiglu_limit."""
     monkeypatch.delenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", raising=False)
     parallel = _moe_parallel(monkeypatch, atom_modules, **_DEP4)
     asked = []
@@ -1626,39 +1627,79 @@ def test_m31_experts_built_from_the_text_config_take_mega_a4w4(
     assert moe_ops.MegaMxfp4MoEMethod.mega_quant(layer.moe_config) == "a4w4"
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("finish_order", [(0, 2), (2, 0)])
-def test_mega_slots_follow_layer_construction(
-    monkeypatch, atom_modules, streaming, finish_order
+def _expert_parallel_deployment(
+    monkeypatch, atom_modules, *, ep_size, max_num_batched_tokens, moe_backend="mega"
 ):
-    """Ranks that finish quantizing the same layers in opposite orders agree on slots."""
-    from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
+    """What `FusedMoE.__init__` reads of an expert-parallel gfx950 deployment
+    under DP attention; returns the MXFP4 layer quant config."""
     from atom.model_ops.fused_moe import flydsl_mega_experts as mega
 
     moe = atom_modules.moe
     monkeypatch.setattr(mega, "_MEGA_LAYER_SLOTS", {})
-    monkeypatch.setenv("ATOM_ONLINE_QUANT_STREAMING", str(int(streaming)))
-    parallel = _moe_parallel(monkeypatch, atom_modules, tp=1, dp=2, ep=True)
+    parallel = _moe_parallel(monkeypatch, atom_modules, tp=1, dp=ep_size, ep=True)
     monkeypatch.setattr(moe.FusedMoEParallelConfig, "make", lambda *_: parallel)
-    monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(
+        moe, "get_dp_group", lambda: SimpleNamespace(world_size=ep_size)
+    )
     monkeypatch.setattr(moe, "get_gfx_runtime", lambda: "gfx950")
+    # Tokens go to the experts' ranks: a rank holds its own rows, not the group's.
+    monkeypatch.setattr(moe, "_has_module", lambda name: name == "mori")
     monkeypatch.setattr(
         moe,
         "is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config",
         lambda *args, **kwargs: False,
     )
     config = atom_config_double(
-        moe_backend="mega",
+        moe_backend=moe_backend,
         enable_expert_parallel=True,
         enable_dp_attention=True,
         torch_dtype=torch.bfloat16,
         fake_eplb=False,
-        max_num_batched_tokens=16,
+        max_num_batched_tokens=max_num_batched_tokens,
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
-    target = moe.LayerQuantConfig(
+    return moe.LayerQuantConfig(
         quant_type=QuantType.per_1x32, quant_dtype=moe.dtypes.fp4x2
+    )
+
+
+@pytest.fixture
+def fused_limit(monkeypatch):
+    """AITER's `fused_limit_violation`, recording what it is asked and
+    answering `violation`."""
+    state = SimpleNamespace(asked=[], violation=None)
+
+    def fused_limit_violation(**layout):
+        state.asked.append(layout)
+        return state.violation
+
+    name = "aiter.ops.flydsl.kernels.mega_moe.mega_moe_config"
+    module = ModuleType(name)
+    module.fused_limit_violation = fused_limit_violation
+    monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        sys.modules["aiter.jit.utils.chip_info"],
+        "get_gfx_runtime",
+        lambda: "gfx950",
+        raising=False,
+    )
+    return state
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("finish_order", [(0, 2), (2, 0)])
+def test_mega_slots_follow_layer_construction(
+    monkeypatch, atom_modules, fused_limit, streaming, finish_order
+):
+    """Ranks that finish quantizing the same layers in opposite orders agree on slots."""
+    from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
+    from atom.model_ops.fused_moe import flydsl_mega_experts as mega
+
+    moe = atom_modules.moe
+    monkeypatch.setenv("ATOM_ONLINE_QUANT_STREAMING", str(int(streaming)))
+    target = _expert_parallel_deployment(
+        monkeypatch, atom_modules, ep_size=2, max_num_batched_tokens=16
     )
     source = moe.LayerQuantConfig.no_quant()
 
@@ -1700,6 +1741,175 @@ def test_mega_slots_follow_layer_construction(
 
     assert [layer.mega_slot for layer in layers] == [0, 1, 2]
     assert mega._mega_layer_slots() == len(layers)
+
+
+def _build_kimi_k3_experts(
+    monkeypatch,
+    atom_modules,
+    *,
+    moe_backend="mega",
+    activation=ActivationType.Situv2,
+    betas=(4.0, 25.0),
+    hidden_size=3584,
+    intermediate_size=3072,
+    online_quant=False,
+    swiglu_limit=None,
+):
+    """Kimi-K3's experts at EP8 under DP attention, through `FusedMoE.__init__`
+    on meta; ``online_quant``: a BF16 checkpoint quantized to MXFP4 at load."""
+    target = _expert_parallel_deployment(
+        monkeypatch,
+        atom_modules,
+        ep_size=8,
+        max_num_batched_tokens=16384,
+        moe_backend=moe_backend,
+    )
+
+    def layer_quant_config(name, *, use_online_quant=False, **kwargs):
+        if online_quant and not use_online_quant:
+            return atom_modules.moe.LayerQuantConfig.no_quant()
+        return target
+
+    with torch.device("meta"):
+        return atom_modules.moe.FusedMoE(
+            num_experts=896,
+            top_k=16,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            tp_size=1,
+            dp_size=8,
+            prefix="model.layers.1.block_sparse_moe.experts",
+            activation=activation,
+            pad_align=128,
+            swiglu_limit=swiglu_limit,
+            config=SimpleNamespace(
+                activation_situ_beta=betas[0], activation_situ_linear_beta=betas[1]
+            ),
+            quant_config=SimpleNamespace(
+                online_quant=online_quant, get_layer_quant_config=layer_quant_config
+            ),
+        )
+
+
+@pytest.mark.parametrize("quant", ["a8w4", "a4w4"])
+def test_situv2_experts_ask_aiters_limits_at_construction(
+    monkeypatch, atom_modules, fused_limit, quant
+):
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", quant)
+    layer = _build_kimi_k3_experts(monkeypatch, atom_modules)
+    assert fused_limit.asked == [
+        {
+            "arch": "gfx950",
+            "world_size": 8,
+            "model_dim": 3584,
+            "inter_dim": 3072,
+            "experts": 896,
+            "topk": 16,
+            "quant": quant,
+            "swiglu_limit": 0.0,
+            "act": "situv2",
+            "mtpr": 16384,
+        }
+    ]
+    assert layer.mega_slot == 0
+
+
+def test_situv2_experts_past_aiters_limits_fail_construction(
+    monkeypatch, atom_modules, fused_limit
+):
+    fused_limit.violation = "max_tok_per_rank=16384: too many"
+    with pytest.raises(
+        ValueError, match="experts: max_tok_per_rank=.*times the DP size"
+    ):
+        _build_kimi_k3_experts(monkeypatch, atom_modules)
+
+
+@pytest.mark.parametrize(
+    ("online_quant", "intermediate_size", "padded"),
+    [(False, 3200, 3200), (True, 3200, 3328)],
+)
+def test_situv2_limits_are_asked_at_the_padded_intermediate_size(
+    monkeypatch, atom_modules, fused_limit, online_quant, intermediate_size, padded
+):
+    # 128-aligned as the model asks; experts quantized online get the Mega
+    # method's own 256.
+    layer = _build_kimi_k3_experts(
+        monkeypatch,
+        atom_modules,
+        intermediate_size=intermediate_size,
+        online_quant=online_quant,
+    )
+    assert fused_limit.asked[0]["inter_dim"] == padded
+    if online_quant:
+        monkeypatch.setattr(layer, "_online_quant_row_local_batched", lambda **kw: None)
+        layer._online_quant()
+    # The weights' size, and what `init_prepare_finalize` builds MegaMoE with.
+    assert isinstance(layer.quant_method, atom_modules.moe.MegaMxfp4MoEMethod)
+    assert layer.quant_method.intermediate_size == padded
+    layer.quant_method.init_prepare_finalize(layer)
+    backend = layer.quant_method.fused_experts
+    assert (backend._model_dim, backend._inter_dim) == (3584, padded)
+
+
+def test_experts_whose_hidden_size_needs_padding_fail_construction(
+    monkeypatch, atom_modules, fused_limit
+):
+    # The rows arrive at 3500, and nothing pads them for MegaMoE.
+    with pytest.raises(ValueError, match="hidden_size=3500 would be padded to 3584"):
+        _build_kimi_k3_experts(monkeypatch, atom_modules, hidden_size=3500)
+
+
+@pytest.mark.parametrize(
+    "bad", [None, 0, 0.0, -4.0, float("nan"), float("inf"), float("-inf")]
+)
+@pytest.mark.parametrize("position", [0, 1])
+def test_situv2_experts_without_a_usable_beta_fail_construction(
+    monkeypatch, atom_modules, fused_limit, bad, position
+):
+    betas = [4.0, 25.0]
+    betas[position] = bad
+    with pytest.raises(ValueError, match="positive, finite activation_situ_beta"):
+        _build_kimi_k3_experts(monkeypatch, atom_modules, betas=betas)
+
+
+@pytest.mark.parametrize(
+    ("activation", "act", "swiglu_limit"),
+    [
+        (ActivationType.Silu, "silu", None),
+        (ActivationType.Silu, "silu", 10.0),
+        (ActivationType.Swiglu, "swigluoai", 7.0),
+    ],
+)
+def test_other_mega_experts_ask_aiters_limits_too(
+    monkeypatch, atom_modules, fused_limit, activation, act, swiglu_limit
+):
+    build = {
+        "activation": activation,
+        "betas": (None, None),
+        "swiglu_limit": swiglu_limit,
+    }
+    _build_kimi_k3_experts(monkeypatch, atom_modules, **build)
+    (asked,) = fused_limit.asked
+    assert (asked["act"], asked["swiglu_limit"]) == (act, swiglu_limit or 0.0)
+    fused_limit.violation = "refused"
+    with pytest.raises(ValueError, match="experts: refused"):
+        _build_kimi_k3_experts(monkeypatch, atom_modules, **build)
+
+
+def test_an_activation_mega_does_not_run_fails_construction(
+    monkeypatch, atom_modules, fused_limit
+):
+    with pytest.raises(ValueError, match="experts: it runs SiLU.*got activation="):
+        _build_kimi_k3_experts(monkeypatch, atom_modules, activation="gelu")
+    assert fused_limit.asked == []
+
+
+def test_the_standard_backend_is_not_asked(monkeypatch, atom_modules, fused_limit):
+    fused_limit.violation = "refused"
+    _build_kimi_k3_experts(
+        monkeypatch, atom_modules, betas=(None, None), moe_backend="standard"
+    )
+    assert fused_limit.asked == []
 
 
 def test_experts_quantizing_online_into_mega_answer_by_the_mega_method(
