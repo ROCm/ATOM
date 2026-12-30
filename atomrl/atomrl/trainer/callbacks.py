@@ -205,28 +205,45 @@ class CheckpointCallback(Callback):
         # with save_total_limit=1 the peak is therefore two checkpoints.
         ckpt_root.mkdir(parents=True, exist_ok=True)
         tracker = ckpt_root / "latest_checkpointed_iteration.txt"
-        # A dir for this step that the tracker does not name is left over from
-        # a save that crashed before it committed (the resumed run reaches the
-        # same step again). Drop it first so the step-ordered prunes below do
-        # not count it and delete the last committed checkpoint instead. On a
-        # shared filesystem this also clears it for the actor-node prune.
-        stale = not self._tracker_names_step(tracker, global_step)
-        if step_dir.is_dir() and stale:
-            shutil.rmtree(step_dir, ignore_errors=True)
-        keep_before_save = max(1, self.save_total_limit - 1)
-        self._prune_old_ray_checkpoints(
-            ckpt_root, keep=keep_before_save, exclude=step_dir
-        )
-        # Actor shards live on the training node's local filesystem while this
-        # callback runs on the controller node, so prune on the owning node too.
-        # The leftover of a crashed save may exist only there (node-local
-        # storage), so the actor drops it by step as well.
-        trainer._actor_wg.execute_all_sync(
-            "prune_checkpoints",
-            str(ckpt_root),
-            keep_before_save,
-            discard_step=global_step if stale else None,
-        )
+        # The tracker names the last committed step, read once: everything
+        # below derives from that one value. A dir the tracker does not name is
+        # left over from a save that crashed before it committed: the one for
+        # this step (the resumed run reaches it again) and, when the save
+        # interval changed, others newer than the commit. Drop them first so the
+        # step-ordered prunes below do not count them and delete the last
+        # committed checkpoint instead. If the tracker cannot be read, the
+        # commit is unknown, so nothing is pruned before the save.
+        try:
+            committed = self._tracker_step(tracker)
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Cannot read %s (%s); skipping the pre-save checkpoint prune "
+                "because the last committed step is unknown.",
+                tracker,
+                exc,
+            )
+        else:
+            stale = committed != global_step
+            if step_dir.is_dir() and stale:
+                shutil.rmtree(step_dir, ignore_errors=True)
+            keep_before_save = max(1, self.save_total_limit - 1)
+            self._prune_old_ray_checkpoints(
+                ckpt_root,
+                keep=keep_before_save,
+                exclude=step_dir,
+                committed_step=committed,
+            )
+            # Actor shards live on the training node's local filesystem while
+            # this callback runs on the controller node, so prune on the
+            # owning node too. The leftovers of a crashed save may exist only
+            # there (node-local storage), so the actor drops them by step too.
+            trainer._actor_wg.execute_all_sync(
+                "prune_checkpoints",
+                str(ckpt_root),
+                keep_before_save,
+                discard_step=global_step if stale else None,
+                committed_step=committed,
+            )
         actor_dir.mkdir(parents=True, exist_ok=True)
         actor_checkpoint_manifest = trainer._actor_wg.execute_all_sync(
             "save_checkpoint", str(actor_dir), global_step=global_step
@@ -248,11 +265,17 @@ class CheckpointCallback(Callback):
         logger.info(
             "Saved Ray checkpoint to %s (global_step=%d)", step_dir, global_step
         )
-        self._prune_old_ray_checkpoints(ckpt_root)
+        # Only the keep limit now: a directory newer than this step may be a
+        # real commit of a rewound run, not a crashed leftover, so none is dropped.
+        self._prune_old_ray_checkpoints(
+            ckpt_root, committed_step=global_step, drop_newer=False
+        )
         trainer._actor_wg.execute_all_sync(
             "prune_checkpoints",
             str(ckpt_root),
             self.save_total_limit,
+            committed_step=global_step,
+            drop_newer=False,
         )
 
     @staticmethod
@@ -334,17 +357,22 @@ class CheckpointCallback(Callback):
                 pass
 
     @staticmethod
-    def _tracker_names_step(tracker: Path, step: int) -> bool:
+    def _tracker_step(tracker: Path) -> int | None:
+        """The last committed step the tracker names; None if there is no
+        tracker yet. Any other failure to read it (I/O error, unparsable
+        content) raises: the commit is then unknown, which is not "no commit"."""
         try:
-            return int(tracker.read_text(encoding="utf-8").strip()) == step
-        except (OSError, ValueError):
-            return False
+            return int(tracker.read_text(encoding="utf-8").strip())
+        except FileNotFoundError:
+            return None
 
     def _prune_old_ray_checkpoints(
         self,
         ckpt_root: Path,
         keep: int | None = None,
         exclude: Path | None = None,
+        committed_step: int | None = None,
+        drop_newer: bool = True,
     ) -> None:
         keep = self.save_total_limit if keep is None else max(0, keep)
         pattern = re.compile(r"global_step_(\d+)$")
@@ -356,8 +384,23 @@ class CheckpointCallback(Callback):
             if m:
                 ckpts.append((int(m.group(1)), p))
         ckpts.sort(key=lambda x: x[0])
+        if committed_step is not None and drop_newer:
+            # The tracker only moves once a save commits, so a newer directory
+            # is the leftover of a crashed save: drop it rather than let it
+            # take up a keep slot and push out a real checkpoint later.
+            for _, path in [c for c in ckpts if c[0] > committed_step]:
+                shutil.rmtree(path, ignore_errors=True)
+                logger.info("Dropped uncommitted Ray checkpoint: %s", path)
+            ckpts = [c for c in ckpts if c[0] <= committed_step]
         while len(ckpts) > keep:
-            _, old = ckpts.pop(0)
+            # The committed step itself is never pruned.
+            index = next(
+                (i for i, (step, _) in enumerate(ckpts) if step != committed_step),
+                None,
+            )
+            if index is None:
+                break
+            _, old = ckpts.pop(index)
             shutil.rmtree(old, ignore_errors=True)
             logger.info("Pruned old Ray checkpoint: %s", old)
 

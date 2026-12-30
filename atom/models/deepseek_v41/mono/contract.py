@@ -596,15 +596,6 @@ def deployments(config) -> list[bp.Deploy]:
     ]
 
 
-def plan_widths(plan: bp.StepPlan, sizes) -> list[int]:
-    """The widths of ``sizes`` ``plan`` runs: each within its widest step, the
-    DSpark draft's down to whole blocks."""
-    block = plan.block_rows
-    if not block:
-        return [s for s in sizes if s <= plan.max_rows]
-    return sorted({min(s, plan.max_rows) // block * block for s in sizes} - {0})
-
-
 def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
     """Every K1, K2, layer kernel and Engram gate build an s-row step of
     ``plan`` runs (``StepPlan.kernels``), each with its check; its column
@@ -664,7 +655,7 @@ def deployed_jobs(config, sizes) -> list[tuple]:
                 )
                 plan = replace(plan, draft_race_keys=races)
             plan = plan.with_scratch_placed()
-            widths = plan_widths(plan, sizes)
+            widths = plan.widths(sizes)
             if not widths:
                 raise RuntimeError(f"{of.__name__} {deploy}: runs no width of {sizes}")
             for s in widths:
