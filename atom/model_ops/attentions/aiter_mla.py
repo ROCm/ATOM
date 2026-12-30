@@ -3000,6 +3000,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         from atom.model_ops.dcp_ops import (
             dcp_sparse_prefill_kv_max_tokens_env,
             warm_dcp_sparse_prefill_kv_index,
+            warm_write_new_kv,
         )
 
         for impl in sparse:
@@ -3025,7 +3026,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         if self._dsa_row_parallel_front:
             # fp8 KV rows: one byte an entry.
-            dsa_row_parallel.warm_write_new_kv(
+            warm_write_new_kv(
                 mla_kv_entry_dim(self.model_runner.config.hf_config), self.device
             )
         logger.info(

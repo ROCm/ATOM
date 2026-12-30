@@ -242,7 +242,7 @@ def test_a_front_step_moves_each_new_row_from_its_own_rank(
     gathered = torch.cat(blocks).unsqueeze(1)
     assert gathered.shape[0] == world * plan.block_rows
     for r in range(world):
-        rp.write_new_kv(gathered, caches[r], slots[r], plans[r])
+        dcp_ops.write_new_kv(gathered, caches[r], slots[r], plans[r])
         assert torch.equal(caches[r].view(torch.uint8), c.caches[r].view(torch.uint8))
     rows = _index(c, plan, world, interleave).long()
     got = gathered[rows, 0].view(torch.uint8)
@@ -254,18 +254,16 @@ def test_a_front_step_moves_each_new_row_from_its_own_rank(
 
 
 def test_the_front_warmup_compiles_what_a_front_step_runs():
-    from atom.model_ops import dsa_row_parallel as rp
-
     kernel = dcp_ops._dcp_sparse_prefill_kv_index_kernel
     dcp_ops.warm_dcp_sparse_prefill_kv_index(
         8, 1, TOPK, torch.device(DEV), new_rows=True
     )
-    rp.warm_write_new_kv(D, torch.device(DEV))
-    warmed = _compiled(kernel), _compiled(rp._write_new_kv_kernel)
+    dcp_ops.warm_write_new_kv(D, torch.device(DEV))
+    warmed = _compiled(kernel), _compiled(dcp_ops._write_new_kv_kernel)
     test_a_front_step_moves_each_new_row_from_its_own_rank(
         8, 16, 1, [300, 37, 129], [40, 37, 9]
     )
-    assert (_compiled(kernel), _compiled(rp._write_new_kv_kernel)) == warmed
+    assert (_compiled(kernel), _compiled(dcp_ops._write_new_kv_kernel)) == warmed
 
 
 def _profiled_peak(a, num_tokens):

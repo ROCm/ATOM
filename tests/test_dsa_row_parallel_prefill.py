@@ -567,7 +567,7 @@ def test_the_switch_on_warms_the_index_kernel_once(monkeypatch, mode, front, war
     front warms its new-rows variant and `write_new_kv`."""
     monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", front)
     writes = []
-    monkeypatch.setattr(rp, "warm_write_new_kv", lambda *a: writes.append(a))
+    monkeypatch.setattr(dcp_ops, "warm_write_new_kv", lambda *a: writes.append(a))
     b, warmed_calls = _resolvable(monkeypatch, mode)
     assert b._resolve_dsa_row_parallel() is True
     assert b._dsa_row_parallel_kv_max_rows == 1 << 20

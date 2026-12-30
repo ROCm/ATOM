@@ -37,7 +37,7 @@ in every rank's rows. The new tokens' KV then comes from their own ranks: step
 2 writes this rank's rows' codes after its shard of the gathered KV
 (``block_rows`` = shard rows + ``new_stride``), step 3 gathers both at once,
 and each rank copies its owned slots out of the gathered rows
-(``write_new_kv``).
+(``dcp_ops.write_new_kv``).
 
 Numerics: a row's softmax runs over its whole top-k in one kernel call, as
 without DCP and as the "kv" transport does, instead of the "q" transport's
@@ -51,13 +51,10 @@ import logging
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 
 from atom.utils import upload_numpy
 
@@ -227,67 +224,6 @@ def local_kv(kv_cache: torch.Tensor, plan) -> torch.Tensor:
     return local
 
 
-@triton.jit(do_not_specialize=["num_tokens", "block_rows", "rows_pad", "new_stride"])
-def _write_new_kv_kernel(
-    kv,  # int32 words [world * block_rows, WORDS]
-    kv_cache,  # int32 words [slots, WORDS]
-    slot_mapping,  # int64 [num_tokens]
-    num_tokens,
-    block_rows,
-    rows_pad,
-    new_stride,
-    kv_stride: tl.int64,
-    cache_stride: tl.int64,
-    WORDS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    token = tl.program_id(0)
-    slot = tl.load(slot_mapping + token)
-    row = (token // new_stride) * block_rows + rows_pad + token % new_stride
-    cols = tl.arange(0, BLOCK)
-    mask = (cols < WORDS) & (slot >= 0)
-    words = tl.load(kv + row * kv_stride + cols, mask=mask)
-    tl.store(kv_cache + slot * cache_stride + cols, words, mask=mask)
-
-
-def write_new_kv(kv, kv_cache, slot_mapping, plan) -> None:
-    """``kv_cache[slot_mapping[j]] =`` token ``j``'s row of the gathered
-    ``kv`` for every slot >= 0: this rank's owned slots of the step's new
-    tokens, the codes their own ranks wrote. Bytes are copied."""
-    d = kv_cache.shape[-1]
-    assert kv.shape[-1] == d and d % 4 == 0 and plan.new_stride > 0
-    assert slot_mapping.dtype == torch.int64
-    num_tokens = slot_mapping.shape[0]
-    if num_tokens == 0:
-        return
-    src = kv.reshape(-1, d).view(torch.int32)
-    dst = kv_cache.view(-1, d).view(torch.int32)
-    words = d // 4
-    _write_new_kv_kernel[(num_tokens,)](
-        src,
-        dst,
-        slot_mapping,
-        num_tokens,
-        plan.block_rows,
-        plan.rows_pad,
-        plan.new_stride,
-        src.stride(0),
-        dst.stride(0),
-        WORDS=words,
-        BLOCK=triton.next_power_of_2(words),
-    )
-
-
-def warm_write_new_kv(width: int, device) -> None:
-    """Compile `write_new_kv` for ``width``-byte KV rows with one unowned
-    token: dummy runs build no plan, so the first live front step would JIT
-    it."""
-    rows = torch.zeros(1, width, dtype=torch.uint8, device=device)
-    no_slot = torch.full((1,), -1, dtype=torch.int64, device=device)
-    plan = SimpleNamespace(block_rows=1, rows_pad=0, new_stride=1)
-    write_new_kv(rows, rows, no_slot, plan)
-
-
 def own_kv_indptr(
     host_indptr: np.ndarray, first: int, end: int
 ) -> tuple[np.ndarray, int]:
@@ -327,7 +263,11 @@ def prefill(layer, q, k_nope, k_rope, positions, q_scale, kv_cache, attn_metadat
     On a front step (`DsaRowParallel.front`) only this rank's rows of
     ``k_nope`` and ``k_rope`` are read: they are all the front computed."""
     from atom.model_ops import attention_mla as mla
-    from atom.model_ops.dcp_ops import dcp_all_gather, dcp_gather_sparse_prefill_kv
+    from atom.model_ops.dcp_ops import (
+        dcp_all_gather,
+        dcp_gather_sparse_prefill_kv,
+        write_new_kv,
+    )
 
     plan = attn_metadata.dcp_sparse_prefill_kv
     if not is_on(layer):
