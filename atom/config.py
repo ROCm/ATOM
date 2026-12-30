@@ -4631,6 +4631,13 @@ class Config:
 
         factors.append(vllm_factors)
         factors.append(self.tensor_parallel_size)
+        # A PP stage traces only its own layers (`make_layers` over
+        # `get_pp_indices`), and the cache dir is keyed per rank: another stage
+        # count or VLLM_PP_LAYER_PARTITION over the same source would load a
+        # graph traced for other layers (unpack / assert_size_stride errors).
+        pp = getattr(self, "pipeline_parallel_size", 1)
+        if pp > 1:
+            factors.append(("pp", pp, os.environ.get("VLLM_PP_LAYER_PARTITION")))
         # PCP changes the compiled graph: when pcp>1 the indexer runs through the
         # opaque `sparse_attn_indexer_pcp` op and takes the round-robin all-gather
         # / separate-rope path. A pcp1 vs pcp2 run over the same model+source otherwise hashes
