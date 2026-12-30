@@ -1055,7 +1055,6 @@ class MoRIIOConnector(KVConnectorBase):
         request = {
             "transfer_id": self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
             "decode_req_id": req_id,
-            # For its report; the producer does not compare it with our handshake.
             "decode_server_id": self._server_id,
             "decode_host": self.local_ip,
             "decode_handshake_port": self.base_handshake_port,
