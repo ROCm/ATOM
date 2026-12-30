@@ -128,8 +128,10 @@ load a short request then waits a step for every long prompt ahead of it.
 The scheduler asks one object for that order, chosen when it is built
 (`atom/model_engine/prefill_order.py`): `ArrivalOrder`; with
 `ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`, described here;
-or, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`,
-`ShortestFirstAdmission` (see their rows in `environment_variables.md`). It asks each
+with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`
+`ShortestFirstAdmission`; or, with `ATOM_PREFILL_TAIL_FIRST` alone,
+`TailFirstOrder`, which only reorders the partial prefills (see their rows in
+`environment_variables.md`). It asks each
 step, before it admits from the waiting queue and after. `ShortFirstOrder` orders one
 rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched.
@@ -158,9 +160,10 @@ later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
 short ones until its prefill is done. A server with a KV connector, with
 `--enable-rapidserve`, with `--scheduler-delay-factor`, with
-`--enable-mixed-prefill-decode`, or with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or
+`--enable-mixed-prefill-decode`, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or
 `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` (the waiting-queue order and partial
-reserve that do run with a KV connector) does not start with the switch set.
+reserve that do run with a KV connector), or with `ATOM_PREFILL_TAIL_FIRST`
+does not start with the switch set.
 
 `docs/environment_variables.md` lists these switches and
 `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank
