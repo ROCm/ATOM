@@ -453,19 +453,17 @@ class ShortestFirstAdmission(ArrivalOrder):
         counted that Phase 2 parks, passes over or does not reach. A request
         that would not finish in the reserve, or that the long-prefill cap
         would cut (a tier resume is never cut), ends the count, as it would
-        only become one more partial; one that loads a longer prefix from the
-        tier first is not counted. 0 when off, or when the partials would be
+        only become one more partial. 0 when off, or when the partials would be
         left less than one aligned chunk unit."""
         cap = self.reserve_tokens
         if cap <= 0 or not sched.waiting:
             return 0
         bm = sched.block_manager
         need = 0
-        for seq, start, _ in sched._admission_walk(budget, 0).admitted:
+        walk = sched._admission_walk(budget, 0, parks_tier_loads=True)
+        for seq, start, _ in walk.admitted:
             if sched._tier_waiter_resume(seq) is None:
                 resume = bm.can_allocate_memoized(seq) * bm.hash_block_size
-                if seq.offload_joint.kv_prefix_tokens > resume:
-                    continue  # Phase 2 loads it from the tier first
                 # The long-prefill cap would cut it: one more partial.
                 if sched._new_prefill_tokens(seq, resume) < seq.num_tokens - resume:
                     break

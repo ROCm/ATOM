@@ -389,11 +389,24 @@ class TestPartialReserveCount:
         # Phase 2 prefills a tier resume whole, so all 64 count.
         assert _reserve(sched, BUDGET) == 72
 
-    def test_a_head_with_a_tier_load_coming_is_not_counted(self, seq_factory):
+    @pytest.mark.parametrize("num_tokens", [64, 2 * BUDGET])
+    def test_a_head_with_a_tier_load_coming_is_not_counted(
+        self, seq_factory, num_tokens
+    ):
+        """Phase 2 parks it for the load, which takes no token of the step,
+        however much of it HBM does not hold, and admits the one behind."""
         sched = _reserve_sched(200)
-        a, _ = _partial_running(sched, seq_factory, 64, 40)
+        a, b = _partial_running(sched, seq_factory, num_tokens, 64)
         a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
-        assert _reserve(sched, BUDGET) == 40
+        assert _reserve(sched, BUDGET) == 64
+        tier = sched.kv_connector = FakeSchedSub(is_offload=True, offload_methods=True)
+        tier.admission_ready = lambda seq: True
+        tier.get_num_new_matched_tokens = lambda seq: (48, True) if seq is a else (0, 0)
+        tier.should_park_for_load_after_alloc = lambda seq: seq is a
+        assert _reserve(sched, BUDGET) == 64
+        batch, _ = sched.schedule()
+        assert dict(zip(batch.req_ids, batch.num_scheduled_tokens))[b.id] == 64
+        assert a.id not in batch.req_ids
 
     def test_a_head_that_waits_for_an_in_flight_prefix_is_not_counted(
         self, seq_factory

@@ -1833,6 +1833,7 @@ class Scheduler:
         *,
         first_only: bool = False,
         stop_when_uncertain: bool = True,
+        parks_tier_loads: bool = False,
     ) -> AdmissionWalk:
         """The waiting requests Phase 2 would admit to prefill this tick, in
         order, as `(seq, start, chunk)`, after `num_batched_tokens` of `budget`
@@ -1867,7 +1868,9 @@ class Scheduler:
         recompute); with `stop_when_uncertain` the walk ends there, else it
         goes on as if the request ran no load. `is_budget_stopped`: it stopped
         where the budget left cannot take the next request. `first_only`
-        stops after the first prefill admitted."""
+        stops after the first prefill admitted. `parks_tier_loads`: a request
+        whose lookup found more in the tier than HBM holds parks for that load,
+        like a receive, instead of counting as a local prefill."""
         counts = self._dynamic_chunking_counts.copy()
         bm = self.block_manager
         try:
@@ -1950,7 +1953,11 @@ class Scheduler:
                                 seq
                             ),
                         )
-                    if decision.needs_remote_load:
+                    if decision.needs_remote_load or (
+                        parks_tier_loads
+                        and not decision.is_offload_resume
+                        and seq.offload_joint.kv_prefix_tokens > decision.resume
+                    ):
                         admission.num_parked_remote_kv += 1
                         continue
                     chunk = self._preview_prefill_chunk(
