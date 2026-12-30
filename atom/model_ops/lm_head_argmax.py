@@ -6,6 +6,10 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
+from atom.model_ops.dp_head_picks import source_winner
+from atom.model_ops.tile_argmax import argmax_lowest_id
+from atom.utils import envs
+
 # Cap the vector width; larger vocabularies stream through multiple tiles.
 _MAX_BLOCK_M = 131072
 
@@ -71,6 +75,59 @@ def _lm_head_argmax_pack_kernel(
     tl.store(packed_ptr + row * stride_packed_n + 1, global_idx.to(tl.float32))
 
 
+@triton.jit
+def _lm_head_tile_bests_kernel(
+    logits_ptr,
+    bests_ptr,  # [tiles * rows, 2] f32, tile major
+    vocab_start_idx,
+    temps_ptr,
+    tag_ptr,
+    seed,
+    rq,
+    vocab_total,
+    greedy_t,
+    rows,
+    M: tl.constexpr,
+    stride_logits_n: tl.constexpr,
+    stride_logits_m: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    DRAW: tl.constexpr,
+):
+    """`_lm_head_argmax_pack_kernel`'s tiles side by side instead of one after
+    another: tile t's best (value, global id) of row r, the same scores by the
+    same rule. A tile no lane of which equals its max (NaN) can win no row:
+    (-inf, the id past the shard's last), as there."""
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK_M + tl.arange(0, BLOCK_M)
+    mask = offs < M
+    vals = tl.load(
+        logits_ptr + row * stride_logits_n + offs * stride_logits_m,
+        mask=mask,
+        other=-float("inf"),
+    ).to(tl.float32)
+    if DRAW:
+        temp = tl.load(temps_ptr + row // rq)
+        key = seed + tl.load(tag_ptr)
+        if temp > greedy_t:
+            u = tl.rand(key, row * vocab_total + vocab_start_idx + offs)
+            vals = vals / temp - tl.log(-tl.log(u))
+
+    best, idx = argmax_lowest_id(vals, offs, mask, M)
+    out = bests_ptr + (tile * rows + row) * 2
+    tl.store(out, tl.where(idx == M, -float("inf"), best))
+    tl.store(out + 1, (idx + vocab_start_idx).to(tl.float32))
+
+
+def argmax_tile(columns: int) -> int:
+    """The logits one vector of the launch takes of a row of ``columns``:
+    ``ATOM_LM_HEAD_ARGMAX_TILE`` rounded up to a power of two, unset the whole
+    row's; at most `_MAX_BLOCK_M`."""
+    whole = min(_MAX_BLOCK_M, triton.next_power_of_2(columns))
+    tile = envs.ATOM_LM_HEAD_ARGMAX_TILE
+    return min(whole, triton.next_power_of_2(tile)) if tile else whole
+
+
 def _lm_head_argmax_pack_fake(
     logits: torch.Tensor,
     vocab_start_idx: int,
@@ -92,7 +149,49 @@ def lm_head_draw_pack(
     return _pack(logits, vocab_start_idx, draw, vocab_total)
 
 
-def _pack(logits, vocab_start_idx: int, draw, vocab_total: int) -> torch.Tensor:
+def _lm_head_tile_bests_fake(
+    logits: torch.Tensor,
+    vocab_start_idx: int,
+) -> torch.Tensor:
+    rows, columns = logits.shape
+    tiles = triton.cdiv(columns, argmax_tile(columns))
+    return torch.empty((tiles * rows, 2), dtype=torch.float32, device=logits.device)
+
+
+@torch_compile_guard(gen_fake=_lm_head_tile_bests_fake)
+def lm_head_tile_bests(logits: torch.Tensor, vocab_start_idx: int) -> torch.Tensor:
+    """``lm_head_argmax_pack``'s pair of every `argmax_tile` of a row, f32
+    ``[tiles * N, 2]``, tile major (each tile's N rows together): what
+    `dp_head_picks.source_winner` picks a row's id over, the ranks' tiles in id
+    order. One tile a row: ``lm_head_argmax_pack``'s pairs."""
+    return _pack(logits, vocab_start_idx, None, 0, side_by_side=True)
+
+
+def lm_head_tile_draws(
+    logits: torch.Tensor, vocab_start_idx: int, draw, vocab_total: int
+) -> torch.Tensor:
+    """``lm_head_tile_bests`` with ``draw``'s rows by their draw scores
+    (``lm_head_draw_pack``)."""
+    return _pack(logits, vocab_start_idx, draw, vocab_total, side_by_side=True)
+
+
+def _lm_head_winner_ids_fake(gathered: torch.Tensor, out: torch.Tensor) -> None:
+    return None
+
+
+@torch_compile_guard(gen_fake=_lm_head_winner_ids_fake, mutates_args=["out"])
+def lm_head_winner_ids(gathered: torch.Tensor, out: torch.Tensor) -> None:
+    """Each row's id into ``out`` (int32 ``[N]``, contiguous) from the ranks'
+    ``lm_head_tile_bests``, all-gathered in rank order (``[ranks * tiles * N,
+    2]``): the largest value's, the lowest id among equal ones. One launch."""
+    rows = out.shape[0]
+    if rows:
+        source_winner(gathered, gathered.shape[0] // rows, rows, 0, rows, out=out)
+
+
+def _pack(
+    logits, vocab_start_idx: int, draw, vocab_total: int, side_by_side: bool = False
+) -> torch.Tensor:
     if logits.dim() != 2:
         raise ValueError("lm_head_argmax_pack expects a 2-D logits tensor")
 
@@ -102,11 +201,10 @@ def _pack(logits, vocab_start_idx: int, draw, vocab_total: int) -> torch.Tensor:
     if M == 0:
         raise ValueError("lm_head_argmax_pack requires a non-empty vocabulary")
 
-    packed = torch.empty((N, 2), dtype=torch.float32, device=logits.device)
-    block_m = min(_MAX_BLOCK_M, triton.next_power_of_2(M))
-    num_warps = 8 if block_m >= 2048 else 4
-
-    _lm_head_argmax_pack_kernel[(N,)](
+    block_m = argmax_tile(M)
+    tiles = triton.cdiv(M, block_m) if side_by_side else 1
+    packed = torch.empty((tiles * N, 2), dtype=torch.float32, device=logits.device)
+    args = (
         logits,
         packed,
         vocab_start_idx,
@@ -116,13 +214,19 @@ def _pack(logits, vocab_start_idx: int, draw, vocab_total: int) -> torch.Tensor:
         1 if draw is None else draw.rq,
         vocab_total,
         0.0 if draw is None else draw.greedy_t,
-        M=M,
-        stride_logits_n=logits.stride(0),
-        stride_logits_m=logits.stride(1),
-        stride_packed_n=packed.stride(0),
-        BLOCK_M=block_m,
-        DRAW=draw is not None,
-        num_warps=num_warps,
-        num_stages=2,
     )
+    consts = {
+        "M": M,
+        "stride_logits_n": logits.stride(0),
+        "stride_logits_m": logits.stride(1),
+        "BLOCK_M": block_m,
+        "DRAW": draw is not None,
+        "num_warps": 8 if block_m >= 2048 else 4,
+    }
+    if tiles > 1:
+        _lm_head_tile_bests_kernel[(N, tiles)](*args, N, **consts)
+    else:
+        _lm_head_argmax_pack_kernel[(N,)](
+            *args, stride_packed_n=packed.stride(0), num_stages=2, **consts
+        )
     return packed
