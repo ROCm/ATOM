@@ -15,16 +15,18 @@ hands (kind, a, b), three int64s, to the sink and never raises: a sink that
 raises is logged and disarmed. A site runs per request or per batch, never per
 block or token, never in compiled or captured-graph code.
 
-Ids. `seq.id` starts over with each server launch, and with several front-end
-workers or a gRPC port also after 2^24 requests of one. A note passes it as is;
-a reader qualifies it by the noting process (host, pid and start time, which the
-profiler's hook records) and pairs equal ids by the notes nearest in time. An id
-that crosses processes or nodes is a `key`: a P->D transfer's, the transfer key
-below, is key(producer IP, producer handshake port, transfer_id). P's handoff
-params carry transfer_id to D and D echoes it in each write request (the port
-tells apart producers sharing a host). transfer_id is the producer's seq.id, at
-a PP producer the string it gives each source ("<seq.id>.<n>"), or on a chunked
-or early handoff the string the request came with.
+Ids. `seq.id` and the batch seq name the same request or batch in every process
+of one server launch, on every node of it, and nothing outside of it. A note
+passes them as they are; a reader qualifies them by the launch the noting
+process belongs to (the profiler's hook records host, pid and start time).
+`seq.id` also comes back within a launch, after 2^24 requests of one front-end
+worker or gRPC port, so equal ids pair by the notes nearest in time. An id that
+crosses server launches is a `key`: a P->D transfer's, the transfer key below,
+is key(producer IP, producer handshake port, transfer_id). P's handoff params
+carry transfer_id to D and D echoes it in each write request (the port tells
+apart producers sharing a host). transfer_id is the producer's seq.id, at a PP
+producer the string it gives each source ("<seq.id>.<n>"), or on a chunked or
+early handoff the string the request came with.
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
