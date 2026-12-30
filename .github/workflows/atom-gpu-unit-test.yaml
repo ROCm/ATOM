@@ -9,11 +9,10 @@ name: ATOM GPU Unit Test
 # (run_unit_tests.sh says why). No suite skips a test for a missing GPU or
 # GPU stack, so a test runs in exactly one of them.
 #
-# Deliberately not behind the heavy-CI gate (approval / ci:* label) that
-# atom-test.yaml's accuracy matrix uses on the same runner pool: the suite
-# takes minutes, and a unit test left unrun until a PR is approved is how
-# these tests rotted before. Every PR that touches what the suite runs gets
-# it; a newer push replaces a pending or running one (concurrency below).
+# Internal PRs run automatically on matching paths. New pushes cancel older
+# direct runs. Forks wait for maintain/admin approval of the current head.
+# Recheck after queueing and before reporting. Serialize trusted events for
+# each PR from policy lookup through the last status write.
 on:
   push:
     branches: [main]
@@ -43,8 +42,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'workflow_run' || github.event_name == 'pull_request_target') && github.run_id || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # Match ci-review-relay.yaml's run-name. Both status writers live inside
+  # this lock. Even a delayed event reads current PR state after acquiring it.
+  group: >-
+    ${{ github.workflow }}-${{
+      github.event_name == 'workflow_run' && format('fork-{0}', github.event.workflow_run.display_title) ||
+      github.event_name == 'pull_request_target' && format('fork-review-relay #{0}', github.event.pull_request.number) ||
+      github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ATOM_BASE_IMAGE: rocm/atom-dev:latest
@@ -196,7 +201,7 @@ jobs:
         if: env.FORK_MERGE != ''
         run: |
           set -euo pipefail
-          git archive HEAD | docker cp - "$CONTAINER_NAME:/workspace"
+          git ls-files -z | tar --null --no-recursion -T - -cf - | docker cp - "$CONTAINER_NAME:/workspace"
           docker cp .github/scripts "$CONTAINER_NAME:/trusted-scripts"
 
       - name: Install ATOM and the test dependencies
@@ -246,7 +251,13 @@ jobs:
         if: env.FORK_MERGE != ''
         run: |
           set -euo pipefail
-          git -C "candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" archive HEAD | docker cp - "$CONTAINER_NAME:/workspace"
+          # git archive honors export-ignore and export-subst. Transfer the
+          # checked-out tracked paths verbatim, including symlinks, without .git.
+          (
+            cd "candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            test "$(git rev-parse HEAD)" = "$FORK_MERGE"
+            git ls-files -z | tar --null --no-recursion -T - -cf -
+          ) | docker cp - "$CONTAINER_NAME:/workspace"
           marker=$(cat /proc/sys/kernel/random/uuid)
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
@@ -327,6 +338,10 @@ jobs:
           MERGE_SHA: ${{ needs.fork-policy.outputs.merge }}
           RESULT: ${{ needs.gpu-unit-tests.result }}
         run: |
+          # A manual rerun of just this job must still own the pending status.
+          owner=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" \
+            --jq '.statuses[] | select(.context == "Fork GPU unit tests" and .state == "pending") | .target_url')
+          [[ "$owner" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" ]] || exit 0
           state=failure
           [[ "$RESULT" != success ]] || state=success
           gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \

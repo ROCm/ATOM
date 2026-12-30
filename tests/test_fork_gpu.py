@@ -1,0 +1,348 @@
+"""CPU regression tests for the fork GPU workflow and its hosted policy."""
+
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location(
+    "fork_gpu", ROOT / ".github/scripts/fork_gpu.py"
+)
+policy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(policy)
+decide = policy.decide
+still_approved = policy.still_approved
+
+
+class ForkGPU(unittest.TestCase):
+    def setUp(self):
+        self.pr = {
+            "state": "open",
+            "draft": False,
+            "changed_files": 1,
+            "head": {"sha": "h", "repo": {"id": 2, "fork": True}},
+            "base": {"sha": "b", "ref": "main", "repo": {"id": 1}},
+        }
+        self.files = [{"filename": "atom/config.py"}]
+        self.reviews = [
+            {"user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": "h"}
+        ]
+        self.permissions = {"maintain": True}
+        self.merge = {"sha": "m", "parents": [{"sha": "b"}, {"sha": "h"}]}
+
+    def get(self, path, pages=False):
+        if path == "collaborators/outsider/permission":
+            raise HTTPError(path, 404, "Not Found", {}, None)
+        return {
+            "pulls/1": self.pr,
+            "pulls/1/files?per_page=100": self.files,
+            "pulls/1/reviews?per_page=100": self.reviews,
+            "collaborators/reviewer/permission": {
+                "user": {"permissions": self.permissions}
+            },
+            "commits/refs/pull/1/merge": self.merge,
+        }[path]
+
+    def check(self, recheck=False):
+        get = self.get
+        if recheck:
+            return still_approved(1, "h", get)
+        return decide(1, get)
+
+    def test_ordered_reviews(self):
+        self.permissions = {"admin": True}
+        self.reviews.append({**self.reviews[0], "state": "COMMENTED"})
+        self.assertEqual(self.check()["state"], "run")
+        self.reviews.append({**self.reviews[0], "state": "CHANGES_REQUESTED"})
+        self.assertEqual(self.check()["state"], "wait")
+        self.assertFalse(self.check(recheck=True))
+
+    def test_moving_head_and_stale_base(self):
+        def moving(path, pages=False):
+            result = self.get(path, pages)
+            if path.startswith("commits/"):
+                self.pr["head"]["sha"] = "other"
+            return result
+
+        self.merge["parents"][0]["sha"] = "old"
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.check()
+        self.merge["parents"][0]["sha"] = "b"
+        with self.assertRaisesRegex(ValueError, "changed"):
+            decide(1, moving)
+
+    def test_relay_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            event = Path(d) / "event"
+            output = Path(d) / "output"
+            env = {"GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch.object(policy, "api", self.get):
+                run = {
+                    "display_title": "review-relay #1",
+                    "event": "pull_request_review",
+                }
+                for bad in (
+                    {"event": "push"},
+                    {"display_title": "review-relay #01"},
+                    {"display_title": "review-relay #1x"},
+                ):
+                    event.write_text(json.dumps({"workflow_run": {**run, **bad}}))
+                    with self.assertRaises(SystemExit):
+                        policy.main()
+                    self.assertFalse(output.exists())
+                event.write_text(json.dumps({"workflow_run": run}))
+                policy.main()
+                self.assertEqual(
+                    set(output.read_text().splitlines()),
+                    {"head=h", "state=run", "merge=m", "number=1"},
+                )
+
+    def test_missing_collaborator_does_not_hide_maintainer(self):
+        self.reviews.insert(0, {**self.reviews[0], "user": {"login": "outsider"}})
+        self.assertTrue(self.check(recheck=True))
+        self.reviews.pop()
+        self.assertEqual(self.check()["state"], "wait")
+
+    def test_recheck_after_queue(self):
+        self.assertTrue(self.check(recheck=True))
+        self.reviews[0]["state"] = "DISMISSED"
+        self.assertFalse(self.check(recheck=True))
+
+    def test_recheck_new_head(self):
+        self.pr["head"]["sha"] = "other"
+        self.assertFalse(self.check(recheck=True))
+
+    def test_recheck_advanced_base(self):
+        self.pr["base"]["sha"] = "new"
+        self.assertTrue(self.check(recheck=True))
+
+    def test_recheck_closed_or_draft(self):
+        self.pr["draft"] = True
+        self.assertFalse(self.check(recheck=True))
+        self.pr.update(state="closed", draft=False)
+        self.assertFalse(self.check(recheck=True))
+
+    def test_maintainer(self):
+        self.assertEqual(self.check()["merge"], "m")
+
+    def test_write_is_not_maintain(self):
+        self.permissions = {"push": True}
+        self.assertEqual(self.check()["state"], "wait")
+
+    def test_old_head(self):
+        self.reviews[0]["commit_id"] = "old"
+        self.assertEqual(self.check()["state"], "wait")
+
+    def test_withdrawn(self):
+        self.reviews[0]["state"] = "DISMISSED"
+        self.assertEqual(self.check()["state"], "wait")
+
+    def test_unapproved(self):
+        self.reviews.clear()
+        self.assertEqual(self.check()["state"], "wait")
+
+    def test_docs_and_rename(self):
+        self.files[0]["filename"] = "docs/example.md"
+        self.assertEqual(self.check()["state"], "skip")
+        self.files[0]["previous_filename"] = "tests/test_example.py"
+        self.assertEqual(self.check()["state"], "run")
+
+    def test_internal(self):
+        self.pr["head"]["repo"]["id"] = 1
+        self.assertEqual(self.check(), {})
+
+    def test_stale_merge(self):
+        self.merge["parents"][1]["sha"] = "other"
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_truncated_files(self):
+        self.pr["changed_files"] = 2
+        with self.assertRaises(ValueError):
+            self.check()
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        workflow = Path(".github/workflows/atom-gpu-unit-test.yaml")
+        self.jobs = yaml.safe_load(workflow.read_text())["jobs"]
+        self.job = self.jobs["gpu-unit-tests"]
+
+    def test_fork_cannot_use_direct_pr_path(self):
+        self.assertEqual(
+            self.job["if"],
+            "!cancelled() && needs.authorize.result == 'success' && ((needs.fork-policy.result == 'success' && needs.fork-policy.outputs.merge != '') ||\n (needs.fork-policy.result == 'skipped' &&\n  (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||\n   (github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id))))",
+        )
+        self.assertEqual(
+            self.jobs["fork-policy"]["if"],
+            "github.event_name == 'workflow_run' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.fork)",
+        )
+
+    def test_serialized_status_writers(self):
+        workflow = yaml.safe_load(
+            Path(".github/workflows/atom-gpu-unit-test.yaml").read_text()
+        )
+        relay = yaml.safe_load(
+            Path(".github/workflows/ci-review-relay.yaml").read_text()
+        )
+        self.assertEqual(
+            relay["run-name"], "review-relay #${{ github.event.pull_request.number }}"
+        )
+        self.assertEqual(
+            workflow["concurrency"],
+            {
+                "group": "${{ github.workflow }}-${{\n  github.event_name == 'workflow_run' && format('fork-{0}', github.event.workflow_run.display_title) ||\n  github.event_name == 'pull_request_target' && format('fork-review-relay #{0}', github.event.pull_request.number) ||\n  github.event.pull_request.number || github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+        )
+        report = self.jobs["report"]["steps"]
+        self.assertIn("owner=", report[-1]["run"])
+        for steps in (self.job["steps"], report):
+            verify = next(
+                i for i, step in enumerate(steps) if "RECHECK_PR" in step.get("env", {})
+            )
+            self.assertEqual(
+                steps[verify]["env"]["HEAD_SHA"],
+                "${{ needs.fork-policy.outputs.head }}",
+            )
+            self.assertEqual(
+                steps[verify]["env"]["RECHECK_PR"],
+                "${{ needs.fork-policy.outputs.number }}",
+            )
+            self.assertEqual(
+                steps[verify]["run"], "python3 -I .github/scripts/fork_gpu.py"
+            )
+            self.assertLess(verify, len(steps) - 1)
+
+    def test_credentials_and_host_cleanup_excluded(self):
+        steps = {s.get("name"): s for s in self.job["steps"]}
+        for name in (
+            "Docker Login",
+            "Kill all Docker containers and clean up workspace",
+        ):
+            self.assertEqual(steps[name]["if"], "env.FORK_MERGE == ''")
+        self.assertIn("env.FORK_MERGE == ''", steps["Upload JUnit reports"]["if"])
+
+    def test_isolated_launch(self):
+        action = yaml.safe_load(
+            Path(".github/actions/setup-gpu-container/action.yml").read_text()
+        )
+        script = action["runs"]["steps"][0]["run"]
+        isolated = script.split('if [ "$ISOLATED" = "true" ]; then', 1)[1].split(
+            "exit 0", 1
+        )[0]
+        self.assertIn("docker run", isolated)
+        for flag in (
+            "-v ",
+            "--ipc=host",
+            "--env-file",
+            "--cap-add",
+            "--network=host",
+            "HF_TOKEN",
+        ):
+            self.assertNotIn(flag, isolated)
+
+    def test_wheel_paths_match(self):
+        script = next(
+            step["run"] for step in self.job["steps"] if "mktemp" in step.get("run", "")
+        )
+        for key in ("AITER_WHEEL_OUTPUT_DIR", "AITER_WHL_DIR"):
+            self.assertIn(f'{key}=$scratch" >> "$GITHUB_ENV"', script)
+
+    def test_candidate_execution_boundary(self):
+        steps = self.job["steps"]
+        setup = next(
+            i for i, s in enumerate(steps) if "network disconnect" in s.get("run", "")
+        )
+        verify = next(
+            i for i, s in enumerate(steps) if "RECHECK_PR" in s.get("env", {})
+        )
+        install = next(
+            i for i, s in enumerate(steps) if "--no-index" in s.get("run", "")
+        )
+        self.assertLess(setup, verify)
+        self.assertLess(verify, install)
+        self.assertNotIn("GH_TOKEN", steps[install].get("env", {}))
+        self.assertNotIn("statuses", self.job["permissions"])
+        action = next(
+            step
+            for step in steps
+            if step.get("uses") == "./.github/actions/setup-gpu-container"
+        )
+        self.assertEqual(action["with"]["isolated"], "${{ env.FORK_MERGE != '' }}")
+
+    def test_late_result_cannot_overwrite_new_owner(self):
+        publish = self.jobs["report"]["steps"][-1]["run"]
+        mock = """
+gh() {
+  if [[ "$2" == */status* && "$2" == */commits/* ]]; then
+    echo "$OWNER"
+  else
+    echo "$@"
+  fi
+}
+"""
+        url = "https://github.com/ROCm/ATOM/actions/runs/"
+        for owner, expected in [(url + "1", True), (url + "2", False), ("", False)]:
+            result = subprocess.run(
+                ["bash", "-ec", mock + publish],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={
+                    "PATH": os.environ["PATH"],
+                    "GITHUB_REPOSITORY": "ROCm/ATOM",
+                    "GITHUB_SERVER_URL": "https://github.com",
+                    "GITHUB_RUN_ID": "1",
+                    "HEAD_SHA": "head",
+                    "MERGE_SHA": "tested",
+                    "RESULT": "success",
+                    "OWNER": owner,
+                },
+            )
+            self.assertEqual("state=success" in result.stdout, expected)
+
+    def test_transfer_ignores_export_attributes(self):
+        import tarfile
+
+        script = next(
+            step["run"]
+            for step in self.job["steps"]
+            if "--no-index" in step.get("run", "")
+        )
+        transfer = next(
+            line.strip() for line in script.splitlines() if "git ls-files" in line
+        )
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / ".gitattributes").write_text(
+                "test_missing.py export-ignore\n*.txt export-subst\n"
+            )
+            (root / "test_missing.py").write_text("assert False")
+            (root / "a b.txt").write_text("$Format:%H$")
+            env = {"PATH": os.environ["PATH"], "HOME": d}
+            subprocess.run(["git", "init", "-q"], cwd=d, check=True, env=env)
+            subprocess.run(["git", "add", "."], cwd=d, check=True, env=env)
+            (root / "untracked").touch()
+            with (root / "out.tar").open("wb") as stream:
+                subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", transfer],
+                    cwd=d,
+                    stdout=stream,
+                    env=env,
+                    check=True,
+                )
+            with tarfile.open(root / "out.tar") as archive:
+                self.assertEqual(
+                    set(archive.getnames()),
+                    {".gitattributes", "test_missing.py", "a b.txt"},
+                )
+                self.assertEqual(archive.extractfile("a b.txt").read(), b"$Format:%H$")

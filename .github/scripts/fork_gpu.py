@@ -111,7 +111,7 @@ def decide(number, get=api):
     return result
 
 
-if __name__ == "__main__":
+def main():
     if "RECHECK_PR" in os.environ:
         valid = still_approved(int(os.environ["RECHECK_PR"]), os.environ["HEAD_SHA"])
         if not valid:
@@ -120,12 +120,16 @@ if __name__ == "__main__":
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     run = event.get("workflow_run")
     if run:
-        match = re.fullmatch(r"review-relay #([0-9]+)", run["display_title"])
+        match = re.fullmatch(r"review-relay #([1-9][0-9]*)", run["display_title"])
         if not match or run["event"] != "pull_request_review":
             raise SystemExit(0)
         number = int(match[1])
     else:
         number = event["number"]
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        for key, value in decide(number).items():
+        for key, value in decide(number, api).items():
             print(f"{key}={value}", file=output)
+
+
+if __name__ == "__main__":
+    main()
