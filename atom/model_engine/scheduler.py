@@ -1869,8 +1869,8 @@ class Scheduler:
         goes on as if the request ran no load. `is_budget_stopped`: it stopped
         where the budget left cannot take the next request. `first_only`
         stops after the first prefill admitted. `parks_tier_loads`: a request
-        whose lookup found more in the tier than HBM holds parks for that load,
-        like a receive, instead of counting as a local prefill."""
+        that will load from the offload tier (`BlockManager.expects_tier_load`)
+        parks for that, like a receive, instead of counting as a local prefill."""
         counts = self._dynamic_chunking_counts.copy()
         bm = self.block_manager
         try:
@@ -1956,7 +1956,7 @@ class Scheduler:
                     if decision.needs_remote_load or (
                         parks_tier_loads
                         and not decision.is_offload_resume
-                        and seq.offload_joint.kv_prefix_tokens > decision.resume
+                        and bm.expects_tier_load(seq, decision.resume)
                     ):
                         admission.num_parked_remote_kv += 1
                         continue

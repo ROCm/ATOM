@@ -391,10 +391,11 @@ class TestPartialReserveCount:
 
     @pytest.mark.parametrize("num_tokens", [64, 2 * BUDGET])
     def test_a_head_with_a_tier_load_coming_is_not_counted(
-        self, seq_factory, num_tokens
+        self, monkeypatch, seq_factory, num_tokens
     ):
         """Phase 2 parks it for the load, which takes no token of the step,
         however much of it HBM does not hold, and admits the one behind."""
+        monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "48")
         sched = _reserve_sched(200)
         a, b = _partial_running(sched, seq_factory, num_tokens, 64)
         a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
@@ -407,6 +408,30 @@ class TestPartialReserveCount:
         batch, _ = sched.schedule()
         assert dict(zip(batch.req_ids, batch.num_scheduled_tokens))[b.id] == 64
         assert a.id not in batch.req_ids
+
+    def test_a_head_whose_tier_load_is_too_short_is_counted(
+        self, monkeypatch, seq_factory
+    ):
+        """The tier refuses a load under OFFLOAD_MIN_LOAD_TOKENS, and Phase 2
+        prefills the request at once."""
+        monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "49")
+        sched = _reserve_sched(200)
+        a, b = _partial_running(sched, seq_factory, 64, 64)
+        a.offload_joint.kv_prefix_tokens = 48
+        tier = sched.kv_connector = FakeSchedSub(is_offload=True, offload_methods=True)
+        tier.admission_ready = lambda seq: True
+        assert _reserve(sched, BUDGET) == 128
+        got = _step(sched)
+        assert (got[a.id], got[b.id]) == (64, 64)
+
+    def test_a_head_that_loads_the_kv_of_its_replay_is_not_counted(self, seq_factory):
+        """A bounded replay whose KV reaches further in the tier than in HBM loads
+        that first (`Sequence.replay_kv_load`, set by the probe)."""
+        sched = _reserve_sched(200)
+        a, _ = _partial_running(sched, seq_factory, 2 * BUDGET, 64)
+        assert _reserve(sched, BUDGET) == 0
+        a.replay_kv_load = True
+        assert _reserve(sched, BUDGET) == 64
 
     @pytest.mark.parametrize("is_loaded", [True, False])
     def test_a_request_whose_load_has_settled_is_counted(self, seq_factory, is_loaded):
