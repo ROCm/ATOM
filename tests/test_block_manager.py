@@ -1505,6 +1505,23 @@ def test_a_load_slot_is_held_only_until_its_load_reports(
     assert not bm._orphan_load_slots
 
 
+def test_a_queued_load_frees_its_slot_at_teardown(monkeypatch, seq_factory):
+    """A load requested but not yet taken was never handed off, so no report
+    will come for it: teardown drops it and frees the slot at once instead of
+    parking it for the abandon window."""
+    bm = _bm_with_state_tier(monkeypatch, _OFFLOAD_KVC)
+    seq = seq_factory(list(range(16)))
+    seq.has_per_req_cache = True
+    bm.allocate(seq, bm.can_allocate(seq))
+    bm.state_offload.note_stored(11)
+    assert bm._request_state_load(seq, 11)
+    bm.deallocate(seq)
+    assert bm.state.num_free() == bm.state.num_slots
+    assert not bm._orphan_load_slots
+    assert seq.id not in bm.state_offload.pending_loads
+    assert bm.take_state_loads() == []
+
+
 # ── the LMCache chunk probe is gated on the capability ─────────────────────
 
 

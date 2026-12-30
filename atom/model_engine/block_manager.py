@@ -4732,14 +4732,13 @@ class BlockManager:
             # aborted in its load is torn down only after that report (which
             # leaves `load_hash` set): nothing is in flight then, and nothing
             # would ever settle a park, so the slot waited out the abandon window.
-            if (
+            in_load = (
                 seq.offload_joint.load_hash != -1
                 and self.state_offload is not None
                 and seq.id in self.state_offload.pending_loads
-            ):
-                self._orphan_load_slots.setdefault(seq.id, []).append(
-                    (seq.state_slot, monotonic())
-                )
+            )
+            queued = False
+            if in_load:
                 # Abandoned, not failed: an abort says nothing about the bytes,
                 # and forgetting the hash would cost the next request over this
                 # prefix a full recompute.
@@ -4751,10 +4750,16 @@ class BlockManager:
                 # request no longer in `metadata.requests` -- the tier writes into
                 # a released or orphaned slot, and the completion can settle this
                 # request's NEXT-generation park, attributing a state restore to
-                # the wrong generation silently. A no-op once the load was taken
-                # (in flight): the entry is already gone and the orphan-slot path
-                # above holds the slot until `settle_state_load`.
+                # the wrong generation silently.
+                queued = any(e[0] == seq.id for e in self._state_loads)
                 self._state_loads = [e for e in self._state_loads if e[0] != seq.id]
+            if in_load and not queued:
+                # Taken by `take_state_loads`: in flight, held until its report.
+                # A load still queued was never handed off, so no report will
+                # come for it and its slot goes back now with the rest.
+                self._orphan_load_slots.setdefault(seq.id, []).append(
+                    (seq.state_slot, monotonic())
+                )
                 self.state.release_many(seq.state_slots[1:])
             else:
                 self.state.release_many(seq.state_slots)
