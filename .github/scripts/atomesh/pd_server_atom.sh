@@ -2252,10 +2252,9 @@ start_router() {
   fi
   local -a router_policy_args=(--policy "${router_policy}")
   if [[ "${router_policy}" == "cache_aware" ]]; then
-    # Keep the InferenceX defaults, with a case-level absolute-load override;
-    # ROUTER_DECODE_POLICY swaps the decode policy (e.g. least_load) for an A/B.
+    # Keep the InferenceX defaults, with a case-level absolute-load override.
     router_policy_args+=(
-      --prefill-policy cache_aware --decode-policy "${ROUTER_DECODE_POLICY:-cache_aware}"
+      --prefill-policy cache_aware --decode-policy cache_aware
       --cache-threshold 0.8
       --balance-abs-threshold "${ROUTER_BALANCE_ABS_THRESHOLD:-20}"
       --balance-rel-threshold 2.0
