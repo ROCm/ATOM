@@ -22,6 +22,7 @@ from test_state_checkpoint import (
 
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store import keys
@@ -29,8 +30,10 @@ from atom.kv_transfer.offload.mooncake_store.state_tier import (
     MooncakeStoreStateScheduler,
 )
 from atom.model_engine.prefix_hash import chained_block_hashes
-from atom.model_engine.sequence import SequenceStatus
+from atom.model_engine.scheduler import ScheduledBatchOutput
+from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_offload import StateOffloadIndex
+from atom.sampling_params import SamplingParams
 
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
@@ -204,6 +207,114 @@ def test_an_early_load_takes_both_legs_or_none(
     else:
         assert seq.status == SequenceStatus.WAITING and not seq.block_table
         assert kv_legs == [] and state_legs == []
+
+
+def _report_saves(engine, meta) -> None:
+    """The workers stored every KV range `meta` had them save."""
+    completions = {
+        report(request.save_operation)
+        for request in meta.requests
+        if request.save_operation is not None
+        for report in (offload._store, offload._quiescent)
+    }
+    engine._update_from_kv_xfer_finished(
+        KVConnectorOutput(connector_completions=completions)
+    )
+
+
+def _run_first_turn(state_engine):
+    """A conversation's first turn, to its end: HBM holds its KV, which nobody
+    uses, and its prompt-end image. Returns that image's record."""
+    engine, tier = state_engine.engine, state_engine.tier
+    turn = Sequence(
+        list(range(PROMPT)),
+        BLOCK,
+        sampling_params=SamplingParams(max_tokens=1),
+        has_per_req_cache=True,
+    )
+    engine.add(turn)
+    offload._await_store_lookup(tier, turn)
+    while not turn.is_finished:
+        batch, scheduled = engine.schedule()
+        engine.postprocess(
+            list(scheduled.values()),
+            ScheduledBatchOutput(
+                req_ids=[turn.id],
+                token_ids=[(7,)],
+                num_rejected=None,
+                num_bonus=None,
+                draft_token_ids=None,
+            ),
+            batch=batch,
+        )
+        _report_saves(engine, batch.connector_meta_output)
+    assert engine.schedule() is None  # settles the last batch's image copies
+    _report_saves(engine, tier.build_connector_meta())
+    assert not turn.block_table
+    [image] = engine.block_manager.paged_state_checkpoints.store.records.values()
+    return image
+
+
+def test_a_turn_whose_state_hbm_holds_is_admitted_once(
+    cluster, state_engine, monkeypatch
+):
+    """The Store has the next turn's KV, but HBM has the image it resumes from:
+    there is nothing to load. An early admission taken back would count that
+    image as restored by two requests, a shared prefix, and ask the Store twice."""
+    monkeypatch.setenv("ATOM_STORE_STATE_EARLY_LOAD", "1")
+    engine, tier = state_engine.engine, state_engine.tier
+    image = _run_first_turn(state_engine)
+    used = []
+    monkeypatch.setattr(state_engine.index, "on_restore", used.append)
+    turn = stateful_seq(list(range(PROMPT + 2 * CHUNK)))
+    assert _tier_holds(cluster, tier, turn, chunks=5) == image.prefix_hash
+    engine.add(turn)
+    offload._await_store_lookup(tier, turn)
+    asked = state_tier._exists_calls(cluster)
+
+    _, scheduled = engine.schedule()  # its early pass, then its admission pass
+
+    assert turn.id in scheduled and turn.num_cached_tokens == 5 * CHUNK
+    assert image.restores == 1 and used == [image.prefix_hash]
+    assert state_tier._exists_calls(cluster) == asked
+    assert engine._early_load.skips["no_joint_load"] == 1
+
+
+@pytest.mark.parametrize("evicted", ["image", "kv"])
+def test_an_early_load_brings_what_hbm_lost_of_the_last_turn(
+    cluster, state_engine, monkeypatch, evicted
+):
+    """Either leg alone is a load: the image, or the KV below an image HBM has."""
+    monkeypatch.setenv("ATOM_STORE_STATE_EARLY_LOAD", "1")
+    engine, tier = state_engine.engine, state_engine.tier
+    manager = engine.block_manager
+    h = _run_first_turn(state_engine).prefix_hash
+    turn = stateful_seq(list(range(PROMPT + 2 * CHUNK)))
+    assert _tier_holds(cluster, tier, turn, chunks=5) == h
+    if evicted == "image":
+        manager.paged_state_checkpoints.unindex(h)
+        state_engine.index.note_stored(h)
+    else:
+        second = chained_block_hashes(turn.token_ids, BLOCK, 0, 2, turn.cache_seed)[1]
+        manager.kv.allocate(manager.kv.lookup(second))  # for another request
+    engine.add(turn)
+    offload._await_store_lookup(tier, turn)
+
+    assert engine._early_load_tier_prefixes() == 1
+
+    assert turn.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    engine._publish_state_loads()
+    meta = tier.build_connector_meta()
+    kv_ends = [
+        int(r.load_spec.lmcache_cached_tokens)
+        for r in meta.requests
+        if r.load_spec is not None
+    ]
+    state_legs = [(rid, int(hh)) for rid, hh, _slot in meta.state_loads]
+    if evicted == "image":
+        assert (kv_ends, state_legs) == ([], [(turn.id, h)])
+    else:
+        assert (kv_ends, state_legs) == ([5 * CHUNK], [])
 
 
 def test_a_state_load_rings_the_doorbell_once_it_has_reported(monkeypatch):

@@ -2158,10 +2158,7 @@ class BlockManager:
         caller retries the request a pass later.
         """
         if self.enable_prefix_caching:
-            decision = self._joint_kv_boundary(
-                seq, probe.num_cached_blocks, probe.block_hashes
-            )
-            decision = self._fit_joint(decision, probe)
+            decision = self._admission_joint(seq, probe)
             if (
                 defer_unverified
                 and self.state_offload is not None
@@ -2174,6 +2171,28 @@ class BlockManager:
                 return False
             self._commit_joint_boundary(seq, decision)
         return True
+
+    def _admission_joint(
+        self, seq: Sequence, probe: AdmissionProbe
+    ) -> JointBoundaryDecision:
+        """The joint boundary an admission at `probe` takes. Commits nothing."""
+        return self._fit_joint(
+            self._joint_kv_boundary(seq, probe.num_cached_blocks, probe.block_hashes),
+            probe,
+        )
+
+    def loads_from_state_offload(self, seq: Sequence, probe: AdmissionProbe) -> bool:
+        """Whether an admission of `seq` at `probe` would load from the state
+        offload: up to a joint boundary, or a state HBM does not hold. Commits
+        nothing."""
+        decision = self._admission_joint(seq, probe)
+        return (
+            decision.skip_reason is None
+            or self._resume_hash_off_hbm(
+                seq, probe.num_cached_blocks, probe.block_hashes, decision
+            )
+            != -1
+        )
 
     def _resume_hash_off_hbm(
         self,
