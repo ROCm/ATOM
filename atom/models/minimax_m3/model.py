@@ -490,12 +490,12 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             config=config,
             shared_expert_prefix=f"{prefix}.shared_experts",
+            swiglu_limit=getattr(config, "swiglu_limit", 7.0),
         )
         if hasattr(self.experts.quant_method, "intermediate_pad"):
             # MiniMax-M3 pads expert weights at load time; computing the full
             # padded intermediate avoids backend pad-skip precision issues.
             self.experts.quant_method.intermediate_pad = 0
-        self.experts.swiglu_limit = getattr(config, "swiglu_limit", 7.0)
         # Under moe_backend=mega: combine in bf16.
         self.experts.mega_combine_wire = "bf16"
         self.fuse_shared_experts = (
