@@ -12,6 +12,7 @@ backing and the real connector, on CPU memory.
 
 from __future__ import annotations
 
+import functools
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -73,6 +74,9 @@ class Target:
         self.pages = buf.view(blocks, PAGE_BYTES)
         return {}
 
+    def build_kv_cache_tensor(self, module):
+        return None
+
     def row_counts(self):
         return {}
 
@@ -86,31 +90,38 @@ class Target:
         return KVTransferTensors(pages=[PageRegion(region=page, view=cuda)])
 
 
-def draft_pool(*, layers, target_block_size):
+def draft_pool(kv_dtype, *, layers, target_block_size):
     return MhaKvPool(
         layers=layers,
         block_size=target_block_size,
         num_kv_heads=1,
         head_dim=16,
-        kv_dtype=torch.bfloat16,
+        kv_dtype=kv_dtype,
     )
 
 
-def backed_runner(memory, *, slots, draft=True):
+def backed_runner(memory, *, slots, draft=True, kv_dtype=torch.bfloat16):
     """A runner past `allocate_kv_cache`, which hands its connector
-    ``runner.registered``; ``draft`` False: a rank without the draft's layers."""
+    ``runner.registered`` and its layers ``runner.bound``; ``draft`` False: a rank
+    without the draft's layers."""
     runner = object.__new__(model_runner.ModelRunner)
-    runner.config = SimpleNamespace(decode_context_parallel_size=1)
+    runner.config = SimpleNamespace(
+        decode_context_parallel_size=1, speculative_config=True, max_model_len=64
+    )
     runner.device = torch.device("cpu")
     runner.block_size = BLOCK
     runner.state_runtime = SimpleNamespace(checkpoint_spec=None)
     runner._kv_pool_memory_provider = memory
+    runner.model = nn.Module()
     runner.drafter = SimpleNamespace(
         model=nn.ModuleList(DraftAttention(n) for n in (8, 9))
     )
     runner.attn_metadata_builder = Target()
     runner.draft_kv_builder = DraftWindowStateBuilder(
-        runner, draft_pool if draft else None, WINDOW, block_size=BLOCK
+        runner,
+        functools.partial(draft_pool, kv_dtype) if draft else None,
+        WINDOW,
+        block_size=BLOCK,
     )
     runner.attn_metadata_builder.state_owner = runner.draft_kv_builder
     plan = plan_pools(runner._sub_pool_specs(), 1 << 30, slots)
@@ -119,11 +130,10 @@ def backed_runner(memory, *, slots, draft=True):
     runner._get_num_kv_heads = lambda: 1
 
     def register(caches, config, tensors, num_blocks):
-        runner.registered = tensors
+        runner.registered, runner.bound = tensors, caches
 
     with (
         mock.patch.object(model_runner, "set_kv_cache_data", register),
-        mock.patch.object(model_runner, "kv_cache_bindings", lambda _: ()),
         mock.patch(
             "torch.cuda.memory_stats", lambda: {"allocated_bytes.all.current": 0}
         ),
@@ -183,31 +193,46 @@ def test_a_rank_without_the_draft_allocates_its_pages_alone(fabric_memory):
 class Rank:
     """One side of a pair: its pools, and its connector registered on them."""
 
-    def __init__(self, case, role, *, slots):
+    def __init__(self, monkeypatch, case, role, *, slots, kv_dtype):
         kv_transfer_config = {
             "kv_connector": "moriio",
             "moriio_backend": "fabric",
             "moriio_mode": "write",
             "kv_role": role,
         }
+        monkeypatch.setenv("ATOM_MORIIO_VERIFY", "0")  # it reads CUDA memory
         self.conn, self.wrapper = build_worker(
             case,
             make_config(kv_transfer_config, tensor_parallel_size=1),
             # Descriptors of its own: a peer's must differ.
             reg_buf=lambda *_: packed_desc(role.encode().ljust(64, b"\1")),
         )
-        self.runner = backed_runner(self.conn.kv_pool_memory(None, 0), slots=slots)
+        self.runner = backed_runner(
+            self.conn.kv_pool_memory(None, 0), slots=slots, kv_dtype=kv_dtype
+        )
         self.pages = self.runner.attn_metadata_builder.pages
         self.conn.register_kv_caches({}, self.runner.registered)
 
     def ring(self, slot):
-        return torch.cat(self.runner.draft_kv_builder.state_entry_views(slot))
+        """Slot `slot`'s entries in every tensor the draft's layers were bound to."""
+        first = WINDOW.first_entry(slot)
+        return [
+            tensor[first : first + WINDOW.ring_blocks]
+            for cache in self.runner.bound.values()
+            for tensor in (cache.k_cache, cache.v_cache, cache.k_scale, cache.v_scale)
+            if tensor is not None
+        ]
 
 
-def test_a_push_moves_the_requests_ring_with_its_blocks(fabric_memory):
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_a_push_moves_the_requests_ring_with_its_blocks(
+    fabric_memory, monkeypatch, kv_dtype
+):
+    """In fp8 a scale plane beside K and V as well. The rings are read through what
+    the draft's layers are bound to."""
     case = unittest.TestCase()
-    prefill = Rank(case, "kv_producer", slots=3)
-    decode = Rank(case, "kv_consumer", slots=2)
+    prefill = Rank(monkeypatch, case, "kv_producer", slots=3, kv_dtype=kv_dtype)
+    decode = Rank(monkeypatch, case, "kv_consumer", slots=2, kv_dtype=kv_dtype)
     prefill.runner.kv_cache.random_(1, 256)
 
     def write(sizes, local_offsets, remote_offsets, session):
@@ -231,10 +256,15 @@ def test_a_push_moves_the_requests_ring_with_its_blocks(fabric_memory):
     with mock.patch("torch.cuda.device"):
         prefill.conn._write_blocks(request, "decode")
     prefill.wrapper.write_remote_data_status.assert_called_once()
-    assert torch.equal(decode.ring(1), prefill.ring(2))
+    sent, landed = prefill.ring(2), decode.ring(1)
+    planes = 2 if kv_dtype is torch.bfloat16 else 4
+    assert len(landed) == planes * 2  # layers
+    for got, want in zip(landed, sent, strict=True):
+        assert want.view(torch.uint8).count_nonzero() == want.nbytes
+        assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
     assert torch.equal(decode.pages[[4, 0]], prefill.pages[[1, 3]])
     # Nothing else was written: not the other ring, nor the null entry.
-    written = decode.ring(1).numel() + 2 * PAGE_BYTES
+    written = sum(tensor.nbytes for tensor in landed) + 2 * PAGE_BYTES
     assert int(decode.runner.kv_cache.count_nonzero()) == written
     # A request that names no ring slot is not pushed without it.
     with pytest.raises(ValueError, match="slot"), mock.patch("torch.cuda.device"):
