@@ -1,0 +1,18 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261230",
+ "digest": "sha256:94dd071fd20f9563c0bdc97fb58ad7512cff71fdd595ddfad7d2d51349db12bd",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261226",
+ "atom": {
+  "commit": "3af3a86340da5a80cf7f55e636c918c9dc673a3d",
+  "date": "2026-12-30",
+  "title": "[Offload] A transfer whose submit raised never runs later (#4929)"
+ },
+ "aiter": {
+  "commit": "3237795ffbd047abd7e7a8edb74e1530a0cbb9a0",
+  "date": "2026-12-30",
+  "title": "[CK] [MoE] [Bugfix] FP8 block-scale split-K stage 1: sum the FP32 partials unrounded (#9776)"
+ },
+ "dependency_changes": [
+  "flydsl 0.6.0 -> 0.6.1 (installed with aiter main)"
+ ]
+}
