@@ -548,14 +548,15 @@ given-up or reused slot, or rows larger than its buffer make it return
 reason (`MooncakeEcReader.fallbacks`). Mooncake gives up on a read at
 `MC_TRANSFER_TIMEOUT` (or at `MC_SLICE_TIMEOUT`, if that is set lower) without
 cancelling it, so it may still write the buffer, also after a read that took
-that long and succeeded on a second try: the reader never reads into that
-buffer again, keeps it registered, and takes a new one for the next read.
+that long and succeeded on a second try, whose rows it does not take either:
+the reader never reads into that buffer again, keeps it registered, and takes
+a new one for the next read.
 After `MAX_RETIRED_BUFFERS` (4) of them every read returns `None`. Rows of
 more than 15 MiB (less where `MC_MAX_WR` or `MC_SLICE_SIZE` is lower) are read
 in parts that Mooncake posts whole or not at all, so that a read that fails at
 once leaves nothing behind and keeps its buffer. With `MC_MAX_WR` at 16 or
-less there is no such part, and any failed read sets its buffer aside. A
-reader that cannot start
+less, or `MC_MAX_MR_SIZE` below about 2 MiB, there is no such part, and any
+failed read sets its buffer aside. A reader that cannot start
 (`create_reader` raises: unknown transport, Mooncake missing, no memory or
 HCA) is recorded as unavailable for that transport, and the rank's verdict
 is `None` as for a failed read.

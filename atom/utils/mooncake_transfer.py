@@ -21,7 +21,8 @@ import time
 # defaults.
 _ROUND_SLICES = 256
 _SLICE_BYTES = 64 << 10
-# Slices of a round not counted on: one also ends where a registration does.
+# Slices of a round not counted on: one also ends where a registration does, at
+# either side of the transfer.
 _SPARE_SLICES = 16
 
 
@@ -42,7 +43,10 @@ def one_round_bytes(protocol: str) -> int:
     if protocol == "tcp":
         return sys.maxsize
     slices = mooncake_setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
-    return max(slices, 0) * slice_bytes()
+    nbytes = max(slices, 0) * slice_bytes()
+    # Mooncake registers memory in pieces of this size, by default 1 TiB.
+    piece = mooncake_setting("MC_MAX_MR_SIZE", sys.maxsize)
+    return nbytes if 2 * (nbytes // piece + 1) <= _SPARE_SLICES else 0
 
 
 def slice_bytes() -> int:

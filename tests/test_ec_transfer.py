@@ -299,6 +299,7 @@ def test_a_read_that_took_the_shorter_timeout_retires_the_buffer(
     engines[-1].fail_reads = True
     assert reader.get(params, 11, torch.bfloat16) is None
     engines[-1].fail_reads = False
+    monkeypatch.setattr(mooncake_transfer.CallClock, "seconds", lambda _self: 0.1)
     assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
     assert len(engines[-1].regions) == 2
 
@@ -318,7 +319,9 @@ def test_a_read_mooncake_may_have_tried_twice_is_the_last_into_its_buffer(
     monkeypatch.setattr(
         engine, "transfer_sync_read", lambda *args: tries.append(args) or read(*args)
     )
-    assert torch.equal(reader.get(first, 11, torch.bfloat16), rows(1))
+    # The first try may write these rows too, once E has given their space away.
+    assert reader.get(first, 11, torch.bfloat16) is None
+    assert reader.fallbacks == {"read slow enough for a second try": 1}
     assert len(reader._retired_buffers) == 1
 
     def read_in_time(session, dst, src, length):
@@ -366,6 +369,7 @@ def test_a_retired_buffer_is_replaced_once_memory_allows(
     engine.fail_reads = True
     assert reader.get(params, 11, torch.bfloat16) is None
     engine.fail_reads = False
+    monkeypatch.setattr(mooncake_transfer.CallClock, "seconds", lambda _self: 0.1)
     with monkeypatch.context() as patch:
         patch.setattr(engine, "register_memory", lambda *_: -1)
         assert reader.get(params, 11, torch.bfloat16) is None

@@ -336,7 +336,7 @@ class MooncakeEcReader:
         once has nothing left posted. The buffer is retired when a part may have:
         one that took as long as Mooncake's timeout, also if it succeeded, since
         Mooncake may have tried it again (`sync_transfer_give_up_s`), and any
-        that failed where ``MC_MAX_WR`` is too low for such parts.
+        that failed where Mooncake's settings leave no such parts.
         """
         part_bytes = self._one_round_bytes or length
         for start in range(0, length, part_bytes):
@@ -393,6 +393,11 @@ class MooncakeEcReader:
             ret = self._read(session, 0, slot, _SLOT)
         if ret != 0:
             self._fallback(f"read failed (ret={ret})", session)
+            return None
+        if self._is_retired():
+            # The first try may still write here, before the clone, what E has put
+            # in place of these rows since.
+            self._fallback("read slow enough for a second try", session)
             return None
         seen = self._buf[:_SLOT].view(torch.int64).tolist()
         if seen[:3] != [generation, address, length]:
