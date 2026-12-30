@@ -3156,7 +3156,6 @@ class Scheduler:
             seq is None
             or blocks <= 0
             or getattr(seq, "_unread_prefix_released", False)
-            or getattr(seq, "_awaiting_aborted_load_cleanup", False)
             # An aborted or unfinished prefill may still have a chunk in flight,
             # whose hashes are filed by block position when it lands.
             or produced_no_handoff(seq)

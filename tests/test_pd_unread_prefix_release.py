@@ -245,7 +245,7 @@ def test_nothing_is_freed_unless_only_the_send_holds_the_source(before, blocks):
 def test_an_aborted_request_whose_load_is_in_flight_frees_nothing(
     monkeypatch, seq_factory
 ):
-    """The load still writes the blocks: the abort path, not a test, sets the flag."""
+    """The load still writes the blocks: the abort path marks the request aborted."""
     from test_scheduler_early_load import _make
 
     sched, _, (seq,) = _make(monkeypatch, seq_factory)
