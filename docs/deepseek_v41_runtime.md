@@ -133,7 +133,8 @@ quantizes the query itself. The published model instead FP4-rounds query and
 key alike whatever it holds (`inference/model.py`, `fp4_act_quant` on both
 sides of the index score).
 
-With `enforce_eager=False`, the runner can use either graph mode:
+With `enforce_eager=False`, compilation level 0 supports both graph modes
+below. Level 3 requires `CUDAGraphMode.FULL`.
 
 - `cudagraph_mode=CUDAGraphMode.FULL` captures the whole decode forward, one
   graph per `(batch size, query bucket)`, and a decode step is one replay of

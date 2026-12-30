@@ -3465,11 +3465,7 @@ class ModelRunner:
             is_prefill=is_prefill,
             ubatch_slices=forward_mode.ubatch_slices,
             pcp_groups=forward_mode.pcp_groups,
-            request_graph_key=(
-                forward_mode.request_graph_key
-                if forward_mode.uniform_decoder_tail
-                else None
-            ),
+            request_graph_key=forward_mode.request_graph_key,
         )
         if spec_decode_indices is not None:
             sampled_ids = (

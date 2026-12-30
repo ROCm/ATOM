@@ -187,6 +187,7 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
     with atom_without_aiter() as load:
         mr = load("atom.model_engine.model_runner")
         runtime = load("atom.models.deepseek_v41.runtime")
+        dg = load("atom.models.deepseek_v41.decoder_graph")
     runner = builder.model_runner
     runner.capture_sizes = [4, 2, 1]
     builder.max_bs, builder._decoder_replays = 4, True
@@ -220,7 +221,32 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
     }
     builder.cache = builder._allocate_cache(8, 4)
     recorded = {}
-    model = SimpleNamespace(replay=True, decoder=SimpleNamespace(graph=recorded))
+    decoder = dg.DecoderGraph(SimpleNamespace(decoder_specs=()))
+    # Stub only device operations. DecoderGraph.run supplies the key to
+    # record, look up the recorded inputs and replay on every rank.
+    inputs = {}
+
+    def record(fn, args, *, key):
+        inputs[key] = args
+        return key
+
+    def replay(args, *, key):
+        assert args is inputs[key]
+        return key
+
+    decoder.graph = SimpleNamespace(
+        record=record,
+        keys=inputs.keys,
+        has=inputs.__contains__,
+        inputs=inputs.__getitem__,
+        replay=replay,
+    )
+    monkeypatch.setattr(
+        dg,
+        "gather_rows",
+        lambda rows, *args, dim, out=None: args if out is None else out,
+    )
+    model = SimpleNamespace(replay=True, decoder=decoder)
     model.decoder_peer_graph_sizes = (
         lambda: runtime.DeepseekV41RuntimeModel.decoder_peer_graph_sizes(model)
     )
@@ -235,11 +261,18 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
         owner.finish()
         return built
 
+    def run(metadata, context, tr_graph=None):
+        forward = SimpleNamespace(
+            attn_metadata=metadata, context=context, tr_graph=tr_graph, dp_metadata=None
+        )
+        plan = metadata.step.decoder
+        return decoder.run(
+            forward, plan, torch.zeros(1, plan.tail.running_tokens, 4), ()
+        )
+
     def capture(metadata, context, mode):
         if mode == "record_req":
-            plan = metadata.step.decoder
-            n = plan.last.numel()
-            key = (n, plan.bucket_rows) if plan.bucket_rows else n
+            key = run(metadata, context, mode)
             recorded[key] = [span.length for span in metadata.step.requests]
 
     runner._build_capture, runner._run_capture_prefill = build, capture
@@ -297,10 +330,13 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
         assert (plan.last.numel(), plan.bucket_rows) == (4, 7)
         assert plan.tail.running_tokens == 7
         assert plan.filled == (6, 2, 0)[rank]
+        replayed = run(context["attn_metadata"], SimpleNamespace(forward_mode=mode))
+        assert replayed == mode.request_graph_key
         assert plan.tail_rows[: plan.filled].tolist() == list(range(plan.filled))
 
     # A wake capture that omitted a key must not advertise it.
     recorded.clear()
+    inputs.clear()
     monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "4x4")
     mr.ModelRunner._record_prefill_req_graphs(runner)
     assert set(recorded) == {1, (4, 4)}
