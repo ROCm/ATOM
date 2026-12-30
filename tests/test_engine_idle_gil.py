@@ -98,6 +98,10 @@ def _output(finished):
 def test_stream_sink_follows_the_switch(monkeypatch):
     out = queue.Queue()
     monkeypatch.delenv("ATOM_STREAM_BEFORE_FREE", raising=False)
+    assert isinstance(
+        engine_core.stream_output_sink(out), StreamSender
+    ), "on by default"
+    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "0")
     assert type(engine_core.stream_output_sink(out)) is queue.Queue
     monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "1")
     assert isinstance(engine_core.stream_output_sink(out), StreamSender)

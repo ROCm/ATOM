@@ -466,8 +466,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # 1: the engine queues a step's stream outputs for the output thread from
     # inside postprocess, before it frees the finished requests' blocks
-    # (engine_core.StreamSender). Off until a same-node A/B shows a gain.
-    "ATOM_STREAM_BEFORE_FREE": lambda: _flag_env("ATOM_STREAM_BEFORE_FREE", "0"),
+    # (engine_core.StreamSender). On by default: a same-node A/B removed the
+    # last-chunk delay on long prompts with no net loss on short requests; 0 turns it off.
+    "ATOM_STREAM_BEFORE_FREE": lambda: _flag_env("ATOM_STREAM_BEFORE_FREE", "1"),
     # --- DP prefill cost balancing (DP attention with more than one rank) ---
     # Under DP attention every rank prefills in the same lockstep step and the
     # step lasts as long as the slowest rank. With the same token budget, a rank
