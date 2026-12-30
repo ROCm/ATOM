@@ -3565,11 +3565,7 @@ class MooncakeConnector(KVConnectorBase):
                     elif msg_type == MSG_WRITE_REQUEST:
                         request_data = msgpack.loads(parts[2])
                         if tracepoints.ON:
-                            self._write_note(
-                                tracepoints.PD_SUBMIT,
-                                request_data,
-                                len(request_data.get("dst_block_ids", ())),
-                            )
+                            self._write_note(tracepoints.PD_SUBMIT, request_data)
                         if not request_data.get("chunked_transfer"):
                             request_data["_deadline"] = (
                                 time.monotonic() + PD_TRANSFER_DEADLINE_S
@@ -3711,11 +3707,7 @@ class MooncakeConnector(KVConnectorBase):
         source up until it exits, on any outcome.
         """
         if tracepoints.ON:
-            self._write_note(
-                tracepoints.PD_EXEC,
-                request_data,
-                len(request_data.get("dst_block_ids", ())),
-            )
+            self._write_note(tracepoints.PD_EXEC, request_data)
         transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
         if not self._begin_send(transfer_id):
             logger.warning(
@@ -3990,13 +3982,20 @@ class MooncakeConnector(KVConnectorBase):
         transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
         return tracepoints.key(self.local_ip, self.base_handshake_port, transfer_id)
 
-    def _write_note(self, kind: int, request_data: dict, value: int) -> None:
-        """A write request's note: its transfer key, consumer TP rank << 32 | value
-        (the consumer TP ranks writing one transfer each send their own)."""
+    def _write_note(
+        self, kind: int, request_data: dict, value: int | None = None
+    ) -> None:
+        """A write request's note: its transfer key, consumer TP rank << 32 | value,
+        by default the number of its destination blocks (the consumer TP ranks
+        writing one transfer each send their own). A field of the wrong type counts
+        as 0: it fails the request where that is served, not here in the listener."""
+        if value is None:
+            blocks = request_data.get("dst_block_ids")
+            value = len(blocks) if isinstance(blocks, list) else 0
+        rank = request_data.get("consumer_tp_rank")
+        rank = rank if isinstance(rank, int) else 0
         tracepoints.note(
-            kind,
-            self._transfer_key(request_data),
-            request_data.get("consumer_tp_rank", 0) << 32 | int(value),
+            kind, self._transfer_key(request_data), rank << 32 | int(value)
         )
 
     def _acquire_chunked_reader(
