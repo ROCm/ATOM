@@ -8,9 +8,9 @@ Behind the scorer, a decode step under indexer CP launches the exchange
 (`select_exchanged_candidates`) and then the attention (`nvfp4_sparse_attention`). One
 launch of an extension (`ext_kernels`, ``minimax_m3.gfx1250.pa_exchange``) does both: its
 workgroups pick this rank's best blocks of every index head, store them into the owners'
-mailboxes, wait for the peers' words, merge them and attend. Same output, bit for bit. A
-launch is over when its last store is answered; the exchange waits for that, this launch
-attends meanwhile.
+mailboxes, wait for the peers' words, merge them and attend. Same output, bit for bit,
+up to 192 rows (past that, `_split_of`). A launch is over when its last store is
+answered; the exchange waits for that, this launch attends meanwhile.
 
 It uses `CandidateMailbox` as the exchange does, words, banks and counters, so the ranks
 need not agree on anything: a step that it does not take, on any rank, exchanges through
@@ -29,8 +29,10 @@ logger = logging.getLogger("atom")
 # Rows of a step it takes: where it was measured against today's launches (MI455X TP4,
 # requests of 8 rows; faster at every count). Below 40 rows that was behind
 # ATOM_M3_QKV_SCORE's launch only, so without that switch they keep today's launches.
+# ATOM_M3_CP_PA_EXCHANGE_ROWS moves the upper end up.
 ROWS = 40, 128
 ROWS_WITH_QKV_SCORE = 8, 128
+WORKGROUPS_A_CU = 3  # of the launch: 304 VGPRs and 93 KB of LDS each, 4 waves
 
 _logged: set[str] = set()
 
@@ -39,6 +41,25 @@ def _log_once(kind: str, msg: str, *args) -> None:
     if kind not in _logged:
         _logged.add(kind)
         logger.info("ATOM_M3_CP_PA_EXCHANGE " + msg, *args)
+
+
+def _split_of(rows: int, device) -> tuple[int, int, int]:
+    """(workgroups a row, wave groups, rows a cluster): today's (`fused_reduce_split`), so
+    today's bytes. Except where a step past ROWS has more workgroups than fit the GPU at
+    once: a row that waits for a place sends its words late, and the peers wait for them.
+    It gets two workgroups a row, two rows a cluster. Today has as many a row from 257
+    rows on and four below: those steps (MI455X: 193 to 256 rows) merge a row's partial
+    results in another order, so their last bits are those of today's launch with two.
+    """
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import fused_reduce_split
+
+    parts, _, page_groups, cluster_rows = fused_reduce_split(rows, device)
+    places = (
+        WORKGROUPS_A_CU * torch.cuda.get_device_properties(device).multi_processor_count
+    )
+    if rows > ROWS[1] and (cluster_rows > 1 or rows * parts > places):
+        return 2, 1, 2
+    return parts, page_groups, cluster_rows
 
 
 class ExchangingAttention:
@@ -76,14 +97,14 @@ class ExchangingAttention:
         from atom.model_ops.minimax_m3.indexer_candidate_exchange import _CALL_PERIOD
         from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
             _pa_placement,
-            fused_reduce_split,
             reads_page_table,
         )
 
         attn, rows = self.attn, scores.shape[1]
+        most = max(ROWS[1], envs.ATOM_M3_CP_PA_EXCHANGE_ROWS)
         if not self.recorded:
             return "an eager step"
-        least, most = ROWS_WITH_QKV_SCORE if envs.ATOM_M3_QKV_SCORE else ROWS
+        least = (ROWS_WITH_QKV_SCORE if envs.ATOM_M3_QKV_SCORE else ROWS)[0]
         if not least <= rows <= most:
             return f"{rows} rows, it takes {least} to {most}"
         if attn.index_topk_cache_state is not None:
@@ -111,10 +132,12 @@ class ExchangingAttention:
             self.q[:rows].contiguous(), k_payload, v_payload, k_scale, v_scale, table, lens,
             self.max_query_len, attn.scale, scores, mailbox,
         )  # fmt: skip
-        # today's split and placement of the same rows (`_flydsl_attention`)
-        parts, _, page_groups, cluster_rows = fused_reduce_split(rows, self.q.device)
+        # today's placement of the same rows (`_flydsl_attention`)
+        parts, page_groups, cluster_rows = _split_of(rows, self.q.device)
         placement = _pa_placement(rows, 1, self.max_query_len, cluster_rows)
         split = parts, page_groups, placement["xcd_rows"]
+        if cluster_rows > 1:
+            split += (cluster_rows,)
         # what the launch is written for; it refuses a mailbox of another format
         form = mailbox.BANKS, mailbox.MAX_TOPK, SCORE_KEY_BITS, _CALL_PERIOD.value
         named = {
@@ -143,5 +166,13 @@ class ExchangingAttention:
             parts,
             page_groups,
         )
+        if cluster_rows > 1:
+            _log_once(
+                "clusters",
+                "armed: %d rows with %d workgroups a row, %d rows a cluster",
+                rows,
+                parts,
+                cluster_rows,
+            )
         ext.pa_exchange(*step, attn.indexer_cp_rank, split, **named)
         return None
