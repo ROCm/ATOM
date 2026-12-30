@@ -86,6 +86,7 @@ def test_rank_local_checkpoint_format_bypasses_dist_checkpoint(
     module = torch.nn.Linear(2, 2)
     dist_save_calls = []
     engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=module,
         optimizer=None,
         lr_scheduler=None,
@@ -128,6 +129,7 @@ def test_rank_local_checkpoint_format_bypasses_dist_checkpoint_load(
     )
     dist_load_calls = []
     engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=module,
         optimizer=None,
         lr_scheduler=None,
@@ -157,6 +159,7 @@ def test_rank_local_checkpoint_serializes_ranks_with_barriers(
 ) -> None:
     worker = object.__new__(worker_type)
     worker._engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=torch.nn.Linear(2, 2),
         optimizer=None,
         lr_scheduler=None,
@@ -196,6 +199,7 @@ def test_rank_local_checkpoint_saves_one_rank_per_node_in_parallel(
 ) -> None:
     worker = object.__new__(worker_type)
     worker._engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=torch.nn.Linear(2, 2),
         optimizer=None,
         lr_scheduler=None,
@@ -260,6 +264,7 @@ def test_rank_local_checkpoint_load_preserves_restored_master_params(
     )
     worker = object.__new__(worker_type)
     worker._engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=module,
         optimizer=optimizer,
         lr_scheduler=None,
@@ -272,6 +277,52 @@ def test_rank_local_checkpoint_load_preserves_restored_master_params(
     assert worker.load_checkpoint(str(tmp_path)) == 3
 
     assert optimizer.reload_calls == 0
+
+
+def _dp_group(rank):
+    return SimpleNamespace(rank=lambda: rank)
+
+
+@pytest.mark.parametrize("is_chained", [False, True], ids=["root", "chained"])
+def test_a_dp_root_without_its_parameter_state_file_fails_before_the_scatter(
+    monkeypatch, tmp_path, is_chained
+) -> None:
+    """Only a DP root writes the file. A chained optimizer is a root if any part
+    is (its dense and expert parts can have different roots), whatever its own
+    group says."""
+    scatters = []
+
+    class OptimizerStub:
+        def __init__(self):
+            if is_chained:
+                self.data_parallel_group = _dp_group(1)
+                self.chained_optimizers = [
+                    SimpleNamespace(data_parallel_group=_dp_group(1)),
+                    SimpleNamespace(data_parallel_group=_dp_group(0)),
+                ]
+            else:
+                self.data_parallel_group = _dp_group(0)
+
+        def load_parameter_state(self, path):
+            scatters.append(path)
+
+    module = torch.nn.Linear(2, 2)
+    torch.save(module.state_dict(), tmp_path / "model_world_size_1_rank_0.pt")
+    worker = object.__new__(AtomActorWorker)
+    worker._engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
+        module=module,
+        optimizer=OptimizerStub(),
+        lr_scheduler=None,
+    )
+    worker.rank = 0
+    worker.world_size = 1
+    monkeypatch.setenv("ATOMRL_CHECKPOINT_FORMAT", "rank_local")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(FileNotFoundError, match="optimizer parameter state"):
+        worker.load_checkpoint(str(tmp_path))
+    assert scatters == []
 
 
 @pytest.mark.parametrize("worker_type", [AtomActorWorker])
@@ -301,6 +352,7 @@ def test_rank_local_checkpoint_patches_hybrid_optimizer_before_load(
     )
     worker = object.__new__(worker_type)
     worker._engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=module,
         optimizer=optimizer,
         lr_scheduler=None,
@@ -331,6 +383,7 @@ def test_rank_local_checkpoint_propagates_peer_load_failure(
     )
     worker = object.__new__(worker_type)
     worker._engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=module,
         optimizer=None,
         lr_scheduler=None,
@@ -381,6 +434,7 @@ def test_rank_local_checkpoint_load_serializes_ranks(
     )
     worker = object.__new__(worker_type)
     worker._engine = SimpleNamespace(
+        params_on_gpu=nullcontext,
         module=module,
         optimizer=None,
         lr_scheduler=None,
@@ -427,6 +481,38 @@ def test_dsv4_indexer_launch_tuning_reaches_engine_config() -> None:
 
     assert engine_config["v4_indexer_block_n"] == 64
     assert engine_config["v4_indexer_num_stages"] == 1
+
+
+@pytest.mark.parametrize(
+    ("backend", "weight_sync", "expected"),
+    [
+        ("atom", {"fp8_quantization_location": "trainer"}, True),
+        ("atom", {"fp8_quantize": True}, True),
+        ("atom", {"fp8_quantization_location": "inference"}, False),
+        ("atom", {}, False),
+        ("vllm", {"fp8_quantization_location": "trainer"}, False),
+    ],
+)
+def test_the_checkpoint_format_sync_reaches_dsv4_engine_config(
+    backend, weight_sync, expected
+) -> None:
+    """Resolved as the trainer resolves the FP8 sync it sends with each sync."""
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {
+        "policy": {"generation_backend": backend},
+        "weight_sync": {
+            "fp8_quantize": False,
+            "fp8_quantization_location": None,
+            **weight_sync,
+        },
+    }
+
+    engine_config = worker._build_engine_config(
+        "megatron_lumen_dsv4", {"megatron_cfg": {}}, {}
+    )
+
+    assert engine_config["is_checkpoint_format_sync"] is expected
+    assert "generation_backend" not in engine_config
 
 
 @pytest.mark.parametrize("worker_type", [AtomActorWorker])

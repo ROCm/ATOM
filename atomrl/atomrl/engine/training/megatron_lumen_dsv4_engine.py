@@ -12,7 +12,11 @@ Key differences from the Qwen3 parent:
   - ``DSV4Dims`` replaces ``GPTDims``
   - ``get_dsv4_spec()`` replaces ``get_gpt_layer_local_spec()``
   - ``bridges.dsv4.hf_to_megatron()`` / ``bridges.dsv4.megatron_to_hf()`` for weight I/O
-  - MoE router gates, expert bias, and tid2eid hash table are frozen
+  - Lumen's ``apply_dsv4_training_config`` sets the SwiGLU clamp (routed and
+    shared experts) and, with ``quantization.training.fp8``, the FP8 linears and
+    the fake quant that rounds the way ATOM's FP8 rollout does, as in Lumen's
+    DSV4 pretraining. The MoE router gates, expert bias, and tid2eid hash table
+    are frozen
   - FP32 parameters (HC, attn_sink, compressor APE/norm) are preserved
 """
 
@@ -43,6 +47,7 @@ from atomrl.engine.training.megatron_engine import (
     _gather_with_stride,
     _shard_with_stride,
 )
+from atomrl.quantization.fp8_config import FP8Config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -54,18 +59,18 @@ _MAX_STREAMED_OPTIMIZER_CHUNK_MIB = 1024
 T = TypeVar("T")
 
 
-def _lockstep_stream(
-    stream: Iterable[T],
-    synchronize: Callable[[], None],
+def _barrier_at_end(
+    stream: Iterable[T], synchronize: Callable[[], None]
 ) -> Iterator[T]:
-    """Prevent consumers from requesting the next item before all ranks agree.
+    """Yield the stream, then synchronize once after it is exhausted.
 
-    All distributed ranks must consume through ``StopIteration``. Closing early
-    or a consumer failure may leave peers waiting at the final barrier.
+    All distributed ranks must consume through ``StopIteration``. A rank whose
+    consumer raises or closes the generator early never reaches the barrier,
+    and its peers wait in their next collective (a later tensor's broadcast or
+    this barrier) until the process group times out.
     """
-    for item in stream:
-        yield item
-        synchronize()
+    yield from stream
+    synchronize()
 
 
 def _safe_optimizer_attr(optimizer, name):
@@ -341,6 +346,44 @@ def _dsv4_router_kwargs(
     }
 
 
+def _dsv4_linear_fp8(ec: Mapping[str, Any]) -> bool:
+    """Whether ``quantization.training.fp8`` (``fp8_precision``) is a precision
+    ``FP8Config`` counts as FP8, which switches on Lumen's DSV4 FP8 linears.
+
+    Every trainer's ``check_setup`` refuses, before any model loads, a DSV4 FP8
+    request other than e4m3 blockwise with every layer in FP8, and one without
+    the checkpoint-format weight sync; the engine is built only behind it.
+    """
+    return FP8Config(precision=str(ec.get("fp8_precision") or "")).is_fp8_enabled()
+
+
+def _finish_dsv4_model(module: torch.nn.Module, *, linear_fp8: bool) -> None:
+    """Switch the built GPU model's linears to FP8 when ``linear_fp8``, then
+    check that the router gates do not train.
+
+    RL keeps the routing policy fixed: ``apply_dsv4_training_config`` sets
+    ``moe_router_freeze_gate``, which only Megatron's TopKRouter as patched by
+    Lumen (``moe_router_freeze``) honours. Any parameter whose name ends in
+    ``mlp.router.weight`` and requires grad (an unpatched Megatron tree) raises.
+    """
+    if linear_fp8:
+        from atomrl.lumen.models.dsv4.megatron.training_config import (
+            enable_dsv4_linear_fp8,
+        )
+
+        enable_dsv4_linear_fp8(module)
+    trained_gates = [
+        name
+        for name, param in module.named_parameters()
+        if name.endswith("mlp.router.weight") and param.requires_grad
+    ]
+    if trained_gates:
+        raise RuntimeError(
+            "DSV4 RL keeps the router gates frozen, but these require grad "
+            f"(is Megatron missing Lumen's moe_router_freeze patch?): {trained_gates[:4]}"
+        )
+
+
 def _optimizer_precision_kwargs(ec: Mapping[str, Any]) -> dict[str, Any]:
     enabled = bool(ec.get("use_precision_aware_optimizer", False))
     if not enabled:
@@ -372,8 +415,25 @@ def _register_checkpoint_static_buffers(
         module.register_buffer(leaf, torch.empty_like(tensor), persistent=True)
 
 
-def _named_export_tensors(module) -> list[tuple[str, torch.Tensor]]:
-    return list(module.named_parameters())
+def _named_export_tensors(
+    module, is_router_buffer_export: bool
+) -> list[tuple[str, torch.Tensor]]:
+    """Parameters, plus with ``is_router_buffer_export`` the router buffers
+    whose names end in ``router.expert_bias`` or ``router.tid2eid``.
+
+    Those buffers do not train, but ATOM holds them as parameters loaded from
+    the checkpoint, and a checkpoint-format sync refuses to finish without
+    every checkpoint tensor the load read, so that sync sends them too.
+    """
+    tensors = list(module.named_parameters())
+    if not is_router_buffer_export:
+        return tensors
+    tensors.extend(
+        (name, buffer)
+        for name, buffer in module.named_buffers()
+        if name.endswith(("router.expert_bias", "router.tid2eid"))
+    )
+    return tensors
 
 
 class _StreamingGatheredParamMapping(Mapping[str, torch.Tensor]):
@@ -488,24 +548,26 @@ class _StreamingGatheredParamMapping(Mapping[str, torch.Tensor]):
         tensor = self._materialize_local(param, expert=True)
         if self._metadata or self._ep_size <= 1 or self._ep_group is None:
             return tensor
-        tensor = tensor.contiguous()
-        gathered = [
-            torch.empty(
-                tensor.shape,
-                dtype=tensor.dtype,
-                device=tensor.device,
-            )
-            for _ in range(self._ep_size)
-        ]
+        # Every rank drains the same stream and hands this tensor to its
+        # consumer (on the per-GPU IPC sync, its own rollout rank), so every EP
+        # rank receives it; only its owner holds it.
+        if dist.get_rank(self._ep_group) == source_ep_rank:
+            tensor = tensor.contiguous()
+        else:
+            tensor = torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
         try:
-            dist.all_gather(gathered, tensor, group=self._ep_group)
+            dist.broadcast(
+                tensor,
+                src=dist.get_global_rank(self._ep_group, source_ep_rank),
+                group=self._ep_group,
+            )
         except BaseException as exc:
             try:
                 group_ranks = dist.get_process_group_ranks(self._ep_group)
             except (RuntimeError, ValueError):
                 group_ranks = "<unavailable>"
             raise RuntimeError(
-                "DSV4 expert export EP gather failed: "
+                "DSV4 expert export EP broadcast failed: "
                 f"key={key}, local_key={local_key}, "
                 f"source_ep_rank={source_ep_rank}, "
                 f"device={tensor.device}, shape={tuple(tensor.shape)}, "
@@ -513,7 +575,7 @@ class _StreamingGatheredParamMapping(Mapping[str, torch.Tensor]):
                 f"contiguous={tensor.is_contiguous()}, "
                 f"group_ranks={group_ranks}"
             ) from exc
-        return gathered[source_ep_rank]
+        return tensor
 
 
 def _configure_dsv4_indexer_environment(engine_config: dict[str, Any]) -> None:
@@ -536,8 +598,262 @@ def _dsv4_sequence_alignment(
     return math.lcm(*divisors)
 
 
+def _dsv4_layers_per_pp_rank(tfcfg: Any) -> list[int] | None:
+    """Layers on each PP rank as Megatron builds them, for the bridge's layer offsets."""
+    pp_size = int(tfcfg.pipeline_model_parallel_size)
+    if pp_size <= 1:
+        return None
+    from megatron.core.transformer.transformer_block import get_num_layers_to_build
+
+    return [get_num_layers_to_build(tfcfg, pp_rank=rank) for rank in range(pp_size)]
+
+
+def _build_dsv4_transformer_config(
+    hf: Mapping[str, Any],
+    ec: Mapping[str, Any],
+    *,
+    r3_enabled: bool,
+) -> tuple[dsv4.DSV4Dims, Any]:
+    """Build the DSV4 dims and ``MLATransformerConfig`` from the HF config."""
+    tp = int(ec.get("tensor_model_parallel_size", 1))
+    pp = int(ec.get("pipeline_model_parallel_size", 1))
+    cp = int(ec.get("context_parallel_size", 1))
+    ep = int(ec.get("expert_model_parallel_size", 1))
+    # HF config field names differ between model families. DSV4 uses:
+    #   head_dim (not kv_lora_rank), qk_rope_head_dim (not qk_pos_emb_head_dim),
+    #   n_routed_experts (not num_experts), compress_ratios (not dsv4_compress_ratios),
+    #   sliding_window (not dsv4_window_size), etc.
+    num_experts = int(
+        hf.get("n_routed_experts")
+        or hf.get("num_experts", 0)
+        or ec.get("num_experts", 0)
+    )
+    moe_ffn = int(
+        hf.get("moe_intermediate_size", 0) or hf.get("moe_ffn_hidden_size", 0) or 0
+    )
+    n_shared = int(hf.get("n_shared_experts", 0) or 0)
+    shared_ffn = int(
+        hf.get("shared_expert_intermediate_size", 0)
+        or (moe_ffn * n_shared if n_shared else 0)
+    )
+    head_dim = int(hf.get("head_dim") or hf.get("kv_lora_rank", 512))
+    q_lora_rank = int(hf.get("q_lora_rank", 1024))
+    qk_pos_emb_head_dim = int(
+        hf.get("qk_rope_head_dim") or hf.get("qk_pos_emb_head_dim", 64)
+    )
+    v_head_dim = int(hf.get("v_head_dim") or head_dim)
+
+    compress_ratios_raw = (
+        ec.get("dsv4_compress_ratios")
+        or hf.get("compress_ratios")
+        or hf.get("dsv4_compress_ratios")
+    )
+    if compress_ratios_raw is not None:
+        if isinstance(compress_ratios_raw, str):
+            compress_ratios = [int(x) for x in compress_ratios_raw.split()]
+        else:
+            compress_ratios = [int(x) for x in compress_ratios_raw]
+    else:
+        compress_ratios = list(dsv4.DSV4_FLASH_COMPRESS_RATIOS)
+
+    hc_mult = int(
+        ec.get("dsv4_hc_mult") or hf.get("hc_mult") or hf.get("dsv4_hc_mult", 4)
+    )
+    o_groups = int(
+        ec.get("dsv4_o_groups") or hf.get("o_groups") or hf.get("dsv4_o_groups", 8)
+    )
+    o_lora_rank = int(
+        ec.get("dsv4_o_lora_rank")
+        or hf.get("o_lora_rank")
+        or hf.get("dsv4_o_lora_rank", 1024)
+    )
+    n_hash_layers = int(
+        ec.get("dsv4_n_hash_layers")
+        or hf.get("num_hash_layers")
+        or hf.get("dsv4_n_hash_layers", 3)
+    )
+    window_size = int(
+        ec.get("dsv4_window_size")
+        or hf.get("sliding_window")
+        or hf.get("dsv4_window_size", 128)
+    )
+    moe_topk = int(hf.get("num_experts_per_tok", ec.get("moe_router_topk", 6)))
+
+    dims = dsv4.DSV4Dims(
+        num_layers=hf["num_hidden_layers"],
+        hidden=hf["hidden_size"],
+        num_heads=hf["num_attention_heads"],
+        num_kv_groups=hf.get("num_key_value_heads", hf["num_attention_heads"]),
+        head_dim=head_dim,
+        ffn=hf.get("intermediate_size", moe_ffn),
+        vocab=hf["vocab_size"],
+        num_experts=num_experts,
+        moe_ffn=moe_ffn,
+        shared_expert_ffn=shared_ffn,
+        shared_expert_gate=bool(hf.get("shared_expert_gate", False)),
+        q_lora_rank=q_lora_rank,
+        kv_lora_rank=head_dim,
+        qk_pos_emb_head_dim=qk_pos_emb_head_dim,
+        v_head_dim=v_head_dim,
+        o_groups=o_groups,
+        o_lora_rank=o_lora_rank,
+        hc_mult=hc_mult,
+        n_hash_layers=n_hash_layers,
+        window_size=window_size,
+        compress_ratios=compress_ratios,
+        moe_topk=moe_topk,
+    )
+
+    # ---- Build MLATransformerConfig directly ----
+    # Bypass core_transformer_config_from_args (too many version-dependent args).
+    # MLATransformerConfig is a dataclass — pass only the fields it declares.
+    from megatron.core.transformer.transformer_config import MLATransformerConfig
+
+    compress_rope_theta = float(
+        ec.get("dsv4_compress_rope_theta")
+        or hf.get("compress_rope_theta")
+        or hf.get("dsv4_compress_rope_theta", 160000)
+    )
+    first_pp_layers = ec.get("num_layers_in_first_pipeline_stage")
+    last_pp_layers = ec.get("num_layers_in_last_pipeline_stage")
+
+    recompute_kwargs = {}
+    if ec.get("recompute_granularity"):
+        recompute_kwargs["recompute_granularity"] = ec["recompute_granularity"]
+        recompute_kwargs["recompute_method"] = ec.get("recompute_method") or "uniform"
+        recompute_kwargs["recompute_num_layers"] = int(
+            ec.get("recompute_num_layers") or 1
+        )
+
+    pp_kwargs = {}
+    if first_pp_layers is not None:
+        pp_kwargs["num_layers_in_first_pipeline_stage"] = int(first_pp_layers)
+    if last_pp_layers is not None:
+        pp_kwargs["num_layers_in_last_pipeline_stage"] = int(last_pp_layers)
+    if pp > 1:
+        pp_kwargs["variable_seq_lengths"] = True
+        pp_kwargs["batch_p2p_comm"] = False
+
+    moe_kwargs = {}
+    if num_experts > 0:
+        moe_kwargs.update(
+            num_moe_experts=num_experts,
+            moe_ffn_hidden_size=(
+                moe_ffn if moe_ffn > 0 else hf.get("intermediate_size", 2048)
+            ),
+            moe_router_topk=moe_topk,
+            moe_grouped_gemm=bool(ec.get("moe_grouped_gemm", False)),
+            expert_model_parallel_size=ep,
+            moe_enable_routing_replay=r3_enabled,
+        )
+        moe_kwargs.update(_dsv4_router_kwargs(hf, ec))
+        if shared_ffn > 0:
+            moe_kwargs["moe_shared_expert_intermediate_size"] = shared_ffn
+
+    tfcfg = MLATransformerConfig(
+        # Core
+        num_layers=hf["num_hidden_layers"],
+        hidden_size=hf["hidden_size"],
+        num_attention_heads=hf["num_attention_heads"],
+        num_query_groups=hf.get("num_key_value_heads", hf["num_attention_heads"]),
+        ffn_hidden_size=hf.get("intermediate_size", moe_ffn),
+        kv_channels=head_dim,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        add_bias_linear=False,
+        add_qkv_bias=False,
+        normalization="RMSNorm",
+        layernorm_epsilon=hf.get("rms_norm_eps", 1e-6),
+        qk_layernorm=True,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        attention_softmax_in_fp32=bool(ec.get("attention_softmax_in_fp32", True)),
+        bf16=True,
+        fp8=None,
+        params_dtype=torch.bfloat16,
+        pipeline_dtype=torch.bfloat16,
+        tensor_model_parallel_size=tp,
+        pipeline_model_parallel_size=pp,
+        sequence_parallel=bool(ec.get("sequence_parallel", False)),
+        use_cpu_initialization=True,
+        perform_initialization=True,
+        # MLA
+        q_lora_rank=q_lora_rank,
+        kv_lora_rank=head_dim,
+        qk_head_dim=head_dim,
+        qk_pos_emb_head_dim=qk_pos_emb_head_dim,
+        v_head_dim=v_head_dim,
+        rotary_base=hf.get("rope_theta", 10000.0),
+        rotary_scaling_factor=hf.get("rotary_scaling_factor", 16),
+        original_max_position_embeddings=hf.get(
+            "original_max_position_embeddings", 65536
+        ),
+        beta_fast=32,
+        beta_slow=1,
+        # DSV4 (patch-added fields)
+        experimental_attention_variant="dsv4",
+        dsv4_hc_mult=hc_mult,
+        dsv4_hc_sinkhorn_iters=int(ec.get("dsv4_hc_sinkhorn_iters", 20)),
+        dsv4_hc_eps=float(ec.get("dsv4_hc_eps", 1e-6)),
+        dsv4_o_groups=o_groups,
+        dsv4_o_lora_rank=o_lora_rank,
+        dsv4_window_size=window_size,
+        dsv4_n_hash_layers=n_hash_layers,
+        dsv4_compress_ratios=compress_ratios,
+        dsv4_compress_rope_theta=compress_rope_theta,
+        # DSV4 layers differ: tid2eid exists only in the hash layers, expert_bias only in
+        # the others, the compressor and indexer only where the compress ratio asks.
+        # Stacked along a layer axis, a dist checkpoint has holes there and fails to
+        # save; key each layer by its own index, as Megatron's DSV4 config and Lumen's
+        # DSV4 pretraining (``dsv4_config_core``) do.
+        hetereogenous_dist_checkpoint=True,
+        dsa_indexer_n_heads=int(
+            ec.get("dsa_indexer_n_heads")
+            or hf.get("index_n_heads")
+            or hf.get("dsa_indexer_n_heads", 64)
+        ),
+        dsa_indexer_head_dim=int(
+            ec.get("dsa_indexer_head_dim")
+            or hf.get("index_head_dim")
+            or hf.get("dsa_indexer_head_dim", 128)
+        ),
+        dsa_indexer_topk=int(
+            ec.get("dsa_indexer_topk")
+            or hf.get("index_topk")
+            or hf.get("dsa_indexer_topk", 512)
+        ),
+        **moe_dispatcher_kwargs(
+            ec,
+            tp=tp,
+            cp=cp,
+            sp=bool(ec.get("sequence_parallel", False)),
+            max_tokens_per_gpu=int(ec.get("max_tokens_per_gpu") or 0),
+        ),
+        **recompute_kwargs,
+        **moe_kwargs,
+        **pp_kwargs,
+    )
+    # This is a Lumen extension rather than an MLATransformerConfig field.
+    tfcfg.dsv4_dsa_topk_backend = _resolve_dsv4_topk_backend(ec)
+
+    from atomrl.lumen.models.dsv4.megatron.training_config import (
+        apply_dsv4_training_config,
+    )
+
+    # The settings Lumen's DSV4 pretraining applies too. RL keeps the routing policy
+    # fixed: the router gate and expert bias do not train.
+    apply_dsv4_training_config(
+        tfcfg,
+        linear_fp8=_dsv4_linear_fp8(ec),
+        freeze_router_gate=True,
+        freeze_expert_bias=True,
+        vocab_size=hf["vocab_size"],
+    )
+    return dims, tfcfg
+
+
 class MegatronLumenDSV4Engine(MegatronEngine):
-    """Megatron-Core GPTModel engine for DeepSeek-V4-Flash (BF16, TP/PP/EP/DP)."""
+    """Megatron-Core GPTModel engine for DeepSeek-V4-Flash (BF16 or FP8 linears, TP/PP/EP/DP)."""
 
     def initialize(self) -> None:
         from megatron.core import parallel_state as mpu
@@ -591,219 +907,13 @@ class MegatronLumenDSV4Engine(MegatronEngine):
         with open(cfg_path) as fh:
             hf = json.load(fh)
 
-        # HF config field names differ between model families. DSV4 uses:
-        #   head_dim (not kv_lora_rank), qk_rope_head_dim (not qk_pos_emb_head_dim),
-        #   n_routed_experts (not num_experts), compress_ratios (not dsv4_compress_ratios),
-        #   sliding_window (not dsv4_window_size), etc.
-        num_experts = int(
-            hf.get("n_routed_experts")
-            or hf.get("num_experts", 0)
-            or ec.get("num_experts", 0)
+        self._dims, tfcfg = _build_dsv4_transformer_config(
+            hf, ec, r3_enabled=self._r3_enabled
         )
-        moe_ffn = int(
-            hf.get("moe_intermediate_size", 0) or hf.get("moe_ffn_hidden_size", 0) or 0
+        self._input_sequence_alignment = _dsv4_sequence_alignment(
+            tp, self._dims.compress_ratios
         )
-        n_shared = int(hf.get("n_shared_experts", 0) or 0)
-        shared_ffn = int(
-            hf.get("shared_expert_intermediate_size", 0)
-            or (moe_ffn * n_shared if n_shared else 0)
-        )
-        head_dim = int(hf.get("head_dim") or hf.get("kv_lora_rank", 512))
-        q_lora_rank = int(hf.get("q_lora_rank", 1024))
-        qk_pos_emb_head_dim = int(
-            hf.get("qk_rope_head_dim") or hf.get("qk_pos_emb_head_dim", 64)
-        )
-        v_head_dim = int(hf.get("v_head_dim") or head_dim)
-
-        compress_ratios_raw = (
-            ec.get("dsv4_compress_ratios")
-            or hf.get("compress_ratios")
-            or hf.get("dsv4_compress_ratios")
-        )
-        if compress_ratios_raw is not None:
-            if isinstance(compress_ratios_raw, str):
-                compress_ratios = [int(x) for x in compress_ratios_raw.split()]
-            else:
-                compress_ratios = [int(x) for x in compress_ratios_raw]
-        else:
-            compress_ratios = list(dsv4.DSV4_FLASH_COMPRESS_RATIOS)
-        self._input_sequence_alignment = _dsv4_sequence_alignment(tp, compress_ratios)
-
-        hc_mult = int(
-            ec.get("dsv4_hc_mult") or hf.get("hc_mult") or hf.get("dsv4_hc_mult", 4)
-        )
-        o_groups = int(
-            ec.get("dsv4_o_groups") or hf.get("o_groups") or hf.get("dsv4_o_groups", 8)
-        )
-        o_lora_rank = int(
-            ec.get("dsv4_o_lora_rank")
-            or hf.get("o_lora_rank")
-            or hf.get("dsv4_o_lora_rank", 1024)
-        )
-        n_hash_layers = int(
-            ec.get("dsv4_n_hash_layers")
-            or hf.get("num_hash_layers")
-            or hf.get("dsv4_n_hash_layers", 3)
-        )
-        window_size = int(
-            ec.get("dsv4_window_size")
-            or hf.get("sliding_window")
-            or hf.get("dsv4_window_size", 128)
-        )
-        moe_topk = int(hf.get("num_experts_per_tok", ec.get("moe_router_topk", 6)))
-
-        self._dims = dsv4.DSV4Dims(
-            num_layers=hf["num_hidden_layers"],
-            hidden=hf["hidden_size"],
-            num_heads=hf["num_attention_heads"],
-            num_kv_groups=hf.get("num_key_value_heads", hf["num_attention_heads"]),
-            head_dim=head_dim,
-            ffn=hf.get("intermediate_size", moe_ffn),
-            vocab=hf["vocab_size"],
-            num_experts=num_experts,
-            moe_ffn=moe_ffn,
-            shared_expert_ffn=shared_ffn,
-            shared_expert_gate=bool(hf.get("shared_expert_gate", False)),
-            q_lora_rank=q_lora_rank,
-            kv_lora_rank=head_dim,
-            qk_pos_emb_head_dim=qk_pos_emb_head_dim,
-            v_head_dim=v_head_dim,
-            o_groups=o_groups,
-            o_lora_rank=o_lora_rank,
-            hc_mult=hc_mult,
-            n_hash_layers=n_hash_layers,
-            window_size=window_size,
-            compress_ratios=compress_ratios,
-            moe_topk=moe_topk,
-        )
-
-        # ---- Build MLATransformerConfig directly ----
-        # Bypass core_transformer_config_from_args (too many version-dependent args).
-        # MLATransformerConfig is a dataclass — pass only the fields it declares.
-        from megatron.core.transformer.transformer_config import MLATransformerConfig
-
-        compress_rope_theta = float(
-            ec.get("dsv4_compress_rope_theta")
-            or hf.get("compress_rope_theta")
-            or hf.get("dsv4_compress_rope_theta", 160000)
-        )
-        first_pp_layers = ec.get("num_layers_in_first_pipeline_stage")
-        last_pp_layers = ec.get("num_layers_in_last_pipeline_stage")
-
-        recompute_kwargs = {}
-        if ec.get("recompute_granularity"):
-            recompute_kwargs["recompute_granularity"] = ec["recompute_granularity"]
-            recompute_kwargs["recompute_method"] = (
-                ec.get("recompute_method") or "uniform"
-            )
-            recompute_kwargs["recompute_num_layers"] = int(
-                ec.get("recompute_num_layers") or 1
-            )
-
-        pp_kwargs = {}
-        if first_pp_layers is not None:
-            pp_kwargs["num_layers_in_first_pipeline_stage"] = int(first_pp_layers)
-        if last_pp_layers is not None:
-            pp_kwargs["num_layers_in_last_pipeline_stage"] = int(last_pp_layers)
-        if pp > 1:
-            pp_kwargs["variable_seq_lengths"] = True
-            pp_kwargs["batch_p2p_comm"] = False
-
-        moe_kwargs = {}
-        if num_experts > 0:
-            moe_kwargs.update(
-                num_moe_experts=num_experts,
-                moe_ffn_hidden_size=(
-                    moe_ffn if moe_ffn > 0 else hf.get("intermediate_size", 2048)
-                ),
-                moe_router_topk=moe_topk,
-                moe_grouped_gemm=bool(ec.get("moe_grouped_gemm", False)),
-                expert_model_parallel_size=ep,
-                moe_enable_routing_replay=self._r3_enabled,
-            )
-            moe_kwargs.update(_dsv4_router_kwargs(hf, ec))
-            if shared_ffn > 0:
-                moe_kwargs["moe_shared_expert_intermediate_size"] = shared_ffn
-
-        tfcfg = MLATransformerConfig(
-            # Core
-            num_layers=hf["num_hidden_layers"],
-            hidden_size=hf["hidden_size"],
-            num_attention_heads=hf["num_attention_heads"],
-            num_query_groups=hf.get("num_key_value_heads", hf["num_attention_heads"]),
-            ffn_hidden_size=hf.get("intermediate_size", moe_ffn),
-            kv_channels=head_dim,
-            gated_linear_unit=True,
-            activation_func=F.silu,
-            add_bias_linear=False,
-            add_qkv_bias=False,
-            normalization="RMSNorm",
-            layernorm_epsilon=hf.get("rms_norm_eps", 1e-6),
-            qk_layernorm=True,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            attention_softmax_in_fp32=bool(ec.get("attention_softmax_in_fp32", True)),
-            bf16=True,
-            fp8=None,
-            params_dtype=torch.bfloat16,
-            pipeline_dtype=torch.bfloat16,
-            tensor_model_parallel_size=tp,
-            pipeline_model_parallel_size=pp,
-            sequence_parallel=bool(ec.get("sequence_parallel", False)),
-            use_cpu_initialization=True,
-            perform_initialization=True,
-            # MLA
-            q_lora_rank=q_lora_rank,
-            kv_lora_rank=head_dim,
-            qk_head_dim=head_dim,
-            qk_pos_emb_head_dim=qk_pos_emb_head_dim,
-            v_head_dim=v_head_dim,
-            rotary_base=hf.get("rope_theta", 10000.0),
-            rotary_scaling_factor=hf.get("rotary_scaling_factor", 16),
-            original_max_position_embeddings=hf.get(
-                "original_max_position_embeddings", 65536
-            ),
-            beta_fast=32,
-            beta_slow=1,
-            # DSV4 (patch-added fields)
-            experimental_attention_variant="dsv4",
-            dsv4_hc_mult=hc_mult,
-            dsv4_hc_sinkhorn_iters=int(ec.get("dsv4_hc_sinkhorn_iters", 20)),
-            dsv4_hc_eps=float(ec.get("dsv4_hc_eps", 1e-6)),
-            dsv4_o_groups=o_groups,
-            dsv4_o_lora_rank=o_lora_rank,
-            dsv4_window_size=window_size,
-            dsv4_n_hash_layers=n_hash_layers,
-            dsv4_compress_ratios=compress_ratios,
-            dsv4_compress_rope_theta=compress_rope_theta,
-            dsa_indexer_n_heads=int(
-                ec.get("dsa_indexer_n_heads")
-                or hf.get("index_n_heads")
-                or hf.get("dsa_indexer_n_heads", 64)
-            ),
-            dsa_indexer_head_dim=int(
-                ec.get("dsa_indexer_head_dim")
-                or hf.get("index_head_dim")
-                or hf.get("dsa_indexer_head_dim", 128)
-            ),
-            dsa_indexer_topk=int(
-                ec.get("dsa_indexer_topk")
-                or hf.get("index_topk")
-                or hf.get("dsa_indexer_topk", 512)
-            ),
-            **moe_dispatcher_kwargs(
-                ec,
-                tp=tp,
-                cp=cp,
-                sp=bool(ec.get("sequence_parallel", False)),
-                max_tokens_per_gpu=int(ec.get("max_tokens_per_gpu") or 0),
-            ),
-            **recompute_kwargs,
-            **moe_kwargs,
-            **pp_kwargs,
-        )
-        # This is a Lumen extension rather than an MLATransformerConfig field.
-        tfcfg.dsv4_dsa_topk_backend = _resolve_dsv4_topk_backend(ec)
+        num_experts = self._dims.num_experts
 
         # get_dsv4_spec copies this canonical Lumen argument onto the config.
         mock_args = SimpleNamespace(
@@ -822,32 +932,7 @@ class MegatronLumenDSV4Engine(MegatronEngine):
 
         spec = get_dsv4_spec(mock_args, tfcfg, vp_stage=0)
 
-        # Compute per-PP-rank layer counts for the bridge.
-        self._layers_per_pp_rank: list[int] | None = None
-        if pp_size > 1:
-            total = hf["num_hidden_layers"]
-            first = int(first_pp_layers) if first_pp_layers is not None else None
-            last = int(last_pp_layers) if last_pp_layers is not None else None
-            if first is not None or last is not None:
-                remaining = total - (first or 0) - (last or 0)
-                mid_stages = (
-                    pp_size
-                    - (1 if first is not None else 0)
-                    - (1 if last is not None else 0)
-                )
-                per_mid = remaining // mid_stages if mid_stages > 0 else 0
-                lpp: list[int] = []
-                for s in range(pp_size):
-                    if s == 0 and first is not None:
-                        lpp.append(first)
-                    elif s == pp_size - 1 and last is not None:
-                        lpp.append(last)
-                    else:
-                        lpp.append(per_mid)
-                self._layers_per_pp_rank = lpp
-            else:
-                per_stage = total // pp_size
-                self._layers_per_pp_rank = [per_stage] * pp_size
+        self._layers_per_pp_rank = _dsv4_layers_per_pp_rank(tfcfg)
 
         _clear_stale_router_replay_instances(
             self._r3_enabled,
@@ -975,19 +1060,7 @@ class MegatronLumenDSV4Engine(MegatronEngine):
         self.module = model
         self._tfcfg = tfcfg
         _gpu_diag("AFTER model.cuda()")
-
-        # ---- Freeze non-trainable params ----
-        # MoE router gates, expert bias, and tid2eid hash table
-        for name, param in self.module.named_parameters():
-            if any(
-                key in name
-                for key in (
-                    "mlp.router.weight",
-                    "mlp.router.expert_bias",
-                    "mlp.router.tid2eid",
-                )
-            ):
-                param.requires_grad_(False)
+        _finish_dsv4_model(self.module, linear_fp8=tfcfg.lumen_dsv4_linear_fp8)
 
         n_params = sum(p.numel() for p in self.module.parameters())
         n_grad = sum(p.numel() for p in self.module.parameters() if p.requires_grad)
@@ -1109,12 +1182,22 @@ class MegatronLumenDSV4Engine(MegatronEngine):
                 self.get_data_parallel_size(),
                 self._r3_enabled,
             )
+        self._offload_params_after_initialize()
 
     # ---- weight sync: Megatron -> HF named tensors ----
     def get_per_tensor_param(self, **kwargs):
-        """Yield HF tensors while bounding TP/EP/PP gather memory to one parameter."""
+        """Yield HF tensors while bounding TP/EP/PP gather memory to one parameter.
+
+        With ``param_offload`` the parameters are reloaded first, and with
+        PP > 1 the metadata exchange runs before this returns; the caller calls
+        ``offload_exported_params`` in a ``finally`` that covers this call and
+        every consumer of the stream.
+        """
         assert self.module is not None
         from megatron.core import parallel_state as mpu
+
+        if self.is_param_offload_enabled:
+            self.to("cuda", model=True, optimizer=False, grad=False)
 
         tp_size = mpu.get_tensor_model_parallel_world_size()
         tp_group = mpu.get_tensor_model_parallel_group() if tp_size > 1 else None
@@ -1124,7 +1207,12 @@ class MegatronLumenDSV4Engine(MegatronEngine):
         etp_group = mpu.get_expert_tensor_parallel_group() if etp_size > 1 else None
         pp_size = getattr(self, "_pp_size", 1)
         pp_rank = getattr(self, "_pp_rank", 0)
-        named_parameters = _named_export_tensors(self.module)
+        named_parameters = _named_export_tensors(
+            self.module,
+            is_router_buffer_export=bool(
+                self.engine_config["is_checkpoint_format_sync"]
+            ),
+        )
 
         def make_mapping(metadata):
             return _StreamingGatheredParamMapping(
@@ -1210,8 +1298,9 @@ class MegatronLumenDSV4Engine(MegatronEngine):
                         group=pp_group,
                         async_op=True,
                     )
+                    # Orders the current stream after the broadcast without blocking the
+                    # host, so the next tensors' gathers and broadcasts queue up behind it.
                     work.wait()
-                    torch.cuda.synchronize(tensor.device)
                     yield expected_key, tensor
                     del tensor
                 if source_iter is not None:
@@ -1224,7 +1313,12 @@ class MegatronLumenDSV4Engine(MegatronEngine):
                             f"DSV4 streaming metadata omitted tensor {extra_key}"
                         )
 
-        return _lockstep_stream(_streaming_pp_gen(), dist.barrier), None
+        # One barrier at the end of the stream, not one per tensor. Every rank issues the
+        # same collectives in the same global order (the source stage's EP broadcast of a
+        # tensor, then its PP broadcast), and the senders' buckets break at the same
+        # tensors, so nothing can wait in a cycle. A barrier per tensor would serialize
+        # the ~35k tensors of DSV4-Flash.
+        return _barrier_at_end(_streaming_pp_gen(), dist.barrier), None
 
 
 @EngineRegistry.register(model_type="language_model", backend="megatron_lumen_dsv4")

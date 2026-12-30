@@ -72,13 +72,15 @@ def test_only_the_replicas_first_gpu_sends_to_atom(worker, rank) -> None:
 
     worker.rank = rank
     worker._engine = SimpleNamespace(
-        get_per_tensor_param=lambda *a, **kw: (export(), None)
+        # With param_offload the drained export is offloaded again here too.
+        offload_exported_params=lambda: drained.append("offload"),
+        get_per_tensor_param=lambda *a, **kw: (export(), None),
     )
 
     stats = worker.update_weights_ipc_send(**ATOM_TP2)
 
     assert _Sender.built == []
-    assert drained == ["model.embed_tokens.weight", "model.norm.weight"]
+    assert drained == ["model.embed_tokens.weight", "model.norm.weight", "offload"]
     assert stats["send_s"] == 0.0 and "total_s" in stats
 
 
@@ -86,6 +88,7 @@ def test_a_replicas_first_gpu_sends_to_that_replica(worker) -> None:
     worker.rank = 2
     params = [("model.norm.weight", torch.zeros(4, dtype=torch.bfloat16))]
     worker._engine = SimpleNamespace(
+        offload_exported_params=lambda: None,
         get_per_tensor_param=lambda *a, **kw: (params, None),
         largest_export_tensor_bytes=lambda keep_fp32=False: 8,
     )
@@ -103,6 +106,7 @@ def test_the_export_is_read_by_the_replicas_first_ranks_only(worker, rank) -> No
     engine = SimpleNamespace(
         export_consumer_ranks="preserve",
         largest_export_tensor_bytes=lambda keep_fp32=False: 8,
+        offload_exported_params=lambda: None,
     )
 
     def get_per_tensor_param(*_a, **_kw):
@@ -120,6 +124,43 @@ def test_the_export_is_read_by_the_replicas_first_ranks_only(worker, rank) -> No
     assert engine.export_consumer_ranks == "preserve"
 
 
+@pytest.mark.parametrize("rank", [1, 3])
+def test_a_checkpoint_format_sync_sends_from_every_gpu_of_the_replica(
+    worker, monkeypatch, rank
+) -> None:
+    """ATOM opens one socket per TP rank for it, so every rank reads the export
+    and sends to the TP rank on its own GPU."""
+    from atomrl.workers import actor_worker
+
+    seen = []
+    monkeypatch.setattr(
+        actor_worker, "export_like_checkpoint", lambda stream, layout: stream
+    )
+    monkeypatch.setattr(
+        AtomActorWorker,
+        "_rollout_fp8_checkpoint_layout",
+        lambda self: SimpleNamespace(max_sent_nbytes=lambda: 8),
+    )
+
+    def get_per_tensor_param(*_a, **kw):
+        seen.append(kw.get("consumer_ranks"))
+        return [("model.norm.weight", torch.zeros(4))], None
+
+    worker.rank = rank
+    worker._engine = SimpleNamespace(
+        get_per_tensor_param=get_per_tensor_param,
+        offload_exported_params=lambda: None,
+    )
+
+    worker.update_weights_ipc_send(fp8_quantize=True, **ATOM_TP2)
+
+    assert seen == [None]
+    assert len(_Sender.built) == 1
+    assert _Sender.built[0]["zmq_handle"].endswith(
+        f"-replica-{rank // 2}-rank-{rank % 2}.sock"
+    )
+
+
 @pytest.mark.parametrize("rollout_tp, replica", [(2, 1), (1, 2)])
 def test_sender_addresses_the_tp_it_is_given(worker, rollout_tp, replica) -> None:
     # A config that disagrees is not read: the manager's TP is the one source.
@@ -131,6 +172,7 @@ def test_sender_addresses_the_tp_it_is_given(worker, rollout_tp, replica) -> Non
     }
     worker.rank = 2
     worker._engine = SimpleNamespace(
+        offload_exported_params=lambda: None,
         get_per_tensor_param=lambda *a, **kw: ([], None),
         largest_export_tensor_bytes=lambda keep_fp32=False: 8,
     )
@@ -141,7 +183,10 @@ def test_sender_addresses_the_tp_it_is_given(worker, rollout_tp, replica) -> Non
 
 def test_non_sender_counts_gather_memory(worker, monkeypatch) -> None:
     worker.rank = 1
-    worker._engine = SimpleNamespace(get_per_tensor_param=lambda **kw: ([], None))
+    worker._engine = SimpleNamespace(
+        offload_exported_params=lambda: None,
+        get_per_tensor_param=lambda **kw: ([], None),
+    )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 2 << 30)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 6 << 30)
@@ -181,7 +226,9 @@ def test_non_sender_stages_offloaded_shards_before_gather(worker, monkeypatch):
 
     monkeypatch.setattr(torch.distributed.tensor, "DTensor", Shard)
     worker.rank = 1
-    worker._engine = SimpleNamespace(get_per_tensor_param=export)
+    worker._engine = SimpleNamespace(
+        offload_exported_params=lambda: None, get_per_tensor_param=export
+    )
 
     worker.update_weights_ipc_send(**ATOM_TP2)
 

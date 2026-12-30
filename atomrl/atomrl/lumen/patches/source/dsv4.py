@@ -415,6 +415,18 @@ def patch_dsv4_hash_routing(megatron_root: str) -> bool:
                 )""",
             2,
         )
+        # Block recompute runs the remaining layers directly, including any
+        # hash layers beyond recompute_num_layers.
+        content = content.replace(
+            """                    hidden_states, context = custom(layer_idx, layer_idx + 1)(
+                        hidden_states, attention_mask, context, context_mask, rotary_pos_emb
+                    )""",
+            """                    hidden_states, context = custom(layer_idx, layer_idx + 1)(
+                        hidden_states, attention_mask, context, context_mask, rotary_pos_emb,
+                        padding_mask=padding_mask, input_ids=input_ids,
+                    )""",
+            1,
+        )
         content = content.replace(
             """                    use_inner_quantization_context=use_inner_quantization_context,
                     padding_mask=padding_mask,

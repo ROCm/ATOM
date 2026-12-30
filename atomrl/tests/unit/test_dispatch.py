@@ -158,3 +158,17 @@ def test_ray_actor_dispatch_preserves_full_global_batch_size(monkeypatch) -> Non
     assert len(received) == 2
     assert all(shard.batch_size == 2 for _, shard in received)
     assert all(shard.meta["global_batch_size"] == 4 for _, shard in received)
+
+
+@pytest.mark.parametrize("mapping", [[0, 1], None])
+def test_update_rejects_empty_shards_before_dispatch(monkeypatch, mapping):
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace())
+    trainer = RLTrainer.__new__(RLTrainer)
+    trainer._actor_wg = SimpleNamespace(num_workers=2, dp_rank_mapping=mapping)
+    trainer._ray_dispatch_state = {}
+    actor = SimpleNamespace(dispatch_mode="dp_compute_proto", lazy_dispatch_key=None)
+    trainer.config = SimpleNamespace(
+        controller=SimpleNamespace(ray=SimpleNamespace(actor=actor))
+    )
+    with pytest.raises(ValueError, match="empty"):
+        trainer._update_actor_with_ray(DataProto(tensors={"x": torch.ones(1, 2)}))

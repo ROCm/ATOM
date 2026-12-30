@@ -66,6 +66,15 @@ import torch
 import zmq
 from torch.multiprocessing.reductions import reduce_tensor
 
+# A receiver views each tensor out of the byte buffer with ``.view(dtype)``,
+# which needs the tensor's offset to be a multiple of its element size.
+_TENSOR_ALIGNMENT = 16
+
+
+def _aligned(offset: int) -> int:
+    return -(-offset // _TENSOR_ALIGNMENT) * _TENSOR_ALIGNMENT
+
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
 
@@ -328,6 +337,7 @@ class BucketedWeightSender:
                 weight = weight.contiguous()
                 st["tensors"] += 1
                 st["bytes"] += weight.nbytes
+                offset = _aligned(offset)
                 if offset + weight.nbytes > self.bucket_size and len(bucket_meta) > 0:
                     _flush(bucket_meta, False)
                     bucket_meta = {}

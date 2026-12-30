@@ -231,6 +231,7 @@ def _engine(
     engine._layers_per_pp_rank = [11, 11, 11, 10]
     engine._tp_rank = tp_rank
     engine._tp_size = 4
+    engine._ep_size = 1
     engine._tfcfg = SimpleNamespace(sequence_parallel=sequence_parallel)
     engine._dims = SimpleNamespace(num_experts=num_experts)
     return engine

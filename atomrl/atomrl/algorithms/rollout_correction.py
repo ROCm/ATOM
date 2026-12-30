@@ -526,7 +526,8 @@ def compute_offpolicy_metrics(
     rollout_log_prob: Tensor | None,
     response_mask: Tensor,
 ) -> dict[str, Any]:
-    """Compute off-policy diagnostics: KL, PPL, chi-squared divergence."""
+    """Compute off-policy diagnostics: KL, PPL, chi-squared divergence, and the
+    token probability gap |p_train - p_rollout|."""
     metrics: dict[str, Any] = {}
 
     # Empty rows have no likelihood or sequence ratio, and a shard without a
@@ -548,6 +549,16 @@ def compute_offpolicy_metrics(
         log_ratio = old_log_prob - rollout_log_prob
         k3 = torch.exp(log_ratio) - log_ratio - 1
         metrics["k3_kl"] = _masked_mean(k3, response_mask).detach().item()
+
+        # Bounded in [0, 1], so unlikely tokens, whose log-probs differ the most,
+        # barely move it, and a max near 1 is a confident token the two disagree on.
+        probs_diff = (old_log_prob.float().exp() - rollout_log_prob.float().exp()).abs()
+        metrics["probs_diff_mean"] = (
+            _masked_mean(probs_diff, response_mask).detach().item()
+        )
+        metrics["probs_diff_max"] = (
+            probs_diff.masked_fill(~response_mask.bool(), 0.0).max().detach().item()
+        )
 
         mean_lp_rollout = _masked_mean(rollout_log_prob, response_mask, axis=-1)[
             valid_rows
@@ -681,16 +692,18 @@ def _resolve_rollout_correction_config(config: Any) -> RolloutCorrectionConfig:
 def fill_unreported_log_probs(
     rollout_lp: Tensor, own_lp: Tensor, mask: Tensor
 ) -> tuple[Tensor, Tensor]:
-    """Take ``own_lp`` at the response positions the engine never reported.
+    """Take ``own_lp`` at the response positions the engine may not have reported.
 
     ``rollout_log_probs`` is zero-initialised and then filled per reported
     token, so an exact 0.0 inside the response mask is ambiguous: either the
     engine never reported that position, or the token was so certain that
     log p underflowed to 0. Reading an unreported position literally means
     probability 1, the largest value possible, which skews the IS ratio;
-    substituting the trainer's own value makes the ratio 1. For a genuinely
-    saturated token ``own_lp`` is ~0 there too, so the substitution costs
-    nothing.
+    substituting the trainer's own value makes the ratio 1. The substitution
+    also replaces a reported 0.0, where the trainer may give the token less
+    than probability 1, so callers skip it where every 0.0 is known to be
+    reported: a batch marked ``has_complete_rollout_log_probs``, or one with a
+    score-centering head.
 
     Returns:
         The filled log-probs and the mask of the positions filled.
@@ -737,11 +750,16 @@ def _clean_batch_logprobs(
 
     # The logged mean tells a reporting gap from a certain token.
     #
-    # A score-centering head settles it: ``_attach_score_centering_head`` refuses a
-    # batch with any response position the sampler did not report, so with a head
-    # every 0.0 is real, and SC reads it as q_y next to that head -- substituting it
-    # would move SC's IS weight off the sampler's value.
-    if "rollout_topk_logprobs" in batch.tensors:
+    # Two things settle it, and then every 0.0 is a reported log-prob that
+    # must stay: the trainer marks ``has_complete_rollout_log_probs`` on a batch
+    # whose assembly checked one log-prob per generated token, and
+    # ``_attach_score_centering_head`` refuses a batch with any response
+    # position the sampler did not report (SC reads the 0.0 as q_y next to that
+    # head -- substituting it would move SC's IS weight off the sampler's value).
+    if (
+        batch.meta.get("has_complete_rollout_log_probs", False)
+        or "rollout_topk_logprobs" in batch.tensors
+    ):
         filled, unreported = roll_w, torch.zeros_like(mask_w, dtype=torch.bool)
     else:
         filled, unreported = fill_unreported_log_probs(roll_w, old_w, mask_w)

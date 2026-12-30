@@ -70,7 +70,8 @@ def worker(monkeypatch):
     w._peak_carry_alloc = 0.0
     w._peak_carry_reserved = 0.0
     w._engine = SimpleNamespace(
-        get_per_tensor_param=lambda *a, **kw: (iter(params), None)
+        get_per_tensor_param=lambda *a, **kw: (iter(params), None),
+        offload_exported_params=lambda: None,
     )
     return w
 
@@ -89,6 +90,45 @@ def test_ipc_send_quantizes_when_asked(worker) -> None:
     )
     # Norms stay BF16: quantizing them would be a correctness bug, not a saving.
     assert sent["model.layers.0.input_layernorm.weight"].dtype == torch.bfloat16
+
+
+def test_ipc_send_to_an_atom_rollout_uses_its_fp8_checkpoints_layout(
+    worker, tmp_path, blockwise2d_pow2
+) -> None:
+    from safetensors.torch import save_file
+
+    save_file(
+        {
+            "layers.0.attn.wq_a.weight": torch.zeros(128, 128).to(torch.float8_e4m3fn),
+            "layers.0.attn.wq_a.scale": torch.ones(1, 1),
+            "layers.0.ffn.gate.bias": torch.zeros(4),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    bias = torch.tensor([1e-3, -2.5e-4, 3.0, 1.0 + 2**-20])
+    params = [
+        ("layers.0.attn.wq_a.weight", torch.randn(128, 128).bfloat16()),
+        ("layers.0.ffn.gate.bias", bias),
+    ]
+    worker.config = {"policy": {"model_name": str(tmp_path)}}
+    worker._engine = SimpleNamespace(
+        get_per_tensor_param=lambda *a, **kw: (iter(params), None),
+        offload_exported_params=lambda: None,
+    )
+
+    worker.update_weights_ipc_send(fp8_quantize=True, is_atom=True)
+    sent = dict(_Sender.captured)
+
+    assert set(sent) == {
+        "layers.0.attn.wq_a.weight",
+        "layers.0.attn.wq_a.scale",
+        "layers.0.ffn.gate.bias",
+    }
+    assert sent["layers.0.attn.wq_a.weight"].dtype == torch.float8_e4m3fn
+    assert sent["layers.0.attn.wq_a.scale"].dtype == torch.float32
+    # The expert bias keeps its FP32 checkpoint dtype instead of the BF16 default.
+    assert sent["layers.0.ffn.gate.bias"].dtype == torch.float32
+    assert torch.equal(sent["layers.0.ffn.gate.bias"].cpu(), bias)
 
 
 def test_ipc_send_stays_bf16_by_default(worker) -> None:

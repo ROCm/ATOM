@@ -34,6 +34,7 @@ import torch
 import zmq
 
 from atomrl.controller.graceful_exit import stop_actors
+from atomrl.engine.inference.checkpoint_fp8_export import fp8_checkpoint_refusal
 from atomrl.engine.inference.engine_stats_poll import EngineStatsPollMixin
 from atomrl.insight.api.engine import (
     BOUNDARIES,
@@ -79,6 +80,85 @@ if not logger.handlers and not logging.getLogger().handlers:
         logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
     )
     logger.addHandler(_h)
+
+# The ATOM formats a Lumen DSV4 FP8 actor's fake quant follows: FP8 KV and indexer
+# caches, and FP32 activation scales on the 128x128 block-FP8 linears as Lumen's
+# FP8 linears use, where ATOM defaults to E8M0 for a ue8m0 checkpoint.
+DSV4_ATOM_ENGINE_KWARGS = {"kv_cache_dtype": "fp8", "index_cache_dtype": "fp8"}
+DSV4_ATOM_ENV = {"ATOM_FP8_BLOCKSCALE_USE_E8M0_SCALE": "0"}
+# What ATOMRayServer.rollout_formats reports for an engine set up so.
+DSV4_ATOM_FORMATS = {**DSV4_ATOM_ENGINE_KWARGS, "blockscale_e8m0_scale": False}
+
+
+def _bucket_every_actor_sent(
+    controls: list[dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    """The bucket all actors of a replica sent, in the form ATOM decodes.
+
+    Each ATOM rank reads the buffer of the actor on its own GPU, so a bucket
+    whose layout (names, shapes, dtypes, offsets, ``is_last``) differs between
+    the actors would load different weights on different ranks: refused. A
+    tensor sent directly (``handle`` set) is refused too: ATOM maps one buffer
+    per sync, so the bucket has to hold the largest tensor.
+
+    Returns ``({name: {shape, dtype, offset, nbytes}}, is_last)``, with
+    ``dtype`` as its string and ``nbytes`` from shape and dtype, which is what
+    ATOM's ``bucket_entries`` and ``decode_bucket`` take.
+    """
+
+    def layout(control: dict[str, Any]) -> tuple:
+        return bool(control["is_last"]), [
+            (name, tuple(meta["shape"]), str(meta["dtype"]), int(meta["offset"]))
+            for name, meta in control["bucket_meta"].items()
+        ]
+
+    first = layout(controls[0])
+    for tp_rank, control in enumerate(controls):
+        for name, meta in control["bucket_meta"].items():
+            if meta.get("handle") is not None:
+                raise RuntimeError(
+                    f"{name!r} arrived from the actor on TP rank {tp_rank} as a "
+                    f"direct send, but ATOM maps one buffer per sync: the bucket "
+                    f"has to hold the largest tensor "
+                    f"(AtomActorWorker.update_weights_ipc_send sizes it so for ATOM)"
+                )
+        if layout(control) != first:
+            raise RuntimeError(
+                f"the actor on TP rank {tp_rank} sent a different bucket than the "
+                f"one on TP rank 0; every actor streams the same full tensors"
+            )
+    bucket_meta = {}
+    for name, meta in controls[0]["bucket_meta"].items():
+        shape = tuple(meta["shape"])
+        dtype = meta["dtype"]
+        bucket_meta[name] = {
+            "shape": shape,
+            "dtype": str(dtype),
+            "offset": int(meta["offset"]),
+            "nbytes": int(dtype.itemsize * torch.Size(shape).numel()),
+        }
+    return bucket_meta, first[0]
+
+
+def checkpoint_format_sync_refusal(engine_kwargs: dict[str, Any]) -> str | None:
+    """Why an ATOM replica built with *engine_kwargs* cannot take a
+    checkpoint-format weight sync over per-GPU CUDA IPC, or None if it can.
+
+    Checked in this order: the replica does not quantize online
+    (``online_quant_config``), and the trainer can export in the layout of the
+    checkpoint it loads (``engine_kwargs["model"]``, `fp8_checkpoint_refusal`),
+    which it serves as is. The settings outside the engine kwargs (backend,
+    separation, shared memory, model override) are refused by
+    ``option_paths.check_setup``, and a colocated replica with
+    ``data_parallel_size`` above 1 by ``RLTrainer._setup_ray_atom_rollout``.
+    """
+    if engine_kwargs.get("online_quant_config"):
+        return (
+            "the rollout quantizes online (engine_kwargs online_quant_config, set "
+            "by atom_cfg.online_quant_config, atom_cfg.engine_kwargs or "
+            "vllm_cfg.quantization fp8_per_block / per_block_fp8); leave it unset"
+        )
+    return fp8_checkpoint_refusal(engine_kwargs["model"])
 
 
 class ATOMRayServer:
@@ -785,9 +865,19 @@ class ATOMRayServer:
         use_shm: bool = False,
         version: int | None = None,
         *,
+        prequantized_fp8: bool = False,
         scope: str = "policy",
     ) -> bool:
-        """Receive one versioned weight publication for *scope* over IPC/SHM."""
+        """Receive one versioned weight publication for *scope* over IPC/SHM.
+
+        ``prequantized_fp8``: the actors send the tensors of the block-FP8
+        checkpoint this engine loaded, quantized by the trainer, and every
+        actor of the replica sends to the ATOM rank on its own GPU, which
+        writes them without requantizing (ATOM's ``is_checkpoint_format``
+        update); ``use_shm`` is not read then (``option_paths.check_setup``
+        refuses a checkpoint-format sync with it). Otherwise BF16 over one
+        socket, through shared memory with ``use_shm``.
+        """
         if self.engine is None:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
@@ -800,7 +890,9 @@ class ATOMRayServer:
         try:
             session = getattr(self.engine, "weight_sync_session", None)
             with (session or self.engine.core_mgr.weight_sync_session)():
-                if use_shm:
+                if prequantized_fp8:
+                    self._update_weights_per_gpu_ipc_sync(version)
+                elif use_shm:
                     self._update_weights_from_shm_sync(version, scope=scope)
                 else:
                     self._update_weights_from_ipc_sync(version, scope=scope)
@@ -819,12 +911,109 @@ class ATOMRayServer:
         with ``scope="draft"``, under the name the trainer calls."""
         return await self.update_weights_from_ipc(use_shm, version, scope="draft")
 
-    def _get_zmq_handle(self) -> str:
+    async def rollout_formats(self) -> dict[str, Any]:
+        """The cache dtypes and FP8 block-scale format this engine resolved.
+
+        Read back rather than trusted from the engine kwargs: ATOM drops kwargs
+        its Config does not know, falls back to a BF16 KV cache on GPUs without
+        its FP8 one, and reads the scale format from the environment.
+        """
+        if self.engine is None:
+            raise RuntimeError("ATOMRayServer.launch() must be called first.")
+        config = self.engine.config
+        return {
+            "kv_cache_dtype": getattr(config, "kv_cache_dtype", None),
+            "index_cache_dtype": getattr(config, "index_cache_dtype", None),
+            "blockscale_e8m0_scale": getattr(
+                getattr(config, "quant_config", None), "blockscale_e8m0_scale", None
+            ),
+        }
+
+    def _get_zmq_handle(self, tp_rank: int = 0) -> str:
         replica_rank = os.environ.get("LUMEN_REPLICA_RANK", "0")
         job_id = os.environ.get("LUMEN_RAY_JOB_ID", "0")
         return (
-            f"ipc:///tmp/lumen-colocate-zmq-{job_id}-replica-{replica_rank}-rank-0.sock"
+            f"ipc:///tmp/lumen-colocate-zmq-{job_id}-replica-{replica_rank}"
+            f"-rank-{tp_rank}.sock"
         )
+
+    def _update_weights_per_gpu_ipc_sync(self, version: int | None) -> None:
+        """Every actor of the replica sends from its own GPU to the ATOM rank on it.
+
+        A checkpoint-format sync: the actors stream the tensors of the
+        block-FP8 checkpoint this engine loaded. Actor ``k`` of the replica and
+        ATOM's TP rank ``k`` share a GPU (ATOMReplicaManager builds
+        ``CUDA_VISIBLE_DEVICES`` in actor order), and each rank reads the full
+        tensors out of the buffer on its own GPU, so nothing is copied across
+        GPUs. The actors stream the same buckets; each is applied once every
+        actor has filled it, and every actor is acknowledged once every rank
+        has returned from it. Every bucket must be the policy's, and each
+        socket times out as the one-socket receivers' do.
+        """
+        from atomrl.engine.inference.bucketed_weight_transfer import (
+            _configure_socket,
+            check_bucket_scope,
+            check_bucket_version,
+        )
+
+        tp = int(self.engine_kwargs.get("tensor_parallel_size", 1) or 1)
+        ctx = zmq.Context()
+        sockets: list = []
+        stats = {"buckets": 0, "weights": 0}
+        try:
+            for tp_rank in range(tp):
+                sock = ctx.socket(zmq.REP)
+                # Listed before anything can raise, so the finally closes it:
+                # ctx.term() waits for every socket of the context.
+                sockets.append(sock)
+                handle = self._get_zmq_handle(tp_rank)
+                # The one-socket receivers' timeouts: where
+                # LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS is positive (RLTrainer
+                # sets it from weight_sync.timeout_s), a silent actor fails the
+                # sync instead of holding its session.
+                _configure_socket(sock, "atom-receiver", handle)
+                sock.connect(handle)
+            # ATOM's rank k opens handle k on its own GPU.
+            ipc_handles = {
+                tp_rank: sock.recv_pyobj() for tp_rank, sock in enumerate(sockets)
+            }
+            for sock in sockets:
+                sock.send(b"")
+
+            while True:
+                controls = [sock.recv_pyobj() for sock in sockets]
+                for control in controls:
+                    check_bucket_version(control, version)
+                    check_bucket_scope(control, "policy")
+                bucket_meta, is_last = _bucket_every_actor_sent(controls)
+                # Each rank answers once it has written every tensor of the
+                # bucket and synchronized its device; any rank's error raises.
+                self.engine.core_mgr.broadcast_utility_command_sync(
+                    "update_weights_ipc",
+                    ipc_handle=None,
+                    ipc_handles=ipc_handles,
+                    bucket_meta=bucket_meta,
+                    is_last=is_last,
+                    is_checkpoint_format=True,
+                )
+                stats["buckets"] += 1
+                stats["weights"] += len(bucket_meta)
+                for sock in sockets:
+                    sock.send(b"")
+                if is_last:
+                    break
+            logger.info(
+                "ATOM checkpoint-format weight reload: tp=%d buckets=%d weights=%d",
+                tp,
+                stats["buckets"],
+                stats["weights"],
+            )
+        finally:
+            # The server opens no IPC handle here: each ATOM rank maps and
+            # releases its own.
+            for sock in sockets:
+                sock.close()
+            ctx.term()
 
     def _update_weights_from_ipc_sync(
         self, version: int | None = None, *, scope: str = "policy"
@@ -1517,6 +1706,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
         draft_cotraining_enabled: bool = False,
         initial_weight_version: int = 0,
+        extra_env: dict[str, str] | None = None,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
@@ -1525,6 +1715,9 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         self.base_seed = base_seed
         self.draft_cotraining_enabled = bool(draft_cotraining_enabled)
         self.initial_weight_version = int(initial_weight_version)
+        # Set in every server's environment over the variables forwarded from
+        # ours.
+        self.extra_env = dict(extra_env or {})
         self.num_replicas = actor_wg.num_workers
         self.servers: list = []
         self.launch_hook = launch_hook
@@ -1542,6 +1735,36 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         )
         self.rdma_group_name: str | None = None
 
+    def _replica_placements(self, infos: list[dict]) -> list[tuple[str, str]]:
+        """Validate every contiguous TP group before creating any Ray server.
+
+        The IPC senders address replicas by worker rank, so sorting by node
+        here would silently change the pairing.
+        """
+        tp = self.tensor_parallel_size
+        if tp < 1 or len(infos) % tp:
+            raise ValueError(
+                f"num_workers ({len(infos)}) must be divisible by a positive "
+                f"atom tensor_parallel_size ({tp})"
+            )
+        placements = []
+        for start in range(0, len(infos), tp):
+            group = infos[start : start + tp]
+            nodes = {info["node_id"] for info in group}
+            if len(nodes) != 1:
+                raise ValueError(
+                    f"ATOM replica {start // tp} (TP={tp}) spans nodes {nodes}; "
+                    "place each group of consecutive TP ranks on one node"
+                )
+            gpu_ids = [str(g) for info in group for g in info["gpu_ids"]]
+            if len(set(gpu_ids)) != tp:
+                raise ValueError(
+                    f"ATOM replica {start // tp} needs one distinct GPU per TP rank; "
+                    f"got {[info['gpu_ids'] for info in group]}"
+                )
+            placements.append((group[0]["node_id"], ",".join(gpu_ids)))
+        return placements
+
     def create(self) -> None:
         import ray
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -1553,14 +1776,10 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         infos = self.actor_wg.execute_all_sync("get_colocation_info")
         logger.info("ATOMReplicaManager: colocation infos = %s", infos)
 
-        atom_tp = int(self.engine_kwargs.get("tensor_parallel_size", 1) or 1)
+        atom_tp = self.tensor_parallel_size
         num_workers = len(infos)
-        if num_workers % atom_tp != 0:
-            raise ValueError(
-                f"num_workers ({num_workers}) must be divisible by "
-                f"atom tensor_parallel_size ({atom_tp})"
-            )
-        num_replicas = max(1, num_workers // atom_tp)
+        placements = self._replica_placements(infos)
+        num_replicas = len(placements)
         self.num_replicas = num_replicas
 
         # The trainer passes the vocabulary it masks scoring with; only a run
@@ -1577,14 +1796,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         dynamo_required = self._torch_compile_enabled()
         remote_cls = ray.remote(ATOMRayServer)
 
-        for r in range(num_replicas):
-            group = infos[r * atom_tp : (r + 1) * atom_tp]
-            node_id = group[0]["node_id"]
+        for r, (node_id, gpu_ids_str) in enumerate(placements):
             self.replica_node_ids.add(str(node_id))
-            all_gpu_ids: list[str] = []
-            for info in group:
-                all_gpu_ids.extend(str(g) for g in info["gpu_ids"])
-            gpu_ids_str = ",".join(all_gpu_ids)
 
             nccl_port = 29500 + r
             disable_custom_ar = os.environ.get(
@@ -1634,6 +1847,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             ):
                 if key in os.environ:
                     env_vars[key] = os.environ[key]
+            env_vars.update(self.extra_env)
 
             engine_kwargs = self._engine_kwargs_for_replica(r, job_id)
             if true_vocab_size is not None:
@@ -1974,7 +2188,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         """Build one persistent trainer + all-workers RCCL communicator."""
         import ray
 
-        self._assert_workers_can_receive_rdma()
+        self.assert_workers_support("rdma_weight_receive", "receive weights over RDMA")
 
         if require_rdma:
             # Preflight everyone before anybody rendezvouses: a container
@@ -2035,36 +2249,86 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             "world_size": world_size,
         }
 
-    def _assert_workers_can_receive_rdma(self) -> None:
-        """Refuse to build a group the workers cannot serve.
+    def _worker_capability_reports(self) -> list:
+        """Every rank's ``get_worker_capabilities`` report, by replica.
 
-        Uses ATOM's general capability negotiation rather than a bespoke
-        handshake. Checked before the rendezvous for the same reason as
-        preflight: afterwards the failure is a hang, not a message.
+        Refuses a replica whose ranks report different ``protocol_version``
+        values, as ATOM's ``EngineCapabilities.from_workers`` does; a report
+        without one counts as version 0, as in ``WorkerCapabilities.from_payload``.
+        The callers read ``features`` with an empty default, as ``from_payload``
+        does, and ``unavailable`` (which ``from_payload`` does not read) with an
+        empty default too: a report without ``features`` offers nothing, and
+        one without ``unavailable`` gives no reasons.
         """
-        import ray
+        reports = self.collective_rpc("get_worker_capabilities")
+        for replica_rank, ranks in enumerate(reports):
+            versions = {int(rank.get("protocol_version", 0)) for rank in ranks}
+            if len(versions) > 1:
+                raise RuntimeError(
+                    f"the ranks of ATOM replica {replica_rank} disagree on the "
+                    f"RPC protocol version: {sorted(versions)}"
+                )
+        return reports
 
-        for replica_rank, server in enumerate(self.servers):
-            try:
-                caps = ray.get(server.get_capabilities.remote())
-            except Exception as exc:
-                raise RuntimeError(
-                    f"ATOM replica {replica_rank} could not report capabilities; "
-                    "the engine predates capability discovery, so its RDMA "
-                    "support cannot be confirmed"
-                ) from exc
-            if not caps.supports("rdma_weight_receive"):
-                partial = caps.partial()
-                hint = (
-                    f" (present on some ranks but not all: {sorted(partial)})"
-                    if "rdma_weight_receive" in partial
-                    else ""
-                )
-                raise RuntimeError(
-                    f"ATOM replica {replica_rank} does not support "
-                    f"rdma_weight_receive{hint}; every rank needs the receiver "
-                    "for the group to be usable"
-                )
+    def assert_workers_support(self, feature: str, needed_for: str) -> None:
+        """Refuse unless every rank of every replica offers ATOM capability
+        *feature*, naming each refusing replica with ATOM's reasons.
+
+        Reads every rank's ``get_worker_capabilities`` report, the path a weight
+        sync later drives (``_worker_capability_reports``, which first refuses a
+        replica whose ranks disagree on the protocol version): a rank that does
+        not list *feature* among its ``features`` refuses, with its
+        ``unavailable`` reason for it, or "not reported" where it gives none.
+        The callers run it before the RDMA rendezvous and, at setup, before the
+        first checkpoint-format sync or in-place reload, where the same refusal
+        would otherwise come as a hang or from inside a sync.
+        *needed_for* says what the caller needs the feature for, in the message.
+        """
+        missing = {}
+        for replica_rank, ranks in enumerate(self._worker_capability_reports()):
+            reasons = {
+                str(rank.get("unavailable", {}).get(feature, "not reported"))
+                for rank in ranks
+                if feature not in rank.get("features", ())
+            }
+            if reasons:
+                missing[replica_rank] = "; ".join(sorted(reasons))
+        if missing:
+            raise RuntimeError(
+                f"ATOM replicas cannot {needed_for}: capability {feature} is "
+                f"missing, by replica: {missing}"
+            )
+
+    def assert_workers_can_sleep(self, level: int) -> None:
+        """Refuse, before the first rollout, a sleep *level* that ATOM's
+        ``AsyncLLMEngine.sleep`` would refuse on the first sleep.
+
+        A level below 2 releases the KV cache only and is not checked. A level
+        of 2 or more releases the weights: the reports are read through
+        ``_worker_capability_reports``, which first refuses a replica whose
+        ranks disagree on the protocol version, and then the level is refused
+        where a rank lists ``weight_release`` in its ``unavailable`` report (it
+        cannot reload discarded weights), the condition ATOM refuses it on. A
+        rank whose sleep keeps its memory resident lists ``weight_release`` in
+        neither report and is not refused.
+        """
+        if level < 2:
+            return
+        refusals = {}
+        for replica_rank, ranks in enumerate(self._worker_capability_reports()):
+            reasons = {
+                str(rank["unavailable"]["weight_release"])
+                for rank in ranks
+                if "weight_release" in rank.get("unavailable", {})
+            }
+            if reasons:
+                refusals[replica_rank] = "; ".join(sorted(reasons))
+        if refusals:
+            raise RuntimeError(
+                f"vllm_cfg.sleep_level={level} releases the rollout's weights, "
+                f"which these ATOM replicas cannot reload; use sleep_level=1 "
+                f"(KV cache only). By replica: {refusals}"
+            )
 
     def start_receive_weights_rdma(
         self,

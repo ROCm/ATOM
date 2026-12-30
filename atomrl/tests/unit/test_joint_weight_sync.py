@@ -163,7 +163,7 @@ def test_actor_sender_passes_lazy_draft_stream_without_materializing(monkeypatch
             "generation": {"vllm_cfg": {"tensor_parallel_size": 1}},
         }
     }
-    worker._engine = object()
+    worker._engine = SimpleNamespace(offload_exported_params=lambda: None)
     worker._draft_trainer = Draft()
     worker._peak_carry_alloc = 0.0
     worker._peak_carry_reserved = 0.0
@@ -238,7 +238,7 @@ def test_atom_sender_uses_atom_tp1_endpoints_when_vllm_tp_is_larger(monkeypatch)
                 },
             }
         }
-        worker._engine = object()
+        worker._engine = SimpleNamespace(offload_exported_params=lambda: None)
         worker._draft_trainer = Draft()
         worker._peak_carry_alloc = 0.0
         worker._peak_carry_reserved = 0.0
@@ -256,6 +256,10 @@ def test_atom_sender_uses_atom_tp1_endpoints_when_vllm_tp_is_larger(monkeypatch)
             assert stack_experts is True
             assert stage_on_gpu is False
             return iter([("a", tensor)]), None
+
+        @staticmethod
+        def offload_exported_params():
+            pass
 
     worker = object.__new__(AtomActorWorker)
     worker.rank = 7
@@ -367,7 +371,7 @@ def test_actor_sender_releases_previous_full_before_next_draft_gather(monkeypatc
             },
         }
     }
-    worker._engine = object()
+    worker._engine = SimpleNamespace(offload_exported_params=lambda: None)
     worker._draft_trainer = trainer
     worker._peak_carry_alloc = 0.0
     worker._peak_carry_reserved = 0.0
@@ -639,7 +643,8 @@ def test_policy_export_can_skip_unused_http_server(tmp_path):
     worker = object.__new__(AtomActorWorker)
     worker.rank = 0
     worker._engine = SimpleNamespace(
-        get_per_tensor_param=lambda: (iter([("model.weight", torch.ones(2))]), None)
+        get_per_tensor_param=lambda: (iter([("model.weight", torch.ones(2))]), None),
+        offload_exported_params=lambda: None,
     )
     worker._ensure_weight_http_server = lambda _path: pytest.fail(
         "shared-folder export must not start an HTTP server"

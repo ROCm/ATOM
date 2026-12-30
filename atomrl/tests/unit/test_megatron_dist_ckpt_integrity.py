@@ -107,6 +107,7 @@ def _engines():
 
 def _engine(cls, w: torch.Tensor):
     e = object.__new__(cls)
+    e.engine_config = {}
     e.module = SimpleNamespace(sharded_state_dict=dict, load_state_dict=lambda sd: None)
     e.optimizer = _DistOpt(w)
     e.lr_scheduler = None
