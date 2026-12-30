@@ -169,7 +169,7 @@ that does not fit yet; that head was set aside for `state_slots`, `kv_blocks`,
 | `max_num_seqs` | Running requests, or the prefill rows of this pass, reached `max_num_seqs`. |
 | `load_parked_cap` | A request needing an external KV load would take a seat: running plus parked loads reached `max_num_seqs`. |
 | `token_budget` | The pass's prefill token budget is spent or kept for the long prompts in progress, or the next chunk does not fit it (an atomic prefill, a replay below its resume point, or the dynamic chunk limit). |
-| `cost_limit` | The DP prefill cost balance binds below the token budget. |
+| `cost_limit` | The DP prefill cost balance left no room, where the token budget alone would have had it. |
 | `decode_reserve` | The decode reserve left no prefill budget, or P/D admission (`pd_admission`) deferred a receive for its `bytes` or `free_kv` limit (also counted in `atom:pd_admission_deferred`). |
 | `tier_lookup` | Set aside: its offload tier lookup is unanswered, or the state offload holds it for a verdict. |
 | `inflight_prefix_wait` | Set aside: a running prefill is still computing its prefix, or the prefix is still being copied in from another rank's pool or the store. |

@@ -2184,22 +2184,27 @@ class Scheduler:
         # `start` comes from the hit `can_allocate` offered, before `allocate`
         # may disown the boundary: a cache hit's first chunk is solved against
         # an upper bound on the prefix it will actually run.
+        kind = ChunkKind.WHOLE if atomic_prefill else kind
         chunk = self._prefill_chunk_for_budget(
             num_new_tokens,
             budget_remaining,
             admission.num_batched_tokens,
             history_len=start,
-            kind=ChunkKind.WHOLE if atomic_prefill else kind,
+            kind=kind,
         )
         is_out_of_budget = chunk is None or (atomic_prefill and chunk < num_new_tokens)
         if is_out_of_budget or self._waits_below_resume(seq, start, chunk, resume):
             return AdmissionDecision(
                 AdmissionAction.BLOCKED,
                 reason=self._budget_stop(
+                    seq,
+                    num_new_tokens,
                     admission.num_batched_tokens,
-                    start,
                     admission.budget,
-                    atomic_prefill,
+                    start=start,
+                    resume=resume,
+                    atomic_prefill=atomic_prefill,
+                    kind=kind,
                 ),
                 is_out_of_budget=is_out_of_budget,
             )
@@ -2349,14 +2354,42 @@ class Scheduler:
         return max(min(room, cap_room), 0)
 
     def _budget_stop(
-        self, batched_tokens: int, start: int, budget: int, atomic_prefill: bool
+        self,
+        seq: Sequence,
+        num_new_tokens: int,
+        batched_tokens: int,
+        budget: int,
+        *,
+        start: int,
+        resume: int,
+        atomic_prefill: bool,
+        kind: ChunkKind,
     ) -> str:
-        """Which budget left no room for a chunk from `start`: the DP cost
-        balance's when it binds below the token budget, else the tokens."""
+        """Which budget left `seq` no chunk from `start` that is worth a forward:
+        the DP cost balance's when the token budget alone had room for one, else
+        the tokens, the dynamic chunk limit among them."""
+
+        def fits(room: int) -> bool:
+            chunk = self._prefill_chunk_for_budget(
+                num_new_tokens, room, batched_tokens, history_len=start, kind=kind
+            )
+            return (
+                chunk is not None
+                and not (atomic_prefill and chunk < num_new_tokens)
+                and not self._waits_below_resume(seq, start, chunk, resume)
+            )
+
+        tokens = budget - batched_tokens
         room = self._prefill_room(
             batched_tokens, start, budget, atomic_prefill=atomic_prefill
         )
-        return "cost_limit" if room < budget - batched_tokens else "token_budget"
+        if room >= tokens:
+            return "token_budget"
+        counts = self._dynamic_chunking_counts.copy()  # these answers size nothing
+        try:
+            return "cost_limit" if fits(tokens) and not fits(room) else "token_budget"
+        finally:
+            self._dynamic_chunking_counts = counts
 
     def _decode_candidates(self):
         """Running rows eligible for decode in this step, in scheduling order."""
@@ -4134,10 +4167,14 @@ class Scheduler:
                 # A replayed hit that cannot pass its hit this step waits too.
                 # Named first: the take-back resets where its chunk starts.
                 stop_reason = self._budget_stop(
+                    seq,
+                    seq.num_tokens - seq.num_cached_tokens,
                     num_batched_tokens,
-                    seq.num_cached_tokens,
                     prefill_budget,
-                    atomic_prefill,
+                    start=seq.num_cached_tokens,
+                    resume=seq.replay_until,
+                    atomic_prefill=atomic_prefill,
+                    kind=ChunkKind.WHOLE if atomic_prefill else ChunkKind.FIRST,
                 )
                 self._take_back_admission(seq)
                 self.waiting.appendleft(seq)

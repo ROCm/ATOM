@@ -24,7 +24,7 @@ from atom.metrics.scheduler import (
 )
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.prefill_order import ShortFirstOrder
-from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.scheduler import ChunkKind, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
 
@@ -237,16 +237,19 @@ def test_a_receive_without_private_pages_stops_admission_for_kv_blocks(monkeypat
 
 
 def test_a_taken_back_admission_is_judged_from_where_its_chunk_started(monkeypatch):
-    """A cost target that covers the step's tokens from 0 but not from 40."""
+    """A cost target that covers the step's 64 tokens from 0, but only 35 from 40,
+    which do not pass the hit at 80."""
     sched, registry = _sched()
-    seq = _seq(48)
-    looks = []
+    seq = _seq(120)
+    looks, below = [], sched._waits_below_resume
 
     def below_resume(*args):
         looks.append(args)
-        if len(looks) == 1:
-            return False
-        seq.num_cached_tokens = 40  # what the allocation resumed at
+        if len(looks) != 2:
+            return below(*args)
+        # As the allocation left it: a replay from 40 of a hit at 80.
+        seq.num_cached_tokens = 40
+        monkeypatch.setattr(Sequence, "replay_until", 80)
         sched._balance_token_weight, sched._balance_min_tokens = 0, 0
         sched._tick_cost, sched._tick_cost_limit = 0.0, 64 * 64 / 2
         return True
@@ -316,19 +319,45 @@ def test_a_scheduler_delay_wins_over_a_budget_the_running_prefills_spent(monkeyp
     assert not answers
 
 
+def _stop_at_the_budget(sched, *, resume=0, budget=64, atomic=False):
+    kind = ChunkKind.WHOLE if atomic else ChunkKind.FIRST
+    seq = _seq(100)
+    return sched._budget_stop(
+        seq, 100, 0, budget, start=0, resume=resume, atomic_prefill=atomic, kind=kind
+    )
+
+
 def test_the_budget_that_binds_names_the_stop():
     sched, _ = _sched()
-    assert sched._budget_stop(0, 0, 64, False) == "token_budget"
+    assert _stop_at_the_budget(sched) == "token_budget"
     sched._tick_cost_limit, sched._tick_cost = 0.0, 0.0
     sched._balance_min_tokens = 0
-    assert sched._budget_stop(0, 0, 64, False) == "cost_limit"
+    assert _stop_at_the_budget(sched) == "cost_limit"
     # The cost target does not hold back the step's first whole prefill.
-    assert sched._budget_stop(0, 0, 64, True) == "token_budget"
+    assert _stop_at_the_budget(sched, atomic=True) == "token_budget"
     assert sched._loop_exit_reason(True, 1, 0, 0, 64) == "cost_limit"
     # No budget is the decode reserve's, unless the prefill order holds the tokens.
     assert sched._loop_exit_reason(True, 1, 0, 0, 0) == "decode_reserve"
     sched.prefill_order = SimpleNamespace(held=64)
     assert sched._loop_exit_reason(True, 1, 0, 0, 0) == "token_budget"
+
+
+@pytest.mark.parametrize(
+    "cost_room, chunk_limit, stop",
+    [
+        (32, None, "cost_limit"),  # 64 tokens would pass the hit at 48
+        (32, 16, "token_budget"),  # so short a chunk would not, whatever the cost
+        (56, 16, "token_budget"),
+    ],
+)
+def test_a_chunk_below_the_hit_is_the_cost_balances_only_if_it_cut_it(
+    monkeypatch, cost_room, chunk_limit, stop
+):
+    sched, _ = _sched()
+    sched._tick_cost_limit = 1.0
+    monkeypatch.setattr(sched, "_prefill_room", lambda *a, **k: cost_room)
+    monkeypatch.setattr(sched, "_dynamic_chunk_limit", lambda *a: chunk_limit)
+    assert _stop_at_the_budget(sched, resume=48) == stop
 
 
 def test_a_waiter_kept_behind_a_long_prompt_in_progress_is_other():
