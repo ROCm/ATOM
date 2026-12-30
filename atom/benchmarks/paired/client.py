@@ -135,13 +135,16 @@ class Chat:
             )
         )
         try:
-            result = await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            # Cancelling to_thread alone leaves the HTTP call running beyond
-            # the trial. Interrupt the read and join before freeing its slot.
+            # A socket timeout alone resets on every read, including SSE
+            # heartbeats. wait leaves the thread joinable on expiry or cancellation.
+            await asyncio.wait([worker], timeout=self.timeout)
+            if not worker.done():
+                raise TimeoutError("chat request deadline exceeded")
+            result = worker.result()
+        except (asyncio.CancelledError, TimeoutError):
+            # Interrupt any active read, then join before freeing this slot.
             pending.cancel()
-            with suppress(Exception):
-                await worker
+            await asyncio.gather(worker, return_exceptions=True)
             raise
         finally:
             # On failure the task owns a traceback back to this frame.

@@ -49,6 +49,12 @@ It does not write them to the paired evaluation rows.
 Use one writer per output directory. Repeating a command skips completed
 scores, including zeroes. An interrupted or failed attempt is recorded and
 can be retried by resuming. Comparison rejects incomplete pairs.
+`--timeout` sets a deadline for each chat request (default 300 seconds).
+Streaming progress and heartbeats do not extend it. On expiry the client
+interrupts the connection and waits for the HTTP worker to finish before
+reusing the slot. Cleanup can take additional time, especially during
+address resolution or connection setup. A request timeout leaves the
+attempt unscored. The DeepSWE task budget is separate.
 `--smoke` returns a nonzero status for protocol failures. Agent smoke checks
 require a tool exchange and a final reply. The verifier can score a valid
 interaction zero. Use new directories for scored trials.

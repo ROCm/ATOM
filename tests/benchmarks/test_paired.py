@@ -7,6 +7,7 @@ import asyncio
 import gc
 import http.client
 import json
+import shlex
 import subprocess
 import sys
 import threading
@@ -22,7 +23,7 @@ import pytest
 from atom.benchmarks.paired import automation, deepswe, multimodal
 from atom.benchmarks.paired.__main__ import main
 from atom.benchmarks.paired.agent import interact
-from atom.benchmarks.paired.client import Chat, Reply, _stream, digest
+from atom.benchmarks.paired.client import Chat, Reply, _stream, digest, post
 from atom.benchmarks.paired.report import compare
 from atom.benchmarks.paired.runner import read
 
@@ -49,7 +50,7 @@ def api():
                     }
                 ],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 8},
-                "prompt_token_ids": [4, 8],
+                "prompt_token_ids": [4, 9] if body["model"] == "other-ids" else [4, 8],
             }
             self.send_response(200)
             self.end_headers()
@@ -84,6 +85,66 @@ def media_args(tmp_path, cases):
 
 def exact(name, **kwargs):
     return dict(id=name, content=[name], metric="exact", answers=["yes"], **kwargs)
+
+
+def test_compare_refuses_different_prompt_ids_of_same_length(tmp_path, api):
+    url, _ = api
+    args = media_args(tmp_path, [exact("same")])
+    a, b = tmp_path / "a", tmp_path / "b"
+    for folder, model in [(a, "test"), (b, "other-ids")]:
+        assert main([*args, *run_args(folder, model, url), "--token-ids"]) == 0
+    x, y = [next(iter(read(path)["rows"].values()))["first"] for path in (a, b)]
+    assert x["request"] == y["request"]
+    assert x["prompt_tokens"] == y["prompt_tokens"] == 2
+    assert x["tokens"] != y["tokens"]
+    with pytest.raises(ValueError, match="mismatched pair"):
+        main(["compare", str(a), str(b)])
+
+
+def test_heartbeats_cannot_extend_request_deadline():
+    released = threading.Event()
+    disconnected = threading.Event()
+    heartbeats = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                # Bound even a broken client's wait so the test cannot hang.
+                for _ in range(100):
+                    self.wfile.write(b": heartbeat\n\n")
+                    heartbeats.append(1)
+                    time.sleep(0.05)
+            except OSError:
+                disconnected.set()
+
+    def tracked_post(*args):
+        try:
+            return post(*args)
+        finally:
+            released.set()
+
+    async def request(url):
+        with pytest.raises(TimeoutError, match="deadline exceeded"):
+            await Chat(url, "test", {"stream": True}, 1)([])
+        # Check before asyncio.run shuts down its executor.
+        assert released.is_set()
+
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+        patch("atom.benchmarks.paired.client.post", tracked_post),
+    ):
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            asyncio.run(request(f"http://127.0.0.1:{server.server_port}/v1"))
+            assert len(heartbeats) > 1 and disconnected.wait(timeout=2)
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_streaming_protocol_and_sampling(tmp_path, api):
@@ -189,9 +250,8 @@ def test_end_to_end_resume_comparison_and_replay(tmp_path, api):
                 "left", 32 if extra else 8, "--replay", str(left), str(right), *extra
             )
     assert len(requests) == 10
-    # Both peers drifting to the same new token IDs would still match each other.
-    from atom.benchmarks.paired.client import post
 
+    # Both peers drifting to the same new token IDs would still match each other.
     def changed_echo(*args):
         return dict(post(*args), prompt_token_ids=[4, 9])
 
@@ -733,7 +793,8 @@ def test_automation_tracks_runtime_schemas(tmp_path):
     assert automation.simulator_fingerprint(tmp_path) != original
 
 
-def test_automation_keeps_tool_turns_and_grades_the_same_state():
+@pytest.mark.parametrize("credit,passed", [(0.75, 0), (1.0, 1)])
+def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
     prompt = [{"role": "user", "content": "look up two items"}]
     state = {
         "tool_defs": [
@@ -762,7 +823,7 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state():
             Reply({"content": "done"}, "stop", 30, 1, {}),
         ]
     )
-    grade = Mock(return_value=0.75)
+    grade = Mock(return_value=credit)
     modules = {
         "automationbench.rubric": SimpleNamespace(partial_credit=grade),
         "verifiers.types": SimpleNamespace(
@@ -788,7 +849,7 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state():
     ] == ["one", "two"]
     assert all(c.args[1] is state for c in env.env_response.await_args_list)
     assert grade.call_args.args[0] is state
-    assert row["scores"] == {"reward": [0.75, 1], "pass": [0, 1]}
+    assert row["scores"] == {"reward": [credit, 1], "pass": [passed, 1]}
     assert "turn context" not in json.dumps(row)
 
 
@@ -810,19 +871,39 @@ def test_no_execution_on_partial_or_invalid_calls(calls, finish):
     execute.assert_not_awaited()
 
 
-@pytest.mark.parametrize("accepted", [True, False])
-def test_compaction_never_executes_summary(accepted):
+@pytest.mark.parametrize("turns,threshold", [(2, 24), (1, 23)])
+def test_skip_compaction_below_threshold_or_on_last_turn(turns, threshold):
+    # The tool turn consumes 20 prompt and 3 completion tokens.
+    execute = AsyncMock(
+        return_value=[{"role": "tool", "tool_call_id": "one", "content": "value"}]
+    )
+    chat = AsyncMock(
+        side_effect=[action([CALL]), Reply({"content": "done"}, "stop", 10, 2, {})]
+    )
+    result = asyncio.run(
+        interact(chat, [], TOOLS, execute, turns, compact_at=threshold)
+    )
+    assert chat.await_count == turns
+    assert all(call.args[1] == TOOLS for call in chat.await_args_list)
+    assert "summary_tokens" not in result["counts"]
+    assert result["stop"] == ("finished" if turns == 2 else "turn_limit")
+
+
+@pytest.mark.parametrize(
+    "message,finish,accepted",
+    [
+        ({"content": "short"}, "stop", True),
+        ({"content": "short"}, "length", False),
+        ({"content": "  "}, "stop", False),
+        ({"content": "short", "tool_calls": [CALL]}, "stop", False),
+    ],
+)
+def test_compaction_never_executes_summary(message, finish, accepted):
     prompt = [{"role": "user", "content": "task"}]
     execute = AsyncMock(
         return_value=[{"role": "tool", "tool_call_id": "one", "content": "value"}]
     )
-    summary = Reply(
-        {"content": "short"} if accepted else {"tool_calls": [CALL]},
-        "stop" if accepted else "tool_calls",
-        30,
-        2,
-        {},
-    )
+    summary = Reply(message, finish, 30, 2, {})
     chat = AsyncMock(
         side_effect=[
             action([CALL]),
@@ -834,6 +915,13 @@ def test_compaction_never_executes_summary(accepted):
     last = chat.await_args.args[0]
     assert last[0] == prompt[0] and ("short" in str(last)) == accepted
     assert ("value" in str(last)) != accepted
+    if not accepted:
+        assert last == [
+            *prompt,
+            {"role": "assistant", "content": "", "tool_calls": [CALL]},
+            {"role": "tool", "tool_call_id": "one", "content": "value"},
+        ]
+        assert result["counts"]["rejected_summaries"] == 1
     assert result["smoke_ok"] == accepted
     assert result["counts"]["peak_prompt"] == 30
     execute.assert_awaited_once()
@@ -1118,6 +1206,27 @@ def pier_run():
     return PairedAgent.run
 
 
+def test_pier_controller_forwards_remaining_budget(pier_run, monkeypatch):
+    # Three seconds of a five-second task have elapsed before the tool call.
+    monkeypatch.setitem(pier_run.__globals__, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(deepswe, "monotonic", lambda: 103.0)
+    call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
+    agent = SimpleNamespace(
+        chat=AsyncMock(return_value=action([call])),
+        turns=1,
+        compact_at=0,
+        task_timeout=5,
+    )
+    execute = AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="work\n0"))
+    asyncio.run(
+        pier_run(agent, "task", SimpleNamespace(exec=execute), SimpleNamespace())
+    )
+    execute.assert_awaited_once()
+    script = shlex.split(execute.await_args.args[0])
+    assert script[-2] == "pwd" and float(script[-3]) == 2
+    assert execute.await_args.kwargs == {"timeout_sec": 75}
+
+
 def test_pier_controller_compacts_after_tool_turn(pier_run):
     call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
     chat = AsyncMock(
@@ -1264,7 +1373,19 @@ def test_verifier_and_collection(tmp_path):
         "p2p_total": 2,
         "reward": 0,
     }
-    assert deepswe.scores(rewards)["partial"] == [0.75, 1]
+    expected = {"reward": [0, 1], "partial": [0.75, 1], "f2p": [0.5, 1], "p2p": [1, 1]}
+    assert deepswe.scores(rewards) == expected
+    with pytest.raises(ValueError, match="no fail-to-pass"):
+        deepswe.scores(dict(rewards, f2p_total=0, f2p_passed=0))
+    solved = dict(rewards, f2p_passed=2, reward=1)
+    full = {"reward": [1, 1], "partial": [1, 1], "f2p": [1, 1], "p2p": [1, 1]}
+    assert deepswe.scores(dict(solved, p2p_total=0, p2p_passed=0)) == full
+    assert deepswe.scores(dict(solved, reward=0, p2p_total=3, p2p_passed=1)) == {
+        "reward": [0, 1],
+        "partial": [3 / 5, 1],
+        "f2p": [1, 1],
+        "p2p": [1 / 3, 1],
+    }
     with pytest.raises(ValueError):
         deepswe.scores(dict(rewards, reward=1))
     with pytest.raises(ValueError):
@@ -1285,11 +1406,14 @@ def test_verifier_and_collection(tmp_path):
     with pytest.raises(ValueError, match="patch"):
         deepswe.collect(trial, tmp_path)
     (artifacts / "model.patch").touch()
-    assert deepswe.collect(trial, tmp_path)["smoke_ok"]
+    trial.verifier_result.rewards = solved
+    result = deepswe.collect(trial, tmp_path)
+    assert result["smoke_ok"] and result["scores"] == full
+    trial.verifier_result.rewards = rewards
     trial.exception_info = SimpleNamespace(exception_type="AgentTimeoutError")
     result = deepswe.collect(trial, tmp_path)
     assert not result["smoke_ok"] and result["stop"] == "agent_timeout"
-    assert result["scores"] == deepswe.scores(rewards)
+    assert result["scores"] == expected
     trial.verifier_result = None
     with pytest.raises(RuntimeError, match="missing verifier rewards"):
         deepswe.collect(trial, tmp_path)
@@ -1306,6 +1430,9 @@ def test_policy_contrast_requires_same_server_and_selection(tmp_path):
     for entry in (left, right):
         entry["server"] = "same"
         entry["plan"].update(suite="deepswe", compact_at=0, id="original")
+    assert compare(left, right)["comparison"] == "left_minus_right"
+    with pytest.raises(ValueError, match="compact and full"):
+        compare(left, right, policy=True)
     left["plan"].update(compact_at=100, id="compact")
     with pytest.raises(ValueError):
         compare(left, right)

@@ -42,7 +42,12 @@ def main(argv=None):
     evaluate.add_argument(
         "--turns", type=positive, help="agent turn limit (default 30)"
     )
-    evaluate.add_argument("--timeout", type=positive, default=300)
+    evaluate.add_argument(
+        "--timeout",
+        type=positive,
+        default=300,
+        help="elapsed seconds per chat request, including streams (default 300)",
+    )
     evaluate.add_argument(
         "--token-ids", action="store_true", help="require matching prompt token IDs"
     )
