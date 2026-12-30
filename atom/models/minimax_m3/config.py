@@ -101,28 +101,18 @@ def _fp4_kv_refusal(config) -> str | None:
 
 def _mha_page_region_refusal(config) -> str | None:
     """Why MiniMax-M3 cannot run over a transport declaring
-    ``restricts_mha_page_regions``, or None. Only one pipeline stage, KV and index
-    keys both fp8, or over RDMA both nvfp4, and no speculative draft, are admitted on
-    that path."""
+    ``restricts_mha_page_regions``, or None. Only KV and index keys both fp8, or over
+    RDMA both nvfp4, and no speculative draft, are admitted on that path."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
-    if not config.kv_transfer_config:
+    if config.kv_cache_dtype in FP4_CACHE_DTYPES or not config.kv_transfer_config:
+        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`), and its draft
+        # is refused by its dtype (`draft_dtype_moves`)
         return None
     restrictors = KVConnectorFactory.topology_mha_page_region_restrictors(config)
     if not restrictors:
         return None
     who = ", ".join(restrictors)
-    if config.pipeline_parallel_size > 1:
-        return (
-            f"MiniMax-M3 over {who} (--kv-transfer-config): it runs with "
-            f"--pipeline-parallel-size 1, got {config.pipeline_parallel_size}: a "
-            "stage registers the pages of its own layers, the decode those of all, "
-            "and every push would fail on the difference"
-        )
-    if config.kv_cache_dtype in FP4_CACHE_DTYPES:
-        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`), and its draft
-        # is refused by its dtype (`draft_dtype_moves`)
-        return None
     if config.kv_cache_dtype != "fp8" or config.index_cache_dtype != "fp8":
         moves_nvfp4 = KVConnectorFactory.topology_moves_nvfp4_pages(config)
         nvfp4 = ", or both nvfp4 on gfx950" if moves_nvfp4 else ""
@@ -155,9 +145,9 @@ def validate_runtime_config(config):
       or ``--kv-transfer-config`` (an NVFP4 KV excepted where every transport, ``multi`` expanded, is
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
 
-    Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only one
-    pipeline stage, KV and index keys both fp8, or over RDMA both nvfp4, and no
-    speculative draft, are admitted; any other layout is refused at startup.
+    Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only KV and
+    index keys both fp8, or over RDMA both nvfp4, and no speculative draft, are
+    admitted; any other layout is refused at startup.
     """
     why = _mha_page_region_refusal(config)
     if why is not None:

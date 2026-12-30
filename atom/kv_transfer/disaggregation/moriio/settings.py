@@ -59,6 +59,17 @@ def resolve_backend(kv_transfer_config: Mapping[str, Any]) -> str:
     return "moriio_fabric"
 
 
+def validate_rdma_config(config: Any) -> None:
+    """Refuse pipeline stages over RDMA. A stage registers its own layers only, and
+    the protocol names no stage: a decode asks one of them and gets a part of the KV."""
+    if config.pipeline_parallel_size != 1:
+        raise ValueError(
+            "kv_connector moriio requires pipeline_parallel_size=1, got "
+            f"{config.pipeline_parallel_size}: a decode would receive the layers of "
+            "one stage only. mooncake moves the KV of a pipeline-parallel prefill"
+        )
+
+
 def validate_fabric_config(config: Any) -> None:
     """Refuse parallel topologies ``moriio_backend`` ``fabric`` does not serve."""
     if (

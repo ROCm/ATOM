@@ -947,6 +947,9 @@ KVConnectorFactory.register(
     # regions differ (another TP size, KV dtype) is refused (`_remote_regions`).
     moves_nvfp4_pages=True,
     resolve_backend="atom.kv_transfer.disaggregation.moriio.settings:resolve_backend",
+    validate_config=(
+        "atom.kv_transfer.disaggregation.moriio.settings:validate_rdma_config"
+    ),
 )
 
 KVConnectorFactory.register(
