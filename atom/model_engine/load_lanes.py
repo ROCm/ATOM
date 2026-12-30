@@ -36,9 +36,9 @@ logger = logging.getLogger("atom")
 class LoadLanes:
     """The lanes of one scheduler's tier and the requests set aside for one."""
 
-    # A pass ends once it has set aside this many. Each took a lookup, which some
-    # tiers answer on the scheduler thread, and no slot, block or budget would end
-    # the pass before the whole queue is asked. The next pass goes on behind them.
+    # A pass ends once it has set aside this many. Each took an HBM probe and a
+    # preview of its allocation, and no slot, block or budget would end the pass
+    # before the whole queue is asked. The next pass goes on behind them.
     MAX_PER_PASS = 64
 
     def __init__(self, connector: KVConnectorSchedulerBase, limit: int) -> None:
