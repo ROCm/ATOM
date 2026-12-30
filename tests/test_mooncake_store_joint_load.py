@@ -164,7 +164,7 @@ def test_a_build_leaves_other_state_loads_for_the_publish(
 def test_the_switch_reads_alike_on_the_config_and_the_connector(
     cluster, monkeypatch, switch
 ):
-    """The engine and its workers decide from the config, before either builds a
+    """The engine decides on its load wait from the config, before it has a
     connector; the scheduler asks the connector."""
     if switch is None:
         monkeypatch.delenv("ATOM_STORE_STATE_EARLY_LOAD", raising=False)

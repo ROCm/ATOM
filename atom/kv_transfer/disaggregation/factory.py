@@ -875,9 +875,11 @@ class KVConnectorFactory:
     @classmethod
     def loads_early(cls, config: Any) -> bool:
         """Whether the configured offload tier loads ahead of `schedule()`: its
-        scheduler class's `supports_early_load`, read from the registry and
-        `config` alone (nothing is built), so the engine and its workers decide
-        it alike before either builds a connector."""
+        scheduler class's `supports_early_load`. Nothing is built for it: it is
+        read from the registry, `config` and, for the Mooncake Store's state
+        tier, ATOM_STORE_STATE_EARLY_LOAD of the process that asks. The engine
+        asks, before it starts its workers, and hands them what follows from
+        the answer (`progress_doorbell.serve`)."""
         return any(
             cls.is_offload_backend(name)
             and cls._scheduler_class(name, sub).supports_early_load
