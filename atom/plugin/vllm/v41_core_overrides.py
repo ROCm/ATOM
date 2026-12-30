@@ -840,8 +840,8 @@ def apply_v41_eager_break(graphs_enabled: bool) -> bool:
 # piecewise graph segments." A break ends the current segment, runs the call
 # eagerly on the capture stream and starts a fresh one, so the wait is issued
 # where no segment owns it and the lookup keeps running across the ones that
-# follow. Under the private TP collective it does not: the all-gather is
-# ordered at the fork, as core's `start` orders it (see `_prefetch`).
+# follow. Under the private TP collective only the lookup forks: its all-gather
+# is the first `consume`'s, on the compute stream, as in core.
 #
 # An earlier version stood the fork down instead, issuing the gather on the
 # compute stream. That was correct and cost the overlap between a largely-UVA
@@ -876,9 +876,10 @@ class VllmEngramStaging(EngramStaging):
     The fork is kept, not stood down. The overlap between a largely-UVA gather
     and the layers consuming it is the whole point of the side stream, and
     upstream's own V4.1 keeps it for the same reason; standing it down also
-    works and costs exactly that. The private TP collective is the exception,
-    decided once at the fork as core's `start` decides it: the compute stream
-    waits there for the all-gather, before any TP collective of the forward.
+    works and costs exactly that. Under the private TP collective the
+    all-gather is not the fork's: as in core, `start` leaves it to the step's
+    first `consume`, which issues it on the compute stream (`_all_gather`), in
+    the same place among the forward's TP collectives on every rank.
     """
 
     # `_prefetch` is broken out as well as the waits. An earlier version broke
@@ -892,6 +893,7 @@ class VllmEngramStaging(EngramStaging):
     # `_start_prefetch` for the same reason.
     def start(self, width):
         self._vllm_prefetch_joined = False
+        self._gather_pending = self.collective is not None
         self._snapshot(width)
         # Past the fork on purpose: the side stream reads the snapshot, not
         # the cursor, so the cursor may be advanced before the gather runs.
@@ -900,11 +902,20 @@ class VllmEngramStaging(EngramStaging):
 
     def consume(self, layer, width):
         host = self.host
+        joined = getattr(self, "_vllm_prefetch_joined", False)
+        if self.collective is not None:
+            # The first consume gathers every layer's rows; a later layer's
+            # are on this stream already.
+            if self._gather_pending:
+                if not joined:
+                    self._await_layer(self.looked_up)
+                self._all_gather(width)
+            return
         # FULL preparation already joined outside the graph. Repeating even
         # that satisfied external-event wait inside ordinary capture is invalid.
-        if not getattr(self, "_vllm_prefetch_joined", False):
+        if not joined:
             self._await_layer(self.done[layer])
-        if host._tp_group is not None and self.collective is None:
+        if host._tp_group is not None:
             out = self._rows(width)[host.layer_ids.index(layer)]
             out = host._tp_group.all_gather(out, use_custom=True, dim=1)
             out = out[:, : host.embed_width]
@@ -933,13 +944,6 @@ def _prefetch(self, width):
         # Uncapped grid (no `side_programs`): this path forks on every step,
         # decode included, and the cap is measured only for core's prefill fork.
         self._lookup(width)
-    if self.collective is not None:
-        # The one ordering point under the private TP collective, as core's
-        # `start` (which runs it inline): its all-gather ends before any TP
-        # collective of the forward, the embedding's first. On another order
-        # across ranks the two deadlock the group. At the fork, inside this
-        # break, because a captured segment cannot wait on the side stream.
-        compute.wait_event(self.done[host.layer_ids[-1]])
 
 
 def _await_layer(self, event) -> None:

@@ -233,13 +233,12 @@ lookup (a prefill overlapping the early layers, and the vLLM plugin's every
 step) hashes the row ids in the snapshot and reads them with the UVA gather on
 the side stream. Under TP with the private collective the all-gather has to
 take the same place among the forward's TP collectives on every rank
-(unordered, the two deadlock the group), and `start` decides that once for
-every path: core looks the rows up inline, as on a decode step, its all-gather
-on the compute stream after the embedding's TP reduce and ahead of the layers'
-TP collectives;
-the vLLM plugin's `start` (`_prefetch`) keeps its fork and waits for the
-all-gather at the fork. A step the decode round serves only advances the
-cursor.
+(unordered, the two deadlock the group). So only the lookup forks: `start`
+leaves the all-gather to the step's first `consume` (the first Engram layer),
+which waits for the lookup and issues it on the compute stream, ahead of that
+layer's TP collectives. Every path takes it there: eager and token-graph
+prefill, decode, and the vLLM plugin. A step the decode round serves only
+advances the cursor.
 
 ## Verify steps
 

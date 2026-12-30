@@ -316,19 +316,22 @@ def exercise_replay(group=None, verify=False):
 
     def forward(rows):
         rows.stage()
-        # the private TP gather never forks (`EngramStaging.start`)
-        assert group is None or staging._inline
+        # the private TP gather waits for the first consume, on the compute
+        # stream (`EngramStaging.start`); only the lookup may have forked
+        assert staging._gather_pending is (group is not None)
         # Stand in for layer 0, including a main-stream collective for TP.
         # Unequal work across ranks makes state the private communicator
-        # accidentally shares with the TP group's show up here.
+        # accidentally shares with the TP group's show up here, and keeps the
+        # forked lookup in flight across this reduce.
         for _ in range(rank + 1):
             torch.mm(x, x, out=y)
         if group is not None:
-            # `start` ran the private all-gather inline, ahead of this reduce
-            # on every rank: on another order across ranks the two deadlock
             reduced.copy_(group.all_reduce(y))
         for layer in mapping.config.layer_ids:
+            # the first issues the private all-gather after the reduce above,
+            # on every rank: on another order across ranks the two deadlock
             output[layer][: rows.width].copy_(rows.get(layer)[0])
+        assert not staging._gather_pending
         rows.join()
 
     def check(tokens, histories, masks, starts, slots, width):
@@ -473,8 +476,8 @@ if __name__ == "__main__":
         if rank == 0:
             print(
                 "PASS: private TP gather + main all-reduce, 2 graph buckets, "
-                "120 changing replays with rank skew, the private gather "
-                "inline on every path"
+                "120 changing replays with rank skew, forked and inline lookup,"
+                " the private gather at the first consume"
             )
     finally:
         destroy_model_parallel()

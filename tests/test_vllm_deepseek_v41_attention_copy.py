@@ -643,11 +643,10 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
             # core's prefill fork passes the UVA side-grid cap (#4402); not
             # ported on purpose: the plugin forks on decode too and stays
             # uncapped.
-            # Under the private TP collective core looks the rows up inline,
-            # its all-gather on the compute stream ahead of the forward's TP
-            # collectives; the plugin's `_prefetch` keeps its fork and waits
-            # for the all-gather there (ported: the same one ordering point)
-            "5cbefc65737cfd4a",
+            # Under the private TP collective `start` leaves the all-gather to
+            # the step's first `consume`, on the compute stream (ported: the
+            # plugin's `start` / `consume` take the same one ordering point)
+            "4103d70b2fe71e1a",
         ),
     ],
 )

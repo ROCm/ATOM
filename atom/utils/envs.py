@@ -2014,11 +2014,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENGRAM_CACHE_DIR": lambda: _path_env(
         "ATOM_ENGRAM_CACHE_DIR", str(Path.home() / ".cache" / "atom" / "engram")
     ),
-    # Overlap hash/UVA lookup and TP reassembly with early layers, using private
-    # IPC state where supported. Where that private TP collective serves, its
-    # all-gather is ordered ahead of the layers' TP collectives on every rank:
-    # core runs the lookup and all-gather inline on the compute stream, after
-    # the embedding's TP reduce (no overlap). Requires UVA; 0 disables.
+    # Overlap the hash/UVA lookup with early layers; under TP reassemble on a
+    # private IPC collective where supported, its all-gather on the compute
+    # stream at the first Engram layer (the same place on every rank).
+    # Requires UVA; set 0 to disable.
     "ATOM_ENGRAM_OVERLAP": lambda: os.getenv("ATOM_ENGRAM_OVERLAP", "1") == "1",
     # Fuse FP32 post-wkv gating and residual addition; 0 selects the torch reference.
     "ATOM_ENGRAM_FUSED_GATE": lambda: os.getenv("ATOM_ENGRAM_FUSED_GATE", "1") == "1",
@@ -2029,9 +2028,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds nearly every CU for ~2.7 ms, starving the compute stream it is
     # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
     # The kernel strides over its rows, so the rows are the same at any cap.
-    # An inline lookup (decode, ATOM_GRAPH_SIDE_STREAMS=0, or every step under
-    # the private TP collective, so core's TP prefill there too) reads the rows
-    # in the snapshot's own launch, which this does not size; the vLLM plugin's
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) reads the rows in
+    # the snapshot's own launch, which this does not size; the vLLM plugin's
     # lookup (it forks on every step, decode too) is never capped.
     # 0 removes the cap; a negative or non-integer value warns and keeps 32.
     "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(

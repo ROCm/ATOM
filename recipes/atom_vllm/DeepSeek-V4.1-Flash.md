@@ -215,9 +215,10 @@ PIECEWISE path handles these boundaries in three ways:
   owns it, which is what upstream's own V4.1 does for `_start_prefetch` and
   `_finish_prefetch`. Standing the fork down instead also works and costs the
   overlap between a largely-UVA gather and the layers consuming it.
-  Under TP with Engram's private collective that overlap is gone either way:
-  the side stream ends in an all-gather that every rank has to finish before
-  the embedding's TP reduce, so `_prefetch` waits at the fork.
+  Under TP with Engram's private collective only the lookup forks: its
+  all-gather is issued on the compute stream by the first Engram layer's
+  `consume`, so every rank orders it the same way against the forward's TP
+  collectives.
 
 Under FULL there is no eager break. The metadata builder joins Engram before
 capture/replay and the consumer skips a duplicate external-event wait. V2

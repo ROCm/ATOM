@@ -643,8 +643,7 @@ def _v41_stage_outside_forward(
         # Left open when the layers can join it themselves, which is what buys
         # the overlap: each waits on its own event where it needs the rows, so
         # the gather runs under the layers ahead of it rather than finishing
-        # before the first one starts. (Under the private TP collective the fork
-        # has already waited for its all-gather: `v41_core_overrides._prefetch`.)
+        # before the first one starts.
         if _v41_join_covers_the_layers(capturing=capturing):
             global _V41_OPEN_ENGRAM_FORK
             _V41_OPEN_ENGRAM_FORK = rows
