@@ -4522,10 +4522,10 @@ class Scheduler:
     def _waiting_head(self, seqs: Iterable[Sequence]) -> Sequence | None:
         """The first of `seqs` still waiting for admission; a parked load was
         admitted already, and a drain's end is no gate (`_held_back`)."""
+        # Each pass may walk every parked load: looked up once, compared by identity.
+        waiting, closed = SequenceStatus.WAITING, self.admission_closed
         for seq in seqs:
-            if seq.status == SequenceStatus.WAITING and not (
-                self.admission_closed and self._held_back(seq)
-            ):
+            if seq.status is waiting and not (closed and self._held_back(seq)):
                 return seq
         return None
 
