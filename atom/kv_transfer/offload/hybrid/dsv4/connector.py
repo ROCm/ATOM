@@ -193,10 +193,6 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     # producer semantic that would wrongly deallocate live offload blocks).
     is_producer = False
 
-    # The rows SLOT loads hold, under `_lock`. A second one only while the first,
-    # not reusable any more, waits for its last load.
-    _slot_load_rows: tuple[_SlotLoadReservation, ...] = ()
-
     def __init__(self, config) -> None:
         self._config = config
         kvc = getattr(config, "kv_transfer_config", {}) or {}
@@ -264,6 +260,9 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         self._slot_store: DSV4CheckpointStore | None = None
         self._slot_staging: torch.Tensor | None = None
         self._slot_admission: DSV4StagingAdmission | None = None
+        # The rows SLOT loads hold, under `_lock`. A second one only while the
+        # first, not reusable any more, waits for its last load.
+        self._slot_load_rows: tuple[_SlotLoadReservation, ...] = ()
 
     # -- lifecycle --------------------------------------------------------
     def register_kv_caches(
@@ -918,7 +917,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         if self._profile_enabled():
             logger.info(
                 "[OFFLOAD-SLOT-ROW-PROF] rank=%s loads=%d steps=%d held_ms=%.2f",
-                getattr(self, "_rank", "?"),
+                self._rank,
                 reservation.num_loads,
                 reservation.num_steps,
                 (time.monotonic() - reservation.reserved_at) * 1000,
@@ -1122,17 +1121,15 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         self, req: LMCacheReqMeta, *, succeeded: bool, refused: bool = False
     ) -> None:
         completion_id = self._load_completion_id(req)
-        slot_spec = getattr(req, "slot_load_spec", None)
-        if slot_spec is not None and isinstance(completion_id, LoadOperationId):
+        slot_spec, operation = req.slot_load_spec, req.load_operation
+        if slot_spec is not None and operation is not None:
             # On every rank, for every SLOT load, and with the load's own terminal:
             # the quorum is there when the load's is. The aggregator remembers no
             # `StateTouchId`, so these do not push save ids out of its memory.
             self._connector_completions.add(
                 ConnectorCompletion(
                     DSV4_SLOT_KEPT_CHANNEL,
-                    StateTouchId(
-                        slot_spec.boundary_block_hash, completion_id.generation
-                    ),
+                    StateTouchId(slot_spec.boundary_block_hash, operation.generation),
                     succeeded or refused,
                 )
             )
@@ -1917,9 +1914,6 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     # decode-jump in Scheduler.schedule(); see Scheduler._is_offload_connector.
     is_offload = True
 
-    # Generations of this output's SLOT loads whose sidecar every rank still has.
-    _kept_slot_loads: frozenset[int] = frozenset()
-
     def __init__(self, config) -> None:
         self._init_offload_statistics()
         self._config = config
@@ -1987,6 +1981,8 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         self._reqs_leaving_prompt_end: list[object] = []
         self._pending_slot_loads: dict[str, tuple[int, int]] = {}
         self._active_slot_loads: dict[str, tuple[int, int]] = {}
+        # Generations of this output's SLOT loads whose sidecar every rank still has.
+        self._kept_slot_loads: frozenset[int] = frozenset()
         # sid -> (concrete Sequence object, chained hashes, boundary records).
         # Object identity prevents a reused request ID from inheriting hashes.
         self._sidecar_hash_cache: dict[

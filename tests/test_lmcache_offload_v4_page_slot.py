@@ -516,6 +516,7 @@ def _worker(
     connector._done_page_save = set()
     connector._failed_page_save = set()
     connector._connector_completions = set()
+    connector._slot_load_rows = ()
     connector._pending_save_ops = {}
     connector._pending_legacy_save_ops = {}
     connector._save_req_locks = {}
@@ -1622,32 +1623,37 @@ def _deferred_loads(monkeypatch, order, **kwargs):
 
 @pytest.fixture
 def load_thread():
-    """The one load thread, and what a test holds on it."""
-    executor = _ConcurrentExecutor(workers=1)
-    yield executor
-    executor.shutdown()
+    """The one load thread; a test may hold a load on it."""
+    with OffloadExecutor(max_workers=1) as pool:
+        yield pool
+
+
+@pytest.fixture
+def held_fence(monkeypatch):
+    """The first load waits on its fence, `waiting` set, until `done` is."""
+    held = SimpleNamespace(waiting=threading.Event(), done=threading.Event())
+
+    def wait_producer_fence(_event, _transfer):
+        held.waiting.set()
+        assert held.done.wait(timeout=10)
+
+    monkeypatch.setattr(connector_module, "wait_producer_fence", wait_producer_fence)
+    return held
 
 
 def test_the_next_steps_slot_load_joins_the_row_while_a_load_waits_on_its_fence(
-    monkeypatch, load_thread
+    load_thread, held_fence
 ):
     order: list[str] = []
     connector = _worker(order)
     connector._slot_store.get_result = _sidecar_blob()
     connector._load_executor = load_thread
-    waiting, forward_done = threading.Event(), threading.Event()
-
-    def wait_producer_fence(_event, _transfer):
-        waiting.set()
-        assert forward_done.wait(timeout=10)
-
-    monkeypatch.setattr(connector_module, "wait_producer_fence", wait_producer_fence)
     connector.start_load_kv(_step(_load_request(req_id=23)))
-    assert waiting.wait(timeout=10)
+    assert held_fence.waiting.wait(timeout=10)
     connector.start_load_kv(_step(_load_request(req_id=24)))
     connector.start_load_kv(_step(_load_request(req_id=25)))
     assert connector._failed_load == set()
-    forward_done.set()
+    held_fence.done.set()
     load_thread.shutdown()
 
     assert connector._done_load == {23, 24, 25}
@@ -1762,15 +1768,22 @@ def test_a_row_whose_restore_was_not_confirmed_is_not_joined(
     assert connector._slot_load_rows == ()
 
 
-def test_a_refused_submit_leaves_the_row_to_the_loads_that_hold_it(monkeypatch):
+def test_a_refused_submit_leaves_the_row_to_the_loads_that_hold_it(
+    load_thread, held_fence
+):
+    """The load thread runs by then: only a pool that was shut down refuses."""
     order: list[str] = []
-    connector, loads = _deferred_loads(monkeypatch, order)
+    connector = _worker(order)
+    connector._slot_store.get_result = _sidecar_blob()
+    connector._load_executor = load_thread
     connector.start_load_kv(_step(_load_request(req_id=23)))
-    connector._load_executor = _RejectingExecutor(order)
+    assert held_fence.waiting.wait(timeout=10)
+    load_thread.shutdown(wait=False)
     connector.start_load_kv(_step(_load_request(req_id=24)))
     assert connector._failed_load == {24}
     assert connector._slot_admission.released == []
-    _run_next(loads)
+    held_fence.done.set()
+    load_thread.shutdown()
     assert connector._done_load == {23}
     assert connector._slot_admission.released == [0]
 
@@ -1968,6 +1981,27 @@ def test_a_refusal_names_both_when_a_load_and_a_save_hold_the_rows(monkeypatch, 
     ) in caplog.text
 
 
+def test_a_refusal_names_nobody_when_the_row_is_quarantined(monkeypatch, caplog):
+    order: list[str] = []
+    _patch_rpc_cuda(monkeypatch, order)
+    connector = _worker(order)
+    connector._slot_store.get_result = _sidecar_blob()
+    lost = _FakeTransferStream(order, synchronize_error=RuntimeError("lost"))
+    connector._create_slot_stream = lambda: lost
+    connector.start_load_kv(_step(_load_request(req_id=23)))
+    assert connector._slot_admission.quarantined == [0]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        connector.start_load_kv(_step(_load_request(req_id=24), _save_request()))
+    load_line, save_line = (r.message for r in caplog.records)
+    assert load_line.endswith(
+        "reason=staging_or_submission error_type=none held_by=none"
+    )
+    assert save_line.endswith(
+        "reason=no_staging_row error_type=RuntimeError held_by=none"
+    )
+
+
 @pytest.mark.parametrize(
     "end, kept",
     [
@@ -2155,9 +2189,12 @@ def test_only_a_finished_sidecar_save_restores_a_boundary_a_load_lost(channel, t
     assert (boundary_hash in sched._committed_sidecar_hashes) is there
 
 
-def test_the_profile_says_how_long_loads_held_the_row(monkeypatch, caplog):
+@pytest.mark.parametrize("profile", [True, False])
+def test_the_profile_says_how_long_loads_held_the_row(monkeypatch, caplog, profile):
     order: list[str] = []
-    monkeypatch.setenv("OFFLOAD_PROFILE", "1")
+    monkeypatch.delenv("OFFLOAD_PROFILE", raising=False)
+    if profile:
+        monkeypatch.setenv("OFFLOAD_PROFILE", "1")
     connector, loads = _deferred_loads(monkeypatch, order)
     now = [100.0]
     clock = SimpleNamespace(
@@ -2172,7 +2209,7 @@ def test_the_profile_says_how_long_loads_held_the_row(monkeypatch, caplog):
             _run_next(loads)
     assert [r.message for r in caplog.records if "SLOT-ROW-PROF" in r.message] == [
         "[OFFLOAD-SLOT-ROW-PROF] rank=1 loads=3 steps=2 held_ms=30.00"
-    ]
+    ] * profile
 
 
 def test_wait_for_publication_polls_until_visible_without_busy_spin():
