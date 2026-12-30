@@ -657,7 +657,7 @@ reverse).
   that fits a round cannot meet it. The worker counts on 240 slices, so 15 MiB,
   less if either is set lower and no more if it is set higher (TCP has no
   rounds). A slice also ends where a registration does, so with
-  `MC_MAX_MR_SIZE` below about 2 MiB it counts on nothing. A chunk of at most that size frees its slot on any result of a call
+  `MC_MAX_MR_SIZE` below about 2 MiB it counts on nothing. A chunk of at most those 15 MiB frees its slot on any result of a call
   shorter than 60 s, a `TRANSFER_FAIL` from a dead owner after a second
   included. In the two cases a `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an
   unknown code quarantines the slot for good, since nothing bounds how late
@@ -711,9 +711,9 @@ reverse).
   taints the Store, and each such failure of a put or a get retires one of the
   worker's two lanes. A put whose end the master refuses 10 minutes after its
   start taints it as well: the master has given its memory away by then
-  (`put_start_release_timeout_sec`). A put refused before Mooncake was called (duplicate keys,
-  a `ReplicateConfig` the binding refuses) posts nothing and fails only its
-  save.
+  (`put_start_release_timeout_sec`). A put refused before Mooncake was called
+  (duplicate keys, a `ReplicateConfig` the binding refuses) posts nothing and
+  fails only its save.
 - The mark is one object, `atomkv/store-tainted`, outside every namespace.
   The master creates it on its own, through Mooncake's put session (no
   transfer, so it gets there while the fabric is stalled), hard-pinned
