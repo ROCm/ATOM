@@ -14,11 +14,67 @@ transfer package of its own.
 
 import sys
 import types
+from contextlib import nullcontext
+from queue import Empty
 
 import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+
+
+@pytest.mark.parametrize("failure", [None, "dead", "rejected"])
+def test_export_only_returns_completed_prefill_keys(failure):
+    with atom_without_aiter() as load:
+        engine = object.__new__(load("atom.rollout.async_engine").AsyncLLMEngine)
+        manager = object.__new__(load("atom.model_engine.engine_core_mgr").CoreManager)
+        remaining = {"first", "second"}
+        healthy = True
+        reads = []
+
+        def get(*, timeout):
+            nonlocal healthy
+            reads.append(timeout)
+            if len(reads) == 1:
+                return [
+                    types.SimpleNamespace(
+                        external_request_id="first", num_completion_tokens=1
+                    )
+                ]
+            if failure == "dead":
+                # The shutdown handler marks the engine unhealthy. It queues no output.
+                healthy = False
+                raise Empty
+            return [
+                types.SimpleNamespace(
+                    external_request_id="second",
+                    num_completion_tokens=0 if failure else 1,
+                )
+            ]
+
+        def postprocess(seqs):
+            remaining.difference_update(seq.external_request_id for seq in seqs)
+
+        manager.reset_dp_router = lambda: None
+        manager.offline_backpressure_batch = nullcontext
+        manager.is_healthy = lambda: healthy
+        manager.outputs_queue = types.SimpleNamespace(get=get)
+        engine.core_mgr = manager
+        engine.add_request = lambda *args, **kwargs: None
+        engine.io_processor = types.SimpleNamespace(
+            has_pending_requests=lambda: bool(remaining), postprocess=postprocess
+        )
+
+        if failure:
+            message = "engine failed" if failure == "dead" else "without a prefill"
+            with pytest.raises(RuntimeError, match=message):
+                engine.generate_hidden_states([[1], [2]], ["first", "second"])
+        else:
+            assert engine.generate_hidden_states([[1], [2]], ["first", "second"]) == [
+                {"data_id": key, "mooncake_key": key} for key in ("first", "second")
+            ]
+        assert reads == [1.0, 1.0]
+
 
 _K3_TAPS = (2, 23, 47, 71, 89)
 

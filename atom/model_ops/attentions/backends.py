@@ -19,6 +19,8 @@ from torch import nn
 from atom.config import DCPConfig, is_muse_spark_hf
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.distributed.ulysses_sp import attn_head_shard_size
+from atom.kv_transfer.disaggregation import kv_config_has_producer
+from atom.model_engine.block_manager import speculative_kv_token_capacity
 from atom.model_engine.page_unit_checkpoint import (
     CheckpointRestoreOp,
     CheckpointStoreOp,
@@ -723,6 +725,27 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         self.block_table_cols = block_table_columns(
             config.max_model_len, self.block_size, self.block_ratio, hf_config
         )
+        # The standalone Kimi MLA drafter addresses its lookahead in this
+        # table. Preserve the fixed strides that other runners compile for.
+        spec = getattr(config, "speculative_config", None)
+        draft = getattr(spec, "draft_model_hf_config", None)
+        draft_archs = getattr(draft, "architectures", None) or ()
+        if (
+            draft_archs
+            and draft_archs[0] == "K3DSparkModel"
+            and spec.use_dspark_with_draft()
+            and not kv_config_has_producer(
+                getattr(config, "kv_transfer_config", {}) or {}
+            )
+        ):
+            max_table_tokens = speculative_kv_token_capacity(
+                config.max_model_len, spec.num_speculative_tokens
+            )
+            # Rounded up in scheduler pages: these are the ids in each row.
+            self.block_table_cols = block_table_width(
+                max_table_tokens, self.block_size, self.block_ratio
+            )
+            self.max_num_blocks_per_seq = self.block_table_cols * self.block_ratio
         # Per-rank attention head count. EagleProposer._propose's mid-step path reads
         # this to gate the `do_attn_metadata_update` branch. Subclasses that
         # need a kernel-minimum-padded count set `self.padded_num_attention_heads`

@@ -219,6 +219,26 @@ def draft_kv_lookahead(
     return k if block_drafter else max(0, k - 1)
 
 
+def speculative_kv_token_capacity(
+    max_model_len: int, num_speculative_tokens: int
+) -> int:
+    """Positions a DSpark row's KV can reach, `max_model_len` and past it.
+
+    Committed tokens stop at `max_model_len`, but under deferred output the row
+    still carries the placeholders appended for drafts not yet verified: `2k + 1`
+    in the steady state (`Scheduler.postprocess`). A block drafter that writes
+    the `k` positions after its anchor then writes
+    `draft_kv_lookahead(k, block_drafter=True)` positions past the row. Muse
+    Spark's DFlash2 block also carries its anchor and reaches one position
+    further (`Scheduler` adds it to `draft_lookahead`); this bound does not
+    cover it.
+    """
+    k = max(0, int(num_speculative_tokens or 0))
+    if not k:
+        return max_model_len
+    return max_model_len + 2 * k + 1 + draft_kv_lookahead(k, block_drafter=True)
+
+
 # Blocks `_hit_walk` hashes per round past the cached prompt chain, doubling
 # from MIN to MAX; bounds the hashing wasted past the first miss.
 _WALK_HASH_ROUND_MIN = 64

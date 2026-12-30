@@ -50,6 +50,7 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
+    check_rope_covers,
     draft_quant_config,
     draft_rope_kwargs,
     linear_out,
@@ -265,22 +266,6 @@ class DSparkGQALayer(DSparkGQADecoderLayer):
         )
 
 
-def check_rope_covers(max_model_len: int, rope_rows: int) -> None:
-    """Refuse a `max_model_len` past the draft's rope cache.
-
-    Both passes clamp their positions to the cache's last row. Only rows past
-    `max_model_len` reach the clamp: verify rows up to `mtp_k` past the
-    request's last token, and block rows up to T past its anchor. The block
-    rewrites those rows before it reads them, or the request has finished.
-    """
-    if max_model_len > rope_rows:
-        raise ValueError(
-            f"max_model_len {max_model_len} exceeds the DSpark GQA draft's rope "
-            f"cache of {rope_rows} positions; lower --max-model-len to at "
-            f"most {rope_rows}"
-        )
-
-
 class DSparkGQADraft(DSparkDraftModel):
     """The paged Qwen3-shaped GQA DSpark draft: ``fc`` + ``hidden_norm`` over
     the taps, ``num_hidden_layers`` of ``decoder_layer_cls``, ``final_norm``,
@@ -413,8 +398,9 @@ class DSparkGQADraft(DSparkDraftModel):
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
         # Verify rows reach `mtp_k` past the request's last token, so past the
-        # rope cache near `max_model_len` (`check_rope_covers`). Out of place:
-        # `positions` is the target's.
+        # rope cache near `max_model_len` (`check_rope_covers`). The block
+        # rewrites those rows before it reads them, or the request has
+        # finished. Out of place: `positions` is the target's.
         super().write_context_kv(
             taps,
             positions.clamp(max=self._rope_max_row),

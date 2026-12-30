@@ -431,7 +431,7 @@ def check_the_default_block_backbone(rope_positions, old_body):
     "hook, old_body",
     [
         pytest.param(
-            lambda: None, _old_k3_mla_and_m3_block_backbone, id="k3_mla_and_m3"
+            lambda: None, _old_k3_mla_and_m3_block_backbone, id="no_rope_hook"
         ),
         pytest.param(
             lambda: _clamp_at_the_rope_row, _old_gqa_block_backbone, id="clamp_hook"

@@ -3,6 +3,7 @@
 
 import logging
 from contextlib import contextmanager
+from queue import Empty
 
 from atom.model_engine.capabilities import (
     WEIGHT_RELEASE_FEATURE,
@@ -333,13 +334,23 @@ class AsyncLLMEngine(LLMEngine):
         with self.core_mgr.offline_backpressure_batch():
             self.add_request(prompts, sampling_params, request_ids=data_ids)
 
-        outputs = {}
-        while not self.is_finished() and (
-            self.core_mgr.is_alive() or self.core_mgr.is_rest()
-        ):
-            seqs = self.step()
-            outs = self.io_processor.postprocess(seqs)
-            outputs.update(outs)
+        pending = set(data_ids)
+        while not self.is_finished():
+            if not self.core_mgr.is_healthy():
+                raise RuntimeError("The ATOM engine failed during hidden-state export")
+            try:
+                seqs = self.core_mgr.get_output(timeout=1.0)
+            except Empty:
+                # Rank failures can mark the manager unhealthy without queuing output.
+                continue
+            self.io_processor.postprocess(seqs)
+            for seq in seqs:
+                if seq.num_completion_tokens == 1:
+                    pending.discard(seq.external_request_id)
+        if pending:
+            raise RuntimeError(
+                f"Hidden-state export completed without a prefill for {len(pending)} requests"
+            )
 
         results = []
         for data_id in data_ids:
