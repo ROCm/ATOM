@@ -14,6 +14,7 @@ release it gets instead.
 The real schedulers and connectors, on the AITER stand-ins.
 """
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -213,3 +214,60 @@ def test_a_release_waits_for_its_save_off_the_listener(monkeypatch, saved):
             conn.cache_saved_prefills({7: {"block_ids": [0], "slot_index": -1}})
     assert conn.done_sending == ({7} if saved else set())
     assert not conn._completed_prefills
+
+
+SAVED = {7: {"block_ids": [0], "slot_index": -1}}
+
+
+@pytest.mark.parametrize("retired", ["before", "while-it-waits"])
+def test_a_release_of_a_retired_source_reports_nothing_and_does_not_wait(retired):
+    """No write runs on a rank that no decode rank asks for KV, so an abort retires
+    its source at once. The decode releases it all the same."""
+    conn, reports = worker(producer=True, tp=(1, 2)), []
+    conn._mark_done_sending = reports.append
+
+    def saved_then_aborted():
+        conn.cache_saved_prefills(SAVED)
+        conn._abort_unpulled_sends([7])
+
+    with ThreadPoolExecutor(1) as conn._send_executor:
+        if retired == "before":
+            saved_then_aborted()
+        conn._on_release(7, 1)
+        if retired == "while-it-waits":
+            saved_then_aborted()
+        conn._send_executor.submit(int).result(timeout=10)
+    assert reports == [7]
+
+
+class AbortsOnRelease:
+    """A lock that lets the abort of source 7 in as soon as its next holder is done."""
+
+    def __init__(self, conn):
+        self.conn, self.lock, self.armed = conn, threading.Lock(), False
+        self.acquire = self.lock.acquire
+
+    def release(self):
+        self.lock.release()
+        if self.armed:
+            self.armed = False
+            self.conn._abort_unpulled_sends([7])
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def test_an_abort_during_a_release_does_not_report_the_source_again():
+    conn, reports = worker(producer=True, tp=(1, 2)), []
+    conn._mark_done_sending = reports.append
+    lock = conn._completed_prefills_lock = AbortsOnRelease(conn)
+    conn._completed_prefills_cv = threading.Condition(lock)
+    conn.cache_saved_prefills(SAVED)
+    conn._kv_cache_ready_events[7] = object()
+    lock.armed = True
+    conn._release_unserved(7)
+    assert not lock.armed and reports == [7]
+    assert not conn._completed_prefills and not conn._kv_cache_ready_events

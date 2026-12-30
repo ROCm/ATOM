@@ -2478,10 +2478,16 @@ class MooncakeConnector(KVConnectorBase):
     def _drop_completed_prefill(self, transfer_id: TransferId) -> None:
         """Forget a done TP-TP transfer's saved prefill, clock and ready event."""
         with self._completed_prefills_lock:
-            self._completed_prefills.pop(transfer_id, None)
-            self._unpulled.idle_since.pop(transfer_id, None)
-            self._unpulled.abort_requested.discard(transfer_id)
+            self._forget_completed_prefill(transfer_id)
         self._drop_ready_event(transfer_id)
+
+    def _forget_completed_prefill(self, transfer_id: TransferId) -> bool:
+        """Forget a TP-TP transfer's saved prefill and clock; caller holds
+        ``_completed_prefills_lock``. Whether the source was still here: saved,
+        and neither done nor retired."""
+        self._completed_prefills.pop(transfer_id, None)
+        self._unpulled.abort_requested.discard(transfer_id)
+        return self._unpulled.idle_since.pop(transfer_id, None) is not None
 
     def _drop_ready_event(self, req_id: ReqId) -> None:
         """Forget ``req_id``'s KV-ready event."""
@@ -2680,14 +2686,19 @@ class MooncakeConnector(KVConnectorBase):
                 state.active[transfer_id] = state.active.get(transfer_id, 0) + 1
                 return True
         with self._completed_prefills_lock:
-            retired_at = state.retired.get(transfer_id)
-            if (
-                retired_at is not None
-                and time.monotonic() - retired_at < RETIRED_SEND_REFUSE_S
-            ):
+            if self._refuses_retired(transfer_id):
                 return False
             state.active[transfer_id] = state.active.get(transfer_id, 0) + 1
             return True
+
+    def _refuses_retired(self, transfer_id: TransferId) -> bool:
+        """TP-TP: whether the source was retired less than ``RETIRED_SEND_REFUSE_S``
+        ago and not saved again since; caller holds ``_completed_prefills_lock``."""
+        retired_at = self._unpulled.retired.get(transfer_id)
+        return (
+            retired_at is not None
+            and time.monotonic() - retired_at < RETIRED_SEND_REFUSE_S
+        )
 
     def _end_send(self, transfer_id: TransferId) -> None:
         """A write of ``transfer_id`` exited; its source's idle clock restarts."""
@@ -2716,10 +2727,11 @@ class MooncakeConnector(KVConnectorBase):
         a stage that has not answered again every ``PP_RETIRE_ASK_INTERVAL_S``.
 
         A non-chunked TP-TP source is otherwise released only by a successful
-        write. A decode that never sends its write request (its request ended
-        before the pull, or the router never reached it) or whose write failed
-        (decode went away mid-pull) would keep the scheduler's send claim, so
-        the blocks and state slot, for ever. A later write request never reads
+        write, or by a decode's release on a rank that no decode rank asks for KV
+        (`_release_unserved`). A decode that never sends its write request (its
+        request ended before the pull, or the router never reached it) or whose
+        write failed (decode went away mid-pull) would keep the scheduler's send
+        claim, so the blocks and state slot, for ever. A later write request never reads
         the source: it is refused for ``RETIRED_SEND_REFUSE_S``, and after that
         finds no saved prefill and fails, unless a new save took the id. At PP
         no stage holds the source any more, so each refuses it.
@@ -3235,13 +3247,21 @@ class MooncakeConnector(KVConnectorBase):
 
     def _release_unserved(self, transfer_id: TransferId) -> None:
         """Without PP: no decode rank asks this rank for KV (`_releases`), so its
-        part of the source is done with now, as another rank's is with its last
-        write. A source that is gone already has nothing left to report."""
-        if self._wait_for_prefill_data(transfer_id) is None:
-            return
+        part of the source ends here, as another rank's does with its last write.
+        The decode can be done before this rank's save comes, but a retired source
+        has none to come. Looked up and ended in one critical section, as in
+        `_expire_unpulled_sends`: only one of the two reports the source."""
+        with self._completed_prefills_cv:
+            self._completed_prefills_cv.wait_for(
+                lambda: transfer_id in self._unpulled.idle_since
+                or self._refuses_retired(transfer_id),
+                timeout=PREFILL_LOOKUP_TIMEOUT,
+            )
+            if not self._forget_completed_prefill(transfer_id):
+                return
+        self._drop_ready_event(transfer_id)
         with self._completion_lock:
             self._mark_done_sending(transfer_id)
-        self._drop_completed_prefill(transfer_id)
 
     def _record_write_fence(self) -> torch.cuda.Event | None:
         """One request's fence: an event on the runner thread's current
