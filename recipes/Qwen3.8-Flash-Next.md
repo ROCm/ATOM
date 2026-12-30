@@ -97,6 +97,21 @@ and draft share the embedding and output head.
   it can fail MoE warmup on gfx950 due to an MoE dispatch limitation.
 - Video inference and long-context accuracy have not been validated.
 
+## Testing weight cache checkpoint changes
+
+On gfx950 and gfx942, where the PLE table is page-locked on the host by
+default (`ATOM_ENGRAM_UVA`), it can exceed the
+[host tensor limit](../docs/weight_cache.md#what-goes-through-the-daemon).
+For the [checkpoint change test](../docs/weight_cache_rules.md#check-a-change-of-checkpoint)
+with mono disabled, set `ATOM_ENGRAM_UVA=0` on both fresh and cached
+launches to keep the table in HBM. If it does not fit, run only the
+[hook test](../docs/weight_cache_rules.md#test-the-hook).
+
+`ATOM_ENGRAM_UVA` is outside the [cache key](../docs/weight_cache.md#cache-key).
+If you tried the host layout first, stop the test servers and run
+`python -m atom.model_loader.weight_cache shutdown` in the isolated test
+environment before restarting with the new setting.
+
 ## GSM8K evaluation
 
 Install the evaluation client:

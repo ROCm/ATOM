@@ -34,6 +34,7 @@ from atom.entrypoints.openai.frontend_workers import worker_seq_ids
 from atom.entrypoints.openai.protocol import (
     CompletionRequest,
     ServerAborted,
+    pack_token_ids,
     resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import _REASONING_OPEN_MARKERS
@@ -173,7 +174,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 }
             # An empty repeated field is an absent one.
             prompt = resolve_prompt_token_ids(
-                list(request.prompt_token_ids) or None, kv_transfer_params
+                pack_token_ids(list(request.prompt_token_ids)) or None,
+                kv_transfer_params,
             )
             if prompt is None:
                 raise ValueError("prompt_token_ids is required")
