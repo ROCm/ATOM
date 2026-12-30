@@ -87,6 +87,7 @@ def _published() -> tuple[dict[str, bytes], str]:
         # What `Config` resolves; `BlockManager` reads them at construction.
         offload_min_load_tokens=8192,
         state_rebuild=None,
+        late_anchor_tokens=0,
         state_transfer_slots=0,
         kv_events_config=SimpleNamespace(enable=True),
     )

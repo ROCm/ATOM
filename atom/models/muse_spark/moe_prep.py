@@ -27,9 +27,11 @@ row load, the norm and the sort tables are recomputed identically by both, and e
 written by the workgroup owning its slot, which halves the store phase at the widths where the grid
 does not yet fill the CUs.  Longer batches keep the one-workgroup build.
 
-Two row ranges, two build variants: rows <= 128 write the 32-row sort block the token 64..1024 tuned rows expect; rows 129..256 write the
-64-row sort block of the token-2048 tuned row, which the previous 128-row path fell back to for those steps. Both variants
-have the same output contract; the row count picks the variant at run time.
+Three row ranges, three build variants sharing the output contract: rows <= 128 write the 32-row
+sort block the token 64..1024 tuned rows expect; rows 129..256 write the 64-row sort block of
+the token-2048 tuned row; rows 257..512 write the same 64-row sort block with the smaller build's
+capacity extended to the token-4096 tuned row (aiter's fused_moe_2stages looks up the next power
+of two of the 8 * rows slot count). The row count picks the variant at run time.
 
 Batches of at most FUSED_ROWS (the verify batch-1 step) can also fold the route into this launch: every workgroup recomputes the
 (tiny) split-K route of all rows from the same partials and publishes ids/weights, so the separate route launch disappears. Longer
@@ -42,6 +44,7 @@ import torch
 
 from atom.models.muse_spark.g1_route_kernel import (
     _SORT4,
+    MERGED_COLS,
     _dpp_reduce_max,
     _readlane_f32,
     _scalar_sigmoid,
@@ -92,12 +95,17 @@ TOPK = 8
 DECODE_ROWS = (
     128  # rows served by the 32-row sort-block variant (tuned tokens 64..1024)
 )
-MAX_ROWS = 256  # rows served by the 64-row sort-block variant (tuned token 2048)
+LARGE_ROWS = 256  # rows served by the 64-row sort-block variant (tuned token 2048)
+# Highest decode row count served by the 64-row sort-block variant (tuned token 4096);
+# this is the sort-block coverage limit, independent of the attention FP8 window FP8_ROWS_MAX.
+MAX_ROWS = 512
 BM_SMALL = 32
 BM_LARGE = 64
 ROUTE_KS = 8  # router GEMM split-K partials served by the route-in-prep variant
 FUSED_ROWS = 8  # rows of the route-in-prep variant (8 waves x 1 round): the verify batch 1 step; longer batches keep the two-launch path
-SPLIT_MAX_ROWS = 128  # rows served by the two-workgroups-a-row variant: it halves the slot-store phase at every decode width up to 128 rows (bit-identical); rows 129..256 keep the one-workgroup build
+SPLIT_MAX_ROWS = 128  # rows served by the two-workgroups-a-row variant: it halves the slot-store phase at every decode width up to 128 rows (bit-identical); rows 129..512 keep the one-workgroup build
+MERGED_MIN_ROWS = DECODE_ROWS + 1
+MERGED_MAX_ROWS = 384  # rows served by the merged [pre | router hi | router lo] FP32 GEMM path (B <= 48); longer batches keep the separate path
 _NEG_INF = float("-inf")
 
 
@@ -131,24 +139,35 @@ def build_prep(
     bm: int = BM_SMALL,
     route_ks: int = 0,
     split: int = 1,
+    in_fp32: bool = False,
 ):
     _ensure_flydsl()
     threads = hidden // 8
     waves = threads // 64
     assert threads == 512 and waves == 8
-    assert (max_rows, bm) in ((DECODE_ROWS, BM_SMALL), (MAX_ROWS, BM_LARGE))
+    assert (max_rows, bm) in (
+        (DECODE_ROWS, BM_SMALL),
+        (LARGE_ROWS, BM_LARGE),
+        (MAX_ROWS, BM_LARGE),
+    )
     assert route_ks in (0, ROUTE_KS)
     assert not route_ks or (max_rows, bm) == (
         DECODE_ROWS,
         BM_SMALL,
     )  # the fused variant serves <= FUSED_ROWS rows
     assert split in (1, 2) and (split == 1 or route_ks == 0)
+    assert not (in_fp32 and route_ks)
+    if in_fp32:
+        assert hidden + 2 * ROUTE_EXPERTS == MERGED_COLS
     fused = route_ks > 0
     slots_max = max_rows * TOPK
     nch = slots_max // 64  # 64-slot chunks; one chunk = 8 token rows
     nslot_iters = slots_max // threads  # slots each thread block visits, one per thread
     bm_shift = bm.bit_length() - 1
     brow = hidden * 2
+    # in_fp32: strided [M, 4608] FP32 merged GEMM output; the norm reads columns 0..4095.
+    in_row = (hidden + 2 * ROUTE_EXPERTS) * 4 if in_fp32 else brow  # row stride bytes
+    in_len = hidden * 4 if in_fp32 else brow  # bytes of the row this kernel reads
     qrow = hidden // 2
     kblocks = hidden // 32  # 128 scale columns
     OFF_RK = 0  # [slots_max] i32: rank of a slot inside its chunk
@@ -173,10 +192,15 @@ def build_prep(
         kname = (
             f"muse_k2_prep_h{hidden}"
             + ("_route" if fused else "")
+            + ("_f32" if in_fp32 else "")
             + ("_s2" if split == 2 else "")
         )
     else:
-        kname = f"muse_k2_prep_h{hidden}_r{max_rows}" + ("_s2" if split == 2 else "")
+        kname = (
+            f"muse_k2_prep_h{hidden}_r{max_rows}"
+            + ("_f32" if in_fp32 else "")
+            + ("_s2" if split == 2 else "")
+        )
 
     @flyc.kernel(name=kname, known_block_size=[threads, 1, 1])
     def kernel(
@@ -216,14 +240,25 @@ def build_prep(
         ids_rs = rsrc(ids_addr, slots * fx.Int32(4))
 
         # issue the token row loads first
-        x_rs = rsrc(h_addr + fx.Int64(t) * fx.Int64(brow), brow)
+        x_rs = rsrc(h_addr + fx.Int64(t) * fx.Int64(in_row), in_len)
         w_rs = rsrc(w_addr, brow)
         byte = tid * fx.Int32(16)
-        xv = (
-            fx.Vector(bld(x_rs, byte, 0, T.vec(4, T.i32)))
-            .bitcast(fx.BFloat16)
-            .to(fx.Float32)
-        )
+        if const_expr(in_fp32):
+            # 8 consecutive fp32 values: two 16-byte loads (strided row of the merged
+            # [pre | router hi | router lo] FP32 GEMM output, columns 0..4095)
+            xbyte = tid * fx.Int32(32)
+            xa = fx.Vector(bld(x_rs, xbyte, 0, T.vec(4, T.f32)))
+            xb = fx.Vector(bld(x_rs, xbyte + fx.Int32(16), 0, T.vec(4, T.f32)))
+            xv = fx.Vector.from_elements(
+                [xa[0], xa[1], xa[2], xa[3], xb[0], xb[1], xb[2], xb[3]],
+                fx.Float32,
+            )
+        else:
+            xv = (
+                fx.Vector(bld(x_rs, byte, 0, T.vec(4, T.i32)))
+                .bitcast(fx.BFloat16)
+                .to(fx.Float32)
+            )
         wv = (
             fx.Vector(bld(w_rs, byte, 0, T.vec(4, T.i32)))
             .bitcast(fx.BFloat16)
@@ -582,30 +617,33 @@ def _prep_alloc(M, hidden, dev, bm):
     return a1, a1s, sid, sw, seid, nv, y
 
 
-def moe_prep(h, norm_w, eps, ids, lo, hidden=4096, split=None):
-    """h [M, 4096] bf16 (pre_expert output), norm_w [4096] bf16, ids [M, 8] int32 (global expert ids), lo = first local expert id.
-    Returns (a1 [S, 2048] fp4x2, a1_scale [rows, 128] e8m0, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf [S, 4096] bf16).
-    """
+def _moe_prep_impl(h, norm_w, eps, ids, lo, hidden, split):
     M = h.shape[0]
-    assert (
-        1 <= M <= MAX_ROWS
-        and h.dtype == torch.bfloat16
-        and norm_w.dtype == torch.bfloat16
-    )
+    in_fp32 = h.dtype == torch.float32
+    assert 1 <= M <= MAX_ROWS and norm_w.dtype == torch.bfloat16
+    assert h.dtype == (torch.float32 if in_fp32 else torch.bfloat16)
     assert (
         h.is_contiguous()
         and ids.is_contiguous()
         and ids.dtype == torch.int32
         and ids.shape == (M, TOPK)
     )
-    max_rows = DECODE_ROWS if M <= DECODE_ROWS else MAX_ROWS
+    if in_fp32:
+        assert norm_w.is_contiguous()
+        assert tuple(h.shape) == (M, MERGED_COLS)
+        assert hidden + 2 * ROUTE_EXPERTS == MERGED_COLS
+    max_rows = (
+        DECODE_ROWS
+        if M <= DECODE_ROWS
+        else (LARGE_ROWS if M <= LARGE_ROWS else MAX_ROWS)
+    )
     bm = sort_block(M)
     if split is None:
         split = prep_split(M)
     assert split == 1 or (M <= SPLIT_MAX_ROWS and max_rows == DECODE_ROWS)
     a1, a1s, sid, sw, seid, nv, y = _prep_alloc(M, hidden, h.device, bm)
     run, fx = _ensure_flydsl()
-    fn = build_prep(hidden, max_rows, bm, 0, split)
+    fn = build_prep(hidden, max_rows, bm, 0, split, in_fp32)
     run(
         fn,
         h.data_ptr(),
@@ -635,6 +673,22 @@ def moe_prep(h, norm_w, eps, ids, lo, hidden=4096, split=None):
         nv,
         y,
     )
+
+
+def moe_prep(h, norm_w, eps, ids, lo, hidden=4096, split=None):
+    """h [M, 4096] bf16 (pre_expert output), norm_w [4096] bf16, ids [M, 8] int32 (global expert ids), lo = first local expert id.
+    Returns (a1 [S, 2048] fp4x2, a1_scale [rows, 128] e8m0, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, moe_buf [S, 4096] bf16).
+    """
+    return _moe_prep_impl(h, norm_w, eps, ids, lo, hidden, split)
+
+
+def moe_prep_fp32(merged, norm_w, eps, ids, lo, hidden=4096, split=None):
+    """The same prep over ``merged [M, 4608]`` fp32, the single merged GEMM output
+    ``[pre_expert_proj | router hi | router lo]``: norm/quant reads columns 0..4095
+    directly as fp32 (higher precision than the bf16 pre_expert_proj output, no
+    bf16->fp32 conversion), the route came from columns 4096..4607 (``g1_router.route_merged``).
+    Returns the same seven tensors as ``moe_prep``."""
+    return _moe_prep_impl(merged, norm_w, eps, ids, lo, hidden, split)
 
 
 def moe_prep_route(h, norm_w, eps, p, bias, lo, hidden=4096):
@@ -699,13 +753,14 @@ def moe_prep_route(h, norm_w, eps, p, bias, lo, hidden=4096):
 
 
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------
-# The experts call of a MuseSparkMoE layer as one custom op: decode rows (<= 256) take the fused prep kernel + aiter's fused_moe_2stages (stage 1 / stage 2 untouched),
-# everything else (prefill, more than 256 rows) takes the original path inside the op, decided at run time (the row count is symbolic while compiling).
+# The experts call of a MuseSparkMoE layer as one custom op: decode rows (<= 512) take the fused prep kernel + aiter's fused_moe_2stages (stage 1 / stage 2 untouched),
+# everything else (prefill, more than 512 rows) takes the original path inside the op, decided at run time (the row count is symbolic while compiling).
 # ------------------------------------------------------------------------------------------------------------------------------------------------------------
 import csv
 import logging
 import os
 
+from aiter.jit.core import AITER_CONFIGS, AITER_ROOT_DIR
 from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.utils.custom_register import direct_register_custom_op
@@ -715,60 +770,21 @@ _STATE: dict = {}
 _CSV = "muse_spark_fp4_ep4_tuned_fmoe.csv"
 
 
-def _aiter_configs():
-    """The process-level aiter config object, or None on an aiter without it."""
-    try:
-        from aiter.jit.core import AITER_CONFIGS
-
-        return AITER_CONFIGS
-    except Exception:  # noqa: BLE001 - pure CPU tests stub aiter out
-        return None
-
-
-def _config_str(configs, attr: str) -> str | None:
-    """Read a string model-scope config attribute (property or plain attr)."""
-    try:
-        value = getattr(configs, attr, None)
-        if callable(value):
-            value = value()
-    except Exception:  # noqa: BLE001 - a broken lookup falls back to legacy
-        return None
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
-
-
 def _tuned_csv_paths() -> list[str]:
-    """Paths of the tuned FMoE table in aiter's model-scoped resolution order.
-
-    The explicit ``AITER_CONFIG_FMOE`` environment override wins when set.
-    Otherwise, with a model scope active (``AITER_CONFIGS.model_key``), the
-    overlay-merged effective table comes from
-    ``AITER_CONFIGS.AITER_CONFIG_FMOE_FILE``.  Without a scope, or without an
-    aiter stack, the legacy shared file path is used unchanged.
-    """
+    """Paths of the tuned FMoE table: the explicit ``AITER_CONFIG_FMOE`` environment
+    override wins; with a model scope active (``AITER_CONFIGS.model_key``) the
+    overlay-merged ``AITER_CONFIGS.AITER_CONFIG_FMOE_FILE``; else the shared
+    ``model_configs`` directory."""
     env_paths = [
         p for p in (os.getenv("AITER_CONFIG_FMOE") or "").strip().split(os.pathsep) if p
     ]
     if env_paths:
         return env_paths
-    aiter_configs = _aiter_configs()
-    if aiter_configs is not None and _config_str(aiter_configs, "model_key"):
-        scoped = _config_str(aiter_configs, "AITER_CONFIG_FMOE_FILE")
+    if AITER_CONFIGS.model_key:
+        scoped = AITER_CONFIGS.AITER_CONFIG_FMOE_FILE
         if scoped:
             return [scoped]
-    import aiter
-
-    configs_dir = os.path.join(
-        os.path.dirname(aiter.__file__), "configs", "model_configs"
-    )
-    try:
-        from aiter.jit.core import AITER_ROOT_DIR
-
-        configs_dir = os.path.join(AITER_ROOT_DIR, "aiter", "configs", "model_configs")
-    except Exception:
-        logger.debug("AITER_ROOT_DIR unavailable; using package path", exc_info=True)
-    return [os.path.join(configs_dir, _CSV)]
+    return [os.path.join(AITER_ROOT_DIR, "aiter", "configs", "model_configs", _CSV)]
 
 
 def _tuned_rows() -> dict:
@@ -840,9 +856,12 @@ def _decode_rows_ok() -> bool:
     return _rows_ok(_tuned_rows(), {"64", "128", "256", "512", "1024"}, "32")
 
 
-def _large_rows_ok() -> bool:
-    """The tuned csv must give the 129..256-row shape (token 2048) the 64-row sort block the large variant writes."""
-    return _rows_ok(_tuned_rows(), {"2048"}, "64")
+def _served_max_rows() -> int:
+    """Highest decode row count the tuned csv supports (128 / 256 / 512)."""
+    rows = _tuned_rows()
+    if not _rows_ok(rows, {"2048"}, "64"):
+        return DECODE_ROWS
+    return MAX_ROWS if _rows_ok(rows, {"4096"}, "64") else LARGE_ROWS
 
 
 def _why_not(ex) -> str | None:
@@ -886,8 +905,9 @@ def _why_not(ex) -> str | None:
             f"dtype {mask.dtype})"
         )
     _STATE[ex.layer_name] = int(nz[0])
-    # The 129..256-row variant needs the token-2048 tuned row; without it the op keeps serving 128 rows and below.
-    _STATE["max_rows"] = MAX_ROWS if _large_rows_ok() else DECODE_ROWS
+    # Each wider row range needs its tuned token row: token 2048 for 129..256 and
+    # token 4096 for 257..512; without the rows the op keeps the smaller window.
+    _STATE["max_rows"] = _served_max_rows()
     return None
 
 
@@ -918,18 +938,21 @@ def warm_up(device: torch.device) -> None:
     _warm.add(device.index)
     with torch.cuda.device(device):
         w = torch.ones(4096, dtype=torch.bfloat16, device=device)
-        h = torch.zeros((1, 4096), dtype=torch.bfloat16, device=device)
-        ids0 = torch.zeros((1, TOPK), dtype=torch.int32, device=device)
-        moe_prep(h, w, 1e-6, ids0, 0)
-        # the > SPLIT_MAX_ROWS variant (one workgroup a row) is a different build
-        moe_prep(h, w, 1e-6, ids0, 0, split=1)
-        if _STATE.get("max_rows", DECODE_ROWS) > DECODE_ROWS:
-            # Build the 129..256-row variant before any graph capture (the first launch JIT-compiles).
-            h = torch.zeros(
-                (DECODE_ROWS + 1, 4096), dtype=torch.bfloat16, device=device
-            )
-            ids = torch.zeros((DECODE_ROWS + 1, TOPK), dtype=torch.int32, device=device)
-            moe_prep(h, w, 1e-6, ids, 0)
+
+        def warm_prep(fn, cols, dtype):
+            max_rows = _STATE.get("max_rows", DECODE_ROWS)
+            # Build every servable row variant before any graph capture (the first launch JIT-compiles).
+            for rows in (1, DECODE_ROWS + 1, LARGE_ROWS + 1):
+                if rows > 1 and max_rows < rows:
+                    continue
+                h = torch.zeros((rows, cols), dtype=dtype, device=device)
+                ids = torch.zeros((rows, TOPK), dtype=torch.int32, device=device)
+                fn(h, w, 1e-6, ids, 0)
+                if rows == 1:
+                    # the > SPLIT_MAX_ROWS variant (one workgroup a row) is a different build
+                    fn(h, w, 1e-6, ids, 0, split=1)
+
+        warm_prep(moe_prep, 4096, torch.bfloat16)
         # The route-in-prep variant (the route folded into this launch); a build failure keeps the two-launch path.
         try:
             h1 = torch.zeros((1, 4096), dtype=torch.bfloat16, device=device)
@@ -947,7 +970,37 @@ def warm_up(device: torch.device) -> None:
                 e,
                 exc_info=True,
             )
+        # The merged [pre_expert_proj | router hi | router lo] FP32 GEMM variant:
+        # strided route kernel + FP32-input prep kernel. A build failure keeps the
+        # original two-GEMM route + prep path.
+        try:
+            from atom.models.muse_spark import g1_router
+
+            b = torch.zeros(ROUTE_EXPERTS, dtype=torch.float32, device=device)
+            # the merged path starts at MERGED_MIN_ROWS (wpb=4 route build)
+            m_min = torch.zeros(
+                (MERGED_MIN_ROWS, MERGED_COLS), dtype=torch.float32, device=device
+            )
+            g1_router.route_merged(m_min, b)
+            warm_prep(moe_prep_fp32, MERGED_COLS, torch.float32)
+            _STATE["merged_ok"] = True
+        except Exception as e:
+            _STATE["merged_ok"] = False
+            logger.warning(
+                "[moe-prep] merged FP32 route+prep variant unavailable (%s: %s)",
+                type(e).__name__,
+                e,
+                exc_info=True,
+            )
         torch.cuda.synchronize()
+
+
+def merged_max_rows() -> int:
+    """Highest row count the merged FP32 route+prep path serves on this process
+    (0 when the merged kernel build is unavailable)."""
+    if not _STATE.get("merged_ok", False):
+        return 0
+    return min(MERGED_MAX_ROWS, _STATE.get("max_rows", DECODE_ROWS))
 
 
 _ones: dict = {}
@@ -1111,4 +1164,88 @@ moe_experts = direct_register_custom_op(
 )
 moe_experts_route = direct_register_custom_op(
     "muse_moe_experts_route", _experts_route_impl, [], _experts_route_fake
+)
+
+
+def router_preproj_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """Single hipBLASLt FP32 GEMM ``x [rows, 8192] @ weight.T`` -> ``[rows, 4608]`` over
+    the merged ``[pre_expert_proj | router hi | router lo]`` weight (deterministic output;
+    no split-K atomics, the route kernel reads the hi and lo columns directly)."""
+    return torch.mm(x, weight.t(), out_dtype=torch.float32)
+
+
+def _experts_route_merged_impl(
+    x: torch.Tensor,
+    merged_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+    router_w2: torch.Tensor,
+    w32: torch.Tensor,
+    bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Row-count dispatch inside one opaque op (the model forward must stay static for
+    the compiled / captured decode graphs): rows in MERGED_MIN_ROWS..merged_max_rows() run
+    the single ``[4608, 8192]`` FP32 GEMM, the strided FP32 route kernel over the router
+    columns and the FP32-input prep kernel; every other row count (rows below
+    MERGED_MIN_ROWS, decode rows above merged_max_rows() and prefill) keeps the original
+    path over the layer's ``pre_expert_proj.weight`` and ``gate.g1_w2`` views."""
+    from atom.models.muse_spark import g1_router
+
+    rows = x.shape[0]
+    if (
+        MERGED_MIN_ROWS <= rows <= merged_max_rows()
+        and layer_name in _STATE
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and tuple(x.shape) == (rows, g1_router.HIDDEN)
+    ):
+        from atom.config import get_current_atom_config
+
+        ex = get_current_atom_config().compilation_config.static_forward_context[
+            layer_name
+        ]
+        merged = router_preproj_gemm(x, merged_weight)
+        weights, ids = g1_router.route_merged(merged, bias)
+        a1, a1s, sid, sw, seid, nv, y = moe_prep_fp32(
+            merged, norm_w, eps, ids, _STATE[layer_name]
+        )
+        return (
+            _experts_from_prep(
+                ex, a1, a1s, sid, sw, seid, nv, y, ids, sort_block(rows)
+            ),
+            weights,
+            ids,
+        )
+    from aiter.tuned_gemm import tgemm
+
+    h = tgemm.mm(x, pre_weight, None, otype=torch.bfloat16)
+    return _experts_route_impl(x, h, router_w2, w32, bias, norm_w, eps, layer_name)
+
+
+def _experts_route_merged_fake(
+    x: torch.Tensor,
+    merged_weight: torch.Tensor,
+    pre_weight: torch.Tensor,
+    router_w2: torch.Tensor,
+    w32: torch.Tensor,
+    bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    eps: float,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = x.shape[0]
+    return (
+        x.new_empty((rows * TOPK, 4096), dtype=torch.bfloat16),
+        torch.empty((rows, TOPK), dtype=torch.float32, device=x.device),
+        torch.empty((rows, TOPK), dtype=torch.int32, device=x.device),
+    )
+
+
+moe_experts_route_merged = direct_register_custom_op(
+    "muse_moe_experts_route_merged",
+    _experts_route_merged_impl,
+    [],
+    _experts_route_merged_fake,
 )

@@ -55,7 +55,7 @@ class _FakeAiterConfigs:
 def test_tuned_csv_paths_env_override_wins_over_active_scope(prep, monkeypatch):
     """The explicit AITER_CONFIG_FMOE env list keeps precedence."""
     configs = _FakeAiterConfigs(model_key="muse_spark_open")
-    monkeypatch.setattr(prep, "_aiter_configs", lambda: configs)
+    monkeypatch.setattr(prep, "AITER_CONFIGS", configs)
     monkeypatch.setenv("AITER_CONFIG_FMOE", "a.csv:b.csv")
     assert prep._tuned_csv_paths() == ["a.csv", "b.csv"]
     assert configs.file_reads == 0
@@ -66,7 +66,7 @@ def test_tuned_csv_paths_active_model_key_uses_scoped_fmoe_file(prep, monkeypatc
     configs = _FakeAiterConfigs(
         model_key="muse_spark_open", fmoe_file="scoped/tuned_fmoe.csv"
     )
-    monkeypatch.setattr(prep, "_aiter_configs", lambda: configs)
+    monkeypatch.setattr(prep, "AITER_CONFIGS", configs)
     monkeypatch.delenv("AITER_CONFIG_FMOE", raising=False)
     assert prep._tuned_csv_paths() == ["scoped/tuned_fmoe.csv"]
     assert configs.file_reads == 1
@@ -74,7 +74,7 @@ def test_tuned_csv_paths_active_model_key_uses_scoped_fmoe_file(prep, monkeypatc
 
 def test_tuned_csv_paths_legacy_flat_without_scope_or_env(prep, monkeypatch):
     configs = _FakeAiterConfigs(model_key=None)
-    monkeypatch.setattr(prep, "_aiter_configs", lambda: configs)
+    monkeypatch.setattr(prep, "AITER_CONFIGS", configs)
     monkeypatch.delenv("AITER_CONFIG_FMOE", raising=False)
     paths = prep._tuned_csv_paths()
     assert len(paths) == 1
@@ -82,21 +82,12 @@ def test_tuned_csv_paths_legacy_flat_without_scope_or_env(prep, monkeypatch):
     assert configs.file_reads == 0
 
 
-def test_tuned_csv_paths_legacy_flat_without_aiter(prep, monkeypatch):
-    monkeypatch.setattr(prep, "_aiter_configs", lambda: None)
-    monkeypatch.delenv("AITER_CONFIG_FMOE", raising=False)
-    paths = prep._tuned_csv_paths()
-    assert len(paths) == 1
-    assert paths[0].endswith("/configs/model_configs/muse_spark_fp4_ep4_tuned_fmoe.csv")
-
-
-def test_tuned_csv_paths_scoped_lookup_error_falls_back_to_legacy(prep, monkeypatch):
+def test_tuned_csv_paths_scoped_lookup_error_raises(prep, monkeypatch):
     configs = _FakeAiterConfigs(model_key="muse_spark_open", boom=True)
-    monkeypatch.setattr(prep, "_aiter_configs", lambda: configs)
+    monkeypatch.setattr(prep, "AITER_CONFIGS", configs)
     monkeypatch.delenv("AITER_CONFIG_FMOE", raising=False)
-    paths = prep._tuned_csv_paths()
-    assert len(paths) == 1
-    assert paths[0].endswith("/configs/model_configs/muse_spark_fp4_ep4_tuned_fmoe.csv")
+    with pytest.raises(RuntimeError, match="scoped lookup failed"):
+        prep._tuned_csv_paths()
     assert configs.file_reads == 1
 
 
@@ -284,18 +275,14 @@ def test_rows_ok_rejects_bad_layout_or_block_m(prep, fake_layout_parser):
     assert not prep._rows_ok(bad_k1, {"128"}, "32")
 
 
-def test_decode_and_large_rows_enable_with_layout(
-    prep, fake_layout_parser, monkeypatch
-):
+def test_decode_rows_enable_with_layout(prep, fake_layout_parser, monkeypatch):
     monkeypatch.setattr(prep, "_tuned_rows", lambda: dict(_LAYOUT_DECODE_ROWS))
     assert prep._decode_rows_ok()
-    assert prep._large_rows_ok()
     bad = dict(_LAYOUT_DECODE_ROWS)
-    bad["2048"] = _row(
-        bad["2048"]["kernelName1"],
+    bad["64"] = _row(
+        bad["64"]["kernelName1"],
         "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x128_atomic_nt_sbm64",
-        "32",
+        "64",
     )
     monkeypatch.setattr(prep, "_tuned_rows", lambda: bad)
-    assert prep._decode_rows_ok()
-    assert not prep._large_rows_ok()
+    assert not prep._decode_rows_ok()

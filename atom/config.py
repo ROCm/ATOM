@@ -2635,13 +2635,23 @@ def _dwdp_gfx() -> str:
 
 
 def is_muse_spark_hf(hf_config) -> bool:
-    """Whether ``hf_config`` describes a Muse Spark model."""
-    return getattr(hf_config, "model_type", "") in (
-        "muse_spark",
-        "muse_spark_text",
-    ) or "MuseSparkForConditionalGeneration" in (
-        getattr(hf_config, "architectures", None) or ()
-    )
+    """Whether ``hf_config`` describes a Muse Spark model: its architecture
+    name or model type, on the wrapper or its text config."""
+    if hf_config is None:
+        return False
+    for candidate in (hf_config, getattr(hf_config, "text_config", None)):
+        if candidate is None:
+            continue
+        architectures = getattr(candidate, "architectures", None) or ()
+        if any("musespark" in str(arch).lower() for arch in architectures):
+            return True
+        if (
+            str(getattr(candidate, "model_type", "") or "")
+            .lower()
+            .startswith("muse_spark")
+        ):
+            return True
+    return False
 
 
 def _muse_attn_backend_hash_factor(backend: str, hf_config):
@@ -2722,6 +2732,12 @@ class Config:
     # (`per_request_state.state_rebuild`): the ring of a DSpark draft window
     # kept as per-request state.
     state_rebuild: StateRebuild | None = None
+    # How far past the prompt-end anchor a forward may run and still file the
+    # anchor's state (`BlockManager.late_anchor_tokens`,
+    # `ModelRunner._reserve_post_forward_descriptors`): the kept draft
+    # window's late window where this server files the anchor
+    # (`draft_window.late_anchor_tokens`), 0 elsewhere.
+    late_anchor_tokens: int = 0
     # DeepSeek-V4.1 encoder SWA bounded replay: a prefix hit keeps no state
     # checkpoint and rebuilds it by recomputing the window rows below the hit
     # (`--encoder-swa-bounded-replay`). On by default;
@@ -4113,6 +4129,11 @@ class Config:
             self.state_replay_tokens = state_replay_tokens(self)
 
         self.state_rebuild = per_request_state.state_rebuild(self)
+        from atom.spec_decode.draft_window import (
+            late_anchor_tokens as _draft_late_anchor_tokens,
+        )
+
+        self.late_anchor_tokens = _draft_late_anchor_tokens(self)
 
         self._validate_mixed_prefill_decode()
 

@@ -379,11 +379,9 @@ def _prologue_reference(qkv, positions, cos, sin, qk_scale, eps):
 
 
 @pytest.mark.parametrize("rope", [True, False])
-@pytest.mark.parametrize("rows,page", [(1, 16), (5, 32)])
-def test_prologue_store_matches_norm_scale_rope_round_and_scatter(
-    k1_store, rows, page, rope
-):
-    generator = torch.Generator().manual_seed(100 * rows + page + rope)
+@pytest.mark.parametrize("rows", [1, 5])
+def test_prologue_store_matches_norm_scale_rope_round_and_scatter(k1_store, rows, rope):
+    generator = torch.Generator().manual_seed(100 * rows + rope)
     row_stride = PROLOGUE_HEADS * 64 + 192  # the projection is wider than q|k|v
     qkv = (torch.randn(rows, row_stride, generator=generator) * 2).to(torch.bfloat16)
     max_pos = 50
@@ -393,21 +391,29 @@ def test_prologue_store_matches_norm_scale_rope_round_and_scatter(
         0, max_pos, (rows,), generator=generator, dtype=torch.int64
     )
     slots = torch.tensor(
-        [(i * 7 + 3) % (3 * page) for i in range(rows)], dtype=torch.int64
+        [(i * 7 + 3) % (3 * 64) for i in range(rows)], dtype=torch.int64
     )
     if rows > 2:
         slots[1] = -1  # skipped by the cache write, q still produced
     qk_scale, eps = 0.18, 1e-6
-    k_cache, v_cache, k_shape, v_shape = empty_kv_caches(4, 4, 64, page)
-    q8 = k1_store.prologue_store(
+    k_cache, v_cache, k_shape, v_shape = empty_kv_caches(4, 4, 64, 64)
+    plan = k1_store.bind_prologue_store(
+        k_cache,
+        v_cache,
+        rope,
+        False,
+        qkv,
+        cos if rope else None,
+        sin if rope else None,
+    )
+    assert plan is not None and plan.uses_flydsl is False
+    q8 = plan(
         qkv,
         positions,
         cos if rope else None,
         sin if rope else None,
         qk_scale,
         eps,
-        k_cache,
-        v_cache,
         slots,
     )
     want_q, want_k, want_v = _prologue_reference(
@@ -424,15 +430,10 @@ def test_prologue_store_matches_norm_scale_rope_round_and_scatter(
 
 def test_prologue_store_checks_its_inputs(k1_store):
     qkv = torch.zeros(2, PROLOGUE_HEADS * 64, dtype=torch.bfloat16)
-    k_cache, v_cache, _, _ = empty_kv_caches(2, 4, 64, 16)
-    slots = torch.tensor([0, 1])
-    positions = torch.zeros(2, dtype=torch.int64)
-    args = (positions, None, None, 0.1, 1e-6, k_cache, v_cache, slots)
-    with pytest.raises(AssertionError):  # narrower than q|k|v
-        k1_store.prologue_store(qkv[:, :2000], *args)
-    with pytest.raises(AssertionError):  # not bf16
-        k1_store.prologue_store(qkv.float(), *args)
-    with pytest.raises(AssertionError):  # K / V caches swapped
-        k1_store.prologue_store(
-            qkv, positions, None, None, 0.1, 1e-6, v_cache, k_cache, slots
-        )
+    k_cache, v_cache, _, _ = empty_kv_caches(2, 4, 64, 64)
+    bind = k1_store.bind_prologue_store
+    assert bind(k_cache, v_cache, False, False, qkv[:, :2000], None, None) is None
+    assert bind(k_cache, v_cache, False, False, qkv.float(), None, None) is None
+    k16, v16, _, _ = empty_kv_caches(2, 4, 64, 16)
+    assert bind(k16, v16, False, False, qkv, None, None) is None
+    assert bind(k_cache, v_cache, False, False, qkv, None, None) is not None

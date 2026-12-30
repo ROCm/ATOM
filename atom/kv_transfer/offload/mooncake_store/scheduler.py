@@ -174,11 +174,13 @@ class _StoreLookup(StoreLookupBase):
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         # An engine with the SWA tails of Muse Spark's hybrid layout asks for
         # the tails the Store holds the same way (`muse_swa.StoreTailProbe`),
-        # found ones kept by lookup id.
+        # found ones kept by lookup id; known tails the probe verified gone
+        # are kept there too, for the scheduler to evict from its index.
         self.window_probe = None
         self._found_windows: OrderedDict[str, list[bytes]] = OrderedDict()
         # Both kinds a lookup found, and so leased, by lookup id.
         self._leased_beside: OrderedDict[str, set[int | bytes]] = OrderedDict()
+        self._dropped_windows: OrderedDict[str, list[bytes]] = OrderedDict()
         self._found_lock = threading.Lock()
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
@@ -227,7 +229,9 @@ class _StoreLookup(StoreLookupBase):
         windows, window_keys = (
             window_probe.keys(hashes, chunks) if window_probe is not None else ([], [])
         )
-        merged = self._ask(keys + image_keys + window_keys)
+        merged, pools, per_pool = self._ask_each(
+            keys + image_keys + window_keys, method="exists"
+        )
         if merged is None:
             return None
         image_end = len(keys) + len(image_keys)
@@ -261,6 +265,14 @@ class _StoreLookup(StoreLookupBase):
                     else window_probe.present(windows, window_codes)
                 ),
             )
+            if (
+                window_probe is not None
+                and windows
+                and self._all_pools_answered(pools, per_pool)
+            ):
+                missing = window_probe.missing(windows, window_codes)
+                if missing:
+                    self._keep_dropped_windows(lookup_id, missing)
         return hit
 
     def _hit_chunks(
@@ -306,6 +318,24 @@ class _StoreLookup(StoreLookupBase):
                 # A lookup whose request never reaches admission leaves one.
                 while len(kept) > _LOOKUP_RECORDS_CAP:
                     kept.popitem(last=False)
+
+    def _all_pools_answered(self, pools: list, per_pool: list) -> bool:
+        """Every configured pool answered cleanly with no error or taint."""
+        return (
+            len(pools) == len(self._pools)
+            and not any(pool.tainted for pool in self._pools)
+            and all(
+                answer is not None and min(answer, default=0) >= 0
+                for answer in per_pool
+            )
+        )
+
+    def _keep_dropped_windows(self, lookup_id: str, dropped: list[bytes]) -> None:
+        with self._found_lock:
+            self._dropped_windows[lookup_id] = dropped
+            self._dropped_windows.move_to_end(lookup_id)
+            while len(self._dropped_windows) > _LOOKUP_RECORDS_CAP:
+                self._dropped_windows.popitem(last=False)
 
     # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
     def _lookup_coevict(
@@ -381,7 +411,12 @@ class _StoreLookup(StoreLookupBase):
         )
         chunk_keys = self._rank_keys(hashes, 0, hit_chunks)
         lease_keys = chunk_keys + image_keys + window_keys
-        leased = self._ask(lease_keys) if lease_keys else []
+        if lease_keys:
+            leased, lease_pools, lease_per_pool = self._ask_each(
+                lease_keys, method="exists"
+            )
+        else:
+            leased, lease_pools, lease_per_pool = [], [], []
         if leased is None:
             return None
         if hit_chunks:
@@ -399,14 +434,7 @@ class _StoreLookup(StoreLookupBase):
         # that erred on a key, may hold what the merge calls absent.
         # And none is tainted, also not one first found tainted during this
         # lookup: its answer is synthetic zeros, not absence.
-        complete = (
-            len(pools) == len(self._pools)
-            and not any(pool.tainted for pool in self._pools)
-            and all(
-                answer is not None and min(answer, default=0) >= 0
-                for answer in per_pool
-            )
-        )
+        complete = self._all_pools_answered(pools, per_pool)
         if complete and probe_hit < chunks:
             self._coevict_orphans(keys, chunks, probe_hit, held, pools, per_pool)
         hit = hit_chunks * self._chunk_tokens
@@ -432,6 +460,14 @@ class _StoreLookup(StoreLookupBase):
                     else window_probe.present(windows, window_codes)
                 ),
             )
+            if (
+                window_probe is not None
+                and windows
+                and self._all_pools_answered(lease_pools, lease_per_pool)
+            ):
+                missing = window_probe.missing(windows, window_codes)
+                if missing:
+                    self._keep_dropped_windows(lookup_id, missing)
         return hit
 
     def _coevict_orphans(
@@ -448,6 +484,10 @@ class _StoreLookup(StoreLookupBase):
         Only once every hole truncating the hit (the key of chunk ``hit`` on
         each rank whose run ends there) was first seen `_COEVICT_HOLE_GRACE_S`
         ago or earlier; a lookup with orphans remembers the holes it sees.
+        This stays separate from `DeferredRemover`: it removes per Store pool
+        with no generation, retry or cancel state, is bounded by
+        `_COEVICT_QUEUE_LIMIT` (counting skipped work), and its own counters
+        feed the lookup stats.
         """
         work = []
         for pool, codes in zip(pools, per_pool):
@@ -582,6 +622,11 @@ class _StoreLookup(StoreLookupBase):
         """The digests of the SWA tails `lookup_id`'s last lookup found, once."""
         with self._found_lock:
             return self._found_windows.pop(lookup_id, [])
+
+    def take_dropped_windows(self, lookup_id: str) -> list[bytes]:
+        """Known SWA tails `lookup_id`'s lookup verified gone, once."""
+        with self._found_lock:
+            return self._dropped_windows.pop(lookup_id, [])
 
     def renew(self, seq: Any, start: int, end: int, *keys_beside_chunks: str) -> int:
         """Renew the read leases of every rank's chunks in tokens ``[start, end)``
@@ -814,7 +859,10 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             world=world,
             lookup_client=AsyncStoreLookup(
                 _StoreLookup(
-                    cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
+                    cfg,
+                    namespace=namespace,
+                    world=world,
+                    chunk_tokens=cfg.chunk_tokens,
                 )
             ),
             endpoint="masters=" + ",".join(pool.master for pool in cfg.store_masters()),

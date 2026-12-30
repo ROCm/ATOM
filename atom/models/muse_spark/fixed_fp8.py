@@ -107,8 +107,16 @@ def encode_rows(x):
     return out, scales
 
 
+# Highest decode / verify row count (B <= 64 at q_len 8) that stays on the fused
+# prologue + cache-store and FP8 qkvg paths.  k1_store's prologue kernel and
+# encode_verify_qkv address rows in int64 with no small-row limit; the 512 cap
+# covers every TP4 decode graph size (c28..c64) without changing the kernels.
+FP8_ROWS_MIN = 33
+FP8_ROWS_MAX = 512
+
+
 def fp8_projection_applies(rows, is_prefill):
-    return not is_prefill and 33 <= rows <= 128
+    return not is_prefill and FP8_ROWS_MIN <= rows <= FP8_ROWS_MAX
 
 
 @triton.jit
@@ -352,6 +360,12 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
             MuseSwaUnitScaleLayout if self.swa_hybrid else MuseUnitScaleLayout
         )(torch.float8_e4m3fn)
         self.per_token_quant = False
+        # The layer's fused-kernel decision (set by MuseSparkTextModel.__init__):
+        # whether the packed prologue-store runs its FlyDSL variant; the store
+        # itself is bound once to this layer's KV cache, projection and rotary views.
+        self.uses_flydsl_prologue_store = False
+        self._prologue_store_key = None
+        self._prologue_store_plan = None
 
     def forward(
         self,
@@ -395,6 +409,28 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
             self._gate, self._gate_done = None, False
         return o
 
+    def _prologue_store_for(self, cache, qkv, cos, sin):
+        """The packed store bound once to this layer's KV cache, projection
+        geometry and rotary views (None where they do not fit the kernels).
+        They are fixed for the process, so the layout and dtype checks run here
+        once at bind; each call then checks only the step's rows and slots."""
+        rope = cos is not None
+        key = (id(cache.k_cache), id(cache.v_cache), rope)
+        if key != self._prologue_store_key:
+            from atom.models.muse_spark.k1_store import bind_prologue_store
+
+            self._prologue_store_key = key
+            self._prologue_store_plan = bind_prologue_store(
+                cache.k_cache,
+                cache.v_cache,
+                rope,
+                self.uses_flydsl_prologue_store,
+                qkv,
+                cos,
+                sin,
+            )
+        return self._prologue_store_plan
+
     def rope_cache(self, q, k, v, qkv, position, fwd_ctx):
         # MuseSparkAttention applied QK norm and, where configured, rotary
         # encoding before this layer. It also owns the checkpoint's Q scaling.
@@ -411,7 +447,7 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
         verify = (
             not fwd_ctx.context.is_prefill
             and meta.max_seqlen_q == 8
-            and 0 < q.shape[0] <= 128
+            and 0 < q.shape[0] <= FP8_ROWS_MAX
             and q.shape[1:] == (32, 64)
             and k.shape[1:] == (4, 64)
             and q.dtype == k.dtype == v.dtype == torch.bfloat16
@@ -426,28 +462,50 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
                 sin = self.rotary_emb.sin_cache.view(
                     self.rotary_emb.sin_cache.shape[0], -1
                 )
-            if (
-                verify
-                and qkv.dtype == torch.bfloat16
-                and qkv.stride(-1) == 1
-                and (cos is None or cos.dtype == torch.bfloat16)
-            ):
-                from atom.models.muse_spark.k1_store import prologue_store
-
-                q = prologue_store(
-                    qkv,
-                    position,
-                    cos,
-                    sin,
-                    self.muse_q_scale,
-                    self.muse_norm_eps,
-                    cache.k_cache,
-                    cache.v_cache,
-                    slots,
+            plan = self._prologue_store_for(cache, qkv, cos, sin)
+            if plan is not None:
+                rows = qkv.shape[0]
+                if verify and q.shape[0] == rows and plan.accepts(qkv, position, slots):
+                    q = plan(
+                        qkv,
+                        position,
+                        cos,
+                        sin,
+                        self.muse_q_scale,
+                        self.muse_norm_eps,
+                        slots,
+                    )
+                    self._cache_format = "SHUFFLE"
+                    unit = self._pa_decode_bf16_asm_scale
+                    return q, k, v, cache.k_cache, cache.v_cache, unit, unit
+                # Prefill: the same packed prologue-store writes q8 and the shuffled
+                # K/V caches in one kernel instead of attn_prologue -> k/v casts ->
+                # scatter -> q cast (5 launches, ~13.4 GiB of extra HBM traffic over
+                # 62 layers at M=24k).  Row arithmetic is the head-sharded TP4 Muse
+                # layout; anything else falls back to the original chain below.
+                prefill_packed = (
+                    fwd_ctx.context.is_prefill
+                    and not meta.is_mixed
+                    and q.shape[0] > 0
+                    and rows == q.shape[0]
+                    and q.shape[1:] == (32, 64)
+                    and k.shape[1:] == (4, 64)
+                    and v.shape[1:] == (4, 64)
+                    and q.dtype == k.dtype == v.dtype == torch.bfloat16
                 )
-                self._cache_format = "SHUFFLE"
-                unit = self._pa_decode_bf16_asm_scale
-                return q, k, v, cache.k_cache, cache.v_cache, unit, unit
+                if prefill_packed and plan.accepts(qkv, position, slots):
+                    q = plan(
+                        qkv,
+                        position,
+                        cos,
+                        sin,
+                        self.muse_q_scale,
+                        self.muse_norm_eps,
+                        slots,
+                    )
+                    self._cache_format = "SHUFFLE"
+                    unit = self._pa_decode_bf16_asm_scale
+                    return q, k, v, cache.k_cache, cache.v_cache, unit, unit
             q, k, v = torch.ops.muse_k1.attn_prologue(
                 qkv, position, cos, sin, self.muse_q_scale, self.muse_norm_eps
             )
@@ -496,7 +554,7 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
                 page_tables = torch.zeros_like(
                     page_tables
                 )  # the SWA pool is not indexed by scheduler block id: read the scratch page
-        q8 = q.to(torch.float8_e4m3fn)
+        q8 = q if q.dtype == torch.float8_e4m3fn else q.to(torch.float8_e4m3fn)
         cu_seqlens_q = meta.cu_seqlens_q[: count + 1]
         seqused_k = meta.context_lens[:count]
         window_size = (

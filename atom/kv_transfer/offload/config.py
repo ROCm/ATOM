@@ -24,7 +24,6 @@ from typing import Any
 
 import torch
 
-from atom.model_engine.muse_admission_policy import is_muse_spark
 from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_page_segments
 from atom.utils import envs, get_hf_text_config
 from atom.utils.selector import Family, attn_family
@@ -226,7 +225,9 @@ def _layout_from_model(config) -> str:
     # `spec_decode.draft_window`). A ring is no page: the PAGE codec drops it and
     # the state tier moves it. `dense` would offload KV without the window the
     # draft reads, so a hit would draft from nothing.
-    if is_muse_spark(hf_config):
+    from atom.config import is_muse_spark_hf
+
+    if is_muse_spark_hf(hf_config):
         from atom.model_engine.per_request_state import holds_per_request_state
 
         if holds_per_request_state(config):

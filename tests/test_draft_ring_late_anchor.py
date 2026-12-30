@@ -6,6 +6,8 @@
 kept as state is filed from the forward that runs to the prompt's end, so the
 prefill is not cut onto it. CPU proof that what a resume reads is the same."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from test_state_checkpoint import (
@@ -40,6 +42,28 @@ def test_extra_blocks_grow_the_ring_and_open_the_late_window():
     off = DraftWindow(**OFF_PAGE, extra_blocks=2)
     assert off.read_back_tokens == 4112
     assert off.late_anchor_tokens == 4480 - 4112 - 2 == 366
+
+
+# Muse Spark's DFlash2: window 2048, no read page (the scheduler's 64-token
+# block), K=7 (lookahead 14), 64-token blocks; 4 extra blocks cover the
+# 256-token Store chunk grid's tail.
+MUSE_DFLASH2 = {
+    "window": 2048,
+    "read_page": 0,
+    "lookahead": 14,
+    "block_size": 64,
+}
+
+
+def test_the_muse_ring_opens_the_late_window_for_the_chunk_grid_tail():
+    base = DraftWindow(**MUSE_DFLASH2)
+    assert base.ring_blocks == 33 and base.ring_tokens == 2112
+    assert base.late_anchor_tokens == 0
+    late = DraftWindow(**MUSE_DFLASH2, extra_blocks=4)
+    assert late.ring_blocks == 37 and late.ring_tokens == 2368
+    expected = 2368 - 2047 - 14
+    assert late.late_anchor_tokens == expected == 307
+    assert expected >= 256
 
 
 # --- the aliasing proof on the real ring layout --------------------------------
@@ -132,6 +156,21 @@ def test_an_image_taken_past_the_anchor_reads_like_one_taken_on_it(
 
 # --- the block manager: no cut, same checkpoint ---------------------------------
 
+
+def test_the_muse_image_taken_past_the_anchor_keeps_the_resume_rows_whole():
+    """Every tail the 256-token chunk grid leaves (<= 256) leaves the rows a
+    resume from the anchor reads whole in the ring, block start included."""
+    window = DraftWindow(**MUSE_DFLASH2, extra_blocks=4)
+    anchor = 8192
+    cut = _ring_after(window, _prompt_rows(anchor))
+    rows = np.arange(anchor - 2048, anchor)
+    want = cut[_slots(window, rows)]
+    assert np.array_equal(want, rows + 1_000_000)
+    for tail in range(1, 257):
+        late = _ring_after(window, _prompt_rows(anchor + tail, window.lookahead))
+        assert np.array_equal(late[_slots(window, rows)], want), tail
+
+
 BLOCK = 16
 
 
@@ -140,9 +179,10 @@ PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 
 
 def _bm(late, interval=-1):
-    """A P/D producer's block manager: `late` is the late window
-    `draft_window.state_rebuild` gives it (0 on every other role)."""
-    rebuild = StateRebuild(tokens=64, resume_read_tokens=48, late_anchor_tokens=late)
+    """A P/D producer's block manager: `late` is the config's late window
+    (`Config.late_anchor_tokens`, filled by `draft_window.late_anchor_tokens`;
+    0 on every other role)."""
+    rebuild = StateRebuild(tokens=64, resume_read_tokens=48)
     return make_block_manager(
         ckpt_config(
             kv_transfer_config=PRODUCER,
@@ -154,6 +194,7 @@ def _bm(late, interval=-1):
             state_checkpoint_interval_tokens=interval,
             state_checkpoint_demand=False,
             state_rebuild=rebuild,
+            late_anchor_tokens=late,
         ),
         state_runtime=PAGED_COPY_RUNTIME,
     )
@@ -337,9 +378,8 @@ def test_a_pd_producer_schedule_carries_the_anchor_copy_in_its_own_batch(
         pool_entries={"state": 8},
         state_checkpoint_interval_tokens=-1,
         state_checkpoint_demand=False,
-        state_rebuild=StateRebuild(
-            tokens=64, resume_read_tokens=48, late_anchor_tokens=16
-        ),
+        state_rebuild=StateRebuild(tokens=64, resume_read_tokens=48),
+        late_anchor_tokens=16,
         kv_transfer_config=PRODUCER,
         tensor_parallel_size=1,
         parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
@@ -361,9 +401,10 @@ def test_a_pd_producer_schedule_carries_the_anchor_copy_in_its_own_batch(
 
 @pytest.mark.parametrize("late, files", [(16, True), (0, False)])
 def test_whether_late_anchors_are_filed_is_decided_at_construction(late, files):
-    """From the state's late window alone, which only a P/D producer's
-    `state_rebuild` sets (`test_draft_window_state`)."""
+    """From the config's late window alone (`Config.late_anchor_tokens`, as
+    `BlockManager` reads it)."""
     bm = make_block_manager(_late_config(late), state_runtime=PAGED_COPY_RUNTIME)
+    assert bm.late_anchor_tokens == late
     assert bm.files_late_anchors is files
 
 
@@ -393,9 +434,8 @@ def _late_config(late, **kw):
         pool_entries={"state": 8},
         state_checkpoint_interval_tokens=-1,
         state_checkpoint_demand=False,
-        state_rebuild=StateRebuild(
-            tokens=64, resume_read_tokens=48, late_anchor_tokens=late
-        ),
+        state_rebuild=StateRebuild(tokens=64, resume_read_tokens=48),
+        late_anchor_tokens=late,
         **kw,
     )
 
@@ -574,3 +614,87 @@ def test_a_batch_with_only_a_post_forward_store_has_state_to_move():
 
     assert StateMaintenanceOps().empty
     assert not StateMaintenanceOps(post_forward_stores=("store",)).empty
+
+
+# --- the offload-only Muse DFlash2 ring on a standalone server ------------------
+
+
+def _muse_dflash_config():
+    """A standalone Muse Spark server config with DFlash2's kept ring."""
+    draft = SimpleNamespace(
+        architectures=["DFlash2DraftModel"],
+        sliding_window=MUSE_DFLASH2["window"],
+        num_key_value_heads=8,
+    )
+    spec = SimpleNamespace(
+        draft_model_hf_config=draft,
+        num_speculative_tokens=MUSE_DFLASH2["lookahead"] // 2,
+    )
+    return ckpt_config(
+        kv_cache_block_size=64,
+        num_kvcache_blocks=600,
+        max_num_batched_tokens=4096,
+        max_model_len=4096,
+        pool_entries={"state": 8},
+        state_checkpoint_interval_tokens=-1,
+        state_checkpoint_demand=False,
+        speculative_config=spec,
+        dspark=SimpleNamespace(draft_window_state=None),
+        enable_rapidserve=False,
+        enable_dp_attention=False,
+        tensor_parallel_size=4,
+        decode_context_parallel_size=1,
+    )
+
+
+def test_a_kept_muse_ring_sets_the_configs_late_anchor_tokens():
+    """The offload-only DFlash2 ring has no `state_rebuild`, yet its late
+    window is the config's: `draft_window.late_anchor_tokens` returns 307 and
+    `BlockManager` files late anchors from the same field."""
+    from atom.spec_decode.draft_window import late_anchor_tokens
+
+    config = _muse_dflash_config()
+    assert config.state_rebuild is None
+    assert late_anchor_tokens(config) == 307
+    config.late_anchor_tokens = late_anchor_tokens(config)
+    bm = make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
+    assert bm.late_anchor_tokens == 307 and bm.files_late_anchors is True
+
+
+def test_the_block_manager_reads_the_config_late_window():
+    """One decision (`Config.late_anchor_tokens`), not `state_rebuild`."""
+    config = _late_config(0)
+    config.late_anchor_tokens = 307
+    bm = make_block_manager(config, state_runtime=PAGED_COPY_RUNTIME)
+    assert bm.late_anchor_tokens == 307 and bm.files_late_anchors is True
+
+
+def test_a_real_config_sets_late_anchor_tokens_in_post_init(monkeypatch):
+    """`Config.__post_init__` fills `late_anchor_tokens` from the kept
+    DFlash2 ring (`draft_window.late_anchor_tokens`), not the field default."""
+    from transformers import PretrainedConfig
+
+    from atom.config import SpeculativeConfig
+    from tests.test_draft_kv_dtype import _llama
+
+    monkeypatch.setattr(SpeculativeConfig, "_resolve_synthetic_acceptance", lambda s: 0)
+    draft = PretrainedConfig(
+        architectures=["DFlash2DraftModel"],
+        model_type="muse_spark",
+        sliding_window=MUSE_DFLASH2["window"],
+        num_key_value_heads=8,
+        dspark_target_layer_ids=[1, 2],
+        dspark_noise_token_id=0,
+    )
+    config = _llama(
+        monkeypatch,
+        speculative_config=SpeculativeConfig(
+            method="dspark",
+            model="draft",
+            num_speculative_tokens=MUSE_DFLASH2["lookahead"] // 2,
+            draft_model_hf_config=draft,
+        ),
+        tensor_parallel_size=4,
+        kv_cache_block_size=MUSE_DFLASH2["block_size"],
+    )
+    assert config.late_anchor_tokens == 307

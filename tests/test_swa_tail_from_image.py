@@ -266,8 +266,11 @@ def sched(bm, geo, image=True):
     s._swa_wants = {}
     s._swa_tail_ops = {}
     s._swa_tails = OrderedDict()
+    s._swa_tail_index = muse_swa._TailIndex(s._swa_tails)
+    s._swa_resumed, s._swa_boundaries = OrderedDict(), OrderedDict()
     s._swa_pending = {}
     s._swa_inflight = set()
+    s._swa_policy, s._lookup_client = None, None
     s.swa_stats = Counter()
     s._block_manager = bm
     if image:
@@ -629,7 +632,7 @@ def test_without_the_images_no_hook_runs_and_the_old_path_is_the_old_path(
     s = sched(bm, geo, image=False)
     assert not s._swa_wants
     # a scheduler that reads the tails from the images saves none beside a chunk save; the other still does (`_build_save_request` is the same call)
-    assert muse_swa.MuseSwaScheduler._swa_image is False
+    assert s._swa_image is False
     assert s.has_pending_work.__func__ is muse_swa.MuseSwaScheduler.has_pending_work
 
 
@@ -1052,7 +1055,7 @@ def test_a_steps_tails_and_saves_share_its_one_producer_fence(worker_env, monkey
     monkeypatch.setattr(torch.cuda, "current_stream", object)
     w._swa_store_ex = Inline()
     w._do_load, w._source_read_window_s = False, 60.0
-    w._track_job, w._remove_queue = lambda *a: None, ()
+    w._track_job = lambda *a: None
     w._save_executor = SimpleNamespace(
         submit=lambda *a, producer_event: others.append(producer_event)
     )

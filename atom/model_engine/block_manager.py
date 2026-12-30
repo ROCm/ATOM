@@ -308,12 +308,11 @@ class BlockManager:
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild: StateRebuild | None = config.state_rebuild
         # How far past the prompt-end anchor a forward may run and still file
-        # it (`StateRebuild.late_anchor_tokens`, `_late_anchor`): set only on a
-        # P/D producer (`draft_window.state_rebuild`); 0: the prefill is cut
-        # onto the anchor.
-        self.late_anchor_tokens = (
-            0 if self.state_rebuild is None else self.state_rebuild.late_anchor_tokens
-        )
+        # it (`Config.late_anchor_tokens`, `_late_anchor`): a P/D producer's
+        # late window, or the kept offload-only ring's on every server
+        # (`draft_window.late_anchor_tokens`); 0: the prefill is cut onto the
+        # anchor.
+        self.late_anchor_tokens = int(config.late_anchor_tokens)
         # Whether `file_late_anchor` can ever file anything: the scheduler
         # skips its per-row call otherwise.
         self.files_late_anchors = self.late_anchor_tokens > 0

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""FlyDSL preshuffle A8W8 path for Muse's qkvg projection (N=4608, K=8192, 33..128 rows).
+"""FlyDSL preshuffle A8W8 path for Muse's qkvg projection (N=4608, K=8192, 33..512 rows).
 
 ``encode_rows(x) @ weight_fp8.T`` with per-row fp32 ``x_scale`` and per-output-channel fp32
 ``w_scale`` into bf16 is exactly the contract of aiter's preshuffle a8w8 GEMM: row-major E4M3
@@ -29,12 +29,11 @@ import logging
 
 import torch
 
+from atom.models.muse_spark.fixed_fp8 import FP8_ROWS_MAX, FP8_ROWS_MIN
+
 logger = logging.getLogger("atom")
 
 SHUFFLE_LAYOUT = (16, 16)
-# fp8_projection_applies()'s decode / verify window (fixed_fp8).
-_ROWS_MIN = 33
-_ROWS_MAX = 128
 
 
 def flydsl_scope_active() -> bool:
@@ -172,9 +171,9 @@ def flydsl_qkvg_gemm(
     n, weight_k = weight_shuffled.shape
     if weight_k != k:
         raise ValueError(f"K mismatch: x K={k}, weight K={weight_k}")
-    if not (_ROWS_MIN <= m <= _ROWS_MAX):
+    if not (FP8_ROWS_MIN <= m <= FP8_ROWS_MAX):
         raise RuntimeError(
-            f"Muse qkvg FlyDSL row window is {_ROWS_MIN}..{_ROWS_MAX}, got M={m}"
+            f"Muse qkvg FlyDSL row window is {FP8_ROWS_MIN}..{FP8_ROWS_MAX}, got M={m}"
         )
     if x_scale.dtype != torch.float32 or w_scale.dtype != torch.float32:
         raise ValueError(

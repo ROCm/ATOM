@@ -65,6 +65,7 @@ from atom.models.muse_spark import (
     sp_prefill,
 )
 from atom.models.muse_spark.k1_ops import k1_decision
+from atom.models.muse_spark.k1_ops import warm_up as k1_warm_up
 from atom.models.muse_spark.math_ops import (
     muse_logits,
     muse_rms,
@@ -445,16 +446,27 @@ class MuseSparkAttention(nn.Module):
             shape
         )
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        return self.o_proj(self.forward_heads(positions, x))
+    def forward(
+        self, positions: torch.Tensor, x: torch.Tensor, encoded=None
+    ) -> torch.Tensor:
+        return self.o_proj(self.forward_heads(positions, x, encoded=encoded))
 
     def forward_heads(
-        self, positions: torch.Tensor, x: torch.Tensor, fuse=None, k1: bool = True
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        fuse=None,
+        k1: bool = True,
+        encoded=None,
     ) -> torch.Tensor:
         """Everything up to the output projection: this rank's heads' gated output.
         ``fuse`` (the row-sharded eager path) wraps the two per-head chains in
         compiled graphs; under the compiled TP path they are traced inline.
-        ``k1=False`` (row-sharded eager path only) skips the fused kernels."""
+        ``k1=False`` (row-sharded eager path only) skips the fused kernels.
+        ``encoded`` (optional ``(codes, scales)``) is the producer boundary's
+        pre-encoded E4M3 qkvg input for ``x``; None keeps the stock
+        ``muse_qkvg_project`` / ``encode_rows`` path (layer 0, prefill, other callers).
+        """
         fuse = fuse or (lambda f: f)
         use_k1 = self.k1 and k1
         from atom.models.muse_spark.fixed_fp8 import (
@@ -465,27 +477,42 @@ class MuseSparkAttention(nn.Module):
         if isinstance(x, Fp8Rows):
             # row-sharded prefill: the layer input arrived as E4M3 rows + scales (sp_prefill), the projection is the verify step's fp8 one
             projected = qkvg_rows_gemm(x, self.qkvg_fp8, self.qkvg_channels)
-            qkv, gate = projected.split(
-                [self.q_size + 2 * self.kv_size, self.q_size], -1
+            qkv, gate = torch.split(
+                projected, [self.q_size + 2 * self.kv_size, self.q_size], dim=-1
             )
         elif self.qkvg_fp8 is not None and self.qkvg_weight is not None:
-            # The FP8 (33..128 decode / verify rows) or BF16 choice is made inside the op body, per captured graph size.
-            from atom.models.muse_spark.qkvg import muse_qkvg_project
-
-            projected = muse_qkvg_project(
-                x,
-                self.qkvg_weight,
-                self.qkvg_fp8,
-                self.qkvg_channels,
-                self.qkvg_fp8_shuffled,
+            # The FP8 (33..512 decode / verify rows) or BF16 choice is made inside the op body, per captured graph size.
+            from atom.models.muse_spark.qkvg import (
+                muse_qkvg_project,
+                muse_qkvg_project_encoded,
             )
-            qkv, gate = projected.split(
-                [self.q_size + 2 * self.kv_size, self.q_size], -1
+
+            if encoded is None:
+                projected = muse_qkvg_project(
+                    x,
+                    self.qkvg_weight,
+                    self.qkvg_fp8,
+                    self.qkvg_channels,
+                    self.qkvg_fp8_shuffled,
+                )
+            else:
+                codes, scales = encoded
+                projected = muse_qkvg_project_encoded(
+                    x,
+                    self.qkvg_weight,
+                    self.qkvg_fp8,
+                    self.qkvg_channels,
+                    codes,
+                    scales,
+                    self.qkvg_fp8_shuffled,
+                )
+            qkv, gate = torch.split(
+                projected, [self.q_size + 2 * self.kv_size, self.q_size], dim=-1
             )
         elif self.qkvg_weight is not None:
             projected = tgemm.mm(x, self.qkvg_weight, otype=x.dtype)
-            qkv, gate = projected.split(
-                [self.q_size + 2 * self.kv_size, self.q_size], -1
+            qkv, gate = torch.split(
+                projected, [self.q_size + 2 * self.kv_size, self.q_size], dim=-1
             )
         else:
             qkv = self.qkv_proj(x)
@@ -531,6 +558,53 @@ class MuseSparkAttention(nn.Module):
             # Per-head weightless RMSNorm of the attention output times sigmoid(gate)
             return torch.ops.muse_k1.attn_out_gate(o, gate, self.norm_eps)
         return fuse(_out_prep)(o, gate, self.norm_eps, self.head_dim, dtype)
+
+
+def _merged_router_preproj_weight(pre, gate, expert_dim: int) -> torch.Tensor | None:
+    """``pre_expert_proj.weight`` ``[expert_dim, hidden]`` and ``gate.g1_w2``
+    ``[512, 8192]`` joined into one contiguous ``[4608, 8192]`` bf16 buffer and
+    pointed back at its slices, or None where the layer keeps the separate path."""
+    w2 = gate.g1_w2
+    if w2 is None:
+        return None
+    pw = pre.weight.data
+    if (
+        pw.dim() != 2
+        or w2.dim() != 2
+        or pw.dtype != torch.bfloat16
+        or w2.dtype != torch.bfloat16
+        or pw.device != w2.device
+        or pw.shape[1] != w2.shape[1]
+        or tuple(w2.shape) != (2 * g1_router.EXPERTS, g1_router.HIDDEN)
+        or pw.shape[0] != expert_dim
+        or pre.bias is not None
+        or pre.quant_type.value != QuantType.No.value
+    ):
+        return None
+    merged = torch.cat((pw, w2), dim=0).contiguous()
+    pre.weight.data = merged[: pw.shape[0]]
+    gate.g1_w2 = merged[pw.shape[0] :]
+    return merged
+
+
+class _MergedRouterPreproj(nn.Module):
+    """Post-load hook that builds ``router_preproj_weight`` over ``gate`` and
+    ``pre_expert_proj`` once their own hooks have settled.
+
+    ``MuseSparkMoE`` registers this module after both: the loader runs a
+    module's hook before its children's, so a sibling registered last sees their
+    final layouts (the order ``MergedBF16Linears`` in kimi_k3 relies on).
+    ``linears`` looks them up on use so this does not register them again.
+    """
+
+    def __init__(self, linears):
+        super().__init__()
+        self.linears = linears
+        self.merged_weight: torch.Tensor | None = None
+
+    def process_weights_after_loading(self) -> None:
+        pre, gate, expert_dim = self.linears()
+        self.merged_weight = _merged_router_preproj_weight(pre, gate, expert_dim)
 
 
 class MuseSparkMoE(nn.Module):
@@ -644,10 +718,22 @@ class MuseSparkMoE(nn.Module):
             quant_config=atom_config.quant_config,
             prefix=f"{prefix}.post_expert_proj",
         )
+        # Builds router_preproj_weight: pre_expert_proj.weight and gate.g1_w2 as
+        # slices of one contiguous [4608, 8192] bf16 buffer for the single merged
+        # FP32 GEMM. Registered after gate and pre_expert_proj so its post-load
+        # hook runs after theirs; stays None where the shapes do not fit and the
+        # model keeps the separate path.
+        self.router_preproj = _MergedRouterPreproj(
+            lambda: (self.pre_expert_proj, self.gate, self.expert_dim)
+        )
+
+    @property
+    def router_preproj_weight(self) -> torch.Tensor | None:
+        return self.router_preproj.merged_weight
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if self.use_k2_route and self.gate.g1_w2 is not None:
-            # Split-K partial router GEMM + route with the reduction folded in (rows > 256, i.e. prefill, take the original path inside the op).
+            # Split-K partial router GEMM + route with the reduction folded in (rows > 512, i.e. prefill, take the original path inside the op).
             return g1_router.muse_g1_route(
                 x, self.gate.g1_w2, self.gate.weight, self.gate.e_score_correction_bias
             )
@@ -699,7 +785,24 @@ class MuseSparkMoE(nn.Module):
         # Route + prep + experts in one op: decode batches fold the route's launch into the prep launch
         # (moe_prep's route-in-prep variant); every other row count keeps the separate route below.
         route_fused = prep and self.use_k2_route and self.gate.g1_w2 is not None
-        if route_fused:
+        # Merged [pre_expert_proj | router hi | router lo] single FP32 GEMM when
+        # process_weights_after_loading built the shared bf16 buffer; the op makes
+        # the row-count decision (129..384 rows merged, others keep the original
+        # path) where Dynamo cannot specialize it.
+        route_merged = route_fused and self.router_preproj_weight is not None
+        if route_merged:
+            y, scores, ids = moe_prep.moe_experts_route_merged(
+                x,
+                self.router_preproj_weight,
+                self.pre_expert_proj.weight,
+                self.gate.g1_w2,
+                self.gate.weight,
+                self.gate.e_score_correction_bias,
+                self.pre_expert_norm.effective_weight,
+                self.pre_expert_norm.eps,
+                self.experts.layer_name,
+            )
+        elif route_fused:
             y, scores, ids = moe_prep.moe_experts_route(
                 x,
                 self.pre_expert_proj(x),
@@ -713,7 +816,7 @@ class MuseSparkMoE(nn.Module):
         else:
             scores, ids = self._route(x)
             if prep:
-                # Fused pre_expert_norm + sort + quantisation + the experts; the prefill / > 256 row path of the op is the original one below.
+                # Fused pre_expert_norm + sort + quantisation + the experts; the prefill / > 512 row path of the op is the original one below.
                 y = moe_prep.moe_experts(
                     self.pre_expert_proj(x),
                     ids,
@@ -813,14 +916,20 @@ class MuseSparkDecoderLayer(nn.Module):
         return self.post_feedforward_residual_gate(stream, ffn_out)
 
     def forward_k1(
-        self, positions: torch.Tensor, stream: torch.Tensor, attn_in: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        attn_in: torch.Tensor,
+        encoded=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fused layer body. ``attn_in`` is this layer's already-normalized input (bf16). Returns
-        ``(ffn_out, stream)``: the MoE output still to be joined into the stream, and the stream
-        after the attention gate.  The post-FFN boundary (post norm, residual gate, next layer's
-        input norm, DFlash2 tap) is one kernel launched by the text model."""
-        attn_out = self.self_attn(positions, attn_in)
-        # Fused post_attn_norm + residual gate + pre_feedforward_layernorm.
+        """Fused layer body. ``attn_in`` is this layer's already-normalized input (bf16);
+        ``encoded`` is the optional ``(codes, scales)`` the producer boundary computed alongside
+        it (encode_rows fusion).  Returns ``(ffn_out, stream)``: the MoE output still to be
+        joined into the stream, and the stream after the attention gate.  The post-FFN boundary
+        (post norm, residual gate, next layer's input norm, DFlash2 tap, and that input's E4M3
+        encode when the step's row count and phase fall in the FP8 window, decided inside
+        the op) is one kernel launched by the text model."""
+        attn_out = self.self_attn(positions, attn_in, encoded=encoded)
         stream, ffn_in = torch.ops.muse_k1.gate_boundary(
             attn_out,
             stream,
@@ -843,6 +952,7 @@ class MuseSparkTextModel(nn.Module):
         if get_pp_group().world_size > 1:
             raise NotImplementedError("Muse Spark does not support pipeline parallel")
         self.config = config
+        self.atom_config = atom_config
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size
         )
@@ -859,6 +969,9 @@ class MuseSparkTextModel(nn.Module):
         # Standalone-draft (DSpark/DFlash2) aux capture, filled in-forward
         # because @support_torch_compile skips submodule forward hooks.
         self._aux_taps: dict = {}
+        # Host mirror of the draft's per-request ring slots (None until a draft
+        # window kept as per-request state binds it, `bind_draft_window_aux`).
+        self._sp_draft_window_aux = None
         # Row-sharded prefill: the engine-level reason it can never run (None = may run).
         self._sp_cfg_reason = sp_prefill.config_unsupported_reason(atom_config)
         # Fused attention-prologue / gate-boundary / post-expert-combine kernels (gfx950, Muse
@@ -879,6 +992,23 @@ class MuseSparkTextModel(nn.Module):
                 k1_reason,
             )
         if self.k1:
+            from atom.models.muse_spark.fixed_fp8 import (
+                FP8_ROWS_MAX,
+                MuseFixedFp8Attention,
+            )
+
+            self.register_buffer(
+                "_enc_codes",
+                torch.empty(
+                    (FP8_ROWS_MAX, config.hidden_size), dtype=torch.float8_e4m3fn
+                ),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_enc_scales",
+                torch.empty((FP8_ROWS_MAX, 1), dtype=torch.float32),
+                persistent=False,
+            )
             for layer in self.layers[self.start_layer : self.end_layer]:
                 rope = layer.self_attn.rotary_emb
                 layer.self_attn.k1 = rope is None or (
@@ -886,6 +1016,17 @@ class MuseSparkTextModel(nn.Module):
                     and rope.cos_cache.shape[-1] == config.head_dim // 2
                 )
                 layer.mlp.k1 = True
+                impl = layer.self_attn.attn.impl
+                if isinstance(impl, MuseFixedFp8Attention):
+                    # The layer's k1 decision (gfx950 + FlyDSL + shape/rope) is the
+                    # packed prologue-store's FlyDSL gate, fixed once here.
+                    impl.uses_flydsl_prologue_store = layer.self_attn.k1
+        if self.k1 and torch.cuda.is_available():
+            # Build and load every boundary-encode FlyDSL variant before graph capture.
+            from atom.models.muse_spark import k1_store
+
+            k1_store.warm_up(torch.device("cuda", torch.cuda.current_device()))
+            k1_warm_up(torch.device("cuda", torch.cuda.current_device()))
         if get_tensor_model_parallel_rank() == 0:
             own = list(self.layers[self.start_layer : self.end_layer])
             logger.info(
@@ -925,6 +1066,9 @@ class MuseSparkTextModel(nn.Module):
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def bind_draft_window_aux(self, ring_slots) -> None:
+        sp_prefill.bind_draft_window_aux(self, ring_slots)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -942,25 +1086,49 @@ class MuseSparkTextModel(nn.Module):
         aux = self._aux_taps
         if self.k1:
             layers = list(self.layers[self.start_layer : self.end_layer])
+            enc_pair = (self._enc_codes, self._enc_scales)
             attn_in = layers[0].input_layernorm(stream).to(torch.bfloat16)
+            attn_encoded = None
             for i, layer in enumerate(layers):
-                ffn_out, stream = layer.forward_k1(positions, stream, attn_in)
+                ffn_out, stream = layer.forward_k1(
+                    positions, stream, attn_in, encoded=attn_encoded
+                )
                 nxt = (
                     layers[i + 1].input_layernorm if i + 1 < len(layers) else self.norm
                 )
                 # Fused post_feedforward_layernorm + residual gate + next layer's input norm
                 # (the final model norm after the last layer) + DFlash2 tap write, one kernel.
-                stream, attn_in = torch.ops.muse_k1.gate_boundary(
-                    ffn_out,
-                    stream,
-                    layer.post_feedforward_residual_gate.alpha,
-                    layer.post_feedforward_residual_gate.beta,
-                    layer.post_feedforward_layernorm.effective_weight,
-                    nxt.effective_weight,
-                    aux.get(self.start_layer + i) if aux else None,
-                    layer.post_feedforward_layernorm.eps,
-                    nxt.eps,
-                )
+                # For layers 0..N-2, `gate_boundary_encode` writes into the reusable 4 MiB
+                # `_enc_codes`/`_enc_scales` buffers inside `fp8_projection_applies` (evaluated
+                # inside the opaque custom op so `@support_torch_compile` does not fold phase).
+                if i + 1 < len(layers):
+                    stream, attn_in = torch.ops.muse_k1.gate_boundary_encode(
+                        ffn_out,
+                        stream,
+                        layer.post_feedforward_residual_gate.alpha,
+                        layer.post_feedforward_residual_gate.beta,
+                        layer.post_feedforward_layernorm.effective_weight,
+                        nxt.effective_weight,
+                        aux.get(self.start_layer + i) if aux else None,
+                        self._enc_codes,
+                        self._enc_scales,
+                        layer.post_feedforward_layernorm.eps,
+                        nxt.eps,
+                    )
+                    attn_encoded = enc_pair
+                else:
+                    stream, attn_in = torch.ops.muse_k1.gate_boundary(
+                        ffn_out,
+                        stream,
+                        layer.post_feedforward_residual_gate.alpha,
+                        layer.post_feedforward_residual_gate.beta,
+                        layer.post_feedforward_layernorm.effective_weight,
+                        nxt.effective_weight,
+                        aux.get(self.start_layer + i) if aux else None,
+                        layer.post_feedforward_layernorm.eps,
+                        nxt.eps,
+                    )
+                    attn_encoded = None
             return attn_in
         for i, layer in enumerate(self.layers[self.start_layer : self.end_layer]):
             stream = layer(positions, stream)
@@ -980,13 +1148,18 @@ class MuseSparkLMHead(ParallelLMHead):
     # compute_logits applies output_multiplier and tanh softcap over lm_head
     logits_are_head = False
 
+    def local_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This TP rank's fp32 lm-head logits ``[num_tokens, vocab_size / tp]``:
+        the local GEMM ``forward`` and the row all-to-all verify head read."""
+        return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
         context = forward_context.context
         if context.is_prefill and not context.is_draft:
             last_indices = forward_context.attn_metadata.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+        logits = self.local_logits(x)
         if self.tp_size > 1:
             logits = tensor_model_parallel_all_gather(
                 logits, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
@@ -1035,6 +1208,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
         # Bind the untied lm_head onto the text model so a standalone draft
         # (MuseSparkDFlash2) can share it after the drafter unwraps to it.
         self.model.language_model.lm_head = self.lm_head
+        # Deferred: VerifyHead transitively imports flydsl.expr via rejection_sampler,
+        # whereas model.py must remain importable without FlyDSL installed.
+        from atom.models.muse_spark.verify_head import MuseRowA2AVerifyHead
+
+        self.verify_head = MuseRowA2AVerifyHead(self, atom_config)
 
     @property
     def language_model(self) -> MuseSparkTextModel:
@@ -1042,6 +1220,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)
+
+    def bind_draft_window_aux(self, ring_slots) -> None:
+        self.language_model.bind_draft_window_aux(ring_slots)
 
     def forward(
         self,

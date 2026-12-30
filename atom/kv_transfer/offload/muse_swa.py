@@ -38,8 +38,6 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
-from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -47,6 +45,7 @@ import torch
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     StateStoreOperationId,
+    req_id_of,
 )
 from atom.kv_transfer.offload import atom_lmcache_staging
 from atom.kv_transfer.offload._offload_common import OffloadExecutor
@@ -54,6 +53,12 @@ from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
+from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
+from atom.kv_transfer.offload.mooncake_store.deferred_remover import (
+    DeferredRemover,
+    RemoveOutcome,
+    store_codes_outcome,
+)
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
 )
@@ -61,10 +66,24 @@ from atom.kv_transfer.offload.mooncake_store.state_tier import (
     MooncakeStoreStateConnector,
     MooncakeStoreStateScheduler,
 )
+from atom.kv_transfer.offload.mooncake_store.superseded_images import (
+    RETENTION_CAP,
+    SupersededImages,
+    store_drop_superseded_enabled,
+)
 from atom.kv_transfer.offload.mooncake_store.worker import MooncakeStoreOffloadConnector
-from atom.model_engine.swa_window import SWA_POOL_CLASS, swa_hybrid_enabled
+from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.model_engine.swa_window import (
+    SWA_POOL_CLASS,
+    swa_hybrid_enabled,
+)
 
 logger = logging.getLogger("atom")
+
+#: The grace window a Muse engine puts on superseded state images and SWA tails:
+#: long enough for the next turn of the conversation to resume from the newer
+#: object and touch the old one back to live.
+SUPERSEDED_GRACE_S = 360.0
 
 #: terminal of the SWA tail part of a save, one per save operation that carried a tail (operation id = the save's `SaveOperationId`)
 SWA_SAVE_CHANNEL = "dense.swa.tail_saved"
@@ -74,8 +93,10 @@ SWA_SAVE_CHANNEL = "dense.swa.tail_saved"
 SWA_TAIL_SOURCE_CHANNEL = "dense.swa.tail_image_source"
 SWA_TAIL_STORED_CHANNEL = "dense.swa.tail_image_stored"
 
-#: window images the scheduler has leased to the workers at once, and how long a want waits for its image to turn READY
-_TAIL_INFLIGHT_MAX = 16
+#: window images the scheduler has leased to the workers at once (bounded: one
+#: lease pins an image's PAGE units in the pool), and how long a want waits for
+#: its image to turn READY
+_TAIL_INFLIGHT_MAX = 64
 _TAIL_WANT_TTL_S = 300.0
 #: a lease no report ended for this long is counted stuck (`img_stuck_leases`) and no longer keeps the engine polling; its units stay pinned (a reader that did not report may still be reading)
 _TAIL_OP_TTL_S = 900.0
@@ -83,6 +104,7 @@ _TAIL_WANTS_MAX = 1024
 
 #: tails the scheduler remembers (an LRU; the Store evicts on its own, a stale entry costs one failed load)
 _TAIL_INDEX_MAX = 200_000
+
 
 #: tail windows pinned ahead of their save (`MuseSwaScheduler._prehold_tails`): how many at once, and for how long at most
 _PRE_SLOTS = 40
@@ -122,11 +144,15 @@ class SwaTailStore:
 class MuseSwaOffloadMetadata(LMCacheOffloadMetadata):
     """`LMCacheOffloadMetadata` plus the tails to read out of window images this step."""
 
-    WORK_FIELDS = LMCacheOffloadMetadata.WORK_FIELDS + ("swa_tail_stores",)
+    WORK_FIELDS = LMCacheOffloadMetadata.WORK_FIELDS + (
+        "swa_tail_stores",
+        "swa_tail_removes",
+    )
 
     def __init__(self) -> None:
         super().__init__()
         self.swa_tail_stores: list[SwaTailStore] = []
+        self.swa_tail_removes: list[tuple[bytes, int]] = []
 
 
 @dataclasses.dataclass
@@ -136,6 +162,33 @@ class _TailWant:
     digest: bytes
     boundary_tokens: int
     since: float
+    resumed: bytes | None = None
+    seq: Any = None
+
+
+@dataclasses.dataclass
+class _TailResume:
+    """Tails one request resumed from, for the superseded-tail policy."""
+
+    seq_token: int
+    keys: set[bytes]
+    last: bytes
+
+
+class _TailIndex:
+    """`_swa_tails` as the retention policy's index (`hashes`, `forget`)."""
+
+    verified_for_s = 0.0
+
+    def __init__(self, tails: OrderedDict) -> None:
+        self._tails = tails
+
+    @property
+    def hashes(self) -> OrderedDict:
+        return self._tails
+
+    def forget(self, key) -> None:
+        self._tails.pop(key, None)
 
 
 @dataclasses.dataclass
@@ -172,18 +225,30 @@ class StoreTailProbe:
     load resumes when the hit reaches it: its lease is then as fresh as the chunks'. A load that resumes at an older one renews that one itself.
     """
 
-    def __init__(self, namespace: str, world: int, known, saving) -> None:
+    def __init__(self, namespace: str, world: int, known, saving, retired=None) -> None:
         self._namespace = namespace
         self._world = int(world)
         self._known = known
         self._saving = saving
+        self._retired = retired
 
     def keys(self, hashes: bytes, chunks: int) -> tuple[list[bytes], list[str]]:
         """The digests of the boundaries to ask about, and their keys digest by digest, rank by rank."""
         found = [d for d in (chunk_digest(hashes, i) for i in range(chunks)) if d]
-        last = next((d for d in reversed(found) if self._known(d)), None)
+        retired = self._retired
+        last = next(
+            (
+                d
+                for d in reversed(found)
+                if self._known(d) and not (retired and retired(d))
+            ),
+            None,
+        )
         digests = [
-            d for d in found if d == last or not (self._known(d) or self._saving(d))
+            d
+            for d in found
+            if d == last
+            or not (self._known(d) or self._saving(d) or (retired and retired(d)))
         ]
         return digests, [key for d in digests for key in self.tail(d)]
 
@@ -202,6 +267,38 @@ class StoreTailProbe:
             for i, d in enumerate(digests)
             if all(code == 1 for code in codes[i * n : (i + 1) * n])
         ]
+
+    def missing(self, digests: list[bytes], codes: list) -> list[bytes]:
+        n, out = self._world, []
+        for i, d in enumerate(digests):
+            part = codes[i * n : (i + 1) * n]
+            if part and all(c in (0, 1) for c in part) and 0 in part:
+                out.append(d)
+        return out
+
+
+def _pages_per_tail_object(
+    num_swa_layers: int, num_full_layers: int, chunk_tokens: int, block_tokens: int
+) -> int:
+    """SWA pages one tail object holds: one full-attention chunk's bytes over
+    the SWA layers' pages (shared by the scheduler's key probe and the worker)."""
+    if not (
+        num_swa_layers
+        and num_full_layers
+        and block_tokens > 0
+        and chunk_tokens > 0
+        and chunk_tokens % block_tokens == 0
+    ):
+        return 1
+    return max(1, (num_full_layers * chunk_tokens) // (num_swa_layers * block_tokens))
+
+
+def _layer_counts(config: Any) -> tuple[int, int]:
+    """(SWA layers, full-attention layers) of the model's `layer_types`."""
+    hf = config.hf_config
+    types = list(getattr(getattr(hf, "text_config", hf), "layer_types", None) or ())
+    num_swa = types.count("sliding_attention")
+    return num_swa, len(types) - num_swa
 
 
 def _objects(pages, pages_per_object: int) -> list[list[int]]:
@@ -239,7 +336,23 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             "skipped_deadline": 0,
             "image_saved": 0,
             "image_failed": 0,
+            "tail_reclaimed": 0,
+            "tail_remove_refused": 0,
+            "tail_remove_dropped": 0,
+            "tail_remove_retried": 0,
         }
+        # ATOM_STORE_STATE_DROP_SUPERSEDED: one non-force remove batch at a time
+        # on a daemon thread of its own; a refusal (a reader's lease, -706) is
+        # retried after 13 s, twice, and a live generation stops a batch out
+        # from removing a tail stored or loaded again. A batch still inside the
+        # Store keeps the client open (`_stop_client_users`).
+        self._tail_removals = DeferredRemover(
+            self._swa_remove_tail_batch,
+            executor=lambda: DaemonExecutor("swa-tail-remove"),
+            on_done=self._note_swa_tail_removes,
+            warn_failed="[SWA-HYBRID] tail removal failed",
+            warn_no_thread="[SWA-HYBRID] no tail-remove thread",
+        )
         # the tails are read out of window images (`SwaWindowExport`, published by the runner and bound at registration) when the engine runs the window
         # checkpoint with `swa_tail_from_image`; the connector is built before the runner has sized the checkpoint, so registration decides
         self._swa_image = False
@@ -253,6 +366,8 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         self._swa_tail_ex = OffloadExecutor(
             max_workers=2, thread_name_prefix="swa-tail-load"
         )
+        self._swa_tail_copy_stream = None
+        self._swa_next_log = 0.0
         if self._swa_on:
             inner = (
                 self._do_save_req
@@ -319,6 +434,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         codec = super()._build_codec(full, transfer_tensors, num_blocks)
         self._swa_num_pages = pages
         self._swa_layers = len(swa)
+        self._swa_full_layers = len(full)
         return codec
 
     def _store_namespace(self) -> str:
@@ -333,7 +449,12 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         if not self._swa_on:
             return
         obj = self._swa_codec.bytes_per_block
-        ppo = max(1, self._chunk_bytes // obj)
+        ppo = _pages_per_tail_object(
+            self._swa_layers,
+            self._swa_full_layers,
+            int(self.chunk_size),
+            int(self._config.kv_cache_block_size),
+        )
         self._swa_pages_per_object = ppo
         self._swa_object_bytes = ppo * obj
         if self._swa_object_bytes > self._chunk_bytes:
@@ -396,7 +517,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
 
     def _swa_log_stats(self) -> None:
         now = time.monotonic()
-        if now < getattr(self, "_swa_next_log", 0.0):
+        if now < self._swa_next_log:
             return
         self._swa_next_log = now + 30.0
         logger.info(
@@ -427,6 +548,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
 
     def _swa_save_tail(self, req: SwaReqMeta, producer_event) -> bool:
         sp = req.swa_save
+        self._forget_queued_tail_remove((sp.digest,))
         pool, client, _ = self._registered()
         ppo, obj_bytes = self._swa_pages_per_object, self._swa_object_bytes
         objects = _objects(sp.pages, ppo)
@@ -509,21 +631,81 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
 
     # -- tails read out of window images -----------------------------------------------------------------------------------------------
     def _start_legs(self, metadata) -> None:
-        stores = getattr(metadata, "swa_tail_stores", None)
         try:
-            if stores:
-                self._start_swa_tail_stores(stores)
+            self._queue_swa_tail_removes(metadata)
+            if metadata.swa_tail_stores:
+                self._start_swa_tail_stores(metadata.swa_tail_stores)
         finally:
             super()._start_legs(metadata)
 
     def close(self) -> None:
         self._swa_store_ex.shutdown(wait=True)
+        self._tail_removals.close()
         super().close()
 
     def _stop_client_users(self) -> bool:
         # Closing the client under a tail load's get crashes the process. The pool refuses a tail handed over after this, and its load is reported failed.
         self._swa_tail_ex.shutdown(wait=True)
-        return super()._stop_client_users()
+        inflight = self._tail_removals.inflight
+        return super()._stop_client_users() and (inflight is None or inflight.done())
+
+    def _client_kept_open(self) -> None:
+        inflight = self._tail_removals.inflight
+        if inflight is None or inflight.done():
+            super()._client_kept_open()
+        else:
+            logger.warning("[SWA-HYBRID] tail removal in flight; client open")
+
+    def _sync_removal_stats(self) -> None:
+        remover = self._tail_removals
+        st = self._swa_stats
+        st["tail_reclaimed"] = remover.removed
+        st["tail_remove_refused"] = remover.refused
+        st["tail_remove_dropped"] = remover.dropped
+        st["tail_remove_retried"] = remover.retried
+
+    def _queue_swa_tail_removes(self, metadata) -> None:
+        remover = self._tail_removals
+        if not metadata.swa_tail_removes and not remover.has_pending():
+            return
+        enqueues = [
+            (bytes(digest), int(pages)) for digest, pages in metadata.swa_tail_removes
+        ]
+        cancels = []
+        for req in metadata.requests:
+            if isinstance(req, SwaReqMeta):
+                for spec in filter(None, (req.swa_save, req.swa_load)):
+                    cancels.append(bytes(spec.digest))
+        cancels += [bytes(st.digest) for st in metadata.swa_tail_stores]
+        remover.submit(enqueues, cancels)
+        self._send_swa_tail_removes()
+        self._sync_removal_stats()
+
+    def _forget_queued_tail_remove(self, digests) -> None:
+        self._tail_removals.cancel_keys([bytes(digest) for digest in digests])
+
+    def _send_swa_tail_removes(self) -> None:
+        self._tail_removals.send()
+
+    def _note_swa_tail_removes(self, future) -> None:
+        if self._tail_removals.note(future):
+            self._send_swa_tail_removes()
+            self._sync_removal_stats()
+            self._swa_log_stats()
+
+    def _swa_remove_tail_batch(self, batch):
+        client, namespace = self._client, self._namespace
+        ppo, rank, world = self._swa_pages_per_object, self._rank, self._world
+        outcomes = []
+        for digest, pages, _generation in batch:
+            if client is None or not namespace:
+                outcomes.append(RemoveOutcome.TERMINAL)
+                continue
+            nobj = max(1, -(-pages // ppo)) if ppo > 0 and pages > 0 else 1
+            keys = tail_keys(namespace, rank, world, digest, nobj)
+            codes = client.remove_many(keys, force=False)
+            outcomes.append(store_codes_outcome(codes))
+        return outcomes
 
     def _swa_tail_report(self, channel: str, operation, ok: bool) -> None:
         with self._lock:
@@ -606,10 +788,10 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         One stream per worker, shared by the tail executor's threads: a job's put is host-fenced behind its own window's copies, and sharing
         one stream makes that fence cover a sibling job's copies too, which costs at most the one window in flight.
         """
-        stream = getattr(self, "_swa_tail_copy_stream", None)
+        stream = self._swa_tail_copy_stream
         if stream is None:
             with _SWA_TAIL_LOCK:
-                stream = getattr(self, "_swa_tail_copy_stream", None)
+                stream = self._swa_tail_copy_stream
                 if stream is None:
                     with torch.cuda.device(self._codec.device):
                         stream = torch.cuda.Stream()
@@ -621,6 +803,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         the same window's pages.  `release` is called once the device has stopped reading the image's units (the last gather fenced).
         """
         export = self._swa_export
+        self._forget_queued_tail_remove((st.digest,))
         pool, client, _ = self._registered()
         obj_bytes, nobj = export.object_bytes, export.objects
         keys = tail_keys(self._namespace, self._rank, self._world, st.digest, nobj)
@@ -826,15 +1009,11 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
     """`MooncakeStoreOffloadScheduler` that arranges the SWA tail (saves, loads, the joint boundary) when the hybrid KV layout is on."""
 
     _step_meta_type = MuseSwaOffloadMetadata
-    # tails read out of window images (`bind_block_manager` turns it on with the checkpoint); a scheduler built by hand has none
-    _swa_image = False
-    _swa_wants: Mapping[int, _TailWant] = MappingProxyType({})
-    _swa_tail_ops: Mapping[Any, tuple[int, bytes, float]] = MappingProxyType({})
-    _swa_stuck: frozenset = frozenset()
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
         self._swa_on = swa_hybrid_enabled(config)
+        self._swa_image = False
         self._swa_wants = (
             {}
         )  # image hash -> the tail waiting for that image (`_on_windows_filed`)
@@ -842,10 +1021,16 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         self._swa_tails: OrderedDict[bytes, float] = (
             OrderedDict()
         )  # boundaries whose tail every rank stored
+        self._swa_tail_index = _TailIndex(self._swa_tails)
         self._swa_pending: dict[Any, tuple[bytes, float]] = (
             {}
         )  # save operation -> (digest, hold time)
         self._swa_inflight: set[bytes] = set()
+        self._swa_policy: SupersededImages | None = None
+        self._swa_policy_configured = False
+        self._swa_removed_parents = {}
+        self._swa_back_blocks = 0
+        self._swa_stuck: frozenset = frozenset()
         # tail windows pinned ahead of their save (request id -> (digest, hold time)); see `_prehold_tails`
         self._swa_pre: dict[str, tuple[bytes, float]] = {}
         self._swa_pre_missed: set[str] = (
@@ -853,7 +1038,10 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         )  # requests whose pre-hold found the window gone or the slots full: their save tries once more
         self._swa_load_digest: dict[str, bytes] = (
             {}
-        )  # request id -> the tail its load restores
+        )  # request id -> the tail its load restores (also the policy's in-flight load map)
+        # request id -> tails it resumed from, and tail digest -> boundary tokens at which its window lives
+        self._swa_resumed: OrderedDict[str, _TailResume] = OrderedDict()
+        self._swa_boundaries: OrderedDict[bytes, int] = OrderedDict()
         self._swa_ttl = float(self._store_cfg.save_abandon_timeout_s) + 10.0
         self.swa_stats = {
             "tail_saves": 0,
@@ -868,6 +1056,10 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
             "load_no_tail": 0,
             "load_no_pages": 0,
             "tail_dropped_on_fail": 0,
+            "tail_dropped_on_check": 0,
+            "tail_reclaimed": 0,
+            "tail_grace_queued": 0,
+            "tail_grace_cancelled": 0,
             "pre_held": 0,
             "pre_miss": 0,
             "pre_used": 0,
@@ -894,16 +1086,24 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
             self.install_hit_cap_hook(self._swa_hit_cap)
             # A joint load (KV with a draft ring's image) resumes at one boundary for both: the image is not enough there
             block_manager.host_window_ok = self._host_window_ok
+            self._swa_back_blocks = getattr(block_manager.swa, "back_blocks", 0)
+            self._configure_swa_reclaim()
             # Tails this process did not save (a restart, another engine on the Store) are found by key in the KV lookup's RPC
-            backend = getattr(getattr(self, "_lookup_client", None), "backend", None)
+            backend = getattr(self._lookup_client, "backend", None)
             if backend is not None and hasattr(backend, "window_probe"):
                 from atom.kv_transfer.offload import config as offcfg
 
+                policy = self._swa_policy
                 backend.window_probe = StoreTailProbe(
                     self._namespace,
                     offcfg.lmcache_replica_world_size(self._config),
                     lambda digest: digest in self._swa_tails,
                     lambda digest: digest in self._swa_inflight,
+                    retired=(
+                        (lambda digest: digest in policy.retired)
+                        if policy is not None
+                        else None
+                    ),
                 )
             logger.info(
                 "[SWA-HYBRID] offload scheduler: hit cap by SWA tail index installed (chunk %d)",
@@ -934,16 +1134,156 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
     def _swa(self):
         return self._block_manager.swa
 
+    def _sync_swa_policy_stats(self) -> None:
+        policy = self._swa_policy
+        if policy is None:
+            return
+        self.swa_stats.update(
+            tail_reclaimed=policy.images_retired,
+            tail_grace_queued=policy.images_grace_queued,
+            tail_grace_cancelled=policy.images_grace_cancelled,
+        )
+
+    def _configure_swa_reclaim(self) -> None:
+        if self._swa_policy_configured:
+            return
+        self._swa_policy_configured = True
+        enabled = store_drop_superseded_enabled(
+            self._config, label="[SWA-HYBRID] SWA tails"
+        )
+        self._swa_policy = (
+            SupersededImages(
+                grace_seconds=SUPERSEDED_GRACE_S,
+                defer_loads=True,
+                inflight_loads=self._swa_load_digest,
+            )
+            if enabled
+            else None
+        )
+        self._sync_swa_policy_stats()
+
+    def _swa_set_boundary(self, key: bytes, boundary: int) -> None:
+        self._swa_boundaries[key] = int(boundary)
+        self._swa_boundaries.move_to_end(key)
+        while len(self._swa_boundaries) > RETENTION_CAP:
+            self._swa_boundaries.popitem(last=False)
+
+    def _swa_note_resume(self, seq, digest: bytes, boundary: int = 0) -> None:
+        """`seq` resumed from the tail `digest` at `boundary` tokens (bounded)."""
+        policy = self._swa_policy
+        if policy is None:
+            return
+        sid = str(seq.id)
+        resume = self._swa_resumed.get(sid)
+        if resume is None or resume.seq_token != id(seq):
+            self._swa_resumed[sid] = _TailResume(id(seq), {digest}, digest)
+            counted = False
+        else:
+            counted = digest in resume.keys
+            resume.keys.add(digest)
+            resume.last = digest
+        self._swa_resumed.move_to_end(sid)
+        while len(self._swa_resumed) > RETENTION_CAP:
+            self._swa_resumed.popitem(last=False)
+        if boundary > 0:
+            self._swa_set_boundary(digest, boundary)
+        policy.resumed(self._swa_tail_index, digest, counted=not counted)
+
+    def _swa_resumed_for(self, seq) -> bytes | None:
+        resume = self._swa_resumed.get(str(seq.id))
+        return (
+            resume.last if resume is not None and resume.seq_token == id(seq) else None
+        )
+
+    def _swa_tail_parent(self, seq, boundary: int, new_digest: bytes) -> bytes | None:
+        if self._swa_policy is None:
+            return None
+        old = self._swa_resumed_for(seq)
+        return old if old not in (None, new_digest) and old in self._swa_tails else None
+
+    def _anchor_hash(self, seq, digest: bytes) -> int | None:
+        boundary = self._swa_boundaries.get(digest, 0)
+        hbs, toks = self._block_manager.hash_block_size, seq.token_ids
+        if boundary <= 0 or hbs <= 0 or boundary % hbs or len(toks) < boundary:
+            return None
+        chain = chained_block_hashes(toks, hbs, 0, boundary // hbs, int(seq.cache_seed))
+        return chain[-1] if chain else None
+
+    def _swa_page_shared(self, block_id: int, own: bool) -> bool:
+        return self._block_manager.swa.page_ref_count(block_id) > int(own)
+
+    def _hbm_shared(self, h: int, seq) -> bool:
+        bm = self._block_manager
+        bid = bm.kv.lookup(h)
+        if bid >= 0:
+            own = seq is not None and bid in seq.block_table
+            if bm.kv.block(bid).ref_count > int(own):
+                return True
+            if self._swa_page_shared(bid, seq is not None):
+                return True
+        if bm.swa_checkpoints is not None:
+            record = bm.swa_checkpoints.store.records.get(
+                bm.swa_checkpoints.store.lookup(h)
+            )
+            if record is not None and record.restores > 1:
+                return True
+        paged = bm.paged_state_checkpoints
+        return paged is not None and paged.restored_more_than_once(h)
+
+    def _grace_check(self, seq, parent: bytes, anchor_hash):
+        first = [seq]
+
+        def check() -> bool:
+            live = first.pop() if first else None
+            h = anchor_hash if live is None else self._anchor_hash(live, parent)
+            return h is not None and self._hbm_shared(h, live)
+
+        return check
+
+    def _swa_tail_stored(self, digest: bytes, ok: bool) -> None:
+        policy = self._swa_policy
+        if policy is None:
+            return
+        removed_parent = self._swa_removed_parents.pop(digest, None)
+        if not ok:
+            return
+        policy.stored(self._swa_tail_index, digest)
+        if removed_parent is not None:
+            parent, seq, boundary = removed_parent
+            if boundary:
+                self._swa_set_boundary(digest, boundary)
+            shared = self._grace_check(seq, parent, self._anchor_hash(seq, parent))
+            policy.superseded(self._swa_tail_index, parent, digest, shared_check=shared)
+            self._swa_resumed.pop(str(seq.id), None)
+        policy.drain_due(self._swa_tail_index)
+        self._sync_swa_policy_stats()
+
+    def _swa_tail_pages(self) -> int:
+        return self._swa_back_blocks or self._swa.back_blocks
+
     # -- joint boundary ----------------------------------------------------------------------------------------------------------------
     def _digest(self, hashes: bytes, boundary: int) -> bytes:
         c = boundary // self.chunk_size
         return hashes[(c - 1) * DIGEST_BYTES : c * DIGEST_BYTES]
 
     def _adopt_found_tails(self, seq) -> None:
-        """The tails the KV lookup of `seq` found in the Store join the index, as if this process had saved them."""
-        backend = getattr(getattr(self, "_lookup_client", None), "backend", None)
-        take = getattr(backend, "take_found_windows", None)
-        for digest in (take(str(seq.id)) if take is not None else ()):
+        """The tails the KV lookup of `seq` found in the Store join the index, as if this process had saved them;
+        the known tails that lookup verified gone leave it."""
+        client = self._lookup_client
+        if client is None:
+            return
+        backend = client.backend
+        take_dropped = getattr(backend, "take_dropped_windows", None)
+        dropped = set(take_dropped(str(seq.id))) if take_dropped is not None else set()
+        if dropped:
+            self.swa_stats["tail_dropped_on_check"] += sum(
+                self._swa_tails.pop(d, None) is not None for d in dropped
+            )
+        policy = self._swa_policy
+        retired = policy.retired if policy is not None else ()
+        for digest in backend.take_found_windows(str(seq.id)):
+            if digest in dropped or digest in retired:
+                continue
             if digest not in self._swa_tails:
                 self.swa_stats["tail_found"] = self.swa_stats.get("tail_found", 0) + 1
             self._swa_tails[digest] = time.monotonic()
@@ -953,7 +1293,11 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
 
     def _host_window_ok(self, seq, boundary: int) -> bool:
         """Whether the Store holds the SWA tail of `seq`'s prompt at `boundary` tokens: a chunk boundary whose tail every rank stored."""
-        return self._held_tail(seq, boundary) is not None
+        digest = self._held_tail(seq, boundary)
+        if digest is not None:
+            self._swa_note_resume(seq, digest, boundary)
+            return True
+        return False
 
     def _held_tail(self, seq, boundary: int) -> bytes | None:
         """The digest of the SWA tail of `seq`'s prompt at `boundary` tokens, None if the index has none there."""
@@ -986,7 +1330,9 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         chunks = min(int(hit) // self.chunk_size, len(hashes) // DIGEST_BYTES)
         tails = self._swa_tails
         for c in range(chunks, 0, -1):
-            if hashes[(c - 1) * DIGEST_BYTES : c * DIGEST_BYTES] in tails:
+            digest = hashes[(c - 1) * DIGEST_BYTES : c * DIGEST_BYTES]
+            if digest in tails:
+                self._swa_note_resume(seq, digest, c * self.chunk_size)
                 self.swa_stats["cap_hits"] += 1
                 return c * self.chunk_size
         self.swa_stats["cap_zero"] += 1
@@ -1058,6 +1404,9 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                     getattr(seq, "status", None),
                 )
             return req
+        parent = self._swa_tail_parent(seq, boundary, digest)
+        if parent is not None:
+            self._swa_removed_parents[digest] = (parent, seq, boundary)
         self._swa_pending[operation] = (digest, now)
         self._swa_inflight.add(digest)
         self.swa_stats["tail_saves"] += 1
@@ -1075,27 +1424,36 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         image is not at (the tail's is the state anchor, `_tail_boundary`; where that is off the chunk grid the two differ) gets no tail.
         """
         boundary = self._tail_boundary(seq)
-        if boundary <= 0:
-            return
-        match = [(k, h) for k, h in filed if k * self.virtual_block_size == boundary]
-        self.swa_stats["img_filed"] += len(filed)
-        if not match:
-            self.swa_stats["img_offgrid"] += 1
-            return
-        digest = self._digest(prompt_chunk_hashes(seq, self.chunk_size), boundary)
-        for _k, h in match:
-            if (
-                digest in self._swa_tails
-                or digest in self._swa_inflight
-                or any(w.digest == digest for w in self._swa_wants.values())
-            ):
-                self.swa_stats["img_dup"] += 1
-                continue
-            self._swa_wants[h] = _TailWant(digest, boundary, time.monotonic())
-            self.swa_stats["img_wanted"] += 1
-        while len(self._swa_wants) > _TAIL_WANTS_MAX:
-            self._swa_wants.pop(next(iter(self._swa_wants)))
-            self.swa_stats["img_expired"] += 1
+        policy = self._swa_policy
+        if boundary > 0:
+            match = [
+                (k, h) for k, h in filed if k * self.virtual_block_size == boundary
+            ]
+            self.swa_stats["img_filed"] += len(filed)
+            if match:
+                digest = self._digest(
+                    prompt_chunk_hashes(seq, self.chunk_size), boundary
+                )
+                resumed = self._swa_tail_parent(seq, boundary, digest)
+                for _k, h in match:
+                    if (
+                        digest in self._swa_tails
+                        or digest in self._swa_inflight
+                        or any(w.digest == digest for w in self._swa_wants.values())
+                    ):
+                        self.swa_stats["img_dup"] += 1
+                        continue
+                    self._swa_wants[h] = _TailWant(
+                        digest, boundary, time.monotonic(), resumed, seq
+                    )
+                    self.swa_stats["img_wanted"] += 1
+                while len(self._swa_wants) > _TAIL_WANTS_MAX:
+                    self._swa_wants.pop(next(iter(self._swa_wants)))
+                    self.swa_stats["img_expired"] += 1
+            else:
+                self.swa_stats["img_offgrid"] += 1
+        if policy is not None:
+            self._swa_resumed.pop(str(seq.id), None)
 
     def _lease_tail_images(self, meta) -> None:
         """Lease the READY images the wants wait for (at most `_TAIL_INFLIGHT_MAX` out at once, oldest want first) and hand their units to the workers."""
@@ -1124,15 +1482,17 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                 op, units = got
                 del self._swa_wants[h]
                 self._swa_tail_ops[op] = (h, want.digest, now)
-                self._swa_inflight.add(want.digest)
-                meta.swa_tail_stores.append(
-                    SwaTailStore(
-                        op,
-                        want.digest,
+                if want.resumed is not None:
+                    self._swa_removed_parents[want.digest] = (
+                        want.resumed,
+                        want.seq,
                         want.boundary_tokens,
-                        tuple(int(u) for u in units),
-                    )
+                    )  # (parent, seq, boundary)
+                self._swa_inflight.add(want.digest)
+                store = SwaTailStore(
+                    op, want.digest, want.boundary_tokens, tuple(map(int, units))
                 )
+                meta.swa_tail_stores.append(store)
                 self.swa_stats["img_leased"] += 1
                 self.swa_stats["tail_saves"] += 1
                 self.swa_stats["img_peak_leases"] = max(
@@ -1148,8 +1508,11 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                 self.swa_stats["img_expired"] += 1
 
     def has_pending_work(self) -> bool:
+        policy = self._swa_policy
         return (
-            len(self._swa_tail_ops) > len(self._swa_stuck) or super().has_pending_work()
+            len(self._swa_tail_ops) > len(self._swa_stuck)
+            or bool(policy is not None and policy.has_removes())
+            or super().has_pending_work()
         )
 
     def connector_completion(self, completion):
@@ -1160,10 +1523,10 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                 )
             return None
         if completion.channel == SWA_TAIL_STORED_CHANNEL:
-            rec = self._swa_tail_ops.pop(completion.operation_id, None)
-            if rec is None:
+            tail_op = self._swa_tail_ops.pop(completion.operation_id, None)
+            if tail_op is None:
                 return None  # a report of a lease this scheduler no longer has
-            _h, digest, _t = rec
+            _h, digest, _t = tail_op
             self._block_manager.swa_checkpoints.settle_source(completion.operation_id)
             self._swa_inflight.discard(digest)
             if completion.succeeded:
@@ -1174,16 +1537,17 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                 self.swa_stats["tail_saved"] += 1
             else:
                 self.swa_stats["tail_failed"] += 1
+            self._swa_tail_stored(digest, completion.succeeded)
             return None
         if completion.channel != SWA_SAVE_CHANNEL:
             return super().connector_completion(completion)
         operation = completion.operation_id
-        rec = self._swa_pending.pop(operation, None)
-        if rec is None:
+        pending = self._swa_pending.pop(operation, None)
+        if pending is None:
             return (
                 None  # expired or unknown: the hold is gone, so the tail is not trusted
             )
-        digest, _ = rec
+        digest, _ = pending
         self._swa_inflight.discard(digest)
         self._swa.release_hold(operation)
         if completion.succeeded:
@@ -1194,6 +1558,7 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
             self.swa_stats["tail_saved"] += 1
         else:
             self.swa_stats["tail_failed"] += 1
+        self._swa_tail_stored(digest, completion.succeeded)
         return None
 
     def _swa_drop_pre(self, sid: str) -> None:
@@ -1278,11 +1643,19 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
             for op in expired:
                 digest, _ = self._swa_pending.pop(op)
                 self._swa_inflight.discard(digest)
+                self._swa_removed_parents.pop(digest, None)
             if expired:
                 self._swa.expire_holds(now, self._swa_ttl)
         meta = super().build_connector_meta()
         if self._swa_on and self._swa_image:
             self._lease_tail_images(meta)
+        policy = self._swa_policy
+        if policy is not None:
+            policy.drain_due(self._swa_tail_index)
+            if removes := policy.take_removes():
+                pages = self._swa_tail_pages()
+                meta.swa_tail_removes = [(d, pages) for d in removes]
+            self._sync_swa_policy_stats()
         return meta
 
     # -- loads -------------------------------------------------------------------------------------------------------------------------
@@ -1308,6 +1681,8 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                 req,
                 swa_load=SwaLoadSpec(digest=b"", boundary_tokens=boundary, pages=()),
             )
+        policy = self._swa_policy
+        self._swa_note_resume(seq, digest, boundary)
         k = boundary // self.virtual_block_size
         try:
             pages = self._swa.reserve_for_load(seq.id, seq.block_table, k)
@@ -1318,7 +1693,10 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
             self.swa_stats["load_no_pages"] += 1
             pages = []
         self._swa_tails.move_to_end(digest)
-        self._swa_load_digest[str(seq.id)] = digest
+        if policy is not None:
+            policy.load_started(self._swa_tail_index, digest, token=str(seq.id))
+        else:
+            self._swa_load_digest[str(seq.id)] = digest
         return _as_swa_meta(
             req,
             swa_load=SwaLoadSpec(
@@ -1329,18 +1707,26 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
     def load_finished(self, req_id):
         done = super().load_finished(req_id)
         if done is not False:
-            self._swa_load_digest.pop(str(getattr(req_id, "req_id", req_id)), None)
+            rid = req_id_of(req_id)
+            digest = self._swa_load_digest.pop(rid, None)
+            if digest is not None and (policy := self._swa_policy) is not None:
+                policy.load_done(self._swa_tail_index, digest, token=str(rid))
+                policy.drain_due(self._swa_tail_index)
+                self._sync_swa_policy_stats()
         return done
 
     def load_failed(self, req_id):
         failed = super().load_failed(req_id)
         if failed is not False:
-            digest = self._swa_load_digest.pop(
-                str(getattr(req_id, "req_id", req_id)), None
-            )
-            if digest is not None and self._swa_tails.pop(digest, None) is not None:
-                # a tail the Store no longer serves (evicted) would fail every later load the same way: forget it until a request saves it again
-                self.swa_stats["tail_dropped_on_fail"] += 1
+            rid = req_id_of(req_id)
+            digest = self._swa_load_digest.pop(rid, None)
+            if digest is not None:
+                if self._swa_tails.pop(digest, None) is not None:
+                    self.swa_stats["tail_dropped_on_fail"] += 1
+                if (policy := self._swa_policy) is not None:
+                    policy.load_done(self._swa_tail_index, digest, token=str(rid))
+                    policy.drain_due(self._swa_tail_index)
+                    self._sync_swa_policy_stats()
         return failed
 
 
@@ -1359,6 +1745,7 @@ class MuseSwaStateScheduler(MooncakeStoreStateScheduler, MuseSwaScheduler):
     """The scheduler of an engine with the hybrid layout and a state tier."""
 
     _supports_early_block_release = True  # as `MuseSwaStateConnector`
+    _superseded_grace_s = SUPERSEDED_GRACE_S
 
 
 __all__ = [

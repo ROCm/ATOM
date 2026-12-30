@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from atom.config import Config
+from atom.config import Config, is_muse_spark_hf
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
@@ -60,10 +60,6 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
-from atom.model_engine.muse_admission_policy import (
-    TINY_RESUME_TOKENS,
-    MuseAdmissionPolicy,
-)
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
@@ -84,6 +80,10 @@ from atom.model_engine.state_runtime import (
     DEFAULT_STATE_RUNTIME,
     StateMaintenanceOps,
     StateRuntime,
+)
+from atom.models.muse_spark.admission_policy import (
+    TINY_RESUME_TOKENS,
+    MuseAdmissionPolicy,
 )
 from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
@@ -1162,14 +1162,7 @@ class Scheduler:
         self.admission_policy = MuseAdmissionPolicy.for_max_num_seqs(self.max_num_seqs)
         # The Muse Spark admission policy applies to Muse Spark models only;
         # other models keep the default prefill admission and ordering.
-        hf = getattr(config, "hf_config", None)
-        text = getattr(hf, "text_config", hf)
-        self._muse_admission = (
-            getattr(hf, "model_type", "") in ("muse_spark", "muse_spark_text")
-            or getattr(text, "model_type", "") in ("muse_spark", "muse_spark_text")
-            or "MuseSparkForConditionalGeneration"
-            in (getattr(hf, "architectures", None) or ())
-        )
+        self._muse_admission = is_muse_spark_hf(config.hf_config)
         if self._muse_admission:
             # One line that makes a recipe audit read the effective constants off
             # the server log instead of inferring them from prefill cadence.

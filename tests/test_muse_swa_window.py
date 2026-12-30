@@ -239,6 +239,33 @@ def test_prompt_end_window_survives_decoding_past_it():
     assert m.num_pinned == 0
 
 
+def test_prompt_end_window_survives_a_forward_running_past_a_late_anchor():
+    """The draft ring's late prompt-end anchor lets the prompt's prefill run
+    past the anchor to the prompt's end in one forward (`file_late_anchor`):
+    the SWA window behind the anchor must still be pinned and kept."""
+    m = SwaWindowManager(200, W, BS)
+    ids = list(range(1000, 1100))
+    pb = 40  # prompt-end anchor = 40 blocks, prompt ends at 48 blocks
+    m.prepare_step(1, ids, 0, 48 * BS, prompt_blocks=pb)
+    m.finish(1, ids, 48, pb)
+    assert m.gate(ids, pb) == pb
+    assert m.gate(ids, 48) == 48
+    assert m.num_pinned == 0
+
+
+def test_prompt_end_window_survives_decoding_past_a_late_anchor():
+    m = SwaWindowManager(200, W, BS)
+    ids = list(range(1000, 1100))
+    pb = 40
+    m.prepare_step(1, ids, 0, 48 * BS, prompt_blocks=pb)
+    for pos in range(48 * BS, 80 * BS):
+        m.prepare_step(1, ids, pos, pos + 1, prompt_blocks=pb)
+    m.finish(1, ids, 80, pb)
+    assert m.gate(ids, pb) == pb
+    assert m.gate(ids, 80) == 80
+    assert m.num_pinned == 0
+
+
 def test_pool_exhaustion_is_loud():
     m = SwaWindowManager(12, W, BS)
     with pytest.raises(SwaPoolExhausted):

@@ -27,7 +27,8 @@ def _ensure_flydsl():
     helper locally instead of reading lazily bound module globals.
     """
     global _flydsl_ready, flyc, fx, bld, bst, lds_ld, lds_st, rsrc, _run_compiled
-    global const_expr, gpu, range_constexpr, fmath, Int32, Int64, T
+    global const_expr, gpu, range_constexpr, rocdl, fmath, Int32, Int64, T
+    global div_rn, fp8_pack4
     if _flydsl_ready:
         return _run_compiled, fx
     import flydsl.compiler as flyc
@@ -40,9 +41,11 @@ def _ensure_flydsl():
         rsrc,
     )
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
-    from flydsl.expr import const_expr, gpu, range_constexpr
+    from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
     from flydsl.expr import math as fmath
     from flydsl.expr.typing import Int32, Int64, T
+
+    from atom.mono.device.ops import div_rn, fp8_pack4
 
     _flydsl_ready = True
     return _run_compiled, fx
@@ -256,14 +259,26 @@ def build_boundary(
     aux: bool = False,  # also write bf16/fp32(stream') into aux[row]
     aux_f32: bool = False,
     threads: int = 1024,
+    encode: bool = False,  # also write the next layer's E4M3 qkvg input (bit-exact encode_rows)
 ):
+    """Gate boundary kernel; ``encode`` adds the per-row E4M3 encode of ``out2``."""
     _ensure_flydsl()
     assert hidden % (_VEC * threads) == 0 or (hidden // _VEC) % threads == 0
     vpt = hidden // _VEC // threads
     waves = threads // _WAVE
     brow = hidden * 2  # bf16 row bytes
     frow = hidden * 4  # fp32 row bytes
-    name = f"muse_k1_boundary_h{hidden}_p{int(pre_w)}_n{int(norm2)}_a{int(aux)}{int(aux_f32)}_t{threads}"
+    if encode:
+        name = (
+            f"muse_k1_boundary_enc_h{hidden}_p{int(pre_w)}"
+            f"_a{int(aux)}{int(aux_f32)}_t{threads}"
+        )
+    else:
+        name = (
+            f"muse_k1_boundary_h{hidden}_p{int(pre_w)}_n{int(norm2)}"
+            f"_a{int(aux)}{int(aux_f32)}_t{threads}"
+        )
+    tiny_bits = 0x2B8CBCCC  # fp32(1e-12), the encode_rows floor
 
     @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def kernel(
@@ -276,6 +291,8 @@ def build_boundary(
         sout_addr: Int64,
         out2_addr: Int64,
         aux_addr: Int64,
+        codes_addr: Int64,
+        scale_addr: Int64,
         eps1: fx.Float32,
         eps2: fx.Float32,
     ):
@@ -291,7 +308,7 @@ def build_boundary(
         be_rs = rsrc(beta_addr, frow)
         if const_expr(pre_w):
             wp_rs = rsrc(wpre_addr, brow)
-        if const_expr(norm2):
+        if const_expr(norm2 or encode):
             w2_rs = rsrc(w2_addr, brow)
             o2_rs = rsrc(out2_addr + row * fx.Int64(brow), brow)
         if const_expr(aux):
@@ -299,8 +316,15 @@ def build_boundary(
                 aux_addr + row * fx.Int64(frow if aux_f32 else brow),
                 frow if aux_f32 else brow,
             )
+        if const_expr(encode):
+            codes_rs = rsrc(codes_addr + row * fx.Int64(hidden), hidden)
+            scales_rs = rsrc(scale_addr + row * fx.Int64(4), 4)
 
-        shared = fx.SharedAllocator(static=False).allocate(2 * waves * 4)._ptr
+        shared = (
+            fx.SharedAllocator(static=False)
+            .allocate((3 if encode else 2) * waves * 4)
+            ._ptr
+        )
         lds = fx.Int32(fx.ptrtoint(shared))
 
         def block_sum(val, region):
@@ -320,6 +344,19 @@ def build_boundary(
                     tot = vv[k] if tot is None else tot + vv[k]
             return tot
 
+        def block_max(val, region):
+            v = _wave_max(val)
+            base = fx.Int32(region * waves * 4)
+            if lane == fx.Int32(0):
+                lds_st(lds, base + wave * fx.Int32(4), v)
+            gpu.barrier()
+            tot = fx.Float32(lds_ld(lds, base, T.f32))
+            for wv in range_constexpr(1, waves):
+                tot = fx.maxnumf(
+                    tot, fx.Float32(lds_ld(lds, base + fx.Int32(wv * 4), T.f32))
+                )
+            return tot
+
         from flydsl.expr.typing import ReductionOp
 
         # The gate weights (alpha/beta), the second-norm weight and the residual
@@ -335,7 +372,7 @@ def build_boundary(
             pre_s.append(_ld_f32x8(s_rs, fb))
             pre_a.append(_ld_f32x8(al_rs, fb))
             pre_b.append(_ld_f32x8(be_rs, fb))
-            if const_expr(norm2):
+            if const_expr(norm2 or encode):
                 pre_w2.append(_ld_bf16x8(w2_rs, vi * fx.Int32(_VEC * 2)))
 
         xs = []
@@ -361,14 +398,51 @@ def build_boundary(
                     _st_f32x8(s2, ax_rs, fb)
                 else:
                     _st_bf16x8(s2, ax_rs, vi * fx.Int32(_VEC * 2))
-            if const_expr(norm2):
+            if const_expr(norm2 or encode):
                 s2s.append(s2)
                 part2 = part2 + (s2 * s2).reduce(ReductionOp.ADD, fx.Float32(0.0))
-        if const_expr(norm2):
+        if const_expr(encode):
+            inv2 = fmath.rsqrt(block_sum(part2, 1) * fx.Float32(1.0 / hidden) + eps2)
+            # ---- epilogue: bf16 out2 (unchanged) + its per-row E4M3 encode ----
+            xout = []
+            amax = fx.Float32(0.0)
+            for j in range_constexpr(vpt):
+                vi = tid + fx.Int32(j * threads)
+                vb = ((s2s[j] * inv2) * pre_w2[j]).to(fx.BFloat16)
+                bst(vb.bitcast(fx.Int32), o2_rs, vi * fx.Int32(_VEC * 2), 0, 0)
+                xf = vb.to(fx.Float32)
+                xout.append(xf)
+                for k in range_constexpr(_VEC):
+                    amax = fx.maxnumf(amax, fmath.absf(xf[k]))
+
+            amax = block_max(amax, 2)
+            scale = fx.maxnumf(
+                amax / fx.Float32(448.0), fx.Int32(tiny_bits).bitcast(fx.Float32)
+            )
+            r_scale = fx.Float32(1.0) / scale
+            r_is_zero = r_scale == fx.Float32(0.0)
+            if tid == fx.Int32(0):
+                bst(scale, scales_rs, fx.Int32(0), 0, 0)
+            for j in range_constexpr(vpt):
+                vi = tid + fx.Int32(j * threads)
+                xf = xout[j]
+                q = []
+                for k in range_constexpr(_VEC):
+                    q.append(
+                        _clamp_e4m3(_div_rn_e4m3(xf[k], scale, r_scale, r_is_zero))
+                    )
+                c0 = fp8_pack4(q[0], q[1], q[2], q[3])
+                c1 = fp8_pack4(q[4], q[5], q[6], q[7])
+                cb = vi * fx.Int32(8)
+                bst(c0, codes_rs, cb, 0, 0)
+                bst(c1, codes_rs, cb + fx.Int32(4), 0, 0)
+        elif const_expr(norm2):
             inv2 = fmath.rsqrt(block_sum(part2, 1) * fx.Float32(1.0 / hidden) + eps2)
             for j in range_constexpr(vpt):
                 vi = tid + fx.Int32(j * threads)
                 _st_bf16x8((s2s[j] * inv2) * pre_w2[j], o2_rs, vi * fx.Int32(_VEC * 2))
+
+    default_stream = fx.Stream(None)
 
     @flyc.jit
     def launch(
@@ -381,10 +455,12 @@ def build_boundary(
         sout_addr: Int64,
         out2_addr: Int64,
         aux_addr: Int64,
+        codes_addr: Int64,
+        scale_addr: Int64,
         rows: Int32,
         eps1: fx.Float32,
         eps2: fx.Float32,
-        stream: fx.Stream = fx.Stream(None),  # noqa: B008
+        stream: fx.Stream = default_stream,
     ):
         kernel(
             x_addr,
@@ -396,6 +472,8 @@ def build_boundary(
             sout_addr,
             out2_addr,
             aux_addr,
+            codes_addr,
+            scale_addr,
             eps1,
             eps2,
         ).launch(grid=(fx.Int64(rows), 1, 1), block=(threads, 1, 1), stream=stream)
@@ -466,9 +544,155 @@ def boundary_flydsl(
         s_out.data_ptr(),
         out2.data_ptr() if out2 is not None else z,
         aux.data_ptr() if aux is not None else z,
+        z,
+        z,
         M,
         float(eps1),
         float(eps2),
         fx.Stream(torch.cuda.current_stream()),
     )
     return s_out, out2
+
+
+# K1 boundary p1 + encode_rows: norm2 output is the next layer's E4M3 qkvg input.
+def _wave_max(x):
+    for off in (32, 16, 8, 4, 2, 1):
+        x = fx.maxnumf(x, x.shuffle_xor(off, _WAVE))
+    return x
+
+
+def _div_rn_e4m3(x, d, r, r_is_zero):
+    """``div_rn(x, d)`` rounded to fp32, plus the zero-magnitude sign fix-up and
+    the zero-divisor branch of the E4M3 encode."""
+    q0 = x * r
+    q = div_rn(x, d, r)
+    qb = q.bitcast(fx.Int32)
+    mag = qb & fx.Int32(0x7FFFFFFF)
+    sign = x.bitcast(fx.Int32) & fx.Int32(-0x80000000)
+    q = (mag == fx.Int32(0)).select((mag | sign).bitcast(fx.Float32), q)
+    return r_is_zero.select(q0, q)
+
+
+def _clamp_e4m3(v):
+    """``maxnum(v, -448)`` + select >448: NaN -> -448 and -0.0 keeps its sign."""
+    v = fx.maxnumf(v, fx.Float32(-448.0))
+    return (v > fx.Float32(448.0)).select(fx.Float32(448.0), v)
+
+
+def boundary_encode_flydsl(
+    x,
+    stream,
+    alpha,
+    beta,
+    eps1,
+    w_pre=None,
+    w2=None,
+    eps2=0.0,
+    aux=None,
+    threads=512,
+    codes_out=None,
+    scales_out=None,
+):
+    """``boundary_flydsl`` that also encodes the norm2 output to per-row E4M3
+    codes + fp32 scales: returns ``(stream, out2, codes, scales)``.
+
+    When ``codes_out`` / ``scales_out`` are supplied (preallocated reusable
+    ``[>=M, H]`` / ``[>=M, 1]`` buffers), the kernel writes into their leading
+    ``M`` rows in place without allocating per layer.
+    """
+    M, H = x.shape
+    assert x.dtype == torch.bfloat16 and stream.dtype == torch.float32
+    assert (
+        x.is_contiguous()
+        and stream.is_contiguous()
+        and alpha.is_contiguous()
+        and beta.is_contiguous()
+    )
+    assert w2 is not None, "the boundary encode needs the following norm's weight"
+    assert H == 8192, "boundary encode is built for the Muse hidden width"
+    if aux is not None:
+        assert aux.shape[1] == H and aux.is_contiguous() and aux.shape[0] >= M
+        assert aux.dtype in (torch.bfloat16, torch.float32)
+    s_out = torch.empty_like(stream)
+    out2 = torch.empty((M, H), dtype=torch.bfloat16, device=x.device)
+    codes = (
+        codes_out[:M]
+        if codes_out is not None
+        else torch.empty((M, H), dtype=torch.float8_e4m3fn, device=x.device)
+    )
+    scales = (
+        scales_out[:M]
+        if scales_out is not None
+        else torch.empty((M, 1), dtype=torch.float32, device=x.device)
+    )
+    if M == 0:
+        return s_out, out2, codes, scales
+    run, fx = _ensure_flydsl()
+    fn = build_boundary(
+        H,
+        w_pre is not None,
+        True,
+        aux is not None,
+        aux is not None and aux.dtype == torch.float32,
+        threads,
+        encode=True,
+    )
+    z = x.data_ptr()
+    run(
+        fn,
+        x.data_ptr(),
+        stream.data_ptr(),
+        w_pre.data_ptr() if w_pre is not None else z,
+        alpha.data_ptr(),
+        beta.data_ptr(),
+        w2.data_ptr(),
+        s_out.data_ptr(),
+        out2.data_ptr(),
+        aux.data_ptr() if aux is not None else z,
+        codes.data_ptr(),
+        scales.data_ptr(),
+        M,
+        float(eps1),
+        float(eps2),
+        fx.Stream(torch.cuda.current_stream()),
+    )
+    return s_out, out2, codes, scales
+
+
+_ENC_WARMED: set = set()
+
+
+def boundary_encode_warm_up(device=None, threads: int = 512):
+    """Build/load every boundary-encode FlyDSL variant before graph capture."""
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device(device)
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (idx, threads)
+    if key in _ENC_WARMED:
+        return
+    hidden = 8192
+    with torch.cuda.device(device):
+        x = torch.zeros((1, hidden), dtype=torch.bfloat16, device=device)
+        stream = torch.zeros((1, hidden), dtype=torch.float32, device=device)
+        alpha = torch.zeros((hidden,), dtype=torch.float32, device=device)
+        beta = torch.zeros((hidden,), dtype=torch.float32, device=device)
+        w_pre = torch.zeros((hidden,), dtype=torch.bfloat16, device=device)
+        w2 = torch.zeros((hidden,), dtype=torch.bfloat16, device=device)
+        aux_bf16 = torch.zeros((1, hidden), dtype=torch.bfloat16, device=device)
+        aux_f32 = torch.zeros((1, hidden), dtype=torch.float32, device=device)
+        for aux in (None, aux_bf16, aux_f32):
+            boundary_encode_flydsl(
+                x,
+                stream,
+                alpha,
+                beta,
+                1e-6,
+                w_pre=w_pre,
+                w2=w2,
+                eps2=0.0,
+                aux=aux,
+                threads=threads,
+            )
+    _ENC_WARMED.add(key)

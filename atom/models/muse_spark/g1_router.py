@@ -14,11 +14,12 @@ Rows above MAX_ROWS (prefill) take the original path untouched.  No environment 
 
 import torch
 
+from atom.models.muse_spark.fixed_fp8 import FP8_ROWS_MAX
 from atom.utils.custom_register import direct_register_custom_op
 
 HIDDEN = 8192
 EXPERTS = 256
-MAX_ROWS = 256
+MAX_ROWS = FP8_ROWS_MAX
 
 
 # row bucket (graph row counts 8, 16, 32, 64, 104..128) -> Triton split-K partial-GEMM config; swept on gfx950, cold weights, real decode row counts.
@@ -50,15 +51,17 @@ _CFG = {
 }
 
 
-# 129..256 rows reuse the 128-row config: same split-K shape, M is a launch argument
+# 129..256 rows reuse the 128-row config: same split-K shape, M is a launch argument.
+# 257..512 rows use the same config; M is only a launch argument of the same Triton kernel.
 _CFG[256] = _CFG[128]
+_CFG[512] = _CFG[128]
 
 
 def _bucket(rows: int) -> int:
-    for b in (8, 16, 32, 64, 128, 256):
+    for b in (8, 16, 32, 64, 128, 256, 512):
         if rows <= b:
             return b
-    return 256
+    return 512
 
 
 def split_weight(w: torch.Tensor) -> torch.Tensor:
@@ -81,37 +84,77 @@ ROUTE_WPB_SMALL = 1
 ROUTE_WPB_SMALL_MAX_ROWS = 32
 
 
-def _route_partials(p: torch.Tensor, bias: torch.Tensor):
+def _route_launch(
+    partials_or_merged: torch.Tensor, bias: torch.Tensor, *, merged: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One launch of the route kernel over either the router GEMM's split-K
+    partials ``[ks, rows, 512]`` or the merged FP32 GEMM output ``[rows, 4608]``
+    (``merged=True``; router hi 4096..4351, lo 4352..4607 read straight from the
+    strided row).  Both run the same scaled-sigmoid, bias selection, lowest-expert
+    tie break and renormalisation; no atomics, bit-identical across runs and ranks."""
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, current_stream_arg
     from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on
 
-    from atom.models.muse_spark.g1_route_kernel import build_g1_route_module
+    from atom.models.muse_spark.g1_route_kernel import (
+        MERGED_COLS,
+        WAVES_PER_BLOCK,
+        build_g1_route_module,
+    )
 
-    ks, rows = p.shape[0], p.shape[1]
-    assert p.dtype == torch.float32 and p.shape[2] == 2 * EXPERTS and p.is_contiguous()
+    if merged:
+        ks, rows = 1, partials_or_merged.shape[0]
+        assert (
+            partials_or_merged.dim() == 2 and partials_or_merged.shape[1] == MERGED_COLS
+        )
+    else:
+        rows, ks = partials_or_merged.shape[1], partials_or_merged.shape[0]
+        assert (
+            partials_or_merged.dim() == 3 and partials_or_merged.shape[2] == 2 * EXPERTS
+        )
+    assert (
+        partials_or_merged.dtype == torch.float32 and partials_or_merged.is_contiguous()
+    )
     assert (
         bias.dtype == torch.float32
         and bias.shape == (EXPERTS,)
         and bias.is_contiguous()
     )
-    weights = torch.empty((rows, 8), dtype=torch.float32, device=p.device)
-    ids = torch.empty((rows, 8), dtype=torch.int32, device=p.device)
-    device = p.device.index
+    weights = torch.empty(
+        (rows, 8), dtype=torch.float32, device=partials_or_merged.device
+    )
+    ids = torch.empty((rows, 8), dtype=torch.int32, device=partials_or_merged.device)
+    if rows == 0:
+        return weights, ids
+    device = partials_or_merged.device.index
     if torch._C._cuda_getDevice() != device:
         with torch.cuda.device(device):
-            return _route_partials(p, bias)
-    wpb = ROUTE_WPB_SMALL if rows <= ROUTE_WPB_SMALL_MAX_ROWS else 4
-    exe = _launcher_on(build_g1_route_module(int(ks), wpb), device)
+            return _route_launch(partials_or_merged, bias, merged=merged)
+    wpb = (
+        ROUTE_WPB_SMALL
+        if not merged and rows <= ROUTE_WPB_SMALL_MAX_ROWS
+        else WAVES_PER_BLOCK
+    )
+    exe = _launcher_on(build_g1_route_module(ks, wpb, merged), device)
     _run_compiled(
         exe,
-        p.data_ptr(),
+        partials_or_merged.data_ptr(),
         bias.data_ptr(),
         weights.data_ptr(),
         ids.data_ptr(),
         rows,
-        current_stream_arg(p.device),
+        current_stream_arg(partials_or_merged.device),
     )
     return weights, ids
+
+
+def route_merged(merged: torch.Tensor, bias: torch.Tensor):
+    """Route from the merged FP32 GEMM output ``merged [rows, 4608]`` (pre-expert columns
+    0..4095, router hi 4096..4351, router lo 4352..4607)."""
+    return _route_launch(merged, bias, merged=True)
+
+
+def _route_partials(p: torch.Tensor, bias: torch.Tensor):
+    return _route_launch(p, bias, merged=False)
 
 
 def _route_impl(

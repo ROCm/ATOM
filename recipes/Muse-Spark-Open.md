@@ -44,7 +44,8 @@ python -m atom.entrypoints.openai_server \
 Tips on server configuration:
 - Pass `--max-model-len`: the config advertises a 1M-token context.
 - Only the bf16 KV cache is validated so far.
-- There is no speculative decoding yet: the checkpoint has no MTP layers, and the DFlash2 draft (`RadixArk/Muse-Spark-Open-DFlash2`) is not supported in ATOM.
+- The DFlash2 draft (`RadixArk/Muse-Spark-Open-DFlash2`) is supported with lossless sampling (the verify step keeps the target distribution) on TP4 + EP4 (gfx950).
+- With the Mooncake Store offload (`mooncake_store`), set `ATOM_STORE_COEVICT_ORPHANS=1` and `ATOM_STORE_STATE_DROP_SUPERSEDED=1`: the latter also enables SWA-tail reclaim with a 360 s grace window for superseded state images and tails. Both are off by default in ATOM.
 - There is no Muse reasoning parser, so chat completions return the reasoning text in `content`.
 - The tokenizer does not add `<|begin_of_text|>` to raw completion prompts (the same as other serving stacks with this tokenizer).
 

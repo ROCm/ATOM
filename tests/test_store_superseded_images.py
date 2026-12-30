@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from atom.kv_transfer.offload import muse_swa as mswa
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import superseded_images
 from atom.model_engine import state_offload
@@ -364,7 +365,7 @@ def test_an_image_retired_again_is_held_anew(held):
 
 def test_a_retired_image_no_longer_remembered_is_not_removed(held, monkeypatch):
     """Past the cap a lookup may find it again; the removals held are bounded."""
-    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(superseded_images, "RETENTION_CAP", 2)
     index, policy = _index()
     for old in (4, 5, 6):
         _retire(index, old)
@@ -445,7 +446,7 @@ def test_the_prompt_chain_is_read_only_for_a_candidate(resumed, stored, shared):
 
 
 def test_the_policy_maps_are_bounded(monkeypatch):
-    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(superseded_images, "RETENTION_CAP", 2)
     index, policy = _index()
     for i in range(3):
         index.note_stored(i)
@@ -456,7 +457,7 @@ def test_the_policy_maps_are_bounded(monkeypatch):
 
 
 def test_every_policy_map_is_bounded(monkeypatch):
-    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(superseded_images, "RETENTION_CAP", 2)
     index, policy = _index()
     for i in range(3):
         index.on_restore(10 + i)  # HBM restores: _uses
@@ -539,3 +540,66 @@ def test_a_coordinator_record_restored_twice_is_shared():
     assert c.store.begin_restore(101, dst_slot=2) is not None
     assert c.restored_more_than_once(101)
     assert not c.restored_more_than_once(202)  # not in HBM
+
+
+# --- the 360 s grace window (Muse's state images / SWA tails) ----------------
+
+
+def _grace_index(clock, grace=mswa.SUPERSEDED_GRACE_S):
+    index = StateOffloadIndex(verified_for_s=5.0)
+    policy = index.retention = superseded_images.SupersededImages(
+        grace_seconds=grace, clock=lambda: clock.now
+    )
+    return index, policy
+
+
+def _grace_queued(clock):
+    index, policy = _grace_index(clock)
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared(), _prompt)
+    index.note_stored(9)  # 9's store landed: 4 waits out its grace
+    assert index.could_serve(4) and 4 in policy._grace and not policy.retired
+    return index, policy
+
+
+def test_a_grace_window_waits_360s_then_retires_and_removes_at_once(held, clock):
+    index, policy = _grace_queued(clock)
+    assert not policy.has_removes() and policy.take_removes() == []
+    clock.now += mswa.SUPERSEDED_GRACE_S - 1.0
+    assert policy.drain_due(index) == 0 and index.could_serve(4)
+    clock.now += 1.0
+    assert policy.drain_due(index) == 1
+    assert not index.could_serve(4) and 4 in policy.retired
+    # Under the grace (longer than the 11 s read-lease margin) the retirement
+    # has already waited out the lease: removal is due at once.
+    assert policy.has_removes() and policy.take_removes() == [4]
+
+
+@pytest.mark.parametrize("touch", ["load_started", "load_landed", "stored", "restored"])
+def test_a_touch_cancels_the_state_image_grace(held, clock, touch):
+    index, policy = _grace_queued(clock)
+    if touch == "load_started":
+        policy.load_started(index, 4)
+    elif touch == "load_landed":
+        assert index.request_load("r2", 4)
+        index.complete_load("r2")
+    elif touch == "stored":
+        index.note_stored(4)
+    else:
+        index.on_restore(4)
+    assert policy.images_grace_cancelled == 1
+    assert 4 not in policy._grace and policy._uses[4] >= 2
+    clock.now += 10 * mswa.SUPERSEDED_GRACE_S
+    assert policy.drain_due(index) == 0
+    assert index.could_serve(4) and not policy.retired and not policy.has_removes()
+
+
+def test_a_grace_window_without_a_retire_delay_removes_when_due(clock, monkeypatch):
+    # The delay is the real `_REMOVE_DELAY_S` (11 s) when there is no grace;
+    # with the 360 s grace it is 0.
+    monkeypatch.setattr(superseded_images, "_REMOVE_DELAY_S", REMOVE_DELAY_S)
+    index, policy = _grace_queued(clock)
+    clock.now += mswa.SUPERSEDED_GRACE_S
+    assert policy.drain_due(index) == 1
+    assert policy._pending[4] == clock.now
+    assert policy.take_removes() == [4]

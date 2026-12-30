@@ -753,11 +753,10 @@ def test_a_prefill_rebuilds_the_state_by_writing_the_ring(transfer, ring):
     ],
 )
 def test_only_a_pd_producer_gets_the_late_window(transfer, late):
-    """`state_rebuild` sets the late window (`late_anchor_tokens`) only where
-    late anchors are filed: a P/D producer. Its decode carries the same ring
-    (`extra_blocks`) and files none; an offload tier's kv_producer is no P/D
-    role."""
-    assert state_rebuild(_config(transfer=transfer)).late_anchor_tokens == late
+    """`late_anchor_tokens` sets the late window only where late anchors are
+    filed: a P/D producer. Its decode carries the same ring (`extra_blocks`)
+    and files none; an offload tier's kv_producer is no P/D role."""
+    assert dw.late_anchor_tokens(_config(transfer=transfer)) == late
 
 
 def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
@@ -840,7 +839,7 @@ def test_a_real_config_carries_the_rings_rebuild_to_the_block_manager(monkeypatc
         lookahead=14,
         block_size=config.kv_cache_block_size,
     )
-    rebuild = StateRebuild(ring.ring_tokens, 4096, ring.late_anchor_tokens)
+    rebuild = StateRebuild(ring.ring_tokens, 4096)
     assert config.state_rebuild == (rebuild if on else None)
 
 

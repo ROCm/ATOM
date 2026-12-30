@@ -53,7 +53,8 @@ def test_stack_imports_with_expected_entry_points(stack):
     assert hasattr(stack["triton"], "kernel_unified_attention")
     assert hasattr(stack["balanced_attn"], "balanced_verify_attention")
     assert hasattr(stack["qkvg"], "muse_qkvg_project")
-    assert hasattr(stack["k1_store"], "prologue_store")
+    assert hasattr(stack["k1_store"], "bind_prologue_store")
+    assert hasattr(stack["k1_store"], "PrologueStore")
     assert hasattr(stack["attn_reduce_tune"], "install_muse_reduce_tune")
     assert hasattr(stack["attn_split_tune"], "install_muse_draft_split")
     fly = stack["flydsl_attn"]
@@ -75,7 +76,9 @@ def test_fp8_projection_window(stack):
     assert not applies(32, is_prefill=False)
     assert applies(33, is_prefill=False)
     assert applies(128, is_prefill=False)
-    assert not applies(129, is_prefill=False)
+    assert applies(136, is_prefill=False)
+    assert applies(512, is_prefill=False)
+    assert not applies(513, is_prefill=False)
     assert not applies(64, is_prefill=True)
 
 
