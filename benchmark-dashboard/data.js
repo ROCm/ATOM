@@ -1,53 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798672084666,
+  "lastUpdate": 1798672343242,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Mei Fei",
-            "username": "MeiFei-May",
-            "email": "fmei@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "47da54aeb7ef5f325acf843bacd96e98d4a519d5",
-          "message": "ci(accuracy): diagnose Kimi zero scores (output length, samples, per-step weight checksums) (#4274)\n\n## Why\n\nKimi accuracy cases intermittently score 0 on the DO MI350X pool\n(`linux-atom-do-mi350x-8-k65lt-*`). A scan of `atom-test.yaml` runs from\n11/22 to 12/07 found 20 zero scores, all on k65lt and none on the pitt\npool:\n\n| Case | Zero scores |\n|---|---|\n| Kimi-K3.1-Pro DSpark | 8 |\n| Kimi-K3 DSpark | 4 |\n| Kimi-K3 | 3 |\n| Kimi-K3.1-Pro | 3 |\n| Kimi-K3 DSpark PP2 | 2 |\n\nThe commits involved are unrelated to each other, and the cases without\na drafter fail the same way, so the cause is not DSpark. In every\nzero-score run, every request generates to `max_gen_toks`. The logits\nare NaN, so every token is `!`.\n\nTwo more Kimi-K3.1-Pro failures happened on 12-08 between 02:40 and\n03:40 UTC, one of them on this PR. They ran on two different hosts and\nboth scored exactly 0.04397. That exact score is what an all-NaN run\nproduces, so the matching scores do not show a shared cause. Compared\nwith passing runs from the same window, the two failures had the same\nbase image digest, aiter wheel, installed packages, JIT modules and\n`tuned_fmoe` handling. About 50 Kimi runs since then have all passed,\nincluding one on one of the two failing hosts, so it does not reproduce\non demand.\n\nThis PR makes the next failure leave enough evidence to say where the\nweights went wrong. It changes reporting only. No pass/fail result\nchanges.\n\n## What\n\nEverything is enabled only for catalog cases with\n`\"output_length_check\": true`, which are the five Kimi cases. The\nworkflow sets `ATOM_DIAG_DIR` for these cases only. When it is unset,\nnothing in the engine changes.\n\n### Engine: weight checksums at each startup step\n\n`ModelRunner.state_checksum`\n(`atom/utils/debug_helper/state_checksum.py`) computes two int64 sums\nover the raw bytes of every model and drafter parameter and buffer: a\nplain sum and a position-weighted sum. Each tensor's row also records\nits NaN/Inf count (for float16, bfloat16 and float32) and its device\naddress. It only reads the tensors.\n\nEach rank writes these checksums itself at the following points. Because\neach rank writes them itself, pipeline stages are covered too:\n\n| Point | When |\n|---|---|\n| `post_load` | Weights are loaded and processed, before any kernel\nruns. This is the reference. |\n| `post_warmup` | After `warmup_model` |\n| `capture_bs<N>_q<Q>` | After each captured decode batch size. In\nmemory only; a file is written only if something changed. |\n| `capture_draft`, `capture_prefill` | After the drafter's graphs and\nthe prefill graphs |\n| `post_capture` | After all cudagraph capture |\n| `pre_eval`, `post_eval` | Before and after lm_eval, via `POST\n/debug/state_checksum` (`collective_rpc`; returns 501 under PP and P/D)\n|\n\nIf a point finds tensors that changed since the previous point, it also\nwrites three files:\n\n- `changes_<point>_<rank>.json`: for each changed tensor, the 1 MiB\nblock ranges that differ from `post_load`, with device addresses.\n- `dump_<point>_<rank>.pt`: the bytes in those ranges as they are now,\nup to 256 MiB per rank. These show whether the damage is bit flips,\nzeros, NaN, or another tensor's data.\n- `memmap_<point>_<rank>.json`: the caching allocator's segments and\nblocks, to show which buffer sits next to the damaged range.\n\nEach checkpoint takes about 1.1 s per rank on Kimi-K3.1-Pro (2656\ntensors). After each checkpoint the runner calls\n`torch.cuda.empty_cache()`, so the KV budget and the capture pool are\nthe same as in a run without diagnostics. The Kimi-K3.1-Pro capture pool\nwas 0.71 GB both before and after this change.\n\n### CI: what the Kimi jobs collect\n\n- **`output_length_health.py`** reads `atom:requests_finished_total` and\n`atom:generation_tokens_total` from `/metrics`. If the average output is\nat least 95% of `max_gen_toks`, it flags `all_hit_max_tokens` in the\nresult JSON and adds an `::error` annotation.\n- **`lm_eval --log_samples`** keeps every raw response in the diag\nartifact.\n- **`verify_model_files.py`** runs in the background while the server\nloads. It computes the sha256 of every `*.safetensors` file and compares\nit with the hub's LFS oid at the cached revision. It took 141 s for\nKimi's 96 shards and did not change the load time.\n- **`collect_diagnostics.sh`** runs before and after the eval. It\nrecords the host fingerprint (GPU UUIDs, driver, firmware, ECC, XGMI)\nand diffs the checkpoints tensor by tensor with\n`diff_state_checksums.py`, comparing content only. A changed weight\nshows up as an `::error`, naming the point, the tensor and its address\nranges.\n- **`fetch_diag_baseline.py`** finds the latest passing run of the same\ncase, preferring `main`. The job diffs `post_load` and `post_eval`\nagainst that run, which detects a bad load even when the weights never\nchange during the run.\n- Everything is uploaded as `diag-<model>`, separate from `accuracy-*`,\nso the dashboard does not read it. A passing Kimi job adds about 9 MB.\n\n### How to read a failure\n\n| First point that differs | Meaning |\n|---|---|\n| Disk sha256 differs from the hub | The cached checkpoint is bad |\n| `post_load` differs from the baseline | Corrupted during load: read,\nH2D copy or weight post-processing |\n| `post_warmup` or a `capture_*` point | A kernel or buffer wrote into\nthe weights. `changes_*.json` and `memmap_*.json` show which range and\nits neighbors. |\n| No point differs, but outputs are NaN | Not the weights: look at the\nKV cache, buffers or kernel selection |\n\n## Testing\n\n- Unit tests: `tests/test_state_checksum.py` (11 tests). They cover\nchecksum sensitivity, block localization including a short last block,\nthe `StateWatch` report and dump, and the NaN count.\n- On a 2-GPU lease outside CI, using the CI image\n`rocm/atom-dev:latest`:\n  - `black`, `ruff` and `bash -n` pass, and `pytest` passes.\n- A GPU self-test that writes NaN into a bf16 tensor and flips one bit\nin a uint8 tensor finds both ranges, the NaN count, the dump and the\nallocator map.\n- Qwen3-8B at TP2: all 21 checkpoints were written and none differed,\nthrough pre_eval and post_eval on a live server.\n- CI on this PR (run 48227991940):\n- Kimi-K3.1-Pro 0.973, Kimi-K3.1-Pro DSpark 0.970, Kimi-K3 DSpark PP2\n0.957.\n- Every in-run diff shows 0 changed tensors, and PP2's 8 stage ranks\nmatch the baseline.\n- PP2 runs with `--enforce-eager`, so `post_warmup` is its last\ncheckpoint before serving.\n\n## Checklist\n\n- [x] `black` and `ruff` pass (pre-checks green)\n- [x] `tests/test_state_checksum.py` passes\n- [x] No `@support_torch_compile` decorated files modified\n- [x] No model change and no new CI matrix entry (only a catalog flag on\nexisting Kimi entries)\n- [x] Does not affect accuracy: everything is gated on `ATOM_DIAG_DIR`,\nwhich only the flagged CI cases set",
-          "timestamp": "2026-12-09T16:43:32Z",
-          "url": "https://github.com/ROCm/ATOM/commit/47da54aeb7ef5f325acf843bacd96e98d4a519d5"
-        },
-        "date": 1796847251096,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro MTP3 TP8 accuracy (GSM8K)",
-            "value": 0.9447,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48343812638 | Threshold: 0.94 | Baseline: 0.9507 | BaselineModel: deepseek-ai/DeepSeek-V4-Pro | BaselineNote: DeepSeek V4-Pro MTP3 full GSM8K validation measured flexible-extract = 0.9507 ± 0.0060 with EAGLE speculative decoding. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9447 | fewshot: 5 | Model: /models/deepseek-ai/DeepSeek-V4-Pro"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro MTP3 TP8 MTP acceptance (%)",
-            "value": 64.47,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48343812638 | Threshold: 0.94 | Baseline: 0.9507 | BaselineModel: deepseek-ai/DeepSeek-V4-Pro | BaselineNote: DeepSeek V4-Pro MTP3 full GSM8K validation measured flexible-extract = 0.9507 ± 0.0060 with EAGLE speculative decoding. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9447 | fewshot: 5 | Model: /models/deepseek-ai/DeepSeek-V4-Pro"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro MTP3 TP8 avg toks/fwd (tok/fwd)",
-            "value": 2.93,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM-SGLang::DeepSeek-V4-Pro TP8 accuracy (GSM8K)",
-            "value": 0.95,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48343812638 | Threshold: 0.94 | Baseline: 0.953 | BaselineModel: deepseek-ai/DeepSeek-V4-Pro | BaselineNote: SGLang-ATOM DeepSeek V4-Pro TP8 measured GSM8K 5-shot flexible-extract = 0.9530 ± 0.0058 with num_concurrent=8. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9507 | fewshot: 5 | Model: /models/deepseek-ai/DeepSeek-V4-Pro"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -219702,6 +219657,64 @@ window.BENCHMARK_DATA = {
             "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 8192/1024 c=8 _tp",
             "value": 4,
             "unit": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangYajie",
+            "username": "Jasen2201",
+            "email": "yajizhan@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3a857ee748daec45ddea6cb5911360668c413407",
+          "message": "[P/D] pd_admission on a MoRIIO decode (#4955)\n\n### What\n`pd_admission` bounds how much of a decode's KV pool pending receives\nmay hold, and can keep room free for the running requests to grow. It\nrefused every consumer but Mooncake. A MoRIIO decode reserves its\ndestination blocks before the transfer in the same way, so it can fill\nits pool with pending receives too.\n\nA MoRIIO consumer now declares `supports_pd_admission`. Everything else\nthe controller asks for was already there: `pd_receive_block_offset`\nnames the first block a receive writes (0 unless a `write` keeps the\nprefix the decode holds), and the terminal reports go through the\nscheduler's common path. Credits do not decide when blocks are freed. An\naborted receive keeps its blocks and its credit until its worker\nreports, as before.\n\nA request that waits for a credit and is then aborted never tells its\nprefill to release the source blocks. Any receive that ends on `main`\nbefore it was allocated has the same gap (it waits for blocks or for a\nseat, or is aborted before its first admission pass). This change does\nnot close it, and no open PR does yet.\n\n### Switch\n`pd_admission.enabled` in the consumer's `--kv-transfer-config`, off by\ndefault. A MoRIIO decode that set it was refused at startup until now.\n\n### Tests\n`tests/test_pd_admission_moriio.py` runs the real scheduler, block\nmanager and MoRIIO scheduler connector: a receive past the budget waits\nfor the first forward of the one ahead; an aborted receive holds its\nblocks and credit until a success or failure report; a cached prefix is\ncharged when the receive rewrites it (`read`) and not when a push skips\nit (`write`); a producer is refused. The workers' reports are the\ntest's.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T14:25:25Z",
+          "url": "https://github.com/ROCm/ATOM/commit/3a857ee748daec45ddea6cb5911360668c413407"
+        },
+        "date": 1798672342162,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-vLLM::DeepSeek-R1-0528-MXFP4 TP8 accuracy (GSM8K)",
+            "value": 0.9356,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52787963155 | Threshold: 0.93 | Baseline: 0.93 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261230 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9318 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-R1-FP8 DP8+EP8 accuracy (GSM8K)",
+            "value": 0.9469,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52787963155 | Threshold: 0.93 | Baseline: 0.93 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261230 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9401 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-R1-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.9439,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52787963155 | Threshold: 0.93 | Baseline: 0.93 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261230 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9371 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4-Pro TP8 accuracy (GSM8K)",
+            "value": 0.9545,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52787963155 | Threshold: 0.94 | Baseline: 0.94 | BaselineModel: deepseek-ai/DeepSeek-V4-Pro | BaselineNote: 20-shot GSM8K local-completions coverage aligned with launch.sh/lm_eval.sh. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261230 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9553 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V4-Pro"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash DSpark TP4 accuracy (GSM8K)",
+            "value": 0.9265,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52787963155 | Threshold: 0.91 | Baseline: 0.9253 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: DeepSeek-V4.1 on the vLLM plugin. Three of these arguments are forced, not chosen: the runtime takes --kv-cache-dtype auto/bfloat16/nvfp4 and refuses the fp8 this harness supplies by default, prefix caching is refused because a block-table hit restores the compressed pages but not the per-request CSA2 state read alongside them (the harness already passes --no-enable-prefix-caching), and the two env vars are what keep cudagraph_mode at the FULL_AND_PIECEWISE the harness asks for instead of falling back to eager. max-model-len is 8192 because the checkpoint's own 1M would price the KV pool out of the box this was measured on. DSpark is fixed at 5 draft tokens by the model's config gate, and the draft is the target checkpoint's own mtp.* stages, so there is no separate draft model to point at. The draft needs its own kv_cache_dtype in the speculative config: it writes fp8_ds_mla onto the CacheConfig it would otherwise share with the target, which the target's gate then rejects. Baseline 0.9253 is the mean of two full 1319-question 20-shot runs of this recipe on fresh servers, 0.9249 and 0.9257 flexible-extract (strict within 0.0008 of flexible both times). Two runs, 0.08pp apart -- read that as a lower bound on the noise, not the noise. The non-speculative cell above measured 0.9303 the same way; the 0.5pp between them is well inside the 0.0072 standard error either run reports. The acceptance floors are the gate that matters here: verification is lossless w.r.t. the target, so a draft head that reads the wrong hidden states, or an output projection no checkpoint ever filled, leaves every answer correct and shows up only in these numbers. Measured 0.4729 and 0.4705 overall across the two runs, per position 0.7785/0.6243/0.4299/0.3214/0.2102 and 0.7898/0.6411/0.4248/0.3063/0.1906, against 0.008 overall when the target's LM head was not shared into the draft. The overall floor is 45.6%, the lower measured rate (47.05%) minus 1.5 percentage points, rounded to 0.1 as in #1557. The per-position floors remain at their original values. Coverage boundary, since max-model-len reads like one and is not: 8192 is sized for the KV pool (the checkpoint's own max_position_embeddings is 1048576), not for what the indexer sees. Measured, the 20-shot prompts are 3411 tokens at p50 and 3736 at most, so the token-level selection is exercised -- index_topk is 512, picked out of ~3.4k, past a sliding_window of 128. The block-level candidate stage is not: candidate_topk_blocks (2048) x candidate_block_size (8) is 16384 tokens, which 8192 cannot reach, so that stage never discards anything here. Raising max-model-len would NOT close that -- gsm8k's prompts are 3.4k whatever the limit is. Covering it needs a long-context task, not a bigger flag. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261230 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9265 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash TP4 accuracy (GSM8K)",
+            "value": 0.9242,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52787963155 | Threshold: 0.91 | Baseline: 0.9303 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: DeepSeek-V4.1 on the vLLM plugin. Three of these arguments are forced, not chosen: the runtime takes --kv-cache-dtype auto/bfloat16/nvfp4 and refuses the fp8 this harness supplies by default, prefix caching is refused because a block-table hit restores the compressed pages but not the per-request CSA2 state read alongside them (the harness already passes --no-enable-prefix-caching), and the two env vars are what keep cudagraph_mode at the FULL_AND_PIECEWISE the harness asks for instead of falling back to eager. max-model-len is 8192 because the checkpoint's own 1M would price the KV pool out of the box this was measured on. Baseline 0.9303 flexible-extract (strict identical) is one full 1319-question 20-shot run of this exact recipe, driven by .github/scripts/atom_oot_test.sh itself rather than a stand-in. One run, so read it as a point and not as a noise estimate: the 0.91 bar leaves 2pp, and a single red should be rerun before it is believed. This is the non-speculative cell; the DSpark one below shares every other argument, so the pair isolates speculation. Coverage boundary, since max-model-len reads like one and is not: 8192 is sized for the KV pool (the checkpoint's own max_position_embeddings is 1048576), not for what the indexer sees. Measured, the 20-shot prompts are 3411 tokens at p50 and 3736 at most, so the token-level selection is exercised -- index_topk is 512, picked out of ~3.4k, past a sliding_window of 128. The block-level candidate stage is not: candidate_topk_blocks (2048) x candidate_block_size (8) is 16384 tokens, which 8192 cannot reach, so that stage never discards anything here. Raising max-model-len would NOT close that -- gsm8k's prompts are 3.4k whatever the limit is. Covering it needs a long-context task, not a bigger flag. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261230 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9227 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
           }
         ]
       }
