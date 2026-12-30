@@ -23,13 +23,13 @@ def _random(shape, dtype=torch.float32):
     return torch.randn(shape, dtype=torch.float32, device="cuda").mul_(0.03).to(dtype)
 
 
-def _layer(hv=HV, kda=False, k=K, v=V):
+def _layer(hv=HV, kda=False, k=K, v=V, records=torch.bfloat16):
     shape = (hv, v, k) if kda else (hv, k, v)
     sk, su, sg = replay.replayssm_buffer_shapes(CAP, hv, k, v, kda)
     return (
         _random((SLOTS,) + shape),
-        _random((SLOTS,) + sk, torch.bfloat16),
-        _random((SLOTS,) + su, torch.bfloat16),
+        _random((SLOTS,) + sk, records),
+        _random((SLOTS,) + su, records),
         -_random((SLOTS,) + sg).abs(),
     )
 
@@ -98,9 +98,12 @@ class _Pool:
         plugin._materialize_track_states(self.linear, src, dst, steps)
 
 
+@pytest.mark.parametrize(
+    "records, near", [(torch.bfloat16, 1e-2), (torch.float32, 1e-5)]
+)
 @pytest.mark.parametrize("kda", [False, True])
-def test_single_native_matches_independent_recurrence(kda):
-    ckpt, bk, bu, bg = _layer(kda=kda, k=64 if kda else K)
+def test_single_native_matches_independent_recurrence(kda, records, near):
+    ckpt, bk, bu, bg = _layer(kda=kda, k=64 if kda else K, records=records)
     before = ckpt.clone()
     cursor = _index([8] + [0] * (SLOTS - 1))
     replay.replayssm_materialize(
@@ -117,7 +120,7 @@ def test_single_native_matches_independent_recurrence(kda):
         state = state * decay.exp()[:, :, None]
         state += bk[0, :, pos].float()[:, :, None] * bu[0, :, pos].float()[:, None, :]
     got = ckpt[4].float().transpose(1, 2) if kda else ckpt[4].float()
-    assert (got - state).norm() / state.norm().clamp_min(1e-12) < 1e-2
+    assert (got - state).norm() / state.norm().clamp_min(1e-12) < near
     before[4] = ckpt[4]
     assert torch.equal(ckpt, before)
     assert cursor.tolist() == [8] + [0] * (SLOTS - 1)

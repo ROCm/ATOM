@@ -1439,6 +1439,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_REPLAYSSM_CACHE_LEN": lambda: int(
         os.getenv("ATOM_REPLAYSSM_CACHE_LEN", "16")
     ),
+    # "fp32" | "bf16". Storage dtype of the k and u records of the KDA models;
+    # unset: the model dtype. With ATOM_GDN_SSM_DTYPE=fp32, "fp32" makes every
+    # stored byte of the recurrent state fp32.
+    "ATOM_REPLAYSSM_RECORD_DTYPE": lambda: (
+        os.getenv("ATOM_REPLAYSSM_RECORD_DTYPE", "").lower()
+    ),
     # "auto" | "serial" | "ut" | "mm".  Resolved once per record pool
     # (`resolve_replayssm_route`): in native ATOM, "auto" takes the gfx950
     # matrix-product verify ("mm") on its measured shape (Qwen3.8 TP1: GDN,
