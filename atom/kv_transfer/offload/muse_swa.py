@@ -1303,27 +1303,29 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         """The tail at the load's boundary, whose lease its renewal renews too: the lookup's may have run out in the wait."""
         keys = super()._keys_beside_chunks(seq, spec, leased)
         if self._swa_on:
-            digest = self._digest(
-                prompt_chunk_hashes(seq, self.chunk_size),
-                int(spec.lmcache_cached_tokens),
-            )
-            if digest not in leased:
+            digest = self._load_tail_digest(seq, spec)
+            if digest is not None and digest not in leased:
                 keys += self._lookup_client.backend.window_probe.tail(digest)
         return keys
+
+    def _load_tail_digest(self, seq, spec) -> bytes | None:
+        """The tail that the load of `spec` reads, None if it reads none."""
+        boundary = int(spec.lmcache_cached_tokens)
+        digest = self._digest(prompt_chunk_hashes(seq, self.chunk_size), boundary)
+        return digest if boundary > 0 and digest in self._swa_tails else None
 
     def _build_load_request(self, seq, load_spec, load_operation, transfer_end):
         req = super()._build_load_request(seq, load_spec, load_operation, transfer_end)
         if not self._swa_on:
             return req
         boundary = int(load_spec.lmcache_cached_tokens)
-        hashes = prompt_chunk_hashes(seq, self.chunk_size)
-        digest = self._digest(hashes, boundary)
+        digest = self._load_tail_digest(seq, load_spec)
         self.swa_stats["loads"] += 1
-        if boundary <= 0 or digest not in self._swa_tails:
+        if digest is None:
             self.swa_stats["load_no_tail"] += 1
             return _as_swa_meta(
                 req,
-                swa_load=SwaLoadSpec(digest=digest, boundary_tokens=boundary, pages=()),
+                swa_load=SwaLoadSpec(digest=b"", boundary_tokens=boundary, pages=()),
             )
         k = boundary // self.virtual_block_size
         try:

@@ -814,9 +814,14 @@ class KimiK3StateScheduling(StateOffloadFace):
         KV leg sent alone would resume the request, and its state load, sent
         later, would write a slot that is already running.
         """
-        kv_legs = {req.req_id for req in meta.requests if req.load_spec is not None}
+        kv_legs = self._kv_legs(meta)
         if kv_legs:
             self.enqueue_state_loads(self._block_manager.take_state_loads_of(kv_legs))
+
+    @staticmethod
+    def _kv_legs(meta) -> set:
+        """The ids of the requests whose KV load `meta` carries."""
+        return {req.req_id for req in meta.requests if req.load_spec is not None}
 
     def _may_emit_save(self) -> bool:
         """Nothing new goes out while the backend is stalled, and never more

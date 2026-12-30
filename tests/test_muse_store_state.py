@@ -432,6 +432,27 @@ def test_a_later_lookup_replaces_what_an_earlier_one_leased(
         scheduler.close()
 
 
+def test_a_load_that_reads_no_tail_renews_none(cluster, monkeypatch):
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        digest = scheduler._digest(prompt_chunk_hashes(seq, CHUNK), 2 * CHUNK)
+        load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=2 * CHUNK)
+        assert scheduler._keys_beside_chunks(seq, load) == []
+        scheduler._swa_tails[digest] = 0.0
+        tail = scheduler._lookup_client.backend.window_probe.tail(digest)
+        assert scheduler._keys_beside_chunks(seq, load) == list(tail) != []
+        nothing = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=0)
+        assert scheduler._keys_beside_chunks(seq, nothing) == []
+    finally:
+        scheduler.close()
+
+
 @pytest.mark.parametrize("async_renew", [False, True])
 @pytest.mark.parametrize("resumes_at_the_last", [True, False])
 def test_a_fresh_hit_is_renewed_when_its_lookup_did_not_lease_its_tail(
@@ -529,6 +550,7 @@ def test_a_loads_renewal_asks_for_its_window_tail_too(
         ]
         digest = hashes[3 * keys.DIGEST_BYTES : 4 * keys.DIGEST_BYTES]
         if hybrid:
+            scheduler._swa_tails[digest] = 0.0
             want += [
                 muse_swa.tail_keys(namespace, rank, 2, digest, 1)[0]
                 for rank in range(2)

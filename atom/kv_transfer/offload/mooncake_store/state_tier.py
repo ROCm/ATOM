@@ -919,7 +919,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     def _renew_lone_images(self, meta) -> None:
         """Renew the images of the state loads in `meta` that have no KV leg, whose
         renewal would ask for them: HBM still holds the KV."""
-        kv_legs = {req.req_id for req in meta.requests if req.load_spec is not None}
+        kv_legs = self._kv_legs(meta)
         keys = [
             key
             for req_id, h, _slot in meta.state_loads

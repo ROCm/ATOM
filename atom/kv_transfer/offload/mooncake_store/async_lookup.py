@@ -362,9 +362,9 @@ class AsyncStoreLookup(LookupClient):
             hits, self.discarded_hits = self.discarded_hits, {}
             return hits
 
-    def _renew(self, seq, start, end, *others):
+    def _renew(self, seq, start, end, *keys_beside_chunks):
         with self.backend_slot.take(renewal=True):
-            return self.backend.renew(seq, start, end, *others)
+            return self.backend.renew(seq, start, end, *keys_beside_chunks)
 
     def _renew_keys(self, keys):
         with self.backend_slot.take(renewal=True):
@@ -373,10 +373,12 @@ class AsyncStoreLookup(LookupClient):
     def _renewal_done(self, _future) -> None:
         self._renewing = False
 
-    def renew(self, seq, start, end, *others):
+    def renew(self, seq, start, end, *keys_beside_chunks):
         """Renew the read leases of tokens ``[start, end)``, and of the keys
-        ``others`` in the same call; 0 if it is not done in time."""
-        return self._renew_now(f"seq={seq.id}", self._renew, seq, start, end, *others)
+        ``keys_beside_chunks`` in the same call; 0 if it is not done in time."""
+        return self._renew_now(
+            f"seq={seq.id}", self._renew, seq, start, end, *keys_beside_chunks
+        )
 
     def renew_images(self, keys):
         """`renew` for state images whose loads read no chunks."""
