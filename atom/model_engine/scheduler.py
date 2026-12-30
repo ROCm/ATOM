@@ -1549,6 +1549,8 @@ class Scheduler:
         # requests added since the previous schedule, the delayer's to weigh
         self._arrived_requests = 0
         self._local_prefill_coalescing = False
+        # ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS: see `_over_context_cap`.
+        self._prefill_context_cap = envs.ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
@@ -2601,6 +2603,26 @@ class Scheduler:
         applies), False to block the queue on it."""
         walk = self.blocked_head_walk
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
+
+    def _over_context_cap(
+        self,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        end: int,
+    ) -> bool:
+        """Whether a request whose chunk would end at `end` tokens takes this
+        prefill step's contexts, each padded to whole hash blocks, past
+        ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS. Never for a step's first request,
+        so none starves: one left out heads the queue of the next step."""
+        if not self._prefill_context_cap or not scheduled_seqs:
+            return False
+        block = self.block_manager.hash_block_size
+        ends = [
+            seq.num_cached_tokens + chunk
+            for seq, chunk in zip(scheduled_seqs.values(), num_scheduled_tokens)
+        ]
+        padded = sum(-(-tokens // block) * block for tokens in (*ends, end))
+        return padded > self._prefill_context_cap
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads admission walks past once a request is parked that
@@ -3863,6 +3885,22 @@ class Scheduler:
             hbm_probe = decision.hbm_probe
             num_cached_blocks = decision.num_cached_blocks
             lookup_detachable = decision.is_lookup_detachable
+
+            # One that parks for a load computes nothing in this step. The
+            # decision says so of every tier hit, also of one HBM serves as far.
+            if not (
+                needs_remote_load
+                and self.kv_connector.loadable_tier_hit(
+                    seq, num_cached_blocks * self.block_manager.hash_block_size
+                )
+            ) and self._over_context_cap(
+                scheduled_seqs,
+                num_scheduled_tokens,
+                start + min(num_new_tokens, budget_remaining),
+            ):
+                # Back at the head after the pass; those behind are still tried.
+                prefix_waiters.append(seq)
+                continue
 
             if decision.is_offload_resume:
                 # Blocks already held from the pre-park allocate; no re-match,

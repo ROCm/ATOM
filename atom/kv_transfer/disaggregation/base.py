@@ -161,6 +161,12 @@ class KVConnectorSchedulerBase(ABC):
         """The tier hit armed for `seq`'s coming load, 0 when none."""
         return 0
 
+    def loadable_tier_hit(self, seq: Any, hbm_tokens: int) -> int:
+        """Where a tier load would bring a waiting `seq` whose HBM prefix ends
+        at `hbm_tokens`, by its lookup's answer; 0 when no load would run or
+        nothing has answered. A probe: it asks nobody and consumes nothing."""
+        return 0
+
     def cancel_pending_load(self, seq: Any) -> None:
         """Forget the load armed for `seq`."""
 
