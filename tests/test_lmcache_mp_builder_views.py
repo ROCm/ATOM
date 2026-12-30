@@ -445,13 +445,15 @@ def test_mla_builder_publishes_fp4_index_scale_plane_to_lmcache_mp(
         torch.testing.assert_close(physical, saved.flatten(), rtol=0, atol=0)
 
 
-def _fp4_gate_builder(cls, kv_transfer_config, *, hf_config=None):
+def _fp4_gate_builder(cls, kv_transfer_config, *, hf_config=None, layout="preshuffle"):
     """An FP4 builder whose pool is a sentinel: reaching it means the gate let
     the call through (`AttributeError`), a refusal is `NotImplementedError`."""
     builder = cls.__new__(cls)
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(
-            kv_transfer_config=kv_transfer_config, hf_config=hf_config
+            kv_transfer_config=kv_transfer_config,
+            hf_config=hf_config,
+            index_cache_layout=layout,
         )
     )
     builder.kv_pool = object()
@@ -519,13 +521,9 @@ def test_fp4_index_gate_still_refuses_single_index_region_readers(
         builder.get_kv_transfer_tensors()
 
 
-def test_fp4_index_gate_refuses_mooncake_for_a_builder_not_publishing_planes(
-    mla_builder_cls,
-):
-    """Kimi-K3's builders (`publishes_fp4_index_planes_for_pd = False`) stay
-    refused over Mooncake."""
-    builder = _fp4_gate_builder(mla_builder_cls, _MOONCAKE_PRODUCER)
-    builder.publishes_fp4_index_planes_for_pd = False
+def test_fp4_index_gate_refuses_mooncake_for_the_mfma_layout(mla_builder_cls):
+    """Mooncake P/D stages only the PRESHUFFLE planes; MFMA is refused."""
+    builder = _fp4_gate_builder(mla_builder_cls, _MOONCAKE_PRODUCER, layout="mfma")
     with pytest.raises(NotImplementedError, match="region map"):
         builder.get_kv_transfer_tensors()
 
@@ -536,9 +534,8 @@ def _host_bytes(address: int, num_bytes: int) -> torch.Tensor:
     )
 
 
-@pytest.mark.parametrize("layout", ["preshuffle", "mfma"])
 def test_mla_builder_stages_fp4_index_planes_for_a_mooncake_dcp_consumer(
-    mla_builder_cls, monkeypatch, layout
+    mla_builder_cls, monkeypatch
 ):
     """The last PP stage of a 4-layer target with one MTP layer (both own an
     indexer) publishes its FP4 data planes as `dsa.index_cache` and its e8m0
@@ -567,7 +564,7 @@ def test_mla_builder_stages_fp4_index_planes_for_a_mooncake_dcp_consumer(
             decode_context_parallel_size=1,
             kv_transfer_config={**_MOONCAKE_PRODUCER, "num_worker_threads": 1},
             kv_cache_block_size=64,
-            index_cache_layout=layout,
+            index_cache_layout="preshuffle",
             hf_config=SimpleNamespace(num_hidden_layers=4, index_head_dim=128),
         ),
         index_cache_layer_ids=(2, 3, 4),
@@ -581,7 +578,7 @@ def test_mla_builder_stages_fp4_index_planes_for_a_mooncake_dcp_consumer(
         index_rows_per_block=64,
         index_head_dim=128,
         index_fp4=True,
-        index_layout=layout,
+        index_layout="preshuffle",
     )
     num_blocks = 6
     pool.allocate(num_blocks, "cpu")
@@ -606,7 +603,7 @@ def test_mla_builder_stages_fp4_index_planes_for_a_mooncake_dcp_consumer(
     # Consumer (PP1): 5 KV rows, then 5 index data planes, then 5 scale planes.
     assert transfer.block_region_consumer_indices == [2, 3, 4, 7, 8, 9, 12, 13, 14]
     assert transfer.tp_replication_factor == 1
-    tables = fp4_index_row_byte_offsets(128, layout=layout)
+    tables = fp4_index_row_byte_offsets(128)
     slot_bytes = transfer.index_staging_region.unit_bytes
     for dcp_rank in range(4):
         plan = build_dcp_shard_plan(

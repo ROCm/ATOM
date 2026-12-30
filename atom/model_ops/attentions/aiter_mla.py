@@ -86,7 +86,7 @@ from atom.model_ops.indexer import (
     fp8_rows,
     packed_concat_rows,
 )
-from atom.model_ops.indexer.layout import MFMA, fp4_scale_byte
+from atom.model_ops.indexer.layout import MFMA, PRESHUFFLE, fp4_scale_byte
 from atom.model_ops.indexer.schedule import any_layer_skips_index_topk
 from atom.model_ops.indexer.workspace import (
     ConcatKeyWorkspace,
@@ -454,9 +454,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     # `__init__` decides these; the defaults serve builders assembled field by
     # field, as tests do.
     _indexer_fp4 = False
-    # Whether this builder's FP4 index data and scale regions are what a
-    # transport declaring `moves_fp4_index_planes` (Mooncake P/D) places.
-    publishes_fp4_index_planes_for_pd = True
     mtp_keeps_selection = False
     kv_format = None
 
@@ -1954,7 +1951,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             KVConnectorFactory.topology_region_readers_copy_whole_blocks(runner.config)
             or (
                 KVConnectorFactory.topology_region_readers_move_fp4_index(runner.config)
-                and self.publishes_fp4_index_planes_for_pd
+                and runner.config.index_cache_layout == PRESHUFFLE
             )
         ):
             # A P/D connector is handed one `INDEX_CACHE_ROLE` region per layer
@@ -1966,7 +1963,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # scale plane travel as two regions per layer (see below). So is
             # one registered with `moves_fp4_index_planes` (Mooncake P/D), which
             # places the scale plane by its `INDEX_SCALE_ROLE` and stages both
-            # planes onto a DCP shard, where this builder publishes them so.
+            # planes onto a DCP shard -- for the PRESHUFFLE layout only, the
+            # one whose row byte tables the staging gather knows.
             #
             # That is a statement about the REGION MAP, so it only binds the
             # transports that read one. Dense offload does not: it never looks
@@ -1986,7 +1984,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     "KV transfer that addresses the cache through the PAGE "
                     "region map is unsupported with the FP4 sparse indexer "
                     "unless every transport reading the map carries both index "
-                    "planes (lmcache_mp; mooncake P/D for this model): the other "
+                    "planes (lmcache_mp; mooncake P/D with the preshuffle "
+                    "index_cache_layout): the other "
                     "P/D backends and the hybrid/m3/kimi_k3 offload layouts "
                     "parse one index region per layer and cannot place its "
                     "separate e8m0 scale plane. Pass --index_cache_dtype fp8 to "
@@ -2161,9 +2160,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if self._indexer_fp4:
                 fp4_row_byte_offsets = [
                     table.to(first_index_page.device)
-                    for table in fp4_index_row_byte_offsets(
-                        index_head_dim, layout=runner.config.index_cache_layout
-                    )
+                    for table in fp4_index_row_byte_offsets(index_head_dim)
                 ]
             page_bytes = first_index_page.stride(0) * first_index_page.element_size()
             staging = torch.empty(
