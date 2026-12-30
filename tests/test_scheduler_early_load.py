@@ -878,15 +878,21 @@ def test_settled_early_owner_passes_a_head_blocked_by_decode_reservation(
     assert list(sched.waiting) == [owner, head]
 
 
-def test_a_load_in_flight_ahead_of_the_blocked_head_does_not_hide_it(
-    monkeypatch, seq_factory
+@pytest.mark.parametrize("ahead", ["loading", "waits for a load lane"])
+def test_what_admission_passes_ahead_of_the_blocked_head_does_not_hide_it(
+    monkeypatch, seq_factory, ahead
 ):
     """The head is the first request Phase 2 would try, so loads in flight ahead
-    of it do not stop a finished early load from being promoted past a head that
-    waits for the blocks it holds."""
+    of it, or requests set aside for a load lane, do not stop a finished early load
+    from being promoted past a head that waits for the blocks it holds."""
     sched = _sched(monkeypatch)
     head = seq_factory(list(range(16)))
     loading, done = _parked(sched, seq_factory, 2)
+    if ahead != "loading":
+        loading = seq_factory(list(range(16)))
+        monkeypatch.setattr(
+            sched, "_waits_for_load_lane", lambda seq: seq is loading, raising=True
+        )
     sched.block_manager.allocate(done)
     original = sched.block_manager.can_allocate_memoized
     monkeypatch.setattr(

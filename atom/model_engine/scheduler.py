@@ -2927,9 +2927,7 @@ class Scheduler:
         if conn is not None:
             prefetch = getattr(conn, "prefetch_lookups", None)
             if prefetch is not None:
-                prefetch(
-                    itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
-                )
+                prefetch(self._lookup_window())
         admission_ready = getattr(conn, "admission_ready", None)
         now = time.monotonic()
         live = set()
@@ -5970,7 +5968,15 @@ class Scheduler:
         if prefetch is not None:
             # Includes requests whose lookup will be detached: the lookup
             # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
-            prefetch(itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
+            prefetch(self._lookup_window())
+
+    def _lookup_window(self) -> Iterable[Sequence]:
+        """The head of `waiting` whose tier lookups are asked ahead of admission,
+        past the requests that wait for a load lane, as admission goes."""
+        waiting: Iterable[Sequence] = self.waiting
+        if self._load_lanes is not None:
+            waiting = (seq for seq in waiting if not self._waits_for_load_lane(seq))
+        return itertools.islice(waiting, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
 
     def _early_load_admit(
         self,
@@ -7480,12 +7486,15 @@ class Scheduler:
         head_blocked = False
         if settled_early:
             # The head is the first entry Phase 2 would try: it walks past the
-            # loads in flight and the settled resumes this pass promotes.
+            # loads in flight, the requests waiting for a load lane and the
+            # settled resumes this pass promotes.
             head = next(
                 (
                     seq
                     for seq in self.waiting
-                    if seq.status == SequenceStatus.WAITING and not completed(seq)
+                    if seq.status == SequenceStatus.WAITING
+                    and not completed(seq)
+                    and not self._waits_for_load_lane(seq)
                 ),
                 None,
             )

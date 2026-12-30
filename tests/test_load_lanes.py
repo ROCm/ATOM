@@ -325,6 +325,26 @@ def test_early_loads_leave_the_last_lane_and_pass_no_one_waiting(monkeypatch):
     assert _waiting_for_a_lane(sched) == loads[4:]
 
 
+def test_the_lookup_window_passes_the_requests_waiting_for_a_lane(monkeypatch):
+    monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", "3")
+    tier, asked = _Tier(), []
+    tier.prefetch_lookups = asked.extend
+    sched = _engine(monkeypatch, tier, 1)
+    loading, *set_aside = _add(sched, tier, 4)
+    _pass(sched)
+    assert _waiting_for_a_lane(sched) == set_aside
+    behind = _add(sched, tier, 3)
+    for ask in (sched._prefetch_waiting_lookups, sched.has_forward_work):
+        asked.clear()
+        ask()
+        assert asked == [loading, *behind[:2]]
+
+    tier.held.clear()  # a free lane: they are asked for again
+    asked.clear()
+    sched._prefetch_waiting_lookups()
+    assert asked == [loading, *set_aside[:2]]
+
+
 # -- the chunked tiers -------------------------------------------------------------
 
 
