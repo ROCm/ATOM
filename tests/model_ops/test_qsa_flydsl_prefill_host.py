@@ -569,3 +569,102 @@ def test_select_tokens_binds_reuses_and_invalidates_flydsl_scorer(
     # Releasing caches through bind_caches clears the binding.
     qa.Qwen4ExpAttention.bind_caches(layer, None, None, None, None)
     assert layer._flydsl_scorer is None
+
+
+@pytest.mark.parametrize("sharded", [False, True], ids=["unsharded", "sharded"])
+def test_select_tokens_fp8_index_cache_never_calls_flydsl_binder(
+    modules, monkeypatch, sharded
+):
+    """FP8 compressed index caches stay on ATOM's native scorer and never touch
+    the optional ROCm/aiter#9730 binder, even on >256-row prefills."""
+    qa = modules.qsa_attention
+    local_rows = 257
+    total_rows = local_rows * 2 if sharded else local_rows
+    index_q = torch.zeros(total_rows, 4, 128, dtype=torch.bfloat16)
+    fp8_cache = torch.zeros(4, 16, 1, 128, dtype=torch.uint8)
+    fp8_scale = torch.ones(4, 16, 1, dtype=torch.float32)
+    raw_cache = torch.zeros(4, 64, 1, 128, dtype=torch.bfloat16)
+    kv_cache = torch.zeros(4, 64, 1, 16, dtype=torch.bfloat16)
+
+    class _Indexer:
+        compress_ratio = 4
+        token_topk = 2048
+        is_norm_rope_fused = False
+
+        def project_qk(self, hidden, positions):
+            return index_q, index_q[:, :1]
+
+        def normalize_compressed_keys(self, pooled, positions):
+            return pooled
+
+    layer = SimpleNamespace(
+        indexer=_Indexer(),
+        rotary_emb=None,
+        _flydsl_scorer=None,
+    )
+    qa.Qwen4ExpAttention.bind_caches(
+        layer,
+        kv_cache,
+        kv_cache,
+        raw_cache,
+        fp8_cache,
+        compressed_key_scale=fp8_scale,
+    )
+    assert layer._flydsl_scorer is None
+
+    def forbid_bind(*args, **kwargs):
+        raise AssertionError("FP8 index cache must not access FlyDSL binder")
+
+    forwarded = []
+
+    def fake_select_tokens(q_arg, *args, **kwargs):
+        forwarded.append(("tokens", q_arg.shape[0], kwargs["flydsl_scorer"]))
+        return torch.zeros(q_arg.shape[0], 16, dtype=torch.int32)
+
+    def fake_select_groups(q_arg, *args, **kwargs):
+        forwarded.append(("groups", q_arg.shape[0], kwargs["flydsl_scorer"]))
+        return torch.zeros(q_arg.shape[0], 4, dtype=torch.int32), 16
+
+    forward_context = SimpleNamespace(
+        context=SimpleNamespace(is_prefill=True, is_draft=False)
+    )
+    monkeypatch.setattr(
+        qa.aiter_qsa,
+        "bind_qsa_paged_mqa_logits_flydsl",
+        forbid_bind,
+        raising=False,
+    )
+    for name, value in {
+        "get_forward_context": lambda: forward_context,
+        "qsa_store_rows": lambda *args: None,
+        "qsa_store_quantized_rows": lambda *args: None,
+        "qsa_compress_groups": lambda *args, **kwargs: (
+            torch.zeros(total_rows, 1, 128, dtype=torch.bfloat16),
+            torch.zeros(total_rows, dtype=torch.int32),
+        ),
+        "qsa_select_paged_tokens": fake_select_tokens,
+        "qsa_select_paged_groups": fake_select_groups,
+        "qsa_expand_block_indices": lambda groups, *a, **kw: torch.zeros(
+            total_rows, 16, dtype=torch.int32
+        ),
+    }.items():
+        monkeypatch.setattr(qa, name, value)
+
+    qsa = _qsa(modules, tokens=total_rows)
+    rows = (
+        SimpleNamespace(
+            start=0,
+            chunk=local_rows,
+            num_tokens=total_rows,
+            gather=lambda local: torch.zeros(total_rows, 4, dtype=torch.int32),
+        )
+        if sharded
+        else None
+    )
+    hidden = torch.zeros(total_rows, 16, dtype=torch.bfloat16)
+    positions = torch.arange(total_rows)
+    expected_callee = "groups" if sharded else "tokens"
+
+    qa.Qwen4ExpAttention._select_tokens(layer, hidden, positions, qsa, rows=rows)
+    assert layer._flydsl_scorer is None
+    assert forwarded == [(expected_callee, local_rows, None)]
