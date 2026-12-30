@@ -14,7 +14,7 @@ permissions: {}
 
 jobs:
   authorize:
-    if: vars.FORK_GPU_ENABLED == 'true' && (github.event_name == 'workflow_run' || github.event.pull_request.head.repo.fork)
+    if: github.event_name == 'workflow_run' || github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -54,14 +54,14 @@ jobs:
   test:
     needs: authorize
     if: needs.authorize.outputs.merge != ''
-    # Only disposable, isolated machines. Never route to the shared pool.
-    runs-on: atom-fork-gpu-ephemeral
+    # Same pool as main. Only trusted code runs on the host.
+    runs-on: linux-atom-do-mi350x-8
     timeout-minutes: 120
     concurrency: fork-gpu-${{ needs.authorize.outputs.merge }}
     permissions:
       contents: read
     env:
-      CONTAINER_NAME: atom_fork_gpu
+      CONTAINER_NAME: atom_fork_gpu_${{ github.run_id }}_${{ github.run_attempt }}
       ATOM_PYTHON_TAG: cp312
     steps:
       - uses: actions/checkout@v6
@@ -73,30 +73,42 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash .github/scripts/download_aiter_wheel.sh
+      - name: Prepare dependencies from the trusted default branch
+        run: |
+          docker run -d --name "$CONTAINER_NAME" --device=/dev/kfd --device=/dev/dri \
+            --group-add video --shm-size=64g --security-opt=no-new-privileges \
+            -w /workspace rocm/atom-dev:latest sleep infinity
+          bash .github/scripts/install_aiter_wheel.sh
+          docker cp . "$CONTAINER_NAME:/trusted"
+          docker exec -w /trusted "$CONTAINER_NAME" bash -ec '
+            git config --global --add safe.directory /trusted
+            pip install --upgrade "pybind11>=3.0.1" "setuptools>=61" wheel "setuptools_scm[toml]>=6.2"
+            pip install -e ".[tracing,grpc,test]"
+            pip uninstall -y atom
+          '
+          docker cp .github/scripts/run_gpu_unit_tests.sh "$CONTAINER_NAME:/tmp/gpu.sh"
+          docker cp .github/scripts/run_compile_only_unit_tests.sh "$CONTAINER_NAME:/tmp/compile.sh"
+          docker network disconnect bridge "$CONTAINER_NAME"
+          test "$(docker inspect -f '{{len .NetworkSettings.Networks}}' "$CONTAINER_NAME")" = 0
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.authorize.outputs.merge }}
           path: candidate
           persist-credentials: false
-      - name: Start a clean container without credentials or shared caches
-        run: |
-          docker run -d --name "$CONTAINER_NAME" --device=/dev/kfd --device=/dev/dri \
-            --group-add video --shm-size=64g -v "$PWD/candidate:/workspace" \
-            -w /workspace rocm/atom-dev:latest sleep infinity
-          bash .github/scripts/install_aiter_wheel.sh
-          docker cp .github/scripts/run_gpu_unit_tests.sh "$CONTAINER_NAME:/tmp/gpu.sh"
-          docker cp .github/scripts/run_compile_only_unit_tests.sh "$CONTAINER_NAME:/tmp/compile.sh"
       - name: Install candidate and run both suites
         run: |
+          docker cp candidate/. "$CONTAINER_NAME:/workspace"
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
           docker exec "$CONTAINER_NAME" bash -ec '
             git config --global --add safe.directory /workspace
-            pip install --upgrade "pybind11>=3.0.1"
-            pip install -e ".[tracing,grpc,test]"
+            pip install --no-index --no-deps --no-build-isolation -e ".[tracing,grpc,test]"
             bash /tmp/compile.sh
             bash /tmp/gpu.sh
           '
       - if: always()
-        run: docker rm -f "$CONTAINER_NAME" || true
+        run: docker rm -fv "$CONTAINER_NAME" || true
 
   report:
     needs: [authorize, test]
