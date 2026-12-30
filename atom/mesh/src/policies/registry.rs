@@ -772,6 +772,63 @@ mod tests {
             .wants_tokens());
     }
 
+    /// A `cache_aware` inside the session table gets its tree from the registry: a
+    /// listed regular pool's through `init_cache_aware_policy`, a listed prefill pool's
+    /// through `init_pd_cache_aware_policies`. Unseeded, it places at random (`no_tree`).
+    #[tokio::test]
+    async fn the_registry_seeds_a_cache_aware_in_the_session_table() {
+        use crate::config::{SessionAffinityConfig, SessionAffinityPool};
+        use crate::core::{BasicWorkerBuilder, WorkerRegistry};
+        use crate::policies::{SelectWorkerInfo, SessionAffinityPolicy, SessionAffinityScope};
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        };
+        let registry = PolicyRegistry::with_session_affinity(
+            config.clone(),
+            SessionAffinityConfig {
+                pools: vec![SessionAffinityPool::Regular, SessionAffinityPool::Prefill],
+                ..Default::default()
+            }
+            .settings(),
+        );
+        let worker = |url: &str, worker_type| {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(worker_type)
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+        let regular = vec![worker("http://w:8000", WorkerType::Regular)];
+        let model = registry.on_worker_added("m", None);
+        registry.init_cache_aware_policy("m", &regular);
+        let prefill = vec![worker(
+            "http://p:8000",
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )];
+        let workers = WorkerRegistry::new();
+        workers.register(prefill[0].clone());
+        registry.set_prefill_policy(
+            registry.create_pool_policy(&config, SessionAffinityScope::Prefill),
+        );
+        registry.init_pd_cache_aware_policies(&workers);
+        for (policy, pool) in [(model, regular), (registry.get_prefill_policy(), prefill)] {
+            assert!(policy
+                .as_any()
+                .downcast_ref::<SessionAffinityPolicy>()
+                .is_some());
+            let (_, decision) = policy
+                .select_with_decision(&pool, &SelectWorkerInfo::default())
+                .await;
+            assert_ne!(decision.branch, "no_tree");
+        }
+    }
+
     /// The tiers handed to the registry reach every cache-aware policy with their weights,
     /// whoever created it and whenever: the default policy, one a worker's `policy` label
     /// asks for by name, and the PD pools' policies set before and after the tiers.

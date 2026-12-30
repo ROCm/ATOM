@@ -186,9 +186,13 @@ router logs a warning at startup when the session settings were changed.
   `hit` only what its prompt grew by since the session's previous request (a
   prompt that shrank is charged whole). Another policy in a listed prefill
   pool keeps its own charge on a placement (`agentic`: the tokens the worker
-  does not hold; the others: the whole prompt) and is charged on a `hit` the
-  same growth. The PD routers charge these tokens to
-  the prefill worker and release them when the prefill leg ends;
+  does not hold; the others: the whole prompt when the router tokenized it,
+  0 when it did not, as for `random`, `round_robin`, `power_of_two` or
+  `cache_aware` without KV events over HTTP) and is charged on a `hit` the
+  same growth, sized from the routing text when the prompt is not tokenized.
+  `agentic` in a listed regular pool is charged the same way.
+  The PD routers charge these tokens to the prefill worker and release them
+  when the prefill leg ends;
 - `inherit` (`dp_sticky` only): first request of a session whose `x-dynamo-parent-session-id`
   header names another session that is pinned, not idle for too long, has no
   failed request since it was placed, and whose worker is a usable candidate:

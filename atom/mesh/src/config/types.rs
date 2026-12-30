@@ -1133,8 +1133,9 @@ impl RouterConfig {
         if affinity.mode == SessionAffinityMode::Soft && !soft_moves {
             warnings.push(
                 "--session-affinity-mode soft moves sessions only under cache_aware in a pool \
-                 --session-affinity-pools lists, and no listed pool runs it: sessions are \
-                 kept as in hard mode"
+                 --session-affinity-pools lists, and no configured policy of a listed pool is \
+                 cache_aware: sessions are kept as in hard mode, except on workers whose \
+                 policy label selects cache_aware in a listed regular pool"
                     .to_string(),
             );
         }
@@ -1443,6 +1444,11 @@ mod tests {
         let soft = warnings(&regular, &cache_aware, true, &[]);
         assert_eq!(soft.len(), 1);
         assert!(soft[0].contains("--session-affinity-mode soft"), "{soft:?}");
+        // A worker's policy label can still select cache_aware in the regular pool.
+        assert!(
+            soft[0].contains("policy label selects cache_aware"),
+            "{soft:?}"
+        );
         assert_eq!(
             warnings(&regular, &PolicyConfig::Random, true, &[Regular]),
             soft

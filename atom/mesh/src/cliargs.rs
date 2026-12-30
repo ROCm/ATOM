@@ -380,7 +380,8 @@ pub struct CliArgs {
     /// worker is over `--balance-abs-threshold` and `--balance-rel-threshold` against
     /// the least-loaded worker, only in a pool `--session-affinity-pools` lists; other
     /// policies keep the binding. Soft with no listed pool running `cache_aware` acts
-    /// as hard, and the router warns at start-up.
+    /// as hard, and the router warns at start-up; a worker's policy label that selects
+    /// `cache_aware` in a listed regular pool still moves that worker's sessions.
     #[arg(
         long,
         default_value = "hard",
