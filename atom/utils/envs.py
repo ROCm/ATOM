@@ -265,6 +265,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS": lambda: _nonnegative_int_env(
         "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS", 32
     ),
+    # With ATOM_PREFILL_SHORT_FIRST_ROWS: "arrival" (default) or "left", fewest
+    # new tokens left first inside the short and the long tier.
+    "ATOM_PREFILL_SHORT_FIRST_ORDER": lambda: (
+        os.getenv("ATOM_PREFILL_SHORT_FIRST_ORDER", "arrival").strip().lower()
+        or "arrival"
+    ),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},

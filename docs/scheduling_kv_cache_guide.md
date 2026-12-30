@@ -156,11 +156,24 @@ Arrival order holds inside each group and nothing overtakes a request that
 cannot be admitted now. A step overtakes a request when it gives prefill to a
 later arrival and none to the request, so a queue of short requests alone
 never reaches the bound, and a long prompt that reaches it goes ahead of the
-short ones until its prefill is done. A server with a KV connector, with
+short ones until its prefill is done.
+
+With `ATOM_PREFILL_SHORT_FIRST_ORDER=left` the short and the long group each
+go fewest new tokens left first instead of by arrival (arrival breaks ties),
+the prompts in progress included: of two long prompts in progress, the one
+nearer its end gets the step's chunk first. The front group keeps arrival
+order, so the starvation bound above is unchanged: a request that more
+work-light arrivals keep overtaking goes to the front after
+`ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps.
+
+With a KV connector (P/D, KV offload) a request whose tier load has landed (it
+owns its blocks) and one whose tier lookup admission waits for keep their place
+in the front group; a request with a longer tier hit than HBM hit counts what
+follows the tier hit; a request parked for a remote or tier load ends the walk
+of `waiting`, as one that cannot be admitted does. A server with
 `--enable-rapidserve`, with `--scheduler-delay-factor`, with
 `--enable-mixed-prefill-decode`, or with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or
-`ATOM_SCHED_PARTIAL_RESERVE_TOKENS` (the waiting-queue order and partial
-reserve that do run with a KV connector) does not start with the switch set.
+`ATOM_SCHED_PARTIAL_RESERVE_TOKENS` does not start with the switch set.
 
 `docs/environment_variables.md` lists these switches and
 `ATOM_DP_SESSION_PREFIX_OWNER_TOKENS`, which places a new session on the rank

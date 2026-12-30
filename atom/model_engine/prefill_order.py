@@ -16,13 +16,14 @@ Phase 2 by nothing and keeps no state.
 
 `ShortestFirstAdmission` (ATOM_SCHED_SHORTEST_FIRST_AGE_S,
 ATOM_SCHED_PARTIAL_RESERVE_TOKENS) sorts the head of `waiting` shortest prefill
-first and leaves part of Phase 1's budget to the waiting requests; unlike the
-order below it runs with a KV connector.
+first and leaves part of Phase 1's budget to the waiting requests.
 
 `ShortFirstOrder` (ATOM_PREFILL_SHORT_FIRST_ROWS) puts the requests with little
 prefill left ahead of the long prompts, inside a step the DP group has already
 agreed on: the delayer's decision, the step's cost target and the long-prefill
-cap are not its to change.
+cap are not its to change. With ATOM_PREFILL_SHORT_FIRST_ORDER=left each of its
+two length tiers goes fewest new tokens left first, the prompts in progress
+included, instead of by arrival.
 """
 
 from __future__ import annotations
@@ -119,9 +120,20 @@ class ShortFirstOrder(ArrivalOrder):
     victim until it is admitted again, and a request that `max_skips` steps
     have overtaken until its prefill is done, which bounds how long a long
     prompt can be starved. The rest goes by the prefill work left, short ahead
-    of long. Arrival order (`Sequence.arrive_time`) holds inside each group.
-    "Left" is after prefix reuse: a waiting request is asked what the cache
-    serves it now, a partial prefill has its own progress.
+    of long. Arrival order (`Sequence.arrive_time`) holds inside each group,
+    or with `by_left` (ATOM_PREFILL_SHORT_FIRST_ORDER=left) inside the front
+    tier only: the short and the long tiers then go fewest tokens left first,
+    arrival breaking ties, so of two long prompts in progress the one nearer
+    its end gets the step's chunk first. "Left" is after prefix reuse: a
+    waiting request is asked what the cache serves it now (or what follows a
+    longer tier hit, which admission loads first), a partial prefill has its
+    own progress.
+
+    With a KV connector, a request whose tier load has landed (it owns its
+    blocks) and one whose tier lookup admission would wait for are of the
+    front tier: moving the first back would hold its blocks longer, and
+    admission walks past the second, which keeps its place, as in arrival
+    order.
 
     A step overtakes a request when it gives prefill to a later arrival and
     none to the request, which had prefill left and could have been admitted.
@@ -148,10 +160,13 @@ class ShortFirstOrder(ArrivalOrder):
     count has grown since the last step was given prefill in it.
     """
 
-    def __init__(self, rows: int, long_rows: int, max_skips: int) -> None:
+    def __init__(
+        self, rows: int, long_rows: int, max_skips: int, by_left: bool = False
+    ) -> None:
         self.rows = rows
         self.long_rows = long_rows
         self.max_skips = max_skips
+        self.by_left = by_left
         # Steps that overtook each request still on its way.
         self._overtaken: dict[int, int] = {}
         # The last step, settled at the start of the next (`_settle`): the
@@ -195,6 +210,14 @@ class ShortFirstOrder(ArrivalOrder):
     def _aged(self, seq_id: int) -> bool:
         return 0 < self.max_skips <= self._overtaken.get(seq_id, 0)
 
+    @staticmethod
+    def _fewest_left(partials: list[Sequence]) -> list[Sequence]:
+        """Prompts in progress, fewest tokens left first, then by arrival."""
+        return sorted(
+            partials,
+            key=lambda seq: (seq.num_tokens - seq.num_cached_tokens, _arrival(seq)),
+        )
+
     def resume(
         self,
         sched: Scheduler,
@@ -219,6 +242,9 @@ class ShortFirstOrder(ArrivalOrder):
                     front.append(seq)
                 else:
                     long.append(seq)
+            if self.by_left:
+                short = self._fewest_left(short)
+                long = self._fewest_left(long)
         ahead = self._order_waiting(sched)
         counts = num_seqs_prefill, num_batched_tokens
         if front or short:
@@ -312,10 +338,12 @@ class ShortFirstOrder(ArrivalOrder):
         first of `waiting`: those go ahead of the long prompts in progress."""
         bm = sched.block_manager
         hbs = bm.hash_block_size
+        connector = sched.kv_connector is not None
         front: list[Sequence] = []
-        short: list[Sequence] = []
-        late: list[Sequence] = []
-        moved = False
+        # Each with the tokens it has left, for `by_left`.
+        short: list[tuple[int, Sequence]] = []
+        late: list[tuple[int, Sequence]] = []
+        walked: list[Sequence] = []
         for seq in itertools.islice(sched.waiting, sched.max_num_seqs):
             if (
                 seq.status
@@ -328,27 +356,47 @@ class ShortFirstOrder(ArrivalOrder):
                 or bm.shared_prefix_pending(seq)
             ):
                 break
+            if connector and (
+                # Its tier load has landed: it owns its blocks.
+                sched._is_offload_prefill_resume(seq)
+                # Admission walks past it until its tier lookup answers.
+                or sched._head_waits_on_tier_lookup(seq)
+            ):
+                self._waited.append((seq, seq.num_forwards))
+                walked.append(seq)
+                front.append(seq)
+                continue
             # The exact probe's answer; the walk is memoised across steps.
             cached_blocks = bm.can_allocate_memoized(seq)
             if cached_blocks < 0:
                 break
             self._waited.append((seq, seq.num_forwards))
+            walked.append(seq)
             # Waiting after a batch it has been in: `Scheduler.preempt` put it
             # back.
             if seq.num_forwards or self._aged(seq.id):
                 front.append(seq)
-                moved = moved or bool(short or late)
+                continue
+            resume = cached_blocks * hbs
+            # A longer tier hit is loaded before the forward: what follows it
+            # is the work left.
+            tier = seq.offload_joint.kv_prefix_tokens if connector else 0
             # A replayed hit starts below itself, and those rows are work left
             # too.
-            elif _hit_prefill_tokens(bm, seq, cached_blocks * hbs) <= self.rows:
-                short.append(seq)
-                moved = moved or bool(late)
+            if tier > resume:
+                left = max(0, seq.num_tokens - tier)
             else:
-                late.append(seq)
-        if moved:
-            for _ in range(len(front) + len(short) + len(late)):
+                left = _hit_prefill_tokens(bm, seq, resume)
+            (short if left <= self.rows else late).append((left, seq))
+        if self.by_left:
+            # Stable: arrival order breaks ties, as `waiting` holds it.
+            short.sort(key=lambda entry: entry[0])
+            late.sort(key=lambda entry: entry[0])
+        order = front + [seq for _, seq in short] + [seq for _, seq in late]
+        if any(a is not b for a, b in zip(walked, order)):
+            for _ in walked:
                 sched.waiting.popleft()
-            sched.waiting.extendleft(reversed(front + short + late))
+            sched.waiting.extendleft(reversed(order))
         return len(front) + len(short)
 
 
@@ -508,6 +556,11 @@ class ShortestFirstAdmission(ArrivalOrder):
         return reserve
 
 
+# ATOM_PREFILL_SHORT_FIRST_ORDER: how `ShortFirstOrder` orders inside its
+# short and long tiers.
+SHORT_FIRST_TIER_ORDERS = ("arrival", "left")
+
+
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
@@ -580,13 +633,21 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
                 f"--max-num-batched-tokens ({sched.max_num_batched_tokens}); "
                 f"got {long_rows}"
             )
-        if sched.kv_connector is None:
-            return ShortFirstOrder(
-                rows, long_rows, envs.ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS
+        tier_order = envs.ATOM_PREFILL_SHORT_FIRST_ORDER
+        if tier_order not in SHORT_FIRST_TIER_ORDERS:
+            raise ValueError(
+                "ATOM_PREFILL_SHORT_FIRST_ORDER must be one of "
+                f"{', '.join(SHORT_FIRST_TIER_ORDERS)}; got {tier_order!r}"
             )
-        # A connector parks, promotes and re-queues requests in `waiting` by
-        # its own rules; this order has not been written for them.
-        refusal = "a KV connector (prefill/decode disaggregation, KV offload)"
+        # With a KV connector, requests it parks for a load stop the walk of
+        # `waiting` and the ones it resumes or waits a lookup for keep their
+        # place (`_order_waiting`).
+        return ShortFirstOrder(
+            rows,
+            long_rows,
+            envs.ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS,
+            by_left=tier_order == "left",
+        )
     one = len(switches) == 1
     raise ValueError(
         f"{' and '.join(switches)} {'does' if one else 'do'} not apply with "

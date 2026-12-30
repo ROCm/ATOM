@@ -1025,14 +1025,20 @@ def test_rapidserve_decode_scheduler_refuses_it_too(monkeypatch):
         DecodeScheduler(MockConfig(enable_rapidserve=True), disagg_cu_shm_name="")
 
 
-def test_refuses_a_kv_connector(monkeypatch):
-    """Not written for a connector's parked and promoted requests: a scheduler
-    that has one does not start with the switch set, instead of ignoring it."""
-    from atom.utils import forward_context
-
-    monkeypatch.setattr(forward_context, "get_kvconnector", lambda *args: object())
-    with pytest.raises(ValueError, match="does not apply with a KV connector"):
-        _sched(monkeypatch, rows=4)
+def test_runs_with_a_kv_connector(monkeypatch):
+    """A P/D producer or a server with a KV offload tier gets the order too:
+    the requests its connector parks, resumes or waits a lookup for are
+    handled in `_order_waiting` (below)."""
+    sched = _sched(monkeypatch, rows=4)
+    sched.kv_connector = object()
+    config = SimpleNamespace(
+        enable_rapidserve=False,
+        scheduler_delay_factor=0,
+        enable_mixed_prefill_decode=False,
+    )
+    assert isinstance(
+        prefill_order.choose_prefill_order(sched, config), ShortFirstOrder
+    )
 
 
 def test_the_order_is_bound_once(monkeypatch):
@@ -1043,3 +1049,158 @@ def test_the_order_is_bound_once(monkeypatch):
     # A later change of the environment does not reach a running scheduler.
     monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "0")
     assert sched.prefill_order is order
+
+
+# ATOM_PREFILL_SHORT_FIRST_ORDER=left: fewest new tokens left first inside the
+# short and the long tier, the prompts in progress included.
+
+
+def _ordered(monkeypatch, order, **kwargs):
+    monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ORDER", order)
+    return _sched(monkeypatch, **kwargs)
+
+
+def test_the_tier_order_defaults_to_arrival(monkeypatch):
+    monkeypatch.delenv("ATOM_PREFILL_SHORT_FIRST_ORDER", raising=False)
+    assert envs.ATOM_PREFILL_SHORT_FIRST_ORDER == "arrival"
+    assert _sched(monkeypatch, rows=4).prefill_order.by_left is False
+    # With the short-first order off the value is not read at all.
+    monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ORDER", "nonsense")
+    assert _sched(monkeypatch, rows=0).prefill_order is ARRIVAL_ORDER
+    with pytest.raises(ValueError, match="ATOM_PREFILL_SHORT_FIRST_ORDER"):
+        _sched(monkeypatch, rows=4)
+    assert _ordered(monkeypatch, " Left ", rows=4).prefill_order.by_left is True
+    assert _ordered(monkeypatch, "", rows=4).prefill_order.by_left is False
+
+
+@pytest.mark.parametrize("order", ["arrival", "left"])
+def test_arrival_tier_order_is_the_two_tier_order(monkeypatch, seq_factory, order):
+    """`arrival` is the order as it was: step for step the same batches as
+    with the switch unset. `left` differs on the same load."""
+    steps = []
+    for value in (None, order):
+        if value is None:
+            monkeypatch.delenv("ATOM_PREFILL_SHORT_FIRST_ORDER", raising=False)
+            sched = _sched(monkeypatch, rows=4)
+        else:
+            sched = _ordered(monkeypatch, value, rows=4)
+        prompts = [
+            _prompt(seq_factory, 1000 * i, n)
+            for i, n in enumerate((40, 24, 4, 12, 4, 32), start=1)
+        ]
+        taken = []
+        for tick in range(10):
+            if tick < len(prompts):
+                sched.add(prompts[tick])
+            taken.append([(prompts.index(seq), n) for seq, n in _step(sched)])
+        steps.append(taken)
+    assert (steps[0] == steps[1]) == (order == "arrival")
+
+
+@pytest.mark.parametrize("order", ["arrival", "left"])
+def test_left_admits_the_fewest_tokens_left_first(monkeypatch, seq_factory, order):
+    """Three long prompts waiting: by arrival the first two take the step, by
+    tokens left the two shortest do."""
+    sched = _ordered(monkeypatch, order, rows=2)
+    a = _prompt(seq_factory, 1000, 40)
+    b = _prompt(seq_factory, 2000, 24)
+    c = _prompt(seq_factory, 3000, 12)
+    sched.extend([a, b, c])
+    if order == "arrival":
+        assert _step(sched) == [(a, 8), (b, 8)]
+    else:
+        assert _step(sched) == [(c, 8), (b, 8)]
+        assert list(sched.waiting) == [a]
+
+
+def test_left_counts_what_follows_the_prefix_hit(monkeypatch, seq_factory):
+    """The key is the work left after prefix reuse, not the prompt length:
+    of two long prompts the one whose 36-token prefix is cached (4 left) goes
+    ahead of a 12-token cold one."""
+    sched = _ordered(monkeypatch, "left", rows=2, enable_prefix_caching=True)
+    bm = sched.block_manager
+    prefix = list(range(100, 136))
+    first = seq_factory(prefix)
+    bm.allocate(first, 0)
+    bm.hash_blocks(first, len(prefix))
+    bm.deallocate(first)
+    cold = _prompt(seq_factory, 1000, 12)
+    hot = seq_factory(prefix + [500, 501, 502, 503])
+    sched.extend([cold, hot])
+    assert _step(sched) == [(hot, 4), (cold, 8)]
+
+
+@pytest.mark.parametrize("by_left", [False, True])
+def test_left_resumes_the_prompt_in_progress_nearest_its_end_first(
+    monkeypatch, seq_factory, by_left
+):
+    sched = _ordered(monkeypatch, "arrival", rows=2)
+    a = _prompt(seq_factory, 1000, 40)
+    b = _prompt(seq_factory, 2000, 12)
+    sched.extend([a, b])
+    assert _step(sched) == [(a, 8), (b, 8)]
+    sched.prefill_order.by_left = by_left
+    if by_left:
+        assert _step(sched) == [(b, 4), (a, 8)]
+    else:
+        assert _step(sched) == [(a, 8), (b, 4)]
+
+
+@pytest.mark.parametrize("max_skips", [0, 1, 3, 5])
+def test_left_bounds_the_wait_under_adversarial_arrivals(
+    monkeypatch, seq_factory, max_skips
+):
+    """The worst case of fewest-left-first: every step brings prompts with
+    fewer tokens left than the long one, enough to fill the step. Without the
+    bound (0) it never gets a token; with it, it gets its first chunk on the
+    step after `max_skips` overtakes and a chunk of every step after that,
+    whatever keeps arriving, until its prefill is done."""
+    sched = _ordered(monkeypatch, "left", rows=2, max_skips=max_skips)
+    long = _prompt(seq_factory, 1000, 64)
+    sched.add(long)
+    given = []
+    for tick in range(16):
+        if long.num_cached_tokens == 64:
+            break
+        sched.extend(
+            [_prompt(seq_factory, 10_000 + 100 * tick + 50 * i, 8) for i in range(2)]
+        )
+        given.append(dict(_step(sched)).get(long, 0))
+    if max_skips == 0:
+        assert given == [0] * 16
+        return
+    assert given[:max_skips] == [0] * max_skips
+    assert given[max_skips:] == [8] * 8
+    assert long.num_cached_tokens == 64
+
+
+class _Tier:
+    """A connector as `_order_waiting` asks it."""
+
+    is_offload = True
+
+
+def test_left_keeps_a_connector_s_resumes_and_lookups_in_front(
+    monkeypatch, seq_factory
+):
+    """With a KV connector, a request whose tier load landed (it owns its
+    blocks) and one admission walks past for its lookup keep their place ahead
+    of the rest; a request whose tier hit is longer than its HBM hit counts
+    what follows the tier hit; a request parked for a load ends the walk."""
+    sched = _ordered(monkeypatch, "left", rows=2)
+    long = _prompt(seq_factory, 1000, 40)
+    resumed = _prompt(seq_factory, 2000, 36)
+    looking = _prompt(seq_factory, 3000, 32)
+    tiered = _prompt(seq_factory, 4000, 44)
+    mid = _prompt(seq_factory, 5000, 12)
+    parked = _prompt(seq_factory, 6000, 4)
+    after = _prompt(seq_factory, 7000, 4)
+    sched.extend([long, resumed, looking, tiered, mid, parked, after])
+    tiered.offload_joint.kv_prefix_tokens = 40  # 4 left after the tier load
+    parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    sched.kv_connector = _Tier()
+    monkeypatch.setattr(sched, "_is_offload_prefill_resume", lambda seq: seq is resumed)
+    monkeypatch.setattr(sched, "_head_waits_on_tier_lookup", lambda seq: seq is looking)
+    ahead = sched.prefill_order._order_waiting(sched)
+    assert list(sched.waiting) == [resumed, looking, tiered, mid, long, parked, after]
+    assert ahead == 2
