@@ -397,6 +397,9 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
 
     def _answer_from_tier_hit(self, seq, sid: str, hit: int):
         """`hit` counts from chunk 0, the usable one from where HBM's ends."""
+        # Remembered until its lease runs out, not for a number of looks: past
+        # them a look has no answer, and HBM may lose the prefix just then.
+        self._remember_tier_hit(seq, sid, hit)
         usable = self._hit_past_hbm(seq, sid)
         answer = super()._answer_from_tier_hit(
             seq, sid, hit if usable is None else usable
@@ -405,12 +408,6 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             # `seq` may be admitted to compute now: a load an earlier look armed
             # would write the same blocks.
             self._load_specs.pop(sid, None)
-        elif sid not in self._lookup_results:
-            # Nothing was armed while HBM held the prefix, so a metadata build
-            # dropped the answer. An armed load keeps one: past the memo, a look
-            # would find none and not get here.
-            self._lookup_results[sid] = (seq, hit)
-            self._lookup_in_step.append(sid)
         return answer
 
     def peek_prefix_for_order(self, seq):
