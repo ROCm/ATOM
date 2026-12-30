@@ -186,6 +186,67 @@ class Workflow(unittest.TestCase):
             "github.event_name == 'workflow_run' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.fork)",
         )
 
+    def test_fork_identity_from_decision_to_status(self):
+        policy_job = self.jobs["fork-policy"]
+        self.assertEqual(
+            policy_job["outputs"],
+            {
+                "head": "${{ steps.check.outputs.head }}",
+                "merge": "${{ steps.check.outputs.merge }}",
+                "number": "${{ steps.check.outputs.number }}",
+            },
+        )
+        decision = next(
+            step for step in policy_job["steps"] if step.get("id") == "check"
+        )
+        self.assertEqual(decision["run"], "python3 .github/scripts/fork_gpu.py")
+        initial = policy_job["steps"][-1]
+        self.assertEqual(initial["env"]["HEAD_SHA"], "${{ steps.check.outputs.head }}")
+        self.assertEqual(initial["env"]["DECISION"], "${{ steps.check.outputs.state }}")
+        self.assertIn('context="Fork GPU unit tests"', initial["run"])
+        self.assertIn("statuses/$HEAD_SHA", initial["run"])
+
+        head = "${{ needs.fork-policy.outputs.head }}"
+        merge = "${{ needs.fork-policy.outputs.merge }}"
+        self.assertEqual(self.job["env"]["FORK_MERGE"], merge)
+        self.assertEqual(self.job["needs"], ["authorize", "fork-policy"])
+        checkouts = [
+            step
+            for step in self.job["steps"]
+            if step.get("uses", "").startswith("actions/checkout@")
+        ]
+        trusted = "${{ env.FORK_MERGE && github.workflow_sha || github.sha }}"
+        self.assertEqual(
+            [s["with"]["ref"] for s in checkouts], [trusted, trusted, merge]
+        )
+        self.assertTrue(
+            all(s["with"]["persist-credentials"] is False for s in checkouts)
+        )
+        self.assertEqual(checkouts[-1]["if"], "env.FORK_MERGE != ''")
+        self.assertEqual(
+            checkouts[-1]["with"]["path"],
+            "candidate-${{ github.run_id }}-${{ github.run_attempt }}",
+        )
+        report = self.jobs["report"]
+        self.assertEqual(report["needs"], ["fork-policy", "gpu-unit-tests"])
+        self.assertEqual(
+            report["if"], "always() && needs.fork-policy.outputs.merge != ''"
+        )
+        self.assertEqual(
+            report["steps"][-1]["env"],
+            {
+                "HEAD_SHA": head,
+                "MERGE_SHA": merge,
+                "RESULT": "${{ needs.gpu-unit-tests.result }}",
+                "GH_TOKEN": "${{ github.token }}",
+            },
+        )
+        for job in (policy_job, report):
+            self.assertEqual(
+                job["steps"][0]["with"]["ref"], "${{ github.workflow_sha }}"
+            )
+            self.assertIs(job["steps"][0]["with"]["persist-credentials"], False)
+
     def test_serialized_status_writers(self):
         workflow = yaml.safe_load(
             Path(".github/workflows/atom-gpu-unit-test.yaml").read_text()
@@ -276,6 +337,11 @@ class Workflow(unittest.TestCase):
         install = next(
             i for i, s in enumerate(steps) if "--no-index" in s.get("run", "")
         )
+        for index in (setup, verify, install):
+            self.assertEqual(steps[index]["if"], "env.FORK_MERGE != ''")
+        self.assertIn(
+            'test "$(git rev-parse HEAD)" = "$FORK_MERGE"', steps[install]["run"]
+        )
         self.assertLess(setup, verify)
         self.assertLess(verify, install)
         self.assertNotIn("GH_TOKEN", steps[install].get("env", {}))
@@ -293,7 +359,7 @@ class Workflow(unittest.TestCase):
             "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_RUN_ID": "1",
             "HEAD_SHA": "head",
-            "MERGE_SHA": "tested",
+            "MERGE_SHA": "123456789abcdef",
         }
         url = "https://github.com/ROCm/ATOM/actions/runs/"
         for owner, previous, result, expected in [
@@ -334,6 +400,10 @@ class Workflow(unittest.TestCase):
                     self.assertIn("context=Fork GPU unit tests", args)
                     self.assertIn(f"state={expected}", args)
                     self.assertIn(f"target_url={url}1", args)
+                    self.assertIn(
+                        f"description=GPU and compile-only tests on merge 123456789abc: {result}",
+                        args,
+                    )
 
     def test_transfer_ignores_export_attributes(self):
         import tarfile
