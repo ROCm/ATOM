@@ -23,10 +23,11 @@ allocation is written. The positive controls strip the holds (and the wait in
 nothing.
 
 A trial counts only if the copy stream was still parked once the source was
-overwritten. A host stall longer than the spin kernel, or a copy stream that
-came to share the default stream's hardware queue, ends the spin first: then
-nothing raced, and the trial is run again on a new stream. Stale data fails a
-test from any trial.
+overwritten; where the trial itself waits for the copy (the fence, `clean()`),
+only if a separate default-stream write overtook the parked stream. A host
+stall longer than the spin kernel, or a copy stream that came to share the
+default stream's hardware queue, ends the spin first: then nothing raced, and
+the trial is run again on a new stream. Stale data fails a test from any trial.
 """
 
 from __future__ import annotations
@@ -164,8 +165,8 @@ def _own_queue():
 
 
 def _stale_reads(trial):
-    """How many trials read stale data, out of TRIALS that staged the race, and
-    in how many of those TRIALS the overwrite landed on the source's storage."""
+    """How many trials read stale data, over every trial run, and in how many of
+    the TRIALS that staged the race the overwrite landed on the source's storage."""
     global _COPY_STREAM
     proc = _processor()
     stale = staged = num_reused = 0
@@ -284,7 +285,7 @@ def _owned_draft_ids_trial(proc, fence=True):
 
 def test_the_next_draft_pass_waits_for_a_fixed_buffers_copy():
     bad, _ = _stale_reads(_owned_draft_ids_trial)
-    assert bad == 0, f"{bad}/{TRIALS} copies read the next pass's ids"
+    assert bad == 0, f"{bad} copies read the next pass's ids"
 
 
 def test_without_the_fence_a_fixed_buffer_races():
@@ -403,7 +404,7 @@ def _remove_holds(monkeypatch):
 @pytest.mark.parametrize("path", list(TRIAL_FNS))
 def test_a_late_copy_still_reads_its_own_step(path):
     bad, _ = _stale_reads(TRIAL_FNS[path])
-    assert bad == 0, f"{path}: {bad}/{TRIALS} copies read the next step's tensor"
+    assert bad == 0, f"{path}: {bad} copies read the next step's tensor"
 
 
 @pytest.mark.parametrize("path", list(TRIAL_FNS))
