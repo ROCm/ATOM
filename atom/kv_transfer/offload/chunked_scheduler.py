@@ -1275,8 +1275,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
 
     def _saves_in_flight(self, sid: str) -> list:
         """``sid``'s saves in flight, oldest first."""
-        operation = self._save_inflight.get(sid)
-        return [] if operation is None else [operation]
+        return [self._save_inflight[sid]] if sid in self._save_inflight else []
 
     def _add_save_in_flight(self, sid: str, operation: SaveOperationId) -> None:
         self._save_inflight[sid] = operation
