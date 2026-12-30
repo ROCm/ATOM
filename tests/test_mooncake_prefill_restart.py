@@ -81,7 +81,7 @@ def started(server_id, pp=1):
     return engine_scheduler("kv_producer", pp, server_id), ranks
 
 
-def prefilled(sched, ranks=(), prompt=(1, 2, 3, 4), req_id=None):
+def prefilled(sched, ranks=(), prompt=(1, 2, 3, 4), req_id=None, **fields):
     """Run one request through its prefill and hand it off."""
     seq = Sequence(
         list(prompt),
@@ -89,6 +89,7 @@ def prefilled(sched, ranks=(), prompt=(1, 2, 3, 4), req_id=None):
         sampling_params=SamplingParams(max_tokens=1),
         kv_transfer_params={"do_remote_decode": True},
         id=req_id,
+        **fields,
     )
     sched.add(seq)
     sched.schedule()
