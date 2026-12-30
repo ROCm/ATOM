@@ -316,8 +316,9 @@ def test_ray_checkpoint_leftover_at_another_step_does_not_evict_last_commit(
 ) -> None:
     # Step 3 is committed. A save at step 6 crashed, the resumed run now saves
     # every step, so it saves step 4 next: the leftover step-6 dir is neither the
-    # step being saved nor the tracker's, and step-ordered pruning would keep it
-    # and evict step 3 on the controller and on the actor node alike.
+    # step being saved nor the tracker's. It is newer than the commit, so it is
+    # dropped (it must not take a keep slot and push out step 3, now or after
+    # later saves), on the controller and on the actor node alike.
     from atomrl.workers.actor_worker import AtomActorWorker
 
     controller, actor = tmp_path / "controller", tmp_path / "actor"
@@ -347,23 +348,80 @@ def test_ray_checkpoint_leftover_at_another_step_does_not_evict_last_commit(
         str(controller), save_interval=1, save_total_limit=limit
     ).save_now(trainer, 4, {})
 
-    assert 3 in seen["actor_on_disk"]
-    assert 3 in seen["controller_on_disk"]
+    # Step 3 survives, the leftover step 6 is gone, step 4 is the save in flight.
+    assert seen["actor_on_disk"] == [3]
+    assert seen["controller_on_disk"] == [3, 4]
 
 
-def test_actor_prune_never_removes_the_protected_step(tmp_path) -> None:
+def test_actor_prune_keeps_the_committed_step_and_drops_newer_ones(tmp_path) -> None:
     from atomrl.workers.actor_worker import AtomActorWorker
 
-    for step in (3, 5, 6):
+    for step in (1, 3, 5, 6):
         _committed_ray_checkpoint(tmp_path, step)
     worker = object.__new__(AtomActorWorker)
     worker.rank = 0
 
-    worker.prune_checkpoints(str(tmp_path), 1, protect_step=3)
+    worker.prune_checkpoints(str(tmp_path), 2, committed_step=3)
+    assert _ray_steps(tmp_path) == [1, 3]
+
+    worker.prune_checkpoints(str(tmp_path), 0, committed_step=3)
     assert _ray_steps(tmp_path) == [3]
 
-    worker.prune_checkpoints(str(tmp_path), 0, protect_step=3)
-    assert _ray_steps(tmp_path) == [3]
+
+@pytest.mark.parametrize("bad_tracker", ["not-a-step", ""])
+def test_ray_checkpoint_unreadable_tracker_skips_the_pre_save_prune(
+    tmp_path, bad_tracker
+) -> None:
+    # The committed step cannot be determined, so nothing may be pruned (or
+    # dropped as stale) before the save: an unreadable tracker is not "no commit".
+    for step in (2, 3):
+        _committed_ray_checkpoint(tmp_path, step)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text(bad_tracker)
+    on_disk_at_save: dict[str, list[int]] = {}
+    pruned: list[str] = []
+
+    def execute_all_sync(method, *args, **kwargs):
+        if method == "prune_checkpoints":
+            pruned.append(method)
+            return []
+        on_disk_at_save["steps"] = _ray_steps(tmp_path)
+        return [True]
+
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.side_effect = execute_all_sync
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(str(tmp_path), save_interval=1, save_total_limit=1).save_now(
+        trainer, 4, {}
+    )
+
+    assert on_disk_at_save["steps"] == [2, 3, 4]
+    # Only the post-commit prune ran; the pre-save one was skipped.
+    assert pruned == ["prune_checkpoints"]
+
+
+def test_ray_checkpoint_reads_the_tracker_once_before_the_save(
+    tmp_path, monkeypatch
+) -> None:
+    _committed_ray_checkpoint(tmp_path, 3)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("3")
+    real = CheckpointCallback._tracker_step
+    reads: list[int | None] = []
+
+    def counting(tracker):
+        reads.append(real(tracker))
+        return reads[-1]
+
+    monkeypatch.setattr(CheckpointCallback, "_tracker_step", staticmethod(counting))
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.return_value = [True]
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(str(tmp_path), save_interval=1, save_total_limit=2).save_now(
+        trainer, 4, {}
+    )
+
+    assert reads == [3]
 
 
 def test_actor_prune_without_a_stale_step_counts_every_directory(tmp_path) -> None:

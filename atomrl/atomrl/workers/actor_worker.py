@@ -2031,7 +2031,7 @@ class AtomActorWorker(BaseWorker):
         checkpoint_root: str,
         max_to_keep: int,
         discard_step: int | None = None,
-        protect_step: int | None = None,
+        committed_step: int | None = None,
     ) -> list[str]:
         """Prune actor shards on the node-local filesystem that owns them.
 
@@ -2040,13 +2040,14 @@ class AtomActorWorker(BaseWorker):
         again. It is removed first and not counted, so that step-ordered
         pruning cannot keep it and delete the last committed checkpoint.
 
-        ``protect_step`` names the last committed step and is never removed,
-        whatever else is on disk. ``discard_step`` only covers a leftover at
-        the step about to be saved; after a resume with a different save
-        interval a leftover can sit at another step, newer than the committed
-        one, and step-ordered pruning would again evict the commit. A protected
-        directory still counts toward ``max_to_keep``; the oldest unprotected
-        ones go first.
+        ``committed_step`` names the last committed step: it is never removed,
+        and every newer directory is the leftover of a crashed save (the
+        tracker only moves once a save commits) and is removed too. That covers
+        what ``discard_step`` cannot: after a resume with a different save
+        interval a leftover can sit at a step other than the one about to be
+        saved, and would otherwise take a keep slot and push out a real
+        checkpoint. The committed directory still counts toward
+        ``max_to_keep``; the oldest others go first.
         """
         if int(self.rank) != 0:
             return []
@@ -2064,11 +2065,21 @@ class AtomActorWorker(BaseWorker):
                     removed.append(str(child))
                     logger.info("Dropped stale actor-node checkpoint: %s", child)
                     continue
-                checkpoints.append((int(match.group(1)), child))
+                step = int(match.group(1))
+                if committed_step is not None and step > committed_step:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(str(child))
+                    logger.info("Dropped uncommitted actor-node checkpoint: %s", child)
+                    continue
+                checkpoints.append((step, child))
         checkpoints.sort(key=lambda item: item[0])
         while len(checkpoints) > max(0, int(max_to_keep)):
             index = next(
-                (i for i, (step, _) in enumerate(checkpoints) if step != protect_step),
+                (
+                    i
+                    for i, (step, _) in enumerate(checkpoints)
+                    if step != committed_step
+                ),
                 None,
             )
             if index is None:
