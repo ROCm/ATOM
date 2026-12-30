@@ -30,14 +30,15 @@ with stubbed_aiter():
 P_HOST, P_PORT = "10.0.0.1", 6301
 
 
-def engine_scheduler(role, pp=1, server_id=""):
+def engine_scheduler(role, pp=1, server_id="", tp=1, **overrides):
     config = MockConfig(
-        tensor_parallel_size=1,
+        tensor_parallel_size=tp,
         pipeline_parallel_size=pp,
         parallel_config=SimpleNamespace(
             data_parallel_size=1, data_parallel_rank=0, server_instance_id=server_id
         ),
         num_kvcache_blocks=100,
+        **overrides,
     )
     # Built by hand below: the factory would import the connector anew.
     sched = Scheduler(config)
@@ -47,7 +48,7 @@ def engine_scheduler(role, pp=1, server_id=""):
     return sched
 
 
-def worker(*, producer, pp=(0, 1), server_id=""):
+def worker(*, producer, pp=(0, 1), server_id="", tp=(0, 1)):
     """A rank as `__init__` leaves it, less its engine, GPU and threads. What it
     sends is on ``sent``, the source blocks of each transfer on ``written``."""
     conn = object.__new__(mc.MooncakeConnector)
@@ -55,10 +56,13 @@ def worker(*, producer, pp=(0, 1), server_id=""):
     conn._init_transfer_state()
     conn.pp_rank, conn.pp_size = pp
     conn._server_id = server_id
-    conn.tp_rank = conn.dp_rank = conn.dcp_rank = 0
-    conn.tp_size = conn.dcp_size = conn.dcp_interleave_size = 1
-    conn.local_ip, conn.rpc_port, conn.ib_device = "10.0.0.2", 42000, None
-    conn._side_channel_port = P_PORT + mc._port_offset(0, 0, 1, *pp, 1)
+    conn.tp_rank, conn.tp_size = tp
+    conn.dp_rank = conn.dcp_rank = 0
+    conn.dp_size = conn.dcp_size = conn.dcp_interleave_size = 1
+    conn.local_ip = P_HOST if producer else "10.0.0.2"
+    conn.rpc_port, conn.ib_device = 42000, None
+    conn.base_handshake_port = P_PORT
+    conn._side_channel_port = P_PORT + mc._port_offset(0, *tp, *pp, 1)
     conn._notification_port, conn._num_local_layers = 42001, 0
     conn._write_request_error, conn.transfer_engine = None, object()
     conn._send_executor = SimpleNamespace(submit=lambda fn, *args: fn(*args))
@@ -72,16 +76,17 @@ def worker(*, producer, pp=(0, 1), server_id=""):
     return conn
 
 
-def started(server_id, pp=1):
-    """A prefill server: its scheduler and its workers."""
+def started(server_id, pp=1, tp=1, **overrides):
+    """A prefill server: its scheduler and its workers, stage by stage."""
     ranks = [
-        worker(producer=True, pp=(stage, pp), server_id=server_id)
+        worker(producer=True, pp=(stage, pp), server_id=server_id, tp=(rank, tp))
         for stage in range(pp)
+        for rank in range(tp)
     ]
-    return engine_scheduler("kv_producer", pp, server_id), ranks
+    return engine_scheduler("kv_producer", pp, server_id, tp, **overrides), ranks
 
 
-def prefilled(sched, ranks=(), prompt=(1, 2, 3, 4), req_id=None):
+def prefilled(sched, ranks=(), prompt=(1, 2, 3, 4), req_id=None, **fields):
     """Run one request through its prefill and hand it off."""
     seq = Sequence(
         list(prompt),
@@ -89,6 +94,7 @@ def prefilled(sched, ranks=(), prompt=(1, 2, 3, 4), req_id=None):
         sampling_params=SamplingParams(max_tokens=1),
         kv_transfer_params={"do_remote_decode": True},
         id=req_id,
+        **fields,
     )
     sched.add(seq)
     sched.schedule()

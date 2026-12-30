@@ -38,6 +38,7 @@ def _build(cls, is_producer, **extra):
     sched.is_producer = is_producer
     sched._awaiting_send = set()
     sched._pending_chunked_admissions = {}
+    sched._reqs_to_release = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
     sched._producer_admission_undo = {}

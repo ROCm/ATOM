@@ -108,8 +108,10 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     PageUnitSpec,
     ReqId,
+    ReqMeta,
     TransferId,
     answered_transfer_id,
+    dropped_receive,
     pair_units,
     produced_no_handoff,
     read_transfer_id,
@@ -382,6 +384,9 @@ MSG_RELEASE = b"release"
 # frees the source when every stage answered (`_expire_unpulled_sends`).
 MSG_RETIRE_SOURCE = b"retire_source"
 MSG_SOURCE_RETIRED = b"source_retired"
+# Consumer tells each stage-0 rank that a request ended before it asked for its KV:
+# nothing will read the source (see _on_source_dropped).
+MSG_SOURCE_DROPPED = b"source_dropped"
 
 
 # ---------------------------------------------------------------------------
@@ -555,6 +560,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.host_ip = get_ip()
         self._server_id = config.parallel_config.server_instance_id
 
+        # Consumer: receives that ended before they were allocated, until the next
+        # metadata has a worker tell their producer (non-chunked only).
+        self._reqs_to_release: dict[ReqId, ReqMeta] = {}
+
         # Pending requests: req_id -> (Sequence, block ids, state slot).
         # Recv and chunked save entries hold the full block table; build_connector_meta
         # trims chunked saves to the prompt's pages (_prompt_block_ids). A non-chunked
@@ -684,6 +693,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
         meta.chunked_admissions = self._pending_chunked_admissions
         self._pending_chunked_admissions = {}
+        meta.reqs_to_release, self._reqs_to_release = self._reqs_to_release, {}
 
         for req_id, (req, block_ids, slot_idx) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
@@ -1001,6 +1011,15 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
+            dropped = dropped_receive(seq)
+            # A chunked source has a terminal timeout of its own.
+            if dropped is not None and not dropped.chunked_transfer:
+                self._reqs_to_release[seq.id] = dropped
+
+    def has_pending_work(self) -> bool:
+        """Whether a metadata build is owed though no step may come: a consumer
+        that ran out of requests still says what it dropped."""
+        return bool(self._reqs_to_release)
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
@@ -1388,7 +1407,8 @@ class _UnpulledSends:
     idle_since: dict[TransferId, float] = field(default_factory=dict)
     # Writes of each transfer running now.
     active: dict[TransferId, int] = field(default_factory=dict)
-    # Cached prefills the scheduler's abort reached.
+    # Cached prefills whose request was aborted: here, by the scheduler, or on the
+    # decode before it asked for them (`_on_source_dropped`).
     abort_requested: set[TransferId] = field(default_factory=set)
     # TP-TP: retired transfers and when, oldest first, the newest
     # `RETIRED_SEND_LIMIT` of them; their late write requests are refused for
@@ -2717,9 +2737,9 @@ class MooncakeConnector(KVConnectorBase):
         a stage that has not answered again every ``PP_RETIRE_ASK_INTERVAL_S``.
 
         A non-chunked TP-TP source is otherwise released only by a successful
-        write. A decode that never sends its write request (its request ended
-        before the pull, or the router never reached it) or whose write failed
-        (decode went away mid-pull) would keep the scheduler's send claim, so
+        write. A decode that neither sends its write request nor says that its
+        request ended (it crashed, or the router never reached it) or whose write
+        failed (decode went away mid-pull) would keep the scheduler's send claim, so
         the blocks and state slot, for ever. A later write request never reads
         the source: it is refused for ``RETIRED_SEND_REFUSE_S``, and after that
         finds no saved prefill and fails, unless a new save took the id. At PP
@@ -2815,9 +2835,24 @@ class MooncakeConnector(KVConnectorBase):
                 for transfer_id in expired:
                     self._mark_done_sending(transfer_id)
 
+    def _on_source_dropped(self, transfer_id: TransferId) -> None:
+        """A decode ended the request before it asked for the KV: retire the source
+        as an abort that reaches it here does. The decode can be ahead of this rank's
+        save; a source retired already has none to come."""
+        state = self._unpulled
+        with self._completed_prefills_cv:
+            self._completed_prefills_cv.wait_for(
+                lambda: transfer_id in state.idle_since
+                or transfer_id in state.retired
+                or transfer_id in state.let_go_ids,
+                timeout=PREFILL_LOOKUP_TIMEOUT,
+            )
+        self._abort_unpulled_sends([transfer_id])
+
     def _abort_unpulled_sends(self, req_ids) -> None:
-        """Sources the scheduler's abort reached after they were advertised
-        (`abort_advertised_send`): retired once no write of them runs, by this
+        """Sources an abort reached after they were advertised, the scheduler's, by
+        request (`abort_advertised_send`), or the decode's, by transfer id
+        (`_on_source_dropped`): retired once no write of them runs, by this
         sweep or a later one. The process that caches the saves owns them (a
         send-process stage forwards this to its send process)."""
         state = self._unpulled
@@ -2949,6 +2984,8 @@ class MooncakeConnector(KVConnectorBase):
                 self._abort_unpulled_sends(aborted)
             self._dispatch_ready_chunked_requests()
             return
+
+        self._tell_dropped_sources(metadata.reqs_to_release)
 
         # Consumer: send write requests to producer
         if not metadata.reqs_to_recv:
@@ -3217,6 +3254,34 @@ class MooncakeConnector(KVConnectorBase):
         if not envs.ATOM_PD_WRITE_EVENT_FENCE:
             return None
         return record_stream_fence(self._cuda_device)
+
+    def _tell_dropped_sources(self, receives: dict[ReqId, ReqMeta]) -> None:
+        """Tell each prefill rank that holds the source of a receive the scheduler
+        ended before allocating it. One decode rank tells them all, so each hears it
+        once whatever the two TP sizes. Nothing is reported failed: the scheduler has
+        finished the request already."""
+        if self.tp_rank != 0:
+            return
+        for req_id, meta in receives.items():
+            notice = msgpack.dumps({"transfer_id": meta.transfer_id})
+            try:
+                for rank in range(meta.tp_size):
+                    port = meta.remote_handshake_port + _port_offset(
+                        meta.remote_dp_rank,
+                        rank,
+                        meta.tp_size,
+                        0,
+                        max(1, meta.remote_pp_size),
+                        meta.remote_dp_size,
+                    )
+                    addr = make_zmq_path("tcp", meta.remote_host, port)
+                    self._send_on_socket(addr, [MSG_SOURCE_DROPPED, notice])
+            except Exception:
+                logger.exception(
+                    "[CONSUMER] req %s: could not tell its prefill that the request "
+                    "ended; the source stays held for ATOM_PD_SEND_TIMEOUT_S",
+                    req_id,
+                )
 
     def _enqueue_write_requests(
         self, write_requests: list, fence: torch.cuda.Event | None = None
@@ -3623,6 +3688,14 @@ class MooncakeConnector(KVConnectorBase):
                     elif msg_type == MSG_SOURCE_RETIRED:
                         data = msgpack.loads(parts[2])
                         self._on_source_retired(data["transfer_id"], data["pp_rank"])
+
+                    elif msg_type == MSG_SOURCE_DROPPED:
+                        data = msgpack.loads(parts[2])
+                        transfer_id = self._own_transfer_id(data["transfer_id"])
+                        if transfer_id is not None:
+                            self._send_executor.submit(
+                                self._on_source_dropped, transfer_id
+                            )
 
                     else:
                         logger.error("Unknown message type: %s", msg_type)
