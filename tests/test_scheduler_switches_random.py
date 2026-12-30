@@ -393,66 +393,145 @@ def test_random_traffic(monkeypatch, on, seed):
     )
 
 
-def _beside_one_in_progress(monkeypatch, left, reserve="128"):
-    """One step of 256 tokens with a prompt in progress that has `left` tokens to
-    go. Behind it wait one of 900 tokens of which the tier holds 880, and one of 900
-    that nobody holds. Returns the three and what the step computes of each."""
-    for name, value in {
-        "ATOM_SCHED_SHORTEST_FIRST_AGE_S": "60",
-        "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": reserve,
-        "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT": "1",
-        "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": "1",
-    }.items():
-        monkeypatch.setenv(name, value)
-    tier = _Tier(random.Random(0))
-    engine, _, _ = engine_scheduler(
-        monkeypatch,
-        adapter=tier,
-        pool_entries={"state": 12},
-        num_kvcache_blocks=1200,
-        max_num_seqs=8,
-        max_num_batched_tokens=256,
-        max_model_len=1024,
-        enable_rapidserve=False,
-        parallel_config=SimpleNamespace(data_parallel_size=1),
-    )
-    engine.set_prefill_delayer(delayer := _EarlyDelayer())
-    running, held, cold = (
-        Sequence(list(range(at, at + n)), BLOCK, has_per_req_cache=True)
-        for at, n in ((10_000, 256 + left), (20_000, 900), (30_000, 900))
-    )
-    tier.held.add(tuple(held.token_ids[:880]))
+class _BesideOneInProgress:
+    """Steps of 256 tokens with a reserve of 128, both queue switches on, and a
+    prompt in progress with `left` tokens to go. `self.tier` answers with the
+    longest prefix it holds with a state at its end."""
 
-    def step(*new):
+    def __init__(self, monkeypatch, left):
+        for name, value in {
+            "ATOM_SCHED_SHORTEST_FIRST_AGE_S": "60",
+            "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": "128",
+            "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT": "1",
+            "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": "1",
+        }.items():
+            monkeypatch.setenv(name, value)
+        self.tier = _Tier(random.Random(0))
+        self.engine, _, _ = engine_scheduler(
+            monkeypatch,
+            adapter=self.tier,
+            pool_entries={"state": 40},
+            num_kvcache_blocks=2400,
+            max_num_seqs=8,
+            max_num_batched_tokens=256,
+            max_model_len=1024,
+            enable_rapidserve=False,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+        )
+        self.engine.set_prefill_delayer(delayer := _EarlyDelayer())
+        self.delayer, self.at, self.batch = delayer, 10_000, None
+        self.running = self.prompt(256 + left)
+        assert self.step(self.running) == {self.running.id: 256}
+
+    def prompt(self, n, held=0):
+        self.at += 10_000
+        seq = Sequence(
+            list(range(self.at, self.at + n)), BLOCK, has_per_req_cache=True
+        )
+        if held:
+            self.tier.held.add(tuple(seq.token_ids[:held]))
+        return seq
+
+    def wait(self, *new, ticks=8):
         for seq in new:
-            engine.add(seq)
+            self.engine.add(seq)
             seq.arrive_time = time.time()
-        delayer.allow = False
-        for _ in range(8):  # the lookups answer while the delayer holds
-            engine.schedule()
-        delayer.allow = True
-        batch, _ = engine.schedule()
-        return batch, dict(zip(batch.req_ids, batch.num_scheduled_tokens, strict=True))
+        self.delayer.allow = False
+        for _ in range(ticks):  # the lookups answer while the delayer holds
+            self.engine.schedule()
 
-    batch, tokens = step(running)
-    assert tokens == {running.id: 256}
-    engine.postprocess([running], _deferred_out([]), batch=batch)
-    assert running.is_partial_prefill
-    _, tokens = step(cold, held)
-    return running, held, cold, tokens
+    def step(self, *new):
+        """The tokens the next prefill step computes, by request."""
+        if self.batch is not None:
+            self.engine.postprocess(
+                list(self.engine.running), _deferred_out([]), batch=self.batch
+            )
+        self.wait(*new)
+        self.delayer.allow = True
+        self.batch, _ = self.engine.schedule()
+        self.loads = {
+            r.req_id: r.load_operation
+            for r in getattr(self.batch.connector_meta_output, "requests", [])
+            if r.load_operation is not None
+        }
+        return dict(
+            zip(self.batch.req_ids, self.batch.num_scheduled_tokens, strict=True)
+        )
+
+    def end_load(self, seq, *, failed=False):
+        done = KVConnectorOutput()
+        (done.failed_loading if failed else done.finished_loading).add(
+            self.loads[seq.id]
+        )
+        self.engine._update_from_kv_xfer_finished(done)
+
+
+def _loading(seq):
+    return seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
 
 
 def test_a_cold_long_prompt_does_not_take_what_a_load_leaves(monkeypatch):
     """The prompt in progress goes on after the step. The one the tier holds starts
     its load, which computes nothing; the cold one behind it must not take the room
     left and become a second prompt in progress, ahead of every shorter one."""
-    running, held, cold, tokens = _beside_one_in_progress(monkeypatch, 562)
-    assert tokens == {running.id: 192}
-    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    run = _BesideOneInProgress(monkeypatch, 562)
+    held, cold = run.prompt(900, held=880), run.prompt(900)
+    assert run.step(cold, held) == {run.running.id: 192}
+    assert _loading(held)
     assert cold.status == SequenceStatus.WAITING and not cold.block_table
 
 
 def test_a_cold_long_prompt_starts_in_the_last_step_of_the_one_before(monkeypatch):
-    running, held, cold, tokens = _beside_one_in_progress(monkeypatch, 50)
-    assert tokens == {running.id: 50, cold.id: 192}
-    assert held.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    run = _BesideOneInProgress(monkeypatch, 50)
+    held, cold = run.prompt(900, held=880), run.prompt(900)
+    assert run.step(cold, held) == {run.running.id: 50, cold.id: 192}
+    assert _loading(held)
+
+
+def test_a_loaded_prompt_ends_beside_the_one_in_progress(monkeypatch):
+    run = _BesideOneInProgress(monkeypatch, 562)
+    held = run.prompt(900, held=880)
+    assert run.step(held) == {run.running.id: 192}
+    run.end_load(held)
+    assert run.step() == {run.running.id: 192, held.id: 20}
+
+
+def test_every_load_starts_in_one_step_and_the_short_prompt_runs(monkeypatch):
+    run = _BesideOneInProgress(monkeypatch, 562)
+    held, too, short = run.prompt(900, held=880), run.prompt(900, held=880), run.prompt(40)
+    assert run.step(held, too, short) == {run.running.id: 192, short.id: 40}
+    assert _loading(held) and _loading(too)
+
+
+def test_a_prompt_is_ordered_by_what_the_last_stored_state_leaves(monkeypatch):
+    """The tier may hold pages past the last state it holds: its answer ends at the
+    state, and 388 tokens of 900 are to be computed."""
+    run = _BesideOneInProgress(monkeypatch, 562)
+    longer, held, shorter = run.prompt(500), run.prompt(900, held=512), run.prompt(300)
+    run.wait(longer, held, shorter)
+    assert list(run.engine.waiting) == [shorter, held, longer]
+
+
+def test_a_prompt_the_tier_holds_is_found_behind_twenty_cold_ones(monkeypatch):
+    """The tier is asked for the head of the queue alone, 16 requests by default: a
+    server that orders 64 asks for as many."""
+    monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", "64")
+    run = _BesideOneInProgress(monkeypatch, 562)
+    cold = [run.prompt(900) for _ in range(20)]
+    held = run.prompt(900, held=880)
+    run.wait(*cold, held, ticks=24)
+    assert run.engine.waiting[0] is held
+
+
+def test_a_prompt_whose_load_failed_is_computed_and_not_loaded_again(monkeypatch):
+    run = _BesideOneInProgress(monkeypatch, 562)
+    held = run.prompt(900, held=880)
+    assert run.step(held) == {run.running.id: 192}
+    run.tier.held.clear()
+    run.end_load(held, failed=True)
+    done = 0
+    while done < 900:  # the one in progress first, then all of its own tokens
+        tokens = run.step()
+        done += tokens.get(held.id, 0)
+        assert tokens and not _loading(held) and held.id not in run.loads
+    assert done == 900
