@@ -908,7 +908,8 @@ def _get_engine_max_model_len() -> int | None:
 
 
 def _get_engine_max_pool_tokens() -> int | None:
-    """Longest prompt the KV pool can hold, as each engine rank reported it.
+    """Longest prompt an engine takes (`Scheduler.max_prompt_tokens`), as each
+    rank reported it: what the KV pool holds, less if speculation needs room.
 
     None before the engine is up, or on a manager that never learned it, in
     which case the scheduler remains the only enforcer.
@@ -917,7 +918,7 @@ def _get_engine_max_pool_tokens() -> int | None:
 
 
 def _validate_pool_capacity(
-    num_prompt_tokens: int, max_pool_tokens: int | None
+    num_prompt_tokens: int, max_pool_tokens: int | None, config
 ) -> None:
     """Refuse a prompt whose KV cannot fit even a completely empty pool.
 
@@ -930,11 +931,15 @@ def _validate_pool_capacity(
     if max_pool_tokens is None or int(num_prompt_tokens) <= int(max_pool_tokens):
         return
 
+    cause, remedy = "the size of its KV cache", "--gpu-memory-utilization"
+    if getattr(config, "speculative_config", None) is not None:
+        cause += " or the positions speculative decoding needs at the context's end"
+        remedy += " or --max-model-len"
     raise ContextLengthError(
-        f"This server's KV cache holds at most {max_pool_tokens} tokens for a "
-        f"single request, and your prompt contains at least {num_prompt_tokens} "
-        f"input tokens. Please shorten the prompt, or restart the server with a "
-        f"higher --gpu-memory-utilization to enlarge the cache.",
+        f"This server's maximum context length is {max_pool_tokens} input tokens "
+        f"for a single request, by {cause}, and your prompt contains at least "
+        f"{num_prompt_tokens} input tokens. Please shorten the prompt, or restart "
+        f"the server with a higher {remedy}.",
         int(num_prompt_tokens),
         0,
         # The prompt alone is too long: a limit it fills.
@@ -949,7 +954,7 @@ def _validate_sequence_context_length(seq, sampling_params=None) -> None:
     # a prompt it cannot hold whatever max_tokens is; a pool at least as large
     # never binds once the context check passes.
     if pool is not None and (limit is None or pool < limit):
-        _validate_pool_capacity(seq.num_prompt_tokens, pool)
+        _validate_pool_capacity(seq.num_prompt_tokens, pool, _get_engine_config())
     if getattr(sampling_params, "max_tokens_is_default", False) and limit is not None:
         remaining = limit - seq.num_prompt_tokens
         if remaining <= 0:

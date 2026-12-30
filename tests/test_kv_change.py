@@ -778,11 +778,11 @@ def test_an_engine_says_what_a_prefix_resume_needs_when_ready():
     """DP routing's process builds no BlockManager: the engine sends it."""
     core = object.__new__(EngineCore)
     block_manager = SimpleNamespace(max_pool_tokens=64, prefix_resume="resume")
-    core.scheduler = SimpleNamespace(block_manager=block_manager)
+    core.scheduler = SimpleNamespace(block_manager=block_manager, max_prompt_tokens=60)
     core.utility_handler = EngineUtilityHandler(None, None)
 
     assert core._ready_payload() == {
-        "max_pool_tokens": 64,
+        "max_pool_tokens": 60,
         "prefix_resume": "resume",
     }
 

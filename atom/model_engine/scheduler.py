@@ -38,6 +38,7 @@ import numpy as np
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
+from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.kv_transfer.offload import _l1_stats
 from atom.metrics.scheduler import SchedulerMetrics
@@ -1324,6 +1325,27 @@ class Scheduler:
             # The block backbone writes the anchor as well as K predictions.
             self.draft_lookahead += 1
         self.block_manager.draft_lookahead = self.draft_lookahead
+        # What a step reaches past the last token a drafting request may emit:
+        # it is scheduled at most one token short of that (two where the
+        # in-flight hold applies), with a verify's `mtp_k + 1` tokens in flight
+        # (deferred output), `mtp_k` drafts to verify and the draft round.
+        self._draft_reach = (
+            2 * self.mtp_k + self.draft_lookahead - int(self.holds_inflight_budget)
+        )
+        # What it reaches past its prompt at the least, with `max_tokens` 1: the
+        # prefill's own draft round, or, without the hold, one more decode. A
+        # P/D receive always decodes once: T0, `mtp_k` slots to verify, a round.
+        self._prompt_reach = (
+            self.draft_lookahead
+            if self.holds_inflight_budget
+            else self._draft_reach + 1
+        )
+        self._received_prompt_reach = 1 + self.mtp_k + self.draft_lookahead
+        # Positions a row of the builders' block tables covers.
+        self._block_table_tokens = (
+            -(-self.max_model_len // self.block_manager.block_size)
+            * self.block_manager._effective_block_size()
+        )
         self.is_deferred_out = defers_output(config)
         # A P/D producer hands each request off after its first token (`add`
         # caps `max_tokens` at 1), deferred or not: undeferred (a recurrent
@@ -2946,6 +2968,8 @@ class Scheduler:
     def add(self, seq: Sequence):
         if self.caps_handoff_output:
             self._cap_handoff_output(seq)
+        if self.mtp_k:
+            self._cap_drafting_output(seq)
         tracing.enqueue(seq)
         self.metrics.enqueue(seq)
         self._warn_if_unschedulable(seq)
@@ -2958,6 +2982,8 @@ class Scheduler:
         for seq in seqs:
             if self.caps_handoff_output:
                 self._cap_handoff_output(seq)
+            if self.mtp_k:
+                self._cap_drafting_output(seq)
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
@@ -2977,6 +3003,40 @@ class Scheduler:
             "do_remote_decode"
         ):
             seq.max_tokens = 1
+
+    def _drafting_prompt_limit(self, received: bool) -> int:
+        """Longest prompt of a drafting engine whose steps stay in the block
+        table; ``received``: a P/D receive's."""
+        reach = self._received_prompt_reach if received else self._prompt_reach
+        return self._block_table_tokens - reach
+
+    @property
+    def max_prompt_tokens(self) -> int:
+        """Longest prompt admission takes (`_unschedulable_reason`). The engine
+        reports it, so the front end refuses a longer one with an error."""
+        limit = self.block_manager.max_pool_tokens
+        if self.mtp_k:
+            received = pd_roles(self.config).consumer
+            limit = min(limit, self._drafting_prompt_limit(received))
+        return limit
+
+    def _cap_drafting_output(self, seq: Sequence) -> None:
+        """End a drafting request early enough that its last steps stay in the
+        block table, which has no column past `max_model_len`. A step runs its
+        whole verify and draft width however few tokens are left to emit
+        (`_draft_reach`), so a request that asks for all of `max_model_len`
+        ends up to that many tokens short of it."""
+        room = self._block_table_tokens - self._draft_reach - seq.num_prompt_tokens
+        if seq.max_tokens > max(1, room):
+            logger.info(
+                "Request %s: max_tokens %d -> %d, to keep its last speculative "
+                "steps within max_model_len=%d",
+                seq.id,
+                seq.max_tokens,
+                max(1, room),
+                self.max_model_len,
+            )
+            seq.max_tokens = max(1, room)
 
     def _register_connector_admission(self, seq: Sequence) -> None:
         # Register every logical P request, including those behind a capacity
@@ -3328,6 +3388,17 @@ class Scheduler:
                 f"input tokens={num_tokens} > max_model_len={self.max_model_len}. "
                 f"Increase --max-model-len or shorten the prompt."
             )
+        if self.mtp_k:
+            limit = self._drafting_prompt_limit(
+                bool((seq.kv_transfer_params or {}).get("do_remote_prefill"))
+            )
+            if num_tokens > limit:
+                return (
+                    f"input tokens={num_tokens} > {limit}, which leaves the "
+                    f"speculative steps their positions within max_model_len="
+                    f"{self.max_model_len}. Increase --max-model-len or shorten "
+                    f"the prompt."
+                )
         # Only processors with explicit spans and request leases can chunk.
         is_multimodal = self._requires_atomic_prefill(seq)
         if (

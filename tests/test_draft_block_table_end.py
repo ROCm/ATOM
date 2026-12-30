@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 ATOM Project Contributors
+"""A drafting request that asks for all of `max_model_len` stays in its block table.
+
+The builders' tables have `max_model_len / block size` columns. A step runs its
+whole verify and draft width, so the last ones reach past the last token the
+request may emit: past the last column, `BlockTableState.prepare` raises and the
+rank ends. These drive the real Scheduler / BlockManager to the end of the
+request and publish every forward's rows into a table of the builders' width.
+"""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from conftest import MockConfig
+
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
+from atom.utils.block_tables import BlockTableState
+
+BLOCK = 16
+LIMIT = 6 * BLOCK
+# (draft tokens, block drafter's architecture, positions a step reaches past the
+# last token)
+DRAFTERS = [
+    (0, None, 0),
+    (1, None, 1),
+    (2, None, 4),
+    (3, None, 7),
+    (7, "DSparkModel", 20),
+    (7, "DFlash2DraftModel", 21),  # its block writes the anchor too
+]
+# (draft tokens, architecture, positions a draft round writes past its context)
+ROUNDS = [
+    (1, None, 0),
+    (2, None, 1),
+    (3, None, 2),
+    (7, "DSparkModel", 7),
+    (7, "DFlash2DraftModel", 8),
+]
+
+
+class NoHoldScheduler(Scheduler):
+    """Decodes a request whose in-flight tokens reach its budget once more."""
+
+    holds_inflight_budget = False
+
+
+def make(cls, k, block_arch, limit, deferred=True):
+    spec = SimpleNamespace(
+        num_speculative_tokens=k,
+        use_dspark=lambda: block_arch is not None,
+        draft_model_hf_config=SimpleNamespace(architectures=[block_arch]),
+    )
+    sched = cls(
+        MockConfig(
+            speculative_config=spec if k else None,
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=64,
+            max_model_len=limit,
+            max_num_batched_tokens=4 * limit,
+        )
+    )
+    sched.is_deferred_out = deferred
+    return sched
+
+
+def request(prompt_len, max_tokens, k):
+    params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
+    return Sequence(list(range(prompt_len)), BLOCK, params, num_draft_tokens=k)
+
+
+def block_table(sched):
+    columns = -(-sched.max_model_len // BLOCK)
+    buffer = SimpleNamespace(
+        np=np.zeros((1, columns), np.int32), gpu=None, acquire_write=lambda: None
+    )
+    return BlockTableState(buffer)
+
+
+def serve(sched, seq, k, accept):
+    """Run ``seq`` to its end, the i-th verify emitting ``accept(i)`` tokens."""
+    table = block_table(sched)
+    deferred = sched.is_deferred_out
+
+    def output(tokens=0, rejected=0):
+        return ScheduledBatchOutput(
+            [seq.id] if tokens else [],
+            [(7,) * tokens] if tokens else [],
+            np.array([rejected]),
+            np.array([max(0, tokens - 1)]),
+            np.zeros((1, k), np.int32) if k else None,
+            is_deferred_out=deferred,
+        )
+
+    sched.add(seq)
+    owed, verifies = output(), 0
+    for _ in range(8 * sched.max_model_len):
+        if not (sched.waiting or sched.running):
+            return
+        step = sched.schedule()
+        if step is None or not step[1]:
+            sched.postprocess([], owed, batch=None)
+            owed = output()
+            continue
+        batch, active = step
+        table.prepare(batch.block_tables)
+        tokens = 1
+        if not batch.total_seqs_num_prefill:
+            tokens, verifies = accept(verifies), verifies + 1
+        now = output(tokens, k + 1 - tokens if batch.total_seqs_num_decode else 0)
+        sched.postprocess(list(active.values()), owed if deferred else now, batch=batch)
+        owed = now if deferred else output()
+    raise AssertionError("the request never ended")
+
+
+@pytest.mark.parametrize("cls", [Scheduler, NoHoldScheduler])
+@pytest.mark.parametrize("deferred", [True, False])
+@pytest.mark.parametrize("limit", [LIMIT, LIMIT - 1])
+@pytest.mark.parametrize("k, block_arch, reach", DRAFTERS)
+def test_a_request_for_the_whole_context_ends_inside_the_table(
+    cls, deferred, limit, k, block_arch, reach
+):
+    """Every phase of the last blocks, fully accepted, rejected and mixed. The
+    request gives up at most the reach of a step, and nothing without drafts."""
+    if k and cls is NoHoldScheduler:
+        reach += 1
+    for accept in (lambda i: k + 1, lambda i: 1, lambda i: 1 + i % (k + 1)):
+        for prompt_len in range(limit - 2 * reach - 6, limit - reach):
+            sched = make(cls, k, block_arch, limit, deferred)
+            asked = limit - prompt_len
+            seq = request(prompt_len, asked, k)
+            serve(sched, seq, k, accept)
+            assert seq.num_completion_tokens == seq.max_tokens
+            assert seq.max_tokens == max(1, min(asked, LIMIT - reach - prompt_len))
+
+
+@pytest.mark.parametrize("k, block_arch, reach", DRAFTERS)
+def test_a_request_that_leaves_a_steps_reach_is_not_shortened(k, block_arch, reach):
+    sched = make(Scheduler, k, block_arch, LIMIT)
+    seq = request(LIMIT - reach - 9, 9, k)
+    serve(sched, seq, k, lambda i: k + 1)
+    assert seq.num_completion_tokens == 9
+
+
+@pytest.mark.parametrize("k, block_arch, room", ROUNDS)
+def test_a_prompt_without_room_for_its_draft_round_is_refused(k, block_arch, room):
+    """The prefill's draft round alone would leave the table. The front end
+    refuses the same prompts, by the limit the engine reports."""
+    sched = make(Scheduler, k, block_arch, LIMIT)
+    assert sched.max_prompt_tokens == LIMIT - room
+    seq = request(LIMIT - room, 1, k)
+    serve(sched, seq, k, lambda i: k + 1)
+    assert seq.num_completion_tokens == 1
+    longer = request(LIMIT - room + 1, 1, k)
+    assert "max_model_len" in sched._unschedulable_reason(longer)
+
+
+@pytest.mark.parametrize("k, block_arch, room", ROUNDS)
+def test_a_received_prompt_keeps_room_for_the_decode_it_always_runs(
+    k, block_arch, room
+):
+    """A P/D consumer starts with the producer's first token and verifies once
+    whatever `max_tokens` is: each prompt it takes stays in the table."""
+    limit = LIMIT - (1 + k + room)
+    for prompt_len in range(limit - 2, LIMIT + 1):
+        sched = make(Scheduler, k, block_arch, LIMIT)
+        seq = request(prompt_len, 1, k)
+        seq.kv_transfer_params = {"do_remote_prefill": True, "first_token_id": 7}
+        refused = sched._unschedulable_reason(seq) is not None
+        assert refused == (prompt_len > limit)
+        if not refused:
+            sched.block_manager.allocate(seq)
+            sched._schedule_first_decode_after_remote_kv(seq)
+            batch, _ = sched.schedule()
+            assert batch.total_seqs_num_decode == 1
+            block_table(sched).prepare(batch.block_tables)
+    for role in ("kv_consumer", "kv_both"):
+        sched.config.kv_transfer_config = {"kv_role": role}
+        assert sched.max_prompt_tokens == limit
+
+
+@pytest.mark.parametrize("k, block_arch, room", ROUNDS)
+def test_without_the_in_flight_hold_a_prompt_keeps_room_for_one_more_decode(
+    k, block_arch, room
+):
+    """It decodes a request of one token again while that token is in flight."""
+    limit = LIMIT - (2 * k + room + 1)
+    sched = make(NoHoldScheduler, k, block_arch, LIMIT)
+    assert sched.max_prompt_tokens == limit
+    serve(sched, request(limit, 1, k), k, lambda i: k + 1)
+    refused = sched._unschedulable_reason(request(limit + 1, 1, k))
+    assert refused and "speculative steps" in refused
+
+
+def test_the_front_end_answers_a_refused_prompt_with_an_error(monkeypatch):
+    """Not with an empty answer that looks finished. It names speculation only
+    where the server speculates."""
+    from atom.entrypoints.openai import api_server
+
+    sched = make(Scheduler, 7, "DSparkModel", LIMIT)
+    limit = sched.max_prompt_tokens
+    monkeypatch.setattr(api_server, "_get_engine_max_model_len", lambda: LIMIT)
+    monkeypatch.setattr(api_server, "_get_engine_max_pool_tokens", lambda: limit)
+    config = SimpleNamespace(speculative_config=object())
+    monkeypatch.setattr(api_server, "_get_engine_config", lambda: config)
+    api_server._validate_sequence_context_length(request(limit, 1, 7))
+    with pytest.raises(api_server.ContextLengthError, match="speculative decoding"):
+        api_server._validate_sequence_context_length(request(limit + 1, 1, 7))
+    config.speculative_config = None
+    with pytest.raises(api_server.ContextLengthError) as refusal:
+        api_server._validate_sequence_context_length(request(limit + 1, 1, 7))
+    assert "speculative" not in str(refusal.value)
