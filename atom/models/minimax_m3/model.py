@@ -1275,9 +1275,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         capture_aux: bool,
     ) -> tuple:
-        """`forward` on tp1_prefill's fused ops, same bits. ``hidden_states`` may
-        be the previous MoE layer's (routed, shared) pair; this layer returns its
-        own pair when ``tp1_defer``."""
+        """`forward` on tp1_prefill's fused ops, same bits (except the MoE route
+        rows under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1, see
+        tp1_prefill). ``hidden_states`` may be the previous MoE layer's (routed,
+        shared) pair; this layer returns its own pair when ``tp1_defer``."""
         attn = self.self_attn
         qkv_proj, o_proj = attn.qkv_proj, attn.o_proj
         norm = self.input_layernorm

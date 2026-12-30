@@ -3,8 +3,11 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """MiniMax-M3.1 as a TP1 P/D prefill producer: the decoder layer on fused
-kernels, with the bits of the generic layer. The P/D router asks a producer for
-one token, so its steps are prefills; a client asking it for more decodes here too.
+kernels, with the bits of the generic layer (except the MoE route rows under
+AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1, where the generic stage 2
+rounds them through an FP8 / MXFP4 intermediate). The P/D router asks a producer
+for one token, so its steps are prefills; a client asking it for more decodes
+here too.
 
 A layer runs:
 

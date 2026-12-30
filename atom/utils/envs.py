@@ -1634,7 +1634,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", "0") == "1"
     ),
     # MiniMax-M3.1 as a TP1 P/D prefill producer on gfx950: decoder layers on fused
-    # kernels, same bits (atom/model_ops/minimax_m3/tp1_prefill.py). 0: generic.
+    # kernels, same bits except the MoE route rows under AITER_FLYDSL_STAGE2_FP8=1
+    # or AITER_MXFP4_INTERMEDIATE=1 (atom/model_ops/minimax_m3/tp1_prefill.py).
+    # 0: generic.
     "ATOM_M3_TP1_PREFILL": lambda: _flag_env("ATOM_M3_TP1_PREFILL", "1"),
     # MiniMax-M3 `--moe-backend mega` on pure TP: the steps aiter serves that
     # way (`MegaMoeTP.small_ok`, 8-128 rows) run `MegaMoeTP.forward_small`,

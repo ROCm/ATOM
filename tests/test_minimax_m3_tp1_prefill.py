@@ -460,6 +460,64 @@ def test_route_rows_hand_aiter_the_mxfp4_input_only_where_it_takes_mxfp4(
         assert prepared["a1_scale"] is x_fp4_scale
 
 
+@pytest.mark.parametrize("placed", [True, False])
+def test_forward_route_rows_routes_as_forward_impl_does(
+    stage2_api, monkeypatch, placed
+):
+    """`forward_route_rows` hands `apply_route_rows` the routes `_route` gives
+    on the logits `_routing_logits` gives (placed by `place_experts` when
+    `_route` did not place them) and the pass's scheduled-token count; it
+    refuses a layer that is not one rank's whole MoE."""
+    moe = stage2_api.moe
+    m, h = 3, 5
+    x, logits, routes = torch.zeros(m, h), torch.zeros(m, 8), torch.empty(m, 4, h)
+    x_fp4, x_fp4_scale = object(), object()
+    weights, ids = torch.ones(m, 4), torch.zeros(m, 4, dtype=torch.int32)
+    placed_routes = (torch.full((m, 4), 2.0), torch.ones(m, 4, dtype=torch.int32))
+    seen = {}
+    monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda rows: ("count", rows))
+
+    def route(hidden, router_logits, may_place):
+        seen["route"] = (hidden, router_logits, may_place)
+        return weights, ids, placed
+
+    def apply_route_rows(layer, *args):
+        seen["apply"] = args
+        return True
+
+    method = SimpleNamespace(
+        place_experts=lambda layer, w, i: placed_routes,
+        apply_route_rows=apply_route_rows,
+    )
+    layer = SimpleNamespace(
+        tp_size=1,
+        dp_size=1,
+        use_ep=False,
+        moe_parallel_config=SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),
+        _routing_logits=lambda hidden, router_logits: ("logits", router_logits),
+        _route=route,
+        quant_method=method,
+    )
+    used = moe.FusedMoE.forward_route_rows(
+        layer, x, logits, x_fp4, x_fp4_scale, routes, True
+    )
+    assert used is True
+    assert seen["route"][0] is x and seen["route"][2] is True
+    assert seen["route"][1][0] == "logits" and seen["route"][1][1] is logits
+    want_w, want_ids = (weights, ids) if placed else placed_routes
+    hidden, fp4, fp4_scale, w, i, count, out, allow = seen["apply"]
+    assert hidden is x and out is routes and allow is True
+    assert fp4 is x_fp4 and fp4_scale is x_fp4_scale
+    assert w is want_w and i is want_ids
+    assert count == ("count", m)
+
+    layer.tp_size = 2
+    with pytest.raises(NotImplementedError):
+        moe.FusedMoE.forward_route_rows(
+            layer, x, logits, x_fp4, x_fp4_scale, routes, True
+        )
+
+
 def test_a_tp1_layer_never_takes_the_qkv_chain(monkeypatch):
     """`_forward_tp1` runs qkv_proj's weights itself, not `project_qkv`: sound
     because the QKV chain's static gate (`layer_ok`) serves TP4's per-rank heads
