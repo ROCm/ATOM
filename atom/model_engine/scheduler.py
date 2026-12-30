@@ -353,7 +353,9 @@ _SAVE_RECONCILE_INTERVAL_S = 5.0
 # before `_reconcile_stalled_deferred_saves` calls it wedged. The reclaimer
 # retries rather than force-freeing (a claimed source may be under a live RDMA
 # read), so a claim nobody will ever retire no longer has a way out -- it has
-# to be visible instead. Deliberately well past the abandon timeout: a P/D send
+# to be visible instead. (A Mooncake send retires its own: after
+# `ATOM_PD_SEND_TIMEOUT_S`, by default later than this, or on the chunked
+# source's own timeout.) Deliberately well past the abandon timeout: a P/D send
 # that is merely slow must not trip it.
 _RELEASE_WEDGE_ATTEMPTS = 12
 
@@ -3281,9 +3283,11 @@ class Scheduler:
             logger.error(
                 "Blocks for request(s) %s survived %d release attempts (%.0fs) "
                 "after their save was abandoned -- a connector still claims the "
-                "source and no completion report is coming to retire that "
-                "claim. These blocks will not return to the pool and "
-                "has_pending_kv_work() stays True. Check the P/D backend's "
+                "source. These blocks and has_pending_kv_work() wait for its "
+                "completion report. A Mooncake prefill makes one without "
+                "decode: after ATOM_PD_SEND_TIMEOUT_S with no write (0 = never), "
+                "or for a chunked source on that source's own timeout. Other "
+                "P/D sends wait for decode's read. Check the P/D backend's "
                 "send completions.",
                 wedged,
                 _RELEASE_WEDGE_ATTEMPTS,
@@ -4021,12 +4025,11 @@ class Scheduler:
                 self._inflight_prefix_wait.pop(seq.id, None)
                 continue
 
-            # Refresh, not a duplicate of the set above: that one is guarded
-            # on the field being empty, so a seq re-admitted after `preempt()`
-            # would keep its previous admission's hit. Unconditional here, where
-            # the request is certain to prefill locally. The only path reaching
-            # this with an inherited PD hit is a *failed* remote recv, and there
-            # the local hit is the truthful number.
+            # Refresh, not a duplicate of the set above: that one keeps a hit
+            # the producer reported. Unconditional here, where the request is
+            # certain to prefill locally. What reaches this with an inherited
+            # P/D hit is a decode's request re-admitted after `preempt()`: it
+            # recomputes here, so the local hit is the truthful number.
             seq.prefix_cache_hit_tokens = seq.num_cached_tokens
             self._resume_prefill(
                 seq,
@@ -4701,6 +4704,20 @@ class Scheduler:
             if seq.id == req_id:
                 seq.status = SequenceStatus.ABORTED
                 return True
+        # A finished P/D request parked until D pulls its KV: the abort means
+        # no pull may come, so the send owner retires its claim (once no read
+        # of it runs) and the normal `finished_sending` path frees the blocks
+        # and state slot. An aborted load's cleanup is its own path. Found only
+        # when the connector queued that retirement (not for a chunked source,
+        # or a backend without one).
+        seq = self._deferred_sequence(req_id)
+        if seq is not None and not getattr(
+            seq, "_awaiting_aborted_load_cleanup", False
+        ):
+            # Only a connector defers a free, and every scheduler connector
+            # has the hook (`KVConnectorSchedulerBase`), which answers whether
+            # it still claims the source.
+            return self.kv_connector.abort_advertised_send(seq)
         return False
 
     def abort_waiting(self, reason: str) -> int:
@@ -5474,9 +5491,12 @@ class Scheduler:
         # under DCP, and is what EngineStats uses, so the user-visible number
         # and the internal hit rate cannot disagree.
         #
-        # Guard: PD decode consumer inherits hit from prefill node;
-        # don't clobber with the local hit (always 0 on consumer).
-        if not seq.prefix_cache_hit_tokens:
+        # Guard: a P/D decode reports the hit its producer sent, 0 included, not
+        # its own, which only saved a transfer.
+        if (
+            not seq.kv_transfer_params
+            or "prefix_cache_hit_tokens" not in seq.kv_transfer_params
+        ):
             # The gated HBM hit, not the chunk floor `allocate` may have
             # lowered `num_cached_tokens` to. `[floor, hbm)` is refilled
             # from CPU but was already resident; recording the floor makes

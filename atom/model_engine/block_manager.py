@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import array
+import functools
 import logging
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -4713,6 +4714,7 @@ class BlockManager:
                     resumed,
                     stored,
                     self.paged_state_checkpoints.restored_more_than_once,
+                    functools.partial(self.full_prompt_chain, seq),
                 )
         # A midstep reservation is the same intent one step earlier: a slot
         # held for a forward that is now not going to run. Handed back vacant —
