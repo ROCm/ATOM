@@ -48,7 +48,8 @@ batch size, sequence packing or position in the batch.
 `engine/alignment/startup/sitecustomize.py` in the ATOM actor and every `EngineCore` it
 spawns, so the rollout side is patched only for consistency runs. Code:
 
-- `atomrl/engine/alignment/`: `decode_align.py` (attention, slot pool, scoring, scheduler),
+- `atomrl/engine/alignment/`: `decode_align.py` (attention, slot pool, hook registration, scheduler),
+  `logprobs.py` (installs the scorer and applies FP32 `log_softmax` across vocabulary shards),
   `qlen1_kernels.py` (Triton kernels), `align_moe.py` (MoE gates and experts on the rollout side)
 - `atomrl/lumen/models/qwen3/qwen3_atom.py`: the trainer forward
 - `atomrl/engine/training/packing.py`: packed attention and the float32 scoring path
@@ -272,6 +273,7 @@ contained then.
 ## Tests
 
 - `tests/unit/test_rowinv_tile_table.py`: tile table of the row-invariant GEMM (no GPU)
+- `tests/unit/test_aligned_logprobs.py`: installs the scoring hook on ATOM and checks `gather_token_logprobs` against FP32 `log_softmax` on CPU
 - `tests/integration/test_train_infer_consistency.py`: patch wiring, `stable_mm`, scoring, FP8 weight quantization against ATOM
 - `tests/integration/test_decode_kernels_gpu.py`, `test_moe_consistency.py`: decode kernels and MoE on GPU
 - `tests/unit/test_consistency_repro.py`: the summarizer and `repro_consistency.sh` argument handling (CPU)

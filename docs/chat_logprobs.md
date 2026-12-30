@@ -91,8 +91,9 @@ without launching row-mapping kernels or reading GPU metadata back to the CPU.
 The staging slot's existing completion event protects buffer reuse.
 On a non-verify step where every request wants logprobs, the runner sets
 `LogprobRows.identity` so the scorer can reuse contiguous logits with the expected
-row count. Strided DP all2all layouts still use `index_select`. When constraints
-require a snapshot, capture still copies the requested rows before masking.
+row count. Subsets, verify batches and strided DP all2all layouts still use
+`logits[rows]`. When constraints require a snapshot, capture still copies the
+requested rows before masking.
 
 The scorer avoids retaining a full log-softmax matrix. Converting BF16 logits to
 FP32 still needs vocabulary-sized workspace even when the gather is skipped.

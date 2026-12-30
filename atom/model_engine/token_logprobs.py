@@ -102,6 +102,9 @@ def capture_token_logits(logits, batch, metadata=None, *, rows=None):
 def _score_rows(logits, rows, ids, k):
     """Compute normalization and rank with native PyTorch operations.
 
+    ``rows=None`` scores every row in order without a gather. AtomRL replaces
+    this function in consistency mode to match the trainer's rounding.
+
     Inputs have one flat token dimension, independent of draft width and
     optional snapshots. Only compact probabilities/candidates leave scoring.
     ``logits`` are ``(num_tokens, num_vocab_shards, vocab_shard_size)`` as
@@ -110,7 +113,7 @@ def _score_rows(logits, rows, ids, k):
     shards in place; only the top-k candidates flatten the selected tokens'
     logits.
     """
-    selected = (logits if rows is None else logits.index_select(0, rows)).float()
+    selected = (logits if rows is None else logits[rows]).float()
     normalizer = torch.logsumexp(selected, dim=(1, 2))
     vocab_shard_size = selected.shape[2]
     token_logits = selected[

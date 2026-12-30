@@ -31,7 +31,7 @@ import torch
 from atom.config import get_current_atom_config
 from atom.model_ops.rotary_embedding import RotaryEmbedding
 from atomrl.engine.alignment import align_moe, qlen1_kernels
-from atomrl.engine.alignment.logprobs import aligned_score_rows
+from atomrl.engine.alignment.logprobs import _patch_score_rows
 from atomrl.engine.import_hooks import after_import
 from atomrl.lumen.models.qwen3.qwen3_atom import stable_mm
 from atomrl.lumen.ops import aligned_bf16
@@ -216,18 +216,6 @@ def _patch_qwen3_attention(module, cls_name="Qwen3Attention") -> None:
 def _patch_qwen3_moe(module) -> None:
     _patch_qwen3_attention(module, "Qwen3MoeAttention")
     align_moe.patch_qwen3_moe_gate(module)
-
-
-def _patch_score_rows(module) -> None:
-    orig = module._score_rows
-    # Idempotent: the replacement below carries this marker, so a second call
-    # finds it on ``module._score_rows`` and returns without patching again.
-    if getattr(orig, "_atomrl_log_softmax", False):
-        return
-
-    aligned_score_rows._atomrl_log_softmax = True
-    module._score_rows = aligned_score_rows
-    logger.info("aligned decode scores sampled tokens with float32 log_softmax")
 
 
 def _history_blocked(fwd_ctx) -> bool:
