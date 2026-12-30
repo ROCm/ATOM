@@ -211,7 +211,7 @@ class Rank:
             self.conn.kv_pool_memory(None, 0), slots=slots, kv_dtype=kv_dtype
         )
         self.pages = self.runner.attn_metadata_builder.pages
-        self.conn.register_kv_caches({}, self.runner.registered)
+        self.conn.register_kv_caches(self.runner.bound, self.runner.registered)
 
     def ring(self, slot):
         """Slot `slot`'s entries in every tensor the draft's layers were bound to."""
