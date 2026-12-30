@@ -556,7 +556,9 @@ more than 15 MiB (less where `MC_MAX_WR` or `MC_SLICE_SIZE` is lower) are read
 in parts that Mooncake posts whole or not at all, so that a read that fails at
 once leaves nothing behind and keeps its buffer. With `MC_MAX_WR` at 16 or
 less, or `MC_MAX_MR_SIZE` below about 2 MiB, there is no such part, and any
-failed read sets its buffer aside. A reader that cannot start
+failed read sets its buffer aside. No part starts after `MC_TRANSFER_TIMEOUT`
+in all, so a slow link costs P no more than one read did. A reader that cannot
+start
 (`create_reader` raises: unknown transport, Mooncake missing, no memory or
 HCA) is recorded as unavailable for that transport, and the rank's verdict
 is `None` as for a failed read.

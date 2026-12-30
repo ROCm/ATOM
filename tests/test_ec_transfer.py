@@ -6,6 +6,7 @@ and P's read, over a fake Mooncake TransferEngine."""
 
 import ctypes
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -322,6 +323,7 @@ def test_a_read_mooncake_may_have_tried_twice_is_the_last_into_its_buffer(
     # The first try may write these rows too, once E has given their space away.
     assert reader.get(first, 11, torch.bfloat16) is None
     assert reader.fallbacks == {"read slow enough for a second try": 1}
+    assert len(tries) == 1  # not the slot any more
     assert len(reader._retired_buffers) == 1
 
     def read_in_time(session, dst, src, length):
@@ -405,6 +407,32 @@ def test_a_read_that_fails_at_once_keeps_a_buffer_it_cannot_write(
     monkeypatch.setattr(engine, "transfer_sync_read", read)
     assert torch.equal(reader.get(params, 11, torch.bfloat16), rows(1))
     assert len(engine.regions) == num_buffers
+
+
+def test_the_parts_of_a_read_get_the_time_of_one_together(engines, monkeypatch):
+    for name in ("MC_TRANSFER_TIMEOUT", "MC_SLICE_TIMEOUT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MC_MAX_WR", "17")
+    monkeypatch.setenv("MC_SLICE_SIZE", "64")
+    now = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0])
+    monkeypatch.setattr(mooncake_transfer, "time", clock)
+    pool = writer(4096, clock=Clock())
+    reader = ec.MooncakeEcReader(1024, "cpu")
+    params = pool.put(11, rows(1))  # four parts
+    engine = engines[-1]
+    read = engine.transfer_sync_read
+    lengths = []
+
+    def slow(session, dst, src, length):
+        now[0] += 10.0
+        lengths.append(length)
+        return read(session, dst, src, length)
+
+    monkeypatch.setattr(engine, "transfer_sync_read", slow)
+    assert reader.get(params, 11, torch.bfloat16) is None
+    assert lengths == [64] * 3
+    assert not reader._retired_buffers  # each part ended in time
 
 
 def test_reader_grows_to_fit_larger_rows(engines):

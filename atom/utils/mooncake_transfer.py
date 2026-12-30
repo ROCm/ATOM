@@ -44,14 +44,26 @@ def one_round_bytes(protocol: str) -> int:
         return sys.maxsize
     slices = mooncake_setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
     nbytes = max(slices, 0) * slice_bytes()
-    # Mooncake registers memory in pieces of this size, by default 1 TiB.
-    piece = mooncake_setting("MC_MAX_MR_SIZE", sys.maxsize)
-    return nbytes if 2 * (nbytes // piece + 1) <= _SPARE_SLICES else 0
+    return nbytes if _registration_cuts(nbytes) <= _SPARE_SLICES else 0
 
 
 def slice_bytes() -> int:
     """What Mooncake posts of a key at a time; its last slice may hold less."""
     return mooncake_setting("MC_SLICE_SIZE", _SLICE_BYTES)
+
+
+def _registration_cuts(nbytes: int) -> int:
+    """The most slices of ``nbytes`` that end early because a registration does, at
+    either side. Mooncake registers memory in pieces of ``MC_MAX_MR_SIZE``; its
+    default is 1 TiB, which nothing here spans."""
+    piece = mooncake_setting("MC_MAX_MR_SIZE", sys.maxsize)
+    return 2 * (nbytes // piece + 1) if piece < sys.maxsize else 0
+
+
+def sliced_bytes(nbytes: int) -> int:
+    """What a key of ``nbytes`` takes of a round, in whole slices."""
+    slices = -(-nbytes // slice_bytes()) + _registration_cuts(nbytes)
+    return slices * slice_bytes()
 
 
 def sync_transfer_timeout_s() -> float:

@@ -4224,7 +4224,10 @@ def test_the_replicas_are_asked_for_only_where_the_answer_matters(cluster, monke
     store.replicas["d0"] = ("local_disk",)
     assert 37 * 422_400 < client.one_round_bytes
     whole = client.submission_bytes(names, [fail] * 37, 422_400)
-    assert whole == 259 * client.slice_bytes > client.one_round_bytes
+    assert whole == 259 * (64 << 10) > client.one_round_bytes
+    # Two registrations end in each, one on either side of the transfer.
+    monkeypatch.setenv("MC_MAX_MR_SIZE", str(1 << 30))
+    assert client.submission_bytes(names[:30], [fail] * 30, 422_400) == 270 * (64 << 10)
 
 
 def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(

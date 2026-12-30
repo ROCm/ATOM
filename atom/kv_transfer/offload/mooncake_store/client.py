@@ -46,7 +46,7 @@ from atom.kv_transfer.offload.kv_store.client import (
 from atom.utils.mooncake_transfer import (
     mooncake_setting,
     one_round_bytes,
-    slice_bytes,
+    sliced_bytes,
 )
 
 logger = logging.getLogger("atom")
@@ -239,7 +239,6 @@ class MooncakeStoreClient:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
         self.one_round_bytes = one_round_bytes(protocol)
-        self.slice_bytes = slice_bytes()
         self._owners_use_disk = False  # until a replica says so
         self.put_wait_s = _put_wait_s(protocol)
         self._calls = CallStats()
@@ -443,7 +442,7 @@ class MooncakeStoreClient:
             for key, rc in zip(keys, codes)
             if not _ended(rc) and int(rc) not in _FAILED_BEFORE_POSTING
         ]
-        together = -(-nbytes // self.slice_bytes) * self.slice_bytes * len(failed)
+        together = sliced_bytes(nbytes) * len(failed)
         if not nbytes <= self.one_round_bytes < together:
             return nbytes
         try:

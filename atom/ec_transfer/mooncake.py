@@ -336,10 +336,16 @@ class MooncakeEcReader:
         once has nothing left posted. The buffer is retired when a part may have:
         one that took as long as Mooncake's timeout, also if it succeeded, since
         Mooncake may have tried it again (`sync_transfer_give_up_s`), and any
-        that failed where Mooncake's settings leave no such parts.
+        that failed where Mooncake's settings leave no such parts. No part starts
+        once they took the timeout of one read together: P waits for them.
         """
         part_bytes = self._one_round_bytes or length
+        all_parts = mooncake_transfer.CallClock()
         for start in range(0, length, part_bytes):
+            if start and (
+                all_parts.seconds() >= mooncake_transfer.sync_transfer_timeout_s()
+            ):
+                return -1
             size = min(part_bytes, length - start)
             clock = mooncake_transfer.CallClock()
             ret = self._engine.transfer_sync_read(
@@ -354,7 +360,7 @@ class MooncakeEcReader:
             )
             if may_be_posted and not self._is_retired():
                 self._retired_buffers.append(self._buf)
-            if ret != 0:
+            if ret != 0 or may_be_posted:  # the rows are of no use any more
                 return ret
         return 0
 
@@ -389,7 +395,7 @@ class MooncakeEcReader:
         # clone) must finish before the NIC writes into it.
         _sync(self._buf)
         ret = self._read(session, _SLOT, address, length)
-        if ret == 0:
+        if ret == 0 and not self._is_retired():
             ret = self._read(session, 0, slot, _SLOT)
         if ret != 0:
             self._fallback(f"read failed (ret={ret})", session)
