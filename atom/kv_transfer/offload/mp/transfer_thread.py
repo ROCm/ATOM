@@ -187,6 +187,12 @@ class _TransferThread:
             if poll:
                 self._poll_failed = True
 
+    @property
+    def outstanding(self) -> int:
+        """Submissions queued or running."""
+        with self._idle:
+            return self._outstanding
+
     def hand_back(self, future: Any) -> None:
         """A future a poll finished, for the forward thread to drop."""
         if future is not None:

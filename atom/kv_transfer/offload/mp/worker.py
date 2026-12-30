@@ -174,6 +174,9 @@ class LMCacheMPConnector(KVConnectorBase):
         self._after_forward_saves: list[MPReqMeta] = []
         self._after_forward_ran = False
         self._late_flush_logged = False
+        # What to call ahead of the next transfer: set where a forward since the last
+        # one was told that no copy runs beside it (`copies_beside_forward`).
+        self._alone_until: Callable[[], None] | None = None
         # Polling transfer thread only. Submissions it has queued, by request:
         # `fence` waits for them too, since they reach the server after the
         # step that queued them. And what its rounds settled since the last
@@ -447,6 +450,28 @@ class LMCacheMPConnector(KVConnectorBase):
         """Whether `after_forward` has saves of the step being run to hand out."""
         return bool(self._after_forward_saves)
 
+    def copies_beside_forward(
+        self, before_next: Callable[[], None] | None = None
+    ) -> bool:
+        """Whether a transfer is open: held, queued or sent, and not seen to its end.
+
+        For the forward launched next, asked on its thread behind the step's
+        `start_load_kv`. After a False the next transfer goes out behind `before_next`
+        and everything launched until then (`_producer_fence`).
+        """
+        transfer = self._transfer
+        beside = bool(self._after_forward_saves) or (
+            transfer is not None and transfer.outstanding > 0
+        )
+        if not beside:
+            with self._lock:
+                beside = self._transfers_in_flight_locked()
+        if not beside:
+            self._alone_until = before_next or (lambda: None)
+        # A True leaves an earlier False standing: its forward may still run when the
+        # save held for this one goes out.
+        return beside
+
     def _flush_after_forward(self) -> None:
         """Submit held same-step saves; their forward is enqueued or done."""
         saves, self._after_forward_saves = self._after_forward_saves, []
@@ -508,10 +533,18 @@ class LMCacheMPConnector(KVConnectorBase):
 
     def _producer_fence(self) -> Any:
         """An interprocess event recorded at the current stream position."""
+        before_next, self._alone_until = self._alone_until, None
+        if before_next is not None:
+            before_next()
         if self._fences is not None:
-            return self._fences.record()
-        event = torch.cuda.Event(interprocess=True)
-        event.record(torch.cuda.current_stream())
+            event = self._fences.record()
+        else:
+            event = torch.cuda.Event(interprocess=True)
+            event.record(torch.cuda.current_stream())
+        if before_next is not None:
+            # The server copies a request's block ids to the device ahead of its wait
+            # for this event: a forward told that nothing copies has to end first.
+            event.synchronize()
         return event
 
     def _dispatch(

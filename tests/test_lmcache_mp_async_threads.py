@@ -548,6 +548,88 @@ def test_inline_same_step_save_goes_out_after_the_forward_returns():
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("reused", [False, True])
+def test_a_request_waits_only_for_a_forward_told_that_nothing_copies(
+    monkeypatch, reused
+):
+    """The server copies a request's block ids ahead of its wait for the fence."""
+    adapter, seen = _RecordingAdapter(), []
+
+    class Event(_FakeEvent):
+        def record(self, stream=None):
+            super().record(stream)
+            self.behind = len(seen)
+
+        def synchronize(self):
+            seen.append(("ended", len(adapter.saves), self.behind))
+
+    monkeypatch.setattr(mp_worker.torch.cuda, "Event", Event)
+    monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: None)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter, worker.chunk_size, worker.block_size = adapter, 8, 8
+    if reused:
+        worker._fences = transfer_thread._ProducerFences()
+    # A runner that never asks: no request is held back, nothing is noted.
+    worker.start_load_kv(_meta(_save(1, after_forward=False)))
+    worker.start_load_kv(_meta(_save(2, after_forward=False)))
+    assert len(adapter.saves) == 2 and not seen and worker._alone_until is None
+
+    def told():
+        seen.append(("told", len(adapter.saves)))
+
+    assert worker.copies_beside_forward(told)  # that forward knows of the two
+    worker.start_load_kv(_meta(_save(3, after_forward=False)))
+    assert len(adapter.saves) == 3 and not seen
+    worker._pending_saves.clear()
+    assert not worker.copies_beside_forward(told)
+    worker.start_load_kv(
+        _meta(_save(4, after_forward=False), _save(5, after_forward=False))
+    )
+    # Once, ahead of both; the fence is behind what `told` launched.
+    assert len(adapter.saves) == 5 and seen == [("told", 3), ("ended", 3, 1)]
+    worker.start_load_kv(_meta(_save(6, after_forward=False)))
+    assert len(adapter.saves) == 6 and len(seen) == 2
+    worker._pending_saves.clear()
+    assert not worker.copies_beside_forward()  # nobody to call: the wait alone
+    worker.start_load_kv(_meta(_save(7, after_forward=False)))
+    assert seen[2:] == [("ended", 6, 2)]
+    # A yes ahead of the copy ends nothing: the forward before may still run.
+    worker._pending_saves.clear()
+    assert not worker.copies_beside_forward(told)
+    worker.start_load_kv(_meta(_save(8, after_forward=True)))
+    assert worker.copies_beside_forward(told) and len(adapter.saves) == 7
+    worker.after_forward()
+    worker.get_finished()
+    assert len(adapter.saves) == 8 and seen[3:] == [("told", 7), ("ended", 7, 4)]
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("threaded", [False, True])
+def test_copies_run_beside_the_forwards_from_the_held_save_on(threaded):
+    """Held for its forward, queued behind its fence, sent: open all the way, so no
+    forward launched meanwhile is told that nothing copies."""
+    worker = _fenced_worker(_RecordingAdapter(), threaded=threaded)
+    try:
+        assert not worker.copies_beside_forward()
+        worker.start_load_kv(_meta(_save(6, after_forward=True)))
+        assert worker.copies_beside_forward()
+        worker.after_forward()
+        assert worker.copies_beside_forward()
+        if threaded:
+            assert not worker._pending_saves  # still waits for its fence
+            worker.fences[0].done.set()
+            assert worker._transfer.drain(WAIT_S)
+        else:
+            worker.get_finished()
+        assert worker._pending_saves
+        assert worker.copies_beside_forward()
+        worker._pending_saves.clear()
+        assert not worker.copies_beside_forward()
+    finally:
+        worker.close()
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
 def test_same_step_saves_left_by_a_missing_hook_go_out_in_get_finished():
     adapter = _RecordingAdapter()
     worker = _fenced_worker(adapter, threaded=True)

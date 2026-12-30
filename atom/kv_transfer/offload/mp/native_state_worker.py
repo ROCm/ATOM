@@ -189,6 +189,14 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
         with self._lock:
             entry.future = future
 
+    def _transfers_in_flight_locked(self) -> bool:
+        # A load stays here until its restore, this worker's own copy, is done.
+        return bool(
+            self._native_loads
+            or self._native_saves
+            or super()._transfers_in_flight_locked()
+        )
+
     def _submit_load(self, req: MPReqMeta, event: Any) -> None:
         self._submit_native(req, event, loading=True)
 

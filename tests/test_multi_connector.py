@@ -15,7 +15,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+from atom.kv_transfer.disaggregation.base import (
+    KVConnectorBase,
+    KVConnectorSchedulerBase,
+)
 from atom.kv_transfer.disaggregation.multi import multi_connector as mc_module
 from atom.kv_transfer.disaggregation.multi.multi_connector import (
     MultiConnector,
@@ -1061,6 +1064,23 @@ def test_worker_has_saves_behind_the_forward_where_a_sub_connector_has(says):
         sub.saves_behind_forward = lambda answer=answer: answer
 
     assert _worker(subs).saves_behind_forward() is any(says)
+
+
+@pytest.mark.parametrize("says", [[], [False], [False, True], [True, False]])
+def test_worker_has_copies_beside_the_forward_where_a_sub_connector_has(says):
+    subs, asked = [FakeWorkerSub() for _ in says], []
+    for sub, answer in zip(subs, says):
+        sub.copies_beside_forward = (
+            lambda before_next, answer=answer: asked.append(before_next) or answer
+        )
+
+    assert _worker(subs).copies_beside_forward(print) is any(says)
+    if not any(says):
+        assert asked == [print] * len(says)  # each calls it ahead of its next copy
+
+
+def test_a_connector_without_an_account_of_its_copies_may_have_some():
+    assert KVConnectorBase.copies_beside_forward(object())
 
 
 # ---------------------------------------------------------------------------

@@ -112,6 +112,18 @@ def test_worker_shell_asks_its_implementation_for_saves_behind_the_forward(held)
     assert shell.saves_behind_forward() is held
 
 
+@pytest.mark.parametrize("some", [True, False])
+def test_worker_shell_asks_its_implementation_for_copies_beside_the_forward(some):
+    shell = LMCacheMPConnector(_config())
+    assert shell.copies_beside_forward()  # nothing registered: nobody keeps the promise
+    asked = []
+    shell._impl = SimpleNamespace(
+        copies_beside_forward=lambda before_next: asked.append(before_next) or some
+    )
+    assert shell.copies_beside_forward(print) is some
+    assert asked == [print]
+
+
 @pytest.mark.parametrize(
     "impl",
     [

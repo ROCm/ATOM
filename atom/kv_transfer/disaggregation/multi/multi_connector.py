@@ -399,6 +399,13 @@ class MultiConnector(KVConnectorBase):
         """Any child's step has them."""
         return any(connector.saves_behind_forward() for connector in self._connectors)
 
+    def copies_beside_forward(self, before_next=None) -> bool:
+        """Any child may have some open."""
+        return any(
+            connector.copies_beside_forward(before_next)
+            for connector in self._connectors
+        )
+
     def set_forward_stream(self, stream) -> None:
         """Tell every child which stream the forward runs on."""
         for connector in self._connectors:

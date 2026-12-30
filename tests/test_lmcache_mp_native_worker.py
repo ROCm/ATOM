@@ -474,6 +474,33 @@ def test_load_completion_waits_for_native_restore(worker, monkeypatch):
     assert restored == [2]
 
 
+@pytest.mark.parametrize("loading", [False, True])
+def test_a_transfer_copies_beside_the_forwards_until_its_end_is_seen(
+    worker, monkeypatch, loading
+):
+    """A load's own restore included: it copies on the device too."""
+    restore_event = Future(ready=False)
+
+    def restore(pending):
+        pending.restore_event = restore_event
+        pending.restore_succeeded = True
+
+    monkeypatch.setattr(worker, "_begin_restore", restore)
+    assert not worker.copies_beside_forward()
+    submit = worker._submit_load if loading else worker._submit_save
+    submit(request(loading=loading), object())
+    assert worker.copies_beside_forward()
+    worker.get_finished()
+    assert worker.copies_beside_forward()
+    worker.future.ready = True
+    assert worker.copies_beside_forward()  # done, but nobody has looked yet
+    worker.get_finished()
+    assert worker.copies_beside_forward() is loading
+    restore_event.ready = True
+    worker.get_finished()
+    assert not worker.copies_beside_forward()
+
+
 def test_query_exception_never_releases_dma_source(worker):
     from atom.kv_transfer.offload.mp.transfer import LMCacheTransferUnprovable
 

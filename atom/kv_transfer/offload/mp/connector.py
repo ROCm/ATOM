@@ -128,6 +128,10 @@ class LMCacheMPConnector(KVConnectorBase):
         # the name: without this one every step would seem to have such saves.
         return self._impl is not None and self._impl.saves_behind_forward()
 
+    def copies_beside_forward(self, before_next=None) -> bool:
+        # True before registration: nothing would call `before_next` later.
+        return self._impl is None or self._impl.copies_beside_forward(before_next)
+
     def __getattr__(self, name: str) -> Any:
         impl = self.__dict__.get("_impl")
         if impl is None:

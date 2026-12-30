@@ -19,6 +19,7 @@ Two roles are defined:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
@@ -42,6 +43,18 @@ class KVConnectorBase(ABC):
         forward: they read what that forward writes, so all of it has to be enqueued by
         then. True where a connector has that hook and says no more."""
         return callable(getattr(self, "after_forward", None))
+
+    def copies_beside_forward(
+        self, before_next: Callable[[], None] | None = None
+    ) -> bool:
+        """Whether copies this connector asked for may run on the rank's device beside the
+        forward launched next. A kernel that waits for other ranks has to look less often
+        beside such copies (`ATOM_MONO_POLL_SLEEP_UNITS`). A False holds until the
+        connector asks for its next copy: `before_next` is called ahead of that, on the
+        forward's thread, and the copy starts only once everything launched by then has
+        ended, what `before_next` launched included. True where a connector keeps no
+        account of its copies."""
+        return True
 
     @classmethod
     def kv_budget_reserve_bytes(cls, config: Any) -> int:

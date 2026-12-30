@@ -186,6 +186,11 @@ class LMCacheOffloadConnector(KVConnectorBase):
             return says()
         return callable(getattr(self._impl, "after_forward", None))
 
+    def copies_beside_forward(self, before_next=None) -> bool:
+        """The impl's answer; True for one that gives none."""
+        says = getattr(self._impl, "copies_beside_forward", None)
+        return says(before_next) if callable(says) else True
+
     def close(self) -> None:
         """Join the impl's save/load executors at worker teardown.
 
