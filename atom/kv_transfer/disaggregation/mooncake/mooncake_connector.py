@@ -193,7 +193,7 @@ WRITE_FENCE_POLL_S = 0.0002
 # A producer rank's `[PD-SEND]` line comes at most this often.
 SEND_STATS_INTERVAL_S = 30.0
 # `_SendStats` descriptor kinds by `_rdma_write` label; any other label is "pages",
-# except the state rows (SWA ring) a "block" write carries, counted as "slot".
+# except the ring state rows a "block" write carries, counted as "slot".
 _WRITE_KINDS = {"landed-kv": "landed", "staged-kv": "staged", "slot": "slot"}
 
 
@@ -228,16 +228,12 @@ class _SendStats:
         with self._lock:
             self.slots[staged_reason or "landed"] += 1
 
-    def wrote(self, label: str, descriptors: int, nbytes: int) -> None:
+    def wrote(self, label: str, descriptors: int, nbytes: int, state: int = 0) -> None:
+        """A completed write; ``state`` of its descriptors were state rows."""
         with self._lock:
-            self.descriptors[_WRITE_KINDS.get(label, "pages")] += descriptors
+            self.descriptors[_WRITE_KINDS.get(label, "pages")] += descriptors - state
+            self.descriptors["slot"] += state
             self.bytes += nbytes
-
-    def wrote_state(self, rows: int) -> None:
-        """``rows`` descriptors of a completed "block" write were state rows."""
-        with self._lock:
-            self.descriptors["pages"] -= rows
-            self.descriptors["slot"] += rows
 
     def maybe_log(self, conn: Any) -> None:
         """Once ``SEND_STATS_INTERVAL_S`` passed, restart the counts, logging
@@ -1620,10 +1616,12 @@ class _SendTransfer(threading.local):
     """Per send-worker thread: whether its current transfer posted an RDMA
     write. The class default (True: it may have) is what a read outside a
     transfer sees, on every thread. ``direct``: whether it wrote KV pages
-    straight from the KV pool (no staging slot), for `_SendStats`."""
+    straight from the KV pool (no staging slot), for `_SendStats`; ``state``:
+    how many descriptors of its next `_rdma_write` are state rows."""
 
     posted = True
     direct = False
+    state = 0
 
 
 class MooncakeConnector(KVConnectorBase):
@@ -5325,11 +5323,10 @@ class MooncakeConnector(KVConnectorBase):
         deadline = request_data.get("_deadline")
 
         def write_block(srcs, dsts, lens):
-            # SWA ring rows share the pages' write; `_SendStats` counts them as
+            # Ring state rows share the pages' write; `_SendStats` counts them as
             # slot state, and a write of only those rows is not a direct one.
-            state = batch.state
-            direct = state == len(srcs) and self._send_transfer.direct
-            ok = self._rdma_write(
+            self._send_transfer.state = batch.state
+            return self._rdma_write(
                 target,
                 srcs,
                 dsts,
@@ -5339,11 +5336,6 @@ class MooncakeConnector(KVConnectorBase):
                 engine=engine,
                 deadline=deadline,
             )
-            if ok and state:
-                self._send_stats.wrote_state(state)
-                if state == len(srcs):
-                    self._send_transfer.direct = direct
-            return ok
 
         batch = _RdmaBatch(write_block, self._MAX_RDMA_ENTRIES_PER_BATCH)
         src_ids = np.asarray(src_block_ids, dtype=np.int64)
@@ -5589,6 +5581,7 @@ class MooncakeConnector(KVConnectorBase):
         """
         if engine is None:
             engine = self.transfer_engine
+        state, self._send_transfer.state = self._send_transfer.state, 0
         max_entries_per_batch = self._MAX_RDMA_ENTRIES_PER_BATCH
         total_entries = len(src_addrs)
 
@@ -5645,8 +5638,8 @@ class MooncakeConnector(KVConnectorBase):
                     ),
                 )
                 return False
-        self._send_stats.wrote(label, total_entries, sum(sizes))
-        if label == "block":
+        self._send_stats.wrote(label, total_entries, sum(sizes), state)
+        if label == "block" and state < total_entries:
             self._send_transfer.direct = True
         return True
 

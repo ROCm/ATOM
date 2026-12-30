@@ -956,8 +956,8 @@ def _fp4_pd_pair(builder_cls, writer, kv_dtype="fp8"):
         _MAX_RDMA_CHUNK_BYTES=2 * 1024 * 1024 * 1024 - 64 * 1024,
         _block_mr_ends=[[r.total_bytes] for r in src.block_regions],
         _swa_block_regions=src.swa_block_regions,
-        # Ring rows are counted as slot state; this NIC substitute counts nothing.
-        _send_stats=SimpleNamespace(wrote_state=lambda rows: None),
+        # Takes the state-row count of each write; this NIC substitute counts nothing.
+        _send_transfer=SimpleNamespace(),
         _slot_regions=[],
         _slot_region_consumer_indices=None,
         _slot_region_tp_segments=None,

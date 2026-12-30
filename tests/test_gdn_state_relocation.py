@@ -685,6 +685,7 @@ def transfer_stub(slot_regions):
         # cross-check now runs before Phase 2 and would reject the pair first.
         _fp4_index_layout=False,
         _rdma_write=lambda *a, **k: True,
+        _send_transfer=SimpleNamespace(),  # takes each write's state-row count
         _gather_slot=None,
         _staging_base_addr=0,
         _staging_slot_bytes=0,

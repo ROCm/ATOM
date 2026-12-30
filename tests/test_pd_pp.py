@@ -2726,28 +2726,27 @@ def _run_slot_transfer(mc, connector, request_data):
     )
 
 
-@pytest.mark.parametrize("blocks", [[0, 1], []])
-def test_the_send_stats_count_swa_ring_rows_as_slot_state(blocks):
-    """Ring rows go out in the pages' "block" write but count as slot state;
-    a write of ring rows only (the chunked path's final state write) does not
-    make the transfer direct."""
+def _ring_stats_connector(mc, rc=0):
+    """A PP-stage connector whose real `_rdma_write` counts, with two ring
+    state regions that go out in the pages' "block" write."""
     from atom.kv_transfer.disaggregation.types import KVTransferRegion
 
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
     connector = _pp_stage_connector(mc, _ByteNic())
     del connector._rdma_write  # the real one, which counts
-    connector.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: 0)
+    connector.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: rc)
     connector._slot_regions = []
     connector._slot_region_consumer_indices = None
     connector._slot_region_tp_segments = connector._slot_region_tp_replicated = None
-    rings = [
+    connector._swa_block_regions = [
         KVTransferRegion(base_addr=b, total_bytes=64, unit_bytes=16) for b in (0, 64)
     ]
-    connector._swa_block_regions = rings
     connector.pp_size, connector._start_layer = 1, 0  # rings map one to one
     connector._send_transfer.direct = False
+    return connector
+
+
+def _ring_transfer(mc, connector, blocks):
+    rings = connector._swa_block_regions
     request = {
         "consumer_block_base_addrs": _DST_MLA,
         "consumer_block_bpb": [_BPB, _BPB],
@@ -2758,7 +2757,7 @@ def test_the_send_stats_count_swa_ring_rows_as_slot_state(blocks):
         "dst_swa_block_ids": [2],
         "dst_slot_index": -1,
     }
-    assert mc.MooncakeConnector._execute_block_slot_transfer(
+    return mc.MooncakeConnector._execute_block_slot_transfer(
         connector,
         request,
         "consumer:1234",
@@ -2767,10 +2766,75 @@ def test_the_send_stats_count_swa_ring_rows_as_slot_state(blocks):
         {"slot_index": -1, "swa_block_ids": [1]},
         "req-1",
     )
+
+
+@pytest.mark.parametrize("blocks", [[0, 1], []])
+def test_the_send_stats_count_swa_ring_rows_as_slot_state(blocks):
+    """Ring rows go out in the pages' "block" write but count as slot state;
+    a write of ring rows only (the chunked path's final state write) does not
+    make the transfer direct."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector = _ring_stats_connector(mc)
+    assert _ring_transfer(mc, connector, blocks)
     descriptors = connector._send_stats.descriptors
-    assert descriptors["slot"] == len(rings)
+    assert descriptors["slot"] == 2
     assert (descriptors["pages"] > 0) == bool(blocks)
     assert connector._send_transfer.direct == bool(blocks)
+
+
+def test_a_ring_only_write_keeps_an_earlier_direct_write():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector = _ring_stats_connector(mc)
+    assert _ring_transfer(mc, connector, [0, 1])
+    assert _ring_transfer(mc, connector, [])  # the chunked path's final write
+    assert connector._send_transfer.direct
+
+
+def test_a_failed_ring_write_counts_no_descriptor():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector = _ring_stats_connector(mc, rc=-1)
+    assert not _ring_transfer(mc, connector, [0, 1])
+    assert set(connector._send_stats.descriptors.values()) == {0}
+    assert not connector._send_transfer.direct
+
+
+def test_ring_rows_split_across_write_batches_count_once():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    connector = _ring_stats_connector(mc)
+    connector._MAX_RDMA_ENTRIES_PER_BATCH = 1
+    assert _ring_transfer(mc, connector, [])
+    descriptors = connector._send_stats.descriptors
+    assert (descriptors["slot"], descriptors["pages"]) == (2, 0)
+
+
+def test_a_window_closing_after_a_ring_write_logs_its_rows_as_slot_state():
+    """Pages and ring rows of one write are counted in one locked step, so a
+    window closed right after the write sees them split and leaves no debt."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    closed = []
+
+    class _ClosingStats(mc._SendStats):
+        def wrote(self, *args, **kwargs):
+            super().wrote(*args, **kwargs)
+            with self._lock:  # what a concurrent maybe_log would take
+                closed.append(dict(self.descriptors))
+                self._reset()
+
+    connector = _ring_stats_connector(mc)
+    connector._send_stats = _ClosingStats()
+    assert _ring_transfer(mc, connector, [])
+    assert [(c["slot"], c["pages"]) for c in closed] == [(2, 0)]
+    assert set(connector._send_stats.descriptors.values()) == {0}
 
 
 def test_pp_stage_relayouts_kv_and_splits_kda_state_for_a_dcp_tp_consumer():
