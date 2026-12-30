@@ -122,6 +122,11 @@ class LMCacheMPConnector(KVConnectorBase):
             return []
         return self._impl.get_finished_recv_blocks()
 
+    def saves_behind_forward(self) -> bool:
+        # The base class has an answer of its own, so `__getattr__` never sees
+        # the name: without this one every step would seem to have such saves.
+        return self._impl is not None and self._impl.saves_behind_forward()
+
     def __getattr__(self, name: str) -> Any:
         impl = self.__dict__.get("_impl")
         if impl is None:

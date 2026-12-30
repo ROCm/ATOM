@@ -3,10 +3,13 @@
 
 """Public contracts for the capability-selected LMCache MP connector."""
 
+import inspect
 from types import SimpleNamespace
 
+import pytest
 from conftest import with_min_load
 
+from atom.kv_transfer.disaggregation.base import KVConnectorBase
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.types import KVTransferTensors
 from atom.kv_transfer.offload.mp import (
@@ -97,6 +100,37 @@ def test_worker_selects_native_state_from_published_contract(monkeypatch):
     worker.register_kv_caches({}, tensors, 7)
     assert selected == [("native", config)]
     assert worker._impl.registered == ({}, tensors, 7)
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_worker_shell_asks_its_implementation_for_saves_behind_the_forward(held):
+    shell = LMCacheMPConnector(_config())
+    assert not shell.saves_behind_forward()  # nothing registered yet
+    shell._impl = SimpleNamespace(
+        after_forward=lambda: None, saves_behind_forward=lambda: held
+    )
+    assert shell.saves_behind_forward() is held
+
+
+@pytest.mark.parametrize(
+    "impl",
+    [
+        mp_worker.LMCacheMPConnector,
+        native_state_worker.NativeStateLMCacheMPConnector,
+    ],
+)
+def test_worker_shell_hides_no_method_of_its_implementation(impl):
+    """`__getattr__` never sees a name the base class defines: the shell passes on each
+    of those that an implementation answers in its own way."""
+    own = {
+        name
+        for name, value in vars(KVConnectorBase).items()
+        if inspect.isfunction(value)
+        and not name.startswith("_")
+        and inspect.getattr_static(impl, name) is not value
+    }
+    assert "saves_behind_forward" in own
+    assert own <= set(vars(LMCacheMPConnector))
 
 
 def test_scheduler_selects_native_state_from_block_manager(monkeypatch):
