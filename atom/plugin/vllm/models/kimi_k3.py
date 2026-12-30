@@ -51,7 +51,12 @@ from atom.models.kimi_k3 import (
 # the module, not the package: this swaps `KimiKDAAttention` / `KimiLinearModel`
 # in the globals the K3 classes resolve, which live in `...kimi_k3.model`
 from atom.models.kimi_k3 import model as kimi_k3_base
-from atom.models.utils import IntermediateTensors, PPMissingLayer, maybe_prefix
+from atom.models.utils import (
+    IntermediateTensors,
+    PPMissingLayer,
+    default_aux_hidden_state_layers,
+    maybe_prefix,
+)
 from atom.plugin.vllm.kda_backend import AtomKimiK3KDAAttentionBackend
 from atom.plugin.vllm.model_wrapper import ATOMForConditionalGeneration
 from atom.utils.forward_context import get_forward_context as get_atom_forward_context
@@ -530,7 +535,7 @@ class KimiK3ForCausalLM(KimiK3ForCausalLMBase):
     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         """Fallback only; a DSpark checkpoint names its own target layers."""
         num_layers = len(self.language_model.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
+        return default_aux_hidden_state_layers(num_layers)
 
 
 class KimiK3ForConditionalGeneration_(vLLMKimiK3):

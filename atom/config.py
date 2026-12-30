@@ -1929,10 +1929,7 @@ class SpeculativeConfig:
                 self.draft_model_hf_config.quantization_config = root_qc
         # A `PretrainedConfig` always has `architectures`, None where the
         # checkpoint names none.
-        draft_architectures = self.draft_model_hf_config.architectures
-        architectures = (
-            () if draft_architectures is None else tuple(draft_architectures)
-        )
+        architectures = tuple(self.draft_model_hf_config.architectures or ())
         # The architecture name is shared: under --method dspark it is the
         # Muse-Spark-Open DFlash2 draft (a standalone DSpark draft), under
         # --method dflash the native DFlash2 drafter. Decided here once; the

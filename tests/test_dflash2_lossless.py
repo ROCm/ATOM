@@ -9,7 +9,18 @@ import pytest
 import torch
 from aiter_stub import atom_under_stubs
 
-from tests.dflash2_reference import install_cpu_references, selector_model
+from tests.dflash2_reference import install_cpu_references
+
+
+def selector_model(top_k=16, **attrs):
+    """A stand-in for a native DFlash2 draft model's lossless answers
+    (`DFlash2Model.lossless_num_q_candidates`, `lossless_draft_unsupported`)."""
+    return SimpleNamespace(
+        candidate_selector=SimpleNamespace(top_k=top_k),
+        lossless_num_q_candidates=lambda: top_k,
+        lossless_draft_unsupported=lambda device: None,
+        **attrs,
+    )
 
 
 def _state(*, max_num_seqs=3, top_k=16, metadata_buffers=None):

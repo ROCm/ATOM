@@ -191,19 +191,6 @@ def merge_gathered_topk(gathered: torch.Tensor, world: int, top_k: int):
     return cpu_topk(values, ids, top_k)
 
 
-def selector_model(top_k=16, **attrs):
-    """A stand-in for a native DFlash2 draft model's lossless answers
-    (`DFlash2Model.lossless_num_q_candidates`, `lossless_draft_unsupported`)."""
-    from types import SimpleNamespace
-
-    return SimpleNamespace(
-        candidate_selector=SimpleNamespace(top_k=top_k),
-        lossless_num_q_candidates=lambda: top_k,
-        lossless_draft_unsupported=lambda device: None,
-        **attrs,
-    )
-
-
 def install_cpu_references(monkeypatch, selector, model=None, *, draw=None) -> None:
     """Stand the CPU walk in for the product's CUDA-only selector, on the
     `selector` module a test loaded (and its `model`, which imports the path

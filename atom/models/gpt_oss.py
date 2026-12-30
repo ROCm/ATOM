@@ -47,6 +47,7 @@ from atom.model_ops.utils import atom_parameter
 # from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from atom.models.utils import (
     IntermediateTensors,
+    default_aux_hidden_state_layers,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
@@ -465,7 +466,7 @@ class GptOssForCausalLM(nn.Module):
 
     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
+        return default_aux_hidden_state_layers(num_layers)
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.get_input_embeddings(input_ids)

@@ -14,8 +14,11 @@ import types
 
 import pytest
 import torch
-from dflash2_reference import dflash2_philox_counters, sample_and_publish
-from dflash2_reference import select_candidate_path as reference_select_candidate_path
+from dflash2_reference import (
+    dflash2_philox_counters,
+    sample_and_publish,
+    select_candidate_path,
+)
 from torch import nn
 
 from gpu.dflash2_draw import dflash2_philox_select
@@ -475,7 +478,7 @@ def test_gpu_fused_path_matches_per_step_walk(batch, top_k):
     torch.testing.assert_close(store.probs, twin_store.probs, rtol=2e-6, atol=1e-7)
 
     greedy = mod.select_candidate_path(candidate_ids, edges)
-    reference = reference_select_candidate_path(candidate_ids, edges, selector=mod)
+    reference = select_candidate_path(candidate_ids, edges, selector=mod)
     assert torch.equal(greedy.candidate_slots, reference.candidate_slots)
     assert torch.equal(greedy.token_ids, reference.token_ids)
 
