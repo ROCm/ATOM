@@ -457,10 +457,10 @@ class Glm5NextMoE(nn.Module):
             e_score_correction_bias=self.gate.e_score_correction_bias,
             config=config,
             shared_expert_prefix=f"{prefix}.shared_experts",
+            # GLM clamps gate/up inside the expert SwiGLU; aiter bakes the limit
+            # into the GEMM1 kernel when the layer carries this attribute.
+            swiglu_limit=self.swiglu_limit,
         )
-        # GLM clamps gate/up inside the expert SwiGLU; aiter bakes the limit into
-        # the GEMM1 kernel when the layer carries this attribute.
-        self.experts.swiglu_limit = self.swiglu_limit
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
