@@ -255,7 +255,7 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
         lambda: runtime.DeepseekV41RuntimeModel.decoder_peer_graph_sizes(model)
     )
     runner.model, runner.rank, runner.attn_metadata_builder = model, 1, builder
-    runner.running_tokens_per_dp_rank = np.zeros(3, np.int32)
+    runner.running_tokens_per_dp_rank = np.zeros(4, np.int32)
     runner.capture_vote = lambda: None
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
 
@@ -284,9 +284,13 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
     assert recorded == {(4, 7): [2, 2, 2, 1], (4, 4): [1] * 4, 1: [4]}
     assert builder.select_request_graph(1, None) == 1
 
-    # A finishing prompt with four live rows, two local decodes, a
-    # decode-only peer and an idle peer share a seven-row recording.
-    votes = [(6, 3, 1, 0, 3, 6), (2, 2, 0, 0, 2, 0), (0, 0, 0, 0, 0, 0)]
+    # Mixed, pure decode, pure prefill and idle ranks share one recording.
+    votes = [
+        (6, 3, 1, 0, 3, 6),
+        (2, 2, 0, 0, 2, 0),
+        (4, 1, 1, 0, 1, 0),
+        (0, 0, 0, 0, 0, 0),
+    ]
 
     def gather(out, local, group):
         assert tuple(local.tolist()) == votes[rank]
@@ -296,12 +300,12 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
     monkeypatch.setattr(torch.distributed, "all_gather", gather)
     context = {}
     monkeypatch.setattr(mr, "set_forward_context", lambda **kw: context.update(kw))
-    for rank, lengths in enumerate(([4, 1, 1], [1, 1], [])):
-        n, mixed = len(lengths), rank == 0
-        batch = _batch(seqs=n, tokens=sum(lengths), prefill_tokens=4 if mixed else 0)
-        batch.is_mixed = mixed
-        batch.total_seqs_num_prefill = int(mixed)
-        batch.total_seqs_num_decode = batch.total_tokens_num_decode = n - int(mixed)
+    for rank, lengths in enumerate(([4, 1, 1], [1, 1], [4], [])):
+        n, prefills = len(lengths), votes[rank][2]
+        batch = _batch(seqs=n, tokens=sum(lengths), prefill_tokens=4 * prefills)
+        batch.is_mixed = rank == 0
+        batch.total_seqs_num_prefill = prefills
+        batch.total_seqs_num_decode = batch.total_tokens_num_decode = n - prefills
         batch.num_scheduled_tokens = np.asarray(lengths, np.int32)
         batch.req_ids = tuple(range(n))
         batch.is_final_chunk = [True] * n
@@ -313,7 +317,7 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
         batch.decoder_output_requests = lambda n=n: n
         mode = _decide(
             batch,
-            dp_size=3,
+            dp_size=4,
             dp_group=object(),
             capture_sizes=np.array([1, 2, 4], np.int32),
             prefill_buckets=(8,),
@@ -324,7 +328,7 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
         assert mode.uniform_decoder_tail and mode.request_graph_key == (4, 7)
         owner.begin()
         builder.publish_query_metadata(
-            np.ones(batch.total_seqs_num_decode, np.int32), 4, 8
+            batch.num_scheduled_tokens[int(batch.is_mixed) :], 4, 8
         )
         mr.ModelRunner.prepare_inputs(
             runner, batch, torch.arange(8), mode, spec_decode_indices=None
@@ -333,10 +337,21 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
         plan = context["attn_metadata"].step.decoder
         assert (plan.last.numel(), plan.bucket_rows) == (4, 7)
         assert plan.tail.running_tokens == 7
-        assert plan.filled == (6, 2, 0)[rank]
+        assert plan.filled == (6, 2, 4, 0)[rank]
         replayed = run(context["attn_metadata"], SimpleNamespace(forward_mode=mode))
         assert replayed == mode.request_graph_key
         assert plan.tail_rows[: plan.filled].tolist() == list(range(plan.filled))
+
+    # Without mixed scheduling, even a real full-window recording
+    # must not bind the shared selector.
+    runner.config.enable_mixed_prefill_decode = False
+    inputs.clear()
+    mr.ModelRunner._record_prefill_req_graphs(runner)
+    assert set(inputs) == {1}
+    assert builder.select_request_graph is None
+    runner.config.enable_mixed_prefill_decode = True
+    mr.ModelRunner._record_prefill_req_graphs(runner)
+    assert builder.select_request_graph(4, mode.sync) == (4, 7)
 
     # A wake pass can request the same shapes but record none of them
     # when the decoder consumes selections carried by the encoder.
@@ -437,6 +452,8 @@ def test_sglang_pure_prefill_and_capture_publish_decoder(builder, monkeypatch):
         (True, False, True, 0),
         (True, True, True, 8),
         (True, False, True, 4),
+        (True, True, True, 4),  # five live rows
+        (True, True, True, 17),  # sixteen rows of storage
     ],
 )
 def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
@@ -481,13 +498,13 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
     # The runner has already published the one local decode input row.
     stage_query_layout(builder, [1], 1, 1)
     owner.begin()
+    key = (4, width) if width else 4 if recorded else None
+    if finishing and width in (4, 17):
+        with pytest.raises(ValueError, match="decoder tail does not fit"):
+            builder.build(batch, 4, 12, 6, is_prefill=True, request_graph_key=key)
+        return
     metadata, positions = builder.build(
-        batch,
-        4,
-        12,
-        6,
-        is_prefill=True,
-        request_graph_key=(4, width) if width else 4 if recorded else None,
+        batch, 4, 12, 6, is_prefill=True, request_graph_key=key
     )
     builder.prepare_model_inputs(torch.arange(10), metadata)
     owner.finish()
