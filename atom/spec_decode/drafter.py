@@ -270,6 +270,7 @@ support_draft_model_arch_dict = {
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     "DFlash2DraftModel": "atom.models.muse_spark.dflash2.MuseSparkDFlash2",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
+    "Qwen3DSparkModel": "atom.models.qwen3_dspark.Qwen3DSpark",
 }
 
 
@@ -776,7 +777,9 @@ class Drafter(abc.ABC):
             setattr(owner, attr, source)
 
     def load_model(self, target_model: nn.Module) -> None:
-        self.attach_to_target(target_model, self.load_weights())
+        loaded = self.load_weights()
+        self.loaded_weight_names = None if self.config.load_dummy else frozenset(loaded)
+        self.attach_to_target(target_model, loaded)
 
     def load_weights(self) -> set[str]:
         """Load the draft's own weights into ``self.model``; what it loaded."""

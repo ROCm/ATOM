@@ -184,43 +184,57 @@ def test_keys_take_the_slowest_kinds_first_widest_first():
 
 def test_entry_key_carries_the_sources():
     key = PLAN.key(8)
-    assert v41.entry_key(key)[1] == build.SOURCES
+    assert v41.entry_key(key)[1] == build_key.source_digest(*v41.SOURCES)
     assert v41.entry_key(key) != v41.entry_key(PLAN.key(16))
-    # the AOT cache declares the same files the digest hashes
-    assert [Path(p).relative_to(v41._ATOM).as_posix() for p in v41.KERNELS.sources] == [
-        Path(p).as_posix() for p in build.SOURCE_PATHS
-    ]
+    # the AOT cache declares the same files the digest hashes: every one the
+    # builder imports, the FP4 cache addressing and the FP8 amax floor
+    # outside atom/mono among them
+    assert v41.KERNELS.sources == v41.SOURCES
+    atom_dir = Path(build_key.__file__).resolve().parents[2]
+    names = {Path(p).relative_to(atom_dir).as_posix() for p in v41.SOURCES}
+    assert {
+        "mono/dsa_indexer/kernel.py",
+        "model_ops/indexer/layout.py",
+        "model_ops/blockscale_kernels/quantization.py",
+    } <= names
 
 
 def _digest():
-    """``build.SOURCES`` computed afresh (``source_digest`` is cached)."""
-    return build_key.source_digest.__wrapped__(*build.SOURCE_PATHS)
+    """The entry's sources digest computed afresh (``source_digest`` is
+    cached)."""
+    return build_key.source_digest.__wrapped__(*v41.SOURCES)
 
 
 def test_sources_change_with_the_poll_spacing(monkeypatch):
     # ATOM_MONO_POLL_SLEEP_UNITS is baked into the kernels' s_sleep: an entry
     # built under another value must be another entry
-    assert _digest() == build.SOURCES
+    built = v41.entry_key(PLAN.key(8))[1]
+    assert _digest() == built
     other = 2 if polling.POLL_SLEEP_UNITS != 2 else 3
     tag = f"poll_sleep_units={polling_env.units(str(other))}".encode()
     monkeypatch.setattr(polling, "CACHE_TAG", tag)
-    assert _digest() != build.SOURCES
+    assert _digest() != built
 
 
-def test_sources_change_with_the_fp4_cache_layout(monkeypatch):
-    # the FP4 index cache addressing lives outside atom/mono
-    # (model_ops/indexer/layout.py): an edit there must change the entry
+@pytest.mark.parametrize(
+    "path",
+    ["model_ops/indexer/layout.py", "model_ops/blockscale_kernels/quantization.py"],
+)
+def test_sources_change_with_a_file_outside_mono(monkeypatch, path):
+    # the FP4 index cache addressing and the FP8 amax floor live outside
+    # atom/mono: an edit there must change the entry
     read = Path.read_bytes
+    built = v41.entry_key(PLAN.key(8))[1]
 
-    def edited(path):
-        data = read(path)
-        if path.as_posix().endswith("model_ops/indexer/layout.py"):
+    def edited(file):
+        data = read(file)
+        if file.as_posix().endswith(path):
             return data + b"\n# edited\n"
         return data
 
-    assert _digest() == build.SOURCES
+    assert _digest() == built
     monkeypatch.setattr(Path, "read_bytes", edited)
-    assert _digest() != build.SOURCES
+    assert _digest() != built
 
 
 def test_the_kernels_reach_the_build_process():

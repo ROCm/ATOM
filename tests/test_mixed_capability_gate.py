@@ -118,7 +118,10 @@ def test_mixed_refuses_only_a_lossless_draft_that_would_arm(
             lambda self, drafter: allocations.append(drafter),
         )
         drafter = SimpleNamespace(
-            model=SimpleNamespace(supports_lossless_draft=supported),
+            model=SimpleNamespace(
+                supports_lossless_draft=supported,
+                lossless_unpins_greedy_admission=False,
+            ),
             config=SimpleNamespace(enable_mixed_prefill_decode=mixed),
             speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
             runner=SimpleNamespace(rank=1),
