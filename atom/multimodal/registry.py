@@ -8,6 +8,7 @@ Implementations are imported only when their architecture is selected.
 
 from __future__ import annotations
 
+import array
 from collections.abc import Callable
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
@@ -101,7 +102,7 @@ def get_multimodal_input_builder(
 
 def get_mrope_input_positions(
     atom_config: Config,
-    input_tokens: list[int],
+    input_tokens: list[int] | array.array,
     multimodal_data: dict,
 ) -> tuple[np.ndarray | None, int]:
     """Return request-level MRoPE positions via the model's MRoPE interface."""
