@@ -2596,6 +2596,13 @@ class Scheduler:
         (ATOM_MAX_PARKED_LOADS) and every lane is still held."""
         return self._load_lanes is not None and self._load_lanes.still_waits(seq)
 
+    def _waiting_past_load_lanes(self) -> Iterable[Sequence]:
+        """`waiting` as admission goes through it: past the requests that wait
+        for a load lane. For whatever looks at a bounded head of the queue."""
+        if self._load_lanes is None:
+            return self.waiting
+        return (seq for seq in self.waiting if not self._waits_for_load_lane(seq))
+
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
         HBM or of the step's budget) may still be walked past: by the
@@ -3611,7 +3618,7 @@ class Scheduler:
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
         if self.waiting_retention is not None:
-            self.waiting_retention.refresh(self.waiting)
+            self.waiting_retention.refresh(self._waiting_past_load_lanes())
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
@@ -5971,12 +5978,10 @@ class Scheduler:
             prefetch(self._lookup_window())
 
     def _lookup_window(self) -> Iterable[Sequence]:
-        """The head of `waiting` whose tier lookups are asked ahead of admission,
-        past the requests that wait for a load lane, as admission goes."""
-        waiting: Iterable[Sequence] = self.waiting
-        if self._load_lanes is not None:
-            waiting = (seq for seq in waiting if not self._waits_for_load_lane(seq))
-        return itertools.islice(waiting, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
+        """The head of `waiting` whose tier lookups are asked ahead of admission."""
+        return itertools.islice(
+            self._waiting_past_load_lanes(), envs.OFFLOAD_ASYNC_LOOKUP_DEPTH
+        )
 
     def _early_load_admit(
         self,

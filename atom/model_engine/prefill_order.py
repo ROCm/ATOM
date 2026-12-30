@@ -308,16 +308,26 @@ class ShortFirstOrder(ArrivalOrder):
         long. Up to the first request that cannot be admitted now, which
         nothing overtakes, as in arrival order.
 
+        Requests waiting for a load lane, which admission passes, go first and
+        keep their order.
+
         Returns how many of them are of the front tier or short, now the
         first of `waiting`: those go ahead of the long prompts in progress."""
         bm = sched.block_manager
         hbs = bm.hash_block_size
+        passed: list[Sequence] = []
         front: list[Sequence] = []
         short: list[Sequence] = []
         late: list[Sequence] = []
         moved = False
-        for seq in itertools.islice(sched.waiting, sched.max_num_seqs):
-            if (
+        num_left = sched.max_num_seqs
+        for seq in sched.waiting:
+            if sched._waits_for_load_lane(seq):
+                passed.append(seq)
+                moved = moved or bool(front or short or late)
+                continue
+            num_left -= 1
+            if num_left < 0 or (
                 seq.status
                 in (SequenceStatus.ABORTED, SequenceStatus.WAITING_FOR_REMOTE_KVS)
                 # A drain holds it: Phase 2 passes over it until the drain ends.
@@ -346,10 +356,11 @@ class ShortFirstOrder(ArrivalOrder):
             else:
                 late.append(seq)
         if moved:
-            for _ in range(len(front) + len(short) + len(late)):
+            ordered = passed + front + short + late
+            for _ in ordered:
                 sched.waiting.popleft()
-            sched.waiting.extendleft(reversed(front + short + late))
-        return len(front) + len(short)
+            sched.waiting.extendleft(reversed(ordered))
+        return len(passed) + len(front) + len(short)
 
 
 class ShortestFirstAdmission(ArrivalOrder):
@@ -378,17 +389,25 @@ class ShortestFirstAdmission(ArrivalOrder):
         prompt from where Phase 2 starts past the memoised HBM prefix probe,
         as the reserve counts it, or the whole prompt when the probe refuses
         --, then requests parked for a remote/tier load, behind as Phase 2
-        left them. Only the first `depth` entries are ordered. Admission
-        rules are unchanged.
+        left them. Requests waiting for a load lane, which admission passes, go
+        ahead of all and keep their order. Only the first `depth` other entries
+        are ordered. Admission rules are unchanged.
         """
         age = self.age_s
         if age <= 0 or len(sched.waiting) < 2:
             return
-        depth = min(len(sched.waiting), self.depth)
-        head = list(itertools.islice(sched.waiting, depth))
         now = time.time()
-        owned, aged, rest, loading = [], [], [], []
-        for seq in head:
+        num_left = self.depth
+        head, passed, owned, aged, rest, loading = [], [], [], [], [], []
+        for seq in sched.waiting:
+            if sched._waits_for_load_lane(seq):
+                head.append(seq)
+                passed.append(seq)
+                continue
+            if num_left == 0:
+                break
+            num_left -= 1
+            head.append(seq)
             if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
                 loading.append(seq)
             elif seq.block_table:
@@ -412,14 +431,15 @@ class ShortestFirstAdmission(ArrivalOrder):
             return _hit_prefill_tokens(bm, seq, cached_blocks * bm.hash_block_size)
 
         ordered = (
-            owned
+            passed
+            + owned
             + aged
             + (sorted(rest, key=new_tokens) if len(rest) > 1 else rest)
             + loading
         )
         if ordered == head:
             return
-        for _ in range(depth):
+        for _ in ordered:
             sched.waiting.popleft()
         sched.waiting.extendleft(reversed(ordered))
 

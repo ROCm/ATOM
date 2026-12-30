@@ -32,6 +32,7 @@ from atom.kv_transfer.offload.mp import connector as mp_connector
 from atom.model_engine.block_manager import JointBoundaryDecision
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.prefill_delayer import PrefillDecision
+from atom.model_engine.prefill_order import ShortestFirstAdmission, ShortFirstOrder
 from atom.model_engine.recapture import EngineRecapture
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import OffloadJointRecord, Sequence, SequenceStatus
@@ -343,6 +344,55 @@ def test_the_lookup_window_passes_the_requests_waiting_for_a_lane(monkeypatch):
     asked.clear()
     sched._prefetch_waiting_lookups()
     assert asked == set_aside
+
+
+def _queue_behind_a_wave(monkeypatch, sizes):
+    """Three requests set aside at the head of `waiting`, then prompts of `sizes`
+    tokens; only the first two that admission does not pass are looked at."""
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 1)
+    _add(sched, tier, 4)
+    _pass(sched)
+    sched.waiting.rotate(1)  # the load in flight, behind the ones set aside
+    sched.waiting.popleft()
+    behind = [_prompt((next(_fresh_tokens), size)) for size in sizes]
+    for seq in behind:
+        sched.add(seq)
+    return sched, _waiting_for_a_lane(sched), behind
+
+
+@pytest.mark.parametrize("order", ["shortest first", "short first"])
+def test_an_order_of_the_queue_looks_past_the_requests_waiting_for_a_lane(
+    monkeypatch, order
+):
+    sched, aside, (long, short, beyond) = _queue_behind_a_wave(monkeypatch, (64, 4, 4))
+    if order == "short first":
+        sched.max_num_seqs = 2
+        assert ShortFirstOrder(8, 64, 4)._order_waiting(sched) == len(aside) + 1
+    else:
+        shortest = ShortestFirstAdmission(100.0, 0)
+        shortest.depth = 2
+        shortest.arrange_waiting(sched)
+    assert list(sched.waiting) == [*aside, short, long, beyond]
+
+
+def test_prefixes_are_retained_for_the_requests_admission_does_not_pass(monkeypatch):
+    monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
+    monkeypatch.setattr(
+        "atom.model_engine.queue_retention._RETAIN_WAITING_DEPTH", 2, raising=True
+    )
+    sched, _, behind = _queue_behind_a_wave(monkeypatch, (16, 16, 16))
+    refreshed = []
+    refresh = sched.waiting_retention.refresh
+    monkeypatch.setattr(
+        sched.waiting_retention,
+        "refresh",
+        lambda waiting: (refresh(waiting), refreshed.append(True)),
+    )
+    sched.max_num_seqs = 0  # nothing is admitted in this pass
+    sched.schedule()
+    assert refreshed
+    assert sched.waiting_retention._signature == tuple(seq.id for seq in behind[:2])
 
 
 # -- the chunked tiers -------------------------------------------------------------
