@@ -26,7 +26,6 @@ out below:
 """
 
 import logging
-import os
 from typing import ClassVar
 
 import torch
@@ -179,10 +178,7 @@ def muse_logits_dtype() -> torch.dtype:
     lossless speculative verify takes (as tokenspeed serves Muse).
     ``ATOM_MUSE_BF16_LOGITS=0`` keeps fp32 logits, which only the non-lossless
     paths take. Other GPUs keep fp32."""
-    if (
-        get_gfx_runtime() == "gfx1250"
-        and os.environ.get("ATOM_MUSE_BF16_LOGITS", "1") == "1"
-    ):
+    if get_gfx_runtime() == "gfx1250" and envs.ATOM_MUSE_BF16_LOGITS:
         return torch.bfloat16
     return torch.float32
 
@@ -1009,7 +1005,7 @@ class MuseSparkLMHead(ParallelLMHead):
             x = x[last_indices].contiguous()
         if self.logits_by_tgemm:
             # AITER's tuned BF16 GEMM (fp32 accumulate either way); a shape
-            # without a tuned row falls back to torch, i.e. the hipBLASLt GEMM.
+            # without a tuned row uses AITER's default GEMM.
             logits = tgemm.mm(x, self.weight, otype=self.logits_dtype)
         else:
             logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
