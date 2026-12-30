@@ -680,6 +680,16 @@ docker() {
             self.assertTrue((root / "ready").exists())
             run(suites)
 
+    def test_job_permissions(self):
+        read = {"contents": "read", "pull-requests": "read"}
+        for writer in ("fork-policy", "report"):
+            self.assertEqual(
+                self.jobs[writer]["permissions"], {**read, "statuses": "write"}
+            )
+            self.assertEqual(self.jobs[writer]["runs-on"], "ubuntu-latest")
+        self.assertEqual(self.job["permissions"], read)
+        self.assertEqual(self.jobs["authorize"]["permissions"], {"contents": "read"})
+
     def test_serialized_status_writers(self):
         workflow = yaml.safe_load(
             Path(".github/workflows/atom-gpu-unit-test.yaml").read_text()
