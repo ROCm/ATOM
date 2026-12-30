@@ -102,6 +102,24 @@ def test_under_dp_the_fused_routing_goes_to_the_experts_without_the_local_extras
     assert routing[0].shape == (16, 4) and routing[1].shape == (16, 4)
 
 
+@pytest.mark.parametrize("rows, fused", [(1, True), (2048, True), (2049, False)])
+def test_a_longer_step_takes_the_gate_gemm_and_select_experts(
+    fused_router, monkeypatch, rows, fused
+):
+    _dp(monkeypatch, 1)
+    gate = MagicMock(return_value="logits")
+    monkeypatch.setattr(moe_ops, "tgemm", SimpleNamespace(mm=gate))
+    moe = _router_moe(1)
+    moe.forward_impl = MagicMock(return_value="out")
+    x = torch.zeros(rows, 64, dtype=torch.bfloat16)
+    w = torch.zeros(128, 64, dtype=torch.bfloat16)
+
+    assert FusedMoE.forward_impl_fused_router(moe, x, w) == "out"
+    assert (len(fused_router), gate.call_count) == ((1, 0) if fused else (0, 1))
+    if not fused:
+        moe.forward_impl.assert_called_once_with(x, "logits")
+
+
 def test_forward_impl_hands_the_routing_to_the_dp_path(monkeypatch):
     _dp(monkeypatch, 4)
     moe = SimpleNamespace(quant_method=object(), sp_mega_moe=None)

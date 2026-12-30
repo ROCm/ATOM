@@ -184,6 +184,11 @@ ext_kernels.take_aiter(globals(), "tuned_gemm", "tgemm")
 
 logger = logging.getLogger("atom")
 
+# The most rows of a step the fused router takes: past them the gate GEMM and the top-k launch give a workgroup more
+# rows and are faster, with the same bytes. Not to go lower: up to 2048 rows the tuned GEMM splits K in 8, and about
+# one top-4 logit in 100000 rounds the other way.
+FUSED_ROUTER_MAX_ROWS = 2048
+
 
 class MoEActivationQuant(Enum):
     BF16 = "bf16"
@@ -6079,7 +6084,7 @@ class FusedMoE(torch.nn.Module):
         router_norm = _take_router_norm(hidden_states)
         split_k = None
         if (
-            rows > 0
+            0 < rows <= FUSED_ROUTER_MAX_ROWS
             and self.sp_mega_moe is None
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.stride(1) == 1
