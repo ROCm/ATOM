@@ -73,7 +73,7 @@ def builder():
 def test_request_graphs_follow_native_builder_configuration(
     monkeypatch, fp8_backend, kv_dtype, layout, mixed, bounded, expected
 ):
-    monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "1")
+    monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "-1,0,1")
     monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "2x64,2x192")
     builder = cpu_metadata_builder(
         monkeypatch,
@@ -225,12 +225,29 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
     }
     builder.cache = builder._allocate_cache(8, 4)
     recorded = {}
-    decoder = dg.DecoderGraph(SimpleNamespace(decoder_specs=()))
+    decoder = dg.DecoderGraph(
+        SimpleNamespace(
+            decoder_specs=(),
+            parallel_config=SimpleNamespace(data_parallel_size=4, data_parallel_rank=1),
+            window=builder.geometry.window_size,
+            tail_capacity=builder.max_num_batched_tokens,
+        )
+    )
+
+    def decode(forward, plan, stages, rows, fused):
+        tail, queries = stages
+        return tail.tokens_across_dp, queries.tokens_across_dp
+
+    decoder._decode = decode
     # Stub only device operations. DecoderGraph.run supplies the key to
     # record, look up the recorded inputs and replay on every rank.
     inputs = {}
 
     def record(fn, args, *, key):
+        # The first collective covers the recorded tail, the last one
+        # has a single query per request slot.
+        requests = key[0] if isinstance(key, tuple) else key
+        assert fn(*args) == ((len(args[0]),) * 4, (requests,) * 4)
         inputs[key] = args
         return key
 
@@ -267,7 +284,10 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
 
     def run(metadata, context, tr_graph=None):
         forward = SimpleNamespace(
-            attn_metadata=metadata, context=context, tr_graph=tr_graph, dp_metadata=None
+            attn_metadata=metadata,
+            context=context,
+            tr_graph=tr_graph,
+            dp_metadata=object(),
         )
         plan = metadata.step.decoder
         return decoder.run(
@@ -276,6 +296,7 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
 
     def capture(metadata, context, mode):
         if mode == "record_req":
+            context.running_tokens_across_dp = tuple(runner.running_tokens_per_dp_rank)
             key = run(metadata, context, mode)
             recorded[key] = [span.length for span in metadata.step.requests]
 
