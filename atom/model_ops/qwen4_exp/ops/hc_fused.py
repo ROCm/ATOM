@@ -552,7 +552,10 @@ def hc_rows(
 
     Returns (streams, mixed, inject logits or None). Rows re-read the weights,
     which stay cache resident, so this is for small batches. `chunks` is the
-    geometry's `hc_row_chunks`, four or five.
+    geometry's `hc_row_chunks`, four or five. `h` must be contiguous: the
+    outputs are `empty_like(h)` and the kernels store them at h's row stride
+    (every caller's streams are dense: the embeddings' `.repeat` and the
+    mixes' own outputs).
     """
     m, width = h.shape
     hidden = width // hc
@@ -619,7 +622,10 @@ def hc_combine_norm(
     h_out: torch.Tensor | None = None,
 ):
     """Deferred combine (optional) + grouped norm; returns (streams, normed).
-    The combined streams go to `h_out` (same strides as `h`) when given."""
+    The combined streams go to `h_out` (same strides as `h`) when given.
+    `h` must be contiguous, as in `hc_rows`: `normed` is `empty_like(h)`,
+    stored at h's row stride. `block_out` and `raw` may have any row stride,
+    with unit column stride."""
     m, width = h.shape
     hidden = width // hc
     combine = block_out is not None

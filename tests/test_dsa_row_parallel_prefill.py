@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Row-parallel DSA prefill (``ATOM_DSA_ROW_PARALLEL_PREFILL``,
 ``atom/model_ops/dsa_row_parallel.py``).
 
@@ -81,37 +82,51 @@ def test_the_rows_split_as_the_indexer_splits_them(tokens):
 
 def test_rows_go_back_to_heads_in_row_order(monkeypatch):
     """Every rank's rows of all heads, all-to-all'd: each rank gets every row
-    of its heads, rows past the step undefined and cut or padded away."""
+    of its heads, rows past the step undefined and cut or padded away. The
+    fake all-to-all hands rank r block r of what each rank itself sent."""
     world, h, v, tokens = 4, 2, 3, 10
     stride = -(-tokens // world)
     full = torch.arange(tokens * world * h * v, dtype=torch.float32).view(
         tokens, world * h, v
     )
-    sends = []
+    projected = []
     for r in range(world):
         first, end = min(r * stride, tokens), min((r + 1) * stride, tokens)
         p = torch.full((world * h, stride, v), -1.0)
         p[:, : end - first] = full[first:end].transpose(0, 1)
-        sends.append(p.view(world, h, stride, v))
+        projected.append(p)
+    group = SimpleNamespace(world_size=world, device_group=None)
+    # Each rank's send, as rows_to_heads hands it to the collective.
+    sent = {}
+
+    def record(r):
+        def a2a(recv, send, group=None):
+            sent[r] = send.clone()
+
+        return a2a
+
+    for r in range(world):
+        monkeypatch.setattr(torch.distributed, "all_to_all_single", record(r))
+        rp.rows_to_heads(projected[r], tokens, group)
     for r in range(world):
 
         def a2a(recv, send, group=None, r=r):
+            assert torch.equal(send, sent[r])
             for s in range(world):
-                recv[s] = sends[s][r]
+                recv[s] = sent[s][r]
 
         monkeypatch.setattr(torch.distributed, "all_to_all_single", a2a)
-        group = SimpleNamespace(world_size=world, device_group=None)
         mine = full[:, r * h : (r + 1) * h].reshape(tokens, h * v)
         for rows in (tokens, tokens + 5, tokens - 1):
-            got = rp.rows_to_heads(sends[r].view(world * h, stride, v), rows, group)
+            got = rp.rows_to_heads(projected[r], rows, group)
             assert got.shape == (rows, h * v)
             n = min(rows, tokens)
             assert torch.equal(got[:n], mine[:n])
 
 
 _SCRATCH = {
-    "group_heads": 96,
-    "kernel_heads": 96,
+    "local_heads": 96,
+    "padded_heads": 96,
     "kv_lora_rank": 512,
     "rope_dim": 64,
     "v_head_dim": 128,
@@ -126,7 +141,7 @@ def test_the_scratch_is_the_gather_at_the_cap_and_the_rows_buffers():
     got = rp.scratch_bytes(1 << 20, 8, 16384, **_SCRATCH)
     assert got == gather + per_rank + heads
     # A kernel width past the group's heads holds the padded query too.
-    padded = rp.scratch_bytes(1 << 20, 8, 16384, **{**_SCRATCH, "kernel_heads": 128})
+    padded = rp.scratch_bytes(1 << 20, 8, 16384, **{**_SCRATCH, "padded_heads": 128})
     assert padded == got + rows * 128 * 576 + rows * 32 * 512 * 2
 
 
@@ -135,9 +150,9 @@ _OK = {
     "dcp_world_size": 8,
     "kv_cache_dtype": "fp8",
     "mla_page_size": 1,
-    "indexer_fp4": True,
+    "is_indexer_fp4": True,
     "index_kpool": 1,
-    "persistent_plan": True,
+    "has_persistent_plan": True,
 }
 
 
@@ -148,9 +163,9 @@ _OK = {
         {"dcp_world_size": 1},
         {"kv_cache_dtype": "bf16"},
         {"mla_page_size": 64},
-        {"indexer_fp4": False},
+        {"is_indexer_fp4": False},
         {"index_kpool": 4},
-        {"persistent_plan": False},
+        {"has_persistent_plan": False},
     ],
 )
 def test_a_builder_that_cannot_run_it_says_why(monkeypatch, change):
@@ -175,9 +190,14 @@ def test_the_switch_is_off_by_default(monkeypatch):
     monkeypatch.delenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", raising=False)
     assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL is False
     assert envs.ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT is False
-    assert AttentionMetaData().dsa_row_parallel is None
+    assert AttentionMetaData().dcp_sparse_prefill_kv is None
     assert aiter_mla.AiterMLAMetadataBuilder._dsa_row_parallel is False
-    assert attention_mla.MLAAttention.dsa_row_parallel is False
+    # The shared MLA class carries no row-parallel member.
+    assert not [n for n in vars(attention_mla.MLAAttention) if "row_parallel" in n]
+    assert (
+        rp.is_on(attention_mla.MLAAttention.__new__(attention_mla.MLAAttention))
+        is False
+    )
 
 
 # ───────────────────────────────────────────── the builder ──
@@ -229,8 +249,8 @@ def _builder(monkeypatch, *, on=True, rank=3, cap=1 << 20, mode="auto"):
     b._sparse_prefill_staged = {}
     b._dcp_sparse_prefill_mode = mode
     b._dsa_row_parallel = on
-    b._dsa_row_parallel_max_kv_rows = cap
-    b._dsa_row_parallel_layers = True
+    b._dsa_row_parallel_kv_max_rows = cap
+    b._dsa_row_parallel_graph_rows = 0
     calls = []
     for name in (
         "_dcp_pass_gathers",
@@ -256,13 +276,15 @@ def _builder(monkeypatch, *, on=True, rank=3, cap=1 << 20, mode="auto"):
     return b, calls
 
 
-def _staged(batch, passes=None, pcp=False):
+def _staged(batch, pcp=False, extra_rows=0):
     tokens = int(batch.seqlens_q.sum())
     return aiter_mla.StagedSparsePrefill(
         sparse_counts=np.diff(_host_indptr(batch)),
         total_kv=int(batch.context_lens.sum()),
         pcp_split=pcp,
-        index_rows=aiter_mla.StagedIndexRows(rows=tokens, width=1, passes=passes),
+        index_rows=aiter_mla.StagedIndexRows(
+            rows=tokens + extra_rows, width=1, passes=None
+        ),
     )
 
 
@@ -278,16 +300,21 @@ def _metadata(tokens, ubatches=None):
     return md
 
 
-def _finish(b, batch, staged, md):
+def _finish(b, batch, staged, md, prefix=""):
     b.model_runner.forward_vars["sparse_kv_indptr"].np[
         : len(staged.sparse_counts) + 1
     ] = _host_indptr(batch)
-    b._sparse_prefill_staged[""] = staged
-    b._finish_prefill_batch(batch, md, "")
+    b._sparse_prefill_staged[prefix] = staged
+    b._finish_prefill_batch(batch, md, prefix)
 
 
 def _names(calls):
     return [name for name, _, _ in calls]
+
+
+def _rows(md):
+    """Whether the step's DCP sparse prefill transport is row-parallel."""
+    return isinstance(md.dcp_sparse_prefill_kv, rp.DsaRowParallel)
 
 
 _DEFAULT = [
@@ -305,8 +332,9 @@ _DEFAULT = [
         (True, ([16384], [16384], True), {}, {}, 1 << 20),  # a dummy run
         (True, ([16384], [16384]), {}, {"ubatches": [1]}, 1 << 20),  # TBO
         (True, ([16384], [16384]), {"pcp": True}, {}, 1 << 20),
-        (True, ([16384], [16384]), {"passes": (1,)}, {}, 1 << 20),  # FP8 passes
         (True, ([16384 + 131072], [16384]), {}, {}, 1 << 17),  # over the cap
+        # Index rows that are not one a token (the indexer scores those).
+        (True, ([16384], [16384]), {"extra_rows": 1}, {}, 1 << 20),
     ],
 )
 def test_a_step_it_does_not_take_runs_the_default_calls(
@@ -317,12 +345,10 @@ def test_a_step_it_does_not_take_runs_the_default_calls(
     md = _metadata(int(batch.seqlens_q.sum()), **md_kw)
     _finish(b, batch, _staged(batch, **staged_kw), md)
     expected = list(_DEFAULT)
-    if staged_kw.get("passes"):
-        expected[0] = "_dcp_pass_gathers"
     if staged_kw.get("pcp"):
         expected.insert(2, "_apply_pcp_reindex")
     assert _names(calls) == expected
-    assert md.dsa_row_parallel is None
+    assert not _rows(md)
 
 
 def test_a_q_builder_keeps_its_plan(monkeypatch):
@@ -338,28 +364,29 @@ def test_a_q_builder_keeps_its_plan(monkeypatch):
     assert calls[1][1] == (md, "", HEADS)
 
 
-@pytest.mark.parametrize(
-    "sizes,graphs,taken",
-    [
-        ((256, 3072), True, True),  # the buckets end below the step
-        ((256, 16384), True, False),  # a bucket holds it
-        ((256, 16384), False, True),  # a builder that records none
-    ],
-)
+@pytest.mark.parametrize("graph_rows,taken", [(3072, True), (16384, False)])
 def test_a_step_a_token_graph_bucket_holds_keeps_the_default_path(
-    monkeypatch, sizes, graphs, taken
+    monkeypatch, graph_rows, taken
 ):
-    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", ",".join(map(str, sizes)))
-    monkeypatch.setattr(
-        aiter_mla.AiterMLAMetadataBuilder, "supports_token_graph", graphs
-    )
+    """The largest recorded bucket, stored when the builder decided; the
+    variable is not read again on a step."""
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,65536")
     b, calls = _builder(monkeypatch)
+    b._dsa_row_parallel_graph_rows = graph_rows
     batch = _batch([16384], [16384])
     md = _metadata(16384)
     _finish(b, batch, _staged(batch), md)
-    assert (md.dsa_row_parallel is not None) is taken
+    assert _rows(md) is taken
     if not taken:
         assert _names(calls) == _DEFAULT
+
+
+def test_a_tbo_micro_batch_keeps_the_default_path(monkeypatch):
+    b, calls = _builder(monkeypatch)
+    batch = _batch([16384], [16384])
+    md = _metadata(16384)
+    _finish(b, batch, _staged(batch), md, prefix="ub0_")
+    assert _names(calls) == _DEFAULT and not _rows(md)
 
 
 @pytest.mark.parametrize("tokens,taken", [(4095, False), (4096, True), (6144, True)])
@@ -368,7 +395,7 @@ def test_steps_from_4096_new_tokens_run_row_parallel(monkeypatch, tokens, taken)
     batch = _batch([65536 + tokens], [tokens])
     md = _metadata(tokens)
     _finish(b, batch, _staged(batch), md)
-    assert (md.dsa_row_parallel is not None) is taken
+    assert _rows(md) is taken
     if not taken:
         assert _names(calls) == _DEFAULT
 
@@ -383,18 +410,28 @@ def test_the_first_row_parallel_step_is_logged_once(monkeypatch):
         batch = _batch([tokens], [tokens])
         md = _metadata(tokens)
         _finish(b, batch, _staged(batch), md)
-        assert (md.dsa_row_parallel is not None) is (tokens >= 4096)
+        assert _rows(md) is (tokens >= 4096)
     steps = [m for m in logged if "first row-parallel step" in m]
     assert len(steps) == 1 and "16384 new tokens" in steps[0]
 
 
-def test_layers_not_ready_keep_the_default_path(monkeypatch):
-    b, calls = _builder(monkeypatch)
-    b._dsa_row_parallel_layers = False
+@pytest.mark.parametrize("decided", [False, True])
+def test_the_first_prefill_decides_once(monkeypatch, decided):
+    """A builder decides at its first prefill, a dummy one with no sparse
+    step included (the memory profile's, before its hold), and never again."""
+    b, _calls = _builder(monkeypatch, on=None)
+    asked = []
+    monkeypatch.setattr(
+        b, "_resolve_dsa_row_parallel", lambda: asked.append(1) or decided
+    )
+    dummy = _batch([16384], [16384], True)
+    b._sparse_prefill_staged[""] = None
+    b._finish_prefill_batch(dummy, _metadata(16384), "")
+    assert asked == [1] and b._dsa_row_parallel is decided
     batch = _batch([16384], [16384])
     md = _metadata(16384)
     _finish(b, batch, _staged(batch), md)
-    assert _names(calls) == _DEFAULT and md.dsa_row_parallel is None
+    assert asked == [1] and _rows(md) is decided
 
 
 @pytest.mark.parametrize("rank", [0, 3, 7])
@@ -409,16 +446,20 @@ def test_a_step_it_takes_plans_this_ranks_rows(monkeypatch, rank, ctx, tokens):
         "_sparse_prefill_work_plan",
         "_finish_prefill_index_rows",
     ]
-    plan = md.dsa_row_parallel
-    assert md.dcp_sparse_prefill_kv is None
+    plan = md.dcp_sparse_prefill_kv
+    assert isinstance(plan, rp.DsaRowParallel)
     stride = -(-tokens // WORLD)
     first, end = min(rank * stride, tokens), min((rank + 1) * stride, tokens)
-    assert (plan.num_tokens, plan.first, plan.end, plan.stride) == (
+    split = plan.split
+    assert (plan.num_tokens, split.first, split.end, split.stride) == (
         tokens,
         first,
         end,
         stride,
     )
+    # One split: the index rows are built on the plan's own.
+    _name, args, _kw = calls[2]
+    assert args[5] is split
     host = _host_indptr(batch)
     assert plan.kv_base == host[first]
     assert plan.kv_indptr.tolist() == (host[first : end + 1] - host[first]).tolist()
@@ -454,10 +495,10 @@ def test_a_front_step_plans_its_new_rows(monkeypatch, rank, ctxs, tokens):
     total = sum(tokens)
     md = _metadata(total)
     _finish(b, batch, _staged(batch), md)
-    plan = md.dsa_row_parallel
+    plan = md.dcp_sparse_prefill_kv
     stride = -(-total // WORLD)
     first, end = min(rank * stride, total), min((rank + 1) * stride, total)
-    assert plan.front and (plan.first, plan.end) == (first, end)
+    assert plan.front and (plan.split.first, plan.split.end) == (first, end)
     kv = plan.kv
     assert kv.rows_pad == dcp_ops.dcp_sparse_prefill_kv_rows(ctxs, WORLD, BLOCK)
     assert (kv.new_stride, kv.block_rows) == (stride, kv.rows_pad + stride)
@@ -477,72 +518,44 @@ def test_the_front_s_new_rows_count_against_the_cap(monkeypatch, spare, taken):
     batch = _batch([ctx + tokens], [tokens])
     md = _metadata(tokens)
     _finish(b, batch, _staged(batch), md)
-    assert (md.dsa_row_parallel is not None) is taken
-
-
-def test_the_builder_resolves_the_switch_after_what_it_reads():
-    """`AiterMLAMetadataBuilder.__init__` calls `_resolve_dsa_row_parallel`
-    after it assigns every attribute of its own the resolver reads (the
-    "q" transport's nonps choice among them): with the switch on, an earlier
-    call fails at startup."""
-    import ast
-    from pathlib import Path
-
-    src = Path(aiter_mla.__file__).read_text(encoding="utf-8")
-    cls = next(
-        n
-        for n in ast.parse(src).body
-        if isinstance(n, ast.ClassDef) and n.name == "AiterMLAMetadataBuilder"
-    )
-    fns = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
-
-    def self_attrs(fn, ctx):
-        """Each ``self.<attr>`` ``fn`` reads (or writes) and its first line."""
-        lines = {}
-        for n in ast.walk(fn):
-            if (
-                isinstance(n, ast.Attribute)
-                and isinstance(n.ctx, ctx)
-                and isinstance(n.value, ast.Name)
-                and n.value.id == "self"
-            ):
-                lines[n.attr] = min(lines.get(n.attr, n.lineno), n.lineno)
-        return lines
-
-    init = fns["__init__"]
-    (call,) = [
-        n.lineno
-        for n in ast.walk(init)
-        if isinstance(n, ast.Call)
-        and getattr(n.func, "attr", None) == "_resolve_dsa_row_parallel"
-    ]
-    assigned = self_attrs(init, ast.Store)
-    read = self_attrs(fns["_resolve_dsa_row_parallel"], ast.Load)
-    assert "dcp_sparse_prefill_nonps" in read
-    late = sorted(a for a in read if a in assigned and assigned[a] > call)
-    assert late == [], f"read before __init__ assigns them: {late}"
+    assert _rows(md) is taken
 
 
 def test_the_switch_off_resolves_nothing(monkeypatch):
     monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "0")
     b = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
-    assert b._resolve_dsa_row_parallel(None) is False
+    assert b._resolve_dsa_row_parallel() is False
 
 
-def _resolvable(monkeypatch, mode="auto", **kw):
+def _resolvable(monkeypatch, mode="auto", layers=None, buckets=(), **kw):
     monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "1")
     monkeypatch.setattr("atom.plugin.is_plugin_mode", lambda: False)
     monkeypatch.setattr("atom.distributed.pcp_utils.pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(
+        dcp_ops,
+        "warm_dcp_sparse_prefill_kv_index",
+        lambda *a, **k: warmed.append((a, k)),
+    )
+    warmed = []
     b = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
     b.is_sparse, b.dcp_world_size, b.block_size = True, WORLD, 1
     b._indexer_fp4, b.index_kpool = True, 1
     b.sparse_dcp_metadata_rebuild, b.dcp_sparse_prefill_nonps = True, False
     b._dcp_sparse_prefill_mode = mode
     b.cp_kv_cache_interleave_size, b.index_topk, b.device = 1, TOPK, "dev"
+    if layers is None:
+        layers = [_sparse_impl()]
+    b.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            kv_cache_dtype="fp8",
+            hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+        ),
+        model=SimpleNamespace(modules=lambda: layers),
+        prefill_token_buckets=lambda: list(buckets),
+    )
     for k, v in kw.items():
         setattr(b, k, v)
-    hf_config = SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64)
-    return b, SimpleNamespace(kv_cache_dtype="fp8", hf_config=hf_config)
+    return b, warmed
 
 
 @pytest.mark.parametrize(
@@ -553,17 +566,11 @@ def test_the_switch_on_warms_the_index_kernel_once(monkeypatch, mode, front, war
     """The "kv" transport warms the same index kernel unless it is off; the
     front warms its new-rows variant and `write_new_kv`."""
     monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT", front)
-    warmed_calls, writes = [], []
-    monkeypatch.setattr(
-        dcp_ops,
-        "warm_dcp_sparse_prefill_kv_index",
-        lambda *a, **k: warmed_calls.append((a, k)),
-    )
+    writes = []
     monkeypatch.setattr(rp, "warm_write_new_kv", lambda *a: writes.append(a))
-    b, config = _resolvable(monkeypatch, mode)
-    assert b._resolve_dsa_row_parallel(config) is True
-    assert b._dsa_row_parallel_layers is None
-    assert b._dsa_row_parallel_max_kv_rows == 1 << 20
+    b, warmed_calls = _resolvable(monkeypatch, mode)
+    assert b._resolve_dsa_row_parallel() is True
+    assert b._dsa_row_parallel_kv_max_rows == 1 << 20
     assert b._dsa_row_parallel_front is (front == "1")
     expected = [((WORLD, 1, TOPK, "dev"), {"new_rows": front == "1"})]
     assert warmed_calls == (expected if warmed else [])
@@ -572,9 +579,36 @@ def test_the_switch_on_warms_the_index_kernel_once(monkeypatch, mode, front, war
 
 def test_the_cap_is_the_kv_transports(monkeypatch):
     monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", "4096")
-    b, config = _resolvable(monkeypatch)
-    assert b._resolve_dsa_row_parallel(config) is True
-    assert b._dsa_row_parallel_max_kv_rows == 4096
+    b, _ = _resolvable(monkeypatch)
+    assert b._resolve_dsa_row_parallel() is True
+    assert b._dsa_row_parallel_kv_max_rows == 4096
+
+
+@pytest.mark.parametrize(
+    "graphs,buckets,rows",
+    [(True, (3072, 256), 3072), (True, (), 0), (False, (3072, 256), 0)],
+)
+def test_the_largest_recorded_bucket_is_stored_once(monkeypatch, graphs, buckets, rows):
+    """The runner's own buckets (`prefill_token_buckets`), not the variable:
+    none for a builder that records no token graph."""
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "65536")
+    monkeypatch.setattr(
+        aiter_mla.AiterMLAMetadataBuilder, "supports_token_graph", graphs
+    )
+    b, _ = _resolvable(monkeypatch, buckets=buckets)
+    assert b._resolve_dsa_row_parallel() is True
+    assert b._dsa_row_parallel_graph_rows == rows
+
+
+def test_the_non_persistent_kernel_refuses_it(monkeypatch):
+    """`ATOM_DCP_SPARSE_PREFILL_NONPS` builds no work plan for a step
+    (`_dcp_sparse_prefill_step` returns early), and a row-parallel step reads
+    one."""
+    monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL_NONPS", "1")
+    layer = _sparse_impl()
+    b, _ = _resolvable(monkeypatch, layers=[layer], dcp_sparse_prefill_nonps=True)
+    assert b._resolve_dsa_row_parallel() is False
+    assert rp.is_on(layer) is False
 
 
 def test_the_switch_on_where_it_cannot_run_warns(monkeypatch):
@@ -582,9 +616,11 @@ def test_the_switch_on_where_it_cannot_run_warns(monkeypatch):
     monkeypatch.setattr(
         aiter_mla.logger, "warning", lambda msg, *a: warned.append(msg % a)
     )
-    b, config = _resolvable(monkeypatch, _indexer_fp4=False)
-    assert b._resolve_dsa_row_parallel(config) is False
+    layer = _sparse_impl()
+    b, _ = _resolvable(monkeypatch, layers=[layer], _indexer_fp4=False)
+    assert b._resolve_dsa_row_parallel() is False
     assert warned and "non-FP4 indexer" in warned[0]
+    assert rp.is_on(layer) is False
 
 
 # ──────────────────────────────────────────────── the layers ──
@@ -592,9 +628,10 @@ def test_the_switch_on_where_it_cannot_run_warns(monkeypatch):
 
 def _impl(**kw):
     a = attention_mla.MLAAttention.__new__(attention_mla.MLAAttention)
+    if kw.pop("opt_in", True):
+        rp.opt_in(a)
     fields = {
         "layer_num": 4,
-        "dsa_row_parallel": True,
         "dcp_world_size": 8,
         "qrep_enabled": True,
         "pbm_enabled": True,
@@ -611,10 +648,16 @@ def _impl(**kw):
     return a
 
 
+def _sparse_impl(**kw):
+    a = _impl(**kw)
+    a.is_sparse_mla = True
+    return a
+
+
 @pytest.mark.parametrize(
     "change",
     [
-        {"dsa_row_parallel": False},
+        {"opt_in": False},
         {"dcp_world_size": 1},
         {"qrep_enabled": False},
         {"pbm_enabled": False},
@@ -628,51 +671,103 @@ def _impl(**kw):
     ],
 )
 def test_a_layer_that_cannot_run_it_says_why(change):
-    assert _impl().dsa_row_parallel_blocker() is None
-    why = _impl(**change).dsa_row_parallel_blocker()
+    assert rp.layer_blocker(_impl()) is None
+    why = rp.layer_blocker(_impl(**change))
     assert why and why.startswith("layer 4: ")
 
 
-@pytest.mark.parametrize("change,ready", [({}, True), ({"qrep_enabled": False}, False)])
-def test_every_sparse_layer_must_be_ready(monkeypatch, change, ready):
+def test_a_layer_opts_in_without_turning_on():
+    a = attention_mla.MLAAttention.__new__(attention_mla.MLAAttention)
+    a.layer_num = 4
+    assert rp.layer_blocker(_impl(opt_in=False)).endswith("did not opt in")
+    rp.opt_in(a)
+    assert a in rp._opted_in and rp.is_on(a) is False
+    rp.turn_on(a)
+    assert rp.is_on(a) is True
+    # The state stays in the module: the shared MLAAttention carries none.
+    assert not {"dsa_row_parallel_opt_in", "dsa_row_parallel_on"} & vars(a).keys()
+
+
+def _drafter(layer, block):
+    return SimpleNamespace(
+        is_block_drafter=block, model=SimpleNamespace(modules=lambda: [layer])
+    )
+
+
+@pytest.mark.parametrize(
+    "target_change,drafter,ready",
+    [
+        ({}, None, True),
+        ({"qrep_enabled": False}, None, False),
+        # A drafter that runs as a prefill forwards under the same metadata.
+        ({}, (False, {"opt_in": False}), False),
+        ({}, (False, {}), True),
+        # A block drafter (DSpark) plans its own block, as a decode.
+        ({}, (True, {"opt_in": False}), True),
+    ],
+)
+def test_every_sparse_layer_must_be_ready(monkeypatch, target_change, drafter, ready):
     warned = []
     monkeypatch.setattr(aiter_mla.logger, "warning", lambda *a: warned.append(a))
-    b = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
-    good, other = _impl(), _impl(**change)
-    for layer in (good, other):
-        layer.is_sparse_mla = True
-    dense = _impl(dsa_row_parallel=False)
+    good, other = _sparse_impl(), _sparse_impl(**target_change)
+    dense = _impl(opt_in=False)
     dense.is_sparse_mla = False
-    model = SimpleNamespace(modules=lambda: [good, dense, other])
-    b.model_runner = SimpleNamespace(model=model)
-    b._dsa_row_parallel_layers = None
-    assert b._dsa_row_parallel_layers_ready() is ready
-    assert b._dsa_row_parallel_layers_ready() is ready  # decided once
+    b, _ = _resolvable(monkeypatch, layers=[good, dense, other])
+    sparse = [good, other]
+    if drafter is not None:
+        block, change = drafter
+        draft = _sparse_impl(**change)
+        b.model_runner.drafter = _drafter(draft, block)
+        if not block:
+            sparse.append(draft)
+    assert b._resolve_dsa_row_parallel() is ready
     assert len(warned) == (0 if ready else 1)
+    # The answer reaches every layer the builder checked, and no other.
+    assert [rp.is_on(layer) for layer in sparse] == [ready] * len(sparse)
+    assert rp.is_on(dense) is False
+
+
+def test_a_model_without_a_sparse_layer_cannot_run_it(monkeypatch):
+    warned = []
+    monkeypatch.setattr(
+        aiter_mla.logger, "warning", lambda msg, *a: warned.append(msg % a)
+    )
+    dense = _impl()
+    dense.is_sparse_mla = False
+    b, _ = _resolvable(monkeypatch, layers=[dense])
+    assert b._resolve_dsa_row_parallel() is False
+    assert "no sparse MLA layer" in warned[0]
 
 
 # ─────────────────────────────────────────────── the indexer ──
 
 
 def _plan(tokens=40, rank=1, world=4):
+    """A row-parallel step's transport (the fields the indexer reads)."""
     from atom.model_ops.indexer import RowSplit
 
     split = RowSplit.of(tokens, rank, world)
-    return SimpleNamespace(first=split.first, end=split.end, kv=object()), split
+    plan = rp.DsaRowParallel(
+        tokens, split, object(), 0, None, None, None, None, work={}
+    )
+    return plan, split
 
 
-def _indexer_call(monkeypatch, plan, split, tokens=40, topk=128):
+def _indexer_call(
+    monkeypatch, plan, split, tokens=40, topk=128, is_prefill=True, dcp=4
+):
     f = indexer_forward
     called = []
     for name in (
         "triton_dcp_sparse_prefill_kv_index",
         "triton_filter_and_convert_dcp_index_prefill",
+        "triton_convert_req_index_to_global_index",
         "_dcp_prefill_exchange",
     ):
         monkeypatch.setattr(
             f, name, lambda *a, _n=name, **kw: called.append((_n, a, kw))
         )
-    monkeypatch.setattr(f, "get_dcp_world_size", lambda: 4)
+    monkeypatch.setattr(f, "get_dcp_world_size", lambda: dcp)
     monkeypatch.setattr(f, "get_dcp_rank", lambda: 1)
     monkeypatch.setattr(f, "pcp_is_enabled", lambda: False)
     monkeypatch.setattr(f, "indexer_k_quant_and_cache", lambda *a, **kw: None)
@@ -707,8 +802,11 @@ def _indexer_call(monkeypatch, plan, split, tokens=40, topk=128):
         slot_mapping=None,
         run_sparse=True,
         index_rows=MagicMock(spec=IndexRows, split=split, out_rows=tokens, passes=None),
-        dcp_sparse_prefill_kv=None,
-        dsa_row_parallel=plan,
+        dcp_sparse_prefill_kv=plan,
+        max_seqlen_q=1,
+        cu_seqlens_q=None,
+        kv_indptr=None,
+        kv_indices=None,
         sparse_kv_indptr=torch.arange(tokens + 1, dtype=torch.int32),
         batch_id_per_q_token=torch.zeros(tokens, dtype=torch.int32),
         sparse_kv_indices=object(),
@@ -719,7 +817,7 @@ def _indexer_call(monkeypatch, plan, split, tokens=40, topk=128):
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata=md,
-            context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
+            context=SimpleNamespace(is_dummy_run=False, is_prefill=is_prefill),
             tr_graph=None,
         ),
     )
@@ -741,24 +839,47 @@ def test_an_indexer_without_a_plan_runs_the_exchange(monkeypatch):
     assert [c[0] for c in called] == ["_dcp_prefill_exchange"]
 
 
-def test_row_parallel_selection_scores_and_maps_only_its_rows(monkeypatch):
+def test_an_indexer_without_a_transport_never_checks_it(monkeypatch):
+    """A prefill with no DCP transport (every non-DCP one) skips the
+    row-parallel isinstance check."""
+    _count_checks(monkeypatch, indexer_forward)
+    called, *_ = _indexer_call(monkeypatch, None, _plan()[1])
+    assert [c[0] for c in called] == ["_dcp_prefill_exchange"]
+    assert _CountedCheck.checks == 0
+
+
+def test_a_decode_indexer_ignores_a_plan(monkeypatch):
+    """Only a prefill reads the transport: a decode keeps its own path."""
     plan, split = _plan()
-    monkeypatch.setenv("ATOM_DSA_PREFILL_TOPK_SAMPLED", "1")
+    called, *_ = _indexer_call(monkeypatch, plan, split, is_prefill=False, dcp=1)
+    assert [c[0] for c in called] == [
+        "score_topk",
+        "triton_convert_req_index_to_global_index",
+    ]
+
+
+@pytest.mark.parametrize("indexer_rank", [1, 2])
+def test_row_parallel_selection_scores_and_maps_only_its_rows(
+    monkeypatch, indexer_rank
+):
+    """The plan's split is the one split: the indexer scores the plan's rows,
+    whatever split its rows carry."""
+    plan, _ = _plan(rank=1)
+    _, split = _plan(rank=indexer_rank)
     called, md, scored, cache = _indexer_call(monkeypatch, plan, split)
     assert [c[0] for c in called] == [
         "score_topk",
         "triton_dcp_sparse_prefill_kv_index",
     ]
-    (_, (index_cache, rows), score_kw), (_, args, kw) = called
-    assert score_kw["sampled_topk"] is True
+    (_, (index_cache, rows), _), (_, args, kw) = called
     # Its rows alone: a world of one, nothing gathered.
     assert index_cache is cache
-    assert rows == ("rows", {"split": split._replace(world=1)})
-    own = slice(plan.first, plan.end)
+    assert rows == ("rows", {"split": plan.split._replace(world=1)})
+    first, end = plan.split.first, plan.split.end
     indptr, batch_ids, topk, kv, world = args
-    assert torch.equal(indptr, md.sparse_kv_indptr[plan.first : plan.end + 1])
-    assert torch.equal(batch_ids, md.batch_id_per_q_token[own])
-    assert torch.equal(topk, scored[own])
+    assert torch.equal(indptr, md.sparse_kv_indptr[first : end + 1])
+    assert torch.equal(batch_ids, md.batch_id_per_q_token[first:end])
+    assert torch.equal(topk, scored[first:end])
     assert (kv, world) == (plan.kv, 4)
     assert kw == {
         "out": md.sparse_kv_indices,
@@ -767,89 +888,116 @@ def test_row_parallel_selection_scores_and_maps_only_its_rows(monkeypatch):
     }
 
 
-def test_a_plan_of_other_rows_than_the_indexers_is_refused(monkeypatch):
-    plan, _ = _plan(rank=1)
-    _, split = _plan(rank=2)
-    with pytest.raises(RuntimeError, match="row-parallel"):
-        _indexer_call(monkeypatch, plan, split)
-
-
 # ──────────────────────────────────────────────── sparse MLA ──
 
 
-def _forward(monkeypatch, a, plan, *, dummy=False):
-    md = SimpleNamespace(run_sparse=True, dsa_row_parallel=plan)
+def _forward(monkeypatch, a, plan, *, is_prefill=True):
+    md = SimpleNamespace(run_sparse=True, dcp_sparse_prefill_kv=plan)
     monkeypatch.setattr(
         attention_mla,
         "get_forward_context",
         lambda: SimpleNamespace(
             attn_metadata=md,
-            context=SimpleNamespace(is_dummy_run=dummy, is_prefill=True),
+            context=SimpleNamespace(is_dummy_run=False, is_prefill=is_prefill),
             kv_cache_data={"layer_4": SimpleNamespace(k_cache="cache")},
         ),
     )
     seen = []
 
-    def row_parallel(self, *args):
+    def row_parallel(*args):
         seen.append(("row_parallel", args))
         raise _Stop
 
-    def q_proj(self, *args, **kw):
-        seen.append(("default", args))
-        raise _Stop
+    def default(name):
+        def run(self, *args, **kw):
+            seen.append((name, args))
+            raise _Stop
 
+        return run
+
+    monkeypatch.setattr(attention_mla.dsa_row_parallel, "prefill", row_parallel)
     monkeypatch.setattr(
-        attention_mla.MLAAttention, "_dsa_row_parallel_prefill", row_parallel
+        attention_mla.MLAAttention, "_q_proj_and_k_up_proj", default("default")
     )
-    monkeypatch.setattr(attention_mla.MLAAttention, "_q_proj_and_k_up_proj", q_proj)
+    monkeypatch.setattr(attention_mla.MLAAttention, "decode_q_out", default("decode"))
     q, k_nope, k_rope, pos = (torch.zeros(4, 8) for _ in range(4))
     with pytest.raises(_Stop):
         attention_mla.MLAAttention.forward_impl(a, q, k_nope, k_rope, pos)
     return seen, md, (q, k_nope, k_rope, pos)
 
 
-def _layer():
-    a = _impl()
-    a.is_sparse_mla = True
+def _layer(**kw):
+    kw = {"qrep_enabled": True, **kw}
+    a = _sparse_impl(**kw)
     a.use_seg_mla = False
-    a.qrep_enabled = False
     a.dcp_prefill_qrep = False
     a.kv_format = None
     return a
 
 
+class _CountedCheck(type):
+    """A stand-in `DsaRowParallel` that counts the isinstance checks."""
+
+    checks = 0
+
+    def __instancecheck__(cls, obj):
+        _CountedCheck.checks += 1
+        return False
+
+
+def _count_checks(monkeypatch, module):
+    monkeypatch.setattr(_CountedCheck, "checks", 0)
+    monkeypatch.setattr(module, "DsaRowParallel", _CountedCheck("D", (), {}))
+
+
 def test_a_sparse_prefill_without_a_plan_runs_the_default_path(monkeypatch):
-    seen, *_ = _forward(monkeypatch, _layer(), None)
+    seen, *_ = _forward(monkeypatch, _layer(qrep_enabled=False), None)
     assert [s[0] for s in seen] == ["default"]
 
 
+def test_a_layer_without_qrep_never_checks_the_transport(monkeypatch):
+    """A non-QREP layer (every layer without DCP) skips the row-parallel
+    check, even under DCP."""
+    _count_checks(monkeypatch, rp)
+    seen, *_ = _forward(monkeypatch, _layer(qrep_enabled=False), None)
+    assert [s[0] for s in seen] == ["default"]
+    assert _CountedCheck.checks == 0
+
+
 def test_a_sparse_prefill_with_a_plan_runs_row_parallel(monkeypatch):
-    plan = object()
-    seen, md, (q, k_nope, k_rope, pos) = _forward(monkeypatch, _layer(), plan)
+    plan, _ = _plan()
+    a = _layer()
+    seen, md, (q, k_nope, k_rope, pos) = _forward(monkeypatch, a, plan)
     ((name, args),) = seen
     assert name == "row_parallel"
-    assert args == (q, k_nope, k_rope, pos, None, "cache", md, plan)
+    assert args == (a, q, k_nope, k_rope, pos, None, "cache", md)
 
 
-def test_a_layer_that_did_not_opt_in_refuses_the_step(monkeypatch):
-    a = _layer()
-    a.dsa_row_parallel = False
-    md = SimpleNamespace(run_sparse=True, dsa_row_parallel=object())
-    monkeypatch.setattr(
-        attention_mla,
-        "get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata=md,
-            context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
-            kv_cache_data={"layer_4": SimpleNamespace(k_cache="cache")},
-        ),
-    )
-    with pytest.raises(RuntimeError, match="did not opt in"):
-        attention_mla.MLAAttention.forward_impl(a, torch.zeros(4, 8), None, None)
+@pytest.mark.parametrize(
+    "layer_kw,is_prefill,path",
+    [
+        ({}, False, "decode"),  # only a prefill reads the transport
+        ({"qrep_enabled": False}, True, "default"),  # only with QREP (DCP-only)
+    ],
+)
+def test_a_plan_outside_a_dcp_sparse_prefill_is_not_read(
+    monkeypatch, layer_kw, is_prefill, path
+):
+    plan, _ = _plan()
+    seen, *_ = _forward(monkeypatch, _layer(**layer_kw), plan, is_prefill=is_prefill)
+    assert [s[0] for s in seen] == [path]
+
+
+def test_a_layer_the_builder_did_not_turn_on_refuses_the_step():
+    plan, _ = _plan()
+    md = SimpleNamespace(dcp_sparse_prefill_kv=plan)
+    with pytest.raises(RuntimeError, match="did not turn it on"):
+        rp.prefill(_layer(), None, None, None, None, None, None, md)
 
 
 def _hold(monkeypatch, a, mode):
     monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL", mode)
+    # The switch alone holds nothing: the builder's answer does.
     monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "1")
     monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", "1")
     monkeypatch.setattr("atom.plugin.is_plugin_mode", lambda: False)
@@ -875,14 +1023,24 @@ def _hold(monkeypatch, a, mode):
 
 
 @pytest.mark.parametrize("mode", ["q", "auto"])
-@pytest.mark.parametrize("opted_in", [False, True])
-def test_a_dummy_prefill_holds_the_gather_when_opted_in(monkeypatch, mode, opted_in):
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("padded_heads", [96, 128])
+def test_a_dummy_prefill_holds_the_gather_when_turned_on(
+    monkeypatch, mode, on, padded_heads
+):
     """A row-parallel step's buffers at the batch budget (the gather at the
-    cap), or the "kv" transport's hold if larger: a step takes one path."""
-    a = _impl(dsa_row_parallel=opted_in, kv_lora_rank=512, qk_rope_head_dim=64)
+    cap; a padded kernel width holds the padded query too), or the "kv"
+    transport's hold if larger: a step takes one path. A layer its model
+    opted in but the builder did not turn on holds none of it."""
+    a = _impl(kv_lora_rank=512, qk_rope_head_dim=64)
+    if on:
+        rp.turn_on(a)
     a.num_heads, a.padded_num_heads = 12, 16
-    a.qrep_num_heads, a.dcp_sparse_prefill_num_heads, a.v_head_dim = 96, 96, 128
-    gather = rp.scratch_bytes(1 << 20, WORLD, 16, **_SCRATCH)
+    a.qrep_num_heads, a.dcp_sparse_prefill_num_heads = 96, padded_heads
+    a.v_head_dim = 128
+    gather = rp.scratch_bytes(
+        1 << 20, WORLD, 16, **{**_SCRATCH, "padded_heads": padded_heads}
+    )
     kv = []
     if mode != "q":
         rows = dcp_ops.dcp_sparse_prefill_kv_profile_rows(
@@ -891,13 +1049,15 @@ def test_a_dummy_prefill_holds_the_gather_when_opted_in(monkeypatch, mode, opted
         kv = [
             dcp_ops.dcp_sparse_prefill_kv_scratch_bytes(16, 12, 16, 512, 64, 1, 8, rows)
         ]
-    want = [max([gather, *kv])] if opted_in else kv
+    want = [max([gather, *kv])] if on else kv
     assert _hold(monkeypatch, a, mode) == want
 
 
-def _row_parallel_layer(monkeypatch, calls, *, absorb):
+def _row_parallel_layer(monkeypatch, calls, *, absorb, padded_heads=8):
     a = _impl(kv_lora_rank=512, qk_rope_head_dim=64)
-    a.num_heads, a.qrep_num_heads, a.dcp_sparse_prefill_num_heads = 2, 8, 8
+    rp.turn_on(a)
+    a.num_heads, a.qrep_num_heads = 2, 8
+    a.dcp_sparse_prefill_num_heads = padded_heads
     a.dtype = torch.bfloat16
     a.scale = 0.5
     a._q_scale, a._k_scale = torch.ones(1), torch.ones(1) * 2
@@ -932,11 +1092,13 @@ def _row_parallel_layer(monkeypatch, calls, *, absorb):
         calls.append(
             ("mla", (q.shape, kv.shape, o.shape, cu, indptr, indices, lpl), kw)
         )
+        # Head h of every row holds h, so the head restore can be checked.
+        o.copy_(torch.arange(o.shape[1], dtype=o.dtype)[None, :, None].expand_as(o))
 
     monkeypatch.setattr(attention_mla, "mla_decode_fwd", mla)
 
     def bmm(x, w, YQ):
-        calls.append(("v_proj", x.shape, w, YQ.shape))
+        calls.append(("v_proj", x.clone(), w, YQ.shape))
         YQ.fill_(1.0)
 
     monkeypatch.setattr(attention_mla, "_aiter_triton_bf16_bmm", bmm)
@@ -949,16 +1111,22 @@ def _row_parallel_layer(monkeypatch, calls, *, absorb):
     return a
 
 
+@pytest.mark.parametrize("padded_heads", [8, 16])
 @pytest.mark.parametrize("absorb", [True, False])
-def test_a_row_parallel_layer_runs_its_rows(monkeypatch, absorb):
+def test_a_row_parallel_layer_runs_its_rows(monkeypatch, absorb, padded_heads):
+    from atom.model_ops.indexer import RowSplit
+
     calls = []
-    a = _row_parallel_layer(monkeypatch, calls, absorb=absorb)
-    tokens, first, end, stride = 10, 3, 6, 3
+    a = _row_parallel_layer(
+        monkeypatch, calls, absorb=absorb, padded_heads=padded_heads
+    )
+    tokens = 10
+    split = RowSplit.of(tokens, 1, 4)
+    first, end, stride = split.first, split.end, split.stride
+    assert (first, end, stride) == (3, 6, 3)
     plan = rp.DsaRowParallel(
         num_tokens=tokens,
-        first=first,
-        end=end,
-        stride=stride,
+        split=split,
         kv=object(),
         kv_base=7,
         kv_indptr=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
@@ -971,15 +1139,14 @@ def test_a_row_parallel_layer_runs_its_rows(monkeypatch, absorb):
         dtype_q=torch.float8_e4m3fn,
         slot_mapping=torch.arange(tokens),
         sparse_kv_indices=torch.arange(100, dtype=torch.int32),
+        dcp_sparse_prefill_kv=plan,
     )
     q = torch.arange(tokens, dtype=torch.float32)[:, None].repeat(1, 4)
     k_nope = torch.zeros(tokens, 512, dtype=torch.bfloat16)
     k_rope = torch.zeros(tokens, 64, dtype=torch.bfloat16)
     pos = torch.arange(tokens)
     cache = torch.zeros(4, 16, 576, dtype=torch.float8_e4m3fn)
-    out = attention_mla.MLAAttention._dsa_row_parallel_prefill(
-        a, q, k_nope, k_rope, pos, None, cache, md, plan
-    )
+    out = rp.prefill(a, q, k_nope, k_rope, pos, None, cache, md)
     assert out == ("o_proj", "heads")
     names = [c[0] for c in calls]
     assert names == [
@@ -1008,63 +1175,101 @@ def test_a_row_parallel_layer_runs_its_rows(monkeypatch, absorb):
     assert args[7] is True and args[8] is plan.no_slots
     assert kw == {"absorb_into_q_out": absorb}
     assert calls[3][1] == (a.dcp_group, cache, plan.kv)
-    # Its rows over their whole top-k, no LSE, the builder's whole-row plan.
+    # Its rows over their whole top-k at the kernel's width, no LSE, the
+    # builder's whole-row plan.
     _, (qs, kvs, os_, cu, indptr, indices, lpl), kw = calls[4]
-    assert qs == (3, 8, 576) and kvs == (40, 1, 1, 576) and os_ == (3, 8, 512)
+    assert qs == (3, padded_heads, 576) and kvs == (40, 1, 1, 576)
+    assert os_ == (3, padded_heads, 512)
     assert cu is plan.cu_seqlens_q and indptr is plan.kv_indptr
     assert lpl is plan.last_page_lens and torch.equal(indices, md.sparse_kv_indices[7:])
     assert kw["return_lse"] is False and kw["has_partials"] is False
     assert {n: kw[n] for n in PERSISTENT_WORK_BUFFERS} == plan.work
-    # V for its rows and all heads, head-major with the rank's stride.
-    assert calls[5][1] == (8, 3, 512) and calls[5][3] == (8, 3, 3)
+    # V for its rows and the group's heads alone (a padded kernel's extra
+    # heads dropped), head-major with the rank's stride.
+    _, v_in, _w, yq = calls[5]
+    heads = torch.arange(8, dtype=v_in.dtype)[:, None, None].expand(8, 3, 512)
+    assert torch.equal(v_in, heads) and yq == (8, 3, 3)
     assert calls[6][1:] == ((8, 3, 3), tokens)
 
 
 def test_a_row_parallel_layer_refuses_a_scaled_q(monkeypatch):
     a = _row_parallel_layer(monkeypatch, [], absorb=True)
-    md = SimpleNamespace(dtype_q=torch.float8_e4m3fn)
+    md = SimpleNamespace(dtype_q=torch.float8_e4m3fn, dcp_sparse_prefill_kv=None)
     cache = torch.zeros(4, 16, 576, dtype=torch.float8_e4m3fn)
     with pytest.raises(RuntimeError, match="BF16 q"):
-        attention_mla.MLAAttention._dsa_row_parallel_prefill(
-            a, None, None, None, None, torch.ones(1), cache, md, None
-        )
+        rp.prefill(a, None, None, None, None, torch.ones(1), cache, md)
 
 
 # ──────────────────────────────────────────────── Kimi-K3.1 ──
 
 
-def test_kimi_opts_its_sparse_layers_in_when_q_is_unscaled():
-    """KimiFullAttention opts its MLA impl in under the switch, for a layer
-    with a DSA indexer whose q is not quantized by the fused q-norm."""
-    import ast
-    from pathlib import Path
+class _Module(torch.nn.Module):
+    def __init__(self, *args, **kw):
+        super().__init__()
 
-    src = Path(__file__).resolve().parents[1] / "atom/models/kimi_k3/model.py"
-    tree = ast.parse(src.read_text(encoding="utf-8"))
-    cls = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.ClassDef) and n.name == "KimiFullAttention"
-    )
-    init = next(
-        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__"
-    )
-    opt_ins = [
-        n
-        for n in ast.walk(init)
-        if isinstance(n, ast.If)
-        and any(
-            isinstance(s, ast.Assign)
-            and ast.unparse(s.targets[0]) == "self.attn.impl.dsa_row_parallel"
-            and ast.unparse(s.value) == "True"
-            for s in n.body
-        )
-    ]
-    assert len(opt_ins) == 1
-    test = ast.unparse(opt_ins[0].test)
-    for term in (
-        "envs.ATOM_DSA_ROW_PARALLEL_PREFILL",
-        "self.indexer is not None",
-        "not self.fuse_qknorm_quant",
+
+def _kimi_attention(monkeypatch, *, dsa_layer, fused_q_norm):
+    """KimiFullAttention built on stand-ins for its sublayers: the real
+    __init__ decides the opt-in."""
+    from atom.utils import envs
+
+    with atom_without_aiter() as load:
+        kimi = load("atom.models.kimi_k3.model")
+    attention = SimpleNamespace(impl=type("Impl", (), {})())
+    for name in (
+        "FusedIndexerProjection",
+        "MergedReplicatedLinear",
+        "RMSNorm",
+        "ColumnParallelLinear",
+        "RowParallelLinear",
+        "NoPositionalRotaryEmbedding",
+        "Indexer",
     ):
-        assert term in test
+        monkeypatch.setattr(kimi, name, _Module)
+    monkeypatch.setattr(kimi, "MLAModules", lambda **kw: None)
+    monkeypatch.setattr(kimi, "Attention", lambda *a, **kw: attention)
+    monkeypatch.setattr(kimi, "qrep_tp_override", lambda tp: {})
+    monkeypatch.setattr(kimi, "indexer_projection_fusable", lambda *a: True)
+    monkeypatch.setattr(kimi, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(kimi, "is_plugin_mode", lambda: False)
+    qtype = kimi.dtypes.fp8 if fused_q_norm else torch.bfloat16
+    monkeypatch.setattr(
+        kimi, "effective_layer_quant", lambda *a: (kimi.QuantType.No, qtype)
+    )
+    monkeypatch.setattr(kimi, "_is_e8m0_blockscale", lambda *a: False)
+    config = SimpleNamespace(
+        hidden_size=64,
+        num_attention_heads=8,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        q_lora_rank=32,
+        kv_lora_rank=512,
+        dsa_layer_indices=(3,) if dsa_layer else (),
+        index_head_dim=128,
+        index_n_heads=32,
+        index_topk=2048,
+        max_position_embeddings=4096,
+    )
+    monkeypatch.setattr(kimi, "_text_config", lambda hf: config)
+    atom_config = SimpleNamespace(
+        hf_config=config, kv_cache_dtype="fp8", index_cache_dtype="fp4"
+    )
+    # The model reads no switch: the builder decides.
+    monkeypatch.setattr(envs, "ATOM_DSA_ROW_PARALLEL_PREFILL", False, raising=False)
+    kimi.KimiFullAttention(atom_config, None, prefix="model.layers.3.self_attn")
+    return attention.impl
+
+
+@pytest.mark.parametrize(
+    "dsa_layer,fused_q_norm,opted_in",
+    [(True, False, True), (True, True, False), (False, False, False)],
+)
+def test_kimi_opts_its_sparse_layers_in_when_q_is_unscaled(
+    monkeypatch, dsa_layer, fused_q_norm, opted_in
+):
+    """KimiFullAttention opts its MLA impl in for a layer with a DSA indexer
+    whose q is not quantized by the fused q-norm, without reading the
+    switch."""
+    impl = _kimi_attention(monkeypatch, dsa_layer=dsa_layer, fused_q_norm=fused_q_norm)
+    assert (impl in rp._opted_in) is opted_in

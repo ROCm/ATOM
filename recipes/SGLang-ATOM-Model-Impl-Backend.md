@@ -68,7 +68,7 @@ export ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1
 ```
 
 It installs only on the SGLang versions the plugin supports
-(`SUPPORTED_SGLANG_VERSIONS`, currently 0.5.22). On another version, or if
+(`SUPPORTED_SGLANG_VERSIONS`, currently 0.5.23). On another version, or if
 SGLang's auto-enable predicate no longer has the expected shape, startup aborts.
 Do not combine it with `--speculative-use-rejection-sampling` or
 `--speculative-use-block-verification`: either option, or a resolved true value,

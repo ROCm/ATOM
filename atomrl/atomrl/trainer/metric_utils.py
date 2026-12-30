@@ -21,6 +21,7 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from atomrl.algorithms.advantage_estimators import aligned_response_mask
 from atomrl.core.protocol import DataProto
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,7 @@ def _safe_stats(values: Tensor) -> dict[str, float]:
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """Compute score/reward/advantage/value/length metrics from a training batch."""
     t = batch.tensors
-    response_mask = t.get("response_mask", t.get("attention_mask"))
+    response_mask = aligned_response_mask(t)
     if response_mask is None:
         return {}
     response_mask_bool = response_mask.bool()

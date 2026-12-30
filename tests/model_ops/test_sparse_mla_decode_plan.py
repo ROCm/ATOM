@@ -46,6 +46,7 @@ BUILD = {
     "_make_decode_head_split",
     "_bind_decode_head_split",
     "_sparse_mtp_work_buffer_sizes",
+    "_sparse_mtp_num_heads",
 }
 DECODE = {
     "_forward_decode",
@@ -80,8 +81,8 @@ def runtime():
         "envs": SimpleNamespace(
             ATOM_MLA_PAGE_SIZE=1,
             ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False,
-            ATOM_MLA_SPARSE_MTP_PLAN_REUSE=False,
         ),
+        "SPARSE_MTP_PLAN_REUSE": False,
         # The builder's template registry, one per test.
         "sparse_mtp_templates": stub_aiter_mla.TemplatePlans(),
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
@@ -98,6 +99,7 @@ def runtime():
     ns["sparse_dcp_decode_template_min_rows"] = lambda *a: 1
     ns.update(
         SPLIT_HEADS=stub_head_groups.SPLIT_HEADS,
+        DECODE_TEMPLATE_MAX_ROWS=stub_head_groups.DECODE_TEMPLATE_MAX_ROWS,
         _widest_work_buffers=stub_aiter_mla._widest_work_buffers,
         logger=stub_head_groups.logger,
     )
@@ -368,6 +370,25 @@ def test_empty_partials_are_masked_by_the_dcp_merge(runtime):
     assert (lse[empty] == 12345).all()  # The raw kernel partial stays undefined.
 
 
+@pytest.mark.parametrize("rebuild", [True, False])
+def test_sparse_mtp_buffers_and_plan_take_one_head_count(runtime, rebuild):
+    """The sparse MTP verify buffers are sized for the heads its plan takes:
+    both read `_sparse_mtp_num_heads`."""
+    builder, _, _ = setup(runtime, 16, 8)
+    builder.sparse_dcp_metadata_rebuild = rebuild
+    expected = 64 if rebuild else 16
+    assert builder._sparse_mtp_num_heads() == expected
+    sized, sizes = [], runtime["get_mla_metadata_info_v1"]
+    runtime["get_mla_metadata_info_v1"] = lambda *a, **kw: (
+        sized.append(a[2]) or sizes(*a, **kw)
+    )
+    builder._sparse_mtp_num_heads = lambda: 32
+    builder._sparse_mtp_work_buffer_sizes(8)
+    runtime["calls"].clear()
+    builder._set_mla_persistent_worker_buffers_sparse_mtp(16)
+    assert sized == [32] and [call[0] for call in runtime["calls"]] == [32]
+
+
 @pytest.mark.parametrize("max_q", [1, 8])
 def test_fewer_query_rows_rebuild_into_the_fallback_set(runtime, max_q):
     _, md, layer = setup(runtime, 16, max_q)
@@ -439,15 +460,47 @@ def test_unqualified_builder_keeps_existing_geometry(runtime, native, supported)
     assert all(call[3] is md.work_info_set for call in runtime["calls"])
 
 
+def template_floor(fp8_rows=16):
+    """The real floor, its FP8 rows as ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8 reads."""
+    namespace = {
+        "torch": torch,
+        "envs": SimpleNamespace(ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=fp8_rows),
+    }
+    return methods(stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, namespace)[
+        "sparse_dcp_decode_template_min_rows"
+    ]
+
+
+@pytest.mark.parametrize("value, rows", [(None, 16), ("16", 16), ("1", 1)])
+def test_fp8_template_floor_is_16_unless_the_switch_sets_it(monkeypatch, value, rows):
+    from atom.utils import envs
+
+    name = "ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8 == rows
+    floor = template_floor(envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8)
+    fp8 = torch.float8_e4m3fn
+    assert floor(SimpleNamespace(arch="gfx950"), 96, fp8, fp8) == rows
+
+
+def test_fp8_template_floor_switch_refuses_zero(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.setenv("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", "0")
+    with pytest.raises(ValueError):
+        _ = envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8
+
+
 def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
-    floor = methods(
-        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
-    )["sparse_dcp_decode_template_min_rows"]
+    floor = template_floor()
     gfx950, gfx942 = SimpleNamespace(arch="gfx950"), SimpleNamespace(arch="gfx942")
     bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
     for heads in (96, 128):
         assert floor(gfx950, heads, bf16, bf16) == 32
-        assert floor(gfx950, heads, fp8, fp8) == 1
+        assert floor(gfx950, heads, fp8, fp8) == 16
     for unqualified in (
         (gfx942, 96, bf16, bf16),
         (gfx950, 64, bf16, bf16),
@@ -469,9 +522,7 @@ def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
 
 
 def test_verify_template_floor_reads_the_captured_width(runtime):
-    runtime["sparse_dcp_decode_template_min_rows"] = methods(
-        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
-    )["sparse_dcp_decode_template_min_rows"]
+    runtime["sparse_dcp_decode_template_min_rows"] = template_floor()
     runtime["get_mla_decode_shape_support"] = lambda *a, **kw: SimpleNamespace(
         arch="gfx950", native=True, supported=True
     )
@@ -489,23 +540,92 @@ def test_verify_template_floor_reads_the_captured_width(runtime):
     assert builder._sparse_dcp_decode_plan(243, 96, capacity) is not None
 
 
-def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
+def mla_layer(is_sparse, is_persistent):
+    """A `static_forward_context` entry whose ``impl`` is an MLA layer; only
+    what the persistent-decode scan reads is set."""
+    impl = object.__new__(stub_aiter_mla.MLAAttention)
+    impl.__dict__.update(
+        is_sparse_mla=is_sparse, decode_is_persistent=lambda: is_persistent
+    )
+    return SimpleNamespace(impl=impl)
+
+
+SPARSE, DENSE = True, False
+PERSISTENT, NOT_PERSISTENT = True, False
+
+# Which MLA layers a model runs, and whether a sparse verify then has a reader
+# for the dense plan.
+DENSE_PLAN_READERS = pytest.mark.parametrize(
+    "layers,reads_dense",
+    [
+        # Every MLA layer sparse, the MTP layer included (GLM-5.x): no reader.
+        ([(SPARSE, PERSISTENT), (SPARSE, PERSISTENT)], False),
+        ([(DENSE, PERSISTENT)], True),
+        ([(DENSE, NOT_PERSISTENT)], False),
+        ([(SPARSE, PERSISTENT), (DENSE, PERSISTENT)], True),
+        ([(SPARSE, PERSISTENT), (DENSE, NOT_PERSISTENT)], False),
+    ],
+    ids=["all-sparse", "dense", "dense-not-persistent", "mixed", "mixed-no-reader"],
+)
+
+
+def layer_scan_runner(layers, **fields):
+    """A model runner whose `static_forward_context` holds the MLA ``layers``
+    (each ``(is_sparse, is_persistent)``) the real scan reads, beside a module
+    with no attention and an attention that is not MLA. The latter answers as
+    a dense layer on the persistent kernel would: only its type keeps it out."""
+    not_mla = SimpleNamespace(is_sparse_mla=False, decode_is_persistent=lambda: True)
+    forward_context = {
+        "model.embed_tokens": SimpleNamespace(impl=None),
+        "model.layers.0.linear_attn": SimpleNamespace(impl=not_mla),
+    }
+    for index, (is_sparse, is_persistent) in enumerate(layers, start=1):
+        forward_context[f"model.layers.{index}.self_attn.attn"] = mla_layer(
+            is_sparse, is_persistent
+        )
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=forward_context)
+        ),
+        **fields,
+    )
+
+
+def verify_builder(layers, dense, sparse, forward_vars=None, **fields):
+    """A sparse MTP builder over `layer_scan_runner` (``layers``, and the
+    runner's ``forward_vars``) whose dense and sparse plan calls append their
+    arguments to ``dense`` and ``sparse``; selection and index rows are no-ops.
+    ``fields`` add what the caller's own path reads (a step's ``block_ratio``,
+    a capture's DCP and capture fields)."""
+    builder = object.__new__(stub_aiter_mla.AiterMLAMetadataBuilder)
+    builder.__dict__.update(
+        is_sparse=True,
+        _attach_selection=lambda md: None,
+        set_mla_persistent_worker_buffers=lambda *a, **kw: dense.append((a, kw)) or {},
+        _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: sparse.append(a) or {},
+        _build_token_block_tables=lambda *a: None,
+        _decode_index_rows=lambda *a: None,
+        _mtp_index_rows=lambda rows: None,
+        **fields,
+    )
+    builder.model_runner = layer_scan_runner(layers, forward_vars=forward_vars)
+    return builder
+
+
+@DENSE_PLAN_READERS
+def test_finish_decode_plans_verify_at_the_captured_width(
+    monkeypatch, layers, reads_dense
+):
     cls = stub_aiter_mla.AiterMLAMetadataBuilder
     # The real finish_decode, its parent and the KV-index kernel stubbed.
     monkeypatch.setattr(cls.__mro__[1], "finish_decode", lambda *a: None)
     monkeypatch.setattr(stub_aiter_mla, "kv_indices_generate_triton", lambda *a: None)
-    calls = []
-    builder = object.__new__(cls)
-    builder.__dict__.update(
-        is_sparse=True,
-        block_ratio=1,
-        _attach_selection=lambda md: None,
-        set_mla_persistent_worker_buffers=lambda *a, **kw: {},
-        _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: calls.append(a) or {},
-        _build_token_block_tables=lambda *a: None,
-        _decode_index_rows=lambda *a: None,
-        _mtp_index_rows=lambda rows: None,
-        _has_dense_prefill_layer=True,
+    sparse = []
+    dense = []
+    # Only a dense MLA layer on the persistent kernel reads the verify-width
+    # dense plan; without one its buffers come unplanned.
+    builder = verify_builder(
+        layers, dense, sparse, block_ratio=1, _has_dense_mla_layer=True
     )
     batch = SimpleNamespace(
         total_seqs_num_decode=3,
@@ -518,7 +638,69 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
     )
     # Three requests verify 4 tokens each in a graph captured for 4 requests.
     builder.finish_decode(batch, md, 4, 16, 4)
-    assert calls == [(12, 16)]
+    assert sparse == [(12, 16)]
+    assert dense == [((4, 4), {"build": reads_dense})]
+
+
+@DENSE_PLAN_READERS
+def test_capture_plans_the_dense_verify_set_as_a_step_does(layers, reads_dense):
+    bs, width = 4, 4
+    num_tokens = bs * width
+    var = {
+        name: SimpleNamespace(gpu=torch.zeros(num_tokens + 1, dtype=torch.int32))
+        for name in (
+            "slot_mapping",
+            "context_lens",
+            "block_tables",
+            "cu_seqlens_q",
+            "kv_indptr",
+            "kv_indices",
+            "kv_last_page_lens",
+            "sparse_kv_indptr",
+            "sparse_cu_seqlens_q",
+            "sparse_kv_last_page_lens",
+            "batch_id_per_q_token",
+        )
+    }
+    var["mtp_k"] = width - 1
+    var["positions"] = SimpleNamespace(copy_to_gpu=lambda n: torch.zeros(n))
+    sparse = []
+    dense = []
+    builder = verify_builder(
+        layers,
+        dense,
+        sparse,
+        forward_vars=var,
+        dcp_world_size=1,
+        _publishes_dcp_local_lens=False,
+        _indexer_fp4=False,
+        dtype_q=torch.bfloat16,
+        kv_format=None,
+        _check_metadata_writable=lambda *a: None,
+        publish_capture_layout=lambda *a: None,
+    )
+    builder.build_for_cudagraph_capture(bs)
+    # The graph's dense set is planned exactly where a verify step plans it.
+    assert sparse == [(num_tokens,)]
+    assert dense == [((bs, width), {"build": reads_dense})]
+
+
+@pytest.mark.parametrize("max_q", [1, 4])
+def test_unbuilt_plan_attaches_the_same_buffers_unplanned(runtime, max_q):
+    builder, _, _ = setup(runtime, 16, max_q, allocation_q=4)
+    num_planned = len(runtime["calls"])
+    unbuilt = builder.set_mla_persistent_worker_buffers(16, max_q, build=False)
+    assert len(runtime["calls"]) == num_planned
+    built = builder.set_mla_persistent_worker_buffers(16, max_q)
+    assert len(runtime["calls"]) == num_planned + 1
+    assert unbuilt.keys() == built.keys()
+    for name in WORK:
+        assert unbuilt[name].data_ptr() == built[name].data_ptr()
+        assert unbuilt[name].shape == built[name].shape
+    # A single-token sparse DCP build returns its template; an unbuilt plan
+    # has none to describe.
+    assert (built["sparse_dcp_decode_plan"] is not None) == (max_q == 1)
+    assert unbuilt["sparse_dcp_decode_plan"] is None
 
 
 def test_non_dcp_plans_keep_their_whole_work_indptr(runtime):
@@ -688,8 +870,11 @@ def test_builder_makes_and_binds_the_split_only_under_its_flag(runtime, flag):
         assert split is None
         return
     var = builder.model_runner.forward_vars
-    assert split.groups == 4 and split.qptr is var["sparse_cu_seqlens_q"].gpu
-    assert split.last is var["sparse_kv_last_page_lens"].gpu
+    assert (
+        split.num_head_groups == 4
+        and split.unit_qo_indptr is var["sparse_cu_seqlens_q"].gpu
+    )
+    assert split.unit_last_page_lens is var["sparse_kv_last_page_lens"].gpu
     # Off the rebuild (no whole-row template), the flag splits nothing.
     builder.sparse_dcp_metadata_rebuild = False
     assert builder._make_decode_head_split() is None
@@ -705,7 +890,7 @@ def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(runtime, max_
     assert heads == 16 and torch.equal(kvptr, torch.arange(65))
     assert kw["max_split_per_batch"] == 1
     assert md.sparse_dcp_decode_plan[:2] == (16, 64)
-    assert md.sparse_dcp_decode_plan[5].groups == 4
+    assert md.sparse_dcp_decode_plan[5].num_head_groups == 4
     prefix = "sparse_mtp_" if max_q > 1 else ""
     assert getattr(md, prefix + "work_indptr").numel() == 513
     launches = _decode_all_owners(runtime, md, layer, 16, 64)
@@ -726,7 +911,8 @@ def test_head_split_replay_at_fewer_rows_than_captured(runtime):
     # A graph captured at 32 verify rows replays 24: the split still holds.
     md.__dict__.update(builder._set_mla_persistent_worker_buffers_sparse_mtp(24, 32))
     assert (
-        md.sparse_dcp_decode_plan[0] == 24 and md.sparse_dcp_decode_plan[5].groups == 4
+        md.sparse_dcp_decode_plan[0] == 24
+        and md.sparse_dcp_decode_plan[5].num_head_groups == 4
     )
     assert int(md.sparse_mtp_work_indptr[-1]) == 24 * 4
     torch.manual_seed(5)
@@ -764,11 +950,22 @@ def test_head_split_fits_one_workgroup_a_row_at_the_captured_width(
     assert plan[4] == groups
 
 
+def test_head_split_keeps_the_template_row_bound_past_the_kernels_splits(runtime):
+    # 512 max splits at 16 heads and a unit indptr wider than 400 rows: only
+    # DECODE_TEMPLATE_MAX_ROWS keeps 100 rows of 64 heads from a 400-row split.
+    runtime["get_mla_decode_fwd_max_splits"] = lambda h, *_: 512 if h == 16 else 256
+    builder, _, _ = setup(runtime, 128, head_split=True)
+    split = builder.decode_head_split
+    assert split.unit_rows > 400 and split.groups_for(100) == 1
+    plan = builder._sparse_dcp_decode_plan(100, 64, torch.empty(257))
+    assert plan is not None and plan[4] == 1
+
+
 @pytest.mark.parametrize("heads", [16, 40, 64])
 def test_head_split_needs_whole_16_head_rows(runtime, heads):
     builder, _, _ = setup(runtime, 16, heads=heads, head_split=True)
     split = builder.decode_head_split
-    assert (split and split.groups) == {64: 4}.get(heads)
+    assert (split and split.num_head_groups) == {64: 4}.get(heads)
 
 
 def test_head_split_logs_each_planned_width_once(runtime, caplog):

@@ -1,6 +1,6 @@
 # FSDP2 model initialization
 
-AtomRL's distributed `full_shard` backend initializes Hugging Face models using
+AtomRL's distributed `full_shard` backend by default initializes Hugging Face models using
 the CPU/meta and full-state broadcast approach used by verl and miles.
 
 For models with `tie_word_embeddings=false`, rank zero loads the pretrained
@@ -41,6 +41,34 @@ entry point. Independent reference, teacher and model-reward workers still load
 full replicas. The speculative draft trainer currently selects `replicate`;
 that strategy intentionally retains complete weights per rank.
 
-This initialization does not convert HF files to DCP checkpoints. Existing
-`rank_*.pt` checkpoint recovery remains separate. A future direct DCP path must
-select its checkpoint before construction so that it can skip HF weight loading.
+## Optional distributed checkpoint initialization
+
+Convert a local, unquantized Hugging Face safetensors model once. Use a new
+directory on storage readable by every training rank.
+
+```bash
+python -m atomrl.dcp_weights /shared/model /shared/model-dcp --chunk-mib 16
+```
+
+For either Ray or non-Ray FSDP2 actors, keep the matching HF configuration
+and tokenizer available and set the checkpoint path before trainer setup.
+
+```yaml
+policy:
+  model_name: /shared/model
+  training:
+    fsdp_cfg:
+      dcp_path: /shared/model-dcp
+```
+
+With distributed `full_shard`, each rank constructs the model from configuration
+on meta, wraps it with FSDP2 and loads the chunks intersecting its local shards.
+Rank zero synchronizes non-persistent buffers. Runtime parameter offload remains
+optional. Omit `dcp_path` to use the default HF broadcast loader.
+
+Use a trusted checkpoint with matching parameter names and shapes. Conversion
+needs disk space for another copy of the weights. Chunks target 16 MiB by
+default with at least one row per chunk. Smaller chunks can reduce redundant
+reads but increase metadata overhead. This path does not support adapters,
+quantized checkpoints or architecture-specific key remapping. Rollout model
+loading and recovery from `rank_*.pt` training checkpoints remain separate.

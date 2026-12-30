@@ -55,7 +55,7 @@ RUN pip install --no-cache-dir "ray[default]>=2.9" "omegaconf>=2.3" \
 # ─── Verify hooks ───────────────────────────────────────────────────────────
 RUN python3 -c "\
 import accelerate, datasets, omegaconf, ray, safetensors; \
-from atomrl.plugin.vime.hooks import custom_megatron_init, custom_model_provider, custom_update_weight_post_write; \
+from atomrl.plugin.vime.hooks import custom_megatron_init, custom_model_provider; \
 from atomrl.plugin.vime.lifecycle import setup_atom_manager; \
 print(f'vime dependencies: ray={ray.__version__}, accelerate={accelerate.__version__}'); \
 print('vime hooks verification: OK')"

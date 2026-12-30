@@ -1,27 +1,28 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: release an earlier turn's PAGE prompt-end
 anchor once a deeper image on the same prompt chain is READY.
 
-`BlockManager` builds one `SupersedePolicy` when the switch is on and hangs it
-on `PageUnitCheckpointStore.policy`; off, that is None and neither the store
-nor `PagedStateCheckpointCoordinator` does anything here. The coordinator calls
-`on_boundary_store_begun`/`on_store_begun` when it begins a store; the store
-calls `on_ready`, `on_offload_settled`, `on_offload_reclaimed` and `on_release`
-at those points of a record's life. Releasing an image goes through the store's
-own index, LRU and `_release_record`.
+`attach_supersede_policy` builds one `SupersedePolicy` when the switch is on and
+hangs it on `PageUnitCheckpointStore.policy`; off, that is None and neither the
+store nor `PagedStateCheckpointCoordinator` does anything here. The coordinator
+calls `on_queued` when it queues a store (`_note_queued`) and `on_store_begun`
+when it begins one (`_begin_store`); the store calls `on_ready`,
+`on_offload_settled`, `on_offload_reclaimed` and `on_release` at those points of
+a record's life. Releasing an image is the store's own `unindex`.
 """
 
 from __future__ import annotations
 
 from weakref import WeakKeyDictionary
 
-from atom.model_engine.page_unit_checkpoint import (
-    EVICTING,
-    READY,
-    PageUnitCheckpointStore,
-)
+from atom.model_engine.page_unit_checkpoint import READY, PageUnitCheckpointStore
+from atom.model_engine.sequence import Sequence
+from atom.utils import envs
+
+# `_positions`' value for a seq not cached yet: its list is no seq's chain.
+_NO_POSITIONS: tuple[list[int], int, dict[int, int]] = ([], -1, {})
 
 # The `checkpoint_fates` keys `stats` adds, summed across ranks by `LLMEngine`.
 SUPERSEDE_STATS = (
@@ -40,25 +41,21 @@ class SupersedePolicy:
         self,
         store: PageUnitCheckpointStore,
         chain_of,
-        anchor_of,
-        restored_are_anchors: bool = False,
+        restored_are_anchors: bool,
     ) -> None:
         self.store = store
         # Whether an image loaded back from the CPU tier counts as an anchor
         # (`on_adopted`): only when the tier can hold nothing but prompt-end
         # anchors and decode images (no interval grid, no demand rung).
         self.restored_are_anchors = restored_are_anchors
-        # seq -> its full prompt-block hash chain (`BlockManager.full_prompt_chain`),
-        # and seq -> the hash its prompt-end anchor is filed under
-        # (`BlockManager.prompt_anchor_hash`).
+        # seq -> its full prompt-block hash chain (`BlockManager.full_prompt_chain`).
         self.chain_of = chain_of
-        self.anchor_of = anchor_of
-        # seq -> the hash its prompt-end anchor store was queued under:
-        # `midstep_anchor_pos`'s block, not `checkpoint_end_pos`'s, where the grid
-        # moved it. This image is kept. Kept through a free (the same object):
-        # stores queued before it begin after it, and a re-admission that
-        # resumes from this image does not queue it again.
-        self._anchor_hash: WeakKeyDictionary = WeakKeyDictionary()
+        # seq -> the hash its prompt-end anchor store was queued under
+        # (`on_queued`, the one place that decides it). That image is kept. Kept
+        # through a free (the same object): stores queued before it begin
+        # after it, and a re-admission that resumes from this image does not
+        # queue it again.
+        self._anchor_hash: WeakKeyDictionary[Sequence, int] = WeakKeyDictionary()
         # Checkpoint id -> (its request's chain positions, cut): the
         # prompt-chain hashes at positions below the cut, in front of its
         # boundary, filed when its store begins. Once it is READY, every other
@@ -69,7 +66,9 @@ class SupersedePolicy:
         # seq -> (its chain list, that list's length, hash -> first position),
         # built once per chain so a begun store reads its cut without
         # `chain.index` or a prefix copy; rebuilt if the list changes.
-        self._positions: WeakKeyDictionary = WeakKeyDictionary()
+        self._positions: WeakKeyDictionary[
+            Sequence, tuple[list[int], int, dict[int, int]]
+        ] = WeakKeyDictionary()
         self._anchors: set[int] = set()
         self.superseded = 0
         # Of those, pinned (restore or offload in flight) when superseded:
@@ -98,56 +97,52 @@ class SupersedePolicy:
         )
 
     # ----------------------------- coordinator ----------------------------- #
-    def on_boundary_store_begun(self, seq, h: int) -> None:
-        """`take_checkpoint_ops` began a store for `seq` at `h`."""
-        anchor = self.anchor_of(seq) == h
-        if anchor:
+    def on_queued(self, seq, h: int, pos: int) -> None:
+        """A store for `seq` at `h`, `pos` tokens in, was queued: it is the
+        prompt-end anchor if filed where `seq` files that anchor, the forward's
+        grid position (`BlockManager.midstep_anchor`) or, without a midstep
+        plan, `checkpoint_end_pos`. A kept position is at least one hash block
+        (`BlockManager.checkpointers_at`), so `pos` is never 0 here."""
+        if pos == (seq.midstep_anchor_pos or seq.checkpoint_end_pos):
             self._anchor_hash[seq] = h
-        self.on_store_begun(seq, h, anchor)
 
-    def note_anchor(self, seq, h: int) -> None:
-        """`publish_midstep` queued `seq`'s prompt-end anchor store at `h`."""
-        self._anchor_hash[seq] = h
-
-    def on_store_begun(self, seq, h: int, anchor: bool) -> None:
+    def on_store_begun(self, seq, h: int) -> None:
         """File the prompt-chain hashes in front of `h` with the store just
         begun at `h` (`note_supersedes`). A decode image (past the prompt)
         supersedes nothing: the next turn may re-render the response and fall
         back to the prompt-end anchor."""
         chain = self.chain_of(seq)
-        cached = self._positions.get(seq)
-        if cached is None or cached[0] is not chain or cached[1] != len(chain):
+        cached_chain, cached_len, position_of = self._positions.get(seq, _NO_POSITIONS)
+        if cached_chain is not chain or cached_len != len(chain):
             # Reversed, so a repeated hash keeps its first position (`chain.index`).
-            pos = dict(zip(reversed(chain), range(len(chain) - 1, -1, -1)))
-            cached = self._positions[seq] = (chain, len(chain), pos)
-        pos = cached[2]
-        cut = pos.get(h, -1)
+            position_of = dict(zip(reversed(chain), range(len(chain) - 1, -1, -1)))
+            self._positions[seq] = (chain, len(chain), position_of)
+        cut = position_of.get(h, -1)
         if cut < 0:
             return
-        # The hash its anchor store was queued under: a midstep anchor is filed
-        # where the forward's grid snapped it, which `anchor_of` (the unsnapped
-        # `checkpoint_end_pos`) does not name.
         own = self._anchor_hash.get(seq, -1)
-        if own < 0:
-            own = self.anchor_of(seq)
         # A rung past its own anchor must not release that anchor.
-        cut = min(cut, pos.get(own, cut))
-        self.note_supersedes(h, pos, cut, anchor)
+        cut = min(cut, position_of.get(own, cut))
+        self.note_supersedes(h, position_of, cut, own == h)
 
     def note_supersedes(
-        self, prefix_hash: int, pos: dict[int, int], cut: int, anchor: bool
+        self,
+        prefix_hash: int,
+        position_of: dict[int, int],
+        cut: int,
+        is_anchor: bool,
     ) -> None:
         """File the interior prompt-chain hashes a store being made at
-        `prefix_hash` supersedes (those `pos` places below `cut`), acted on
+        `prefix_hash` supersedes (those `position_of` places below `cut`), acted on
         once that store is READY, and whether the image is a prompt-end
         anchor (the only kind released)."""
-        checkpoint_id = self.store._pending_by_hash.get(prefix_hash, -1)
+        checkpoint_id = self.store.pending_id(prefix_hash)
         if checkpoint_id < 0:
             return
-        if anchor:
+        if is_anchor:
             self._anchors.add(checkpoint_id)
         if cut:
-            self._supersedes[checkpoint_id] = (pos, cut)
+            self._supersedes[checkpoint_id] = (position_of, cut)
 
     # -------------------------------- store -------------------------------- #
     def on_adopted(self, checkpoint_id: int) -> None:
@@ -171,7 +166,7 @@ class SupersedePolicy:
     def _release_superseded(
         self, superseded: tuple[dict[int, int], int], keep: int
     ) -> None:
-        """Release READY prompt-end anchors filed under a hash `pos` places
+        """Release READY prompt-end anchors filed under a hash `position_of` places
         below `cut` (`superseded`).
 
         Each such image is an earlier turn's anchor at an interior boundary of
@@ -191,13 +186,13 @@ class SupersedePolicy:
         record this changed. One pinned only by a restore is unindexed now and
         its units come back when the restore pin drops (as `unindex` does).
         """
-        pos, cut = superseded
+        position_of, cut = superseded
         hit = False
-        offloading = {pin.checkpoint_id for pin in self.store._offload_pins.values()}
+        offloading = self.store.offloading_ids()
         for prefix_hash, checkpoint_id in list(self.store.hash_to_checkpoint.items()):
             if (
                 checkpoint_id == keep
-                or pos.get(prefix_hash, cut) >= cut
+                or position_of.get(prefix_hash, cut) >= cut
                 or checkpoint_id not in self._anchors
             ):
                 continue
@@ -212,27 +207,18 @@ class SupersedePolicy:
         self.supersede_landings += hit
 
     def _supersede_one(self, prefix_hash: int, checkpoint_id: int) -> None:
-        record = self.store.records[checkpoint_id]
-        self.store._note_change(prefix_hash)
-        del self.store.hash_to_checkpoint[prefix_hash]
-        record.state = EVICTING
-        self.store._lru.pop(checkpoint_id, None)
+        # Pinned by a restore: `unindex` hides it now and its units come back
+        # when the pin drops (`_release_restore_pin`).
+        self.superseded_deferred += self.store.records[checkpoint_id].pin_count > 0
         self.superseded += 1
-        if record.pin_count == 0:
-            self.store._release_record(checkpoint_id)
-        else:
-            # A restore is reading it: no new resume may find it, and its units
-            # come back when the restore pin drops (`_release_restore_pin`).
-            self.superseded_deferred += 1
+        self.store.unindex(prefix_hash)
 
     def on_offload_settled(self, checkpoint_id: int) -> None:
         """Supersede a checkpoint held back for its offload store, once no store
         of it is dispatched any more."""
         if checkpoint_id not in self._supersede_after_offload:
             return
-        if any(
-            p.checkpoint_id == checkpoint_id for p in self.store._offload_pins.values()
-        ):
+        if checkpoint_id in self.store.offloading_ids():
             return
         self._supersede_after_offload.discard(checkpoint_id)
         record = self.store.records.get(checkpoint_id)
@@ -252,3 +238,11 @@ class SupersedePolicy:
         self._supersedes.pop(checkpoint_id, None)
         self._anchors.discard(checkpoint_id)
         self._supersede_after_offload.discard(checkpoint_id)
+
+
+def attach_supersede_policy(coordinator, chain_of, restored_are_anchors: bool) -> None:
+    """Hang a `SupersedePolicy` on `coordinator`'s store when
+    `ATOM_SCHED_DROP_SUPERSEDED_CKPT` is on."""
+    if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
+        store = coordinator.store
+        store.policy = SupersedePolicy(store, chain_of, restored_are_anchors)

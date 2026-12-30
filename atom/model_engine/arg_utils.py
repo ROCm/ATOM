@@ -177,6 +177,10 @@ class EngineArgs:
     state_checkpoint_interval_tokens: int = 8192
     state_checkpoint_demand: bool = True
     enable_decoder_swa_bounded_replay: bool = True
+    muse_swa_hybrid_kv: bool = True
+    muse_attn_backend: str = "auto"
+    swa_window_checkpoint: bool = True
+    swa_tail_from_image: bool = True
     enable_encoder_swa_bounded_replay: bool = True
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
@@ -403,7 +407,8 @@ class EngineArgs:
             type=str,
             default=None,
             help="Index cache type. Native single-node DeepSeek-V4 defaults to "
-            "'fp4' except on gfx942, which defaults to 'fp8'; other models "
+            "'fp4' except on gfx942 and MI450 A0 (gfx1250-strict), which default "
+            "to 'fp8'; DeepSeek-V4.1 defaults to 'fp8' on every GPU; other models "
             "default to --kv_cache_dtype. 'fp4' is MiniMax-M3's MXFP4 index "
             "cache or another model's own FP4 layout; 'nvfp4' is MiniMax-M3's NVFP4 index "
             "cache (e2m1 + e4m3 per 16); see the configuration guide.",
@@ -668,6 +673,50 @@ class EngineArgs:
                 "rung costs the prompt that keeps it an extra prefill chunk, "
                 "and on measured traces the interval ladder is ~30x the writes "
                 "for reuse the other two placements already reach."
+            ),
+        )
+        parser.add_argument(
+            "--muse-swa-hybrid-kv",
+            dest="muse_swa_hybrid_kv",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark: keep only the window of the sliding-window layers' KV in HBM (a small second pool) while the "
+                "full-attention layers keep every position; ~2.6x the resident history for the same HBM. On by default where it "
+                "applies (fp8 KV, no KV connector, no mixed batches); --no-muse-swa-hybrid-kv turns it off. No effect on other models."
+            ),
+        )
+        parser.add_argument(
+            "--muse-attn-backend",
+            dest="muse_attn_backend",
+            choices=("auto", "flydsl", "legacy"),
+            default="auto",
+            help=(
+                "Muse Spark gfx950 FP8 attention backend: 'auto' routes to FlyDSL when available and eligible, "
+                "else the Triton/Gluon path; 'flydsl' requires FlyDSL; 'legacy' forces the Triton/Gluon path."
+            ),
+        )
+        parser.add_argument(
+            "--swa-window-checkpoint",
+            dest="swa_window_checkpoint",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with the hybrid KV layout: keep the windows a finished request leaves for its conversation's next turn as "
+                "checkpoints in the paged pool, where they share one LRU with the prefix cache's blocks (no quota, no reserved share) and are filed only "
+                "where the prompt they let the next turn skip is worth the units, instead of as retained tails the SWA pool is sized for "
+                "(the unified pool). On by default; --no-swa-window-checkpoint keeps the tails."
+            ),
+        )
+        parser.add_argument(
+            "--swa-tail-from-image",
+            dest="swa_tail_from_image",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help=(
+                "Muse Spark with --swa-window-checkpoint and the Mooncake Store offload: save the SWA tail the Store keeps beside a prompt's KV chunks out of the "
+                "window's image in the paged pool (leased until the workers have read it), not out of window pages the SWA pool keeps pinned for the save; the "
+                "SWA pool then reserves nothing for those holds. On by default with the checkpoint; --no-swa-tail-from-image keeps the held windows."
             ),
         )
         parser.add_argument(
@@ -1009,7 +1058,7 @@ class EngineArgs:
                 '  - "rebalance_interval": int, forward-pass interval for '
                 "EPLB rebalance gating.\n"
                 '  - "rebalance_layers_per_chunk": int, MoE layers migrated '
-                "per EPLB rebalance chunk.\n"
+                "per EPLB rebalance chunk (ignored with use_async).\n"
                 '  - "num_redundant_experts": int, extra physical expert '
                 "slots per MoE layer for EPLB replicas.\n"
                 '  - "rebalance_min_balancedness": float, skip EPLB '
@@ -1017,7 +1066,7 @@ class EngineArgs:
                 '  - "rebalance_balancedness_agg": "min"|"mean", layer '
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
-                "while migrating expert weights.\n"
+                'while migrating expert weights (communicator="rccl" only).\n'
                 '  - "placement_policy": "naive"|"biased"|"swap", how to '
                 "place experts: 'naive' (spread the redundant budget), "
                 "'biased' (fully replicate top-K hottest experts to all "
@@ -1029,6 +1078,15 @@ class EngineArgs:
                 "place the drafter's MoE layers (DSpark / MTP) on their own "
                 "load, by the same schedule: a permutation of the draft's "
                 "experts over its slots, no redundant ones.\n"
+                '  - "communicator": "rccl"|"symm_mem"|"mori_cco"|'
+                '"mori_io_fabric"|"mori_io_rdma" (default "rccl"), expert '
+                "weight-migration transport backend. 'symm_mem' auto-selects "
+                "mori_cco -> mori_io_fabric -> mori_io_rdma in lockstep "
+                "across EP ranks.\n"
+                '  - "use_async": bool (default false), overlap expert weight '
+                "transfers on a background thread/stream (2-slot ping-pong) "
+                "with main-thread forward passes and commit 1 layer/step. "
+                "Requires a non-'rccl' communicator.\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""

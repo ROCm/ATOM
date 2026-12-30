@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.base import (
@@ -71,6 +72,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 
 if TYPE_CHECKING:
+    from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
     from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 logger = logging.getLogger("atom")
@@ -314,15 +316,22 @@ class MultiConnector(KVConnectorBase):
         self._state_tier = None
 
     def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory | None:
-        """The pool memory of whichever sub provides the pool (at most one)."""
+        """The pool memory of whichever sub provides the pool (at most one).
+
+        A `transport_only` memory gives way to the one sub that provides the
+        pool; its connector checks at registration that it can move that pool.
+        """
         provided = [
             memory
             for connector in self._connectors
             if (memory := connector.kv_pool_memory(config, rank)) is not None
         ]
-        if len(provided) > 1:
+        if len(provided) <= 1:
+            return provided[0] if provided else None
+        owners = [m for m in provided if not m.transport_only]
+        if len(owners) != 1:
             raise ValueError("at most one sub-connector may provide the KV pool")
-        return provided[0] if provided else None
+        return owners[0]
 
     def register_kv_caches(
         self,
@@ -465,6 +474,21 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return 0 if tier is None else tier.chunk_size
 
     @property
+    def blocked_head_walk(self) -> BlockedHeadWalk | None:
+        """The first sub's walk; None when no sub walks past a blocked head."""
+        walks = (c.blocked_head_walk for c in self._connectors)
+        return next((walk for walk in walks if walk is not None), None)
+
+    @property
+    def runs_no_prefill(self) -> Callable[[Any], bool] | None:
+        """Any sub's answer; None when no sub has one."""
+        hooks = [c.runs_no_prefill for c in self._connectors]
+        hooks = [hook for hook in hooks if hook is not None]
+        if not hooks:
+            return None
+        return lambda seq: any(hook(seq) for hook in hooks)
+
+    @property
     def supports_early_load(self):
         tier = self._prefetch_tier()
         return tier is not None and tier.supports_early_load
@@ -495,12 +519,6 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         if len(provided) > 1:
             raise ValueError("at most one sub-connector may provide the KV pool")
         return provided[0] if provided else None
-
-    @property
-    def saves_state_images(self) -> bool:
-        """Whether a sub saves state images on its tier's grid (read by the
-        scheduler's anchor floor, after `bind_block_manager`)."""
-        return any(c.saves_state_images for c in self._connectors)
 
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bind native checkpoint owners before any request can be admitted."""
@@ -1017,6 +1035,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
 
     def admission_ready(self, seq: Any) -> bool:
         return all(connector.admission_ready(seq) for connector in self._connectors)
+
+    def take_aborted_waiting(self) -> list[Any]:
+        return [
+            seq
+            for connector in self._connectors
+            for seq in connector.take_aborted_waiting()
+        ]
 
     def abort_send(self, seq: Any) -> None:
         for connector in self._connectors:

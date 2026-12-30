@@ -79,6 +79,7 @@ def _batch(w, sc: bool, temperature=T):
 
 def _base_engine(w, dynamic: bool):
     e = object.__new__(MegatronBaseEngine)
+    e.engine_config = {}
     e._vocab_size = V
     e._logprob_chunk_size = 2
     e._dynamic_batch = dynamic
@@ -164,6 +165,7 @@ def _pp_engine(w, monkeypatch):
         monkeypatch.setitem(sys.modules, name, mod)
 
     e = object.__new__(MegatronNativeEngine)
+    e.engine_config = {}
     e._vocab_size = V
     e._logprob_chunk_size = 2
     e._cp, e._ep, e._is_moe, e._is_last_stage = 1, 1, False, True

@@ -25,7 +25,6 @@ from wait_helpers import WAIT_S, wait_until
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
 from atom.kv_transfer.offload.metadata import (
     LMCacheOffloadMetadata,
-    LMCacheReqMeta,
     SaveSpec,
 )
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
@@ -34,7 +33,7 @@ from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import worker as mp_worker
 from atom.kv_transfer.offload.mp.lookup_driver import _LockedAdapter
 from atom.model_engine.sequence import SequenceStatus
-from tests.lmcache_mp_support import bare_mp_scheduler
+from tests.lmcache_mp_support import bare_mp_scheduler, worker_request
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
 
@@ -454,7 +453,7 @@ class _RecordingAdapter(_WorkerAdapter):
 
 
 def _save(req_id, *, after_forward):
-    return LMCacheReqMeta(
+    return worker_request(
         req_id=req_id,
         token_ids=list(range(8)),
         block_ids=[10],
@@ -599,14 +598,14 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
         worker.close()
 
 
-# ── ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: no IPC event dies on the step path ──
+# ── OFFLOAD_MP_DEFER_EVENT_DESTROY: no IPC event dies on the step path ──
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
 @pytest.mark.parametrize("switch", [False, True])
 def test_an_inline_worker_reuses_its_fences_only_with_the_switch(monkeypatch, switch):
     monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", switch)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", switch)
     monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
     busy = _Stream()
     monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: busy)
@@ -636,7 +635,7 @@ def test_an_inline_worker_reuses_its_fences_only_with_the_switch(monkeypatch, sw
 @pytest.mark.usefixtures("fake_lmcache_modules")
 def test_an_adapter_that_records_its_own_events_keeps_fresh_fences(monkeypatch):
     monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
     worker = mp_worker.LMCacheMPConnector(_config())
     worker._adapter = _WorkerAdapter()
     worker._adapter._producer_events = object()
@@ -661,7 +660,7 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
 ):
     import weakref
 
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
     stream = _Stream()
     monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: stream)
     monkeypatch.setattr(mp_worker, "_HELD_IDLE_BATCH", 2)
@@ -693,6 +692,9 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
     stream.idle = True
     worker.get_finished()  # idle: only what nothing else holds
     assert gone[1]() is None and gone[0]() is not None
+    # LMCache's item stays held for a later boundary, not let go to die in
+    # LMCache's next submission on the step path.
+    assert list(worker._held) == lmcache
     lmcache.clear()
     worker.get_finished()
     assert gone[0]() is None and not worker._held

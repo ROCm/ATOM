@@ -117,6 +117,39 @@ def test_device_round_predicate(dr):
     assert [k for k, args in cases.items() if dr.device_round_step(*args)] == []
 
 
+@pytest.mark.parametrize("launch_advances", [True, False, None])
+def test_laid_out_skips_the_advance_the_launch_does(dr, monkeypatch, launch_advances):
+    """A device-round step's ``laid_out`` counts the step either way, but runs the Triton advance only when the model's
+    own launch does not (``in_launch`` True: it advances the positions itself; False or not given: the old path).
+    """
+    calls, asked = [], []
+    monkeypatch.setattr(dr, "advance", lambda *a: calls.append(a))
+    anchors = object()
+    drnd = dr.DeviceRound(SimpleNamespace(pos="pos"))
+    drnd.state.on, drnd.state.advance_from = True, anchors
+    drnd.state.cur_req = (7,)
+    step = SimpleNamespace(
+        slots=torch.zeros(1, dtype=torch.int32), running_tokens=6, positions="positions"
+    )
+    metadata = SimpleNamespace(step=step, served_by_round=dr.RoundService.DEVICE)
+
+    def in_launch(got, requests):
+        asked.append((got, requests))
+        return launch_advances
+
+    drnd.laid_out(metadata, None if launch_advances is None else in_launch)
+    assert drnd.state.steps == 1
+    assert not drnd.state.on
+    if launch_advances is None:
+        assert asked == []
+    else:
+        assert asked == [(anchors, 1)]
+    if launch_advances:
+        assert calls == []
+    else:
+        assert calls == [("positions", "pos", anchors, 6, 1)]
+
+
 # ---------------------------------------------------------------- the flag's guard
 
 

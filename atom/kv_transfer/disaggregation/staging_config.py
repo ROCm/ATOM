@@ -3,8 +3,8 @@
 
 """Admission and memory budgets for validated staging/landing configurations.
 
-The MLA and MiniMax switches gate supported recipes here, not transport
-algorithms.
+The MLA, Kimi-K3 and MiniMax switches gate supported recipes here, not
+transport algorithms.
 Runtime plans select ownership using peer topology and declared region layouts.
 """
 
@@ -35,6 +35,8 @@ def plain_mla_model(config) -> bool:
     a ``kv_lora_rank`` too (its V3 schema defaults one) but is its own family,
     and the MLA hybrids keep per-request state in slot regions. Neither path
     skips a model for its slot regions, so this test alone keeps both out.
+    Kimi-K3, the one hybrid whose rows the slot path stages, has its own gate
+    (``kimi_mla_admitted``); ``mla_rows_staged`` asks both.
     """
 
     hf_config = getattr(config, "hf_config", None)
@@ -43,18 +45,26 @@ def plain_mla_model(config) -> bool:
     return attn_family(get_hf_text_config(hf_config)) == Family.MLA
 
 
+def mla_rows_staged(config) -> bool:
+    """Whether a producer with ``config`` stages MLA token rows: plain MLA on
+    the block-only path, Kimi-K3 on the slot path."""
+
+    return plain_mla_model(config) or kimi_mla_admitted(config)
+
+
 def mla_staging_reserve_bytes(config) -> int:
     """HBM to hold back from the KV budget for Mooncake MLA staging pools.
 
     An upper bound of what ``MooncakeConnector`` allocates after the KV cache
-    is sized: every Mooncake producer entry on a plain MLA model without
-    producer DCP gets ``staging_pool_bytes``, which its slots fit into.
+    is sized: every Mooncake producer entry on a model whose MLA rows are
+    staged (``mla_rows_staged``) without producer DCP gets
+    ``staging_pool_bytes``, which its slots fit into.
     """
 
     if (
         not envs.ATOM_PD_MLA_STAGING
         or getattr(config, "decode_context_parallel_size", 1) > 1
-        or not plain_mla_model(config)
+        or not mla_rows_staged(config)
     ):
         return 0
     return sum(
@@ -165,6 +175,24 @@ def landing_spec(config):
             1, MINIMAX_SCATTER_SEGMENTS, PAGE_UNITS, supports_chunks=True
         )
     return None
+
+
+def kimi_k3_model(config) -> bool:
+    """Whether ``config`` is Kimi-K3 (text ``model_type`` ``kimi_linear``)."""
+
+    hf_config = getattr(config, "hf_config", None)
+    if hf_config is None:
+        return False
+    return getattr(get_hf_text_config(hf_config), "model_type", None) == "kimi_linear"
+
+
+def kimi_mla_admitted(config) -> bool:
+    """Whether the slot path stages ``config``'s MLA rows: Kimi-K3 only.
+
+    GLM-5.3-Flash shares the attention family but not the gate.
+    """
+
+    return kimi_k3_model(config)
 
 
 def staging_reserve_bytes(config):

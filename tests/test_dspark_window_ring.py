@@ -558,6 +558,7 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(split, monkeypatch
     b = object.__new__(K3.KimiAiterMLAGDNMetadataBuilder)
     b.window_ring, b.ring_planner, b.device = ring, planner, "cpu"
     b._kda_off_main = split
+    b._has_state_fork = False
     runner = types.SimpleNamespace(attn_metadata_builder=b, **t)
     b.model_runner = runner
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """V4 attention backend Triton kernels.
 
@@ -12,11 +13,13 @@ derived from device data via `.item()`.
 import logging
 from typing import Any
 
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
+from atom.model_ops.attentions.pool_layout.v4_pool_fields import NO_FP4_INDEX_ARCHS
 from atom.model_ops.v4_kernels.compress_plan import (
     CompressPlan,
     make_compress_plans,
+    move_compress_plans,
     plan_context_lens,
 )
 from atom.model_ops.v4_kernels.csa_translate_pack import (
@@ -77,6 +80,7 @@ __all__ = [
     "hca_compress_paged_offsets",
     "inverse_rope_inplace",
     "make_compress_plans",
+    "move_compress_plans",
     "plan_context_lens",
     "qk_norm_rope_maybe_quant",
     "qk_norm_rope_maybe_quant_fp8_2buff",
@@ -120,14 +124,14 @@ def fp4_indexer_enabled(index_cache_dtype: Any, *, warn: bool = False) -> bool:
     a divergence is silent at startup and only surfaces as a graph/eager dtype
     mismatch. Lives here rather than in either caller so both read one copy.
 
-    gfx942 keeps the FP8 indexer because its FP4 path is unsupported. Pass
-    `warn=True` from the builder only — it runs once, while `Indexer.__init__`
-    runs per CSA layer and would repeat the message.
+    An arch in `NO_FP4_INDEX_ARCHS` keeps the FP8 indexer: its FP4 path is
+    unsupported. Pass `warn=True` from the builder only — it runs once, while
+    `Indexer.__init__` runs per CSA layer and would repeat the message.
     """
     if index_cache_dtype != "fp4":
         return False
-    gfx = get_gfx()
-    if gfx == "gfx942":
+    gfx = get_gfx_runtime()
+    if gfx in NO_FP4_INDEX_ARCHS:
         if warn:
             logger.warning(
                 "The DeepSeek-V4 FP4 indexer is unsupported on %r. Falling "

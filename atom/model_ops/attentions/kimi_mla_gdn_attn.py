@@ -20,6 +20,7 @@ from atom.model_ops.glm5_next.geometry import (
     pooled_path_enabled,
     speculative_kpool_history_size,
 )
+from atom.models.kimi_k3.model import KDA_ROUTE_MAIN, KDA_ROUTE_PAGED, KDA_ROUTE_SPLIT
 from atom.spec_decode.dspark_window_ring import WindowRingPlanner, dspark_window_ring
 from atom.utils import CpuGpuBuffer, envs
 
@@ -153,26 +154,33 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     def _kda_off_main(self) -> bool:
         """Whether Kimi-K3.1's prefill may leave main's path: the tile conv and
         FlashKDA on the fp32 state pool. Measured on Kimi-K3.1 only (its MLA
-        layers carry a DSA indexer), so Kimi-K3 and GLM-5.3-Flash keep main's
+        layers carry a DSA indexer) and without pipeline parallelism, so
+        Kimi-K3, GLM-5.3-Flash and PP stages (the P/D prefill) keep main's
         path."""
         runner = self.model_runner
         return (
             runner.hf_text_config.model_type == "kimi_linear"
             and runner.has_mla_indexer
+            and runner.config.pipeline_parallel_size == 1
             and self._state_dtypes()[1] == torch.float32
         )
 
+    def _kda_leaves_main(self) -> bool:
+        """Whether this step's prefill may leave main's path, read by both the
+        split planning (`_checkpoint_targets`) and the route (`_kda_route`). A
+        state fork reads one slot and writes another, so it keeps main's."""
+        return self._kda_off_main and not self._has_state_fork
+
     def _kda_route(self, gdn_metadata) -> str:
         """This step's KDA prefill route (`kimi_k3.model._kda_route`), set on
-        its GDN metadata by `finish_prefill`. A state fork reads one
-        slot and writes another, and interior checkpoints the builder could
-        not cut need the heads' final states: both keep main's path."""
-        if not self._kda_off_main or gdn_metadata.has_state_fork:
-            return "main"
+        its GDN metadata by `finish_prefill`. Interior checkpoints the builder
+        could not cut need the heads' final states, so they keep main's path."""
+        if not self._kda_leaves_main():
+            return KDA_ROUTE_MAIN
         ckpt = gdn_metadata.ssm_checkpoints or {}
-        if "kda_tokens" in ckpt:
-            return "split" if "kda_split" in ckpt else "main"
-        return "paged"
+        if "kda_split" in ckpt:
+            return KDA_ROUTE_SPLIT
+        return KDA_ROUTE_MAIN if "kda_tokens" in ckpt else KDA_ROUTE_PAGED
 
     def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
         super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
@@ -589,11 +597,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
         split = None
-        if (
-            head_ranges
-            and self._kda_off_main
-            and not any(int(src) >= 0 for src in batch.state_fork_srcs)
-        ):
+        if head_ranges and self._kda_leaves_main():
             from atom.model_ops.kimi_k3.kda_ckpt_split import plan_checkpoint_split
 
             split = plan_checkpoint_split(found, batch)
@@ -614,7 +618,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             result["kda_split"] = split.bind(
                 {name: result.pop(name) for name in split.values}
             )
-        if head_ranges:
+        if head_ranges and split is None:
+            # The head re-run's token list, read on main's route only.
             result["kda_tokens"] = torch.cat(
                 [torch.arange(sum(batch.num_scheduled_tokens), device=self.device)]
                 + [

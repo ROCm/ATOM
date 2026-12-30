@@ -24,6 +24,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import NonCallableMock
 
+# Before torch: rocprofiler-sdk exports this path when HIP initializes, and an
+# xdist worker inherits it. rocprofiler-register takes it as a request to load the
+# SDK at once, while torch is still being imported and its profiler tool cannot be
+# found yet; torch.profiler then records no HIP event in that process. Remove once
+# the image has ROCm/rocm-systems#17494.
+os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+os.environ.pop("HSA_TOOLS_ROCPROFILER_V1_TOOLS", None)
+
 import pytest
 import torch
 import unit_test_shard
@@ -523,8 +531,9 @@ def projection(monkeypatch):
     layer.layer_num = 0
     layer.kv_format = None
     layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
-    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
+    layer._absorb_q_pack_enabled = False
     layer.use_seg_mla = layer._fused_q_head_pad = False
+    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     layer.dcp_world_size, layer.padded_num_heads = 1, 4
     layer.is_sparse_mla = False
     layer._k_scale, layer._q_scale = torch.tensor(0.5), torch.tensor(2.0)

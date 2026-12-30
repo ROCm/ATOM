@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""aiter's tile conv, which Kimi-K3's KDA prefill calls off main's route,
+# Copyright (c) 2026 ATOM Project Contributors
+"""aiter's tile conv, which Kimi-K3.1's KDA prefill calls off main's route,
 against `causal_conv1d_fn`'s row kernel at Kimi-K3.1's KDA layout: x a transposed column slice wider than the
 tokens it covers, a transposed conv pool wider than the window, a fresh and a
 resumed row, and a padded one."""

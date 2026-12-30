@@ -28,9 +28,11 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
 | `rebalance_balancedness_agg` | `"min"` | How per-layer balancedness is aggregated for that gate (`min` / `mean`). |
-| `rebalance_layers_per_chunk` | `64` | MoE layers migrated per chunk. |
-| `p2p_batch_chunk_size` | `32` | P2P batch size while migrating expert weights. |
+| `rebalance_layers_per_chunk` | `64` | MoE layers migrated per chunk (ignored when `use_async` is `true`, which commits 1 layer per step). |
+| `p2p_batch_chunk_size` | `32` | P2P batch size while migrating expert weights (`communicator="rccl"` only). |
 | `include_draft_layers` | `false` | Also place the drafter's EP MoE layers (DSpark / MTP draft models only): a second placement with its own load window and count, at the target's rebalance points, by the same gate. A draft placement is a permutation of the draft's experts over the slots it was loaded into (`naive` packing, whatever `placement_policy` says): no redundant slots and no routed shared expert in a draft layer (refused at startup, as are no drafter, a drafter without EP MoE layers, and draft layer ids shared with the target's EPLB layers). Turns DeepSeek-V4.1 mono decode off. |
+| `communicator` | `"rccl"` | Weight-migration transport. `rccl`: `batch_isend_irecv` on a dedicated RCCL group of the EP ranks, synchronous only. The others need MoRI installed and allocate their buffers before KV cache sizing, per placement: `mori_cco` one layer (two with `use_async`) plus a 2 MiB granule, `mori_io_fabric` / `mori_io_rdma` two layers (three with `use_async`). `mori_cco` copies rows straight into the peers' CCO windows and needs every EP rank in one LSA domain (one node, or one scale-up fabric); `mori_io_fabric` needs fabric-capable GPUs (refused on MI355X); `mori_io_rdma` needs RDMA NICs and keeps one CPU core per rank busy polling its completion queue for the server's lifetime. `symm_mem` takes the first of `mori_cco` -> `mori_io_fabric` -> `mori_io_rdma` every EP rank can build, agreed in lockstep; multi-node EP without one fabric domain lands on `mori_io_rdma`. A failure inside a MoRI collective (`mori_cco` init, window registration, DevComm) fails startup instead of falling back. |
+| `use_async` | `false` | Run weight transfers on a background thread/stream with 2-slot ping-pong pipelining and commit in-place on the main thread (1 layer/step). Requires a non-`rccl` communicator. |
 
 Startup refuses a layer EPLB would place, the target's or the draft's, whose
 MoE method does not place experts (only the MXFP4 method maps routes to the
@@ -43,6 +45,15 @@ keeps the placement from then on (see
 `include_draft_layers`, the draft layers keep their own count against the same
 limit, and rebalancing stops only once both the target and the draft have
 reached it.
+
+Once a placement rebalances no more (that limit, or `swap` finding nothing to
+gain), no plan reads its load again, so its routes stop recording it: its
+window's fixed-address device flag, which the route kernels read before they
+record (captured CUDA graphs follow it), is switched off, and the per-pass
+clear and the window commit stop with it. The target and the draft each have
+their own flag, so a draft still placing keeps recording after the target is
+done. Starting the statistics again (a placement reset or restore) switches
+them back on.
 
 ## When it measures and rebalances
 

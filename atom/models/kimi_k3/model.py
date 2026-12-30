@@ -33,6 +33,7 @@ from torch import nn
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.pcp_utils import pcp_is_enabled
 from atom.distributed.tp_rows import TpRowShard
+from atom.model_ops import dsa_row_parallel
 from atom.model_ops.attention_mla import (
     MLAModules,
     qrep_tp_override,
@@ -108,13 +109,19 @@ _MOE_ROW_SHARD_MIN_TOKENS = 4096
 _MOE_ROW_SHARD_TP_SIZE = 8
 
 
+# The KDA prefill routes (`_kda_route`): row conv, gathered state and head
+# re-run; tile conv and FlashKDA on the state pool; paged, cut at the interior
+# checkpoints (`kda_ckpt_split`).
+KDA_ROUTE_MAIN = "main"
+KDA_ROUTE_PAGED = "paged"
+KDA_ROUTE_SPLIT = "split"
+
+
 def _kda_route(kda_metadata) -> str:
-    """This step's KDA prefill route: "main" (row conv, gathered state, head
-    re-run), "paged" (tile conv, FlashKDA on the state pool) or "split" (paged,
-    cut at the interior checkpoints). Kimi's own builder sets it once a step
-    (`_KimiMLAGDNCommon.finish_prefill`); any other builder's metadata (the
-    plugins') carries none and keeps main's."""
-    return getattr(kda_metadata, "kda_route", "main")
+    """This step's KDA prefill route, one of the `KDA_ROUTE_*` above. Kimi's
+    own builder sets it once a step (`_KimiMLAGDNCommon.finish_prefill`); any
+    other builder's metadata (the plugins') carries none and keeps main's."""
+    return getattr(kda_metadata, "kda_route", KDA_ROUTE_MAIN)
 
 
 @lru_cache(maxsize=32)
@@ -316,13 +323,18 @@ class KimiRMSNormGated(nn.Module):
         quant_type: QuantType | None = None,
         quant_dtype: torch.dtype | None = None,
         weight_dtype: torch.dtype | None = None,
+        e8m0_scale: bool = False,
     ):
         super().__init__()
         self.weight = atom_parameter(torch.ones(hidden_size, dtype=weight_dtype))
         self.variance_epsilon = eps
-        # When ``quant_type`` names a fusable per-token scheme, the per-head
-        # sigmoid-gated norm also emits (quantized, scale) so the consuming
-        # o_proj skips its standalone quant; otherwise it returns a bf16 tensor.
+        self.e8m0_scale = e8m0_scale
+        # the E8M0 scale's layout: column-major for a preshuffled o_proj
+        self.transpose_scale = e8m0_scale and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        # When ``quant_type`` names a fusable scheme (per-token FP8, or per-1x128
+        # FP8 with ``e8m0_scale``), the per-head sigmoid-gated norm also emits
+        # (quantized, scale) so the consuming o_proj skips its standalone quant;
+        # otherwise it returns a bf16 tensor.
         self.quant_type = quant_type
         self.quant_dtype = quant_dtype
 
@@ -337,6 +349,8 @@ class KimiRMSNormGated(nn.Module):
             quant_type=self.quant_type,
             quant_dtype=self.quant_dtype,
             is_prefill=is_prefill,
+            e8m0_scale=self.e8m0_scale,
+            transpose_scale=self.transpose_scale,
         )
 
 
@@ -1176,14 +1190,10 @@ class KimiFullAttention(nn.Module):
         )
         if self.indexer is not None:
             self.indexer.quantized_q = self.fuse_qknorm_quant
-        if (
-            envs.ATOM_DSA_ROW_PARALLEL_PREFILL
-            and self.indexer is not None
-            and not self.fuse_qknorm_quant
-        ):
+        if self.indexer is not None and not self.fuse_qknorm_quant:
             # A long sparse prefill may run row-parallel (dsa_row_parallel):
             # q reaches the attention unscaled, so a rank projects its own rows.
-            self.attn.impl.dsa_row_parallel = True
+            dsa_row_parallel.opt_in(self.attn.impl)
         # input_layernorm fuses its activation quant only when BOTH consumers of
         # the normed hidden state -- fused_qkv_a_proj and g_proj -- run with the
         # same fusable RMSNorm quant scheme (else a mismatched consumer mis-GEMMs).
@@ -1209,11 +1219,12 @@ class KimiFullAttention(nn.Module):
         )
         # The front -- fused_qkv_a, the q_a/kv_a norms, the indexer's wq_b --
         # in `kimi_k3_dsa_front`, which a row-parallel step runs on the rank's
-        # rows (ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT). PCP's indexer op
-        # projects q itself.
+        # rows (ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT): a layer that opted in
+        # above. PCP's indexer op projects q itself.
         self.dsa_front_name = None
         if (
-            getattr(self.attn.impl, "dsa_row_parallel", False)
+            self.indexer is not None
+            and not self.fuse_qknorm_quant
             and envs.ATOM_DSA_ROW_PARALLEL_PREFILL_FRONT
             and not self.fuse_input_norm_quant
             and not pcp_is_enabled()
@@ -1280,13 +1291,15 @@ class KimiFullAttention(nn.Module):
         q_end = self.q_lora_rank
         kv_end = q_end + self.kv_lora_rank
         wq_b = _takes_projected_q(vars(self.indexer).get("forward"))
-        plan = getattr(get_forward_context().attn_metadata, "dsa_row_parallel", None)
-        if plan is None or not plan.front:
+        plan = getattr(
+            get_forward_context().attn_metadata, "dcp_sparse_prefill_kv", None
+        )
+        if not (isinstance(plan, dsa_row_parallel.DsaRowParallel) and plan.front):
             projected = self.fused_qkv_a_proj(hidden_states)
             q, kv = self._qk_norms(projected[:, :q_end], projected[:, q_end:kv_end])
             return projected, q, kv, self.indexer.wq_b(q) if wq_b else None
 
-        own = slice(plan.first, plan.end)
+        own = slice(plan.split.first, plan.split.end)
         rows = hidden_states.shape[0]
         projected = hidden_states.new_empty(rows, sum(self.projection_split_sizes))
         _linear_into(self.fused_qkv_a_proj, hidden_states[own], projected[own])
@@ -1618,16 +1631,14 @@ class KimiKDAAttention(nn.Module):
         self.layer_num = _extract_layer_idx(prefix)
         self.activation = "silu"
         self.base_linear_attention = True
-        # aiter's public prefill ops, bound once: the KDA recurrence and the
-        # token x channel tile conv a step off main's path runs
-        # (`_kda_route`).
+        # aiter's KDA recurrence and token x channel tile conv, bound once.
         from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
             causal_conv1d_split_qkv_triton_tile_fn,
         )
         from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
 
-        self._tile_conv = causal_conv1d_split_qkv_triton_tile_fn
         self._chunk_kimi_delta_attn = chunk_kimi_delta_attn
+        self._tile_conv = causal_conv1d_split_qkv_triton_tile_fn
 
         # Register under a stable name so the kda_attention_with_output custom op
         # can recover this module from the forward context. The op is the
@@ -1695,8 +1706,8 @@ class KimiKDAAttention(nn.Module):
             torch.empty(self.local_proj_size, dtype=control_dtype)
         )
         # Lower bound of the KDA forget gate (Kimi uses -5.0). Consumed by the
-        # fla prefill path (_chunk_kda), the checkpoint split's fp32 tail
-        # recurrence and the fused decode kernel.
+        # fla prefill path (_run_kda, _chunk_kda), the checkpoint split's fp32
+        # tail recurrence and the fused decode kernel.
         self._kda_gate_lower_bound = (
             getattr(config, "linear_attn_config", {}) or {}
         ).get("gate_lower_bound", None)
@@ -1718,15 +1729,20 @@ class KimiKDAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.f_b_proj",
         )
-        # rmsnorm_gated fuses only per-token FP8; otherwise o_proj quantizes itself.
+        # rmsnorm_gated fuses per-token FP8, and E8M0 per-1x128 FP8 when a head is
+        # one 128-wide group; otherwise o_proj quantizes itself.
         o_type, o_dtype = effective_layer_quant(quant_config, f"{prefix}.o_proj")
-        o_norm_fuses_quant = o_type == QuantType.per_Token and o_dtype == dtypes.fp8
+        o_e8m0 = _is_e8m0_blockscale(quant_config, o_type) and self.head_dim == 128
+        o_norm_fuses_quant = o_dtype == dtypes.fp8 and (
+            o_type == QuantType.per_Token or o_e8m0
+        )
         self.o_norm = KimiRMSNormGated(
             self.head_dim,
             eps=config.rms_norm_eps,
             quant_type=o_type if o_norm_fuses_quant else None,
             quant_dtype=o_dtype if o_norm_fuses_quant else None,
             weight_dtype=control_dtype,
+            e8m0_scale=o_e8m0,
         )
         self.o_proj = RowParallelLinear(
             self.proj_size,
@@ -1920,13 +1936,30 @@ class KimiKDAAttention(nn.Module):
             g,
             beta,
             initial_state=initial_state,
-            output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            output_final_state=output_final_state,
         )
 
-    def _chunk_kda(self, q, k, v, g, beta, **call):
-        """``chunk_kimi_delta_attn`` with this layer's fixed arguments;
-        ``call`` carries the per-call ones (states, ``cu_seqlens``, ``out``)."""
+    def _chunk_kda(
+        self,
+        q,
+        k,
+        v,
+        g,
+        beta,
+        *,
+        cu_seqlens,
+        initial_state=None,
+        out=None,
+        state_cache=None,
+        state_indices=None,
+        has_initial_state=None,
+        output_final_state=False,
+        cu_seqlens_cpu=None,
+    ):
+        """Every route calls FlashKDA through here (a split step once a block
+        the token recurrence does not take). Off main's route (paged and
+        split) the kernels read and write the pool's slots (ROCm/aiter#9375)."""
         return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
@@ -1941,16 +1974,23 @@ class KimiKDAAttention(nn.Module):
             beta=beta.float(),
             A_log=self.A_log,
             dt_bias=self.dt_bias,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
             safe_gate=self._kda_gate_lower_bound is not None,
             lower_bound=self._kda_gate_lower_bound,
+            cu_seqlens=cu_seqlens,
             # V-first state, matching the layout mamba_v_cache holds and the
             # fused decode kernel writes. Without it the state comes back
             # K-first and decode reads it transposed.
             state_v_first=True,
-            **call,
+            out=out,
+            state_cache=state_cache,
+            state_indices=state_indices,
+            has_initial_state=has_initial_state,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
     def _run_kda_paged(self, q, k, v, g, beta, kda_metadata, ssm_state):
@@ -1971,12 +2011,14 @@ class KimiKDAAttention(nn.Module):
         )
         return out
 
-    def _conv(self, mixed_qkv, kda_metadata, conv_state, state_indices_in):
+    def _conv(
+        self, mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main=False
+    ):
         """A prefill's causal conv, split into q, k, v: aiter's token x channel
-        tile conv on a step the builder routed off main's path (no state fork),
-        else the row kernel."""
+        tile conv on a step the builder routed off main's path (``off_main``,
+        no state fork), else the row kernel."""
         md = kda_metadata
-        if _kda_route(md) != "main":
+        if off_main:
             return self._tile_conv(
                 mixed_qkv.transpose(0, 1),
                 self.conv_weight,
@@ -1988,7 +2030,9 @@ class KimiKDAAttention(nn.Module):
                 cache_indices=md.non_spec_state_indices_tensor,
                 has_initial_state=md.has_initial_state,
                 activation=self.activation,
-                # aiter memoizes its chunk schedule here, once a step
+                # For Kimi's width-4 channel-contiguous conv on gfx950 aiter runs
+                # its sliding-window kernel, which ignores this; passing it only
+                # bypasses aiter's provider routing.
                 metadata=md,
             )
         return causal_conv1d_fn(
@@ -2032,12 +2076,19 @@ class KimiKDAAttention(nn.Module):
         mixed_qkv,
         conv_state,
         ssm_state,
+        route,
     ) -> torch.Tensor:
-        """An eager prefill's recurrence, each request's final state and the
-        step's checkpoints; returns ``[1, T, heads, head_dim]``. ``initial`` is
-        None off main's path (``kda_route`` paged or split), else the gathered
-        initial states."""
-        if _kda_route(kda_metadata) == "split":
+        """A prefill's recurrence, each request's final state and the step's
+        checkpoints; returns ``(1, num_rows, num_heads, head_dim)``, at most
+        ``q``'s rows with the step's first. On the checkpoint-head path
+        (`_prefill_kda`) the rows past the step's may be fewer than ``q``'s or
+        the heads' re-run rows; a padded replay's caller appends rows up to
+        ``q``'s.
+        ``route`` is the step's `_kda_route`, read once a layer by the caller:
+        split and paged run on the pool in place (``initial`` None), main on
+        the gathered initial states."""
+        ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
+        if route == KDA_ROUTE_SPLIT:
             return run_checkpoint_split(
                 self,
                 q,
@@ -2049,29 +2100,30 @@ class KimiKDAAttention(nn.Module):
                 mixed_qkv,
                 conv_state,
                 ssm_state,
-                kda_metadata.ssm_checkpoints["kda_split"],
+                ckpt["kda_split"],
             )
         state_indices = kda_metadata.non_spec_state_indices_tensor
         query_start_loc = kda_metadata.non_spec_query_start_loc
-        ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
-        if initial is None:
+        if route == KDA_ROUTE_PAGED:
             # The kernels wrote the final states into the pool.
             kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
             head_states = ssm_state
-        elif ckpt is not None and "kda_tokens" in ckpt:
-            kda_out, last_state, head_states = self._prefill_kda(
-                q, k, v, gate, beta, initial, ckpt
-            )
-        else:
-            kda_out, last_state = self._run_kda(
-                q, k, v, gate, beta, initial, query_start_loc, True
-            )
-            head_states = last_state
-        if initial is not None:
+        elif route == KDA_ROUTE_MAIN:
+            if ckpt is not None and "kda_tokens" in ckpt:
+                kda_out, last_state, head_states = self._prefill_kda(
+                    q, k, v, gate, beta, initial, ckpt
+                )
+            else:
+                kda_out, last_state = self._run_kda(
+                    q, k, v, gate, beta, initial, query_start_loc, True
+                )
+                head_states = last_state
             # last_state already has ssm_state's dtype (fla preserves the
             # initial_state dtype; the gathered initial is allocated as such),
             # so no .to() cast is needed.
             ssm_state[state_indices] = last_state
+        else:
+            raise ValueError(f"unknown KDA prefill route {route!r}")
         if ckpt is not None:
             write_state_checkpoints(
                 head_states,
@@ -2144,13 +2196,15 @@ class KimiKDAAttention(nn.Module):
         hd = self.head_dim
         fused_in = self.in_proj(hidden_states, x_scale=hidden_states_scale)
         # No .contiguous() needed: mixed_qkv is a column slice (feature stride 1,
-        # row stride N_fused). Both causal-conv consumers read the token stride
-        # from the tensor itself — causal_conv1d_fn uses x.stride(1) after
-        # transpose (channel-last: stride(0)==1), and causal_conv1d_update only
-        # requires x.stride(1)==1 (feature-contiguous, which the slice preserves).
+        # row stride N_fused). Every causal-conv consumer reads the token stride
+        # from the tensor itself — causal_conv1d_fn and aiter's tile conv (off
+        # main's route) use x.stride(1) after transpose (channel-last:
+        # stride(0)==1), and causal_conv1d_update only requires x.stride(1)==1
+        # (feature-contiguous, which the slice preserves).
         mixed_qkv = fused_in[..., : 3 * lp]
         out_gate = fused_in[..., 3 * lp : 4 * lp]
-        # beta is widened to fp32 inside _chunk_kda (see the note there): the KDA
+        # beta is widened to fp32 where the recurrence is called (_chunk_kda,
+        # and run_checkpoint_split's token recurrence): the KDA
         # delta-rule write strength must stay fp32 for accuracy.
         beta = fused_in[..., 4 * lp : 4 * lp + nlh].unsqueeze(0)
         # f_a feeds a second GEMM (f_b_proj) and is a column slice of the fused
@@ -2229,7 +2283,11 @@ class KimiKDAAttention(nn.Module):
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
         if kda_metadata.num_prefills > 0:
-            q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
+            route = _kda_route(kda_metadata)  # read once a layer
+            off_main = route != KDA_ROUTE_MAIN
+            q, k, v = self._conv(
+                mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
+            )
             q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
             k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
             v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -2241,7 +2299,7 @@ class KimiKDAAttention(nn.Module):
             # None off main's path: the kernels read the pool in place.
             initial = (
                 None
-                if _kda_route(kda_metadata) != "main"
+                if off_main
                 else gather_kda_initial_state(
                     ssm_state, state_indices_in, kda_metadata.has_initial_state
                 )
@@ -2257,6 +2315,7 @@ class KimiKDAAttention(nn.Module):
                 mixed_qkv,
                 conv_state,
                 ssm_state,
+                route,
             )
             # o_norm only reads this tensor, so keep the contiguous KDA output
             # instead of materializing an identical copy into `out`.
@@ -2478,7 +2537,7 @@ class KimiKDAAttention(nn.Module):
             rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
             is_prefill=kda_metadata.num_prefills > 0,
         )
-        # A fused per-token quant makes o_norm return (quantized, scale); feed it
+        # A fused quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
             o_fp8, o_scale = normed
@@ -2488,7 +2547,9 @@ class KimiKDAAttention(nn.Module):
     # ---- The prefill split's steps (`_forward_prefill_split`): those of
     # `_forward_impl`'s prefill, apart so a token-graph recording can break
     # around the recurrence. `_forward_impl` keeps them inline: the plugins call
-    # it directly, outside the op, and would pay for every call.
+    # it directly, outside the op, and would pay for every call. It reads the
+    # step's route once a layer (`_kda_route`) and hands it to the two route
+    # dispatches, `_conv` and `_settle_prefill`, one call each a layer.
 
     def _state(self, fwd_ctx):
         """This layer's conv and SSM state, the conv state channel-major as the
@@ -2569,7 +2630,11 @@ class KimiKDAAttention(nn.Module):
         state_indices_in = kda_metadata.non_spec_state_indices_in_tensor
         if state_indices_in is None:
             state_indices_in = kda_metadata.non_spec_state_indices_tensor
-        q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
+        route = _kda_route(kda_metadata)
+        off_main = route != KDA_ROUTE_MAIN
+        q, k, v = self._conv(
+            mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
+        )
         q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
         k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
         v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -2581,7 +2646,7 @@ class KimiKDAAttention(nn.Module):
         # None off main's path: the kernels read the pool in place.
         initial = (
             None
-            if _kda_route(kda_metadata) != "main"
+            if off_main
             else gather_kda_initial_state(
                 ssm_state, state_indices_in, kda_metadata.has_initial_state
             )
@@ -2597,12 +2662,15 @@ class KimiKDAAttention(nn.Module):
             mixed_qkv,
             conv_state,
             ssm_state,
+            route,
         ).squeeze(0)
-        pad = mixed_qkv.shape[0] - kda_out.shape[0]
-        if pad > 0:
-            # The checkpoint-head path (`_prefill_kda`) returns the step's rows
-            # alone; a replayed bucket's pad rows are don't-care.
-            kda_out = torch.cat((kda_out, kda_out.new_empty(pad, *kda_out.shape[1:])))
+        short = mixed_qkv.shape[0] - kda_out.shape[0]
+        if short > 0:
+            # The checkpoint-head path (`_prefill_kda`) may return fewer rows.
+            # The rows appended here are don't-care, like the kernels' own pad
+            # rows: every reader works row by row and the step keeps its real
+            # rows only.
+            kda_out = torch.cat((kda_out, kda_out.new_empty(short, *kda_out.shape[1:])))
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (
@@ -2620,7 +2688,7 @@ class KimiKDAAttention(nn.Module):
             rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
             is_prefill=True,
         )
-        # A fused per-token quant makes o_norm return (quantized, scale); feed it
+        # A fused quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
             o_fp8, o_scale = normed

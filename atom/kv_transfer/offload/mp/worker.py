@@ -18,7 +18,6 @@ waits on its rounds.
 from __future__ import annotations
 
 import logging
-import sys
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -42,6 +41,7 @@ from atom.kv_transfer.offload.chunked_scheduler import (
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.kv_transfer.offload.mp import deployment
+from atom.kv_transfer.offload.mp.chunk_hashes import HashedPrompt
 from atom.kv_transfer.offload.mp.deployment import (
     _logical_block_size,
     _make_worker_adapter,
@@ -58,7 +58,7 @@ from atom.kv_transfer.offload.mp.native_state_layout import (
     stores_state_images,
 )
 from atom.kv_transfer.offload.mp.page_views import _build_cache_views
-from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens, key_tokens
+from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens
 from atom.kv_transfer.offload.mp.transfer import (
     _chunk_ranges,
     _enforce_transfer_deadline,
@@ -72,9 +72,9 @@ from atom.kv_transfer.offload.mp.transfer import (
     _UnprovableSubmission,
 )
 from atom.kv_transfer.offload.mp.transfer_thread import (
-    _SOLE_OWNER_REFCOUNT,
     _ProducerFences,
     _TransferThread,
+    take_unshared,
 )
 from atom.utils import envs
 
@@ -93,9 +93,10 @@ _LAST_LOOK_WAIT_S = 0.001
 # once this many are held.
 _RETURNED_FUTURES_CAP = 8192
 _RETURNED_FUTURES_BATCH = 64
-# ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: held objects dropped per step boundary while
-# the stream is idle. Each destroy costs ~2.3 ms of host time, so below the held
-# cap a request arriving at an idle engine waits for at most this many.
+# OFFLOAD_MP_DEFER_EVENT_DESTROY: held objects dropped per step boundary while
+# the stream is idle. Each destroy waits for the process's GPU work (not timed
+# on this code), so below the held cap a request arriving at an idle engine
+# waits for at most this many.
 _HELD_IDLE_BATCH = 8
 
 
@@ -119,7 +120,7 @@ class LMCacheMPConnector(KVConnectorBase):
     # load then names and no save may. Here the image stays in the PAGE units a
     # load fills, and the backend restores it from there.
     restores_into_slot = False
-    # ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: finished transfers' futures and replaced
+    # OFFLOAD_MP_DEFER_EVENT_DESTROY: finished transfers' futures and replaced
     # fences, i.e. the interprocess events they hold, kept until `_drop_held`;
     # None when off.
     _held: deque[Any] | None = None
@@ -180,7 +181,7 @@ class LMCacheMPConnector(KVConnectorBase):
         # `get_finished`, which swaps it out.
         self._queued_requests: dict[str, int] = {}
         self._polled = KVConnectorOutput()
-        if envs.ATOM_OFFLOAD_ASYNC_PREFILL_SAVE:
+        if envs.OFFLOAD_MP_DEFER_EVENT_DESTROY:
             self._held = deque()
 
     def register_kv_caches(
@@ -239,11 +240,15 @@ class LMCacheMPConnector(KVConnectorBase):
             )
 
         adapter = _make_worker_adapter(self._config, rank)
+        replication_kwargs = deployment.engine_group_replication_kwargs(
+            self._config, requested_replication
+        )
         groups = [
             EngineGroupInfo(
                 engine_group_id=0,
                 layer_indices=layer_indices,
                 tokens_per_block=self.block_size,
+                **replication_kwargs,
             )
             for layer_indices in views.layer_groups
         ]
@@ -333,12 +338,15 @@ class LMCacheMPConnector(KVConnectorBase):
                 num_blocks=num_blocks,
                 images=images,
             )
+            replication_kwargs = deployment.engine_group_replication_kwargs(
+                self._config, requested_replication
+            )
             adapter.register_kv_caches(
                 {
                     f"native_state.{i}": tensor
                     for i, tensor in enumerate(layout.tensors)
                 },
-                engine_group_infos=layout.engine_group_infos(),
+                engine_group_infos=layout.engine_group_infos(**replication_kwargs),
             )
         except Exception:
             adapter.shutdown()
@@ -639,6 +647,14 @@ class LMCacheMPConnector(KVConnectorBase):
             raise ValueError("checkpoint PAGE units must not overlap KV PAGE blocks")
         return self._native_layout.transfer_block_ids(pages, unit_ids, count)
 
+    def _spec_prompt_fields(self, req: MPReqMeta, end: int) -> dict[str, Any]:
+        if isinstance(req.token_ids, HashedPrompt):
+            return {
+                "token_ids": [],
+                "chunk_hashes": req.token_ids.prefix(end, int(self.chunk_size)),
+            }
+        return {"token_ids": req.token_ids.toarray()}
+
     def _submit_load(self, req: MPReqMeta, event: Any) -> None:
         assert req.load_spec is not None
         completion = req.load_operation or req.req_id
@@ -667,7 +683,7 @@ class LMCacheMPConnector(KVConnectorBase):
                     f"({self.chunk_size})"
                 )
             op = transfer_spec(
-                token_ids=key_tokens(req.token_ids),
+                **self._spec_prompt_fields(req, end),
                 block_ids=self._transfer_block_ids(req, start, end, loading=True),
                 start=start,
                 end=end,
@@ -753,7 +769,7 @@ class LMCacheMPConnector(KVConnectorBase):
             return
         try:
             op = transfer_spec(
-                token_ids=key_tokens(req.token_ids),
+                **self._spec_prompt_fields(req, end),
                 block_ids=self._transfer_block_ids(req, start, end, loading=False),
                 start=start,
                 end=end,
@@ -820,7 +836,7 @@ class LMCacheMPConnector(KVConnectorBase):
 
     def _hold(self, future: Any) -> None:
         """Keep a finished transfer's future, and the interprocess events it
-        holds, for `_drop_held` (ATOM_OFFLOAD_ASYNC_PREFILL_SAVE); otherwise
+        holds, for `_drop_held` (OFFLOAD_MP_DEFER_EVENT_DESTROY); otherwise
         let it go now."""
         if self._held is not None and future is not None:
             self._held.append(future)
@@ -849,14 +865,8 @@ class LMCacheMPConnector(KVConnectorBase):
             budget = over
         else:
             return
-        for _ in range(len(held)):
-            item = held.popleft()
-            if sys.getrefcount(item) > _SOLE_OWNER_REFCOUNT:
-                held.append(item)
-                continue
-            budget -= 1
-            if budget == 0:
-                break
+        # The taken list is the last holder; it goes when this returns.
+        take_unshared(held, budget)
 
     def _poll_entries(
         self,
@@ -921,7 +931,7 @@ class LMCacheMPConnector(KVConnectorBase):
 
         ``retire`` takes each finished future: a polling transfer thread hands
         them back, the forward thread holds them (`_hold`, with
-        ATOM_OFFLOAD_ASYNC_PREFILL_SAVE) or, without it, drops them.
+        OFFLOAD_MP_DEFER_EVENT_DESTROY) or, without it, drops them.
         """
         for operation_id, pending, result in terminal_saves:
             self._pending_saves.pop(operation_id, None)

@@ -29,6 +29,7 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 from collections.abc import Iterator, Mapping
@@ -44,12 +45,19 @@ logger = logging.getLogger("atom")
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 # prometheus_client's multiprocess storage, read when it is imported.
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
-# How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
-# the GPU (``gpu_worker_env``).
-_HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
 _SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+# What rocprofiler-register exports through C setenv as HIP initializes in a
+# process (ROCm 10.3, rocprofiler-sdk); a GPU worker starts without them
+# (``gpu_worker_env``).
+_ROCPROFILER_INHERITED_ENVS = (
+    "ROCPROFILER_REGISTER_LIBRARY",
+    "HSA_TOOLS_ROCPROFILER_V1_TOOLS",
+)
+# ROCr reads these together as the worker opens the GPU.
+_USERPTR_FOR_PAGED_MEM_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+_SVM_FOR_PAGED_MEM_ENV = "HSA_SVM_FOR_PAGED_MEM"
 # The size, in MiB, from which HIP copies between pageable host memory and a
 # GPU (either direction) by registering the caller's own pages rather than
 # through its staging buffer, read once, as a process opens the GPU
@@ -58,43 +66,67 @@ _PINNED_MIN_XFER_ENV = "GPU_PINNED_MIN_XFER_SIZE"
 # 4 TiB: larger than any single copy. vLLM's ROCm platform sets the same value
 # (vllm-project/vllm#56343).
 _PINNED_MIN_XFER_NEVER = str(4 * 1024 * 1024)
-# The caching allocator's settings, under every name torch reads them by.
+# The caching allocator's settings, under every name torch reads them by, in
+# the order it tries them: it parses only the first one set, even an empty
+# one, on ROCm too (c10 `AcceleratorAllocatorConfig`, torch 2.10 and later;
+# 2.9 tried PYTORCH_ALLOC_CONF first).
 ALLOC_CONF_ENVS = (
-    "PYTORCH_ALLOC_CONF",
-    "PYTORCH_HIP_ALLOC_CONF",
     "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+    "PYTORCH_ALLOC_CONF",
 )
 
 
 def expandable_segments() -> bool:
     """Whether the caching allocator maps expandable segments: memory no CUDA
-    IPC handle exports. Spaces around a key or value are tolerated."""
-    for name in ALLOC_CONF_ENVS:
-        for option in os.environ.get(name, "").split(","):
-            key, _, value = option.partition(":")
-            if key.strip() == "expandable_segments" and value.strip().lower() == "true":
-                return True
-    return False
+    IPC handle exports. The option torch takes: the first name set, and in it
+    the last ``expandable_segments`` option. Spaces and the value's case are
+    tolerated, where torch accepts only ``True`` / ``False`` and fails on
+    anything else."""
+    conf = next((os.environ[n] for n in ALLOC_CONF_ENVS if n in os.environ), "")
+    on = False
+    for option in conf.split(","):
+        key, _, value = option.partition(":")
+        if key.strip() == "expandable_segments":
+            on = value.strip().lower() == "true"
+    return on
+
+
+_libc_getenv = ctypes.CDLL(None).getenv
+_libc_getenv.argtypes = [ctypes.c_char_p]
+_libc_getenv.restype = ctypes.c_char_p
+
+
+def _getenv(name: str) -> str | None:
+    """The process's value of ``name``, as a spawned child inherits it: the C
+    environment, which also holds what a library set through C ``setenv``
+    after the interpreter started (``os.environ`` does not see that)."""
+    value = _libc_getenv(os.fsencode(name))
+    return None if value is None else os.fsdecode(value)
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
     for name, value in values.items():
         if value is None:
+            # pop unsets only a name os.environ holds; unsetenv also removes
+            # one set through C setenv after start (_getenv).
             os.environ.pop(name, None)
+            os.unsetenv(name)
         else:
             os.environ[name] = value
 
 
 @contextmanager
 def scoped_env(**values: str | None) -> Iterator[None]:
-    """Inside: each variable named set to its value (None: unset); on exit,
-    raised or not, each as it was before (one unset before is unset again).
+    """Inside: each variable named set to its value (None: unset, from the C
+    environment too); on exit, raised or not, each as it was before (one unset
+    before is unset again), a value set through C ``setenv`` included.
 
     For one thread at a time: the environment is the process's, and a block
     restores what it saw on entry, so overlapping blocks on several threads
     undo each other's values. Threads that need a value share one block
     around all of them."""
-    before = {name: os.environ.get(name) for name in values}
+    before = {name: _getenv(name) for name in values}
     try:
         _apply(values)
         yield
@@ -104,7 +136,7 @@ def scoped_env(**values: str | None) -> Iterator[None]:
 
 def pageable_copy_env() -> dict[str, str]:
     """What a process that copies checkpoint weights to a GPU starts with,
-    for ``scoped_env`` around its spawn (part of ``gpu_worker_env``; alone
+    for ``scoped_env`` around its spawn (``gpu_worker_env``; alone
     around the weight cache daemon's rank processes). Under the vLLM and
     SGLang plugins the host sets the same value itself.
 
@@ -139,35 +171,42 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
+def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str | None]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
-    ``pageable_copy_env`` and the host memory backing below.
-
-    ``HSA_USERPTR_FOR_PAGED_MEM=0`` unless the launcher set it: ROCr's thunk
-    then backs the host memory a GPU maps (``hipHostMalloc``: torch's pinned
-    tensors, HIP's staging buffers, ROCr's kernel arguments) with GTT buffers
-    the driver owns rather than the process's own pages (userptr). The kernel
-    migrates those pages whenever it compacts memory or collapses huge pages,
-    and every migration evicts all of the process's GPU queues until KFD has
-    re-validated the range: decode steps stall for 0.1-0.4 s at a time while
-    compaction runs (seconds where a large table lives there: Engram's,
-    ``atom/model_ops/engram/host_memory.py``). Nothing migrates GTT pages.
-    The thunk allocates them on one GPU, not on the NUMA node of the GPU that
-    reads them, and they count against TTM's limit (half the RAM); a launcher
-    that wants userptr memory sets the variable itself.
+    ``pageable_copy_env``, the two ROCr switches that select driver-owned GTT
+    for pinned allocations, and under DWDP the SDMA engine choice below.
 
     Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
     launcher set it: with the driver's per-pair recommended engine, a GPU
     pulling experts from several peers can put two of the pulls on one SDMA
     engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
-    affected."""
-    env = {
-        _HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0"),
-        **pageable_copy_env(),
-    }
+    affected.
+
+    Without ``ROCPROFILER_REGISTER_LIBRARY`` and
+    ``HSA_TOOLS_ROCPROFILER_V1_TOOLS``: with rocprofiler-sdk (ROCm 10.3), a
+    process that opens the GPU sets both through C ``setenv`` -- the API
+    server does, on ``import aiter`` -- and a worker that inherits them loads
+    the SDK while torch is still being imported, after which
+    ``torch.profiler`` there records no HIP event (traces hold CPU ops only).
+    AITER drops the same two for its tuner's workers
+    (``aiter.utility.mp_tuner.clear_inherited_rocprofiler_env``); ROCm's own
+    fix is ROCm/rocm-systems#17494."""
+    env: dict[str, str | None] = dict(pageable_copy_env())
+    env.update(dict.fromkeys(_ROCPROFILER_INHERITED_ENVS))
+    userptr = os.environ.get(_USERPTR_FOR_PAGED_MEM_ENV)
+    svm = os.environ.get(_SVM_FOR_PAGED_MEM_ENV)
+    # Select GTT by default and when the launcher only disables userptr.
+    # With an explicit SVM setting alone, keep ROCr's userptr default:
+    # injecting userptr=0 can select SVM pointers that KFD rejects for AQL.
+    if svm is None and userptr in (None, "0"):
+        userptr = svm = "0"
+    if userptr is not None:
+        env[_USERPTR_FOR_PAGED_MEM_ENV] = userptr
+    if svm is not None:
+        env[_SVM_FOR_PAGED_MEM_ENV] = svm
     if dwdp:
         env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
     return env

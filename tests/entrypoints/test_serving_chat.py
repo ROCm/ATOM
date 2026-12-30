@@ -8,6 +8,8 @@ import asyncio
 import inspect
 import json
 import pathlib
+import time
+import tracemalloc
 
 import pytest
 
@@ -334,9 +336,10 @@ class TestStreamingRoleChunkContent:
     payload and asserts the first emitted SSE chunk includes content="".
     """
 
-    def test_single_stream_role_chunk_has_empty_content(self):
+    @pytest.mark.parametrize("stream_interval", [0, 20])
+    def test_single_stream_role_chunk_has_empty_content(self, stream_interval):
         async def run():
-            collector = StreamOutputCollector("req-1")
+            collector = StreamOutputCollector("req-1", stream_interval=stream_interval)
             collector.put_nowait({"text": "Hi", "token_ids": [1], "finished": True})
             gen = stream_chat_response(
                 request_id="req-1",
@@ -358,9 +361,10 @@ class TestStreamingRoleChunkContent:
         assert delta["role"] == "assistant"
         assert delta["content"] == ""
 
-    def test_fanout_stream_role_chunks_have_empty_content(self):
+    @pytest.mark.parametrize("stream_interval", [0, 20])
+    def test_fanout_stream_role_chunks_have_empty_content(self, stream_interval):
         async def run():
-            collector = StreamOutputCollector("req-2")
+            collector = StreamOutputCollector("req-2", stream_interval=stream_interval)
             # Empty text + finished=False means each pending chunk triggers
             # *only* the role-announcement yield (no content/finish chunks
             # in between), so the first two yields are guaranteed to be
@@ -863,6 +867,499 @@ class TestBothEndpointsAskOneQuestionAboutAToolName:
         ), f"/v1/messages and /v1/chat/completions disagree about {name!r}"
 
 
+def _obj(required=(), typed=True, **properties):
+    schema = {"type": "object"} if typed else {}
+    schema["properties"] = properties
+    if required:
+        schema["required"] = list(required)
+    return schema
+
+
+def _ref(name):
+    return {"$ref": f"#/$defs/{name}"}
+
+
+def _needs(defs, value):
+    """Parameters whose one argument, ``n``, is required and is ``value``."""
+    return {**_obj(["n"], n=value), "$defs": defs}
+
+
+_STR = {"type": "string"}
+_LOOP = _obj(["next"], next=_ref("Loop"))
+
+
+# Kimi Vendor Verifier `tool_call_json_schema` (`go_validator_cases.jsonl`):
+# the parameters walle refuses (`*_reject`), and recursive ones it accepts.
+_UNENDING = {
+    "recursion_required_self": {
+        **_obj(node=_ref("N")),
+        "$defs": {"N": _obj(["next"], next=_ref("N"))},
+    },
+    "recursion_mutual_required": _needs(
+        {"A": _obj(["b"], b=_ref("B")), "B": _obj(["a"], a=_ref("A"))}, _ref("A")
+    ),
+    "recursion_min_items": _needs(
+        {
+            "L1": _obj(["l2"], l2=_ref("L2")),
+            "L2": {"type": "array", "minItems": 1, "items": _ref("L1")},
+        },
+        _ref("L1"),
+    ),
+    "recursion_hidden_branch": {
+        **_obj(["label", "loop"], label=_STR, loop=_ref("Loop")),
+        "$defs": {"Loop": _LOOP},
+    },
+    "typeless_object_required_cycle": _needs(
+        {"N": _obj(["next"], typed=False, next=_ref("N"))}, _ref("N")
+    ),
+    "typeless_array_min_items_cycle": _needs(
+        {"L": {"items": _ref("L"), "minItems": 1}}, _ref("L")
+    ),
+    "structure_anyof_cycle": _needs(
+        {"Loop": _LOOP, "N": {**_obj(x=_STR), "anyOf": [_ref("Loop")]}}, _ref("N")
+    ),
+    "typeless_structure_anyof_cycle": _needs(
+        {
+            "Loop": _LOOP,
+            "N": {**_obj(typed=False, x=_STR), "anyOf": [_ref("Loop")]},
+        },
+        _ref("N"),
+    ),
+    "array_structure_anyof_cycle": _needs(
+        {
+            "Loop": _LOOP,
+            "N": {
+                "type": "array",
+                "items": _ref("Loop"),
+                "minItems": 1,
+                "anyOf": [{"type": "array"}],
+            },
+        },
+        _ref("N"),
+    ),
+    # Not KVV's: the other ways a value must go through the loop.
+    "items_past_the_prefix": _needs(
+        {
+            "L": {
+                "type": "array",
+                "prefixItems": [_STR],
+                "items": _ref("L"),
+                "minItems": 2,
+            }
+        },
+        _ref("L"),
+    ),
+    "escaped_definition_name": _needs(
+        {"a/b c~": _obj(["n"], n={"$ref": "#/$defs/a~1b%20c~0"})},
+        {"$ref": "#/$defs/a~1b%20c~0"},
+    ),
+    "items_past_a_short_prefix": _needs(
+        {
+            "L": {
+                "type": "array",
+                "prefixItems": [_STR],
+                "items": _ref("L"),
+                "minItems": 1,
+            }
+        },
+        _ref("L"),
+    ),
+    "root_self_ref": _obj(["n"], n={"$ref": "#"}),
+    # A loop the parameters can do without is still refused where walle
+    # walks: an optional property, `items`, an `anyOf` branch.
+    "loop_via_items": {
+        **_obj(xs={"type": "array", "items": _ref("Loop")}),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_finite_any_of_branch": {
+        "anyOf": [_obj(node=_ref("Loop")), {"type": "null"}],
+        "$defs": {"Loop": _LOOP},
+    },
+    # An anyOf none of whose branches ends: walle walks its branches too.
+    "loop_inside_an_any_of_without_a_way_out": {
+        **_obj(x={"anyOf": [_ref("Loop")]}),
+        "$defs": {"Loop": _LOOP},
+    },
+    # Only a nested $id rebases refs; one at the root does not.
+    "root_id": {
+        **_obj(node=_ref("N")),
+        "$id": "https://example.com/t",
+        "$defs": {"N": _obj(["next"], next=_ref("N"))},
+    },
+    # The fragment is percent-decoded first: `%2F` is the pointer's `/`.
+    "percent_encoded_pointer": _needs(
+        {"Loop": _obj(["n"], n={"$ref": "#%2F$defs%2FLoop"})},
+        {"$ref": "#%2F$defs%2FLoop"},
+    ),
+    "recursion_additional_properties_key_order": {
+        **_needs({"Loop": _LOOP}, _ref("Loop")),
+        "additionalProperties": _STR,
+    },
+}
+_ENDING = {
+    "recursion_optional_self": {
+        **_obj(node=_ref("N")),
+        "$defs": {"N": _obj(next=_ref("N"))},
+    },
+    "recursion_required_array_empty": _obj(
+        ["children"], children={"type": "array", "items": {"$ref": "#"}}
+    ),
+    "recursion_mutual_array_empty": _needs(
+        {
+            "L1": _obj(["l2"], l2=_ref("L2")),
+            "L2": {"type": "array", "items": _ref("L1")},
+        },
+        _ref("L1"),
+    ),
+    "typeless_object_optional_cycle": _needs(
+        {"N": _obj(typed=False, next=_ref("N"))}, _ref("N")
+    ),
+    "typeless_array_optional_cycle": _needs({"L": {"items": _ref("L")}}, _ref("L")),
+    "typeless_array_finite_items": _needs(
+        {"L": {"items": {"enum": ["a"]}, "minItems": 1}}, _ref("L")
+    ),
+    "structure_anyof_terminating_branch": _needs(
+        {
+            "Loop": _LOOP,
+            "N": {**_obj(x=_STR), "anyOf": [_ref("Loop"), {"required": ["x"]}]},
+        },
+        _ref("N"),
+    ),
+    "anyof_and_ref_same_terminating": _needs(
+        {"A": _STR, "N": {"anyOf": [_ref("A")], "$ref": "#/$defs/A"}}, _ref("N")
+    ),
+    # Not KVV's: null ends the loop; and `false` takes nothing, but is no loop.
+    "nullable_self": _needs(
+        {"N": {**_obj(["next"], next=_ref("N")), "type": ["object", "null"]}},
+        _ref("N"),
+    ),
+    "prefix_items_optional_self": _needs(
+        {"L": {"type": "array", "prefixItems": [_ref("L")]}}, _ref("L")
+    ),
+    "one_of_null_escape": _needs(
+        {"N": {"oneOf": [_obj(["next"], next=_ref("N")), {"type": "null"}]}}, _ref("N")
+    ),
+    # A literal ends the loop: a typeless schema's `1` is not an object.
+    "enum_ends_a_typeless_loop": _needs(
+        {"N": {"enum": [1], **_obj(["next"], typed=False, next=_ref("N"))}}, _ref("N")
+    ),
+    "const_ends_a_typeless_loop": _needs(
+        {"N": {"const": 1, **_obj(["next"], typed=False, next=_ref("N"))}}, _ref("N")
+    ),
+    # A ref past 4 KiB reads as unresolved (decoding megabytes took seconds).
+    "ref_past_4_kib": _needs(
+        {"L" * 5000: _obj(["n"], n=_ref("L" * 5000))}, _ref("L" * 5000)
+    ),
+    # A typeless schema of both shapes may be either here, one that ends being
+    # enough (walle reads it as an object, so refuses the object loops).
+    "typeless_object_shape_ends_an_array_loop": _needs(
+        {"L": {"properties": {"a": _STR}, "minItems": 1, "items": _ref("L")}},
+        _ref("L"),
+    ),
+    "typeless_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "items": _STR}}, _ref("L")
+    ),
+    "typeless_required_shape_ends_an_array_loop": _needs(
+        {"L": {"required": ["x"], "minItems": 1, "items": _ref("L")}}, _ref("L")
+    ),
+    "typeless_min_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "minItems": 1}}, _ref("L")
+    ),
+    "typeless_max_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "maxItems": 1}}, _ref("L")
+    ),
+    "typeless_prefix_items_shape_ends_an_object_loop": _needs(
+        {"L": {**_obj(["n"], typed=False, n=_ref("L")), "prefixItems": [_STR]}},
+        _ref("L"),
+    ),
+    # walle admits these: its termination reads neither `allOf`, `oneOf` nor
+    # `prefixItems`, and it does not walk them, `additionalProperties`, a
+    # `$ref`'s target or `properties` beside `required: []`.
+    "prefix_items_min_self": _needs(
+        {"L": {"type": "array", "prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
+    ),
+    "one_of_only_the_loop": _needs(
+        {"Loop": _LOOP, "N": {"oneOf": [_ref("Loop")]}}, _ref("N")
+    ),
+    "typeless_prefix_items_cycle": _needs(
+        {"L": {"prefixItems": [_ref("L")], "minItems": 1}}, _ref("L")
+    ),
+    "loop_through_all_of": _needs(
+        {"N": {"allOf": [_obj(["next"], next=_ref("N"))]}}, _ref("N")
+    ),
+    "loop_via_prefix_items": {
+        **_obj(xs={"type": "array", "prefixItems": [_ref("Loop")]}),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_additional_properties": {
+        **_obj(),
+        "additionalProperties": _ref("Loop"),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_all_of": {
+        "allOf": [_obj(node=_ref("Loop"))],
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_finite_one_of_branch": {
+        "oneOf": [_obj(node=_ref("Loop")), {"type": "null"}],
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_via_a_ref_target": {
+        **_obj(node=_ref("Wrap")),
+        "$defs": {"Wrap": _obj(inner=_ref("Loop")), "Loop": _LOOP},
+    },
+    "typeless_additional_properties_shape": _needs(
+        {"L": {"additionalProperties": _STR, "minItems": 1, "items": _ref("L")}},
+        _ref("L"),
+    ),
+    # Here an anyOf branch that ends is enough; walle walks the other too.
+    "a_loop_in_an_any_of_branch_with_a_way_out": _obj(
+        x={"anyOf": [_ref("Loop"), {"type": "null"}]}
+    )
+    | {"$defs": {"Loop": _LOOP}},
+    # A scalar type ends a node before its $ref is read, as in walle.
+    "nullable_ref_to_a_loop": _needs(
+        {"N": {"type": ["object", "null"], "$ref": "#/$defs/Loop"}, "Loop": _LOOP},
+        _ref("N"),
+    ),
+    # walle's walk skips a key named `$defs` or `additionalProperties`, even
+    # as a property name.
+    "loop_behind_a_property_named_additional_properties": {
+        **_obj(additionalProperties=_ref("Loop")),
+        "$defs": {"Loop": _LOOP},
+    },
+    "loop_behind_a_property_named_defs": {
+        **_obj(**{"$defs": _ref("Loop")}),
+        "$defs": {"Loop": _LOOP},
+    },
+    # walle checks a schema where a `$ref` names it, not the parameters
+    # themselves: this required loop is behind a skipped name.
+    "required_loop_behind_a_property_named_defs": {
+        **_obj(["$defs"], **{"$defs": _ref("Loop")}),
+        "$defs": {"Loop": _LOOP},
+    },
+    # An $anchor or another document's ref is not resolved: it reads as ending.
+    "required_anchor_ref": _needs({}, {"$ref": "#node"}),
+    "required_external_ref": _needs({}, {"$ref": "https://example.com/s.json"}),
+    "required_empty_list": {
+        **_obj(node=_ref("Loop")),
+        "required": [],
+        "$defs": {"Loop": _LOOP},
+    },
+    # A nested $id rebases the refs below it, which the check does not read.
+    "nested_id": {
+        **_obj(["n"], n=_ref("Node")),
+        "$defs": {
+            "Node": _obj(["e"], e=_ref("E")),
+            "E": {
+                **_obj(["n"], n=_ref("Node")),
+                "$id": "https://example.com/e",
+                "$defs": {"Node": _STR},
+            },
+        },
+    },
+    "ref_into_a_list": {"allOf": [{}], "properties": {"a": {"$ref": "#/allOf/²"}}},
+    # Through an array index the check does not follow a ref: it reads as ending.
+    "ref_through_an_index": {
+        **_obj(["n"], n={"$ref": "#/$defs/L/anyOf/0"}),
+        "$defs": {"Loop": _LOOP, "L": {"anyOf": [_LOOP]}},
+    },
+    "false_property": {
+        **_obj(["a", "b"], a=_ref("A"), b=False),
+        "$defs": {"A": _STR},
+    },
+}
+
+
+class TestToolParametersWithUnendingRecursion:
+    """KVV's walle rejects are a 400 at admission; nothing walle admits is
+    refused."""
+
+    @staticmethod
+    def _tools(parameters):
+        return [
+            {"type": "function", "function": {"name": "t", "parameters": parameters}}
+        ]
+
+    @pytest.mark.parametrize("name", _UNENDING)
+    def test_unending_recursion_is_refused(self, name):
+        with pytest.raises(ValueError, match=r"^tools\[0\]\.function\.parameters: "):
+            validate_tool_list(self._tools(_UNENDING[name]))
+
+    @pytest.mark.parametrize("name", _ENDING)
+    def test_recursion_that_can_end_is_admitted(self, name):
+        validate_tool_list(self._tools(_ENDING[name]))
+
+    def test_the_refusal_names_where_the_recursion_never_ends(self):
+        with pytest.raises(ValueError, match="'#/properties/node'"):
+            validate_tool_list(self._tools(_UNENDING["recursion_required_self"]))
+
+    def test_every_endpoint_that_takes_tools_refuses_them(self):
+        parameters = _UNENDING["recursion_hidden_branch"]
+        with pytest.raises(ValueError):  # /v1/messages
+            validate_tool_list(
+                anthropic_to_openai_tools([{"name": "t", "input_schema": parameters}])
+            )
+        with pytest.raises(ValueError):  # a Kimi-K3 message's dynamic tools
+            serving_chat.validate_chat_tools(
+                None, [self._tools(parameters)], None, None
+            )
+
+    @staticmethod
+    def _past_the_budget():
+        """The chain ends, one link a round; the loop beside it does not, but
+        deciding so takes past the visit budget."""
+        defs = {f"D{i}": _obj(["n"], n=_ref(f"D{i + 1}")) for i in range(400)}
+        parameters = _obj(["n", "loop"], n=_ref("D0"), loop=_ref("Loop"))
+        parameters["$defs"] = {**defs, "D400": _STR, "Loop": _LOOP}
+        return parameters
+
+    def test_tools_without_a_loop_leave_the_budget_to_the_rest(self):
+        # A tool without a $ref costs nothing; a recursive one that ends walks
+        # each of its schemas once.
+        wide = _obj(**{f"p{i}": {"type": "string"} for i in range(20000)})
+        ending = _ENDING["recursion_optional_self"]
+        schemas = [wide, ending, ending, ending, _UNENDING["recursion_hidden_branch"]]
+        tools = [
+            {"type": "function", "function": {"name": f"t{i}", "parameters": p}}
+            for i, p in enumerate(schemas)
+        ]
+        with pytest.raises(ValueError, match=r"^tools\[4\]"):
+            validate_tool_list(tools)
+
+    def test_a_spent_budget_reads_no_further_schema(self):
+        class Unread(dict):
+            def get(self, *args):
+                raise AssertionError("read after the request's budget was spent")
+
+            __getitem__ = __contains__ = get
+
+        tools = self._tools(self._past_the_budget())
+        unread = Unread({"$ref": "#"})
+        tools.append(
+            {"type": "function", "function": {"name": "u", "parameters": unread}}
+        )
+        validate_tool_list(tools)
+
+    def test_too_large_to_decide_is_admitted_at_a_bounded_cost(self):
+        validate_tool_list(self._tools(self._past_the_budget()))
+
+    def test_a_request_s_tools_share_one_budget(self):
+        tools = self._tools(self._past_the_budget())
+        tools += [
+            {"type": "function", "function": {"name": "u", "parameters": params}}
+            for params in [_UNENDING["recursion_hidden_branch"]]
+        ]
+        validate_tool_list(tools)  # the first spent it: the second is admitted
+        with pytest.raises(ValueError):  # alone, it is refused
+            validate_tool_list(tools[1:])
+        message_tools = [tools[:1], tools[1:]]
+        serving_chat.validate_chat_tools(None, message_tools, None, None)
+        serving_chat.validate_chat_tools(tools[:1], [tools[1:]], None, None)
+
+    def test_each_schema_is_walked_once_however_its_refs_are_spelled(self):
+        # 4,000 spellings of one ref took 20 s when each re-walked its target.
+        name = "abcdefghijkl"
+        spellings = [
+            "".join(f"%{ord(c):02x}" if i >> k & 1 else c for k, c in enumerate(name))
+            for i in range(4000)
+        ]
+        loop = _obj(["s0"], **{f"s{i}": _ref(r) for i, r in enumerate(spellings)})
+        start = time.perf_counter()
+        with pytest.raises(ValueError):
+            validate_tool_list(self._tools(_needs({name: loop}, _ref(name))))
+        assert time.perf_counter() - start < 2
+
+    @pytest.mark.parametrize("n, refused", [(4000, True), (20000, False)])
+    def test_the_budget_counts_the_list_entries_read(self, n, refused):
+        # Charged per schema, n x n type/required pairs took seconds (12 s at 20,000).
+        parameters = {
+            "type": ["object"] * n,
+            "required": ["z"] * n + ["n"],
+            "properties": {"n": {"$ref": "#"}},
+        }
+        start = time.perf_counter()
+        try:
+            validate_tool_list(self._tools(parameters))
+        except ValueError:
+            assert refused  # within the budget, the loop is refused
+        else:
+            assert not refused  # past it, admitted
+        assert time.perf_counter() - start < 2
+
+    @pytest.mark.parametrize(
+        "width, leaf, refused",
+        [(100, {}, True), (9000, {}, True), (20000, 0, False)],
+    )
+    def test_the_last_walk_counts_against_the_budget(self, width, leaf, refused):
+        # The loop is the last child the walk takes: past the budget, admitted.
+        # A leaf costs its take, not the keys it lacks.
+        leaves = {f"p{i}": dict(leaf) if leaf == {} else leaf for i in range(width)}
+        properties = {"loop": _ref("Loop"), **leaves}
+        parameters = {**_obj(**properties), "$defs": {"Loop": _LOOP}}
+        if refused:
+            with pytest.raises(ValueError, match="'#/properties/loop'"):
+                validate_tool_list(self._tools(parameters))
+        else:
+            validate_tool_list(self._tools(parameters))
+
+    @pytest.mark.parametrize("loop", [False, True])
+    def test_long_paths_are_joined_only_for_the_refusal(self, loop):
+        # 100 levels of 1,000-character names over 1,000 properties: a path
+        # text built for each child held 100 MB.
+        bottom = _obj(**{f"p{i}": 0 for i in range(1000)})
+        if loop:
+            bottom["properties"]["loop"] = _ref("Loop")
+        node = bottom
+        for depth in range(100):
+            node = _obj(**{f"n{depth}".ljust(1000, "x"): node})
+        parameters = _obj(c=node, r=_ref("A"))  # the ref: the last walk runs
+        parameters["$defs"] = {"Loop": _LOOP, "A": _STR}
+        tracemalloc.start()
+        try:
+            validate_tool_list(self._tools(parameters))
+            refused = None
+        except ValueError as exc:
+            refused = str(exc)
+        finally:
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        assert peak < 16 << 20
+        if loop:
+            # The path is joined and cut to 1 KiB for the refusal.
+            assert refused is not None and "'#/properties/c/properties/n99x" in refused
+            assert len(refused) < 2048 and refused.count("...'") == 1
+        else:
+            assert refused is None
+
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            {"$ref": ["A"]},
+            {"type": "array", "minItems": "1", "items": _ref("A")},
+            {"type": [{}], "required": ["n"], "properties": {"n": _ref("A")}},
+            {"type": "object", "required": [["n"]], "properties": {"n": _ref("A")}},
+            # A map, a list or a schema keyword in another shape.
+            {"properties": ["x"]},
+            {"allOf": None},
+            {"anyOf": {"a": _ref("A")}},
+            {"$defs": [_ref("A")]},
+            {"items": [_ref("A")]},
+            {"required": {"n": 1}, "properties": {"n": _ref("A")}},
+        ],
+    )
+    def test_a_malformed_schema_is_never_a_server_error(self, malformed):
+        # /v1 runs no meta-schema check first: any JSON reaches the check.
+        parameters = {**_obj(a=_ref("A"), b=malformed), "$defs": {"A": _STR}}
+        validate_tool_list(self._tools(parameters))
+
+    def test_too_deep_to_decide_is_admitted_not_a_server_error(self):
+        value = _ref("A")
+        for _ in range(5000):
+            value = _obj(["a"], a=value)
+        validate_tool_list(self._tools({**value, "$defs": {"A": _STR}}))
+
+
 class TestFanoutSeedsImplicitReasoning:
     """A template-injected opener must reach every fan-out sibling's filter.
 
@@ -1274,3 +1771,54 @@ class TestStopStringsEndTheAnswer:
             # The seq ended at the answer's stop string, not the reasoning's.
             assert out["text"].endswith("<block>no</block>")
             assert out["text"].count("</block>") == 2
+
+
+class TestFixedSamplingParams:
+    """ATOM_FIXED_SAMPLING_PARAMS: the Kimi API's sampling contract, the
+    KVV `parameters` suite's matrix (the same in both thinking modes)."""
+
+    @staticmethod
+    def _check(monkeypatch, flag, **fields):
+        from atom.entrypoints.openai.protocol import ChatCompletionRequest
+        from atom.entrypoints.openai.serving_chat import validate_chat_request
+
+        monkeypatch.setenv("ATOM_FIXED_SAMPLING_PARAMS", flag)
+        user = [{"role": "user", "content": "Say 'OK' and nothing else."}]
+        validate_chat_request(ChatCompletionRequest(messages=user, **fields))
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {},
+            {"temperature": 0.6},
+            {"temperature": 0.0},
+            {"temperature": 1.0},
+            {"top_p": 0.95},
+            {"presence_penalty": 0},
+            {"frequency_penalty": 0},
+            {"n": 1},
+            # An explicit null is a field left out: the route serves it.
+            {"n": None},
+            {"presence_penalty": None},
+        ],
+    )
+    def test_the_contract_is_accepted(self, monkeypatch, fields):
+        self._check(monkeypatch, "1", **fields)
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"temperature": 1.1},
+            {"temperature": 2.0},
+            {"temperature": -0.1},
+            {"top_p": 0.8},
+            {"presence_penalty": 0.5},
+            {"frequency_penalty": 0.5},
+            {"n": 2},
+        ],
+    )
+    def test_anything_else_is_refused_only_with_the_flag(self, monkeypatch, fields):
+        (name,) = fields
+        with pytest.raises(ValueError, match=f"{name} must be"):
+            self._check(monkeypatch, "1", **fields)
+        self._check(monkeypatch, "0", **fields)

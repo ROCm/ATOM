@@ -15,7 +15,7 @@ from aiter import QuantType
 from transformers import PretrainedConfig
 
 from atom.config import QuantizationConfig
-from atom.models.muse_spark import MuseSparkForConditionalGeneration
+from atom.models.muse_spark.model import MuseSparkForConditionalGeneration
 
 _MXFP4 = {
     "dtype": "fp4",

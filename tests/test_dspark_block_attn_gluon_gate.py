@@ -42,6 +42,9 @@ def test_the_cast_asks_aiters_gate_with_the_reads_arguments(dba, monkeypatch):
         "use_qq_bias": False,
         "all_decode": True,
     }
+    # A sliding-window draft's read asks for a windowed kernel.
+    assert dba.gluon_takes_pool_dtype_q(64, 1024, fp8, window_left=2047)
+    assert seen[-1]["sliding_window"] is True
 
 
 def test_an_aiter_without_the_gate_raises(dba, monkeypatch):

@@ -94,8 +94,16 @@ def layer():
     return km, attn
 
 
+def _front_plan(km, first, end):
+    """A front step's `DsaRowParallel`: the front reads its rows alone."""
+    plan = object.__new__(km.dsa_row_parallel.DsaRowParallel)
+    plan.split = SimpleNamespace(first=first, end=end)
+    plan.new_slots = torch.arange(end - first)
+    return plan
+
+
 def _front(km, attn, x, plan, monkeypatch):
-    metadata = SimpleNamespace(dsa_row_parallel=plan)
+    metadata = SimpleNamespace(dcp_sparse_prefill_kv=plan)
     monkeypatch.setattr(
         km, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
     )
@@ -145,7 +153,7 @@ def test_the_front_on_a_ranks_rows_is_the_replicated_front(layer, tokens, monkey
     stride = -(-tokens // world)
     for rank in range(world):
         first, end = min(rank * stride, tokens), min((rank + 1) * stride, tokens)
-        plan = SimpleNamespace(front=True, first=first, end=end)
+        plan = _front_plan(km, first, end)
         got = _front(km, attn, x, plan, monkeypatch)
         own = slice(first, end)
         pairs = (

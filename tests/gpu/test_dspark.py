@@ -22,7 +22,7 @@ import atom.spec_decode.drafter as mod_drafter
 import atom.utils.forward_context as forward_context_mod
 from atom.config import SpeculativeConfig
 from atom.model_ops import layernorm, linear, swiglu_oai
-from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
 from atom.model_ops.v4_kernels.dspark_fp8_indices import DSparkIndexBuffers
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
@@ -113,7 +113,8 @@ def test_semi_autoregressive_bias_changes_argmax():
 def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch):
     """`DSparkMarkovHead.sample_block`, the block loop Kimi-K3 samples
     through: position k samples from x_{k-1} into its own column, at store
-    position k, with the noise counter strided by the buffers' max batch."""
+    position k, with the noise counter strided by the sampling's
+    ``position_stride`` (``DraftSampling``: the buffers' max batch x the vocab)."""
     max_bs, bs, steps, vocab_size = 4, 3, 3, 10
     head = DSparkMarkovHead(vocab_size=vocab_size, rank=2)
     per_req = torch.zeros(max_bs)
@@ -124,7 +125,9 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
         top_k=per_req,
         top_p=per_req,
         seed=None,
+        position_stride=max_bs * vocab_size,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     calls = []
     # The op's own parameters, as its fake (which torch requires to match) has
@@ -149,8 +152,9 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
 def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
     """With a `VocabShard`, `sample_block` hands each position to the sharded
     op with the shard's start and rank, and strides the noise counter by the
-    whole vocab, not the shard: every rank samples with the uniform a
-    (position, token, id) would get from the whole-vocab op."""
+    sampling's ``position_stride`` (the whole vocab's, not the shard's): every
+    rank samples with the uniform a (position, token, id) would get from the
+    whole-vocab op."""
     from atom.models.dspark_draft import VocabShard
 
     max_bs, bs, steps, vocab_size, world = 4, 3, 2, 12, 3
@@ -163,7 +167,9 @@ def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
         top_k=per_req,
         top_p=per_req,
         seed=None,
+        position_stride=max_bs * vocab_size,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     shard = VocabShard(vocab_size // world, 1, world)
     calls = []
@@ -945,6 +951,7 @@ def _proposer_with_graph_bs(
         vocab_size=1024, window_size=window, supports_block_graph=True
     )
     p.runner = types.SimpleNamespace(
+        capture_vote=lambda: None,
         capture_sizes=list(_GRAPH_BS),
         attn_metadata_builder=types.SimpleNamespace(
             row_ids=torch.arange(p.config.max_num_seqs + 1, dtype=torch.int32)
@@ -1330,7 +1337,7 @@ def test_the_warm_marks_its_context_as_a_draft(monkeypatch):
     """A capture bakes every Python branch taken while it is made.
 
     `is_draft` gates the aux-capture hook away from the draft's own forward
-    (`Drafter._make_aux_hook`), and the draft shares the target's embedding --
+    (`install_aux_taps`), and the draft shares the target's embedding --
     so a warm that leaves it False records that hook copying the draft's own
     embedding over the buffer it exists to protect, on every replay after.
     """

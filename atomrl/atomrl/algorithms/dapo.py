@@ -11,7 +11,10 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from atomrl.algorithms.advantage_estimators import compute_dapo_advantage
+from atomrl.algorithms.advantage_estimators import (
+    _response_mask_from_batch,
+    compute_dapo_advantage,
+)
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
@@ -21,14 +24,6 @@ from atomrl.algorithms.loss_functions import (
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.core.types import AlgorithmName
-
-
-def _response_mask(batch: DataProto) -> Tensor | None:
-    if "response_mask" in batch.tensors:
-        return batch.tensors["response_mask"].to(dtype=torch.bool)
-    if "attention_mask" in batch.tensors:
-        return batch.tensors["attention_mask"].to(dtype=torch.bool)
-    return None
 
 
 class DAPOAlgorithm(BaseAlgorithm):
@@ -51,7 +46,7 @@ class DAPOAlgorithm(BaseAlgorithm):
         logp = batch.tensors["log_probs"]
         old_logp = batch.tensors["old_log_probs"]
         adv = batch.tensors["advantages"]
-        mask = _response_mask(batch)
+        mask = _response_mask_from_batch(batch, logp.shape[-1])
         sample_mask = batch.tensors.get("dapo_sample_mask")
 
         cfg = self._config.algorithm.dapo

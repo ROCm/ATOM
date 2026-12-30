@@ -103,6 +103,14 @@ def _layer(kimi, routed):
     return attn
 
 
+def _front_plan(kimi, first, end):
+    """A front step's `DsaRowParallel`: the front reads its rows alone."""
+    plan = object.__new__(kimi.dsa_row_parallel.DsaRowParallel)
+    plan.split = SimpleNamespace(first=first, end=end)
+    plan.new_slots = torch.arange(end - first)
+    return plan
+
+
 def _close(a, b):
     # A GEMM of fewer rows may sum in another order.
     return torch.allclose(a, b, rtol=1e-4, atol=1e-4)
@@ -115,11 +123,10 @@ def test_the_op_runs_the_indexer_with_what_its_forward_takes(
 ):
     kimi, dispatch = modules.kimi, modules.dispatch
     attn = _layer(kimi, routed)
-    plan = SimpleNamespace(front=True, first=4, end=7) if front else None
+    plan = _front_plan(kimi, 4, 7) if front else None
+    metadata = SimpleNamespace(dcp_sparse_prefill_kv=plan)
     monkeypatch.setattr(
-        kimi,
-        "get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=SimpleNamespace(dsa_row_parallel=plan)),
+        kimi, "get_forward_context", lambda: SimpleNamespace(attn_metadata=metadata)
     )
     context = {"layers.3.self_attn.dsa_front": attn}
     monkeypatch.setattr(

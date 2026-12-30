@@ -497,8 +497,20 @@ impl MeshMetrics {
         .record(active_requests as f64);
     }
 
+    /// Prompt tokens of a dp_sticky session request moved by
+    /// `--dp-sticky-migrate-gap` in a decode or regular pool, by pool; counted
+    /// on HTTP routers when the moved request is sent. A prefill-pool
+    /// rebalance does not add to it.
+    pub fn record_session_rebalance_tokens(pool: &'static str, tokens: u64) {
+        counter!(
+            names::SESSION_REBALANCE_PROMPT_TOKENS_TOTAL,
+            "pool" => pool
+        )
+        .increment(tokens);
+    }
+
     /// Record a session request dispatched to a different worker than the
-    /// previous one: rebind, expired or rank_mapping.
+    /// previous one: rebind, expired, rebalance or rank_mapping.
     pub fn record_session_worker_change(pool: &'static str, reason: &'static str) {
         counter!(
             names::SESSION_WORKER_CHANGE_TOTAL,

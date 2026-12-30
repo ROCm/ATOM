@@ -19,57 +19,8 @@ ENV MAX_JOBS=${MAX_JOBS}
 ENV VLLM_TARGET_DEVICE=rocm
 ENV CMAKE_MAKE_PROGRAM=/usr/local/bin/ninja
 
-# Preserve the base image's custom RCCL before any OOT apt runs.
-# The native base builds RCCL from the pinned RCCL_BRANCH (build_rccl stage) and
-# installs it to /usr/local/lib with an /etc/ld.so.conf.d/rccl.conf entry, so
-# ldconfig resolves the custom build. The custom `dpkg -i --force-all` leaves
-# rocm-hip's rccl version dep "broken" on purpose; the OOT `apt --fix-broken
-# install` below satisfies it by reinstalling the STOCK ROCm rccl into
-# /opt/rocm, which then shadows the custom build via ldconfig. That regresses
-# GLM-5.2 decode perf (memory-bound kernels run ~40% slower under the stock rccl
-# even though its collective kernels are never called in decode). Back it up at
-# the start of [OOT 1/7] and restore it right after `apt --fix-broken install`
-# in the same RUN, so the backup is never stored in a layer (mirrors the Triton
-# backup/restore below).
-#
-# Restore the base image's custom RCCL over the stock rccl that `apt --fix-broken
-# install` pulls into /opt/rocm, so the OOT image runs the SAME custom RCCL as the
-# native image. It runs in the same RUN as `--fix-broken`, so the stock library
-# is never stored in a layer; no later RUN calls apt. Removes the stock /opt/rocm
-# librccl so ldconfig unambiguously resolves the custom build in /usr/local/lib
-# (leaving the stock rccl dpkg metadata in place keeps rocm-hip's dep satisfied —
-# only the .so is swapped, exactly the runtime state the native image ships).
-# The stock rccl-dev still ships rccl-targets.cmake, whose roc::rccl target
-# points at the stock library's real file (librccl.so.1.0.<rocm version>); the
-# vLLM build reaches it through torch's LoadHIP.cmake (find_package(rccl)), and
-# CMake fails if that file is missing. So when the stock library is replaced,
-# its real path becomes a symlink to the custom RCCL, and the build configures
-# and links against the same library the image runs. Without a custom RCCL
-# backup (BUILD_RCCL=0 base) the stock library stays and nothing is linked.
 RUN echo "========== [OOT 1/7] Prepare build tools ==========" && \
-    mkdir -p /tmp/rccl-base-backup && \
-    { cp -a /usr/local/lib/librccl.so* /tmp/rccl-base-backup/ 2>/dev/null || true; } && \
-    { cp -a /etc/ld.so.conf.d/rccl.conf /tmp/rccl-base-backup/ 2>/dev/null || true; } && \
     apt-get update && \
-    apt --fix-broken install -y && \
-    echo "========== [OOT] Restore base-image custom RCCL ==========" && \
-    if ls /tmp/rccl-base-backup/librccl.so* >/dev/null 2>&1; then \
-      echo "Removing stock rccl from /opt/rocm and restoring custom build to /usr/local/lib" && \
-      STOCK_RCCL="$(readlink -e /opt/rocm/lib/librccl.so.1 2>/dev/null || true)" && \
-      rm -f /opt/rocm*/lib/librccl.so* && \
-      cp -a /tmp/rccl-base-backup/librccl.so* /usr/local/lib/ && \
-      if [ -n "${STOCK_RCCL}" ]; then ln -s /usr/local/lib/librccl.so.1.0 "${STOCK_RCCL}"; fi && \
-      if [ -f /tmp/rccl-base-backup/rccl.conf ]; then \
-        cp -a /tmp/rccl-base-backup/rccl.conf /etc/ld.so.conf.d/rccl.conf ; \
-      else \
-        echo "/usr/local/lib" > /etc/ld.so.conf.d/rccl.conf ; \
-      fi && \
-      ldconfig && \
-      echo "librccl now resolves to:" && ldconfig -p | grep -i librccl ; \
-    else \
-      echo "WARNING: no base-image custom RCCL backup found; leaving rccl unchanged" ; \
-    fi && \
-    rm -rf /tmp/rccl-base-backup && \
     apt-get install -y --no-install-recommends ca-certificates jq ninja-build vim && \
     "${VENV_PYTHON}" -m pip install --upgrade cmake && \
     cmake --version && \
@@ -131,20 +82,18 @@ RUN echo "========== [OOT 2/7] Verify base packages (atom/aiter/mori) ==========
         "runai-model-streamer-azure==0.15.7" && \
     "${VENV_PYTHON}" -m pip install \
         google-auth google-cloud-storage azure-identity azure-storage-blob && \
-    "${VENV_PYTHON}" -m pip install -r requirements/rocm.txt && \
-    echo "========== [OOT 5/7] Build and install amd-smi wheel ==========" && \
-    AMD_SMI_SRC=$("${VENV_PYTHON}" -c 'from pathlib import Path; \
-        import sysconfig; \
-        candidates = [Path("/opt/rocm/share/amd_smi"), \
-                      *sorted(Path(sysconfig.get_path("purelib")).glob( \
-                          "_rocm_sdk_*/share/amd_smi"))]; \
-        print(next(path for path in candidates \
-                   if (path / "pyproject.toml").is_file() \
-                   or (path / "setup.py").is_file()))') && \
-    echo "Using amd-smi source: ${AMD_SMI_SRC}" && \
-    "${VENV_PYTHON}" -m pip wheel "${AMD_SMI_SRC}" --wheel-dir=/tmp/amd-smi-wheels && \
-    "${VENV_PYTHON}" -m pip install /tmp/amd-smi-wheels/*.whl && \
-    echo "========== [OOT 6/7] Build vLLM wheel ==========" && \
+    "${VENV_PYTHON}" -m pip install -r requirements/rocm.txt
+
+# The pip SDK ships the amdsmi package matched to its libamd_smi.so, without
+# packaging metadata; PyPI's amdsmi wheel is ABI-incompatible with it.
+RUN echo "========== [OOT 5/7] Install amd-smi ==========" && \
+    PURELIB=$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))') && \
+    rm -rf "${PURELIB}/amdsmi" && \
+    cp -r /opt/rocm/share/amd_smi/amdsmi "${PURELIB}/amdsmi" && \
+    "${VENV_PYTHON}" -c "import amdsmi; print('amdsmi:', amdsmi.__file__)"
+
+RUN echo "========== [OOT 6/7] Build vLLM wheel ==========" && \
+    SITE_PACKAGES=$("${VENV_PYTHON}" -c "import sysconfig; print(sysconfig.get_path('purelib'))") && \
     cd /app/vllm && \
     VLLM_TARGET_DEVICE=rocm "${VENV_PYTHON}" setup.py clean --all && \
     MAX_JOBS="${MAX_JOBS}" VLLM_TARGET_DEVICE=rocm "${VENV_PYTHON}" setup.py bdist_wheel --dist-dir=/tmp/vllm-wheels && \
@@ -157,7 +106,7 @@ RUN echo "========== [OOT 2/7] Verify base packages (atom/aiter/mori) ==========
     if [ "${INSTALL_FASTSAFETENSORS}" = "1" ]; then "${VENV_PYTHON}" -m pip install "git+https://github.com/foundation-model-stack/fastsafetensors.git"; else echo "Skip fastsafetensors install"; fi && \
     "${VENV_PYTHON}" -c "import glob, os, torch; print(f'torch.version.hip: {torch.version.hip}'); print(f'torch.version.cuda: {torch.version.cuda}'); torch_lib_dir=os.path.join(os.path.dirname(torch.__file__), 'lib'); print(f'torch lib dir: {torch_lib_dir}'); print(f'libtorch_hip candidates: {glob.glob(os.path.join(torch_lib_dir, \"libtorch_hip.so*\"))}'); assert torch.version.hip is not None, 'Torch is not ROCm build (torch.version.hip is None).'" && \
     { "${VENV_PYTHON}" -m pip show vllm torch triton torchvision torchaudio amdsmi amd-aiter atom amd-mori-nightly || true; } && \
-    rm -rf /tmp/vllm-wheels /tmp/amd-smi-wheels /app/vllm/build /app/vllm/.deps \
+    rm -rf /tmp/vllm-wheels /app/vllm/build /app/vllm/.deps \
            /app/vllm/rust/target /root/.cargo/registry /root/.cargo/git && \
     echo "========== [VLLM-ATOM] Validate vision/audio wheels ==========" && \
     "${VENV_PYTHON}" -c "import torch, torchvision, torchaudio; from torchvision.transforms import InterpolationMode; from transformers.models.auto.image_processing_auto import get_image_processor_config; print(f'torch: {torch.__version__}'); print(f'torchvision: {torchvision.__version__}'); print(f'torchaudio: {torchaudio.__version__}'); print(f'InterpolationMode: {InterpolationMode.BILINEAR}'); print(f'get_image_processor_config: {get_image_processor_config.__name__}')" && \

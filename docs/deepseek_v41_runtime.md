@@ -144,6 +144,17 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
 - `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
   graphs, attention running eagerly between their segments.
 
+A native prefill fuses the SWA window producer, with TP or DP attention and
+decoder bounded replay on or off, when it uses FP8 KV or A8W4 (FP4 KV)
+attention, TBO is off, no plugin serves it, it is not a disaggregated decode
+instance, and the GPU is gfx950 or gfx1250, where the fused kernels were
+measured. The RoPE/quantization kernels
+snapshot the SWA history into the step's staging source and commit the new ring
+rows themselves, so attention reads staging and no window write follows it.
+Under bounded replay the encoder layers and the forward's own rows are fused;
+the decoder tail, which records in a request graph, keeps the separate snapshot
+and the commit behind attention, as does every other configuration.
+
 Under either mode a decode forward runs the width the step declares --
 `running_bs` requests and `running_tokens` rows -- rather than the scheduled
 batch, because a replay runs the width it was captured at whatever the batch
@@ -163,6 +174,10 @@ windows, accepted-prefix state, calibration profile, supported scope and **quali
 limitations** are in [the DSpark guide](deepseek_v41_dspark.md). Packed
 speculative caches and multimodal speculation are rejected, as are
 PP/CP, DP without DP attention, decode TBO, KV transfer other than `lmcache_mp`,
+`mooncake_store` or `umbp_pool` (both with encoder SWA bounded replay),
+`mooncake` or standalone `moriio` with `moriio_backend: fabric` (both with an
+explicit `kv_role`, and consumer `moriio_mode: write` on MoRIIO), or `multi`
+combining `mooncake` with `lmcache_mp` or `mooncake_store`,
 and RapidServe — all before loading. EPLB is supported with expert parallelism:
 under decoder bounded replay it places only layers before `decoder_start`
 (0..19 on V4.1-Flash), whose prefills run every row. Later layers keep the
@@ -203,8 +218,33 @@ no-EP GPU benchmark results with fixed acceptance length 3.51.
 
 The [chat and tool protocol](deepseek_v41_protocol.md) and
 [vision and multimodal chunking](deepseek_v41_vision.md) are enabled
-independently of speculation. Host Engram lookup still reads final GPU IDs on
-the CPU; moving the lookup to HBM and fusing it further is future work.
+independently of speculation.
+
+## Engram lookup
+
+Engram hashes a step's row ids on the device and reads their rows from this
+rank's page-locked shard of the hash tables over UVA; the tables stay in host
+memory (`ATOM_ENGRAM_UVA=0` gathers the rows on the host instead). A decode
+step, and a step in a graph window kept on one stream, looks its rows up in
+the snapshot's own launch: the launch that freezes the lookbacks also hashes
+this rank's heads and reads their rows (`engram_snapshot`'s `gather`), and
+staging publishes them on the compute stream (`EngramStaging.start`). A forked
+lookup (a prefill overlapping the early layers, and the vLLM plugin's every
+step) hashes the row ids in the snapshot and reads them with the UVA gather on
+the side stream. A step the decode round serves only advances the cursor.
+
+## Verify steps
+
+A verify step is staged before the previous step's verdict is known, its
+requests at tentative heads (`_prepare_step`), and moved to the verdict's
+heads before the step is published (`_settle_heads`), at any batch size. A
+step whose Engram rows the forward looks up settles in `take_spec_status`; any
+other step settles in `prepare_model_inputs`, which reads where its requests
+start. Either restages only what a request's start decides: the positions,
+visible counts and the step planners' tables over them (`stage_positions`),
+and the compress plans' positions and boundary rows, moved in place
+(`move_compress_plans`). Nothing else the step staged depends on where its
+requests start.
 
 ## Data-parallel attention
 
@@ -303,12 +343,14 @@ These buffers are persistent execution memory, allocated in builder
 initialization before warmup and KV sizing. `ModelRunner.get_num_blocks()`
 subtracts peak/current PyTorch allocated bytes from the GPU budget, which
 already includes the device buffers and indptrs; pinned CPU memory is host
-memory. There is no second TBO-specific reservation. `release_kv_pools()`
-releases PAGE/STATE cache views, while these execution buffers remain resident
-across rollout sleep/wake, like the parent forward buffers and score workspace.
-Consequently sleep does not reclaim their VRAM; wake reuses the same buffers
-and allocates the saved KV pool size. Full execution-buffer reclamation would
-also require rebinding the runner's H2D publication and graph references.
+memory. There is no second TBO-specific reservation.
+
+DeepSeek-V4.1 refuses a rollout sleep that would free KV memory. Dropping
+the PAGE/STATE views with `release_kv_pools()` leaves the arena and the
+runner's execution buffers allocated. For KV-only sleep with CUDA graphs,
+set `Config.sleep_keeps_memory_resident=True` and keep `enforce_eager=False`.
+The pools stay allocated at the same addresses across sleep and wake, so
+this mode returns no KV memory to a colocated trainer.
 
 When the private Engram TP collective is unavailable, the TBO parent
 materializes one fallback gather per layer before launching workers; child

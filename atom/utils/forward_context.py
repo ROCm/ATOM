@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import logging
 import threading
@@ -711,14 +712,11 @@ class AttentionMetaData:
     # Recorded when a "q" prefill's indexer writes the three above on a side
     # stream; the layer's sparse MLA waits on it and clears it.
     index_exchange_done: torch.cuda.Event | None = None
-    # A DCP sparse prefill taking the "kv" transport: the step's gathered-KV
-    # layout; None takes "q".
-    dcp_sparse_prefill_kv: "DcpSparsePrefillKV | None" = None
-    # A row-parallel DSA prefill step's plan (`DsaRowParallel`,
-    # atom/model_ops/dsa_row_parallel.py), set by the attention builder; the
-    # indexer and sparse MLA take the row-parallel path when it is set (and
-    # `dcp_sparse_prefill_kv` is then None).
-    dsa_row_parallel: "DsaRowParallel | None" = None
+    # A DCP sparse prefill's transport, picked by the attention builder each
+    # step: None takes "q"; the step's gathered-KV layout takes "kv"; a
+    # `DsaRowParallel` (atom/model_ops/dsa_row_parallel.py) runs the step
+    # row-parallel over that gathered KV.
+    dcp_sparse_prefill_kv: "DcpSparsePrefillKV | DsaRowParallel | None" = None
     # Whether this prefill runs sparse (DSA) MLA, decided once a step by the
     # attention builder: the indexer, MLA and PCP all follow it.
     run_sparse: bool = False
@@ -1035,10 +1033,6 @@ class ForwardContext:
 _forward_context: ForwardContext | None = ForwardContext()
 _forward_kv_cache_context: ForwardContext | None = ForwardContext()
 
-# Cached once at module import — CUDA availability does not change at
-# runtime, so we don't pay torch.cuda.is_available() per set_forward_context().
-_CUDA_AVAILABLE: bool = torch.cuda.is_available()
-
 
 # Thread-local storage for TBO dual-thread execution
 
@@ -1197,7 +1191,9 @@ def set_forward_context(
         ubatch_slices=ubatch_slices,
         ub_max_tokens_across_dp=ub_max_tokens_across_dp,
         ub_tokens_across_dp=ub_tokens_across_dp,
-        main_stream=(torch.cuda.current_stream() if _CUDA_AVAILABLE else None),
+        main_stream=(
+            torch.cuda.current_stream() if torch.cuda.is_initialized() else None
+        ),
         in_hipgraph=in_hipgraph,
         tr_graph=(
             "replay" if forward_mode is not None and forward_mode.token_graph else None

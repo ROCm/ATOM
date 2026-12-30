@@ -37,18 +37,20 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 
 ## AITER requirements
 
-Needs AITER `main` with [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171)
-(the MLA absorb op ATOM imports) and, for the FP8-KV DCP decode switches under
-Launch, [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458); those
-switches were measured at `4891e69e1`. The results under Validated scope
-before them were taken at `dbaffe23ed` plus
+Needs AITER `main` with [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)
+(`0832c584e`) or later (the KDA prefill below). The results under Validated
+scope were taken at `dbaffe23ed` plus
 [ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067). K3.1 relies on:
 
-- With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
-  MLA decode op of ROCm/aiter#7458.
 - Custom all-reduce summing ranks in a fixed order on every reduce path
   (#6954), so a token's sum does not depend on its row offset or the receiving
   rank.
+- The MLA absorb op ATOM imports:
+  [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171).
+- With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
+  MLA decode op of [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458).
+  The FP8-KV DCP decode switches under Launch were measured at aiter
+  `4891e69e1`.
 - The D192/V128 OPUS attention scanning KV forward on both passes, so batch
   composition does not change BF16 attention order.
 - The gfx950 BF16 MLA prefill code objects waiting for the first KV/index
@@ -58,15 +60,21 @@ before them were taken at `dbaffe23ed` plus
   mode (bit-reproducible routed-expert output). Use AITER's normal merged
   tuning tables; pointing `AITER_CONFIG_FMOE` at a single CSV drops required
   shared entries.
-- The KDA prefill: the token x channel tile conv
-  (`causal_conv1d_split_qkv_triton_tile_fn`, ROCm/aiter#3803) and FlashKDA on a
-  paged `state_cache`/`out` (`chunk_kimi_delta_attn`,
-  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)).
+- The DSpark block read over an FP8 KV cache: aiter's Gluon gate
+  `unified_attention_gluon_supported`
+  ([ROCm/aiter#8478](https://github.com/ROCm/aiter/pull/8478), in aiter main
+  since 2026-12-04). ATOM calls it directly when it builds the drafter; with
+  an older aiter that startup raises `AttributeError`.
 - Any stage at TP <= 2, such as the P/D prefill below:
   [ROCm/aiter#8297](https://github.com/ROCm/aiter/pull/8297). It re-bases
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is
   9.9 GB at TP1 and 4.9 GB at TP2. Without it, experts that start past 4 GiB
   read the wrong weights.
+- The KDA prefill: aiter's `causal_conv1d_split_qkv_triton_tile_fn`, and
+  `chunk_kimi_delta_attn` taking `out`, `state_cache`, `state_indices`,
+  `has_initial_state` and `cu_seqlens_cpu` on FlashKDA and off it:
+  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375) (`0832c584e`) or
+  later.
 
 After updating AITER, rebuild its JIT modules before starting the server: an
 existing `aiter/jit/module_*.so` is loaded without being compared to its
@@ -112,30 +120,24 @@ python -m atom.entrypoints.openai_server \
   (bit-identical). Also set `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: their decode
   attention plans small batches as 16-head rows (changes rounding). On MI355X
   at DCP8 with 4 draft tokens the split saved a further 0.12 to 0.46 ms a step
-  at 4 to 8 requests and nothing measurable elsewhere. Neither variable has
-  been run in the P/D topology below.
-- With a speculative method (DSpark or MTP), set
-  `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1` and, under DCP,
-  `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step skips the dense MLA plan
-  no K3.1 layer reads and reuses its sparse plan template (bit-identical). At
-  DCP8 the step took 0.55 to 1.7% less at 1 to 16 requests.
+  at 4 to 8 requests and nothing measurable elsewhere. Neither
+  variable has been run in the P/D topology below.
+  With that FP8 KV cache, also set
+  `ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=1`: a decode step of fewer than
+  16 rows (B=1 with 4-7 draft tokens) then takes the whole-row template instead
+  of rebuilding each indexer-owner layer's plan. At DCP8 with
+  `--index-cache-dtype fp4 --index-cache-layout mfma`, the step took 12.46 vs
+  12.95 ms at 8 rows, 12.70 vs 13.09 at 6 and 14.80 vs 15.17 at 12; GSM8K
+  95.45% vs 95.53%.
+- With a speculative method (DSpark or MTP) under DCP, set
+  `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step reuses its sparse plan
+  template (bit-identical). With DSpark, also set
+  `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1`: a verify step skips the dense MLA plan,
+  which no layer reads (DSpark's dense layer plans its own block). Their step
+  time is not measured on this code.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
-- With DCP and an FP4 index cache in the MFMA layout (`--index-cache-dtype fp4
-  --index-cache-layout mfma`, which needs `--block-size 64`), set
-  `ATOM_DCP_FP4_INDEX_STAGE_FUSED=1`: each
-  indexer layer stages a prefill's gathered index keys in two kernels
-  (bit-identical). On MI355X at TP8/DCP8 it cut 1.9 ms of GPU kernel time from
-  a 128K + 2K-token prefill step, and 0.6 ms from a step without a cached
-  prefix.
-- With an FP4 index cache at TP > 1, set `ATOM_DSA_PREFILL_TOPK_SAMPLED=1`:
-  a wide stable prefill band (at least 384 rows over at least 81920 columns)
-  selects its top-k through AITER's sampled selector, with the one-block
-  kernel's ids. On MI355X (FP4 MFMA index cache, whole-context prefill + 16K
-  new tokens) it cut 74 ms at 384K context and 392 ms at 576K, and changed
-  nothing at 0K. An FP8 index cache scores prefill rows packed and never
-  takes it.
 
 ## Validated scope
 
@@ -161,8 +163,8 @@ on or off, and with the DSpark drafter and ReplaySSM above, plus the P/D
 topology in the next section. Also run: TP8 with DCP8, `--kv_cache_dtype fp8`,
 `--index-cache-dtype fp4 --index-cache-layout mfma`, mono on, the released DSpark drafter at 4 draft tokens, with
 `ATOM_MLA_ABSORB_BF16=1` and `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: GSM8K 5-shot
-strict-match 97.12% (1319 questions, 8 concurrent), against 97.88% and 97.04%
-on two runs of main.
+strict-match 97.12% (1319 questions, 8 concurrent), against
+97.88% and 97.04% on two runs of main at its merge base feab9d729.
 PCP is rejected while the model is built (the indexer's projections live in
 the fused q_a projection, and the PCP indexer projects k itself). At startup,
 TBO is rejected, PP rejects any speculative method but DSpark, and P/D rejects
@@ -187,6 +189,7 @@ PP: a kv_consumer with PP > 1 is rejected at startup.
 
 ```bash
 # On both nodes: the validated run had mono off and ReplaySSM on.
+# --max-num-seqs 64: at the default 512 the per-request caches (~35 GB) do not fit.
 export AITER_LOG_LEVEL=WARNING ATOM_MONO_ENABLE=0 ATOM_ENABLE_REPLAYSSM=1
 
 # Prefill (producer)
@@ -195,6 +198,7 @@ python -m atom.entrypoints.openai_server \
   -tp 1 --pipeline-parallel-size 8 --enforce-eager \
   --kv_cache_dtype fp8 --block-size 128 --enable_prefix_caching \
   --state-checkpoint-interval-tokens -1 --max-num-batched-tokens 8192 \
+  --max-num-seqs 64 \
   --method dspark --draft-model /data/Kimi-K3.1-Pro-DSpark-preview \
   --num-speculative-tokens 4 --server-port 8010 \
   --kv-transfer-config '{"kv_connector":"mooncake","kv_role":"kv_producer",
@@ -206,6 +210,7 @@ python -m atom.entrypoints.openai_server \
   -tp 8 --decode-context-parallel-size 8 \
   --kv_cache_dtype fp8 --block-size 128 --enable_prefix_caching \
   --state-checkpoint-interval-tokens -1 --max-num-batched-tokens 2048 \
+  --max-num-seqs 64 \
   --method dspark --draft-model /data/Kimi-K3.1-Pro-DSpark-preview \
   --num-speculative-tokens 4 --server-port 8020 \
   --kv-transfer-config '{"kv_connector":"mooncake","kv_role":"kv_consumer",
@@ -226,6 +231,10 @@ What was checked, on each of the eight decode ranks:
   the decode's indexer picked its keys from the transferred index cache.
 
 Transfer cost: the DSA index pages are gathered onto each decode rank's shard
-before they are written, but the MLA rows still cross per token (one RDMA
-write per token, MLA region and decode rank), so P->D transfer time grows
-linearly with the prompt. Staging the MLA rows on this path is future work.
+before they are written. By default (`ATOM_PD_MLA_STAGING=1`) the MLA rows are
+gathered into the KV staging pool and written as one descriptor per run of
+adjacent destination pages, per MLA region and staging slot, instead of one
+per token. The count still grows with the prompt, but far slower. The pool
+takes 8 MiB per send worker (128 MiB at the default 16) from each Kimi
+prefill GPU's KV budget; `ATOM_PD_MLA_STAGING=0` turns staging off and gives
+the memory back. The KDA state is written direct.

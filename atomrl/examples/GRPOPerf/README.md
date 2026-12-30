@@ -1,6 +1,7 @@
 # GRPOPerf: NeMo-RL v0.8's GRPO performance cases on MI355X
 
-The eight cases of [NeMo-RL v0.8's performance summary](https://docs.nvidia.com/nemo/rl/latest/about/performance-summary.html)
+Eight GRPO performance cases on NeMo-RL v0.8's recipes (Qwen3-30B-A3B as NeMo-RL defines
+them, Qwen3-8B on its Qwen3-32B recipe settings),
 run with AtomRL (Megatron native training, ATOM rollout) on 2 x 8 MI355X, with the
 metrics recomputed by NeMo-RL's formula. [中文](README_cn.md)
 
@@ -54,16 +55,16 @@ parallel configuration (searched with the `atomrl-strategy-search` skill in
 correctness gate. Runs are in [measured/runs.csv](measured/runs.csv). Each row does NeMo-RL's
 work per step: generation, the forwards in the table above, and training.
 
-| # | GPUs | Configuration | Gen [TP,PP] | Train [TP,CP,EP,PP] | G-Avg seq len | Tokens/s/GPU | Step (s) | NeMo-RL GB200 | Ratio |
-|---|---|---|---|---|---|---|---|---|---|
-| B1 | 16 | colocated | [1,1] | [1,1,8,1] | 3,164 | 2,543 | 165.0 | 2,656, 159 s | 0.96 |
-| B2 | 12+4 | `B2-12P4`: EP4 x DP3, four ATOM replicas | [1,1] | [1,1,4,1] | 3,169 | 2,800 | 150.1 | 2,031, 208 s | 1.38 |
-| B3 | 4+4 | as in Examples | [1,1] | [1,1,1,1] | 3,251 | 6,189 | 139.2 | - | |
-| B4 | 8 | as in Examples | [1,1] | [1,1,1,1] | 3,251 | 5,412 | 159.3 | - | |
-| F1 | 16 | colocated | [1,1] | [1,1,8,1] | 3,163 | 2,335 | 179.6 | - | |
-| F2 | 12+4 | `F2-12P4`: EP4 x DP3, four ATOM replicas | [1,1] | [1,1,4,1] | 3,165 | 2,296 | 182.8 | 1,819, 232 s (MXFP8) | 1.26 |
-| F3 | 4+4 | as in Examples | [1,1] | [1,1,1,1] | 3,248 | 6,155 | 139.9 | - | |
-| F4 | 8 | as in Examples | [1,1] | [1,1,1,1] | 3,247 | 5,452 | 157.9 | - | |
+| # | GPUs | Configuration | Gen [TP,PP] | Train [TP,CP,EP,PP] | G-Avg seq len | Tokens/s/GPU | Step (s) |
+|---|---|---|---|---|---|---|---|
+| B1 | 16 | colocated | [1,1] | [1,1,8,1] | 3,164 | 2,543 | 165.0 |
+| B2 | 12+4 | `B2-12P4`: EP4 x DP3, four ATOM replicas | [1,1] | [1,1,4,1] | 3,169 | 2,800 | 150.1 |
+| B3 | 4+4 | as in Examples | [1,1] | [1,1,1,1] | 3,251 | 6,189 | 139.2 |
+| B4 | 8 | as in Examples | [1,1] | [1,1,1,1] | 3,251 | 5,412 | 159.3 |
+| F1 | 16 | colocated | [1,1] | [1,1,8,1] | 3,163 | 2,335 | 179.6 |
+| F2 | 12+4 | `F2-12P4`: EP4 x DP3, four ATOM replicas | [1,1] | [1,1,4,1] | 3,165 | 2,296 | 182.8 |
+| F3 | 4+4 | as in Examples | [1,1] | [1,1,1,1] | 3,248 | 6,155 | 139.9 |
+| F4 | 8 | as in Examples | [1,1] | [1,1,1,1] | 3,247 | 5,452 | 157.9 |
 
 - B1's step is 71.1 s of generation, 22.9 s of reference forward, 64.9 s of training and
   5.8 s of weight sync; F1's 61.0 s of generation, 23.3 s of old-log-prob and 23.0 s of
@@ -194,7 +195,7 @@ and have not been repeated on it.
 | F4 | 5,968 | 144.3 | 39.2 | +6.0% | 0.0074 | 3.15 / 30.2 |
 
 - "vs BF16 training" is the same configuration with BF16 training (2,719, 2,688, 6,278 and
-  5,631 tokens/s/GPU). F2 is 1.14x NeMo-RL's F2 (1,819, FP8 generation with BF16 training).
+  5,631 tokens/s/GPU).
 - Qwen3-8B trains 18-19% faster; Qwen3-30B-A3B's grouped expert GEMMs are slower in FP8 than
   in BF16 (hipBLASLt reports no tuned kernel for them). F3 is bound by generation.
 - `k3_kl` is 0.0028-0.0034 with BF16 training: the FP8 training quantizes per tensor, the

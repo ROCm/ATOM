@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Index scoring and top-k: the one entry every DSA indexer scores through.
 
@@ -24,7 +25,7 @@ FP8 launch, the top-k -- follows the rows alone and is recorded.
 import torch
 from aiter import cp_gather_indexer_k_quant_cache, dtypes
 from aiter.dist.parallel_state import get_tp_group
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.flydsl import flydsl_fp8_paged_mqa_logits, flydsl_pa_mqa_logits_fp4
 from aiter.ops.topk import top_k_per_row_decode, top_k_per_row_prefill
 from aiter.ops.triton.attention.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
@@ -34,7 +35,6 @@ from atom.distributed.dcp_utils import get_dcp_group
 from atom.utils import forward_context
 from atom.utils.region_graph import eager_region
 
-from . import sampled_select
 from .layout import MFMA, NATURAL
 from .rows import IndexCache, IndexRows
 
@@ -43,7 +43,7 @@ from .rows import IndexCache, IndexRows
 # and takes the same arguments.
 _fp8_paged_mqa_logits = (
     flydsl_fp8_paged_mqa_logits
-    if get_gfx() == "gfx1250"
+    if get_gfx_runtime() == "gfx1250"
     else deepgemm_fp8_paged_mqa_logits
 )
 
@@ -61,7 +61,6 @@ def score_topk(
     band_topk=None,
     out: torch.Tensor | None = None,
     request_local: bool = True,
-    sampled_topk: bool = False,
 ) -> torch.Tensor:
     """`[rows.out_rows, topk]` int32 of `rows`' query rows against `cache`,
     each band scored into the plane the rows were cut to (`rows.workspace`).
@@ -87,11 +86,7 @@ def score_topk(
     slot r holds rows r, r + world, ..., so row i sits at
     `(i % world) * stride + i // world` (`csa_translate_pack` reads it
     there). `out`, `on_band`, `band_topk` and `request_local=False`, which
-    assume rows in order, do not apply.
-
-    `sampled_topk`: a stable top-k of a wide band of paged one-row items
-    (prefill) through the sampled selector (`sampled_select.py`), bit for bit
-    the one-block kernel's ids; other bands keep that kernel."""
+    assume rows in order, do not apply."""
     split = rows.split
     if split.stripe:
         if not (
@@ -125,7 +120,6 @@ def score_topk(
             on_band,
             mine,
             band_topk,
-            sampled_topk and stable and rows.next_n == 1,
         )
     _gather_split(out, split)
     return out
@@ -182,7 +176,6 @@ def _score_paged(
     on_band,
     out,
     band_topk=None,
-    sampled=False,
 ):
     """Paged rows, band by band into the plane, each band top-k'd at once."""
     workspace = rows.workspace
@@ -244,11 +237,7 @@ def _score_paged(
             )
         if on_band is not None:
             on_band(scores, span)
-        if offsets is None and sampled and sampled_select.takes(scores, topk):
-            sampled_select.stable_sampled_topk(
-                scores, rows.row_ends[items], out[span], topk
-            )
-        elif offsets is None:
+        if offsets is None:
             top_k_per_row_decode(
                 scores,
                 group,

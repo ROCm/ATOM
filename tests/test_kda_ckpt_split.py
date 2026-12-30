@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Kimi-K3.1's interior checkpoints written by cutting the recurrence at them
 (`kda_ckpt_split`).
@@ -12,6 +13,7 @@ that on a stand-in recurrence the split leaves the outputs, final states and
 checkpoints (both halves, at the same positions) the head path leaves.
 """
 
+import dataclasses
 import sys
 from types import SimpleNamespace
 
@@ -35,7 +37,7 @@ def k3():
 def no_tail_recurrence(monkeypatch, k3):
     """The stand-in FlashKDA here cannot run the token recurrence, and these
     tests are about the blocks, so no block takes it."""
-    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 0)
+    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 0)
 
 
 def step(scheduled, cached=None, slots=None, forks=None, state_rows=None):
@@ -50,76 +52,90 @@ def step(scheduled, cached=None, slots=None, forks=None, state_rows=None):
     )
 
 
+def kimi_builder(cls, **attrs):
+    """A Kimi builder (``cls``) holding only ``attrs``: its methods run as
+    written, on no model runner."""
+    b = object.__new__(cls)
+    b.__dict__.update(attrs)
+    return b
+
+
 def blocks(plan):
-    return [(b.start, b.end, b.bounds, b.targets) for b in plan.blocks]
+    return [(b.start, b.end, b.bounds, b.num_targets) for b in plan.blocks]
 
 
 def test_a_prompt_end_anchor_cuts_one_row_in_two(k3):
-    """KGAP's 1K cell: 1025 tokens after a 128K context, anchored at 1024."""
+    """1025 new tokens after a 128K context, anchored at 1024."""
     plan = k3.split.plan_checkpoint_split(
         [(0, 7, 1024, 0, 10)], step([1025], cached=[131072])
     )
     assert blocks(plan) == [(0, 1024, ((0, 1024),), 1), (1024, 1025, ((0, 1),), 0)]
     assert plan.values == {
         "split_slots": [10, 10],
-        "split_init": [1, 1],
+        "split_has_initial_state": [1, 1],
         "split_cu": [0, 1024, 0, 1],
         "split_ck_rows": [0],
         "split_ck_slots": [7],
         "split_ck_offs": [1024],
-        "split_ck_ends": [1],
+        "split_ck_is_end": [1],
         "split_ck_runtime": [10],
     }
 
 
 def test_a_short_resumed_tail_takes_the_token_recurrence(monkeypatch, k3):
-    """With the default `TAIL_RECURRENT_MAX`, the 1K cell's 1-token tail block
-    reads and writes its row's runtime slot through the token recurrence."""
-    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+    """With the default `TAIL_RECURRENT_MAX_TOKENS`, the 1-token tail block of
+    1025 new tokens after a 128K context, anchored at 1024, reads and writes its
+    row's runtime slot through the token recurrence."""
+    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 6)
     targets, batch = [(0, 7, 1024, 0, 10)], step([1025], cached=[131072])
     plan = k3.split.plan_checkpoint_split(targets, batch)
-    assert [b.tail for b in plan.blocks] == [0, 1]
-    assert plan.values["split_tail"] == [10, 10]
+    # Every tail block is TAIL_RECURRENT_MAX_TOKENS wide (one compiled kernel); the
+    # 1-token row writes after its only token and pads the rest with -1.
+    assert [b.tail_width for b in plan.blocks] == [0, 6]
+    assert plan.values["split_tail"] == [10] * 6 + [10] + [-1] * 5
     split = bound(k3, targets, batch)
-    assert split.blocks[0].tail is None
-    assert split.blocks[1].tail.tolist() == [[[10]], [[10]]]
+    assert split.blocks[0].tail_state_indices is None
+    assert split.blocks[1].tail_state_indices.tolist() == [
+        [[10] * 6],
+        [[10] + [-1] * 5],
+    ]
     # A tail past the limit stays on FlashKDA.
     longer = k3.split.plan_checkpoint_split(targets, step([1031], cached=[1]))
-    assert [b.tail for b in longer.blocks] == [0, 0]
+    assert [b.tail_width for b in longer.blocks] == [0, 0]
 
 
 def test_a_short_block_holding_a_fresh_row_stays_on_flash_kda(monkeypatch, k3):
     """The token recurrence always starts from the row's slot, so a short block
     takes it only when every row in it resumes a state: a fresh prompt sharing
     the resumed row's 1-token tail block keeps the block on FlashKDA."""
-    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 6)
     targets = [(0, 7, 1024, 0, 10)]
     fresh = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 0]))
     assert blocks(fresh)[1] == (1024, 1029, ((0, 1), (1, 5)), 0)
-    assert fresh.values["split_init"] == [1, 1, 0]
-    assert [b.tail for b in fresh.blocks] == [0, 0]
+    assert fresh.values["split_has_initial_state"] == [1, 1, 0]
+    assert [b.tail_width for b in fresh.blocks] == [0, 0]
     # The same block with both rows resuming takes the recurrence.
     resumed = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 8]))
-    assert [b.tail for b in resumed.blocks] == [0, 4]
+    assert [b.tail_width for b in resumed.blocks] == [0, 6]
 
 
 def test_a_fresh_row_starts_its_first_block_from_zero(k3):
     plan = k3.split.plan_checkpoint_split([(0, 7, 1024, 0, 10)], step([1025]))
-    assert plan.values["split_init"] == [0, 1]
+    assert plan.values["split_has_initial_state"] == [0, 1]
 
 
 def test_rungs_cut_in_order_and_end_targets_follow_the_last_block(k3):
     targets = [(0, 8, 15360, 0, 10), (0, 9, 16384, 1, 10), (0, 7, 8192, 0, 10)]
     plan = k3.split.plan_checkpoint_split(targets, step([16384]))
-    assert [(b.start, b.end, b.targets) for b in plan.blocks] == [
+    assert [(b.start, b.end, b.num_targets) for b in plan.blocks] == [
         (0, 8192, 1),
         (8192, 15360, 1),
         (15360, 16384, 1),
     ]
-    assert plan.values["split_init"] == [0, 1, 1]
+    assert plan.values["split_has_initial_state"] == [0, 1, 1]
     assert plan.values["split_ck_slots"] == [7, 8, 9]
     assert plan.values["split_ck_offs"] == [8192, 15360, 16384]
-    assert plan.values["split_ck_ends"] == [1, 1, 1]
+    assert plan.values["split_ck_is_end"] == [1, 1, 1]
 
 
 def test_rows_before_a_cut_share_its_block(k3):
@@ -133,7 +149,7 @@ def test_rows_before_a_cut_share_its_block(k3):
     ]
     assert plan.values["split_cu"] == [0, 512, 1536, 0, 1]
     assert plan.values["split_slots"] == [3, 4, 4]
-    assert plan.values["split_init"] == [0, 1, 1]
+    assert plan.values["split_has_initial_state"] == [0, 1, 1]
     assert plan.values["split_ck_rows"] == [1, 0]
     assert plan.values["split_ck_slots"] == [9, 8]
     assert plan.values["split_ck_runtime"] == [4, 3]
@@ -174,7 +190,7 @@ def test_a_scheduled_prompt_cuts_at_its_anchor(k3):
 
     assert blocks(plan) == [(0, 52, ((0, 12), (12, 52)), 1), (52, 56, ((0, 4),), 0)]
     assert plan.values["split_slots"] == [other.state_slot, *[seq.state_slot] * 2]
-    assert plan.values["split_init"] == [0, 0, 1]
+    assert plan.values["split_has_initial_state"] == [0, 0, 1]
     assert plan.values["split_ck_slots"] == [scratch]
     assert plan.values["split_ck_offs"] == [40]
     assert plan.values["split_ck_runtime"] == [seq.state_slot]
@@ -190,7 +206,7 @@ def test_each_block_carries_its_bounds(k3):
     ]
     assert plan.values["split_cu"] == [0, 100, 150, 0, 50, 120, 0, 30, 130]
     assert plan.values["split_slots"] == [10, 11, 11, 12, 12, 13]
-    assert plan.values["split_init"] == [0, 0, 1, 0, 1, 0]
+    assert plan.values["split_has_initial_state"] == [0, 0, 1, 0, 1, 0]
 
 
 @pytest.mark.parametrize(
@@ -214,10 +230,13 @@ def bound(k3, targets, batch):
 
 
 def call_builder(k3, targets, batch, monkeypatch, off_main=True):
-    b = SimpleNamespace(
+    b = kimi_builder(
+        k3.builder._KimiMLAGDNCommon,
         device="cpu",
         _midstep_targets=lambda batch, grid: targets,
         _kda_off_main=off_main,
+        # Set by `prepare_state_indices` before the builder plans checkpoints.
+        _has_state_fork=any(int(s) >= 0 for s in batch.state_fork_srcs),
         ring_planner=None,
     )
     transfers, make_tensor = [], torch.tensor
@@ -252,16 +271,18 @@ def test_the_builder_adds_the_blocks_to_its_one_transfer(split_on, monkeypatch, 
 
     assert len(transfers) == 1
     split = got.pop("kda_split", None)
-    # The heads stay planned either way.
+    # The heads' rows stay in the one transfer either way.
     assert got["kda_cu"].tolist() == [0, 512, 1537, 2561]
-    assert torch.equal(
-        got["kda_tokens"], torch.cat([torch.arange(1537), torch.arange(512, 1536)])
-    )
     assert sorted(got) == sorted(
         ["rows", "slots", "offs", "is_end", "runtime", "h_rows"]
-        + ["kda_rows", "kda_cu", "kda_tokens"]
+        + ["kda_rows", "kda_cu"]
+        + ([] if split_on else ["kda_tokens"])
     )
     if not split_on:
+        assert torch.equal(
+            got["kda_tokens"],
+            torch.cat([torch.arange(1537), torch.arange(512, 1536)]),
+        )
         assert split is None
         return
     first, second = split.blocks
@@ -307,6 +328,17 @@ def test_no_split_is_planned_off_kimis_paths(
     assert "kda_tokens" in got
 
 
+def test_the_route_is_kimis_own_attribute_with_mains_as_default(k3):
+    """The shared GDN metadata declares no route (the plugins' builders set
+    none); the model reads Kimi's attribute with main's route as the default."""
+    gdn = sys.modules["atom.model_ops.attentions.gdn_attn"]
+    assert "kda_route" not in {
+        f.name for f in dataclasses.fields(gdn.GDNAttentionMetadata)
+    }
+    assert k3.model._kda_route(SimpleNamespace()) == "main"
+    assert k3.model._kda_route(SimpleNamespace(kda_route="split")) == "split"
+
+
 @pytest.mark.parametrize(
     "off_main, fork, ckpt, route",
     [
@@ -315,14 +347,27 @@ def test_no_split_is_planned_off_kimis_paths(
         (True, False, None, "paged"),
         (True, False, {"rows": None}, "paged"),
         (True, False, {"kda_tokens": None}, "main"),
-        (True, False, {"kda_tokens": None, "kda_split": None}, "split"),
+        (True, False, {"kda_split": None}, "split"),
     ],
     ids=["glm-or-bf16-pool", "fork", "none", "end-only", "heads", "split"],
 )
 def test_the_builder_routes_the_step_once(off_main, fork, ckpt, route, k3):
-    builder = SimpleNamespace(_kda_off_main=off_main)
-    meta = SimpleNamespace(has_state_fork=fork, ssm_checkpoints=ckpt)
+    builder = kimi_builder(
+        k3.builder._KimiMLAGDNCommon, _kda_off_main=off_main, _has_state_fork=fork
+    )
+    meta = SimpleNamespace(ssm_checkpoints=ckpt)
     assert k3.builder._KimiMLAGDNCommon._kda_route(builder, meta) == route
+
+
+def test_an_unknown_route_is_refused(k3):
+    """A route only the builder knows would otherwise run from a zero state and
+    never write the final state back."""
+    layer = object.__new__(k3.model.KimiKDAAttention)
+    meta = SimpleNamespace(
+        non_spec_state_indices_tensor=None, non_spec_query_start_loc=None
+    )
+    with pytest.raises(ValueError, match="unknown KDA prefill route"):
+        layer._settle_prefill(*[None] * 6, meta, None, None, None, "spilt")
 
 
 def recurrence(q, k, v, g, beta, **kw):
@@ -380,7 +425,63 @@ CASES = {
     "fresh-rungs-end": ([12], [0], [2], [(0, 5, 4, 0, 2), (0, 6, 8, 0, 2)], 12),
     "rows": ([5, 9], [3, 0], [2, 3], [(1, 6, 7, 0, 3), (0, 7, 5, 1, 2)], 14),
     "token-graph-pad": ([9], [5], [2], [(0, 6, 8, 0, 2)], 16),
+    # Both blocks short and resumed: a 5-token row, then a 4-token block of
+    # two rows, each on the token recurrence.
+    "tail-rows": ([9, 4], [5, 3], [2, 3], [(0, 6, 5, 0, 2)], 13),
 }
+
+
+# chunk_kimi_delta_attn's keywords: every route calls FlashKDA through
+# `_chunk_kda`.
+KDA_KEYS = {
+    "q",
+    "k",
+    "v",
+    "g",
+    "beta",
+    "A_log",
+    "dt_bias",
+    "initial_state",
+    "output_final_state",
+    "use_qk_l2norm_in_kernel",
+    "use_gate_in_kernel",
+    "use_beta_sigmoid_in_kernel",
+    "safe_gate",
+    "lower_bound",
+    "cu_seqlens",
+    "state_v_first",
+    "out",
+    "state_cache",
+    "state_indices",
+    "has_initial_state",
+    "cu_seqlens_cpu",
+}
+#: The pool keywords, None (aiter's defaults) on main's route.
+PAGED_KEYS = ("out", "state_cache", "state_indices", "has_initial_state")
+
+
+def is_main_call(kw):
+    return set(kw) == KDA_KEYS and all(kw[name] is None for name in PAGED_KEYS)
+
+
+def tail_recurrence(calls):
+    """A stand-in `fused_sigmoid_gating_delta_rule_update` doing `recurrence`'s
+    math: each row starts from `ssm_state_indices_in[row, 0]` and writes its
+    state after token t where `ssm_state_indices[row, t]` is a slot."""
+
+    def run(*, q, k, v, o, initial_state, cu_seqlens, **kw):
+        calls.append(cu_seqlens.tolist())
+        read, write = kw["ssm_state_indices_in"], kw["ssm_state_indices"]
+        bounds = cu_seqlens.tolist()
+        for i in range(len(bounds) - 1):
+            state = initial_state[int(read[i, 0])].clone()
+            for j, t in enumerate(range(bounds[i], bounds[i + 1])):
+                state = 0.5 * state + v[0, t, :, :, None] * k[0, t, :, None, :]
+                o[t] = (state * q[0, t, :, None, :]).sum(-1)
+                if int(write[i, j]) >= 0:
+                    initial_state[int(write[i, j])] = state
+
+    return run
 
 
 @pytest.mark.parametrize("case", CASES)
@@ -388,6 +489,14 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     scheduled, cached, slots, targets, height = CASES[case]
     if case == "fresh-rungs-end":
         targets = targets + [(0, 7, 12, 1, 2)]
+    tail_calls = []
+    if case == "tail-rows":
+        monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 6)
+        monkeypatch.setattr(
+            k3.split,
+            "fused_sigmoid_gating_delta_rule_update",
+            tail_recurrence(tail_calls),
+        )
     g = torch.Generator().manual_seed(0)
     H, K, D = 1, 2, 4
     q, k, v, gate = (torch.randn(1, height, H, K, generator=g) for _ in range(4))
@@ -403,11 +512,15 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
     torch.nn.Module.__init__(layer)
     layer.A_log = layer.dt_bias = None
     layer._kda_gate_lower_bound = -5.0
-    layer._chunk_kda = recurrence
+    chunk_calls = []  # what aiter's chunk_kimi_delta_attn receives
+    layer._chunk_kimi_delta_attn = lambda **kw: chunk_calls.append(kw) or recurrence(
+        **kw
+    )
     layer.num_local_heads, layer.head_dim = H, K
 
     left = {}
     for on in ("0", "1"):
+        chunk_calls.clear()
         with monkeypatch.context() as patch:
             if on == "0":
                 heads_only(patch)
@@ -417,12 +530,14 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
             non_spec_state_indices_tensor=torch.tensor(slots, dtype=torch.int32),
             non_spec_query_start_loc=cu.to(torch.int32),
             has_initial_state=has,
-            has_state_fork=False,
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
         )
         meta.kda_route = k3.builder._KimiMLAGDNCommon._kda_route(
-            SimpleNamespace(_kda_off_main=True), meta
+            kimi_builder(
+                k3.builder._KimiMLAGDNCommon, _kda_off_main=True, _has_state_fork=False
+            ),
+            meta,
         )
         pool, conv = pool0.clone(), conv0.clone()
         initial = None
@@ -430,9 +545,22 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
             initial = pool[torch.tensor(slots)].clone()
             initial[~has] = 0
         assert (initial is None) == (on == "1")
-        out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
+        out = layer._settle_prefill(
+            q, k, v, gate, beta, initial, meta, x, conv, pool, meta.kda_route
+        )
         left[on] = (out[:, : cu[-1]], pool, conv)
+        if on == "1":
+            # Each FlashKDA block gets its bounds on the host too: no sync.
+            assert chunk_calls or case == "tail-rows"
+            for kw in chunk_calls:
+                host = kw["cu_seqlens_cpu"]
+                assert host.device.type == "cpu" and host.dtype == torch.int32
+                assert host.tolist() == kw["cu_seqlens"].tolist()
+        else:
+            # Main's route leaves the pool keywords at aiter's defaults.
+            assert chunk_calls and all(is_main_call(kw) for kw in chunk_calls)
 
+    assert tail_calls == ([[0, 5], [0, 4, 8]] if case == "tail-rows" else [])
     for heads, split in zip(left["0"], left["1"]):
         torch.testing.assert_close(split, heads, rtol=0, atol=0)
     written = sorted({t[1] for t in targets} | set(slots))
@@ -444,8 +572,8 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
 @pytest.mark.parametrize("ends", [False, True], ids=["no-checkpoint", "end-targets"])
 def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_writer):
     """A step with no interior checkpoint: route paged (the recurrence reads
-    and writes the pool's slots) against main's gathered state, through the
-    eager `_settle_prefill` and the token-graph `_prefill_recurrence`."""
+    and writes the pool's slots) against main's gathered state, through
+    `_settle_prefill` (token-graph steps keep main's route)."""
     scheduled, cached, slots = [5, 9], [3, 0], [2, 3]
     targets = [(0, 6, 5, 1, 2), (1, 7, 9, 1, 3)] if ends else []
     g = torch.Generator().manual_seed(1)
@@ -463,17 +591,14 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
     torch.nn.Module.__init__(layer)
     layer.A_log = layer.dt_bias = None
     layer._kda_gate_lower_bound = -5.0
-    layer._chunk_kda = recurrence
+    chunk_calls = []  # what aiter's chunk_kimi_delta_attn receives
+    layer._chunk_kimi_delta_attn = lambda **kw: chunk_calls.append(kw) or recurrence(
+        **kw
+    )
     layer.num_local_heads, layer.head_dim = H, K
-    # `_prefill_recurrence`'s conv and main's gather, as torch.
-    layer._conv = lambda *a: (q[0].flatten(1), k[0].flatten(1), v[0].flatten(1))
 
     def gathered(pool, idx, has):
         return pool[idx] * has.view(-1, 1, 1, 1)
-
-    monkeypatch.setattr(
-        sys.modules["atom.model_ops.kimi_k3"], "gather_kda_initial_state", gathered
-    )
 
     left = {}
     for route in ("main", "paged"):
@@ -486,25 +611,32 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
             non_spec_state_indices_in_tensor=None,
             non_spec_query_start_loc=torch.tensor([0, 5, T], dtype=torch.int32),
             has_initial_state=has,
-            has_state_fork=False,
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
         )
         meta.kda_route = k3.builder._KimiMLAGDNCommon._kda_route(
-            SimpleNamespace(_kda_off_main=off_main), meta
+            kimi_builder(
+                k3.builder._KimiMLAGDNCommon,
+                _kda_off_main=off_main,
+                _has_state_fork=False,
+            ),
+            meta,
         )
         assert meta.kda_route == route
         pool, conv = pool0.clone(), conv0.clone()
         initial = gathered(pool, torch.tensor(slots), has) if route == "main" else None
-        out = layer._settle_prefill(q, k, v, gate, beta, initial, meta, x, conv, pool)
-        replay_pool = pool0.clone()
-        replay = layer._prefill_recurrence(
-            x, gate, beta, meta, conv0.clone(), replay_pool
+        chunk_calls.clear()
+        out = layer._settle_prefill(
+            q, k, v, gate, beta, initial, meta, x, conv, pool, meta.kda_route
         )
-        left[route] = (out, pool, conv, replay, replay_pool)
+        left[route] = (out, pool, conv)
+        [kw] = chunk_calls
+        if route == "main":
+            assert is_main_call(kw)
+        else:  # the kernels read and write the pool's slots
+            assert kw["state_cache"] is pool and kw["initial_state"] is None
+            assert kw["state_indices"].tolist() == slots
 
-    for name, main, paged in zip(
-        ("out", "pool", "conv", "replay", "replay pool"), left["main"], left["paged"]
-    ):
+    for name, main, paged in zip(("out", "pool", "conv"), left["main"], left["paged"]):
         torch.testing.assert_close(paged, main, rtol=0, atol=0, msg=name)
     assert not torch.equal(left["paged"][1][slots], pool0[slots])
