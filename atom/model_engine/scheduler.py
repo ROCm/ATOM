@@ -3898,7 +3898,9 @@ class Scheduler:
                 continue
             if action is AdmissionAction.PARK_COUNTED:
                 prefix_waiters.append(seq)
-                _note_if_waiting(set_aside_reasons, seq, decision.reason)
+                # Hundreds can be held at a P/D gate: each reason is noted once.
+                if decision.reason not in set_aside_reasons:
+                    _note_if_waiting(set_aside_reasons, seq, decision.reason)
                 continue
             if action is AdmissionAction.REQUEUE:
                 continue  # `_resolve_waiting_remote_kv` queued it at the tail

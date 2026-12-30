@@ -170,7 +170,7 @@ class SchedulerMetrics:
         }
         gate_seconds = Counter(
             "atom:prefill_admission_gate_seconds",
-            "Seconds each prefill admission gate was closed while a request waited, charged from one scheduling pass to the next; gates closed together each count.",
+            "Seconds each prefill admission gate held a waiting request, charged from one scheduling pass to the next: the gate the pass stopped at, those it set requests aside for, and state_slots and max_num_seqs whenever closed. Several gates each count the whole interval; another gate closed behind the stop is not seen.",
             [*labels, "gate"],
             registry=registry,
         )

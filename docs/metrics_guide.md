@@ -103,7 +103,7 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:pd_admission_pending_kv_bytes` | Gauge, bytes | Physical receive-target bytes those requests hold, per D rank. |
 | `atom:pd_admission_deferred` | Counter, requests | Requests deferred by an admission limit, once per admission wait and `reason` (`bytes`, `free_kv`). |
 | `atom:prefill_admission_stops` | Counter, passes | Scheduling passes that left a request waiting for admission, one per pass, by the `reason` admission stopped (see below), and PP head passes skipped at the in-flight cap while a request waited (`pp_inflight`). |
-| `atom:prefill_admission_gate_seconds` | Counter, s | Wall seconds each admission `gate` (the same names as `reason`) was closed while a request waited, charged from one scheduling pass to the next. Gates closed together each count the whole interval. |
+| `atom:prefill_admission_gate_seconds` | Counter, s | Wall seconds each admission `gate` (the same names as `reason`) held a waiting request, charged from one scheduling pass to the next: the gate the pass stopped at, those it set requests aside for, and `state_slots` and `max_num_seqs` whenever they are closed. Several gates each count the whole interval. |
 | `atom:decode_batch_size` | Histogram, requests | Real decode request rows per forward (`ScheduledBatch.total_seqs_num_decode`). Excludes dummy work and graph padding. |
 | `atom:prefill_request_tokens` | Histogram, tokens | `num_prompt_tokens - batch.num_cached_tokens` at first local prefill dispatch, floored at 0. Once per request. |
 | `atom:prefill_batch_tokens` | Histogram, tokens | `total_tokens_num_prefill` per real forward. One sample per chunk; excludes cached prefix, decode tokens and padding. |
@@ -180,7 +180,9 @@ that does not fit yet; that head was set aside for `state_slots`, `kv_blocks`,
 
 Gate seconds are reported once per pass: with a waiting request, `state_slots`
 and `max_num_seqs` are each judged on their own condition, plus the counted
-stop and every set-aside reason. The time to the next report goes to every gate
+stop and every set-aside reason. A gate closed behind the stop is not seen: a
+full KV pool on a pass the prefill delayer held is charged to `prefill_delay`,
+so the seconds of `kv_blocks` are a lower bound. The time to the next report goes to every gate
 closed now, so shares can sum past 1 and are pass-granular (an interval
 includes the work between two passes, such as a forward). No gate is charged
 while the engine is held or once no request waits, which an engine that runs no
