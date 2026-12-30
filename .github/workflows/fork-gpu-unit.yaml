@@ -1,0 +1,134 @@
+name: Fork GPU unit tests
+
+# Both triggers load the workflow from the base repository. The relay title
+# is only a lookup hint. Never use a relay artifact or execute PR code here.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+  workflow_run:
+    workflows: ["CI Review Relay"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: vars.FORK_GPU_ENABLED == 'true' && (github.event_name == 'workflow_run' || github.event.pull_request.head.repo.fork)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      merge: ${{ steps.check.outputs.merge }}
+      head: ${{ steps.check.outputs.head }}
+      number: ${{ steps.check.outputs.number }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - run: python3 -m pip install PyYAML==6.0.5
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/fork_gpu.py
+      - if: steps.check.outputs.head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.check.outputs.head }}
+          DECISION: ${{ steps.check.outputs.state }}
+        run: |
+          state=pending
+          case "$DECISION" in
+            wait) message="Waiting for a maintainer to approve this commit" ;;
+            run) message="Approved; GPU tests requested" ;;
+            skip) message="No GPU test paths changed"; state=success ;;
+            *) exit 1 ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context="Fork GPU unit tests" -f state="$state" -f description="$message" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+  test:
+    needs: authorize
+    if: needs.authorize.outputs.merge != ''
+    # Only disposable, isolated machines. Never route to the shared pool.
+    runs-on: atom-fork-gpu-ephemeral
+    timeout-minutes: 120
+    concurrency: fork-gpu-${{ needs.authorize.outputs.merge }}
+    permissions:
+      contents: read
+    env:
+      CONTAINER_NAME: atom_fork_gpu
+      ATOM_PYTHON_TAG: cp312
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - run: bash .github/scripts/gpu_host_health_check.sh
+      - name: Download aiter from the trusted checkout
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/download_aiter_wheel.sh
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.authorize.outputs.merge }}
+          path: candidate
+          persist-credentials: false
+      - name: Start a clean container without credentials or shared caches
+        run: |
+          docker run -d --name "$CONTAINER_NAME" --device=/dev/kfd --device=/dev/dri \
+            --group-add video --shm-size=64g -v "$PWD/candidate:/workspace" \
+            -w /workspace rocm/atom-dev:latest sleep infinity
+          bash .github/scripts/install_aiter_wheel.sh
+          docker cp .github/scripts/run_gpu_unit_tests.sh "$CONTAINER_NAME:/tmp/gpu.sh"
+          docker cp .github/scripts/run_compile_only_unit_tests.sh "$CONTAINER_NAME:/tmp/compile.sh"
+      - name: Install candidate and run both suites
+        run: |
+          docker exec "$CONTAINER_NAME" bash -ec '
+            git config --global --add safe.directory /workspace
+            pip install --upgrade "pybind11>=3.0.1"
+            pip install -e ".[tracing,grpc,test]"
+            bash /tmp/compile.sh
+            bash /tmp/gpu.sh
+          '
+      - if: always()
+        run: docker rm -f "$CONTAINER_NAME" || true
+
+  report:
+    needs: [authorize, test]
+    if: always() && needs.authorize.outputs.merge != ''
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+      pull-requests: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - run: python3 -m pip install PyYAML==6.0.5
+      - id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/fork_gpu.py
+      - if: steps.verify.outputs.merge == needs.authorize.outputs.merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head }}
+          PR: ${{ needs.authorize.outputs.number }}
+          MERGE_SHA: ${{ needs.authorize.outputs.merge }}
+          RESULT: ${{ needs.test.result }}
+        run: |
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.merge_commit_sha')
+          [[ "$current" == "$MERGE_SHA" ]] || exit 1
+          state=failure
+          [[ "$RESULT" != success ]] || state=success
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+            -f context="Fork GPU unit tests" -f state="$state" \
+            -f description="GPU and compile-only tests: $RESULT" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
