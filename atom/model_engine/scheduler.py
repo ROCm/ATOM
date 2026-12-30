@@ -3384,6 +3384,8 @@ class Scheduler:
             `max_model_len // block_size` cols and would crash with a
             broadcast error at prepare-time. (Checked first since it's the
             usual actionable cause.)
+          - drafting, and a prompt so close to `max_model_len` that the steps
+            it always runs leave those cols (`_drafting_prompt_limit`)
           - prompt longer than `max_num_batched_tokens` AND chunked prefill
             disabled → no single prefill forward can ever fit it (with chunked
             prefill enabled, the prompt is split across steps and this is fine)

@@ -425,7 +425,8 @@ class CoreManager:
         # an api_server <-> engine_core_mgr import cycle). Stays None on every
         # path that never streams, which the output thread checks for.
         self._flush_stream_batch_fn = None
-        # Longest prompt the KV pool can hold, reported by each rank's READY.
+        # Longest prompt an engine admits (`Scheduler.max_prompt_tokens`: the KV
+        # pool's limit, or speculation's), reported by each rank's READY.
         # None until the first one arrives, and thereafter the smallest across
         # ranks: a DP rank sizes its pool from its own free memory, so a prompt
         # is only safe to admit if it fits wherever the router sends it.
