@@ -61,6 +61,7 @@ def worker(*, producer, tp, pp=(0, 1)):
     conn.dp_rank = conn.dcp_rank = 0
     conn.dcp_size = conn.dcp_interleave_size = 1
     conn.local_ip, conn.rpc_port, conn.ib_device = "10.0.0.2", 42000, None
+    conn.base_handshake_port, conn.dp_size = P_PORT, 1
     conn._side_channel_port = P_PORT + mc._port_offset(0, *tp, *pp, 1)
     conn._notification_port, conn._num_local_layers = 42001, 0
     conn._write_request_error = None
@@ -72,8 +73,9 @@ def worker(*, producer, tp, pp=(0, 1)):
     return conn
 
 
-def prefilled(sched, ranks):
-    """Run one request through its prefill and hand it off."""
+def prefilled(sched):
+    """Run one request through its prefill and hand it off: the request, and the
+    metadata by which its ranks save it."""
     seq = Sequence(
         PROMPT,
         4,
@@ -94,22 +96,33 @@ def prefilled(sched, ranks):
     )
     meta = sched.kv_connector.build_connector_meta()
     assert seq.id in meta.reqs_to_save and seq.id in sched.deferred_free_blocks
-    for conn in ranks:
-        conn.start_load_kv(meta)
-    return seq
+    return seq, meta
 
 
 def deliver(sent, ranks):
     """Each message reaches the prefill rank that listens where it was sent."""
     for addr, (kind, payload) in sent:
-        port = int(addr.removeprefix(f"tcp://{P_HOST}:"))
+        port = int(addr.rpartition(":")[2])
         (conn,) = (r for r in ranks if r._side_channel_port == port)
         message = mc.msgpack.loads(payload)
         if kind == mc.MSG_WRITE_REQUEST:
             conn._execute_transfer(message)
+        elif kind == mc.MSG_RETIRE_SOURCE:
+            conn._on_retire_source(message["transfer_id"], message["answer"])
+        elif kind == mc.MSG_SOURCE_RETIRED:
+            conn._on_source_retired(message["transfer_id"], message["pp_rank"])
         else:
             assert kind == mc.MSG_RELEASE
             conn._on_release(message["transfer_id"], message["consumer_tp_size"])
+
+
+def pp_ranks(p_tp):
+    """The ranks of a prefill of two stages, stage 0 first."""
+    return [
+        worker(producer=True, tp=(rank, p_tp), pp=(stage, PP))
+        for stage in range(PP)
+        for rank in range(p_tp)
+    ]
 
 
 def received(p_seq, d_tp):
@@ -128,13 +141,11 @@ def received(p_seq, d_tp):
 )
 def test_a_pp_prefill_frees_a_source_with_the_last_decode_ranks_release(p_tp, d_tp):
     prefill = engine_scheduler("kv_producer", p_tp, PP)
-    ranks = [
-        worker(producer=True, tp=(rank, p_tp), pp=(stage, PP))
-        for stage in range(PP)
-        for rank in range(p_tp)
-    ]
+    ranks = pp_ranks(p_tp)
     head = ranks[:p_tp]
-    p_seq = prefilled(prefill, ranks)
+    p_seq, save = prefilled(prefill)
+    for conn in ranks:
+        conn.start_load_kv(save)
 
     d_seq, meta = received(p_seq, d_tp)
     aggregator = KVOutputAggregator(p_tp)
@@ -153,6 +164,73 @@ def test_a_pp_prefill_frees_a_source_with_the_last_decode_ranks_release(p_tp, d_
     assert not p_seq.block_table and not prefill.deferred_free_blocks
 
 
+@pytest.mark.parametrize("p_tp, d_tp", [(2, 1), (4, 2), (2, 3), (2, 4)])
+def test_releases_ahead_of_their_save_count_when_it_comes(p_tp, d_tp):
+    """A rank that no decode rank asks for KV has no write to wait for its save. The
+    others have, but a receive can fail before."""
+    prefill, ranks = engine_scheduler("kv_producer", p_tp, PP), pp_ranks(p_tp)
+    p_seq, save = prefilled(prefill)
+    d_seq, meta = received(p_seq, d_tp)
+    releases = []
+    for rank in range(d_tp):
+        d_rank = worker(producer=False, tp=(rank, d_tp))
+        d_rank.start_load_kv(meta)
+        d_rank._fail_recv(d_seq.id)
+        releases += d_rank.sent
+    last, *early = releases  # the first goes to a rank that is asked for KV
+    deliver(early, ranks)
+    for conn in ranks:
+        conn.start_load_kv(save)
+    aggregator = KVOutputAggregator(p_tp)
+
+    def poll():
+        done = aggregator.aggregate([conn.get_finished() for conn in ranks[:p_tp]])
+        prefill._update_from_kv_xfer_finished(done)
+
+    poll()
+    assert p_seq.block_table  # one release is still to come
+    deliver([last], ranks)
+    poll()
+    assert not p_seq.block_table and not prefill.deferred_free_blocks
+    for conn in ranks[:p_tp]:
+        deliver(conn.sent, ranks)
+    assert not any(conn._unpulled.held for conn in ranks)
+
+
+@pytest.mark.parametrize("freed_by", ["release", "abort"])
+def test_a_release_after_its_source_was_freed_is_not_kept(freed_by):
+    ranks = pp_ranks(1)
+    p_seq, save = prefilled(engine_scheduler("kv_producer", 1, PP))
+    for conn in ranks:
+        conn.start_load_kv(save)
+    transfer_id = save.reqs_to_save[p_seq.id].transfer_id
+    head, stage1 = ranks
+    if freed_by == "release":
+        head._on_release(transfer_id, 1)
+    else:
+        head._abort_unpulled_sends([p_seq.id])
+        deliver(head.sent, ranks)
+        deliver(stage1.sent, ranks)
+    assert head.get_finished().finished_sending == {p_seq.id}
+    head._on_release(transfer_id, 1)
+    assert not head.get_finished().finished_sending
+    assert not head._unpulled.early_releases
+
+
+def test_a_release_whose_save_does_not_come_is_forgotten(monkeypatch):
+    monkeypatch.setattr(mc, "PP_LET_GO_LIMIT", 4)
+    p_seq, save = prefilled(engine_scheduler("kv_producer", 1, PP))
+    head, _ = pp_ranks(1)
+    for transfer_id in ("a", "b", "c", "d", "e"):
+        head._on_release(transfer_id, 1)
+    assert list(head._unpulled.early_releases) == ["b", "c", "d", "e"]
+    # Nor does it free a source saved later than a write request waits for it.
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", -1)
+    head._on_release(save.reqs_to_save[p_seq.id].transfer_id, 1)
+    head.start_load_kv(save)
+    assert not head.get_finished().finished_sending
+
+
 @pytest.mark.parametrize(
     "p_tp, d_tp", [(1, 2), (2, 2), (2, 3), (2, 4), (2, 1), (4, 2), (3, 2)]
 )
@@ -164,7 +242,9 @@ def test_a_prefill_without_pp_frees_a_source_with_its_last_write(p_tp, d_tp):
         conn._execute_block_transfer = lambda *args, **kwargs: True
         conn._notify_transfer_result = lambda request, *, success: None
         conn._send_executor = SimpleNamespace(submit=lambda job, *args: job(*args))
-    p_seq = prefilled(prefill, ranks)
+    p_seq, save = prefilled(prefill)
+    for conn in ranks:
+        conn.start_load_kv(save)
 
     d_seq, meta = received(p_seq, d_tp)
     aggregator = KVOutputAggregator(p_tp)

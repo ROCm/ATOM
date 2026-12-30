@@ -1369,6 +1369,16 @@ class _Retiring:
 
 
 @dataclass
+class _EarlyReleases:
+    """PP stage 0: the decode ranks' releases of a source that came before this
+    rank's save of it, and when the last one did."""
+
+    count: int
+    num_releases: int
+    came_at: float
+
+
+@dataclass
 class _UnpulledSends:
     """A producer's bookkeeping for `_expire_unpulled_sends`, all under
     `_completed_prefills_lock`. At PP, stage 0 keeps the clocks and decides;
@@ -1407,6 +1417,11 @@ class _UnpulledSends:
     let_go_before_save: OrderedDict[TransferId, float] = field(
         default_factory=OrderedDict
     )
+    # PP stage 0: releases ahead of their source's save, newest last
+    # (`PP_LET_GO_LIMIT`), until that save counts them (`_await_release`).
+    early_releases: OrderedDict[TransferId, _EarlyReleases] = field(
+        default_factory=OrderedDict
+    )
     # PP stage 0: sources it retires, until every later stage said no write of
     # it runs there.
     retiring: dict[TransferId, _Retiring] = field(default_factory=dict)
@@ -1430,6 +1445,13 @@ class _UnpulledSends:
         while record and now - next(iter(record.values())) > RETIRED_SEND_REFUSE_S:
             record.popitem(last=False)
         record[transfer_id] = now
+
+    def note_early_release(self, transfer_id: TransferId, num_releases: int) -> None:
+        """PP stage 0: a release of ``transfer_id`` came before its save."""
+        early = self.early_releases.get(transfer_id)
+        count = 1 if early is None else early.count + 1
+        early = _EarlyReleases(count, num_releases, time.monotonic())
+        _add_capped(self.early_releases, transfer_id, early, PP_LET_GO_LIMIT)
 
     def forget_owner(self, transfer_id: TransferId) -> ReqId | None:
         """PP: drop ``transfer_id``'s request maps; its request, if known."""
@@ -2517,10 +2539,13 @@ class MooncakeConnector(KVConnectorBase):
         source's transfer id to its request): this stage holds them, so it may
         write them, until stage 0 frees them. Stage 0 also starts their idle
         clock: their decode ranks' releases free them (`_record_release`), or
-        the sweep retires them across the stages. A later stage skips a source
-        it already let go: its save came after stage 0 freed it."""
+        the sweep retires them across the stages. Releases that came first count
+        now, unless this save is later than a write request would have waited for
+        it (``PREFILL_LOOKUP_TIMEOUT``). A later stage skips a source it already
+        let go: its save came after stage 0 freed it."""
         now = time.monotonic()
         state = self._unpulled
+        early_releases: list[tuple[TransferId, _EarlyReleases]] = []
         with self._completed_prefills_cv:
             for transfer_id, req_id in dict(sources).items():
                 if state.let_go_before_save.pop(transfer_id, None) is not None:
@@ -2534,8 +2559,17 @@ class MooncakeConnector(KVConnectorBase):
                     state.source_of[req_id] = transfer_id
                     state.idle_since[transfer_id] = now
                     state.oldest = min(state.oldest, now)
+                    early = state.early_releases.pop(transfer_id, None)
+                    if (
+                        early is not None
+                        and now - early.came_at <= PREFILL_LOOKUP_TIMEOUT
+                    ):
+                        early_releases.append((transfer_id, early))
             # A write request that came ahead of its save waits for it.
             self._completed_prefills_cv.notify_all()
+        for transfer_id, early in early_releases:
+            for _ in range(early.count):
+                self._record_release(transfer_id, early.num_releases)
 
     def _stage_listener_path(self, pp_rank: int) -> str:
         """The write listener of the same DP/TP position at PP stage
@@ -3736,11 +3770,15 @@ class MooncakeConnector(KVConnectorBase):
         tells the later stages to stop holding it. A release counts only for a
         source stage 0 holds or is retiring: a duplicate, or one that comes
         after the sweep freed the source, finds nothing; the check and the free
-        are one critical section with the sweep's.
+        are one critical section with the sweep's. One that comes before this
+        rank's save waits for it on record (`_await_release`): a rank that no
+        decode rank asks for KV has no write that comes after the save.
         """
         state = self._unpulled
         with self._completed_prefills_lock:
             if transfer_id not in state.held and transfer_id not in state.retiring:
+                if transfer_id not in state.let_go_ids:
+                    state.note_early_release(transfer_id, num_releases)
                 return
             count = self._release_count.get(transfer_id, 0) + 1
             if count < num_releases:

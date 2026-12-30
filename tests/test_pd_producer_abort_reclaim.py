@@ -703,7 +703,8 @@ class _PPRig(_Rig):
 
     def assert_forgotten(self):
         """No record of any source is left on either stage, but the bounded
-        record of ids each let go (`let_go_ids`)."""
+        records of ids each let go (`let_go_ids`) and of releases of a source
+        never saved (`early_releases`)."""
         for worker in (self.worker, self.stage1):
             state = worker._unpulled
             assert not (
