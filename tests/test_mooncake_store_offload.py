@@ -142,6 +142,19 @@ class FakeCluster:
         self.raise_on: str | None = None
         # Lookup results every store answers, as `FakeStore.exist_codes`.
         self.exist_codes: dict[str, int] = {}
+        # The masters' clock, advanced by hand, and per master when each key's
+        # read lease ends: a put grants none, a get or an `exists` that finds the
+        # key 10 s, a probe nothing.
+        self.now = 0.0
+        self.leases: dict[str, dict[str, float]] = {}
+
+    def evict(self, master: str, num_keys: int) -> set[str]:
+        """The master's eviction: the keys with the oldest lease end go."""
+        objects, leases = self.objects[master], self.leases[master]
+        victims = sorted(objects, key=lambda key: leases.get(key, 0.0))[:num_keys]
+        for key in victims:
+            del objects[key]
+        return set(victims)
 
     def new_store(self) -> FakeStore:
         store = FakeStore(self)
@@ -160,10 +173,12 @@ class FakeStore:
     def __init__(self, cluster: FakeCluster) -> None:
         self.cluster = cluster
         self.objects: dict[str, bytes] = {}
+        self.leases: dict[str, float] = {}
         self.groups: dict[str, str] = {}
         # Each put's group ids; None for a put without a ReplicateConfig.
         self.put_group_ids: list[list[str] | None] = []
         self.setup_args: tuple | None = None
+        self.setup_options: dict | None = None
         self.registered: dict[int, int] = {}
         self.calls: list[tuple] = []
         self.put_codes: dict[str, int] = {}
@@ -176,12 +191,14 @@ class FakeStore:
         self.raise_on: str | None = None
         self.closed = False
 
-    def setup(self, *args):
+    def setup(self, *args, **options):
         self.setup_args = args
+        self.setup_options = options
         rc = self.cluster.setup_rc_of.get(args[6], self.cluster.setup_rc)
         if rc:
             return rc
         self.objects = self.cluster.objects.setdefault(args[6], {})
+        self.leases = self.cluster.leases.setdefault(args[6], {})
         self.groups = self.cluster.groups.setdefault(args[6], {})
         self.markers = self.cluster.markers.setdefault(args[6], {})
         return 0
@@ -207,15 +224,31 @@ class FakeStore:
         if call in (self.raise_on, self.cluster.raise_on):
             raise RuntimeError(f"{call} blew up")
 
-    def batch_is_exist(self, keys):
-        self.calls.append(("exists", list(keys)))
-        self._maybe_raise("exists")
+    def _present(self, keys):
         return [
             self.exist_codes.get(
                 k, self.cluster.exist_codes.get(k, int(k in self.objects))
             )
             for k in keys
         ]
+
+    def _lease(self, key):
+        self.leases[key] = self.cluster.now + store_client.READ_LEASE_S
+
+    def batch_is_exist(self, keys):
+        self.calls.append(("exists", list(keys)))
+        self._maybe_raise("exists")
+        codes = self._present(keys)
+        for key, code in zip(keys, codes):
+            if code == 1:
+                self._lease(key)
+        return codes
+
+    def batch_probe_key(self, keys, policy="none", candidate_size=1):
+        assert policy == "none"  # any other grants a lease
+        self.calls.append(("probe", list(keys)))
+        self._maybe_raise("probe")
+        return self._present(keys)
 
     def batch_put_from(self, keys, ptrs, sizes, config=None):
         self.calls.append(("put", list(keys)))
@@ -234,6 +267,7 @@ class FakeStore:
                     # An existing key is a success and keeps its bytes and group.
                     if key not in self.objects:
                         self.objects[key] = ctypes.string_at(ptr, size)
+                        self.leases[key] = self.cluster.now
                         if group_ids and group_ids[index]:
                             self.groups[key] = group_ids[index]
                     code = 0
@@ -257,6 +291,7 @@ class FakeStore:
                 else:
                     if not self.cluster.silent_gets:
                         ctypes.memmove(ptr, data, len(data))
+                    self._lease(key)
                     code = len(data)
             codes.append(code)
         return codes
@@ -4710,6 +4745,66 @@ def test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread(
             worker.register_kv_caches(_kv_caches(), num_blocks=8)
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize("base", [None, 19300])
+def test_a_worker_serves_its_clients_metrics_on_its_own_port(
+    cluster, monkeypatch, base
+):
+    """Two DP replicas of two pipeline stages: four workers, four ports."""
+    use_one_rank(monkeypatch)
+    monkeypatch.setattr(
+        MooncakeStoreOffloadConnector, "_open_load_terminal_pusher", lambda _self: None
+    )
+    options = []
+    for dp_rank in range(2):
+        for pp_rank in range(2):
+            config = _config(
+                extra=_extra(
+                    save_pool_mib=1, load_pool_mib=1, worker_metrics_port_base=base
+                ),
+                pp=2,
+                parallel_config=SimpleNamespace(
+                    data_parallel_size=2,
+                    data_parallel_rank=dp_rank,
+                    pipeline_parallel_rank=pp_rank,
+                ),
+            )
+            worker = MooncakeStoreOffloadConnector(config)
+            try:
+                worker.register_kv_caches(_kv_caches(), num_blocks=8)
+                options.append(cluster.stores[-1].setup_options)
+            finally:
+                worker.close()
+    assert options == [
+        (
+            {}
+            if base is None
+            else {"enable_client_http_server": True, "client_http_port": base + i}
+        )
+        for i in range(4)
+    ]
+
+
+@pytest.mark.parametrize("base", [0, -1, "19300", 19300.0, True])
+def test_a_metrics_port_base_that_is_no_port_is_refused(base):
+    with pytest.raises(ValueError, match="worker_metrics_port_base must be"):
+        parse_mooncake_store_config(_extra(worker_metrics_port_base=base))
+
+
+def test_a_metrics_port_base_is_refused_under_pcp(cluster):
+    config = _config(extra=_extra(worker_metrics_port_base=19300))
+    config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="does not support --prefill-context"):
+        MooncakeStoreOffloadConnector(config)
+
+
+@pytest.mark.parametrize("dp,pp,tp", [(2, 1, 1), (1, 2, 1), (1, 1, 2)])
+def test_a_metrics_port_past_the_last_is_refused_at_startup(cluster, dp, pp, tp):
+    config = _config(extra=_extra(worker_metrics_port_base=65535), pp=pp, tp=tp)
+    config.parallel_config.data_parallel_size = dp
+    with pytest.raises(ValueError, match="last of 2 workers port 65536"):
+        MooncakeStoreOffloadConnector(config)
 
 
 def test_a_failed_probe_stops_startup_and_releases_the_pool(cluster, one_rank):

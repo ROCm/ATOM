@@ -1152,7 +1152,7 @@ def test_a_slot_that_does_not_hold_the_draft_still_reads_its_true_q(others):
 
 
 @pytest.mark.parametrize("temperature", [0.3, 1.0])
-@pytest.mark.parametrize("num_q_candidates", [256, 300, 512, 1024])
+@pytest.mark.parametrize("num_q_candidates", [16, 256, 300, 512, 1024])
 def test_the_first_token_follows_p_at_any_num_q_candidates(
     num_q_candidates, temperature
 ):
