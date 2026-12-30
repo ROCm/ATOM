@@ -4003,12 +4003,11 @@ class Scheduler:
                 self._inflight_prefix_wait.pop(seq.id, None)
                 continue
 
-            # Refresh, not a duplicate of the set above: that one is guarded
-            # on the field being empty, so a seq re-admitted after `preempt()`
-            # would keep its previous admission's hit. Unconditional here, where
-            # the request is certain to prefill locally. The only path reaching
-            # this with an inherited PD hit is a *failed* remote recv, and there
-            # the local hit is the truthful number.
+            # Refresh, not a duplicate of the set above: that one keeps a hit
+            # the producer reported. Unconditional here, where the request is
+            # certain to prefill locally. What reaches this with an inherited
+            # P/D hit is a decode's request re-admitted after `preempt()`: it
+            # recomputes here, so the local hit is the truthful number.
             seq.prefix_cache_hit_tokens = seq.num_cached_tokens
             self._resume_prefill(
                 seq,
@@ -5470,9 +5469,12 @@ class Scheduler:
         # under DCP, and is what EngineStats uses, so the user-visible number
         # and the internal hit rate cannot disagree.
         #
-        # Guard: PD decode consumer inherits hit from prefill node;
-        # don't clobber with the local hit (always 0 on consumer).
-        if not seq.prefix_cache_hit_tokens:
+        # Guard: a P/D decode reports the hit its producer sent, 0 included, not
+        # its own, which only saved a transfer.
+        if (
+            not seq.kv_transfer_params
+            or "prefix_cache_hit_tokens" not in seq.kv_transfer_params
+        ):
             # The gated HBM hit, not the chunk floor `allocate` may have
             # lowered `num_cached_tokens` to. `[floor, hbm)` is refilled
             # from CPU but was already resident; recording the floor makes

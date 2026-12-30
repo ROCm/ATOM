@@ -114,6 +114,27 @@ class PeerEmbedding:
         self.view.close()
 
 
+def peer_embedding_fits(model, tp: int, dp: int) -> bool:
+    """Whether a runner of ``tp`` TP ranks and ``dp`` DP attention ranks can
+    read ``model.embed`` as one gather from every rank's vocab shard
+    (``PeerEmbedding``): vocab-parallel over its TP > 1 ranks, no DP
+    attention, bf16 rows. The ranks may still refuse the exchange where they
+    map it (``shared_peer_embedding``): the V4.1 mono runner binds it
+    (``V41MonoDecodeRunner._bind_embedding``) and its preload holds the keys
+    both ways (``runner_aot.runner_keys``)."""
+    # imported here: ``embed_head`` binds aiter's kernels when imported, which
+    # needs a GPU (the compile-only suite has none)
+    from atom.model_ops.embed_head import VocabParallelEmbedding
+
+    embed = model.embed
+    return (
+        isinstance(embed, VocabParallelEmbedding)
+        and embed.tp_size == tp > 1
+        and dp == 1
+        and embed.weight.dtype == torch.bfloat16
+    )
+
+
 # each embedding's one ``PeerEmbedding`` (``shared_peer_embedding``)
 _SHARED: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
