@@ -345,6 +345,9 @@ class UtilityRecapture:
             blocked = "engine is not drained (requests are still running)"
         else:
             try:
+                # The capture writes to KV blocks, and a DP rank may have started a
+                # save after it answered `drained`.
+                handler.engine.finish_kv_transfers(time.monotonic() + capture_timeout)
                 handler.scheduler.release_held_kv()
             except Exception as exc:
                 logger.exception(f"{handler.label}: release_held_kv failed")

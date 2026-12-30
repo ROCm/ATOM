@@ -41,8 +41,6 @@ class FakeConnector:
 
 
 class FakeScheduler:
-    admission_closed = False
-
     def __init__(self, deferred=None, connector=None):
         self.deferred_free_blocks = dict(deferred or {})
         self.kv_connector = connector
@@ -196,18 +194,6 @@ def test_only_a_drain_asks_for_metadata_that_starts_nothing(engine):
         setattr(connector, unasked, None)
         engine(connector=connector)._advance_idle_kv_transfer(not drain)
         assert connector.builds == 1
-
-
-def test_an_idle_engine_with_admission_closed_starts_nothing():
-    """Its peers may still run: it has answered `drained`, and once they have too
-    `POST /recapture` writes to KV blocks."""
-    connector = FakeConnector(pending=True)
-    connector.build_connector_meta = None
-    proc = _engine(connector=connector)
-    proc.scheduler.admission_closed = True
-    proc._advance_idle_kv_transfer()
-    assert connector.builds == 1
-    assert proc.scheduler.state_publishes == 2  # a parked state load still leaves
 
 
 def test_idle_drain_ships_metadata_to_every_stage():

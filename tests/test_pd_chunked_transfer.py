@@ -1107,7 +1107,6 @@ def test_idle_engine_dispatches_terminal_metadata_to_all_stages(pp_size, chunked
         ),
         _publish_state_loads=lambda: None,
         _publish_state_stores=lambda: None,
-        admission_closed=False,
     )
     core.runner_mgr = MagicMock()
     core.pp_transport = MagicMock()
@@ -1657,7 +1656,6 @@ def test_idle_dispatch_accepts_terminal_producers_and_offload(
         kv_connector=connector,
         _publish_state_loads=lambda: None,
         _publish_state_stores=lambda: None,
-        admission_closed=False,
     )
     core.runner_mgr = MagicMock()
     core.pp_transport = MagicMock()

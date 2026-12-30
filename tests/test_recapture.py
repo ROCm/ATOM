@@ -226,6 +226,26 @@ def test_a_rank_that_cannot_capture_refuses_before_anything_is_dropped():
     assert handler._recapture.fault is None, "nothing changed"
 
 
+def test_the_kv_transfers_in_flight_end_before_the_capture_writes():
+    """A DP rank may have started a save after it answered `drained`."""
+    engine, runners, rounds = _engine(_idle()), _Runners(_rank()), [2]
+
+    def advance(dispatch_new):
+        assert not dispatch_new and not runners.asked
+        rounds[0] -= 1
+
+    engine.has_pending_kv_work = lambda: rounds[0] > 0
+    engine._advance_idle_kv_transfer = advance
+    handler = _handler(engine, runners)
+    assert handler._handle_recapture({})["result"]["status"] == "ok"
+    assert rounds == [0] and runners.asked == ["recapture_graphs"]
+    # One that never reports back: the engine votes no, and nothing is written.
+    runners.asked.clear()
+    rounds[0] = 1 << 30
+    result = handler._handle_recapture({"timeout": 0.05})["result"]
+    assert result["status"] == "refused" and "still in flight" in result["error"]
+
+
 def test_a_rank_whose_graphs_could_not_be_recorded_fails_the_whole_engine():
     # The ranks voted: the one whose capture worked dropped its graphs too.
     engine = _engine(_idle())
