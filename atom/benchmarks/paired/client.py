@@ -11,6 +11,7 @@ import socket
 import threading
 from contextlib import closing, suppress
 from dataclasses import dataclass
+from time import monotonic
 from urllib.parse import urlsplit
 
 
@@ -38,7 +39,6 @@ def _stream(response):
         chunk = json.loads(data)
         if "error" in chunk:
             raise ValueError("stream error")
-        usage = chunk.get("usage") or usage
         for choice in chunk.get("choices", []):
             if choice.get("index", 0) or finish:
                 raise ValueError("unexpected streamed choice")
@@ -47,13 +47,24 @@ def _stream(response):
                 raise ValueError("unexpected tool calls")
             text.append(delta.get("content") or "")
             finish = choice.get("finish_reason")
+        # Earlier usage frames can be progress snapshots. Only the terminal
+        # choice or a later usage-only frame can report the final counts.
+        if finish and chunk.get("usage") is not None:
+            usage = chunk["usage"]
     raise ValueError("incomplete stream")
 
 
 class _PendingRequest:
-    def __init__(self):
+    def __init__(self, timeout):
+        self.deadline = monotonic() + timeout
         self.cancelled = threading.Event()
         self.sock = None
+
+    def check_active(self):
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError
+        if monotonic() >= self.deadline:
+            raise TimeoutError("chat request deadline exceeded")
 
     def cancel(self):
         self.cancelled.set()
@@ -82,13 +93,11 @@ def post(url, body, timeout, pending):
     port = endpoint.port if endpoint.port is not None else cls.default_port
     connection = cls(endpoint.hostname, port, timeout=timeout)
     try:
-        if pending.cancelled.is_set():
-            raise asyncio.CancelledError
+        pending.check_active()
         connection.connect()
         # Keep the socket even if getresponse() detaches it from the connection.
         pending.sock = connection.sock
-        if pending.cancelled.is_set():
-            raise asyncio.CancelledError
+        pending.check_active()
         connection.request(
             "POST",
             endpoint.path.rstrip("/") + "/chat/completions",
@@ -100,7 +109,11 @@ def post(url, body, timeout, pending):
         with closing(connection.getresponse()) as response:
             if response.status != 200:
                 raise RuntimeError(f"chat HTTP status {response.status}")
-            return _stream(response) if body.get("stream") else json.load(response)
+            result = _stream(response) if body.get("stream") else json.load(response)
+            # The event loop may be busy scoring another task when the
+            # deadline passes. Check completion here, in the HTTP worker.
+            pending.check_active()
+            return result
     finally:
         connection.close()
 
@@ -130,7 +143,7 @@ class Chat:
         }
         if self.first_request is None:
             self.first_request = identity["request"]
-        pending = _PendingRequest()
+        pending = _PendingRequest(self.timeout)
         worker = asyncio.create_task(
             asyncio.to_thread(
                 post, self.url, dict(body, model=self.model), self.timeout, pending
@@ -139,7 +152,7 @@ class Chat:
         try:
             # A socket timeout alone resets on every read, including SSE
             # heartbeats. wait leaves the thread joinable on expiry or cancellation.
-            await asyncio.wait([worker], timeout=self.timeout)
+            await asyncio.wait([worker], timeout=pending.deadline - monotonic())
             if not worker.done():
                 raise TimeoutError("chat request deadline exceeded")
             result = worker.result()

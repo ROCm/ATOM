@@ -72,9 +72,10 @@ class PairedAgent(BaseAgent):
                     set(data) != {"command"}
                     or not isinstance(command, str)
                     or not command.strip()
+                    or "\x00" in command
                 ):
                     invalid += 1
-                    output = "Expected a non-empty command string."
+                    output = "Expected a non-empty command string without NUL."
                 else:
                     output, timed_out = await run_command(
                         environment, command, deadline

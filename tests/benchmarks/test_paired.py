@@ -101,9 +101,11 @@ def test_compare_refuses_different_prompt_ids_of_same_length(tmp_path, api):
         main(["compare", str(a), str(b)])
 
 
-def test_heartbeats_cannot_extend_request_deadline():
+@pytest.mark.parametrize("busy_loop", [False, True])
+def test_heartbeats_cannot_extend_request_deadline(busy_loop):
     released = threading.Event()
     disconnected = threading.Event()
+    sent = threading.Event()
     heartbeats = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -112,12 +114,22 @@ def test_heartbeats_cannot_extend_request_deadline():
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if busy_loop:
+                # Simulate another task scoring synchronously. Do not process
+                # the asyncio timeout until the worker has finished.
+                self.server.loop.call_soon_threadsafe(released.wait, 5)
             try:
                 # Bound even a broken client's wait so the test cannot hang.
-                for _ in range(100):
+                for _ in range(25 if busy_loop else 100):
                     self.wfile.write(b": heartbeat\n\n")
                     heartbeats.append(1)
                     time.sleep(0.05)
+                if busy_loop:
+                    self.wfile.write(
+                        b'data: {"choices":[{"delta":{"content":"late"},"finish_reason":"stop"}],'
+                        b'"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\ndata: [DONE]\n'
+                    )
+                    sent.set()
             except OSError:
                 disconnected.set()
 
@@ -128,6 +140,7 @@ def test_heartbeats_cannot_extend_request_deadline():
             released.set()
 
     async def request(url):
+        server.loop = asyncio.get_running_loop()
         with pytest.raises(TimeoutError, match="deadline exceeded"):
             await Chat(url, "test", {"stream": True}, 1)([])
         # Check before asyncio.run shuts down its executor.
@@ -141,7 +154,8 @@ def test_heartbeats_cannot_extend_request_deadline():
         thread.start()
         try:
             asyncio.run(request(f"http://127.0.0.1:{server.server_port}/v1"))
-            assert len(heartbeats) > 1 and disconnected.wait(timeout=2)
+            assert len(heartbeats) > 1
+            assert (sent if busy_loop else disconnected).wait(timeout=2)
         finally:
             server.shutdown()
             thread.join()
@@ -402,6 +416,17 @@ def test_incomplete_stream_and_usage():
     for bad in (chunks, [*chunks[:2], b"data: [DONE]"], [chunks[-1], b"data: [DONE]"]):
         with pytest.raises(ValueError):
             _stream(bad)
+    progress = event(
+        {
+            "choices": [{"delta": {"content": "Answer: "}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+        }
+    )
+    with pytest.raises(ValueError, match="incomplete stream"):
+        _stream([progress, chunks[1], b"data: [DONE]"])
+    assert (
+        _stream([progress, *chunks, b"data: [DONE]"])["usage"]["completion_tokens"] == 2
+    )
 
 
 def test_transport_failures_release_requests_without_cyclic_gc(monkeypatch):
@@ -745,12 +770,100 @@ def action(calls, finish="tool_calls"):
         ("automation", ["--input", "ignored"], "--input"),
         ("multimodal", ["--input", "cases", "--turns", "30"], "--turns"),
         ("automation", ["--inline-thinking"], "--inline-thinking"),
+        ("automation", ["--replay", "a", "b"], "--replay"),
+        ("deepswe", ["--input", "tasks", "--stream"], "--stream"),
+        ("automation", ["--compact-at", "1"], "--compact-at"),
+        ("multimodal", ["--input", "cases", "--compact-at", "1"], "--compact-at"),
+        ("deepswe", [], "requires --input"),
+        ("multimodal", [], "requires --input"),
+        ("automation", ["--temperature", "-0.1"], "non-negative"),
+        ("automation", ["--seed", "-1"], "non-negative"),
     ],
 )
-def test_reject_unused_options_before_planning(suite, options, flag, capsys):
+def test_reject_invalid_options_before_planning(suite, options, flag, capsys):
     with pytest.raises(SystemExit) as exc:
         main(["run", suite, "--dry-run", *options])
-    assert exc.value.code == 2 and flag in capsys.readouterr().err
+    assert exc.value.code == 2 and flag in capsys.readouterr().err.split("error:")[-1]
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--limit",
+        "--repeats",
+        "--workers",
+        "--max-tokens",
+        "--timeout",
+        "--turns",
+        "--compact-at",
+        "--draws",
+    ],
+)
+def test_positive_limits(flag, capsys):
+    args = (
+        ["compare", "a", "b"]
+        if flag == "--draws"
+        else ["run", "deepswe", "--input", "tasks", "--dry-run"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        main([*args, flag, "0"])
+    assert exc.value.code == 2 and "positive integer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--url", "--model", "--output", "--revision"])
+def test_require_run_options(flag, tmp_path, capsys):
+    args = run_args(tmp_path / "out")
+    i = args.index(flag)
+    del args[i : i + 2]
+    with pytest.raises(SystemExit) as exc:
+        main(["run", "automation", *args])
+    assert exc.value.code == 2 and "run needs" in capsys.readouterr().err
+
+
+def test_compare_rejects_same_directory(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["compare", str(tmp_path), str(tmp_path / "run" / "..")])
+    assert exc.value.code == 2 and "distinct runs" in capsys.readouterr().err
+
+
+def test_dry_run_only_plans(tmp_path, api, capsys):
+    url, requests = api
+    output = tmp_path / "out"
+    args = media_args(tmp_path, [exact("q")])
+    assert main([*args, *run_args(output, url=url), "--repeats", "2", "--dry-run"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["tasks"] == 2 and result["plan"]
+    assert not output.exists() and not requests
+
+
+@pytest.mark.parametrize(
+    "fields,error",
+    [
+        ({"metric": "unsupported"}, "invalid multimodal"),
+        ({"content": []}, "invalid multimodal"),
+        ({"content": "question"}, "invalid multimodal"),
+        ({"answers": []}, "invalid multimodal"),
+        ({"answers": "yes"}, "invalid multimodal"),
+        ({"answers": ["yes", " "]}, "invalid multimodal"),
+        ({"answers": [1]}, "invalid multimodal"),
+        ({"metric": "choice", "labels": "A", "answers": ["A"]}, "invalid choice"),
+        ({"metric": "choice", "labels": "Ab", "answers": ["A"]}, "invalid choice"),
+        ({"metric": "choice", "labels": "AB", "answers": ["AB"]}, "invalid choice"),
+        ({"metric": "choice", "labels": "AB", "answers": ["A", "C"]}, "invalid choice"),
+        ({"metric": "wer", "answers": ["one", "two"]}, "WER requires"),
+        ({"metric": "wer", "answers": ["!?"]}, "WER requires"),
+    ],
+)
+def test_reject_invalid_manifest_before_chat(tmp_path, fields, error):
+    args = media_args(tmp_path, [dict(exact("q"), **fields)])
+    output = tmp_path / "out"
+    with (
+        patch("atom.benchmarks.paired.client.post") as send,
+        pytest.raises(ValueError, match=error),
+    ):
+        main([*args, *run_args(output)])
+    send.assert_not_called()
+    assert not output.exists()
 
 
 def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path):
@@ -812,12 +925,20 @@ def test_automation_tracks_runtime_schemas(tmp_path):
 @pytest.mark.parametrize("credit,passed", [(0.75, 0), (1.0, 1)])
 def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
     prompt = [{"role": "user", "content": "look up two items"}]
-    state = {
-        "tool_defs": [
-            SimpleNamespace(name="lookup", description="lookup", parameters={})
-        ]
+    schema = {
+        "name": "lookup",
+        "description": "Find an item",
+        "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}},
     }
-    calls = [CALL, dict(CALL, id="two")]
+    state = {"tool_defs": [SimpleNamespace(**schema)]}
+    calls = [
+        dict(
+            CALL,
+            id=key,
+            function={"name": "lookup", "arguments": json.dumps({"id": i})},
+        )
+        for i, key in enumerate(("one", "two"), start=1)
+    ]
     results = [
         {"role": "tool", "tool_call_id": call["id"], "content": str(i)}
         for i, call in enumerate(calls)
@@ -860,9 +981,26 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
         {"role": "assistant", "content": "", "tool_calls": calls[1:]},
         results[1],
     ]
-    assert [
-        c.args[0][0].tool_calls[0].id for c in env.env_response.await_args_list
-    ] == ["one", "two"]
+    assert all(
+        c.args[1] == [{"type": "function", "function": schema}]
+        for c in chat.await_args_list
+    )
+    assert [c.args[0] for c in env.env_response.await_args_list] == [
+        [
+            SimpleNamespace(
+                tool_calls=[
+                    SimpleNamespace(id="one", name="lookup", arguments='{"id": 1}')
+                ]
+            )
+        ],
+        [
+            SimpleNamespace(
+                tool_calls=[
+                    SimpleNamespace(id="two", name="lookup", arguments='{"id": 2}')
+                ]
+            )
+        ],
+    ]
     assert all(c.args[1] is state for c in env.env_response.await_args_list)
     assert grade.call_args.args[0] is state
     assert row["scores"] == {"reward": [credit, 1], "pass": [passed, 1]}
@@ -1010,7 +1148,7 @@ def test_pier_rejects_task_directory_alias(pier_task):
     create.assert_not_awaited()
 
 
-def test_pier_plan_and_controller_options(pier_task, tmp_path):
+def test_pier_plan_and_controller_options(pier_task, tmp_path, pier_agent, monkeypatch):
     folder, create = pier_task
     out = tmp_path / "run"
     args = [
@@ -1049,6 +1187,42 @@ def test_pier_plan_and_controller_options(pier_task, tmp_path):
     collect.assert_called_once_with(
         create.return_value.run.return_value, out.resolve() / "trials" / "trial"
     )
+
+    agent = pier_agent(
+        logs_dir=tmp_path, model_name=config.agent.model_name, **config.agent.kwargs
+    )
+    assert (agent.turns, agent.compact_at, agent.task_timeout) == (7, 99, 60)
+    monkeypatch.setitem(pier_agent.run.__globals__, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(deepswe, "monotonic", lambda: 103.0)
+    call = dict(CALL, function={"name": "shell", "arguments": '{"command":"pwd"}'})
+    responses = iter(
+        [{"tool_calls": [call]}, {"content": "summary"}, {"content": "done"}]
+    )
+
+    def respond(url, body, timeout, pending):
+        assert (url, body["model"], timeout) == ("http://localhost/v1", "test", 11)
+        assert all(body[key] == value for key, value in plan["options"].items())
+        message = next(responses)
+        finish = "tool_calls" if "tool_calls" in message else "stop"
+        return {
+            "choices": [{"message": message, "finish_reason": finish}],
+            "usage": {"prompt_tokens": 98, "completion_tokens": 1},
+        }
+
+    execute = AsyncMock(return_value=SimpleNamespace(return_code=0, stdout="work\n0"))
+    context = SimpleNamespace()
+    with patch("atom.benchmarks.paired.client.post", side_effect=respond) as send:
+        asyncio.run(agent.run("task", SimpleNamespace(exec=execute), context))
+    execute.assert_awaited_once()
+    script = shlex.split(execute.await_args.args[0])
+    assert float(script[-3]) == 160 and script[-2] == "pwd"
+    first, summary, last = [c.args[1] for c in send.call_args_list]
+    assert first["tools"][0]["function"]["name"] == "shell"
+    assert (
+        "tools" not in summary and summary["messages"][-2]["content"] == "Exit 0\nwork"
+    )
+    assert last["messages"][-2] == {"role": "assistant", "content": "summary"}
+    assert context.metadata["evaluation"]["smoke_ok"]
 
 
 @pytest.mark.parametrize("during", [False, True])
@@ -1189,7 +1363,30 @@ def test_pier_expired_budget_never_starts_a_command():
     environment.exec.assert_not_awaited()
 
 
-def test_pier_cancellation_waits_for_cleanup():
+def test_pier_dispatch_delay_consumes_budget(shell_environment, tmp_path):
+    async def dispatch(script, *, timeout_sec):
+        await asyncio.sleep(0.2)
+        return await shell_environment.exec(script, timeout_sec=timeout_sec)
+
+    async def exercise():
+        return await deepswe.run_command(
+            SimpleNamespace(exec=dispatch), "touch too_late", time.monotonic() + 0.1
+        )
+
+    assert asyncio.run(exercise()) == ("Command timed out.", True)
+    shell_environment.exec.assert_awaited_once()
+    assert not (tmp_path / "too_late").exists()
+
+
+@pytest.mark.parametrize(
+    "code,stdout,expected",
+    [
+        (0, "\ntimeout", asyncio.CancelledError),
+        (1, "\ntimeout", RuntimeError),
+        (0, "incomplete", RuntimeError),
+    ],
+)
+def test_pier_cancellation_waits_for_cleanup(code, stdout, expected):
     async def cancel():
         started = asyncio.Event()
         cleaned = asyncio.Event()
@@ -1198,13 +1395,15 @@ def test_pier_cancellation_waits_for_cleanup():
             started.set()
             await asyncio.sleep(0)
             cleaned.set()
-            return SimpleNamespace(return_code=0, stdout="\ntimeout")
+            return SimpleNamespace(return_code=code, stdout=stdout)
 
         environment = SimpleNamespace(exec=execute)
         job = asyncio.create_task(deepswe.run_command(environment, "pwd"))
         await started.wait()
         job.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(
+            expected, match="confirm" if expected is RuntimeError else None
+        ):
             await job
         assert cleaned.is_set()
 
@@ -1212,14 +1411,23 @@ def test_pier_cancellation_waits_for_cleanup():
 
 
 @pytest.fixture
-def pier_run():
+def pier_agent():
     # Exercise the controller without installing Pier or starting a container.
+    class BaseAgent:
+        def __init__(self, logs_dir, model_name):
+            self.model_name = model_name
+
     with patch.dict(
-        "sys.modules", {"pier.agents.base": SimpleNamespace(BaseAgent=object)}
+        "sys.modules", {"pier.agents.base": SimpleNamespace(BaseAgent=BaseAgent)}
     ):
         from atom.benchmarks.paired.pier_agent import PairedAgent
 
-    return PairedAgent.run
+    return PairedAgent
+
+
+@pytest.fixture
+def pier_run(pier_agent):
+    return pier_agent.run
 
 
 def test_pier_controller_forwards_remaining_budget(pier_run, monkeypatch):
@@ -1239,7 +1447,7 @@ def test_pier_controller_forwards_remaining_budget(pier_run, monkeypatch):
     )
     execute.assert_awaited_once()
     script = shlex.split(execute.await_args.args[0])
-    assert script[-2] == "pwd" and float(script[-3]) == 2
+    assert script[-2] == "pwd" and float(script[-3]) == 105
     assert execute.await_args.kwargs == {"timeout_sec": 75}
 
 
@@ -1268,21 +1476,28 @@ def test_pier_controller_compacts_after_tool_turn(pier_run):
     environment.exec.assert_awaited_once()
 
 
-@pytest.mark.parametrize("args", [{"command": " "}, {"command": "pwd", "extra": 1}])
+@pytest.mark.parametrize(
+    "args",
+    [{"command": " "}, {"command": "pwd", "extra": 1}, {"command": "echo a\x00b"}],
+)
 def test_pier_invalid_shell_arguments_fail_smoke(pier_run, args):
     call = dict(CALL, function={"name": "shell", "arguments": json.dumps(args)})
     chat = AsyncMock(
         side_effect=[action([call]), Reply({"content": "done"}, "stop", 11, 2, {})]
     )
     agent = SimpleNamespace(chat=chat, turns=2, compact_at=0, task_timeout=None)
-    environment = SimpleNamespace(exec=AsyncMock())
+    environment = SimpleNamespace(
+        exec=AsyncMock(side_effect=AssertionError("invalid command dispatched"))
+    )
     context = SimpleNamespace()
     asyncio.run(pier_run(agent, "task", environment, context))
     environment.exec.assert_not_awaited()
     row = context.metadata["evaluation"]
     assert row["stop"] == "finished" and not row["smoke_ok"]
     assert row["counts"]["invalid_arguments"] == 1
-    assert chat.await_args.args[0][-1]["role"] == "tool"
+    error = chat.await_args.args[0][-1]
+    assert error["role"] == "tool" and error["tool_call_id"] == call["id"]
+    assert "Expected a non-empty command" in error["content"]
 
 
 def test_pier_cancellation_retains_partial_progress(pier_run):
@@ -1433,9 +1648,14 @@ def test_verifier_and_collection(tmp_path):
     trial.verifier_result = None
     with pytest.raises(RuntimeError, match="missing verifier rewards"):
         deepswe.collect(trial, tmp_path)
+    trial.agent_result.metadata = {
+        "evaluation": {"counts": {}, "stop": "finished", "smoke_ok": True}
+    }
     trial.exception_info = SimpleNamespace(exception_type="VerifierTimeoutError")
     result = deepswe.collect(trial, tmp_path)
-    assert not result["smoke_ok"] and result["scores"]["partial"] == [0, 1]
+    assert result["stop"] == "verifier_timeout" and result["agent_stop"] == "finished"
+    assert not result["smoke_ok"]
+    assert result["scores"] == {name: [0, 1] for name in full}
     trial.exception_info.exception_type = "ConnectionError"
     with pytest.raises(RuntimeError):
         deepswe.collect(trial, tmp_path)

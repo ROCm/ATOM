@@ -35,14 +35,13 @@ def reap_children(children):
     raise RuntimeError("task processes still running")
 
 
-def read_until_exit(proc, seconds, limit, output):
+def read_until_exit(proc, deadline, limit, output):
     # The shell can finish while a background child still owns the pipe.
     # Conversely, closing stdout does not mean the shell has finished.
-    deadline = time.monotonic() + seconds
     while proc.poll() is None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired(proc.args, seconds)
+            raise TimeoutError
         if not select.select([proc.stdout], [], [], min(remaining, 0.05))[0]:
             continue
         chunk = os.read(proc.stdout.fileno(), 65536)
@@ -52,7 +51,7 @@ def read_until_exit(proc, seconds, limit, output):
     return proc.returncode
 
 
-def main(seconds, command, limit):
+def main(deadline, command, limit):
     children = Path(f"/proc/self/task/{os.getpid()}/children")
     # PR_SET_CHILD_SUBREAPER applies only to this command's descendants.
     if (
@@ -62,6 +61,9 @@ def main(seconds, command, limit):
         raise RuntimeError("Linux child subreaper support required")
 
     output = bytearray()
+    if time.monotonic() >= deadline:
+        sys.stdout.buffer.write(b"\ntimeout")
+        return
     proc = subprocess.Popen(
         ["bash", "-c", command],
         start_new_session=True,
@@ -69,9 +71,9 @@ def main(seconds, command, limit):
         stderr=subprocess.STDOUT,
     )
     try:
-        code = read_until_exit(proc, seconds, limit, output)
+        code = read_until_exit(proc, deadline, limit, output)
         status = str(code if code >= 0 else 128 - code)
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         status = "timeout"
     finally:
         with proc.stdout:

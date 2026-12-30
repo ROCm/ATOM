@@ -81,7 +81,8 @@ manifest could contain the following synthetic entries.
   preserves punctuation, markup and prefixes such as `Answer:`. Both
   metrics count length stops as incorrect.
   These are generic scorers. Use the benchmark's own evaluator for official
-  results. Use `--stream` for SSE with usage, without `--token-ids`.
+  results. Use `--stream` for SSE without `--token-ids`. Include final token
+  usage on the finishing choice or in a later frame before `[DONE]`.
 - Word error rate (WER) is total edits divided by total reference words,
   including partial transcripts. Normalization uses Unicode NFKC, case folding
   and word extraction. Periods split decimals and abbreviations, so
@@ -133,7 +134,10 @@ small chat agent with one shell tool. Model commands run through Pier inside
 the task environment. Linux images need Bash, Python 3.8 or later, and
 access to the process's own `/proc` child list.
 Each command gets up to 60 seconds or the remaining task budget, whichever is
-shorter. A Linux child subreaper stops the command's remaining descendants,
+shorter. This includes dispatch and process startup. Run the controller
+and Docker tasks on the same Linux host with the default shared monotonic
+clock. The container checks the deadline again before starting Bash.
+A Linux child subreaper stops the command's remaining descendants,
 including detached processes, before returning the result. The shell's
 exit determines completion even if a child inherits the output pipe.
 A transport failure

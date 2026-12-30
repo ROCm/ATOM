@@ -64,14 +64,25 @@ def cases(root, seed):
 
 async def run_command(environment, command, deadline=None):
     """Return the shell tool response and whether the command timed out."""
-    seconds = COMMAND_SECONDS
+    # The Linux controller and local Docker task share CLOCK_MONOTONIC.
+    # Charge dispatch and interpreter startup to this same deadline.
+    now = monotonic()
+    command_deadline = now + COMMAND_SECONDS
     if deadline is not None:
-        seconds = min(seconds, deadline - monotonic())
-        if seconds <= 0:
-            # A zero interval would disarm the container timer.
-            return "Command timed out.", True
+        command_deadline = min(command_deadline, deadline)
+    if command_deadline <= now:
+        return "Command timed out.", True
     script = shlex.join(
-        ["python3", "-I", "-S", "-c", _SHELL, str(seconds), command, str(OUTPUT_LIMIT)]
+        [
+            "python3",
+            "-I",
+            "-S",
+            "-c",
+            _SHELL,
+            str(command_deadline),
+            command,
+            str(OUTPUT_LIMIT),
+        ]
     )
     # Pier's own timeout only terminates the Compose client. Never continue
     # after losing that transport without confirmation from the container.
