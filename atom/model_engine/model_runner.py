@@ -2735,12 +2735,13 @@ class ModelRunner:
                 non_kv_overhead + extra_reserve + connector_bytes + exc.reserved_bytes
             ) / total
             min_util_hint = math.ceil(min_util * 100) / 100
-            # Only the slots past the seats can go without giving up seats.
-            sized_by = (
-                "--max-num-state-seqs"
-                if config.state_pool_seqs > config.max_num_seqs
-                else "--max-num-seqs"
-            )
+            if config.max_num_state_seqs is None:
+                fewer_slots = f"reduce --max-num-seqs (currently {config.max_num_seqs})"
+            else:
+                fewer_slots = (
+                    f"reduce --max-num-state-seqs (currently "
+                    f"{config.max_num_state_seqs}; it cannot be below --max-num-seqs)"
+                )
             base_msg = (
                 f"Per-request cache tensor "
                 f"({exc.reserved_bytes / (1 << 30):.2f}GB for "
@@ -2764,20 +2765,19 @@ class ModelRunner:
                     f" Only {free / (1 << 30):.2f}GB is physically free on the GPU "
                     f"({connector_note}other processes may be holding memory); "
                     f"raising --gpu-memory-utilization will NOT help. Free GPU memory "
-                    f"or reduce {sized_by} (currently {config.state_pool_seqs})."
+                    f"or {fewer_slots}."
                 )
             elif min_util_hint <= 1.0:
                 fix_msg = (
                     f" Set --gpu-memory-utilization >= {min_util_hint:.2f} "
                     f"(this only zeroes out the deficit; use a higher value for "
-                    f"actual KV capacity) or reduce {sized_by} "
-                    f"(currently {config.state_pool_seqs})."
+                    f"actual KV capacity) or {fewer_slots}."
                 )
             else:
                 fix_msg = (
                     f" Even --gpu-memory-utilization 1.0 is insufficient "
-                    f"(would need {min_util:.2f}); reduce {sized_by} "
-                    f"(currently {config.state_pool_seqs}) or free GPU memory."
+                    f"(would need {min_util:.2f}); {fewer_slots} "
+                    f"or free GPU memory."
                 )
             raise RuntimeError(base_msg + fix_msg) from exc
 
