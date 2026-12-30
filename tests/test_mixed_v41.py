@@ -59,24 +59,26 @@ def builder():
 
 
 @pytest.mark.parametrize(
-    "layout,mixed,bounded,expected",
+    "kv_dtype,layout,mixed,bounded,expected",
     [
-        ("mfma", True, True, ((2, 192), 1, (2, 64))),
-        ("preshuffle", True, True, (1,)),
-        ("natural", True, True, (1,)),
-        ("mfma", False, True, (1,)),
-        ("mfma", True, False, ()),
+        ("fp8", "mfma", True, True, ((2, 192), 1, (2, 64))),
+        ("bf16", "mfma", True, True, (1,)),
+        ("fp4", "mfma", True, True, (1,)),
+        ("fp8", "preshuffle", True, True, (1,)),
+        ("fp8", "natural", True, True, (1,)),
+        ("fp8", "mfma", False, True, (1,)),
+        ("fp8", "mfma", True, False, ()),
     ],
 )
 def test_request_graphs_follow_native_builder_configuration(
-    monkeypatch, fp8_backend, layout, mixed, bounded, expected
+    monkeypatch, fp8_backend, kv_dtype, layout, mixed, bounded, expected
 ):
     monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "1")
     monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "2x64,2x192")
     builder = cpu_metadata_builder(
         monkeypatch,
         "gfx950",
-        "fp8",
+        kv_dtype,
         True,
         bounded,
         mixed=mixed,
@@ -363,10 +365,16 @@ def test_sglang_pure_prefill_and_capture_publish_decoder(builder, monkeypatch):
     assert metadata.step.decoder is None
 
     plugin._sglang_capture_inputs = ((3, 0), torch.arange(16))
+    plugin._prepare = Mock(wraps=plugin._prepare)
     metadata, _ = plugin.build_for_token_graph_capture(8)
+    assert "decoder_tail_rows" not in plugin._prepare.call_args.kwargs
     plan = metadata.step.decoder
     assert plan.last_rows.tolist() == [3, 7]
     assert plan.tail.slots.tolist() == [3, 0]
+    metadata, _ = plugin._build_for_prefill_capture(
+        (2, 2), finishing=True, decoder_tail_rows=4
+    )
+    assert metadata.step.decoder.bucket_rows == 4
     batch.decoder_replays, batch.is_final_chunk = True, (False, False)
     metadata, _ = plugin.prepare_prefill(batch, 2, 8)
     assert metadata.step.decoder.filled == 0
