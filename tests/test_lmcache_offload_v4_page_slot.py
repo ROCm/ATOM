@@ -27,7 +27,6 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     LoadOperationId,
     SaveOperationId,
-    StateTouchId,
 )
 from atom.kv_transfer.offload._offload_common import OffloadExecutor, ProducerFence
 from atom.kv_transfer.offload.hybrid.dsv4 import connector as connector_module
@@ -1516,6 +1515,7 @@ def test_page_only_load_needs_no_slot_reservation():
     assert "acquire" not in order
     assert connector._done_load == {23}
     assert connector._failed_load == set()
+    assert connector.get_finished().connector_completions == set()
 
 
 def test_mixed_batch_reserves_slot_load_before_preparing_save(monkeypatch):
@@ -2039,32 +2039,9 @@ def test_a_slot_load_says_whether_its_sidecar_is_still_there(
     ended = output.finished_loading if end == "restored" else output.failed_loading
     assert ended == {load.load_operation}
     assert output.connector_completions == {
-        ConnectorCompletion(DSV4_SLOT_KEPT_CHANNEL, StateTouchId(0x1234, 5), kept)
+        ConnectorCompletion(DSV4_SLOT_KEPT_CHANNEL, load.load_operation, kept)
     }
     assert connector.get_finished().is_empty()
-
-
-def test_slot_load_answers_leave_the_aggregators_memory_to_the_saves():
-    """It remembers the last ids of all connector channels together, and drops a
-    late repeat of one: with an id per SLOT load it would forget the saves'."""
-    aggregator = KVOutputAggregator(world_size=2, terminal_tombstone_limit=2)
-    nothing = KVConnectorOutput()
-
-    def report(channel, operation, succeeded):
-        completion = ConnectorCompletion(channel, operation, succeeded)
-        return KVConnectorOutput(connector_completions={completion})
-
-    save = report(DSV4_CHECKPOINT_SAVE_CHANNEL, SaveOperationId(1, 0), True)
-    assert aggregator.aggregate([save, save]).connector_completions
-    for n in range(8):
-        # Rank 0 refuses at once, rank 1 is through with it steps later.
-        refused = report(DSV4_SLOT_KEPT_CHANNEL, StateTouchId(7, n), True)
-        assert aggregator.aggregate([refused, nothing]).is_empty()
-        other = report(DSV4_SLOT_KEPT_CHANNEL, StateTouchId(7, n), n % 2 == 0)
-        [answer] = aggregator.aggregate([nothing, other]).connector_completions
-        assert answer.succeeded is (n % 2 == 0)
-    assert aggregator.aggregate([save, nothing]).is_empty()
-    assert aggregator.pending_count == (0, 0)
 
 
 def _emit_load(sched, seq) -> LMCacheOffloadMetadata:
@@ -2110,7 +2087,7 @@ def test_a_load_refused_for_a_save_leaves_its_boundary_to_the_next_request(
     assert boundaries == ([] if lost else [8192])
     assert output.finished_loading == (set() if lost else {2})
     answer = ConnectorCompletion(
-        DSV4_SLOT_KEPT_CHANNEL, StateTouchId(boundary_hash, 9), not lost
+        DSV4_SLOT_KEPT_CHANNEL, LoadOperationId(2, 9), not lost
     )
     assert sched.connector_completion(answer) is None, "not a terminal save"
 
@@ -2161,8 +2138,8 @@ def test_a_lost_boundary_is_not_put_back_by_another_loads_answer(monkeypatch, se
     [(DSV4_CHECKPOINT_SAVE_CHANNEL, True), (DSV4_PAGE_SAVE_CHANNEL, False)],
 )
 def test_only_a_finished_sidecar_save_restores_a_boundary_a_load_lost(channel, there):
-    """In the load's own output, and under the load's number: saves are numbered by
-    a counter of their own."""
+    """In the load's own output. On another channel the load's own id says nothing
+    about its sidecar."""
     sched = _stateful_scheduler(hit=8192)
     saver = _stateful_seq(
         req_id=1, num_prompt_tokens=16_384, num_cached_tokens=8192, group=2
@@ -2174,15 +2151,15 @@ def test_only_a_finished_sidecar_save_restores_a_boundary_a_load_lost(channel, t
     boundary_hash = _commit_sidecar(sched, loader, 8192)
     [load] = _emit_load(sched, loader).requests
     assert save.slot_save_spec.boundary_block_hash == boundary_hash
-    assert save.save_operation.generation == load.load_operation.generation
 
-    lost = StateTouchId(boundary_hash, load.load_operation.generation)
+    lost = load.load_operation
+    other = save.save_operation if there else lost
     sched.process_completions(
         KVConnectorOutput(
-            failed_loading={load.load_operation},
+            failed_loading={lost},
             connector_completions={
                 ConnectorCompletion(DSV4_SLOT_KEPT_CHANNEL, lost, False),
-                ConnectorCompletion(channel, save.save_operation, True),
+                ConnectorCompletion(channel, other, True),
             },
         )
     )
@@ -2379,7 +2356,7 @@ def test_connector_init_rejects_nonfinite_config_before_starting_executors(
 def test_slot_load_executor_stays_serial_regardless_of_env(monkeypatch, caplog):
     """OFFLOAD_LOAD_WORKERS must not widen the DSV4 load pool.
 
-    `start_load_kv` hands every SLOT load in a worker batch the *same*
+    `start_load_kv` hands the SLOT loads of consecutive steps the *same*
     `_SlotLoadReservation` -- one staging row, shared -- and that is only
     sound because the load executor runs them in submission order. A second
     load thread would drive two loads through one staging row at once and
@@ -2396,6 +2373,8 @@ def test_slot_load_executor_stays_serial_regardless_of_env(monkeypatch, caplog):
     try:
         assert connector.load_workers == 1
         assert connector._load_executor._max_workers == 1
+        # No SLOT is registered here, so there is no row to reserve.
+        assert connector._reserve_slot_load_row([_load_request()]) == (None, "none")
     finally:
         connector.close()
 

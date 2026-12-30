@@ -47,11 +47,11 @@ from atom.kv_transfer.disaggregation.base import (
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     KVConnectorOutput,
+    LoadCompletionId,
     LoadOperationId,
     ReqId,
     SaveCompletionId,
     SaveOperationId,
-    StateTouchId,
     req_id_of,
 )
 from atom.kv_transfer.offload import config as offcfg
@@ -155,7 +155,7 @@ class _SlotSaveSnapshot:
     snapshot_ok: bool
     source_completion_uncertain: bool = False
     # Set when no staging row was free: who held them.
-    rows_held_by: str | None = None
+    held_by: str | None = None
 
 
 class _SlotStagingSyncError(RuntimeError):
@@ -1008,7 +1008,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             return None
         staging_id, held_by = self._reserve_slot_staging()
         if staging_id is None:
-            return _SlotSaveSnapshot(None, None, False, rows_held_by=held_by)
+            return _SlotSaveSnapshot(None, None, False, held_by=held_by)
         return self._snapshot_reserved_slot_save(
             req,
             source_group=int(spec.source_group),
@@ -1121,16 +1121,12 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         self, req: LMCacheReqMeta, *, succeeded: bool, refused: bool = False
     ) -> None:
         completion_id = self._load_completion_id(req)
-        slot_spec, operation = req.slot_load_spec, req.load_operation
-        if slot_spec is not None and operation is not None:
+        if req.slot_load_spec is not None:
             # On every rank, for every SLOT load, and with the load's own terminal:
-            # the quorum is there when the load's is. The aggregator remembers no
-            # `StateTouchId`, so these do not push save ids out of its memory.
+            # the quorum is there when the load's is.
             self._connector_completions.add(
                 ConnectorCompletion(
-                    DSV4_SLOT_KEPT_CHANNEL,
-                    StateTouchId(slot_spec.boundary_block_hash, operation.generation),
-                    succeeded or refused,
+                    DSV4_SLOT_KEPT_CHANNEL, completion_id, succeeded or refused
                 )
             )
         if succeeded and completion_id not in self._failed_load:
@@ -1553,7 +1549,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         staging_terminalized = False
         slot_blob = None
         slot_preparation_error: Exception | None = None
-        rows_held_by = None if slot_snapshot is None else slot_snapshot.rows_held_by
+        held_by = None if slot_snapshot is None else slot_snapshot.held_by
         page_plan = None
         page_stored = False
         t_total0 = time.perf_counter()
@@ -1690,7 +1686,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 page_stored = True
 
                 if slot_preparation_error is not None:
-                    if rows_held_by is not None:
+                    if held_by is not None:
                         save_failure_reason = "no_staging_row"
                     raise slot_preparation_error
                 _, slot_store, _ = self._require_slot_components()
@@ -1802,7 +1798,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                         slot_spec.boundary_tokens,
                         save_failure_reason,
                         save_error_type,
-                        rows_held_by or "none",
+                        held_by or "none",
                     )
 
         if page_plan is not None and self._profile_enabled():
@@ -1981,8 +1977,8 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         self._reqs_leaving_prompt_end: list[object] = []
         self._pending_slot_loads: dict[str, tuple[int, int]] = {}
         self._active_slot_loads: dict[str, tuple[int, int]] = {}
-        # Generations of this output's SLOT loads whose sidecar every rank still has.
-        self._kept_slot_loads: frozenset[int] = frozenset()
+        # This output's SLOT loads whose sidecar every rank still has.
+        self._kept_slot_loads: frozenset[LoadCompletionId] = frozenset()
         # sid -> (concrete Sequence object, chained hashes, boundary records).
         # Object identity prevents a reused request ID from inheriting hashes.
         self._sidecar_hash_cache: dict[
@@ -2786,7 +2782,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     def process_completions(self, output: KVConnectorOutput) -> KVConnectorOutput:
         """Reads the SLOT loads' answers first: `load_failed` needs them."""
         self._kept_slot_loads = frozenset(
-            completion.operation_id.generation
+            completion.operation_id
             for completion in output.connector_completions
             if completion.channel == DSV4_SLOT_KEPT_CHANNEL and completion.succeeded
         )
@@ -2857,17 +2853,15 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     def load_failed(self, req_id) -> bool:
         sid = str(req_id.req_id if isinstance(req_id, LoadOperationId) else req_id)
         active = self._active_load_operations.get(sid)
-        kept = False
         if isinstance(req_id, LoadOperationId):
             if active is None or active[1] != req_id:
                 return False
             self._active_load_operations.pop(sid, None)
-            kept = req_id.generation in self._kept_slot_loads
         elif active is not None:
             return False
         self._finish_load_statistics(req_id, succeeded=False)
         active_slot = self._active_slot_loads.pop(sid, None)
-        if active_slot is not None and not kept:
+        if active_slot is not None and req_id not in self._kept_slot_loads:
             self._committed_sidecar_hashes.discard(active_slot[1])
         # The LMCache hit was not actually loaded.
         self._reopen_saves(sid)
