@@ -335,8 +335,8 @@ then re-asks `should_defer_free`: if the send still claims the source, the
 blocks stay put and `finished_sending` remains their releaser (except the
 leading blocks no decode reads, which a producer's `unread_prefix` report may
 return first if it arrives once the request has finished and only the send
-holds them; a report that arrives earlier, while a save is pending, or under
-the SWA layout is dropped and not retried). The abandon
+holds them; a report that arrives earlier, while a save is pending, or for an
+aborted source is dropped and not retried). The abandon
 happens once (`seq._save_abandoned`); the release attempt repeats every
 interval, so a late report still collects the blocks.
 

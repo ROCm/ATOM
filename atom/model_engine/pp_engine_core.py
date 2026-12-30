@@ -367,7 +367,9 @@ class PPEngineCoreProc(EngineCore):
         """Keep polling while an offload operation lacks stage completions.
 
         The scheduler holds producer blocks until both send and offload work
-        finish. The PP aggregator only tracks each offload operation's quorum.
+        finish, except the leading blocks no decode rank reads, which a finished
+        source may return earlier. The PP aggregator only tracks each offload
+        operation's quorum.
         """
         if super().has_pending_kv_work():
             return True

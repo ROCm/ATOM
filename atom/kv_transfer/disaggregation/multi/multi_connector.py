@@ -50,7 +50,8 @@ Completion reporting and source-block retention
 Send and save completions are reported immediately so each transfer can make
 progress independently. The scheduler retains source blocks through the
 sub-connectors' ``should_defer_free`` predicates until pending sends, active
-saves, and computed KV awaiting save dispatch have all finished.
+saves, and computed KV awaiting save dispatch have all finished, except the
+leading blocks no decode rank reads, which a finished source may return earlier.
 """
 
 from __future__ import annotations

@@ -54,6 +54,9 @@ class _Producer(KVConnectorSchedulerBase):
     def send_finished(self, req_id):
         self.sending.discard(str(req_id))
 
+    def abort_send(self, seq):
+        """A chunked sender keeps its claim until its readers drain."""
+
     def source_blocks_released(self, seq): ...
     def release_stalled_save(self, seq):
         self.stalled_releases.append(seq.id)
@@ -259,19 +262,31 @@ def test_an_aborted_request_whose_load_is_in_flight_frees_nothing(
     assert pool.num_free == free and list(seq.block_table) == table
 
 
-def test_the_swa_layout_keeps_the_prefix_until_the_send_ends():
-    """Its finish reads the table by block position, so the table stays whole."""
-    sched = _scheduler()
-    pool = sched.block_manager.kv
-    seq = _finished(sched)
-    sched.block_manager.swa = object()  # the release reads only `is not None`
+def test_an_aborted_source_whose_chunk_is_in_flight_keeps_its_table():
+    """The chunk's hashes are filed by block position when it lands, so a
+    source aborted with it in flight must not drop its leading blocks."""
+    sched = _scheduler(max_num_batched_tokens=2 * BLOCK)
+    seq = Sequence(PROMPT, BLOCK)
+    sched.add(seq)
+    batch, _ = sched.schedule()  # the first chunk, two blocks, is in flight
+    assert sched.abort_request(seq.id)
+    no_output = ScheduledBatchOutput(
+        req_ids=[],
+        token_ids=[],
+        num_rejected=None,
+        num_bonus=None,
+        draft_token_ids=None,
+    )
+    sched.postprocess([seq], no_output)  # another batch's pass finishes it
+    assert sched.deferred_free_blocks[seq.id] is seq
     table = list(seq.block_table)
-    free = pool.num_free
 
     _report(sched, unread_prefix={seq.id: 2})
+    sched.register_prefill_hashes(batch, [seq])  # the chunk comes back
 
-    assert pool.num_free == free and list(seq.block_table) == table
-    assert sched.kv_connector.stalled_releases == []
+    assert list(seq.block_table) == table
+    other = _run(sched, PROMPT[: 2 * BLOCK] + list(range(40, 48)))
+    assert list(other.block_table[:2]) == table[:2]
 
 
 def test_a_second_report_frees_nothing_more():
