@@ -46,6 +46,7 @@ from atom.model_loader import loader
 from atom.model_loader import weight_iterator as wi
 from atom.model_loader.loading_core import verify_shard_files_present
 from atom.model_loader.weight_cache.export import (
+    DRAFT_PLACE,
     _leftover_meta,
     _maker,
     build_export,
@@ -1071,6 +1072,11 @@ def _load_and_serve(config, rank, device, conn, lock, t0, launch_key):
         "loaded": sorted(rec.loaded),
     }
     places = plan_storages(export["plan"])
+    if draft:  # EPLB moves the drafter's experts too (include_draft_layers)
+        places.update(
+            (f"{DRAFT_PLACE}.{p}" if p else DRAFT_PLACE, keys)
+            for p, keys in plan_storages(draft["export"]["plan"]).items()
+        )
     holder = _Holder(conn, payload, views, label, lock, places)
     lock.set_state("serving", bytes=total)
     entries = sum(

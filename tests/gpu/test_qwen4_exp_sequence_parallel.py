@@ -44,6 +44,9 @@ def _indexer_layer(qsa_attention, device, pages, block, ratio):
     indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim = 4, 1, 128
     indexer.token_topk, indexer.compress_ratio = 2048, ratio
     indexer.rotary_emb = qsa_attention.build_qwen4_exp_rope(config, 128).to(device)
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(
+        indexer.rotary_emb
+    )
     indexer.q_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     indexer.k_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     indexer.index_qk_proj = lambda hidden, otype: hidden
@@ -55,7 +58,11 @@ def _indexer_layer(qsa_attention, device, pages, block, ratio):
         compressed_key_cache=torch.zeros(
             pages, block // ratio, 1, 128, device=device, dtype=torch.bfloat16
         ),
+        cache_page_size=block,
+        is_raw_key_windowed=False,
         compressed_key_scale=None,
+        # What `bind_caches` sets over this BF16 compressed cache.
+        is_compressed_key_store_fused=indexer.is_norm_rope_fused,
         rope_position_cache=None,
     )
 
@@ -79,6 +86,13 @@ def _clone_caches(layer):
     ],
 )
 @pytest.mark.parametrize("world", [2, 4, 8])
+# Skipped, not xfailed: a failure here is often a segfault that takes the
+# xdist worker down, which no xfail absorbs.
+@pytest.mark.skip(
+    reason="its rank threads trace the same FlyDSL launcher concurrently on "
+    "first call, which FlyDSL 0.5.5 does not support (ROCm/FlyDSL#1623, fix "
+    "in ROCm/FlyDSL#1628); re-enable once the image carries the fix"
+)
 @torch.inference_mode()
 def test_select_tokens_row_sharded_matches_replicated(
     ranks, monkeypatch, world, is_prefill

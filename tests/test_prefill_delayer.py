@@ -1068,6 +1068,7 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
         parallel_config=SimpleNamespace(data_parallel_size=1),
         max_num_batched_tokens=MAX_BATCHED,
         prefill_admit_policy="interval",
+        enable_dwdp=False,
     )
     EngineCore._init_prefill_delayer(engine, config)
     assert delayers[0].prefill_ramp is armed

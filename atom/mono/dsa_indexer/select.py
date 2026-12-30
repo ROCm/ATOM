@@ -34,6 +34,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
+from atom.mono.device.arrival_count import arrive_add, count_of, short_of, zero_quad
 from atom.mono.device.mx import mfma_scaled
 from atom.mono.device.ops import (
     CM_DEV,
@@ -66,8 +67,6 @@ from atom.mono.dsa_indexer.plan import (
     short,
 )
 from atom.mono.dsa_indexer.selection_plan import (
-    ARRIVED,
-    COUNT_BITS,
     DEFAULT_RADIX,
     LOCAL_RADIX,
     PACK,
@@ -82,6 +81,7 @@ from atom.mono.dsa_indexer.selection_plan import (
     unpack_counts,
 )
 from atom.mono.plan.arith import pick
+from atom.mono.plan.arrival_count import COUNT_BITS, copy_needs
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 
 BINS = DEFAULT_RADIX.bins
@@ -1222,7 +1222,7 @@ def _row_at(r, p, copy, b, radix=DEFAULT_RADIX):
 def _row_add(c, r, p, g):
     """Segment g of a row of several: its histogram of pass ``p`` added into
     the row's copy g % ROW_COPIES (ROWHIST, device-scope integer atomics: one
-    sum in any order), every bin also counting the segment in (``ARRIVED``):
+    sum in any order), every bin also counting the segment in (`arrive_add`):
     a bin's word says itself when its segments are all in."""
     tid = c["tid"]
     radix = c["radix"]
@@ -1230,13 +1230,8 @@ def _row_add(c, r, p, g):
         b = _bin(tid, k, radix.bins)
         v = fx.ptr_load(c["hist"] + b)
         if tid + k * THREADS < radix.bins:
-            fx.llvm.atomic_add(
-                _row_word(
-                    c["rowhist"].base,
-                    c["rowhist"].at(_row_at(r, p, g % ROW_COPIES, b, radix)),
-                ),
-                v + ARRIVED, syncscope="agent",
-            )  # fmt: skip
+            at = c["rowhist"].at(_row_at(r, p, g % ROW_COPIES, b, radix))
+            arrive_add(_row_word(c["rowhist"].base, at), v)
 
 
 @traced
@@ -1251,16 +1246,10 @@ def _wait_bin(c, idxs, needs):
             [fx.Int32(ld_dev(rowhist.base, rowhist.at(i))) for i in idxs], fx.Int32
         )
 
-    def pending(v):
-        bad = (v[0] >> COUNT_BITS) < needs[0]
-        for e in range_constexpr(1, len(idxs)):
-            bad = bad | ((v[e] >> COUNT_BITS) < needs[e])
-        return bad
-
-    v = c["spin"](c["rowhist"], idxs[0], load_all, pending)
-    tot = v[0] & (ARRIVED - 1)
+    v = c["spin"](c["rowhist"], idxs[0], load_all, lambda v: short_of(v, needs))
+    tot = count_of(v[0])
     for e in range_constexpr(1, len(idxs)):
-        tot = tot + (v[e] & (ARRIVED - 1))
+        tot = tot + count_of(v[e])
     return tot
 
 
@@ -1270,7 +1259,7 @@ def _row_counts(c, r, p, nseg):
     row's histogram of pass ``p`` over LDS ``hist``."""
     tid = c["tid"]
     # copy k holds the segments k, k + ROW_COPIES, ..
-    needs = [(nseg - k + ROW_COPIES - 1) // ROW_COPIES for k in range(ROW_COPIES)]
+    needs = copy_needs(nseg, ROW_COPIES)
     # every thread's own counts read (``_row_add``) before any is overwritten
     gpu.barrier()
     radix = c["radix"]
@@ -1291,14 +1280,10 @@ def _row_clear(c, r):
     tid = c["tid"]
     radix = c["radix"]
     quads = radix.passes * ROW_COPIES * radix.bins // 4
-    zero = fx.Vector.filled(4, 0, fx.Int32)
     for k in range_constexpr(-(-quads // THREADS)):
         i = tid + k * THREADS
         if i < quads:
-            bo.buffer_store(
-                zero, rsrc(c["rowhist"].base), c["rowhist"].at((r * quads + i) * 4),
-                cache_modifier=CM_DEV,
-            )  # fmt: skip
+            zero_quad(rsrc(c["rowhist"].base), c["rowhist"].at((r * quads + i) * 4))
 
 
 @traced

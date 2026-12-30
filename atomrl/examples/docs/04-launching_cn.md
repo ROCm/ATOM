@@ -305,7 +305,7 @@ PY
 
 > **严禁从不完整的 checkpoint 恢复。** 缺少大体积 `optim_parameter_state_*` shard 的
 > checkpoint 加载不报错，但下一步 optimizer step 会产生 NaN —— FP32 master weights 和
-> Adam moments 缺失。详见[多节点 RDMA](05-multinode-rdma_cn.md#54-checkpoint-损坏记录)。
+> Adam moments 缺失。详见[多节点 RDMA](05-multinode-rdma_cn.md#checkpoint-损坏记录)。
 
 ---
 

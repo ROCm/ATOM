@@ -98,7 +98,8 @@ class _ServerLookup(StoreLookupBase):
         None, not 0, when the server could not be asked: the scheduler retries
         a non-answer later, where a 0 would be remembered as a miss.
         """
-        started = time.perf_counter()
+        debug = logger.isEnabledFor(logging.DEBUG)
+        started = time.perf_counter() if debug else 0.0
         hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
         chunks = len(hashes) // DIGEST_BYTES
         if not chunks:
@@ -141,14 +142,15 @@ class _ServerLookup(StoreLookupBase):
         hit_chunks = min(held)
         self._count_lookup(sum(n - hit_chunks for n in held))
         hit = hit_chunks * self._chunk_tokens
-        logger.debug(
-            "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d elapsed_ms=%.2f",
-            lookup_id,
-            chunks,
-            len(keys),
-            hit,
-            (time.perf_counter() - started) * 1000,
-        )
+        if debug:
+            logger.debug(
+                "[OFFLOAD-LOOKUP] lookup_id=%s chunks=%d keys=%d hit=%d elapsed_ms=%.2f",
+                lookup_id,
+                chunks,
+                len(keys),
+                hit,
+                (time.perf_counter() - started) * 1000,
+            )
         return hit
 
     def clear_lookup_status(self, lookup_id: str) -> None:

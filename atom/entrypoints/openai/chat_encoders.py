@@ -355,6 +355,63 @@ def render_probe_prompt(
         return None
 
 
+_RESULT_FIRST = "TOOL_RESULT_PROBE_FIRST"
+_RESULT_SECOND = "TOOL_RESULT_PROBE_SECOND"
+
+
+def template_sorts_tool_results(
+    tokenizer: Any,
+    custom_encoder: MessageEncoderAdapter | None = None,
+    *,
+    argument_strings: bool = False,
+) -> bool:
+    """Whether the template puts a turn's tool results into the order of its
+    calls, whatever order they were sent in.
+
+    Images are bound in message order, so on such a template (Kimi-K3's and
+    DeepSeek-V4.1's encoders) results that carry images and come out of call
+    order would each be rendered with another's image unless put in order
+    first. Any failure answers ``False``: results stay as sent.
+    """
+    arguments = '{"city": "Paris"}' if argument_strings else {"city": "Paris"}
+    calls = [
+        {
+            "id": f"call_{i}",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": arguments},
+        }
+        for i in (0, 1)
+    ]
+    messages = [
+        *PROBE_MESSAGES,
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        *(
+            {
+                "role": "tool",
+                "tool_call_id": call,
+                "name": "get_weather",
+                "content": text,
+            }
+            for call, text in (("call_1", _RESULT_SECOND), ("call_0", _RESULT_FIRST))
+        ),
+    ]
+    try:
+        text = apply_chat_template(
+            tokenizer, custom_encoder, messages, tools=PROBE_TOOLS
+        )
+    except (*_PROBE_REFUSALS, NotImplementedError):
+        return False  # a template without tool turns has no order to keep
+    except Exception:  # answering False leaves results as sent
+        logger.warning(
+            "The chat template failed on a tool-result order probe; imaged tool "
+            "results stay as sent.",
+            exc_info=True,
+        )
+        return False
+    first, second = text.find(_RESULT_FIRST), text.find(_RESULT_SECOND)
+    return 0 <= first < second
+
+
 def template_needs_tool_call_argument_strings(
     tokenizer: Any, custom_encoder: MessageEncoderAdapter | None
 ) -> bool:

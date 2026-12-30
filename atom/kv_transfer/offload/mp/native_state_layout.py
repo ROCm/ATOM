@@ -43,7 +43,7 @@ class NativeStateMPLayout:
     # False: PAGE alone, no image group (`stores_state_images`).
     images: bool = True
 
-    def engine_group_infos(self) -> list[Any]:
+    def engine_group_infos(self, **extra_kwargs: Any) -> list[Any]:
         """Convert the neutral plan at the actual LMCache registration boundary."""
         from lmcache.v1.multiprocess.group_view import EngineGroupInfo
 
@@ -55,6 +55,7 @@ class NativeStateMPLayout:
                 sw_size_tokens=group.sw_size_tokens,
                 recurrent_state=group.recurrent_state,
                 extra_object_group_tag=group.extra_object_group_tag,
+                **extra_kwargs,
             )
             for group in self.kernel_groups
         ]

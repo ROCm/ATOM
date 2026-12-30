@@ -33,21 +33,9 @@ import torch
 from torch import nn
 from torch.library import Library
 
+from atom.model_ops.minimax_m3 import tp1_triton
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
-
-
-def _load_ops():
-    """The fused norm / MXFP8 quant ops (`tp1_triton`), or None without a Triton
-    that has Gluon's AMD buffer ops."""
-    try:
-        from atom.model_ops.minimax_m3 import tp1_triton as ops
-    except ImportError:
-        return None
-    return ops
-
-
-_K = _load_ops()
 
 logger = logging.getLogger("atom")
 
@@ -63,10 +51,6 @@ _ROUTE_MIN_PADDED_M = 4096
 _TOPK = 4
 
 
-def kernels_available() -> bool:
-    return _K is not None and bool(_K.is_supported())
-
-
 def _deployment(atom_config) -> bool:
     """The switch is on for a TP1 P/D prefill producer."""
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
@@ -78,23 +62,18 @@ def _deployment(atom_config) -> bool:
     )
 
 
-def path_enabled(atom_config) -> bool:
-    """`_deployment` with the ops (a compile cache key factor)."""
-    return _deployment(atom_config) and kernels_available()
-
-
 def model_enabled(atom_config, hidden_size: int) -> bool:
-    """Whether a MiniMax-M3 model runs its stage's layers here: `path_enabled`,
-    hidden 6144, and no DP, DP attention, PCP, Ulysses SP, indexer CP or plugin
-    mode (whose attention forward is patched). Logs when only the ops miss."""
+    """Whether a MiniMax-M3 model runs its stage's layers here: `_deployment`
+    on a gfx950 GPU, hidden 6144, and no DP, DP attention, PCP, Ulysses SP,
+    indexer CP or plugin mode (whose attention forward is patched). Logs when
+    only the GPU misses."""
     from atom.distributed.indexer_cp import indexer_cp_enabled
     from atom.plugin.prepare import is_plugin_mode
 
     if not _deployment(atom_config):
         return False
-    if not kernels_available():
-        need = "a Triton with Gluon's AMD buffer ops" if _K is None else "a gfx950 GPU"
-        logger.info(f"MiniMax-M3 TP1 prefill path off: it needs {need}")
+    if not tp1_triton.is_supported():
+        logger.info("MiniMax-M3 TP1 prefill path off: it needs a gfx950 GPU")
         return False
     return (
         hidden_size == _HIDDEN
@@ -157,7 +136,7 @@ def quant_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """`quantize_fp8` of a contiguous [m, k] bf16 activation, in one kernel."""
     xq, xs = _empty_mxfp8(*x.shape, x.device)
     if x.shape[0]:
-        _K.mx8_quant(x, xq, xs, False)
+        tp1_triton.mx8_quant(x, xq, xs, False)
     return xq, xs
 
 
@@ -235,11 +214,13 @@ def _norm_mxfp8(
     res_out = torch.empty_like(residual)
     xq, xs = _empty_mxfp8(m, h, residual.device)
     if m:
-        flags = _K.NORM_INPUT_MX8
+        flags = tp1_triton.NORM_INPUT_MX8
         if shared is not None:
             routes, x = _routed_input(x, m, h)
-            flags = _K.NORM_RED4_FOLD_MX8 if routes else _K.NORM_FOLD_MX8
-        _K.norm_mx(
+            flags = (
+                tp1_triton.NORM_RED4_FOLD_MX8 if routes else tp1_triton.NORM_FOLD_MX8
+            )
+        tp1_triton.norm_mx(
             flags,
             x.contiguous(),
             shared,
@@ -294,8 +275,8 @@ def _norm_moe_input(
     s4 = torch.empty((m, h // 32), dtype=torch.uint8, device=dev)
     if m:
         fp4 = route_bucket(m)
-        _K.norm_mx(
-            _K.NORM_POST_BF16_MX8_MX4 if fp4 else _K.NORM_POST_BF16_MX8,
+        tp1_triton.norm_mx(
+            tp1_triton.NORM_POST_BF16_MX8_MX4 if fp4 else tp1_triton.NORM_POST_BF16_MX8,
             x.contiguous(),
             None,
             residual.contiguous(),
@@ -338,8 +319,8 @@ def _materialize(routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(shared)
     if m:
         routes, routed = _routed_input(routed, m, h)
-        _K.norm_mx(
-            _K.NORM_RED4_FOLD_H if routes else _K.NORM_FOLD_H,
+        tp1_triton.norm_mx(
+            tp1_triton.NORM_RED4_FOLD_H if routes else tp1_triton.NORM_FOLD_H,
             routed,
             shared,
             None,

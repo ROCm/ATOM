@@ -432,7 +432,9 @@ def test_post_load_refuses_a_copy_it_would_leave_as_it_was(cpu_draft, monkeypatc
         draft.post_load()
     shard.runs_bf16 = False
     draft._context_kv_fused = tuple(fused)
-    with pytest.raises(TypeError, match="_context_kv_fused: tuple, not the ConcatRows"):
+    with pytest.raises(
+        TypeError, match="_context_kv_fused: tuple, not the ConcatenatedLinears"
+    ):
         draft.post_load()
 
 
@@ -481,7 +483,9 @@ def test_monos_weight_update_makes_the_copies_again_through_the_draft(
         refresh.refresh_model_copies(None, draft)
     shard.runs_bf16 = False
     draft._context_kv_fused = tuple(fused)
-    with pytest.raises(TypeError, match="_context_kv_fused: tuple, not the ConcatRows"):
+    with pytest.raises(
+        TypeError, match="_context_kv_fused: tuple, not the ConcatenatedLinears"
+    ):
         refresh.refresh_model_copies(None, draft)
 
 

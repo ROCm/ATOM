@@ -4,6 +4,8 @@
 
 """V4Indexer with Lumen linear layers (no Transformer Engine)."""
 
+import os
+
 import einops
 import torch
 from megatron.core import parallel_state
@@ -12,12 +14,13 @@ from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 
+from atomrl.lumen.models.dsv4.megatron.indexer_training import indexer_scores
 from atomrl.lumen.models.dsv4.megatron.layers import LumenDuplicatedLinear
 from atomrl.lumen.models.dsv4.ops.compressor import DeepSeekV4Compressor
 from atomrl.lumen.ops.dsv4 import (
     all_gather_cp,
     apply_rotary_emb,
-    fp8_simulate_qat,
+    fake_quant_per_vector,
     get_dsa_topk_fn,
     get_freqs_cis_for_cp,
     wrapped_precompute_freqs_cis,
@@ -43,7 +46,12 @@ class V4Indexer(MegatronModule):
         self.topk_backend = config.dsv4_dsa_topk_backend
         self.rope_head_dim = config.qk_pos_emb_head_dim
         self.compress_ratio = 4
-        self.use_fp8_qat = config.fp8 is not None
+        self.use_fp8_qat = getattr(config, "lumen_dsv4_linear_fp8", False)
+        # LUMEN_DSV4_INDEXER_CHUNKED=1 scores by token chunks. aiter's indexer_fwd holds three
+        # [tokens, heads, rows] FP32 tensors at once (about 19 GiB at 10K tokens). The KL's
+        # forward always scores by chunks, so with the KL and a full recompute set it too:
+        # the recompute's first, no-grad forward then picks the rows the KL's forward does.
+        self.chunked_scores = os.environ.get("LUMEN_DSV4_INDEXER_CHUNKED", "0") == "1"
 
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(
@@ -88,7 +96,12 @@ class V4Indexer(MegatronModule):
         mask=None,
         packed_seq_params=None,
         sp_inputs_already_gathered: bool = False,
+        with_scores: bool = False,
+        layout=None,
     ):
+        """Top-k compressed rows per token; with ``with_scores``, also the scores ``[b,s,P]``
+        with a backward into the indexer (for the KL loss). With a ``DSV4PackedLayout``,
+        each token scores the rows of its own sample only."""
         if (
             self.config.sequence_parallel
             and self.pg_collection.tp.size() > 1
@@ -122,17 +135,29 @@ class V4Indexer(MegatronModule):
             seqlen * cp_size,
             x.device,
         )
-        freqs_cis = get_freqs_cis_for_cp(freqs_cis, seqlen, cp_size, cp_group, stride=1)
-        q = q.clone()
+        if layout is None:
+            freqs_cis = get_freqs_cis_for_cp(
+                freqs_cis, seqlen, cp_size, cp_group, stride=1
+            )
+        else:
+            freqs_cis = freqs_cis[layout.positions]
+
+        # ATOM's quantize_query(round_rope=False) reads BF16 cos/sin but
+        # keeps the in-place RoPE result in FP32 until the E4M3 cast.
+        if self.use_fp8_qat:
+            freqs_cis = torch.view_as_complex(
+                torch.view_as_real(freqs_cis).bfloat16().float()
+            )
+        q = q.to(torch.float32, copy=True) if self.use_fp8_qat else q.clone()
         q = einops.rearrange(q, "s b ... -> b s ...")
         apply_rotary_emb(q[..., -rd:], freqs_cis)
         q = einops.rearrange(q, "b s ... -> s b ...")
 
-        q = rotate_activation(q)
         if self.use_fp8_qat:
-            q = fp8_simulate_qat(q, 128)
+            q = fake_quant_per_vector(q, torch.bfloat16, pow2_scale=False)
+        q = rotate_activation(q)
 
-        k = self.compressor(x)
+        k = self.compressor(x, layout=layout)
 
         weights, _ = self.linear_weights_proj(x)
         softmax_scale = self.index_head_dim**-0.5
@@ -143,17 +168,31 @@ class V4Indexer(MegatronModule):
 
         seqlen_global = seqlen * cp_size
         seqlen_kv = k.shape[0]
-        cu_ks, cu_ke = make_causal_cu_seqlens(
-            seqlen_global, seqlen_kv, self.compress_ratio, q.device
-        )
+        if layout is not None:
+            rows = layout.rows(self.compress_ratio)
+            cu_ks, cu_ke = rows.token_start, rows.token_end
+        else:
+            cu_ks, cu_ke = make_causal_cu_seqlens(
+                seqlen_global, seqlen_kv, self.compress_ratio, q.device
+            )
         if cp_size > 1 and cp_group is not None:
             cp_rank = cp_group.rank()
             cu_ks = cu_ks[cp_rank * seqlen : (cp_rank + 1) * seqlen]
             cu_ke = cu_ke[cp_rank * seqlen : (cp_rank + 1) * seqlen]
-        batched_indexer_fwd = get_batched_indexer_fwd()
-        index_scores = batched_indexer_fwd(q, k, weights.float(), cu_ks, cu_ke)
+        if with_scores:
+            index_scores = indexer_scores(q, k, weights.float(), cu_ks, cu_ke)
+        elif self.chunked_scores:
+            with torch.no_grad():
+                index_scores = indexer_scores(q, k, weights.float(), cu_ks, cu_ke)
+        else:
+            batched_indexer_fwd = get_batched_indexer_fwd()
+            index_scores = batched_indexer_fwd(q, k, weights.float(), cu_ks, cu_ke)
 
         topk_count = min(self.index_topk, index_scores.size(-1))
-        topk_indices = get_dsa_topk_fn(self.topk_backend)(index_scores, topk_count)
+        topk_indices = get_dsa_topk_fn(self.topk_backend)(
+            index_scores.detach(), topk_count
+        )
 
+        if with_scores:
+            return topk_indices, index_scores
         return topk_indices

@@ -27,7 +27,7 @@ def controller(monkeypatch):
 
 def test_gpu_snapshot_overlap_reorder_and_replay(controller):
     first = batch(controller)
-    p = controller.apply(torch.zeros(1, 128, device="cuda"), first, None)
+    p = controller.apply(torch.zeros(1, 1, 128, device="cuda"), first, None)
     controller.commit(torch.tensor([[ord("{")]], device="cuda"), first, p)
     assert not controller.states[11].pending
     second = batch(controller, initial=False)
@@ -41,7 +41,7 @@ def test_gpu_snapshot_overlap_reorder_and_replay(controller):
     md.input_ids.fill_(ord("!"))
     md.target_logits_indices_np.fill(99)
     logits = torch.zeros(3, 128, device="cuda")
-    p = controller.apply(logits, second, md)
+    p = controller.apply(logits.unsqueeze(1), second, md)
     assert torch.isfinite(logits[0, ord('"')]) and torch.isfinite(logits[1, ord("x")])
     controller.commit(
         torch.tensor([[ord('"'), ord("x"), -1]], device="cuda"), second, p
@@ -49,7 +49,7 @@ def test_gpu_snapshot_overlap_reorder_and_replay(controller):
     # Scheduler acknowledges only '{'; replay must roll back the rest.
     replay = batch(controller, [ord("{")], initial=False, prefill=1)
     logits = torch.zeros(1, 128, device="cuda")
-    controller.apply(logits, replay, None)
+    controller.apply(logits.unsqueeze(1), replay, None)
     assert torch.isfinite(logits[0, ord('"')])
     controller.release([11])
     assert not controller.states
@@ -57,11 +57,11 @@ def test_gpu_snapshot_overlap_reorder_and_replay(controller):
 
 def test_cancelled_async_snapshot_does_not_reuse_live_buffer(controller):
     b = batch(controller)
-    p = controller.apply(torch.zeros(1, 128, device="cuda"), b, None)
+    p = controller.apply(torch.zeros(1, 1, 128, device="cuda"), b, None)
     controller.commit(torch.tensor([[ord("{")]], device="cuda"), b, p)
     controller.release([11])
     b = batch(controller, request_id=12, schema={"const": 3})
-    p = controller.apply(torch.zeros(1, 128, device="cuda"), b, None)
+    p = controller.apply(torch.zeros(1, 1, 128, device="cuda"), b, None)
     controller.commit(torch.tensor([[ord("3")]], device="cuda"), b, p)
     controller._finish_commit()
     assert set(controller.states) == {12} and not controller.errors
@@ -80,7 +80,7 @@ def test_large_row_stride_uses_64_bit_addresses():
     masks.fill_(-1)
     masks[0, 1] = 0  # mask row 2, token 32, beyond the signed-int32 offset limit
     masks[1, 0] = 0  # also exercise row zero
-    buffer.apply(logits, [2, 0])
+    buffer.apply(logits.unsqueeze(1), [2, 0])
     actual = logits.cpu()
     expected = torch.full((3, 33), 7, dtype=torch.float16)
     expected[2, 32] = -float("inf")
@@ -109,7 +109,7 @@ def test_async_reuse_across_streams_keeps_each_batch_mask():
             logits = torch.ones(8, 4097, device="cuda")
             masks = buffer.prepare(8, logits.device)
             masks.fill_(-1 if i % 2 else 0)
-            buffer.apply(logits, list(range(8)))
+            buffer.apply(logits.unsqueeze(1), list(range(8)))
             outputs.append(logits)
     for stream in streams:
         stream.synchronize()

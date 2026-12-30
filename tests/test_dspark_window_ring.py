@@ -5,9 +5,11 @@
 """The DSpark window ring (`atom/spec_decode/dspark_window_ring.py`).
 
 The ring's arithmetic runs on CPU: geometry, which rows a forward writes, a
-midstep image's window, the block read's per-row tables, and the planner the
-Kimi builder owns (staging, midstep plans, slot copies, plane order). A
-simulation drives a request's whole life through those functions -- chunked
+midstep image's window and the planner the Kimi builder owns (staging,
+midstep plans, slot copies, plane order); the block read's per-row tables
+run as `tests/dspark_ring_reference.py`'s torch chain, which the fused kernel
+matches bit for bit (tests/gpu/test_dspark_fused_prep.py). A simulation
+drives a request's whole life through those functions -- chunked
 prefill with an interior checkpoint, decode with rejected drafts and block
 rows, a restore into another slot, slot reuse -- and checks that every block
 row reads exactly the keys the speculators mask gives it, and never another
@@ -15,8 +17,10 @@ request's. The read itself (aiter `unified_attention` over the ring's pages)
 and the cache store are in tests/gpu/test_dspark_window_ring.py.
 """
 
+import sys
 import types
 
+import dspark_ring_reference as ring_ref
 import numpy as np
 import pytest
 
@@ -271,7 +275,9 @@ class _Sim:
         anchors_t = torch.tensor(anchors, dtype=torch.int64)
         positions = anchors_t.view(-1, 1) + 1 + torch.arange(T).view(1, T)
         bslots = torch.empty(bs, T, dtype=torch.int64)
-        m.ring_block_slots(row_slots, positions, scheduled_bs, ring.ring_tokens, bslots)
+        ring_ref.ring_block_slots(
+            row_slots, positions, scheduled_bs, ring.ring_tokens, bslots
+        )
         for b in range(scheduled_bs):
             for i in range(T):
                 if int(bslots[b, i]) >= 0:
@@ -280,11 +286,11 @@ class _Sim:
                     )
         dump = self.store.shape[0] - 1
         self.store.index_fill_(0, torch.where(bslots >= 0, bslots, dump).view(-1), -1)
-        avail = m.ring_window_avail(self.tags, row_slots, anchors_t, ring.window)
+        avail = ring_ref.ring_window_avail(self.tags, row_slots, anchors_t, ring.window)
         ncol = m.window_table_cols(ring.window, ring.page_tokens)
         tables = torch.full((bs * T, ncol), -9, dtype=torch.int32)
         lens = torch.zeros(bs * T, dtype=torch.int32)
-        m.fill_ring_rows(
+        ring_ref.fill_ring_rows(
             row_slots,
             positions,
             avail,
@@ -381,7 +387,7 @@ def test_keys_the_ring_does_not_hold_are_cut_never_read():
     outside the anchor's own page: each row starts at the first page whose
     run up to the anchor is whole, so a row may lose up to a page of keys but
     never reads a wrong one. (A hole inside the anchor's own page is still
-    read; see the shortcut in `fill_ring_rows`.)"""
+    read; see the shortcut in `ring_block_meta`.)"""
     ring = _ring(window=10, k=3, page=4)
     sim = _Sim(ring, slots=2, T=3)
     sim.forward(1, 0, 0, 40)
@@ -403,7 +409,6 @@ def test_keys_the_ring_does_not_hold_are_cut_never_read():
 
 
 def test_block_rows_drop_for_pads_and_slotless_rows_and_pads_read_page_0():
-    m = _ring_mod()
     ring = _ring(window=10, k=3, page=4)
     sim = _Sim(ring, slots=3, T=3)
     sim.forward(1, 2, 0, 12)
@@ -418,7 +423,11 @@ def test_block_rows_drop_for_pads_and_slotless_rows_and_pads_read_page_0():
     assert all(int(sim.tags[2, p % R]) == -1 for p in (12, 13, 14))
     assert all(int(sim.tags[2, p % R]) == p for p in range(12))
     assert (
-        int(m.ring_window_avail(sim.tags, torch.tensor([2]), torch.tensor([11]), 10)[0])
+        int(
+            ring_ref.ring_window_avail(
+                sim.tags, torch.tensor([2]), torch.tensor([11]), 10
+            )[0]
+        )
         == 3
     )
 
@@ -511,7 +520,8 @@ def test_the_kimi_builders_entry_views_follow_its_checkpoint_planes():
     ]
 
 
-def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
+@pytest.mark.parametrize("split", [False, True], ids=["heads", "kda-split"])
+def test_a_staged_step_writes_the_ring_through_the_kv_builder(split, monkeypatch):
     """One step on the host, end to end: the Kimi builder stages it
     (`_stage_draft_ctx_slots`, then a midstep image through
     `_checkpoint_targets`), and `DraftRingKvBuilder.write_context` copies the
@@ -534,6 +544,9 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     with atom_without_aiter() as load:
         K3 = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
         draft_kv = load("atom.spec_decode.draft_kv")
+        kda_split = load("atom.model_ops.kimi_k3.kda_ckpt_split")
+    # The KDA checkpoint split (its own path) leaves the ring's images alone.
+    monkeypatch.setitem(sys.modules, "atom.model_ops.kimi_k3.kda_ckpt_split", kda_split)
 
     def upload(n, dtype):  # a CpuGpuBuffer whose device half is its upload
         a = np.full(n, 99, dtype=dtype)
@@ -544,6 +557,8 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     group = types.SimpleNamespace(set_count=lambda buf, n: counts.append((id(buf), n)))
     b = object.__new__(K3.KimiAiterMLAGDNMetadataBuilder)
     b.window_ring, b.ring_planner, b.device = ring, planner, "cpu"
+    b._kda_off_main = split
+    b._has_state_fork = False
     runner = types.SimpleNamespace(attn_metadata_builder=b, **t)
     b.model_runner = runner
 
@@ -570,6 +585,9 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     kvb = object.__new__(draft_kv.DraftRingKvBuilder)
     kvb.model_runner = runner
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
+    # The tag write's Triton kernel needs a GPU; its reference writes the same
+    # values (tests/gpu/test_dspark_fused_prep.py).
+    monkeypatch.setattr(draft_kv, "_ring_tag_writer", lambda: ring_ref.write_ring_tags)
 
     def write(positions, scheduled_bs):
         n = len(positions)
@@ -588,13 +606,15 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
         state_slots_committed=[3, 1],
         state_save_all=[True, False],
         num_scheduled_tokens=[30, 4],
+        num_cached_tokens=[0, 50],
+        state_fork_srcs=[-1, -1],
     )
     stage(positions, batch, 38, 4)
     assert ctx.np[34:].tolist() == [-1] * 4 + [99] * 2
     assert row_slots.np.tolist() == [3, 1, -1, -1, 99, 99, 99, 99]
     assert counts == [(id(ctx), 38), (id(row_slots), 4)]
     b._midstep_targets = lambda batch, grid: [(0, 5, 12, False, 3)]
-    b._checkpoint_targets(batch)
+    assert ("kda_split" in b._checkpoint_targets(batch)) == split
     write(positions, 2)
     live = list(range(10, 30)) + list(range(50, 54))
     image = list(range(12))
@@ -667,14 +687,15 @@ def test_a_row_always_reads_its_own_page():
     """With the ring missing every key up to the anchor's own (avail past the
     anchor's page start), each block row still starts its table at its own
     page and reads its own key; nothing before avail's page."""
-    m = _ring_mod()
     W, E, T, pages = 10, 4, 3, 6
     anchor = 20  # page 5 holds 20..23
     positions = torch.tensor([[anchor + 1 + i for i in range(T)]])
     avail = torch.tensor([anchor + 1])
     tables = torch.full((T, 3), -9, dtype=torch.int32)
     lens = torch.zeros(T, dtype=torch.int32)
-    m.fill_ring_rows(torch.tensor([0]), positions, avail, 1, W, E, pages, tables, lens)
+    ring_ref.fill_ring_rows(
+        torch.tensor([0]), positions, avail, 1, W, E, pages, tables, lens
+    )
     for i in range(T):
         P = anchor + 1 + i
         assert int(tables[i, 0]) == (P // E) % pages, i

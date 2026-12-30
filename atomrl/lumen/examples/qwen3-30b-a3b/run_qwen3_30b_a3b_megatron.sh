@@ -130,6 +130,12 @@ if [ "${CUDA_GRAPH_SCOPE}" != "none" ]; then
         --cuda-graph-impl "${CUDA_GRAPH_IMPL}"
         --cuda-graph-scope ${CUDA_GRAPH_SCOPE}
     )
+    # Megatron's validate_args asks for this flag whenever local graphs run with
+    # EP > 1. It only changes the router at inference decode time, so training is
+    # unaffected.
+    if [ "${CUDA_GRAPH_IMPL}" = "local" ] && [ "${EP}" -gt 1 ]; then
+        CUDA_GRAPH_ARGS+=(--moe-pad-experts-for-cuda-graph-inference)
+    fi
     if [ -n "${CUDA_GRAPH_WARMUP_STEPS:-}" ]; then
         CUDA_GRAPH_ARGS+=(--cuda-graph-warmup-steps "${CUDA_GRAPH_WARMUP_STEPS}")
     fi
