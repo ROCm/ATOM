@@ -60,26 +60,47 @@ jobs:
     concurrency: fork-gpu-${{ needs.authorize.outputs.merge }}
     permissions:
       contents: read
+      pull-requests: read
     env:
       CONTAINER_NAME: atom_fork_gpu_${{ github.run_id }}_${{ github.run_attempt }}
       ATOM_PYTHON_TAG: cp312
     steps:
+      - name: Allocate a clean job directory
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/fork-gpu.XXXXXXXX")
+          echo "AITER_WHEEL_OUTPUT_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "AITER_WHL_DIR=$scratch" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.workflow_sha }}
+          path: trusted-${{ github.run_id }}-${{ github.run_attempt }}
           persist-credentials: false
       - run: bash .github/scripts/gpu_host_health_check.sh
+        working-directory: trusted-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Download aiter from the trusted checkout
+        working-directory: trusted-${{ github.run_id }}-${{ github.run_attempt }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash .github/scripts/download_aiter_wheel.sh
       - name: Prepare dependencies from the trusted default branch
+        working-directory: trusted-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          docker run -d --name "$CONTAINER_NAME" --device=/dev/kfd --device=/dev/dri \
-            --group-add video --shm-size=64g --security-opt=no-new-privileges \
+          set -euo pipefail
+          devices=(--device /dev/dri)
+          if [[ -f /etc/podinfo/gha-render-devices ]]; then
+            read -ra devices <<< "$(tr '\n' ' ' < /etc/podinfo/gha-render-devices)"
+            (( ${#devices[@]} > 0 )) || exit 1
+          fi
+          groups=(--group-add video)
+          if getent group render >/dev/null; then
+            groups+=(--group-add "$(getent group render | cut -d: -f3)")
+          fi
+          docker run --pull always -d --name "$CONTAINER_NAME" --device=/dev/kfd "${devices[@]}" \
+            "${groups[@]}" --shm-size=64g --security-opt=no-new-privileges \
             -w /workspace rocm/atom-dev:latest sleep infinity
           bash .github/scripts/install_aiter_wheel.sh
-          docker cp . "$CONTAINER_NAME:/trusted"
+          docker exec "$CONTAINER_NAME" mkdir -p /trusted
+          git archive HEAD | docker cp - "$CONTAINER_NAME:/trusted"
           docker exec -w /trusted "$CONTAINER_NAME" bash -ec '
             git config --global --add safe.directory /trusted
             pip install --upgrade "pybind11>=3.0.1" "setuptools>=61" wheel "setuptools_scm[toml]>=6.2"
@@ -93,11 +114,19 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.authorize.outputs.merge }}
-          path: candidate
+          path: candidate-${{ github.run_id }}-${{ github.run_attempt }}
           persist-credentials: false
+      - name: Recheck approval after queueing and dependency setup
+        working-directory: trusted-${{ github.run_id }}-${{ github.run_attempt }}
+        env:
+          RECHECK_PR: ${{ needs.authorize.outputs.number }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/fork_gpu.py
       - name: Install candidate and run both suites
         run: |
-          docker cp candidate/. "$CONTAINER_NAME:/workspace"
+          set -euo pipefail
+          git -C "candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" archive HEAD | docker cp - "$CONTAINER_NAME:/workspace"
           marker=$(cat /proc/sys/kernel/random/uuid)
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
@@ -108,7 +137,14 @@ jobs:
             bash /tmp/gpu.sh
           '
       - if: always()
-        run: docker rm -fv "$CONTAINER_NAME" || true
+        run: |
+          docker rm -fv "$CONTAINER_NAME" || true
+          if [[ "${AITER_WHL_DIR:-}" == "$RUNNER_TEMP"/fork-gpu.???????? ]]; then
+            rm -rf -- "$AITER_WHL_DIR"
+          fi
+          for tree in trusted candidate; do
+            rm -rf -- "$GITHUB_WORKSPACE/$tree-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          done
 
   report:
     needs: [authorize, test]
@@ -123,24 +159,22 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - run: python3 -m pip install PyYAML==6.0.5
-      - id: verify
+      - name: Verify the approved head independently of main advancing
         env:
+          RECHECK_PR: ${{ needs.authorize.outputs.number }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/fork_gpu.py
-      - if: steps.verify.outputs.merge == needs.authorize.outputs.merge
+        run: python3 -I .github/scripts/fork_gpu.py
+      - name: Report the tested merge on its approved head
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.authorize.outputs.head }}
-          PR: ${{ needs.authorize.outputs.number }}
           MERGE_SHA: ${{ needs.authorize.outputs.merge }}
           RESULT: ${{ needs.test.result }}
         run: |
-          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.merge_commit_sha')
-          [[ "$current" == "$MERGE_SHA" ]] || exit 1
           state=failure
           [[ "$RESULT" != success ]] || state=success
           gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
             -f context="Fork GPU unit tests" -f state="$state" \
-            -f description="GPU and compile-only tests: $RESULT" \
+            -f description="GPU and compile-only tests on merge ${MERGE_SHA:0:12}: $RESULT" \
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

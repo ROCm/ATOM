@@ -1,8 +1,11 @@
 """Run from repository root: python -m unittest discover -s .github/scripts -p test_fork_gpu.py"""
 
 import unittest
+from pathlib import Path
+from urllib.error import HTTPError
 
-from fork_gpu import decide
+import yaml
+from fork_gpu import decide, still_approved
 
 
 class ForkGPU(unittest.TestCase):
@@ -21,8 +24,10 @@ class ForkGPU(unittest.TestCase):
         self.permissions = {"maintain": True}
         self.merge = {"sha": "m", "parents": [{"sha": "b"}, {"sha": "h"}]}
 
-    def check(self):
+    def check(self, recheck=False):
         def get(path, pages=False):
+            if path == "collaborators/outsider/permission":
+                raise HTTPError(path, 404, "Not Found", {}, None)
             return {
                 "pulls/1": self.pr,
                 "pulls/1/files?per_page=100": self.files,
@@ -33,7 +38,34 @@ class ForkGPU(unittest.TestCase):
                 "commits/refs/pull/1/merge": self.merge,
             }[path]
 
+        if recheck:
+            return still_approved(1, "h", get)
         return decide(1, get)
+
+    def test_missing_collaborator_does_not_hide_maintainer(self):
+        self.reviews.insert(0, {**self.reviews[0], "user": {"login": "outsider"}})
+        self.assertTrue(self.check(recheck=True))
+        self.reviews.pop()
+        self.assertEqual(self.check()["state"], "wait")
+
+    def test_recheck_after_queue(self):
+        self.assertTrue(self.check(recheck=True))
+        self.reviews[0]["state"] = "DISMISSED"
+        self.assertFalse(self.check(recheck=True))
+
+    def test_recheck_new_head(self):
+        self.pr["head"]["sha"] = "other"
+        self.assertFalse(self.check(recheck=True))
+
+    def test_recheck_advanced_base(self):
+        self.pr["base"]["sha"] = "new"
+        self.assertTrue(self.check(recheck=True))
+
+    def test_recheck_closed_or_draft(self):
+        self.pr["draft"] = True
+        self.assertFalse(self.check(recheck=True))
+        self.pr.update(state="closed", draft=False)
+        self.assertFalse(self.check(recheck=True))
 
     def test_maintainer(self):
         self.assertEqual(self.check()["merge"], "m")
@@ -73,3 +105,31 @@ class ForkGPU(unittest.TestCase):
         self.pr["changed_files"] = 2
         with self.assertRaises(ValueError):
             self.check()
+
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        workflow = Path(".github/workflows/fork-gpu-unit.yaml")
+        self.job = yaml.safe_load(workflow.read_text())["jobs"]["test"]
+
+    def test_wheel_paths_match(self):
+        script = self.job["steps"][0]["run"]
+        for key in ("AITER_WHEEL_OUTPUT_DIR", "AITER_WHL_DIR"):
+            self.assertIn(f'{key}=$scratch" >> "$GITHUB_ENV"', script)
+
+    def test_candidate_execution_boundary(self):
+        steps = self.job["steps"]
+        setup = next(
+            i for i, s in enumerate(steps) if "network disconnect" in s.get("run", "")
+        )
+        verify = next(
+            i for i, s in enumerate(steps) if "RECHECK_PR" in s.get("env", {})
+        )
+        install = next(
+            i for i, s in enumerate(steps) if "--no-index" in s.get("run", "")
+        )
+        self.assertLess(setup, verify)
+        self.assertLess(verify, install)
+        self.assertNotIn("GH_TOKEN", steps[install].get("env", {}))
+        self.assertNotIn("statuses", self.job["permissions"])
+        self.assertIn("/etc/podinfo/gha-render-devices", steps[setup]["run"])

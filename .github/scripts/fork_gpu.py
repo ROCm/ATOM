@@ -3,16 +3,30 @@
 import json
 import os
 import re
-import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 
 def api(path, pages=False):
-    cmd = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"]
-    if pages:
-        cmd.extend(["--paginate", "--slurp"])
-    result = json.loads(subprocess.check_output(cmd))
-    return [item for page in result for item in page] if pages else result
+    url = (
+        f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}"
+    )
+    items = []
+    page = 1
+    while True:
+        request = urllib.request.Request(
+            f"{url}&page={page}" if pages else url,
+            headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.load(response)
+        if not pages:
+            return result
+        items.extend(result)
+        if len(result) < 100:
+            return items
+        page += 1
 
 
 def relevant(files):
@@ -41,10 +55,29 @@ def approved(reviews, sha, get):
             latest[review["user"]["login"]] = review
     for login, review in latest.items():
         if review["state"] == "APPROVED" and review["commit_id"] == sha:
-            perms = get(f"collaborators/{login}/permission")["user"]["permissions"]
+            try:
+                perms = get(f"collaborators/{login}/permission")["user"]["permissions"]
+            except urllib.error.HTTPError as error:
+                if error.code == 404:
+                    error.close()
+                    continue
+                raise
             if perms.get("admin") or perms.get("maintain"):
                 return True
     return False
+
+
+def still_approved(number, head, get=api):
+    path = f"pulls/{number}"
+    reviews = get(f"{path}/reviews?per_page=100", True)
+    pr = get(path)
+    return (
+        pr["state"] == "open"
+        and not pr["draft"]
+        and pr["base"]["ref"] == "main"
+        and pr["head"]["sha"] == head
+        and approved(reviews, head, get)
+    )
 
 
 def decide(number, get=api):
@@ -79,6 +112,11 @@ def decide(number, get=api):
 
 
 if __name__ == "__main__":
+    if "RECHECK_PR" in os.environ:
+        valid = still_approved(int(os.environ["RECHECK_PR"]), os.environ["HEAD_SHA"])
+        if not valid:
+            raise SystemExit("Approval no longer valid for this PR head")
+        raise SystemExit(0)
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     run = event.get("workflow_run")
     if run:
