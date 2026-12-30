@@ -395,6 +395,33 @@ def test_summed_routes_take_aiters_output_without_a_copy(stage2_api, own_tensor)
     assert not routes.view(-1)[m * h :].any()
 
 
+@pytest.mark.parametrize(
+    "term", ["fused_experts", "use_triton", "fp8_activations", "on_input"]
+)
+def test_route_rows_take_the_summed_output_on_other_expert_paths(stage2_api, term):
+    """An expert path aiter's per-slot stage 2 does not serve takes `apply`'s
+    summed output even where route rows are allowed."""
+    m, h = 3, 5
+    x, routes = torch.zeros(m, h), torch.zeros(m, 4, h)
+    method = SimpleNamespace(
+        fused_experts=object() if term == "fused_experts" else None,
+        use_triton=term == "use_triton",
+        fp8_activations=term == "fp8_activations",
+        apply=lambda layer, x, *args, out=None, **kwargs: out.fill_(1.0),
+    )
+    layer = SimpleNamespace(
+        global_num_experts=4,
+        expert_map=None,
+        activation=None,
+        apply_router_weight_on_input=term == "on_input",
+    )
+    used = stage2_api.moe.Mxfp4MoEMethod.apply_route_rows(
+        method, layer, x, None, None, None, None, None, routes, True
+    )
+    assert used is False and not stage2_api.prepared and not stage2_api.runs
+    assert (routes.view(-1)[: m * h] == 1.0).all()
+
+
 @pytest.mark.parametrize("interleave", [False, True])
 def test_route_rows_hand_aiter_the_mxfp4_input_only_where_it_takes_mxfp4(
     stage2_api, monkeypatch, interleave
