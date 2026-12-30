@@ -69,6 +69,17 @@ def test_the_fabric_admits_a_draft_that_keeps_its_window_as_state():
     check(kv_transfer_config=fabric, **dspark(True))
     with pytest.raises(ValueError, match="draft_window_state"):
         check(kv_transfer_config=fabric, **dspark(False))
+    # Nor with an offload tier beside it: that pair has not been run.
+    beside = {
+        "kv_connector": "multi",
+        "connectors": [
+            fabric,
+            {"kv_connector": "mooncake_store", "kv_role": "offload"},
+        ],
+    }
+    check(kv_transfer_config=beside)
+    with pytest.raises(ValueError, match="as the only connector"):
+        check(kv_transfer_config=beside, **dspark(True))
     # Over RDMA no draft is.
     with pytest.raises(ValueError, match="speculative draft"):
         check(**dspark(True))

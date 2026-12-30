@@ -102,7 +102,8 @@ def _mha_page_region_refusal(config) -> str | None:
     """Why MiniMax-M3 cannot run over a transport declaring
     ``restricts_mha_page_regions``, or None. Only fp8 KV with fp8 index keys is
     admitted on that path, without a speculative draft except a DSpark draft that
-    keeps its window as per-request state, which MoRIIO's fabric moves as slots."""
+    keeps its window as per-request state, which MoRIIO's fabric moves as slots.
+    That one runs over the fabric alone so far, without an offload tier beside it."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
     from atom.spec_decode.draft_window import draft_window
 
@@ -120,13 +121,15 @@ def _mha_page_region_refusal(config) -> str | None:
             f"--kv-cache-dtype {config.kv_cache_dtype} and "
             f"--index-cache-dtype {config.index_cache_dtype}"
         )
+    transports = [name for name, _ in KVConnectorFactory.leaf_connectors(config) or ()]
     if config.speculative_config is not None and (
-        restrictors != ("moriio_fabric",) or draft_window(config) is None
+        transports != ["moriio_fabric"] or draft_window(config) is None
     ):
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs without a "
-            "speculative draft, or with moriio_backend fabric and a DSpark draft "
-            "that keeps its window as per-request state (draft_window_state)"
+            "speculative draft, or with moriio_backend fabric as the only connector "
+            "and a DSpark draft that keeps its window as per-request state "
+            "(draft_window_state)"
         )
     return None
 
@@ -147,8 +150,8 @@ def validate_runtime_config(config):
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
-    with fp8 index keys and no speculative draft (over its fabric backend also a
-    draft window kept as per-request state) is admitted; any other layout is
+    with fp8 index keys and no speculative draft (over its fabric backend, as the only
+    connector, also a draft window kept as per-request state) is admitted; any other layout is
     refused at startup.
     """
     why = _mha_page_region_refusal(config)
