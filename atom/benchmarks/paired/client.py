@@ -9,7 +9,7 @@ import http.client
 import json
 import socket
 import threading
-from contextlib import suppress
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -95,10 +95,12 @@ def post(url, body, timeout, pending):
             json.dumps(body, allow_nan=False),
             {"Content-Type": "application/json"},
         )
-        response = connection.getresponse()
-        if response.status != 200:
-            raise RuntimeError(f"chat HTTP status {response.status}")
-        return _stream(response) if body.get("stream") else json.load(response)
+        # With Connection: close, getresponse() transfers ownership of the
+        # socket to the response. Release it even if parsing stops early.
+        with closing(connection.getresponse()) as response:
+            if response.status != 200:
+                raise RuntimeError(f"chat HTTP status {response.status}")
+            return _stream(response) if body.get("stream") else json.load(response)
     finally:
         connection.close()
 

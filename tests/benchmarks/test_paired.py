@@ -469,7 +469,23 @@ def test_refuse_unsafe_bases_and_non_successful_status():
         with pytest.raises(RuntimeError, match="HTTP status 302"):
             asyncio.run(Chat("http://localhost/v1", "test", {}, 1)([]))
         connection.return_value.request.assert_called_once()
+        connection.return_value.getresponse.return_value.close.assert_called_once_with()
         connection.return_value.close.assert_called_once()
+
+
+def test_stream_error_closes_response_before_exception_is_released():
+    with patch(
+        "atom.benchmarks.paired.client.http.client.HTTPConnection"
+    ) as connection:
+        response = connection.return_value.getresponse.return_value
+        response.status = 200
+        response.__iter__.return_value = iter([b'data: {"error": "failed"}', b"more"])
+        with pytest.raises(ValueError, match="stream error") as caught:
+            asyncio.run(Chat("http://localhost/v1", "test", {"stream": True}, 1)([]))
+        # The caller can retain the traceback until the batch finishes.
+        assert caught.value.__traceback__ is not None
+        response.close.assert_called_once_with()
+        connection.return_value.close.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
