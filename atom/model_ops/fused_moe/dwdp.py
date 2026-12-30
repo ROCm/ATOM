@@ -21,6 +21,7 @@ same way on every aiter MoE path.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from functools import partial
 
@@ -45,9 +46,50 @@ INPUT_SCALES = ("w13_input_scale", "w2_input_scale")
 SLOTS = 2
 # Forwards between two lines of the prefetch-stall log (ATOM_DWDP_STATS).
 STATS_EVERY = 50
+# Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
+# copy, and how many hardware queues HIP spreads a process's streams over, both
+# read once, as a process opens the GPU (`dwdp_worker_env`).
+SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+HW_QUEUES_ENV = "GPU_MAX_HW_QUEUES"
 
 # The decoder layer a MoE layer's prefix names (`model.layers.<i>.mlp.experts`).
 _LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def sdma_engine_default() -> str:
+    """`HSA_ENABLE_SDMA_RECOMMENDED_ENG` for the expert pulls: `1` where HIP
+    picks an SDMA engine for every GPU-to-GPU copy, `0` where a stream keeps its
+    first one (HIP 7.2, ROCm 7.2.4, and older).
+
+    With `0` a newer HIP (ROCm/rocm-systems#2559) takes, per copy, the lowest
+    engine no stream holds, the copying stream's own counted as held. A layer's
+    tensors alternate large and small, so the large ones of all the peers land
+    on one engine and the pulls run one after another. `1` gives each peer the
+    engine the driver recommends for that pair of GPUs. On HIP 7.2, `1` made two
+    of four MI355X pull at about 60% of the speed of `0`. #2559 is in the HIP
+    runtime (clr) that torch ships with, so torch's HIP version decides."""
+    hip = tuple(int(v) for v in torch.version.hip.split(".")[:2])
+    return "0" if hip <= (7, 2) else "1"
+
+
+def dwdp_hw_queues(data_parallel_size: int) -> int:
+    """The hardware queues a DWDP model runner needs: one per stream that waits
+    on the expert pulls, the forward's and one per peer, plus one for any
+    other. HIP in ROCm 10.3 gives high-priority streams no queues of their own
+    (`DEBUG_HIP_IGNORE_STREAM_PRIORITY`); with fewer, a pull queues behind
+    another peer's wait, and work on another stream behind the forward."""
+    return data_parallel_size + 1
+
+
+def dwdp_worker_env(data_parallel_size: int) -> dict[str, str]:
+    """What a DWDP model runner starts with on top of
+    `process_env.gpu_worker_env`: `sdma_engine_default`, and `dwdp_hw_queues` or
+    HIP's own four if that is more. A launcher value is passed on unchanged."""
+    queues = max(envs.HIP_DEFAULT_HW_QUEUES, dwdp_hw_queues(data_parallel_size))
+    return {
+        SDMA_ENGINE_ENV: os.environ.get(SDMA_ENGINE_ENV, sdma_engine_default()),
+        HW_QUEUES_ENV: os.environ.get(HW_QUEUES_ENV, str(queues)),
+    }
 
 
 def _moe_layers(model) -> list:

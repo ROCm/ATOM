@@ -830,7 +830,7 @@ def run_post_load_hooks(model: nn.Module) -> int:
     (``ModelRunner.weights_changed``). Never inside the daemon's load: its
     process changes would be exported to every client."""
     n = 0
-    # children first: a parent's hook sees what its children's hooks decided
+    # In a tree, a parent's hook sees what its children's hooks decided.
     for mod in reversed(list(model.modules())):
         if has_post_load(mod):
             mod.post_load()
