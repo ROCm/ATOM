@@ -1947,11 +1947,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             if 0 < n <= self.max_bs and n * window <= capacity
         }
         # Extra shapes have been validated on the FP8 KV path with
-        # gfx950 FP4 index layouts. Preserve the existing graphs elsewhere.
+        # the gfx950 OPUS FP4 index layout. Preserve the existing graphs elsewhere.
         if (
             self.model_runner.config.enable_mixed_prefill_decode
             and self.geometry.kv_dtype == "fp8"
-            and self.geometry.index_layout in ("mfma", "preshuffle")
+            and self.geometry.index_layout == "mfma"
         ):
             # Capture runs before capture_sizes_np is populated. A request
             # count below the last rung rounds up, one above it stays exact.

@@ -595,6 +595,23 @@ def test_a_step_no_rank_prefills_replays_no_prefill_bucket():
     assert _bucket(_graph_sync([6, 12], prefill=(0, 0))) == (0, [6, 12])
 
 
+def test_pure_decode_keeps_full_with_a_matching_prefill_recording(monkeypatch):
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        selector = load("atom.models.deepseek_v41.bounded_replay").DecoderGraphSelector
+    _fake_sync(monkeypatch, peer_tokens=4, peer_bs=4, peer_prefill=False)
+    mode = _decide(
+        _batch(seqs=4, q=1),
+        dp_size=2,
+        dp_group=object(),
+        prefill_buckets=(16,),
+        select_request_graph=selector([4]),
+    )
+    assert mode.use_cudagraph and mode.req_graphs
+    assert mode.request_graph_key is None and not mode.uniform_decoder_tail
+
+
 def test_every_prefilling_rank_replays_the_groups_bucket():
     """An idle peer's dummy prefill (one row) replays the prefilling rank's
     bucket: ranks on different buckets hung the group."""

@@ -58,6 +58,45 @@ def builder():
         yield b
 
 
+@pytest.mark.parametrize(
+    "layout,mixed,bounded,expected",
+    [
+        ("mfma", True, True, ((2, 192), 1, (2, 64))),
+        ("preshuffle", True, True, (1,)),
+        ("natural", True, True, (1,)),
+        ("mfma", False, True, (1,)),
+        ("mfma", True, False, ()),
+    ],
+)
+def test_request_graphs_follow_native_builder_configuration(
+    monkeypatch, fp8_backend, layout, mixed, bounded, expected
+):
+    monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "1")
+    monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "2x64,2x192")
+    builder = cpu_metadata_builder(
+        monkeypatch,
+        "gfx950",
+        "fp8",
+        True,
+        bounded,
+        mixed=mixed,
+        tokens=256,
+        index_layout=layout,
+    )
+    builder.model_runner.capture_sizes = [1, 2]
+    keys = builder.prefill_req_graph_sizes
+    assert keys == expected
+    builder.bind_request_graphs(SimpleNamespace(decoder_peer_graph_sizes=lambda: keys))
+    sync = SimpleNamespace(
+        backend_rows_per_dp_rank=np.array([65, 0]),
+        scheduled_tokens_per_dp_rank=np.array([65, 1]),
+        final_requests_per_dp_rank=np.array([2, 1]),
+    )
+    assert builder.select_request_graph(2, sync) == (
+        (2, 192) if (2, 192) in expected else None
+    )
+
+
 def test_mixed_capture_excludes_single_requests_and_wide_tails(builder, monkeypatch):
     builder._decoder_replays = True
     builder.max_bs = 80
@@ -149,10 +188,13 @@ def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch
     runner = builder.model_runner
     runner.capture_sizes = [4, 2, 1]
     builder.max_bs, builder._decoder_replays = 4, True
+    # The OPUS indexer needs 64 compressed rows in each ratio-2 page.
+    builder.block_size = 128
     builder.geometry = replace(
         builder.geometry,
+        block_size=builder.block_size,
         index_fp4=True,
-        index_layout=None,
+        index_layout="mfma",
         index_dim=128,
         index_block_rows=8,
         kv_dtype="fp8",

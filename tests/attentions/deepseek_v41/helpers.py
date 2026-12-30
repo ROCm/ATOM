@@ -44,6 +44,7 @@ def cpu_metadata_builder(
     *,
     mixed=False,
     tokens=16,
+    index_layout="fp8",
 ):
     """Construct the native builder from the Flash fixture with CPU buffers."""
     import json
@@ -71,8 +72,8 @@ def cpu_metadata_builder(
             enable_mixed_prefill_decode=mixed,
             enable_decoder_swa_bounded_replay=decoder_replay,
             kv_cache_dtype=dtype,
-            index_cache_dtype="fp8",
-            index_cache_layout="fp8",
+            index_cache_dtype="fp8" if index_layout == "fp8" else "fp4",
+            index_cache_layout=index_layout,
             enable_tbo=False,
             load_dummy=True,
             gpu_memory_utilization=0.75,

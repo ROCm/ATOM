@@ -2621,7 +2621,7 @@ def _prefill_capture_step(
         tokens,
         is_prefill=True,
         engram_live=False,
-        decoder_tail_rows=decoder_tail_rows,
+        **({"decoder_tail_rows": decoder_tail_rows} if decoder_tail_rows else {}),
     )
     # No slot reset, host Engram lookup or cursor advance for it.
     metadata.dummy = True

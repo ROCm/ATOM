@@ -414,7 +414,7 @@ score tile tables depend on the live context.
 By default each decoder request graph reserves a window per request. With
 128 rows per window and a 2,048-token limit, 16 requests fill the buffer.
 For native mixed scheduling with bounded decoder replay, FP8 KV and a
-gfx950 FP4 index layout,
+gfx950 OPUS FP4 index layout (`ATOM_V4_UNIFIED_MQA=opus`),
 `ATOM_MIXED_DECODER_GRAPH_SIZES=64x64,64x192` additionally records two
 graphs for 64 request slots with a total of 64 and 192 rows respectively.
 This leaves the token limit and pure decode FULL capture unchanged.
