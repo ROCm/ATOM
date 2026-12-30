@@ -99,19 +99,53 @@ def _choice_answer(line):
     return candidate, bool(marked) or candidate.startswith(r"\boxed{")
 
 
+_LABEL = re.compile(r"(?:[a-zA-Z]|\([a-zA-Z]\))[.。]?")
+_OPTION = re.compile(r"^(?:\([a-zA-Z]\)|[A-Z](?:[.、:：]|\s*-|\s+is correct\b))")
+_ALTERNATIVE = re.compile(
+    r"\([a-zA-Z]\)|(?<!\w)[A-Z](?:[.、:：)]|$)"
+    r"|(?:(?i:\bor\b|\band\b)|或|和|[,，、/;&+])\s*(?:[A-Z](?![a-zA-Z])|[a-z][.。]?$)"
+)
+
+
+def _ambiguous_option(tail):
+    # A leading label is useful only when the rest is one option's text.
+    depth = 0
+    for char in tail:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+    return depth != 0 or bool(_ALTERNATIVE.search(tail))
+
+
 def choice_label(text, labels):
     lines = text.strip().splitlines()
     if not lines:
         return ""
-    for raw in (lines[-1], lines[0]):
-        line, explicit = _choice_answer(raw)
-        match = re.fullmatch(r"\(?([a-zA-Z])\)?[.。]?", line)
-        if not match:
-            match = re.match(r"^\(?([A-Z])(?:[).、:]|\s*-|\s+is correct\b)", line)
-        if match:
-            label = match.group(1).upper()
+    for index in (-1, 0):
+        line, explicit = _choice_answer(lines[index])
+        standalone = _LABEL.fullmatch(line)
+        option = _OPTION.match(line)
+        if standalone or option:
+            if not standalone and _ambiguous_option(line[option.end() :]):
+                return ""
+            # A final standalone label can follow the listed options. Several
+            # standalone labels, or several options alone, are not a selection.
+            competing = _LABEL.fullmatch if standalone else _OPTION.match
+            if not explicit and any(
+                competing(_choice_answer(other)[0])
+                for other in (lines[:-1] if index == -1 else lines[1:])
+            ):
+                return ""
+            label = line.lstrip("(")[0].upper()
             return label if label in labels else ""
-        if explicit:
+        if (
+            explicit
+            or re.match(r"^\([a-zA-Z]\b|^[a-zA-Z]\)", line)
+            or (re.match(r"^[a-zA-Z]\b", line) and _ALTERNATIVE.search(line[1:]))
+        ):
             # Never substitute a listed option for an unparseable final answer.
             return ""
     return ""

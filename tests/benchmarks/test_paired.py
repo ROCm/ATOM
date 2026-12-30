@@ -366,6 +366,27 @@ def test_checkpoints_reject_changed_plan_and_foreign_rows(tmp_path, api):
     assert len(requests) == 4
 
 
+def test_reject_one_sided_pair_mismatches(tmp_path, api):
+    url, requests = api
+    args = media_args(tmp_path, [exact("q", group="g", stratum="s")])
+    left, right = tmp_path / "a", tmp_path / "b"
+    for out in (left, right):
+        assert main([*args, *run_args(out, out.name, url)]) == 0
+    compare_args = ["compare", str(left), str(right)]
+    assert main(compare_args) == 0
+    (path,) = (right / "rows").glob("*.json")
+    original = json.loads(path.read_text())
+    for change in (
+        {"group": digest("other group")},
+        {"stratum": digest("other stratum")},
+        {"scores": {**original["scores"], "extra": [1, 1]}},
+    ):
+        path.write_text(json.dumps({**original, **change}))
+        with pytest.raises(ValueError, match="mismatched pair"):
+            main(compare_args)
+    assert len(requests) == 2
+
+
 def test_matching_corruption_cannot_make_saved_rows_a_pair(tmp_path, api):
     url, requests = api
     args = [*media_args(tmp_path, [exact("q")]), "--token-ids"]
@@ -651,6 +672,27 @@ def test_refuse_unsafe_bases_and_non_successful_status():
         connection.return_value.close.assert_called_once()
 
 
+@pytest.mark.parametrize("indices", [[1], [0, 0]])
+def test_unexpected_streamed_choice_rejected_before_scoring(tmp_path, indices):
+    # Each frame is otherwise a complete, scoreable response.
+    frames = []
+    for index in indices:
+        choice = {"index": index, "delta": {"content": "yes"}, "finish_reason": "stop"}
+        frame = {
+            "choices": [choice],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }
+        frames.append(b"data: " + json.dumps(frame).encode())
+    out = tmp_path / "stream"
+    with patch("atom.benchmarks.paired.client.http.client.HTTPConnection") as conn:
+        response = conn.return_value.getresponse.return_value
+        response.status = 200
+        response.__iter__.return_value = iter([*frames, b"data: [DONE]"])
+        with pytest.raises(ValueError, match="unexpected streamed choice"):
+            main([*media_args(tmp_path, [exact("q")]), *run_args(out), "--stream"])
+    assert not list((out / "rows").iterdir())
+
+
 def test_stream_error_closes_response_before_exception_is_released():
     with patch(
         "atom.benchmarks.paired.client.http.client.HTTPConnection"
@@ -714,17 +756,20 @@ def test_cancelled_request_releases_connection_before_return():
         asyncio.run(cancel(cls.return_value))
 
 
-def test_token_echo_required(monkeypatch):
+@pytest.mark.parametrize("ids", [None, [1], [1, 2, -1], [1, True, 3], [1, 2.0, 3]])
+def test_token_echo_required(tmp_path, monkeypatch, ids):
     def fake_post(*args):
         return {
-            "choices": [{"message": {}, "finish_reason": "stop"}],
+            "choices": [{"message": {"content": "yes"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 3, "completion_tokens": 1},
-            "prompt_token_ids": [1],
+            "prompt_token_ids": ids,
         }
 
+    out = tmp_path / "echo"
     monkeypatch.setattr("atom.benchmarks.paired.client.post", fake_post)
-    with pytest.raises(ValueError, match="echo"):
-        asyncio.run(Chat("", "", {"return_token_ids": True}, 1)([]))
+    with pytest.raises(ValueError, match="invalid prompt token echo"):
+        main([*media_args(tmp_path, [exact("q")]), *run_args(out), "--token-ids"])
+    assert not list((out / "rows").iterdir())
 
 
 @pytest.mark.parametrize(
@@ -738,6 +783,16 @@ def test_token_echo_required(monkeypatch):
         ("Answer: (C)", "C"),
         (r"\boxed{B}", "B"),
         ("B or C", ""),
+        ("(A) or (B)", ""),
+        ("(A)\n(B)", ""),
+        ("A\nB", ""),
+        ("(A)\nFinal answer: (B)", "B"),
+        ("A. square\nB. circle", ""),
+        ("A. square\nB. circle\nexplanation", ""),
+        ("A. square\nA or B", ""),
+        ("B. a circle", "B"),
+        ("B. a square and a circle", "B"),
+        ("(B) a circle", "B"),
         ("<think>A", ""),
         ("a", "A"),
     ],
@@ -753,6 +808,23 @@ def test_labels(text, expected):
         ("Answer is: B", "B", True),
         ("Answer is ： (B)", "B", True),
         ("Final answer is B", "B", True),
+        ("Final answer: (B) circle", "B", True),
+        ("Final answer: B. circle", "B", True),
+        ("Final answer: (B).", "B", True),
+        ("Final answer: (A) or (B)", "A", False),
+        ("Final answer: (A) or B", "A", False),
+        ("Final answer: (a) or (b)", "A", False),
+        ("Final answer: (A) / (B)", "A", False),
+        ("Final answer: (A) B", "A", False),
+        ("Final answer: (A) or b", "A", False),
+        ("Final answer: (A) square, (B) circle", "A", False),
+        ("Final answer: A. square or B. circle", "A", False),
+        ("Final answer: (A", "A", False),
+        ("Final answer: A)", "A", False),
+        ("Final answer: (A))", "A", False),
+        ("Final answer: (A) square (shape", "A", False),
+        ("Final answer: (B) circle (shape)", "B", True),
+        (r"\boxed{(A) or (B)}", "A", False),
         ("Final answer: C", "A", False),
         ("Answer is: (c)", "A", False),
         (r"\boxed{C}", "A", False),
@@ -1520,12 +1592,21 @@ def test_pier_plan_and_controller_options(pier_task, tmp_path, pier_agent, monke
 
 
 @pytest.mark.parametrize("during", [False, True])
-def test_pier_rechecks_grading_inputs(pier_task, tmp_path, during):
+@pytest.mark.parametrize("change", ["contents", "mode"])
+def test_pier_rechecks_grading_inputs(pier_task, tmp_path, during, change):
     folder, create = pier_task
+    script = folder / "test.sh"
+    if change == "mode":
+        if sys.platform != "linux":
+            pytest.skip("Linux task file permissions")
+        script.chmod(0o755)
     _, _, payload = next(deepswe.cases(folder.parent, 0))
 
     def edit():
-        (folder / "test.sh").write_text("exit 1")
+        if change == "mode":
+            script.chmod(0o644)
+        else:
+            script.write_text("exit 1")
 
     if during:
         create.return_value.run.side_effect = edit
@@ -1539,6 +1620,25 @@ def test_pier_rechecks_grading_inputs(pier_task, tmp_path, during):
         asyncio.run(deepswe.evaluate(chat, payload, 7, 99, tmp_path))
     assert create.await_count == int(during)
     collect.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux task file permissions")
+def test_pier_resume_refuses_changed_executable_bits(pier_task, tmp_path):
+    folder, create = pier_task
+    script = folder / "test.sh"
+    script.chmod(0o755)
+    out = tmp_path / "run"
+    args = ["run", "deepswe", "--input", str(folder.parent), *run_args(out)]
+    with patch.object(deepswe, "collect", return_value=runs()[0]["rows"]["t.0"]):
+        assert main(args) == 0
+        assert main(args) == 0
+        for mode in (0o754, 0o655, 0o644):
+            script.chmod(mode)
+            with pytest.raises(ValueError, match="resume requires"):
+                main(args)
+        script.chmod(0o755)
+        assert main(args) == 0
+    create.assert_awaited_once()
 
 
 @pytest.fixture
@@ -1938,6 +2038,46 @@ def test_reject_untrusted_patch_collection(tmp_path, error):
     (folder / "manifest.json").write_text(json.dumps([entry]))
     with pytest.raises(ValueError, match="patch collection"):
         deepswe.collect(SimpleNamespace(exception_info=None), tmp_path)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"destination": "artifacts/other.patch"},
+        {"type": "directory"},
+        {"metadata": None},
+        {"metadata": {"unrelated": True}},
+    ],
+)
+def test_collection_rejects_wrong_entry_or_missing_evaluation(tmp_path, change):
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "model.patch").write_bytes(b"patch")
+    entry = {"destination": "artifacts/model.patch", "type": "file", "status": "ok"}
+    trial = SimpleNamespace(
+        exception_info=None,
+        agent_result=SimpleNamespace(metadata={"evaluation": {"counts": {}}}),
+        verifier_result=SimpleNamespace(
+            rewards={
+                "f2p_passed": 1,
+                "f2p_total": 1,
+                "p2p_passed": 1,
+                "p2p_total": 1,
+                "reward": 1,
+            }
+        ),
+    )
+    manifest = artifacts / "manifest.json"
+    manifest.write_text(json.dumps([entry]))
+    assert deepswe.collect(trial, tmp_path)["scores"]["reward"] == [1, 1]
+    if "metadata" in change:
+        trial.agent_result.metadata = change["metadata"]
+        with pytest.raises(RuntimeError, match="missing agent evaluation"):
+            deepswe.collect(trial, tmp_path)
+    else:
+        manifest.write_text(json.dumps([{**entry, **change}]))
+        with pytest.raises(ValueError, match="patch collection"):
+            deepswe.collect(trial, tmp_path)
 
 
 def test_verifier_and_collection(tmp_path):

@@ -80,9 +80,10 @@ manifest could contain the following synthetic entries.
   the chat messages. Use a separate manifest for each split you want scored.
 - For direct answers or reasoning prompts, ask for the final answer on its
   own line. Choice scoring accepts a label or a leading labeled option,
-  preferring the final line. An explicit final answer such as `Final answer: A or B`
-  or an out-of-range label scores zero and fails smoke. The first line is
-  considered only when the last line has no answer marker or recognized label.
+  preferring the final line. Use a single label such as `B` or `(B)` for
+  reliable scoring. A list of options without a selection, competing labels
+  such as `Final answer: (A) or (B)`, and out-of-range choices score zero and
+  fail smoke. An unparseable explicit answer prevents first-line fallback.
   Exact match compares the last nonempty line
   with each listed answer after case folding and whitespace trimming. It
   preserves punctuation, markup and prefixes such as `Answer:`. Both
@@ -167,8 +168,9 @@ paired compare "$RUNS/compact/left" "$RUNS/history/left" --policy
 ```
 
 `TASKS` contains one self-contained subdirectory per task without symlinks.
-Keep task files unchanged throughout a run. Their fingerprints are checked
-before trial creation and again before accepting the grade. A seeded shuffle precedes
+Keep task files unchanged throughout a run. The fingerprint includes each
+file's relative path, contents and executable bits. The runner checks it on
+resume, before trial creation and before accepting the grade. A seeded shuffle precedes
 `--limit`. By default the agent retains full history. With `--compact-at`,
 the same endpoint summarizes after a tool turn whose reported input plus
 output reaches the threshold. Leave room for tool results and summary

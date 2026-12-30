@@ -8,6 +8,7 @@ import hashlib
 import json
 import random
 import shlex
+import stat
 from pathlib import Path
 from time import monotonic
 
@@ -22,15 +23,21 @@ _SHELL = Path(__file__).with_name("shell_runner.py").read_text(encoding="utf-8")
 def task_inputs(folder):
     if folder.is_symlink():
         raise ValueError("expected a task directory without symlinks")
-    # Parse exactly the task.toml bytes included in the fingerprint.
-    config = (folder / "task.toml").read_bytes()
-    files = {"task.toml": hashlib.sha256(config).hexdigest()}
+    files = {}
+    config = None
     for path in folder.rglob("*"):
-        name = path.relative_to(folder).as_posix()
-        if path.is_symlink():
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
             raise ValueError("expected a self-contained task without symlinks")
-        if name != "task.toml" and path.is_file():
-            files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if stat.S_ISREG(mode):
+            name = path.relative_to(folder).as_posix()
+            data = path.read_bytes()
+            # Docker COPY preserves executable bits, including for verifier scripts.
+            files[name] = (hashlib.sha256(data).hexdigest(), mode & 0o111)
+            if name == "task.toml":
+                config = data
+    if config is None:
+        raise ValueError("missing task.toml")
     return digest(files), config
 
 
