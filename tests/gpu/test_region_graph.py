@@ -428,6 +428,8 @@ def test_mixed_rollout_export_across_graph_release_and_recapture(context, monkey
     )
     model.model.hc_head_fn = model.model.hc_head_scale = model.model.hc_head_base = None
     runner = object.__new__(RLHFModelRunner)
+    runner._init_memory_manager()
+    runner.h2d_owner = SimpleNamespace(can_begin=True)
     runner.model = model
     runner.config = SimpleNamespace(
         enable_mixed_prefill_decode=True,
