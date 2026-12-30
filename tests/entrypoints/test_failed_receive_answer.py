@@ -22,6 +22,8 @@ from tests.entrypoints.test_server_abort_routes import ROUTES
 from tests.test_scheduler import _ConnectorNamespace
 
 HANDOFF = {"do_remote_prefill": True, "remote_block_ids": [10], "transfer_id": 7}
+# Of an image request: the prefill keeps the image.
+IMAGE_HANDOFF = {**HANDOFF, "cache_seed": 5}
 # What `stub_engine` replaces.
 REAL = {
     name: getattr(api_server, name)
@@ -32,7 +34,8 @@ REAL = {
 @pytest.fixture
 def decode(monkeypatch):
     """`api_server` over a decode that parks each request for its KV, whose receive
-    then fails. Returns the seq ids the server aborted in it."""
+    then fails; an image request finds no KV to wait for. Returns the seq ids the
+    server aborted in it."""
     stub_engine(monkeypatch)
     for name, real in REAL.items():
         monkeypatch.setattr(api_server, name, real)
@@ -43,7 +46,9 @@ def decode(monkeypatch):
     sched.kv_connector = _ConnectorNamespace(
         is_producer=False,
         is_offload=False,
-        get_num_new_matched_tokens=lambda seq: (len(seq.token_ids), True),
+        get_num_new_matched_tokens=lambda seq: (
+            (0, False) if seq.media_on_prefill_instance else (len(seq.token_ids), True)
+        ),
     )
     manager = CoreManager.__new__(CoreManager)
     manager.label, manager._seq_id_to_callback = "test", {}
@@ -60,9 +65,11 @@ def decode(monkeypatch):
             manager._seq_id_to_callback[seq.id] = seq.stream_callback
         sched.extend(seqs)
         sched.schedule()
-        assert all(s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS for s in seqs)
-        failed = {seq.id for seq in seqs}
-        sched._update_from_kv_xfer_finished(KVConnectorOutput(failed_recving=failed))
+        parked = {
+            s.id for s in seqs if s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        }
+        assert len(parked) == sum(not s.media_on_prefill_instance for s in seqs)
+        sched._update_from_kv_xfer_finished(KVConnectorOutput(failed_recving=parked))
         for seq in sched.take_rejected():
             assert manager._deliver_terminal_output(seq)
         api_server.flush_stream_batch()
@@ -75,14 +82,24 @@ def decode(monkeypatch):
     return aborted
 
 
+CASES = [(path, HANDOFF, "its KV did not arrive from the prefill") for path in ROUTES]
+CASES.append(("/v1/chat/completions", IMAGE_HANDOFF, "its image is with the prefill"))
+
+
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("path", ROUTES)
-def test_a_failed_receive_is_answered_an_error(decode, path, stream):
+@pytest.mark.parametrize("path, handoff, why", CASES)
+def test_a_request_without_its_kv_is_answered_an_error(
+    decode, caplog, path, handoff, why, stream
+):
     body, stream_error = ROUTES[path]
-    body = {"model": "m", "stream": stream, "kv_transfer_params": HANDOFF, **body}
+    body = {"model": "m", "stream": stream, "kv_transfer_params": handoff, **body}
     reply = _post(path, body)
     assert reply.status_code == (200 if stream else 503)
-    assert "its KV did not arrive from the prefill" in reply.text
+    assert "Request aborted: its KV" in reply.text and why in reply.text
     assert not stream or stream_error in reply.text
     assert '"finish_reason":"stop"' not in reply.text
+    # A router reads here that it is not the decode that failed.
+    assert ("x-atom-pd-kv-lost" in reply.headers) == (not stream)
+    assert ('"kv_lost":true' in reply.text) == stream
     assert decode == []  # the engine ended it: nothing left to abort
+    assert "returned without running: server_abort: kv_lost: its KV" in caplog.text

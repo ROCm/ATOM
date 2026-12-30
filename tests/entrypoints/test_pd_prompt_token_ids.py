@@ -1003,7 +1003,7 @@ def test_media_dropped_leg_is_never_prefilled_locally(scheduler, seq_factory, wa
 
     assert scheduled is None or seq.id not in scheduled[1]
     assert seq.status == SequenceStatus.FINISHED
-    assert seq.leave_reason.startswith("unschedulable:")
+    assert seq.leave_reason.startswith("server_abort: kv_lost: ")
     assert scheduler.take_rejected() == [seq]
     assert seq not in scheduler.waiting and seq not in scheduler.running
 

@@ -330,11 +330,11 @@ blocks would hash as text.
   delta.
 - D cannot prefill that sequence locally, because it has no media to put in
   the placeholders. Whenever the scheduler would otherwise prefill it
-  locally, `Scheduler._refuse_prefill_without_media` finishes it with
-  "unschedulable: image decode leg has no media". That covers no connector,
-  a requeue, a preempted decode and an offload tier's resume or refusal. A
-  failed receive ends it with an error, as it ends any request. Recovering
-  such a sequence is future work.
+  locally, `Scheduler._refuse_prefill_without_media` finishes it with an
+  error to its client (`request.KV_LOST`). That covers no connector, a
+  requeue, a preempted decode and an offload tier's resume or refusal; a
+  failed receive ends any request the same way. Recovering such a sequence is
+  future work.
 - `InputOutputProcessor` refuses such a leg under RapidServe, and checks
   that the delta is in `[1 - len(prompt), 0]`.
 - `protocol.py: check_media_handoff` range-checks both values.

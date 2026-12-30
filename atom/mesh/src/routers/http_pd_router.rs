@@ -172,6 +172,9 @@ struct WorkerOutcome {
     worker: Option<Arc<dyn Worker>>,
     policy: Arc<dyn crate::policies::LoadBalancingPolicy>,
     status: Option<StatusCode>,
+    /// The decode answered that the request's KV is not there: the circuit
+    /// breaker counts nothing for it ([`ATOM_KV_LOST_HEADER`]).
+    kv_lost: bool,
 }
 
 impl WorkerOutcome {
@@ -188,10 +191,11 @@ impl WorkerOutcome {
     fn finish(&mut self, body_ok: bool) {
         if let Some(worker) = self.worker.take() {
             let success = body_ok
+                && !self.kv_lost
                 && self
                     .status
                     .is_some_and(|s| s.is_success() || s.is_redirection());
-            if !body_ok || self.status.is_some_and(|s| s.is_server_error()) {
+            if !self.kv_lost && (!body_ok || self.status.is_some_and(|s| s.is_server_error())) {
                 worker.record_outcome(false);
             } else if success {
                 worker.record_outcome(true);
@@ -213,7 +217,9 @@ impl Drop for WorkerOutcome {
         if let Some(worker) = self.worker.take() {
             // Cancellation alone is not evidence of an unhealthy worker.
             if self.status.is_some_and(|s| s.is_server_error()) {
-                worker.record_outcome(false);
+                if !self.kv_lost {
+                    worker.record_outcome(false);
+                }
                 self.record_error(worker.as_ref());
             }
             self.policy.on_request_complete(worker.url(), false);
@@ -306,6 +312,9 @@ impl WorkerResponse {
             |(mut stream, mut outcome)| async move {
                 match stream.next().await {
                     Some(result) => {
+                        outcome.kv_lost |= result
+                            .as_ref()
+                            .is_ok_and(|b| memmem::find(b, ATOM_KV_LOST_FIELD).is_some());
                         if result
                             .as_ref()
                             .is_ok_and(|b| memmem::find(b, b"data: [DONE]").is_some())
@@ -330,6 +339,14 @@ impl WorkerResponse {
 /// handoff): its body is NDJSON, the handoff on line 1 and
 /// `{"atom_pd_prefill_done": {"ok": bool, "finish_reason": ...}}` on line 2.
 const ATOM_EARLY_HANDOFF_HEADER: &str = "x-atom-pd-early-handoff";
+
+/// Set by an ATOM decode on the 503 of a request whose KV did not arrive from
+/// the prefill, or is gone again. Either end of the transfer can be the cause,
+/// so neither worker is charged; the request is placed again as after any 503.
+const ATOM_KV_LOST_HEADER: &str = "x-atom-pd-kv-lost";
+/// The same in the error object of a stream, whose headers are out by then. A
+/// completion's text cannot contain it: JSON escapes the quotes there.
+const ATOM_KV_LOST_FIELD: &[u8] = b"\"kv_lost\":true";
 
 /// A worker response body read line by line. Lines have no size limit: an
 /// early handoff's first line can carry a long prompt's token ids.
@@ -2736,9 +2753,13 @@ impl PDRouter {
             worker: Some(worker),
             policy,
             status: None,
+            kv_lost: false,
         };
         let response = request.send().await;
-        outcome.status = response.as_ref().ok().map(reqwest::Response::status);
+        if let Ok(response) = &response {
+            outcome.status = Some(response.status());
+            outcome.kv_lost = response.headers().contains_key(ATOM_KV_LOST_HEADER);
+        }
         if dispatch_failed(outcome.status) {
             if let Some(worker) = &outcome.worker {
                 outcome.policy.on_dispatch_failed(headers, worker);
@@ -3101,6 +3122,7 @@ mod tests {
                 worker: Some(worker.clone()),
                 policy: policy.clone(),
                 status,
+                kv_lost: false,
             };
             if let Some(ok) = body {
                 outcome.finish(ok);
@@ -3111,6 +3133,125 @@ mod tests {
             assert_eq!(worker.circuit_breaker().total_successes(), successes);
             assert_eq!(worker.circuit_breaker().total_failures(), failures);
         }
+    }
+
+    /// What an ATOM decode answers for a request whose KV did not arrive.
+    fn kv_lost_answer(stream: bool) -> Response {
+        if stream {
+            let error = json!({"error": {"message": "Request aborted", "kv_lost": true}});
+            return format!("data: {error}\n\ndata: [DONE]\n\n").into_response();
+        }
+        let header = [(ATOM_KV_LOST_HEADER, "1")];
+        (StatusCode::SERVICE_UNAVAILABLE, header, "Request aborted").into_response()
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_the_kv_is_lost_counts_neither_way_for_the_decode() {
+        let url = serve(
+            axum::Router::new()
+                .route(
+                    "/503",
+                    axum::routing::get(|| async { kv_lost_answer(false) }),
+                )
+                .route(
+                    "/stream",
+                    axum::routing::get(|| async { kv_lost_answer(true) }),
+                )
+                // The same words in a completion's text are no mark.
+                .route(
+                    "/text",
+                    axum::routing::get(|| async {
+                        let text = json!({"text": r#"{"kv_lost":true}"#});
+                        format!("data: {text}\n\ndata: [DONE]\n\n")
+                    }),
+                ),
+        )
+        .await;
+        let router = create_test_pd_router();
+        for (path, read, successes) in [
+            ("503", true, 0),
+            ("503", false, 0),
+            ("stream", true, 0),
+            ("text", true, 1),
+        ] {
+            let decode: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url.clone())
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            );
+            let request = router.client.get(format!("{url}/{path}"));
+            let response = router
+                .send_worker(request, decode.clone(), None)
+                .await
+                .unwrap();
+            if read {
+                response.bytes_stream().for_each(|_| async {}).await;
+            } else {
+                drop(response);
+            }
+            let breaker = decode.circuit_breaker();
+            assert_eq!(breaker.total_failures(), 0, "{path} read={read}");
+            assert_eq!(breaker.total_successes(), successes, "{path} read={read}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_kv_is_retried_and_leaves_the_decode_in_placement() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // More failures in a row than a circuit breaker allows.
+        const LOST: usize = 12;
+        let prefill_url = prefill_mock(Shared::default(), 0, StatusCode::OK).await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let decode_url = serve(axum::Router::new().fallback(move || {
+            let lost = count.fetch_add(1, Ordering::SeqCst) < LOST;
+            async move {
+                if lost {
+                    kv_lost_answer(false)
+                } else {
+                    axum::Json(json!({"choices": []})).into_response()
+                }
+            }
+        }))
+        .await;
+        let mut router = atom_test_router(&prefill_url, false);
+        router.retry_config.max_retries = 5;
+        router.retry_config.initial_backoff_ms = 1;
+        for (url, role) in [
+            (
+                &prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ),
+            (&decode_url, WorkerType::Decode),
+        ] {
+            let worker = BasicWorkerBuilder::new(url.clone())
+                .worker_type(role)
+                .build();
+            router.worker_registry.register(Arc::new(worker));
+        }
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            let context = PDRequestContext {
+                route: "/v1/chat/completions",
+                batch_size: None,
+                is_stream: false,
+                return_logprob: false,
+                request_text: None,
+                tokens: None,
+                media_count: 0,
+                model_id: None,
+                headers: None,
+            };
+            let response = router
+                .dispatch_pd(None, json!({}), context, router.planner.as_ref())
+                .await;
+            answers.push(response.status().as_u16());
+        }
+        // Five attempts for each request, all on the only decode.
+        assert_eq!(answers, [503, 503, 200]);
+        assert_eq!(asked.load(Ordering::SeqCst), LOST + 1);
     }
 
     #[tokio::test]

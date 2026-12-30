@@ -7,6 +7,10 @@ from typing import Any
 # A finish reason that starts so says the server ended the request itself, and
 # why after it: the client is answered an error, not a completion cut short.
 SERVER_ABORT_REASON = "server_abort: "
+# How the "why" starts when a P/D decode ended a request whose KV is not there: it
+# did not arrive from the prefill, or is gone again. The request failed, not the
+# decode, and a router is told so (`protocol.ServerAborted`).
+KV_LOST = "kv_lost: "
 
 
 def server_abort(finish_reason) -> str | None:

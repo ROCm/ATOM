@@ -4227,6 +4227,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             logger.exception("Error in anthropic_messages")
         return JSONResponse(
             status_code=e.status_code if ended else 500,
+            headers=e.headers if ended else None,
             content={
                 "type": "error",
                 "error": {"type": "api_error", "message": str(e)},

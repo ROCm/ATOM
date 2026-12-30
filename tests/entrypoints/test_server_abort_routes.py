@@ -55,6 +55,7 @@ def cleaned(server, monkeypatch):  # noqa: F811
 def test_a_request_the_server_ended_is_answered_503_and_why(cleaned, path):
     reply = _post(path, {"model": "m", **ROUTES[path][0]})
     assert reply.status_code == 503 and WHY in reply.text
+    assert "x-atom-pd-kv-lost" not in reply.headers  # its own doing
 
 
 @pytest.mark.parametrize("path", ROUTES)
@@ -63,5 +64,6 @@ def test_a_stream_the_server_ended_gets_an_error_in_its_apis_form(cleaned, path)
     reply = _post(path, {"model": "m", "stream": True, **body})
     assert reply.status_code == 200
     assert error in reply.text and WHY in reply.text
+    assert "kv_lost" not in reply.text
     # The engine ended it: the stream has nothing to abort there.
     assert cleaned == [(1, False)]

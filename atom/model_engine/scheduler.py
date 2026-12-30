@@ -71,7 +71,7 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.queue_retention import WaitingRetention
-from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
+from atom.model_engine.request import KV_LOST, SERVER_ABORT_REASON, RequestOutput
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -98,9 +98,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger("atom")
 
 _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
-_NO_MEDIA_REJECTION = "unschedulable: image decode leg has no media"
+_NO_MEDIA_REJECTION = (
+    f"{SERVER_ABORT_REASON}{KV_LOST}its KV is not here and its image is with the "
+    "prefill alone, send the request again"
+)
 _FAILED_RECEIVE = (
-    f"{SERVER_ABORT_REASON}its KV did not arrive from the prefill, "
+    f"{SERVER_ABORT_REASON}{KV_LOST}its KV did not arrive from the prefill, "
     "send the request again"
 )
 
@@ -129,7 +132,7 @@ class AdmissionAction(enum.Enum):
     """What admission does with a waiting request
     (`Scheduler._admission_decision`)."""
 
-    REJECT = enum.auto()  # finished: aborted or unschedulable
+    REJECT = enum.auto()  # finished: aborted, unschedulable or without its media
     PARK = enum.auto()  # keeps its place; heads behind it spend the bypass bound
     PARK_COUNTED = enum.auto()  # keeps its place, bounds nothing
     REQUEUE = enum.auto()  # a receive in flight, requeued at the tail
@@ -4637,7 +4640,7 @@ class Scheduler:
 
     def _finish_rejected_waiting(self, seq: Sequence, reason: str = "aborted") -> None:
         """Finish a waiting request that is aborted, unschedulable or ended by
-        the server (`abort_waiting`).
+        the server (`server_abort`).
 
         A preempted request may already have run before this rejection.
         """
