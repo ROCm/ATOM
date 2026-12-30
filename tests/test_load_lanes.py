@@ -27,7 +27,6 @@ from atom.kv_transfer.offload.dense.connector import DenseOffloadScheduler
 from atom.kv_transfer.offload.hybrid.dsv4.connector import DSV4OffloadScheduler
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadScheduler
 from atom.kv_transfer.offload.lookup_client import as_lookup_client
-from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mp import connector as mp_connector
 from atom.model_engine.block_manager import JointBoundaryDecision
 from atom.model_engine.engine_utility import EngineUtilityHandler
@@ -457,38 +456,40 @@ class _Lookup:
     def clear_lookup_status(self, lookup_id): ...
 
 
+def _chunked_tier(cls, kv_role="kv_both"):
+    """The scheduler of a chunked tier over a stub lookup: blocks of 4 tokens and
+    two pipeline stages; `offcfg` holds the chunk size."""
+    connector = cls(
+        with_min_load(
+            SimpleNamespace(
+                kv_transfer_config={
+                    "kv_connector": "lmcache_offload",
+                    "kv_role": kv_role,
+                },
+                kv_cache_block_size=4,
+                decode_context_parallel_size=1,
+                tensor_parallel_size=1,
+                pipeline_parallel_size=2,
+                kv_progress_doorbell_addr=None,
+            )
+        )
+    )
+    lookup = _Lookup()
+    connector._lookup_client = as_lookup_client(lookup)
+    return connector, lookup
+
+
 @pytest.fixture
 def dense_tier(monkeypatch):
-    """Makes the dense tier's scheduler for a role, over a stub lookup: chunks of
-    8 tokens over blocks of 4, two load threads, two pipeline stages."""
+    """Makes the dense tier's scheduler for a role: chunks of 8 tokens, two load
+    threads."""
     monkeypatch.setenv("OFFLOAD_LOAD_WORKERS", "2")
     monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "8")
     monkeypatch.setattr(
         offcfg, "build_lmcache_config", lambda _c=None: SimpleNamespace(chunk_size=8)
     )
     monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_a: object())
-
-    def make(kv_role):
-        connector = DenseOffloadScheduler(
-            with_min_load(
-                SimpleNamespace(
-                    kv_transfer_config={
-                        "kv_connector": "lmcache_offload",
-                        "kv_role": kv_role,
-                    },
-                    kv_cache_block_size=4,
-                    decode_context_parallel_size=1,
-                    tensor_parallel_size=1,
-                    pipeline_parallel_size=2,
-                    kv_progress_doorbell_addr=None,
-                )
-            )
-        )
-        lookup = _Lookup()
-        connector._lookup_client = as_lookup_client(lookup)
-        return connector, lookup
-
-    return make
+    return lambda kv_role: _chunked_tier(DenseOffloadScheduler, kv_role)
 
 
 @pytest.fixture
@@ -535,6 +536,19 @@ def test_a_prefix_that_covers_the_tiers_hit_needs_no_lane(monkeypatch, dense):
     assert turn.num_cached_tokens == 32
 
 
+def test_one_pass_admits_no_load_past_the_bound(monkeypatch, dense):
+    """The first load is not at the workers yet when the second one is decided."""
+    connector, lookup = dense
+    engine = _dense_engine(monkeypatch, connector, 1)
+    lookup.hits.update({1000: 32, 2000: 32})
+    first, second = _prompt((1000, 48)), _prompt((2000, 48))
+    engine.add(first)
+    engine.add(second)
+    engine.schedule()
+    assert first.status == PARKED and second.status == SequenceStatus.WAITING
+    assert _waiting_for_a_lane(engine) == [second]
+
+
 def test_a_load_past_the_hbm_prefix_waits_until_a_load_is_done(monkeypatch, dense):
     connector, lookup = dense
     engine = _dense_engine(monkeypatch, connector, 1)
@@ -572,8 +586,8 @@ def test_a_preempted_hand_off_gives_its_lane_back(monkeypatch, dense):
     assert turn.id in engine.schedule()[1]
 
 
-def test_the_tier_counts_its_loads_and_the_shells_pass_the_count_on(dense):
-    connector, _ = dense
+def test_the_tier_counts_its_loads_and_the_shells_pass_the_count_on(monkeypatch, dense):
+    connector, lookup = dense
     shell = LMCacheOffloadConnectorScheduler.__new__(LMCacheOffloadConnectorScheduler)
     shell._impl = connector
     multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
@@ -581,9 +595,10 @@ def test_the_tier_counts_its_loads_and_the_shells_pass_the_count_on(dense):
     for face in (connector, shell, multi):
         assert face.num_concurrent_loads() == 4
         assert face.num_requests_loading() == 0
-    seq = _prompt((1000, 16))
-    connector._load_specs[str(seq.id)] = LoadSpec(0, 16, False)
-    connector._reqs_need_recv[str(seq.id)] = seq
+    _hold_every_lane(_dense_engine(monkeypatch, connector, 1), lookup)
+    seq = _prompt((1000, 24))
+    lookup.hits[1000] = 16
+    assert connector.get_num_new_matched_tokens(seq) == (16, True)
     for face in (connector, shell, multi):
         assert face.num_requests_loading() == 1
         assert face.will_load(seq, 0, NO_JOINT)
@@ -617,10 +632,11 @@ def test_lmcache_mp_and_deepseek_v4_count_no_loads():
     ],
 )
 def test_will_load_answers_as_the_decision_after_allocation(dense, hbm, loads):
-    connector, _ = dense
+    connector, lookup = dense
+    lookup.hits[1000] = 48
     seq = _prompt((1000, 64))
-    spec = LoadSpec(0, 48, False)
-    connector._load_specs[str(seq.id)] = spec
+    connector.get_num_new_matched_tokens(seq)
+    spec = connector._load_specs[str(seq.id)]
     assert connector.will_load(seq, hbm, NO_JOINT) is loads
     assert (spec.hbm_cached_tokens, spec.lmcache_cached_tokens) == (0, 48)
     assert connector.num_requests_loading() == 0
@@ -647,18 +663,21 @@ def test_a_request_the_tier_has_no_answer_for_will_not_load(dense):
         (0, 4096, 4096, 4096, False),  # its KV is resident
     ],
 )
-def test_a_hybrid_tier_decides_on_the_joint_boundary(hbm, boundary, kv, claim, loads):
-    k3 = KimiK3OffloadScheduler.__new__(KimiK3OffloadScheduler)
-    k3.chunk_size = 256
-    k3._min_load_tokens = 256
-    spec = LoadSpec(0, 8192, False)
-    k3._load_specs = {"1": spec}
-    seq = SimpleNamespace(
-        id=1,
-        has_per_req_cache=True,
-        num_cached_tokens=hbm,
-        offload_joint=OffloadJointRecord(),
+def test_a_hybrid_tier_decides_on_the_joint_boundary(
+    monkeypatch, hbm, boundary, kv, claim, loads
+):
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "256")
+    monkeypatch.setattr(
+        offcfg, "build_lmcache_config", lambda _c=None: SimpleNamespace(chunk_size=256)
     )
+    monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_a: object())
+    k3, lookup = _chunked_tier(KimiK3OffloadScheduler)
+    lookup.hits[1000] = 8192
+    seq = _prompt((1000, 9000))
+    seq.has_per_req_cache = True
+    k3.get_num_new_matched_tokens(seq)
+    spec = k3._load_specs[str(seq.id)]
+    seq.num_cached_tokens = hbm
     joint = JointBoundaryDecision(
         boundary_tokens=boundary, kv_tokens=kv, claim_tokens=claim
     )

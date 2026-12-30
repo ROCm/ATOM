@@ -2011,7 +2011,7 @@ class Scheduler:
             # D may reserve a later request first. Unready P requests own no
             # source blocks and must not block those that already have D space.
             return _PARK_COUNTED
-        if self._waits_for_load_lane(seq):
+        if self._load_lanes is not None and self._load_lanes.still_waits(seq):
             return _PARK_COUNTED
 
         if admission.is_walk:
@@ -2595,13 +2595,6 @@ class Scheduler:
         """Whether admission set `seq` aside for a load lane
         (ATOM_MAX_PARKED_LOADS) and every lane is still held."""
         return self._load_lanes is not None and self._load_lanes.still_waits(seq)
-
-    def _set_aside_for_load_lane(self, seq: Sequence) -> bool:
-        """Whether admission set `seq` aside for a load lane, one free by now or
-        not: one lane that frees up is for one of them, not for all. The windows
-        of the lookups sent ahead (`_lookup_window`), of `ShortestFirstAdmission`
-        and of `waiting_retention` do not count it."""
-        return self._load_lanes is not None and self._load_lanes.has_set_aside(seq)
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
@@ -3620,7 +3613,7 @@ class Scheduler:
         if self.waiting_retention is not None:
             self.waiting_retention.refresh(
                 self.waiting,
-                self._set_aside_for_load_lane if self._load_lanes is not None else None,
+                None if self._load_lanes is None else self._load_lanes.has_set_aside,
             )
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request

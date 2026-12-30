@@ -50,8 +50,10 @@ class LoadLanes:
         return not self._set_aside and not self.is_full(num_spare=1)
 
     def has_set_aside(self, seq: Sequence) -> bool:
-        """Whether `seq` was set aside, a lane free or not: until it is admitted
-        it takes no place in a look at a bounded head of `waiting`."""
+        """Whether `seq` was set aside, a lane free or not: one lane that frees up
+        is for one of them, not for all. The windows of the lookups sent ahead
+        (`Scheduler._lookup_window`), of `ShortestFirstAdmission` and of
+        `waiting_retention` do not count it."""
         return seq.id in self._set_aside
 
     def still_waits(self, seq: Sequence) -> bool:

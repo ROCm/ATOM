@@ -389,13 +389,14 @@ class ShortestFirstAdmission(ArrivalOrder):
             return
         now = time.time()
         num_left = self.depth
+        lanes = sched._load_lanes
         head, passed, owned, aged, rest, loading = [], [], [], [], [], []
         for seq in sched.waiting:
-            if sched._waits_for_load_lane(seq):
+            if lanes is not None and lanes.still_waits(seq):
                 head.append(seq)
                 passed.append(seq)
                 continue
-            if not sched._set_aside_for_load_lane(seq):
+            if lanes is None or not lanes.has_set_aside(seq):
                 if num_left == 0:
                     break
                 num_left -= 1
