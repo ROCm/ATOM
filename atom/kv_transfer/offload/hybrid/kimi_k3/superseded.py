@@ -86,6 +86,12 @@ class DemoteSuperseded(StateRetention):
         # so no store queued ahead of the load evicts it.
         self._undemote(index, h)
 
+    def touched(self, index, h: int) -> None:
+        # The codec applied the touch when it went out, maybe before a demote
+        # decided since; a rewarm, applied after the step's demotes, puts it
+        # where the index just did.
+        self._undemote(index, h)
+
     def restored(self, index, h: int) -> None:
         super().restored(index, h)
         # Its prefix is in use again: its CPU image is no longer demoted.

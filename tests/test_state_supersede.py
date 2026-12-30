@@ -526,6 +526,32 @@ class TestUsedAgain:
         assert ix.retention.superseded_rewarmed == 1
         assert _order(ix)[-1] == 11
 
+    @pytest.mark.parametrize("verdict_first", [True, False])
+    def test_a_touch_crossing_a_demote_keeps_the_orders_equal(self, verdict_first):
+        # 9, then 11 -> 22. A waiting request's touch of 11 goes out; the next
+        # turn stores 33 and demotes 11; then the touch's verdict comes back,
+        # before or after the next metadata.
+        ix = _index(verified_for_s=1.0)
+        ix.note_stored(9)
+        _turns(ix, 11, 22)
+        codec = _Codec([9, 11, 22])
+        ix.want_touch(11)
+        assert ix.take_touches() == [11]
+        codec._eviction.use(11)  # the worker applies the touch as it goes out
+        ix.on_restore(22)
+        ix.note_stored(33)
+        codec._eviction.add(33)
+        _release(ix, "r33", 22, 33)
+        if verdict_first:
+            ix.apply_touch_verdict(11, True)
+            codec.apply(ix.retention.take_reorders())
+        else:
+            codec.apply(ix.retention.take_reorders())
+            ix.apply_touch_verdict(11, True)
+            codec.apply(ix.retention.take_reorders())
+        assert _codec_order(codec) == _order(ix) == [9, 22, 33, 11]
+        assert not ix.retention._demoted
+
     def test_rewarms_go_out_in_the_order_of_the_uses(self):
         ix = _index()
         _turns(ix, 1, 2, 3, 4)

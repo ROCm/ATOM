@@ -256,6 +256,8 @@ class StateOffloadIndex:
         self._mark_verified(h)
         # The touch made it LMCache's youngest image; keep the cap's order.
         self.move_to_warm_end(h)
+        if self.retention is not None:
+            self.retention.touched(self, h)
 
     def publish_touches(self, connector) -> None:
         """Hand this pass's touches to `connector`. One that will not carry
