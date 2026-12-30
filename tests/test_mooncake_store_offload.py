@@ -143,6 +143,19 @@ class FakeCluster:
         self.raise_on: str | None = None
         # Lookup results every store answers, as `FakeStore.exist_codes`.
         self.exist_codes: dict[str, int] = {}
+        # The masters' clock, advanced by hand, and per master when each key's
+        # read lease ends: a put grants none, a get or an `exists` that finds the
+        # key 10 s, a probe nothing.
+        self.now = 0.0
+        self.leases: dict[str, dict[str, float]] = {}
+
+    def evict(self, master: str, num_keys: int) -> set[str]:
+        """The master's eviction: the keys with the oldest lease end go."""
+        objects, leases = self.objects[master], self.leases[master]
+        victims = sorted(objects, key=lambda key: leases.get(key, 0.0))[:num_keys]
+        for key in victims:
+            del objects[key]
+        return set(victims)
 
     def new_store(self) -> FakeStore:
         store = FakeStore(self)
@@ -161,6 +174,7 @@ class FakeStore:
     def __init__(self, cluster: FakeCluster) -> None:
         self.cluster = cluster
         self.objects: dict[str, bytes] = {}
+        self.leases: dict[str, float] = {}
         self.groups: dict[str, str] = {}
         # Each put's group ids; None for a put without a ReplicateConfig.
         self.put_group_ids: list[list[str] | None] = []
@@ -183,6 +197,7 @@ class FakeStore:
         if rc:
             return rc
         self.objects = self.cluster.objects.setdefault(args[6], {})
+        self.leases = self.cluster.leases.setdefault(args[6], {})
         self.groups = self.cluster.groups.setdefault(args[6], {})
         self.markers = self.cluster.markers.setdefault(args[6], {})
         return 0
@@ -208,15 +223,31 @@ class FakeStore:
         if call in (self.raise_on, self.cluster.raise_on):
             raise RuntimeError(f"{call} blew up")
 
-    def batch_is_exist(self, keys):
-        self.calls.append(("exists", list(keys)))
-        self._maybe_raise("exists")
+    def _present(self, keys):
         return [
             self.exist_codes.get(
                 k, self.cluster.exist_codes.get(k, int(k in self.objects))
             )
             for k in keys
         ]
+
+    def _lease(self, key):
+        self.leases[key] = self.cluster.now + store_client.READ_LEASE_S
+
+    def batch_is_exist(self, keys):
+        self.calls.append(("exists", list(keys)))
+        self._maybe_raise("exists")
+        codes = self._present(keys)
+        for key, code in zip(keys, codes):
+            if code == 1:
+                self._lease(key)
+        return codes
+
+    def batch_probe_key(self, keys, policy="none", candidate_size=1):
+        assert policy == "none"  # any other grants a lease
+        self.calls.append(("probe", list(keys)))
+        self._maybe_raise("probe")
+        return self._present(keys)
 
     def batch_put_from(self, keys, ptrs, sizes, config=None):
         self.calls.append(("put", list(keys)))
@@ -235,6 +266,7 @@ class FakeStore:
                     # An existing key is a success and keeps its bytes and group.
                     if key not in self.objects:
                         self.objects[key] = ctypes.string_at(ptr, size)
+                        self.leases[key] = self.cluster.now
                         if group_ids and group_ids[index]:
                             self.groups[key] = group_ids[index]
                     code = 0
@@ -258,6 +290,7 @@ class FakeStore:
                 else:
                     if not self.cluster.silent_gets:
                         ctypes.memmove(ptr, data, len(data))
+                    self._lease(key)
                     code = len(data)
             codes.append(code)
         return codes

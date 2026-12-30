@@ -2248,6 +2248,15 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # The order of each GPU's slots, on top of `naive` or `biased`, MegaMoE
+    # only; refused with `swap` and on other MoE backends (which GPU holds an
+    # expert and its replica counts do not change):
+    #   "none"       -> the policy's own order
+    #   "remote_first" -> by load, most first, an expert whose rows its own GPU
+    #                     sends counted for less, for MegaMoE's large-input
+    #                     kernel, which takes a GPU's experts in slot order
+    #                     (`eplb_slot_order`)
+    slot_order: str = "none"
     # Also place the drafter's MoE layers (DSpark / MTP): a placement of
     # their own (`ExpertPlacement`) on their own load window and count, at
     # the target's rebalance points; a permutation of the draft's experts over
@@ -2306,6 +2315,14 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        self.slot_order = str(self.slot_order).lower().strip()
+        assert self.slot_order in {
+            "none",
+            "remote_first",
+        }, "eplb.slot_order must be one of {'none','remote_first'}"
+        assert (
+            self.placement_policy != "swap" or self.slot_order == "none"
+        ), "eplb.slot_order needs placement_policy 'naive' or 'biased' ('swap' keeps its own order)"
         if not isinstance(self.include_draft_layers, bool):
             raise TypeError(
                 "eplb.include_draft_layers must be true or false, got "
@@ -3213,11 +3230,10 @@ class Config:
     def capture_sizes(self) -> list[int]:
         """The declared CUDAGraph capture ladder, in batch sizes.
 
-        Declared, not schedulable -- `ModelRunner` drops what its own token
-        budget can never produce, a bound needing the drafter's resolved
-        `mtp_k` that config cannot see. Returns a copy: the runner sorts and
-        filters in place. Under decode TBO a bucket past 2 is even, as
-        `max_num_seqs` is (`decode_bucket_splits`).
+        Declared, not schedulable -- `mixed_budget.captured_decode_sizes`
+        drops what the scheduler's bounds can never produce at a request's
+        tokens on the rank (`num_tokens_per_req`). Under decode TBO a bucket
+        past 2 is even, as `max_num_seqs` is (`decode_bucket_splits`).
         """
         declared = self.compilation_config.cudagraph_capture_sizes
         if declared:
@@ -3304,6 +3320,12 @@ class Config:
         `prepare_config`, once the DP topology is final."""
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
+        )
+        from atom.model_ops.fused_moe.dwdp import (
+            HW_QUEUES_ENV,
+            SDMA_ENGINE_ENV,
+            dwdp_hw_queues,
+            sdma_engine_default,
         )
         from atom.process_env import expandable_segments
 
@@ -3428,11 +3450,25 @@ class Config:
             )
         elif not envs.is_set("ATOM_MONO_ENABLE"):
             logger.info("--enable-dwdp: mono stays off; it needs DP = 1.")
-        # The workers default it to 0 (`process_env.gpu_worker_env`).
-        if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
+        # The workers start with both defaults (`dwdp_worker_env`).
+        engine, default = os.environ.get(SDMA_ENGINE_ENV), sdma_engine_default()
+        if engine not in (None, default):
             logger.warning(
-                "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
-                "pulls from several peers may share an SDMA engine."
+                "--enable-dwdp: %s=%s; on this HIP the expert pulls from "
+                "several peers may then share an SDMA engine (default %s).",
+                SDMA_ENGINE_ENV,
+                engine,
+                default,
+            )
+        queues = os.environ.get(HW_QUEUES_ENV)
+        if queues is not None and envs.gpu_max_hw_queues() < dwdp_hw_queues(dp):
+            logger.warning(
+                "--enable-dwdp: %s=%r with -dp %d; some streams may then share a "
+                "hardware queue and wait for each other (%d queues avoid it).",
+                HW_QUEUES_ENV,
+                queues,
+                dp,
+                dwdp_hw_queues(dp),
             )
 
     def _init_sequence_parallel(self) -> None:

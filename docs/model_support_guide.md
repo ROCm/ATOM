@@ -265,6 +265,12 @@ def load_model(
 
 7. **Post-processing:** After all weights are loaded, `process_weights_after_loading()` is called on each module (e.g., for weight pre-shuffling, scale computation), and `quant_method.process_weights_after_loading()` is invoked for quantized modules. For `FusedMoEMethodBase`, `init_prepare_finalize()` is also called.
 
+8. **Post-load hooks** run outside `load_model()`. After a disk load or a weight cache hit, the native runner calls `run_post_load_hooks` for the target model and its drafter, if present. After the daemon writes new weights, `ModelRunner.weights_changed()` runs the hooks again. See [Weight cache rules for model code](weight_cache_rules.md) for examples and validation.
+
+   The helper walks `model.modules()` in reverse and calls each module's `post_load()` if defined. In a tree, children run before parents. PyTorch lists a shared module only once, so a parent can run before a shared child. Avoid relying on that child's hook to have refreshed its state.
+
+   Plugin mode skips these hooks. RapidServe decode skips them for the target it imports from prefill. With speculative decoding enabled, the last pipeline rank still runs the drafter's hooks before importing the target weights. Defer reads of shared target weights until the drafter's first use.
+
 ### Batched expert staging
 
 On large MoE checkpoints each expert's weight arrives as a separate tensor, so the per-expert `weight_loader` issues one small H2D copy per (expert, shard). When the parallel loader is enabled (`ATOM_LOADER_NUM_THREADS > 1`), `ExpertStagingPool` collects them in a CPU buffer shaped like the fused parameter and writes the result back in one copy.

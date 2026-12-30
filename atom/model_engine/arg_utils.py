@@ -1116,6 +1116,13 @@ class EngineArgs:
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
                 "gains).\n"
+                '  - "slot_order": "none"|"remote_first" (default "none"), '
+                "the order of each GPU's slots on top of 'naive' or 'biased', "
+                "MegaMoE only; refused with 'swap' and on other MoE "
+                "backends: "
+                "'remote_first' puts them by load, an expert with a replica "
+                "on most GPUs counted for less, for MegaMoE's large-input "
+                "kernel (useful with redundant experts).\n"
                 '  - "include_draft_layers": bool (default false), also '
                 "place the drafter's MoE layers (DSpark / MTP) on their own "
                 "load, by the same schedule: a permutation of the draft's "
