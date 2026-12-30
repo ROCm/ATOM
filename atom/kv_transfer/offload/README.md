@@ -709,7 +709,9 @@ reverse).
   rank's chunk below it but does not change a state image: Kimi-K3's is 57.4 MB
   a rank at TP8 (with an fp32 SSM state), so one put of it to a dead owner
   taints the Store, and each such failure of a put or a get retires one of the
-  worker's two lanes. A put refused before Mooncake was called (duplicate keys,
+  worker's two lanes. A put whose end the master refuses 10 minutes after its
+  start taints it as well: the master has given its memory away by then
+  (`put_start_release_timeout_sec`). A put refused before Mooncake was called (duplicate keys,
   a `ReplicateConfig` the binding refuses) posts nothing and fails only its
   save.
 - The mark is one object, `atomkv/store-tainted`, outside every namespace.
