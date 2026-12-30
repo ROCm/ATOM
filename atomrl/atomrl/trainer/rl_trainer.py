@@ -2786,7 +2786,12 @@ class RLTrainer:
         sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
         if sleeping:
             rollout_engine.wake(tags=["weights"])
-        version = int(self.global_step) + 1
+        # By refit, as the other syncs are: a fresh start's refit and the first
+        # update's sync both run at step 0.
+        version = self._pending_rollout_weight_version
+        if version is None:
+            version = self._rollout_weight_version + 1
+            self._pending_rollout_weight_version = version
         started = time.perf_counter()
         info = self._actor_wg.call_single(0, "weight_sync_prepare", version)
         prepared = time.perf_counter()
@@ -2830,6 +2835,7 @@ class RLTrainer:
             "weight_sync/version": float(version),
             f"weight_sync/backend_{backend.name}": 1.0,
         }
+        self._commit_rollout_weight_version(version)
         logger.info(
             "Weight sync %s committed v%d to %d replicas: %.1f GB in %.2fs.",
             backend.name,

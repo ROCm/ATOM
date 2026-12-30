@@ -118,6 +118,8 @@ def _trainer(backend: str = "vllm_nccl", actor=None, **weight_sync) -> RLTrainer
     t._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
     t._rollout_wg = object()
     t.global_step = 4
+    # Four syncs committed: the next version is 5.
+    t._rollout_weight_version = 4
     t._last_weight_sync_metrics = {}
     return t
 
@@ -156,6 +158,18 @@ def test_a_version_is_a_send_and_every_receive_together() -> None:
     assert metrics["weight_sync/bytes"] == 2e9
     assert metrics["weight_sync/backend_vllm_nccl"] == 1.0
     assert metrics["timing/weight_sync_recv_s"] == 1.5
+
+
+def test_two_syncs_in_one_step_publish_two_versions() -> None:
+    """The refit before the first rollout and the first update's sync both run at
+    step 0: versions count syncs, so they differ."""
+    t, mgr = _trainer(), _Replicas()
+    t.global_step = 0
+    t._sync_weights_generic(mgr)
+    t._sync_weights_generic(mgr)
+    assert [event[2] for event in mgr.events] == [5, 6]
+    assert t._rollout_weight_version == 6
+    assert t._pending_rollout_weight_version is None
 
 
 def test_a_failed_sync_rebuilds_the_group_and_runs_again() -> None:
