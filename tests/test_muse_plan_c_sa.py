@@ -29,6 +29,7 @@ from atom.kv_transfer.offload.mooncake_store.config import (
 )
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
+    _StoreLookup,
 )
 from atom.kv_transfer.offload.mooncake_store.state_tier import (
     MooncakeStoreStateConnector,
@@ -322,6 +323,17 @@ def test_the_combined_classes_keep_the_early_block_release_the_state_tier_turns_
     assert MuseSwaStateScheduler._supports_early_block_release is True
     assert MuseSwaStateConnector._supports_early_block_release is True
     assert MuseSwaScheduler._supports_early_block_release is True
+
+
+def test_the_window_schedulers_look_up_in_the_engines_process(monkeypatch):
+    """Their tail probe reads the scheduler's own index, which a helper process does not have."""
+    monkeypatch.setenv("ATOM_STORE_LOOKUP_PROCESS", "1")
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_rank=0),
+        kv_transfer_config={"kv_role": "kv_both"},
+    )
+    for cls in (MuseSwaScheduler, MuseSwaStateScheduler):
+        assert cls._lookup_class(cls, config) is _StoreLookup
 
 
 def test_a_joint_whose_kv_is_resident_keeps_the_window_chunks_for_its_kv_leg():

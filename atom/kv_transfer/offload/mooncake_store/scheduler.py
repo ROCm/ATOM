@@ -812,10 +812,12 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         )
 
     def _lookup_class(self, config: Any) -> type[_StoreLookup]:
-        # Every PP stage builds a scheduler; only the head's looks anything up.
+        # Every PP stage builds a scheduler; only the head's looks anything up,
+        # and none does where the server only saves.
         if (
             not envs.ATOM_STORE_LOOKUP_PROCESS
             or config.parallel_config.pipeline_parallel_rank
+            or validated_kv_role(config.kv_transfer_config) == "kv_producer"
         ):
             return _StoreLookup
         if not self.supports_lookup_process:

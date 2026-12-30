@@ -99,6 +99,7 @@ def lookups():
             _cfg(), backend=functools.partial(backend, held=held), **KWARGS
         )
         built.append(remote)
+        assert remote._conn.poll(60)  # it is up
         # What it falls back to asks the same Store.
         remote._connect = lambda pool: _Backend._connect(
             SimpleNamespace(held=set(held)), pool
@@ -177,8 +178,22 @@ def test_a_tainted_store_stays_tainted_when_the_helper_is_lost(lookups):
 def test_a_lookup_that_raises_in_the_helper_is_asked_again_here(lookups):
     remote, _ = lookups(_held(), backend=_BrokenBackend)
     assert remote.lookup(_seq(), "1") == 3 * CHUNK
-    remote.proc.join(10)
-    assert not remote.proc.is_alive()
+    assert remote._pools[0].client is not None
+    # The helper goes on: a renewal is still its.
+    remote._pools[0].client = None
+    assert remote.renew(_seq(), 0, CHUNK) == WORLD
+    assert remote._pools[0].client is None
+
+
+def test_a_helper_that_is_not_up_yet_holds_up_no_lookup(monkeypatch, lookups):
+    remote, _ = lookups(_held())
+    with monkeypatch.context() as starting:
+        starting.setattr(remote._conn.__class__, "poll", lambda *_: False)
+        assert remote.lookup(_seq(), "1") == 3 * CHUNK
+        assert remote._pools[0].client is not None
+    remote._pools[0].client = None
+    assert remote.lookup(_seq(), "2") == 3 * CHUNK
+    assert remote._pools[0].client is None
 
 
 def test_close_ends_a_lookup_that_waits_and_the_helper(lookups):
@@ -212,11 +227,18 @@ class _Named(ProcessStoreLookup):
 
 
 @pytest.mark.parametrize(
-    "switch, pp_rank, runs",
-    [(None, 0, False), ("0", 0, False), ("1", 0, True), ("1", 1, False)],
+    "switch, pp_rank, role, runs",
+    [
+        (None, 0, "kv_both", False),
+        ("0", 0, "kv_both", False),
+        ("1", 0, "kv_both", True),
+        ("1", 0, "kv_consumer", True),
+        ("1", 0, "kv_producer", False),  # saves only
+        ("1", 1, "kv_both", False),
+    ],
 )
-def test_the_switch_starts_a_helper_on_the_head_stage_only(
-    monkeypatch, aiter, switch, pp_rank, runs
+def test_the_switch_starts_a_helper_where_lookups_run(
+    monkeypatch, aiter, switch, pp_rank, role, runs
 ):
     from atom.kv_transfer.offload.mooncake_store import lookup_process
 
@@ -227,6 +249,7 @@ def test_the_switch_starts_a_helper_on_the_head_stage_only(
         monkeypatch.setenv("ATOM_STORE_LOOKUP_PROCESS", switch)
     config = engine_config("mooncake_store", EXTRA, pp=2)
     config.parallel_config.pipeline_parallel_rank = pp_rank
+    config.kv_transfer_config["kv_role"] = role
     scheduler = MooncakeStoreOffloadScheduler(config)
     try:
         assert isinstance(scheduler._lookup_client.backend, _Named) is runs

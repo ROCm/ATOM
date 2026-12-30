@@ -7,8 +7,9 @@
 A lookup hashes the prompt, builds a key per chunk and rank and converts the
 keys and the answers at the binding, all under the GIL, on a thread beside the
 scheduler's. `ProcessStoreLookup` has a helper process do that: it sends the
-prompt and takes the hit. The helper runs the same `_StoreLookup`. If it is
-lost, the lookups go on in the engine's process, as without the switch.
+prompt and takes the hit. The helper runs the same `_StoreLookup`. Until it is up,
+once it is lost, and for a lookup that raises in it, the engine's process answers,
+as without the switch.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ logger = logging.getLogger("atom")
 
 
 class ProcessStoreLookup(_StoreLookup):
-    """`_StoreLookup` answered by a helper process; itself, once that is lost.
+    """`_StoreLookup` answered by a helper process; itself, where that cannot.
 
     `AsyncStoreLookup` makes one lookup or renewal at a time, so one call at a
     time is on the pipe. What a lookup leaves for the scheduler, the prompt's
@@ -46,6 +47,7 @@ class ProcessStoreLookup(_StoreLookup):
 
         ctx = get_mp_context()
         self._conn, helper_end = ctx.Pipe()
+        self._is_up = False
         self._closed = False
         self.proc = ctx.Process(
             target=serve,
@@ -89,7 +91,7 @@ class ProcessStoreLookup(_StoreLookup):
         return super().renew(*keys) if held is None else held[0]
 
     def _call(self, kind: str, *args: Any) -> tuple | None:
-        """The helper's answer; None once the helper is lost.
+        """The helper's answer; None where this process has to answer itself.
 
         Raises:
             RuntimeError: This is closed.
@@ -97,6 +99,12 @@ class ProcessStoreLookup(_StoreLookup):
         if self._conn is None:
             return None
         try:
+            if not self._is_up:
+                # Its imports can take many seconds, a lookup waits for two.
+                if not self._conn.poll():
+                    return None
+                self._conn.recv()
+                self._is_up = True
             self._conn.send((kind, args))
             answer, tainted = self._conn.recv()
         except (EOFError, OSError) as exc:
@@ -158,12 +166,16 @@ def serve(conn: Any, backend: Callable[..., _StoreLookup], cfg: Any, kwargs: dic
     # Ctrl-C reaches the whole group; the engine ends this process.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     lookups = backend(cfg, **kwargs)
+    conn.send("up")
     while True:
         try:
             kind, args = conn.recv()
         except EOFError:
             return
-        # A call that raises ends this process, and the engine asks itself.
-        answer = _CALLS[kind](lookups, *args)
+        try:
+            answer = _CALLS[kind](lookups, *args)
+        except Exception:
+            logger.exception("Mooncake Store: a %s failed in its process", kind)
+            answer = None  # the engine asks itself
         tainted = [i for i, pool in enumerate(lookups._pools) if pool.tainted]
         conn.send((answer, tainted))
