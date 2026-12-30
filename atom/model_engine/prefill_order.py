@@ -308,26 +308,16 @@ class ShortFirstOrder(ArrivalOrder):
         long. Up to the first request that cannot be admitted now, which
         nothing overtakes, as in arrival order.
 
-        Requests waiting for a load lane, which admission passes, go first and
-        keep their order.
-
         Returns how many of them are of the front tier or short, now the
         first of `waiting`: those go ahead of the long prompts in progress."""
         bm = sched.block_manager
         hbs = bm.hash_block_size
-        passed: list[Sequence] = []
         front: list[Sequence] = []
         short: list[Sequence] = []
         late: list[Sequence] = []
         moved = False
-        num_left = sched.max_num_seqs
-        for seq in sched.waiting:
-            if sched._waits_for_load_lane(seq):
-                passed.append(seq)
-                moved = moved or bool(front or short or late)
-                continue
-            num_left -= 1
-            if num_left < 0 or (
+        for seq in itertools.islice(sched.waiting, sched.max_num_seqs):
+            if (
                 seq.status
                 in (SequenceStatus.ABORTED, SequenceStatus.WAITING_FOR_REMOTE_KVS)
                 # A drain holds it: Phase 2 passes over it until the drain ends.
@@ -356,11 +346,10 @@ class ShortFirstOrder(ArrivalOrder):
             else:
                 late.append(seq)
         if moved:
-            ordered = passed + front + short + late
-            for _ in ordered:
+            for _ in range(len(front) + len(short) + len(late)):
                 sched.waiting.popleft()
-            sched.waiting.extendleft(reversed(ordered))
-        return len(passed) + len(front) + len(short)
+            sched.waiting.extendleft(reversed(front + short + late))
+        return len(front) + len(short)
 
 
 class ShortestFirstAdmission(ArrivalOrder):

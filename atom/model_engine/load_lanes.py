@@ -12,7 +12,8 @@ lanes when it is admitted with a load and gives it back when the load is done on
 every pipeline stage. One that needs a lane while all are held is set aside: it
 keeps its place in `waiting` and holds no KV block and no seat (LMCache keeps its
 hit pinned), the requests behind it are still admitted, and the next lane goes to
-the first one set aside. A request that loads a state image alone takes no lane.
+the first of them in the order admission takes the queue in. A request that loads
+a state image alone takes no lane.
 """
 
 from __future__ import annotations

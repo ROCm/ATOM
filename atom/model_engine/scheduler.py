@@ -3618,7 +3618,10 @@ class Scheduler:
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
         if self.waiting_retention is not None:
-            self.waiting_retention.refresh(self._waiting_past_load_lanes())
+            self.waiting_retention.refresh(
+                self.waiting,
+                self._waits_for_load_lane if self._load_lanes is not None else None,
+            )
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
         # whose load is in flight is not counted as prefillable work (and so a
