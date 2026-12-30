@@ -657,7 +657,8 @@ class LosslessDraft:
     ``lossless_draft_unsupported`` and ``allocate_lossless_work``."""
 
     #: Does this draft sample from, and publish, a real q (`draft_sampling`)?
-    #: A class flag, not a probe: every DSpark flavor's head has the method.
+    #: A class flag, not a probe: every DSpark flavor's head has
+    #: ``DSparkMarkovHead.sample_block``, also one that only drafts greedily.
     #: The drafter binds sampling buffers only where it is set.
     supports_lossless_draft = False
 
@@ -673,27 +674,29 @@ class LosslessDraft:
     #: the greedy pair (`DSparkLossless.arm`).
     lossless_unpins_greedy_admission: ClassVar[bool] = False
 
-    #: The buffers the block sampler samples into, set once lossless speculative
+    #: The buffers the draft samples into, set once lossless speculative
     #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
-    #: capture; None keeps the greedy block sampler, as does
-    #: ``head_and_sample(..., greedy=True)`` whatever is set. The branch is
+    #: capture. A DSpark block is greedy where it is None or
+    #: ``head_and_sample(..., greedy=True)`` asks; a serial draft's greedy step
+    #: runs ``compute_draft_ids``, which does not read it. The branch is
     #: python, so a captured graph holds whichever side it was recorded with.
     draft_sampling: "DraftSampling | None" = None
 
     def lossless_sample_shard(self) -> VocabShard | None:
-        """The vocab shard the lossless block hands the sampled op
-        (`DSparkMarkovHead.sample_block`'s ``shard``), or None where it hands
+        """The vocab shard the draft hands the sampled op (for a DSpark block
+        `DSparkMarkovHead.sample_block`'s ``shard``), or None where it hands
         it the whole vocab's logits. `DSparkLossless.bind_target` allocates
-        the op's work by the same answer, so it is asked after load, once the
-        draft shares its target's head. None here: ``head_and_sample`` scores
-        the block with the gathered head."""
+        the op's work by the same answer, so it is asked after load, once a
+        DSpark draft shares its target's head. None here: every TP rank samples
+        the gathered logits (a DSpark block through ``head_and_sample``, an MTP
+        draft through ``compute_logits``)."""
         return None
 
     def lossless_num_q_candidates(self) -> int:
-        """Entries per stored q row this draft's sampled block fills
-        (`SparseQStore`): the vocab's default top-n, or fewer where a
-        flavor samples over its own shorter candidate set (Muse DFlash2 selector
-        keeps 16)."""
+        """Entries per q row this draft stores (`SparseQStore`), a row a block
+        position or a serial draft's step: the vocab's default top-n, or fewer
+        where a flavor samples over its own shorter candidate set (Muse DFlash2
+        selector keeps 16)."""
         from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
 
         return num_q_candidates_for(int(self.vocab_size))
