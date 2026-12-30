@@ -16,7 +16,11 @@ from atom.config import get_current_atom_config
 from atom.distributed.pcp_utils import get_pcp_world_size
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_engine.capabilities import dp_lockstep
-from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_sample_pack
+from atom.model_ops.lm_head_argmax import (
+    argmax_gather,
+    lm_head_argmax_pack,
+    lm_head_sample_pack,
+)
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
@@ -568,7 +572,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             packed = lm_head_sample_pack(
                 logits, self.vocab_start_idx, sampling, self.num_embeddings
             )
-            return out.copy_(self._best_of_ranks(packed))
+            return self._best_of_ranks(packed, out)
         if self.tp_size <= 1:
             # `output_idx=out` rather than a returned tensor: a draft pass is
             # recorded, and a capture bakes the address the answer lands at.
@@ -579,20 +583,25 @@ class ParallelLMHead(VocabParallelEmbedding):
         # Pack (val, idx) as fp32 — idx < 2^24 is exact — and all-gather only the
         # per-rank reductions ([N, 2]) instead of the full logits.
         packed = lm_head_argmax_pack(logits, self.vocab_start_idx)
-        return out.copy_(self._best_of_ranks(packed))
+        return self._best_of_ranks(packed, out)
 
-    def _best_of_ranks(self, packed: torch.Tensor) -> torch.Tensor:
-        """The ids [N] (fp32) of the ranks' packed bests [N, 2] (value, id)."""
+    def _best_of_ranks(self, packed: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        """``out`` <- the ids of the ranks' packed bests [N, 2] (value, id).
+
+        TP 1: the pack's own ids. TP > 1: one all-gather of the packs, then the
+        id of the rank with the largest value, the lowest rank on a tie, as
+        ``torch.argmax`` over the ranks picks it (``argmax_gather``: the pick,
+        the id gather and the cast in one launch, into any strided integer
+        ``out``)."""
         if self.tp_size <= 1:
-            return packed[:, 1]
+            return out.copy_(packed[:, 1])
         # Custom, like the logits path above: `graph_capture()` arms only that
         # one, and a draft pass records this. The RCCL path is what made the
         # head un-capturable on HIP at TP > 1.
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
         gathered = get_tp_group().all_gather(packed, dim=0, use_custom=use_custom)
-        gathered = gathered.view(self.tp_size, -1, 2)
-        winner = gathered[:, :, 0].argmax(dim=0)  # [N] winning rank (ties -> lowest)
-        return gathered[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
+        argmax_gather(gathered.view(self.tp_size, -1, 2), out)
+        return out
 
     def gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
         """The full logits from this rank's [N, vocab/tp] (``forward``'s TP

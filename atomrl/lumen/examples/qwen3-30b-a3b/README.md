@@ -47,7 +47,7 @@ one 8×MI355X (gfx950) node with this stack:
 | Piece | Version |
 |---|---|
 | Image | `zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain260829-multistream` (image ID `sha256:d6f91f8ba5ee967055dc8d1eba45b457afcacd9b251a2253c09d02d1560a757d`): ROCm 7.2.0, PyTorch 2.9.1, Megatron-LM core_r0.17.0rc0 (`/workspace/Megatron-LM`), Transformer Engine 2.10.0, apex 1.9.0, Triton 3.7.0. This is the default `IMAGE_NAME` in `run_docker.sh`. Its own AITER and its FlyDSL 0.3.2 are too old for this code; both are replaced as described in [Reproduction setup](#reproduction-setup). |
-| AITER | Mainline [`ROCm/aiter`](https://github.com/ROCm/aiter) at `c813348adc360f077c9bd040ee8de68bb7ade0f7` (the pin in `release/versions.env`), mounted through `AITER_ROOT`. Module `aiter.ops.triton.moe.sonicmoe` (SonicMoE grouped GEMM with FP8 scales). |
+| AITER | Mainline [`ROCm/aiter`](https://github.com/ROCm/aiter) at `c813348adc360f077c9bd040ee8de68bb7ade0f7` (the revision used for these runs), mounted through `AITER_ROOT`. Module `aiter.ops.triton.moe.sonicmoe` (SonicMoE grouped GEMM with FP8 scales). |
 | FlyDSL Python package | `flydsl` >= 0.5.0, which mainline AITER needs to import `sonicmoe`; the image's 0.3.2 is rejected with `ImportError: Unsupported flydsl version`. The runs used 0.5.5. 0.5.0 (the version AITER's `requirements.txt` pins) was checked to import `sonicmoe` in this image but was not run end to end. |
 | FlyDSL kernels | [`jayzlee147/FlyDSL`](https://github.com/jayzlee147/FlyDSL) branch `sonic-moe-gfx950`, commit `498f2f2`, which provides `kernels/moe/sonic.py` for the Megatron BF16 expert GEMM. It is mounted from `FLYDSL_ROOT` only when `SONIC_MOE_GEMM_BACKEND=flydsl`. Only its `kernels/` are used; the `flydsl` Python package comes from the row above (the checkout itself is version 0.3.1). |
 | Lumen | `atomrl.lumen` from this checkout |
@@ -103,8 +103,9 @@ import aiter.ops.triton.moe.sonicmoe; print(\"sonicmoe import ok\")"'
 The same four runs also finished 20 steps on 2026-12-09 in
 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (image ID `4ede265ad0f1`):
 ROCm 7.2.4, PyTorch 2.10.0, Transformer Engine 2.15.0.dev0, apex 1.10.0,
-FlyDSL 0.5.0, AITER `c813348ad` at `/app/aiter-test`. That AITER is the pin, so
-`AITER_ROOT` stays empty and the FlyDSL 0.5.5 overlay is not used. Megatron BF16
+FlyDSL 0.5.0, AITER `c813348ad` at `/app/aiter-test`. The 261125 image already
+contains the AITER revision used above, so `AITER_ROOT` stays empty and the
+FlyDSL 0.5.5 overlay is not used. Megatron BF16
 still needs `FLYDSL_ROOT` (the kernels checkout above).
 
 Two things in this image are not usable as they stand:

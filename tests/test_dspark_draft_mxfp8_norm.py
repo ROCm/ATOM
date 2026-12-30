@@ -176,14 +176,14 @@ _M3_CONFIG = SimpleNamespace(
 def _m3_layer(m, monkeypatch, native_mxfp8, tp=1, first=True, arch="gfx950", pull=True):
     """`M3DSparkDecoderLayer` through its own `__init__` at TP ``tp`` (rank 0),
     on a native 1x32 FP8 checkpoint config or an unquantized one. Only the TP
-    size, the arch, aiter's pull MXFP8 probe and the rope (which build no
+    size, the arch, aiter's pull MXFP8 switch and the rope (which build no
     linear or norm) are stood in."""
     group = SimpleNamespace(world_size=tp, rank_in_group=0)
     monkeypatch.setattr(m.linear, "get_tp_group", lambda: group)
     for mod in (m.m3, m.m3_mlp, m.layernorm):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: arch)
-    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: pull)
+    monkeypatch.setattr(m.layernorm, "pull_mxfp8_enabled", lambda: pull)
     monkeypatch.setattr(m.m3, "get_rope", lambda *a, **k: torch.nn.Identity())
     qc = None
     if native_mxfp8:
@@ -353,7 +353,7 @@ def test_the_folded_mxfp8_norm_returns_the_fused_ops_outputs_in_order(m, monkeyp
     `_pre_norm` unpacks."""
     monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: True)
+    monkeypatch.setattr(m.layernorm, "pull_mxfp8_enabled", lambda: True)
     norm = _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
     assert norm.fused_allreduce and norm.mxfp8_quant
     x, residual = torch.randn(3, 64), torch.randn(3, 64)

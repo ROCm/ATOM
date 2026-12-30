@@ -51,6 +51,7 @@ import triton.language as tl
 
 from atom.model_ops.packed_argmax import EMPTY, pack_max_id
 from atom.model_ops.tile_argmax import argmax_lowest_id
+from atom.mono.runtime.deployment import cu_mask_variables
 
 logger = logging.getLogger("atom")
 
@@ -280,7 +281,6 @@ class MarkovPersistent:
         """The state for ``tp_group``, or None (on every rank) where this GPU
         or group cannot run it; collective, eager only."""
         from atom.distributed.group_agreement import group_min
-        from atom.mono.runtime.deployment import cu_mask_variables
 
         world = tp_group.world_size
         if world != 4 or not 1 <= T <= MAX_T:
