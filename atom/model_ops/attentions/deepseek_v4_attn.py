@@ -288,18 +288,20 @@ class AttentionMetaData_DSV4(AttentionMetaData):
     the moment one does."""
     # ----- Per-fwd hoisted (built in `_attach_v4_per_fwd_meta`) -----
     batch_id_per_q_token: torch.Tensor | None = None
-    """[padded_T] int32 GPU — the per-token mapping
-    (token_idx → seq_idx). int32 indices are accepted by PyTorch
-    advanced-indexing (used in the indexer); triton kernels (swa_write,
-    csa_translate_pack) and the fused flydsl SWA scatter read int32. Padded
-    tail [T:padded_T] = -1 sentinel; consumer kernels skip on `bid < 0`. All
+    """[padded_T] int32 GPU — the per-token mapping (token_idx → seq_idx) the
+    index builders and the indexer read; a window write reads `swa_batch_ids`.
+    int32 indices are accepted by PyTorch advanced-indexing (used in the
+    indexer); triton kernels (csa_translate_pack) read int32. Padded tail
+    [T:padded_T] = -1 sentinel; consumer kernels skip on `bid < 0`. All
     other per-token quantities resolved as `per_seq_data[batch_id_per_q_token[t]]`
     — no [T] aliases of seq data."""
     swa_batch_ids: torch.Tensor | None = None
-    """[>=T] int32 GPU — `batch_id_per_q_token` over every row `swa_write` is
-    handed: under PCP the whole token axis, not this rank's share of it, and on
-    a mixed step without the mask over the prefill rows. Read only for its -1,
-    a padding token's, whose row is not written."""
+    """[>=T] int32 GPU — `batch_id_per_q_token` over every row a window write is
+    handed: under PCP the whole token axis, not this rank's share of it, on a
+    mixed step without the mask over the prefill rows, and in SGLang's graphs
+    -1 for the padding requests, 0 for the others. Read only for its -1, a
+    padding token's, whose row is not written. A mixed step's fused write alone
+    reads `batch_id_per_q_token`, for that mask."""
     compress_plans: dict[int, Any] | None = None
     """dict[ratio:int -> CompressPlan] — packed plan tensors per
     compress_ratio (4=CSA, 128=HCA)."""
@@ -2680,6 +2682,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             running_bs, self.window_size
         )
         attn_metadata.batch_id_per_q_token = batch_id_per_q_token
+        attn_metadata.swa_batch_ids = batch_id_per_q_token
 
         # fp8 asm decode per-token index tensors. MTP draft step is 1-token-per-
         # seq → the asm kernel sees N = bs. Its prefix is an immutable arange;
@@ -3746,8 +3749,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         Sets:
           - `attn_metadata.batch_id_per_q_token`: [padded_T] int32 batch id
             per token (consumed by the Phase B/C/E paged-decode kernels and
-            the indexer), and `swa_batch_ids`, the same map for `swa_write`,
-            which masks padding rows by it.
+            the indexer), and `swa_batch_ids`, the same map for the window
+            writes, which mask padding rows by it.
           - `attn_metadata.state_slot_out`: [bs] int32 GPU view of
             per-seq state cache slot (already set by prepare_*; passed
             through unchanged here).
@@ -4293,8 +4296,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # HCA still uses the compressed block_tables.
         state_slot_per_seq_gpu = attn_metadata.state_slot_out[:scheduled_bs]
         # batch_id_per_q_token is int32 in storage (accepted by PyTorch
-        # advanced-indexing and the fused flydsl SWA scatter); the kernel uses
-        # tl.load which is dtype-agnostic.
+        # advanced-indexing); the kernel uses tl.load which is dtype-agnostic.
         bid_per_token_gpu = attn_metadata.batch_id_per_q_token[:T]
 
         # ----- Allocate output buffers (exact sizes known from CPU totals) -----

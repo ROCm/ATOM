@@ -303,6 +303,7 @@ def test_draft_extend_graph_metadata_uses_reconstructed_positions():
         batch_size=bs,
         forward_mode=SimpleNamespace(
             is_draft_extend=lambda include_v2=False: True,
+            is_idle=lambda: False,
             is_decode_or_idle=lambda: False,
             is_target_verify=lambda: False,
         ),
@@ -344,15 +345,18 @@ def test_draft_extend_swa_patch_does_not_pass_removed_kernel_kwargs():
     assert _draft_extend_fused_swa_kwargs(attn, SimpleNamespace()) is None
 
     dest = torch.zeros(4, dtype=torch.int32)
+    write_ids = torch.tensor([0, 1, -1, -1], dtype=torch.int32)
     extra = _draft_extend_fused_swa_kwargs(
         attn,
         SimpleNamespace(
             swa_dest_rows={0: dest},
-            batch_id_per_q_token=torch.zeros(4, dtype=torch.int32),
+            batch_id_per_q_token=torch.arange(4, dtype=torch.int32),
+            swa_batch_ids=write_ids,
         ),
     )
     assert extra is not None
     assert extra["swa_dest_rows"] is dest
+    assert extra["batch_id_per_q_token"] is write_ids
     assert extra["swa_nope_scale_buff"] == "nope"
     assert "swa_cache_size" not in extra
     assert "swa_cu_seqlens_q" not in extra
