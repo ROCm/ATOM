@@ -222,9 +222,9 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         Of a chunk that Mooncake posts in several rounds, only as much as fits
         one is sent. A put that returns a failure within the client's
         ``put_wait_s``, as one to a dead owner does, then has nothing left to
-        land, and does not taint a Store other engines use. With
-        ``MC_MAX_WR`` at 16 or less nothing fits a round over RDMA: the whole
-        chunk is sent, and such a put does.
+        land, and does not taint a Store other engines use. Where nothing fits a
+        round over RDMA, as with ``MC_MAX_WR`` at 16 or less, the whole chunk is
+        sent, and such a put does.
         """
         key = probe_key(namespace, rank, uuid.uuid4().hex)
         nbytes = min(pool.chunk_bytes, client.one_round_bytes) or pool.chunk_bytes

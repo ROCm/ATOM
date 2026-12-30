@@ -945,7 +945,6 @@ def test_a_failed_tail_transfer_is_judged_by_the_object_not_by_its_larger_slot(
         put=fails_at_once,
         get=fails_at_once,
         put_wait_s=store_client.BATCH_WAIT_S,
-        slice_bytes=1,
         _owners_use_disk=False,
         _store=SimpleNamespace(
             batch_get_replica_desc=lambda keys: {key: [replica] for key in keys}

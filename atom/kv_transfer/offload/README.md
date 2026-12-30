@@ -656,7 +656,8 @@ reverse).
   between two. A chunk in an owner's memory is a submission of its own, so one
   that fits a round cannot meet it. The worker counts on 240 slices, so 15 MiB,
   less if either is set lower and no more if it is set higher (TCP has no
-  rounds). A chunk of at most that size frees its slot on any result of a call
+  rounds). A slice also ends where a registration does, so with
+  `MC_MAX_MR_SIZE` below about 2 MiB it counts on nothing. A chunk of at most that size frees its slot on any result of a call
   shorter than 60 s, a `TRANSFER_FAIL` from a dead owner after a second
   included. In the two cases a `TRANSFER_FAIL`, an `INTERNAL_ERROR` or an
   unknown code quarantines the slot for good, since nothing bounds how late
@@ -784,7 +785,7 @@ reverse).
   above) through the Store and compares it back: an unregistered pool, an
   unreachable owner or a misrouted NIC fails startup instead of turning every
   lookup into a miss. A probe put that returns a failure in under 60 s
-  (30 s over TCP) taints no Store (with `MC_MAX_WR` above 16); one that raises,
+  (30 s over TCP) taints no Store (where something fits a round); one that raises,
   or that returns a `TRANSFER_FAIL` later, does.
 
 ### Configuration

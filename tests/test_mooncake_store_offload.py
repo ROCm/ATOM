@@ -1281,13 +1281,15 @@ def test_result_codes(cluster):
         ("rdma", {"MC_MAX_WR": "8192", "MC_SLICE_SIZE": "1048576"}, 15 << 20),
         ("rdma", {"MC_MAX_WR": "", "MC_SLICE_SIZE": "auto"}, 15 << 20),
         ("rdma", {"MC_MAX_WR": "8"}, 0),
+        ("rdma", {"MC_MAX_MR_SIZE": str(2 << 20)}, 15 << 20),
+        ("rdma", {"MC_MAX_MR_SIZE": str(1 << 20)}, 0),
         ("tcp", {"MC_MAX_WR": "128"}, sys.maxsize),
     ],
 )
 def test_a_client_knows_what_mooncake_posts_in_one_round(
     cluster, monkeypatch, protocol, env, one_round
 ):
-    for name in ("MC_MAX_WR", "MC_SLICE_SIZE"):
+    for name in ("MC_MAX_WR", "MC_SLICE_SIZE", "MC_MAX_MR_SIZE"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -4222,7 +4224,10 @@ def test_the_replicas_are_asked_for_only_where_the_answer_matters(cluster, monke
     store.replicas["d0"] = ("local_disk",)
     assert 37 * 422_400 < client.one_round_bytes
     whole = client.submission_bytes(names, [fail] * 37, 422_400)
-    assert whole == 259 * client.slice_bytes > client.one_round_bytes
+    assert whole == 259 * (64 << 10) > client.one_round_bytes
+    # Two registrations end in each, one on either side of the transfer.
+    monkeypatch.setenv("MC_MAX_MR_SIZE", str(1 << 30))
+    assert client.submission_bytes(names[:30], [fail] * 30, 422_400) == 270 * (64 << 10)
 
 
 def test_a_finished_put_of_a_key_taken_over_keeps_slot_and_store(

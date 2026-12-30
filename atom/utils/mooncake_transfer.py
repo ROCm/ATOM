@@ -21,7 +21,8 @@ import time
 # defaults.
 _ROUND_SLICES = 256
 _SLICE_BYTES = 64 << 10
-# Slices of a round not counted on: one also ends where a registration does.
+# Slices of a round not counted on: one also ends where a registration does, at
+# either side of the transfer.
 _SPARE_SLICES = 16
 
 
@@ -42,7 +43,8 @@ def one_round_bytes(protocol: str) -> int:
     if protocol == "tcp":
         return sys.maxsize
     slices = mooncake_setting("MC_MAX_WR", _ROUND_SLICES) - _SPARE_SLICES
-    return max(slices, 0) * slice_bytes()
+    nbytes = max(slices, 0) * slice_bytes()
+    return nbytes if _registration_cuts(nbytes) <= _SPARE_SLICES else 0
 
 
 def slice_bytes() -> int:
@@ -50,33 +52,18 @@ def slice_bytes() -> int:
     return mooncake_setting("MC_SLICE_SIZE", _SLICE_BYTES)
 
 
-def sync_transfer_timeout_s() -> float:
-    """How long Mooncake waits for a synchronous transfer before it returns with
-    the transfer still posted, read as Mooncake reads it.
-
-    ``MC_TRANSFER_TIMEOUT`` in seconds, parsed like ``atoi`` (an unparsable
-    value is 0) and raised to Mooncake's 5 s floor; 30 s when unset.
-    """
-    raw = os.getenv("MC_TRANSFER_TIMEOUT")
-    if raw is None:
-        return 30.0
-    match = re.match(r"\s*[+-]?\d+", raw)
-    return float(max(5, int(match.group()) if match else 0))
+def _registration_cuts(nbytes: int) -> int:
+    """The most slices of ``nbytes`` that end early because a registration does, at
+    either side. Mooncake registers memory in pieces of ``MC_MAX_MR_SIZE``; its
+    default is 1 TiB, which nothing here spans."""
+    piece = mooncake_setting("MC_MAX_MR_SIZE", sys.maxsize)
+    return 2 * (nbytes // piece + 1) if piece < sys.maxsize else 0
 
 
-def slice_timeout_s() -> int:
-    """``MC_SLICE_TIMEOUT``, or more than any call takes when it is off (the default).
-
-    With it set Mooncake gives up on a try once one of its slices was posted that
-    long ago, does not cancel it, and tries again: the call may then succeed.
-    """
-    return mooncake_setting("MC_SLICE_TIMEOUT", sys.maxsize)
-
-
-def sync_transfer_give_up_s() -> float:
-    """The shortest call after which work of a synchronous transfer may still be
-    posted: ``sync_transfer_timeout_s``, or ``slice_timeout_s`` if lower."""
-    return float(min(slice_timeout_s(), sync_transfer_timeout_s()))
+def sliced_bytes(nbytes: int) -> int:
+    """What a key of ``nbytes`` takes of a round, in whole slices."""
+    slices = -(-nbytes // slice_bytes()) + _registration_cuts(nbytes)
+    return slices * slice_bytes()
 
 
 class CallClock:
