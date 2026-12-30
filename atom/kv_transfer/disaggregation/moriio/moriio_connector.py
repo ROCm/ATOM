@@ -131,6 +131,10 @@ def _select_sum(view: Any, ids: Any) -> Any:
     return total
 
 
+# State name of ReplaySSM's record cursor, one tensor shared by every layer.
+REPLAY_CURSOR = "replayssm.write_pos"
+
+
 # ===================================================================
 # MoRIIOConnector — worker-side connector (runs inside each TP rank)
 # ===================================================================
@@ -224,9 +228,10 @@ class MoRIIOConnector(KVConnectorBase):
         self.blocks_per_chunk: int | None = None
         self.num_k_chunks: int = 0
 
-        # Per-request state (`KVCacheTensor.per_request_state`), addressed by
-        # state slot rather than block: name -> (descriptor, bytes per slot,
-        # tensor). Never part of the block layout above.
+        # Per-request state, addressed by state slot rather than block: each
+        # `per_request_state` layer's tensors plus ReplaySSM's cursor
+        # (`REPLAY_CURSOR`, from the builder's `replay_cursor()`):
+        # name -> (descriptor, bytes per slot, tensor).
         self._state_tensors: dict[str, tuple[bytes, int, Any]] = {}
         self._num_state_slots = 0
         self._built_state_sessions: dict[str, list[tuple[Any, int]]] = {}
@@ -435,6 +440,7 @@ class MoRIIOConnector(KVConnectorBase):
             self.blocks_per_chunk,
         )
         if self._state_tensors:
+            self._register_replay_cursor(transfer_tensors)
             self._locate_transfer_slots()
             if not self.is_producer and self.transfer_mode == "read":
                 raise NotImplementedError(
@@ -652,47 +658,78 @@ class MoRIIOConnector(KVConnectorBase):
     def _register_state(self, layer_name: str, kv_cache: Any) -> None:
         """Register one layer's per-request state, one slot per dim-0 row.
 
-        The KDA forward binds its conv state as ``k_cache`` and its SSM state as
-        ``v_cache``, each ``(num_slots, ...)`` and contiguous, so a slot is one
-        run of ``stride(0)`` elements and moves as a single write.
+        The KDA and GDN forwards bind their conv state as ``k_cache``, their
+        SSM state as ``v_cache`` and their ReplaySSM records as
+        ``replay_buf_{k,u,g}``, each ``(num_slots, ...)`` and contiguous, so a
+        slot is one run of ``stride(0)`` elements and moves as a single write.
+        The records' cursor is registered once (`_register_replay_cursor`).
         """
-        if any(
-            getattr(kv_cache, name, None) is not None
-            for name in ("replay_buf_k", "replay_buf_u", "replay_buf_g")
-        ):
-            # Under ReplaySSM the records and the cursor are part of the state,
-            # and this connector moves neither.
-            raise NotImplementedError(
-                f"{layer_name}: ReplaySSM record buffers are per-request state "
-                "MoRIIO does not move; serve P/D with ATOM_ENABLE_REPLAYSSM=0"
-            )
-        for part, tensor in (("k", kv_cache.k_cache), ("v", kv_cache.v_cache)):
+        # After a prefill the cursor is -1 and D never folds these records; they
+        # move anyway, as in Mooncake's `state_slot_regions`.
+        parts = (
+            ("k", kv_cache.k_cache),
+            ("v", kv_cache.v_cache),
+            ("replay_k", kv_cache.replay_buf_k),
+            ("replay_u", kv_cache.replay_buf_u),
+            ("replay_g", kv_cache.replay_buf_g),
+        )
+        for part, tensor in parts:
             if tensor is None or tensor.numel() == 0:
                 continue
-            name = f"{layer_name}.{part}"
-            if not tensor.is_contiguous():
-                raise ValueError(
-                    f"{name}: state shaped {tuple(tensor.shape)} with strides "
-                    f"{tensor.stride()} is not one run of bytes per slot"
-                )
-            num_slots = tensor.shape[0]
-            if self._num_state_slots not in (0, num_slots):
-                raise ValueError(
-                    f"{name} has {num_slots} slots, the state registered before "
-                    f"it {self._num_state_slots}"
-                )
-            slot_bytes = tensor.stride(0) * tensor.element_size()
-            if num_slots * slot_bytes > MAX_RDMA_CHUNK_BYTES:
-                raise ValueError(
-                    f"{name}: {num_slots} slots of {slot_bytes} bytes exceed one "
-                    "RDMA registration"
-                )
-            device_id = tensor.device.index if tensor.device.index is not None else -1
-            desc = self.moriio_wrapper.register_local_buffer(
-                tensor.data_ptr(), num_slots * slot_bytes, device_id
+            self._register_state_tensor(f"{layer_name}.{part}", tensor)
+
+    def _register_state_tensor(self, name: str, tensor: Any) -> None:
+        """Register one ``(num_slots, ...)`` state tensor under ``name``."""
+        if not tensor.is_contiguous():
+            raise ValueError(
+                f"{name}: state shaped {tuple(tensor.shape)} with strides "
+                f"{tensor.stride()} is not one run of bytes per slot"
             )
-            self._num_state_slots = num_slots
-            self._state_tensors[name] = (desc, slot_bytes, tensor)
+        num_slots = tensor.shape[0]
+        if self._num_state_slots not in (0, num_slots):
+            raise ValueError(
+                f"{name} has {num_slots} slots, the state registered before "
+                f"it {self._num_state_slots}"
+            )
+        slot_bytes = tensor.stride(0) * tensor.element_size()
+        if num_slots * slot_bytes > MAX_RDMA_CHUNK_BYTES:
+            raise ValueError(
+                f"{name}: {num_slots} slots of {slot_bytes} bytes exceed one "
+                "RDMA registration"
+            )
+        device_id = tensor.device.index if tensor.device.index is not None else -1
+        desc = self.moriio_wrapper.register_local_buffer(
+            tensor.data_ptr(), num_slots * slot_bytes, device_id
+        )
+        self._num_state_slots = num_slots
+        self._state_tensors[name] = (desc, slot_bytes, tensor)
+
+    def _register_replay_cursor(self, transfer_tensors: Any) -> None:
+        """Register the cursor of the layers' ReplaySSM records, if they have any:
+        one tensor every layer shares, from the builder that holds the state.
+
+        Pushed alone, the records would land under the consumer slot's stale
+        cursor, and its first decode would fold the previous tenant's records.
+        """
+        records = [name for name in self._state_tensors if ".replay_" in name]
+        if not records:
+            return
+        if not attn_family(get_hf_text_config(self._config.hf_config)).is_mla:
+            # GDN, whose records (under MTP) have had no P/D run on a GPU yet;
+            # KDA is the one linear attention beside MLA.
+            raise NotImplementedError(
+                f"{len(records)} ReplaySSM record tensors (first {records[0]}): "
+                "MoRIIO moves them for a KDA model only; serve this one's P/D "
+                "with ATOM_ENABLE_REPLAYSSM=0"
+            )
+        backend = None if transfer_tensors is None else transfer_tensors.state_backend
+        cursor = None if backend is None else backend.replay_cursor()
+        if cursor is None:
+            raise ValueError(
+                f"{len(records)} ReplaySSM record tensors (first {records[0]}) "
+                "came without their cursor (the builder's `replay_cursor()`)"
+            )
+        self._register_state_tensor(REPLAY_CURSOR, cursor)
 
     @staticmethod
     def _engine_name_with_dp(engine_name: str, dp_rank: int) -> str:
@@ -1222,9 +1259,22 @@ class MoRIIOConnector(KVConnectorBase):
             }
             theirs = remote.state_slot_bytes or {}
             if theirs != ours:
+                differ = sorted(
+                    name
+                    for name in ours.keys() | theirs.keys()
+                    if ours.get(name) != theirs.get(name)
+                )
                 raise ValueError(
                     f"{engine_id} registered {len(theirs)} per-request state "
-                    f"tensors to our {len(ours)}, or with other slot sizes"
+                    f"tensors to our {len(ours)}; {len(differ)} differ, first "
+                    f"{differ[0]}: ours {ours.get(differ[0])} B/slot, theirs "
+                    f"{theirs.get(differ[0])} B/slot. Both ends must run the "
+                    "same speculative decoding (--num-speculative-tokens, MTP or "
+                    "DSpark; it sizes the conv state and turns ReplaySSM on by "
+                    "default), model dtype, ATOM_ENABLE_REPLAYSSM, "
+                    "ATOM_REPLAYSSM_CACHE_LEN and SSM state dtype "
+                    "(ATOM_GDN_SSM_DTYPE for KDA, the mamba_ssm_dtype of "
+                    "--hf-overrides for GDN)"
                 )
             unpack = self.moriio_wrapper.get_unpack_memory_metadata
             sessions = []
