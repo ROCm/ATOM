@@ -2,6 +2,7 @@
 
 """Native-state MP admission and PAGE-image lifetime contracts."""
 
+import time
 from types import SimpleNamespace
 from weakref import WeakKeyDictionary
 
@@ -1412,6 +1413,29 @@ def test_loadable_tier_hit_follows_the_load_decision(monkeypatch):
     impl._min_load_tokens = 0
     assert connector.get_num_new_matched_tokens(seq) == (24, True)  # consumed
     assert connector.loadable_tier_hit(seq, 0) == 24
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_shortest_first_sorts_by_what_the_tier_leaves(monkeypatch, switch):
+    """ATOM_SCHED_SHORTEST_FIRST_TIER_HIT over the connector's own answer: 26
+    tokens of which the tier holds 24 go before a cold prompt of 8."""
+    monkeypatch.setenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "60")
+    monkeypatch.setenv("ATOM_SCHED_SHORTEST_FIRST_TIER_HIT", switch)
+    engine, _, _, _ = _switched_engine(
+        monkeypatch,
+        chunks=3,
+        enable_rapidserve=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+    )
+    in_tier = Sequence(list(range(26)), 4, has_per_req_cache=True)
+    cold = Sequence(list(range(500, 508)), 4, has_per_req_cache=True)
+    for seq in (cold, in_tier):
+        engine.add(seq)
+        seq.arrive_time = time.time()
+    for _ in range(3):
+        engine.schedule()  # the lookup answers; the delayer holds
+    first = [in_tier, cold] if switch == "1" else [cold, in_tier]
+    assert list(engine.waiting) == first
 
 
 @pytest.mark.parametrize("loads", [False, True])

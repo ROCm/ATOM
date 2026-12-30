@@ -31,11 +31,21 @@ from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 _ONE_RANK = types.SimpleNamespace(data_parallel_size=1)
 
 
-def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096, **config):
+def _sched(
+    budget,
+    *,
+    age_s=0.0,
+    reserve=0,
+    tier_hit=False,
+    blocks=2000,
+    max_len=4096,
+    **config,
+):
     with mock.patch.multiple(
         "atom.model_engine.prefill_order.envs",
         ATOM_SCHED_SHORTEST_FIRST_AGE_S=age_s,
         ATOM_SCHED_PARTIAL_RESERVE_TOKENS=reserve,
+        ATOM_SCHED_SHORTEST_FIRST_TIER_HIT=tier_hit,
     ):
         return Scheduler(
             MockConfig(
@@ -133,6 +143,20 @@ class TestShortestFirst:
         _add(sched, (mid, short))
         _arrange(sched)
         assert list(sched.waiting) == [victim, short, mid]
+
+    @pytest.mark.parametrize("on", [False, True])
+    def test_a_prefix_the_tier_holds_is_not_counted(self, seq_factory, on):
+        """ATOM_SCHED_SHORTEST_FIRST_TIER_HIT: 600 tokens of which the tier has
+        answered for 580 compute 20, fewer than the 40-token prompt."""
+        sched = _sched(4096, age_s=60.0, tier_hit=on)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        sched.kv_connector = types.SimpleNamespace(
+            loadable_tier_hit=lambda seq, hbm: 580 if seq is long_seq else 0
+        )
+        _arrange(sched)
+        first = [long_seq, short, mid] if on else [short, mid, long_seq]
+        assert list(sched.waiting) == first
 
     def test_requests_parked_for_a_load_stay_behind(self, seq_factory):
         from atom.model_engine.sequence import SequenceStatus
@@ -253,8 +277,8 @@ def _long_then_short(sched, seq_factory, short_len=64):
     return long_seq, short, batch2
 
 
-def _reserve_sched(reserve):
-    return _sched(BUDGET, reserve=reserve, blocks=800, max_len=2048)
+def _reserve_sched(reserve, **switches):
+    return _sched(BUDGET, reserve=reserve, blocks=800, max_len=2048, **switches)
 
 
 class TestPartialReserve:
@@ -410,6 +434,18 @@ class TestPartialReserveCount:
         a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
         assert _reserve(sched, BUDGET) == 40
 
+    @pytest.mark.parametrize("on, tokens", [(False, 0), (True, 40)])
+    def test_a_head_whose_prefix_the_tier_answered_for(self, seq_factory, on, tokens):
+        """ATOM_SCHED_SHORTEST_FIRST_TIER_HIT: Phase 2 starts its load and goes on,
+        so the count does too; without the switch its whole prompt ends it."""
+        sched = _reserve_sched(200, tier_hit=on)
+        a, _ = _partial_running(sched, seq_factory, 640, 40)
+        sched.kv_connector = types.SimpleNamespace(
+            loadable_tier_hit=lambda seq, hbm: 576 if seq is a else 0,
+            lookup_would_defer=lambda seq: False,
+        )
+        assert _reserve(sched, BUDGET) == tokens
+
     def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
         sched = _reserve_sched(200)
         a, _ = _partial_running(sched, seq_factory, 64, 40)
@@ -430,6 +466,69 @@ class TestPartialReserveCount:
         assert _reserve(sched, BUDGET) == 64
         # Decode-first reservation left 100: 100 - 64 is under one 64-token unit.
         assert _reserve(sched, 100) == 0
+
+
+class TestSkipLong:
+    """ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG: beside a chunked prefill that goes on,
+    a waiting request that would not finish in the reserve waits; the shorter ones
+    behind it run."""
+
+    @staticmethod
+    def _two(sched, seq_factory):
+        """A 900-token prefill mid-way; 150 then 64 tokens waiting. Two steps."""
+        heads = _partial_running(sched, seq_factory, 150, 64)
+        batch, _ = sched.schedule()
+        return heads, batch
+
+    def test_the_short_one_behind_a_long_head_runs(self, seq_factory, monkeypatch):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "1")
+        sched = _reserve_sched(128)
+        (mid, short), batch = self._two(sched, seq_factory)
+        assert list(batch.req_ids)[1:] == [short.id]
+        assert list(batch.num_scheduled_tokens) == [192, 64]
+        assert list(sched.waiting) == [mid]  # keeps its place
+
+    def test_off_the_long_head_blocks_it(self, seq_factory):
+        sched = _reserve_sched(128)
+        (mid, short), batch = self._two(sched, seq_factory)
+        assert list(batch.num_scheduled_tokens) == [BUDGET]
+        assert list(sched.waiting) == [mid, short]
+
+    def test_the_long_head_runs_once_no_chunked_prefill_goes_on(
+        self, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "1")
+        sched = _reserve_sched(128)
+        (mid, _short), batch = self._two(sched, seq_factory)
+        seen = []
+        for _ in range(6):
+            sched.postprocess(list(sched.running), _empty_output(), batch=batch)
+            out = sched.schedule()
+            if out is None:
+                break
+            batch = out[0]
+            seen.append(
+                dict(zip(list(batch.req_ids), list(batch.num_scheduled_tokens)))
+            )
+            if mid.id in seen[-1]:
+                break
+        # 900 = 256 + 192 + 256 + 196; the last chunk leaves less than one chunk
+        # unit, so the 150 run whole in the step after it.
+        assert [sum(d.values()) for d in seen] == [256, 196, 150]
+        assert list(seen[-1]) == [mid.id]
+
+    def test_a_request_that_fits_is_never_passed_over(self, seq_factory, monkeypatch):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "1")
+        sched = _reserve_sched(128)
+        a, b, c = _partial_running(sched, seq_factory, 64, 64, 64)
+        batch, _ = sched.schedule()
+        assert list(batch.req_ids)[1:] == [a.id, b.id]
+        assert list(batch.num_scheduled_tokens) == [128, 64, 64]
+        assert list(sched.waiting) == [c]
+
+
+def test_skip_long_is_off_by_default():
+    assert not _sched(4096, age_s=3.0, reserve=128).prefill_order.skip_long
 
 
 SWITCHES = pytest.mark.parametrize("age_s,reserve", [(3.0, 0), (0.0, 128)])

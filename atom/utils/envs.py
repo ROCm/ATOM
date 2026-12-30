@@ -2241,6 +2241,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
         0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
     ),
+    # With ATOM_SCHED_SHORTEST_FIRST_AGE_S: a waiting request whose prefix the
+    # offload tier has answered it holds is ordered by the tokens it computes
+    # after that load, not by everything HBM lacks (which sorts it last until
+    # the age cap). 0 (default) counts HBM alone.
+    "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT": lambda: _flag_env(
+        "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT", "0"
+    ),
     # Most context, summed over a prefill step's requests, that admission adds
     # requests up to: past ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS a DSA model's
     # step leaves its fast path. 0 (default) sets no limit.
@@ -2253,6 +2260,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # queueing until its last chunk. 0 (default) disables.
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
         0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
+    ),
+    # Partial reserve: a waiting request that would not finish in it is passed
+    # over while a chunked prefill goes on, instead of ending the count for the
+    # shorter ones behind it. "0" (default) ends the count. "1" to enable.
+    "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": lambda: (
+        os.getenv("ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "0") == "1"
     ),
     # With an interval set and DP=1: the shorter interval armed instead after a
     # prefill-only forward while at least two requests wait (capped at the
