@@ -908,7 +908,13 @@ def test_the_held_tokens_are_costed_from_where_the_forward_starts(
     """A prompt in progress whose next forward replays rows below its progress
     (`BlockManager.replay_start`) pays for its tokens from there, and so do
     the tokens held for it."""
-    sched = _sched(monkeypatch, rows=4, long_rows=64, max_num_batched_tokens=1024)
+    sched = _sched(
+        monkeypatch,
+        rows=4,
+        long_rows=64,
+        max_num_batched_tokens=1024,
+        long_prefill_token_threshold=256,
+    )
     long_one = _prompt(seq_factory, 1000, 96)
     long_one.num_cached_tokens = 32
     monkeypatch.setattr(
@@ -1045,13 +1051,58 @@ def test_the_order_is_bound_once(monkeypatch):
     assert sched.prefill_order is order
 
 
+@pytest.mark.parametrize(
+    "min_tokens,expected",
+    [
+        (64, [64]),  # the held tokens fill the floor: nobody is admitted
+        (96, [32, 64]),  # half of the first short request fits beside them
+        (128, [64, 64]),
+        (192, [64, 64, 64]),
+        # Both short requests leave the long prompt more than its held tokens.
+        (256, [64, 64, 128]),
+    ],
+)
 def test_admission_up_to_the_balancing_floor_leaves_the_held_tokens(
-    monkeypatch, seq_factory
+    monkeypatch, seq_factory, min_tokens, expected
 ):
-    """The target is below the cost of the held tokens and the two short requests
-    would fill the floor: they are not admitted past the target, the floor is
-    the long prompt's."""
+    """The target is below the cost of the held tokens. Past it, admission fills
+    the floor less the held tokens, and the long prompt takes the rest."""
     _, taken = _under_cost_target(
-        monkeypatch, seq_factory, rows=64, others=[1.0] * 7, min_tokens=128
+        monkeypatch, seq_factory, rows=64, others=[1.0] * 7, min_tokens=min_tokens
     )
-    assert taken == [128]
+    assert taken == expected
+    assert sum(taken) == min_tokens
+
+
+@pytest.mark.parametrize(
+    "threshold,expected",
+    [(0, [1000, 1000, 576, 1500]), (512, [512] * 8)],
+)
+def test_a_long_prompt_holds_no_more_than_its_chunk_can_take(
+    monkeypatch, seq_factory, threshold, expected
+):
+    """The defaults hold 4096 tokens, as many as the floor. A long prompt with
+    1,500 left, or with a chunk cap below that, holds those only, and waiting
+    requests fill the floor beside it, but for what the chunk grid leaves."""
+    monkeypatch.setenv("ATOM_DP_PREFILL_BALANCE_MIN_TOKENS", "4096")
+    sched = _sched(
+        monkeypatch,
+        rows=1024,
+        long_rows=4096,
+        max_num_batched_tokens=16384,
+        long_prefill_token_threshold=threshold,
+        max_model_len=16384,
+        num_kvcache_blocks=10_000,
+        enable_dp_attention=True,
+        parallel_config=SimpleNamespace(data_parallel_size=8),
+    )
+    delayer = _Delayer(others=[1.0] * 7)
+    sched.set_prefill_delayer(delayer)
+    long_one = _prompt(seq_factory, 10_000, 5596)
+    sched.add(long_one)
+    while long_one.num_tokens - long_one.num_cached_tokens > 1500:
+        assert [seq for seq, _ in _step(sched)] == [long_one]
+    sched.extend([_prompt(seq_factory, 50_000 + 1000 * i, 1000) for i in range(9)])
+    step = _step(sched)
+    assert step[-1][0] is long_one
+    assert _tokens(step) == expected

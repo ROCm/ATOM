@@ -2305,7 +2305,7 @@ class Scheduler:
         """New tokens a seq whose chunk starts at `start` may still add this
         tick: the batch budget, and under cost balancing the cost left to the
         step's target (largest k with `_chunk_cost(start, k)` <= what is left),
-        but never below the balancing floor of `_balance_min_tokens`.
+        but never below the balancing floor (`_balance_floor`).
 
         `atomic_prefill`: the seq prefills whole or not at all. Before any prefill has
         spent the step's cost, the target does not hold it back: a soft target
@@ -2324,15 +2324,20 @@ class Scheduler:
         if left > 0:
             a = self._balance_token_weight + start
             room = int(math.sqrt(a * a + 2.0 * left) - a)
-        room = max(room, self._balance_min_tokens - batched_tokens)
+        room = max(room, self._balance_floor() - batched_tokens)
         return max(min(room, cap_room), 0)
+
+    def _balance_floor(self) -> int:
+        """Tokens a step reaches past its target cost: `_balance_min_tokens`,
+        less those the prefill order keeps out of Phase 2 while it runs."""
+        return self._balance_min_tokens - self.prefill_order.held
 
     def _cost_admits(self, batched_tokens: int) -> bool:
         """Whether the step's target cost lets another waiting request in. Past
-        it, the step still fills to the balancing floor, unless the prefill order
-        holds tokens for prompts in progress."""
-        return self._tick_cost < self._tick_cost_limit or (
-            batched_tokens < self._balance_min_tokens and not self.prefill_order.held
+        it, the step still fills to the balancing floor."""
+        return (
+            self._tick_cost < self._tick_cost_limit
+            or batched_tokens < self._balance_floor()
         )
 
     def _decode_candidates(self):
