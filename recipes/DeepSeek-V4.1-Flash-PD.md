@@ -357,8 +357,10 @@ from their versions in that branch.
   [Mooncake Store placement](#mooncake-store-placement)). Split it into
   owners of at most 512 GiB, one per NIC. On one NIC, the
   Store's registration plus the KV registrations of several ranks above about
-  2 TiB fails with `EINVAL`, which surfaces as empty responses; a 1 TiB owner
-  on a host with a large page cache failed to allocate (ENOMEM). The
+  2 TiB fails with `EINVAL`, which surfaces as failed receives: HTTP 503, or
+  an error with `"kv_lost": true` in a stream (empty responses in the measured
+  trees); a 1 TiB owner on a host with a large page cache failed to allocate
+  (ENOMEM). The
   latest-stack points used 256 GiB (4 x 64 GiB) at c512 and 2 TiB
   (4 x 512 GiB) at c768 and above; at c2048 the 2 TiB filled after
   about 40 minutes and then evicted normally (1.8M keys, no `OBJECT_NOT_FOUND`).
