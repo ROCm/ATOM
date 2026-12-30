@@ -81,14 +81,14 @@ moved:
    capture may zero the pool).
 
 Body (all optional): `{"timeout": 300, "capture_timeout": 120}`, seconds in `(0, 3600]`:
-`timeout` bounds the drain, `capture_timeout` the capture itself: the watchdog of an engine
+`timeout` bounds the drain, `capture_timeout` the capture and the wait before it: the watchdog of an engine
 waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer never reached);
 the engines call it a little before `capture_timeout` is over, so that their answer arrives in time.
-It cannot tell a slow capture from a stuck one, and its verdict (`wedged`, below) is final: give
-it well more than the capture at start-up took (the `cudagraph capture ... cost` line of the log). Before
+It cannot tell a slow capture from a stuck one, and its verdict (`wedged`, below) is final. Before
 it captures, an engine waits for its KV transfers in flight, for at most 30 s and half of `capture_timeout`;
-if they do not end, no graph is dropped and the call is a 409. One
-call at a time: a second one while the first runs is a 409.
+if they do not end, no graph is dropped and the call is a 409. The capture gets the rest: give
+`capture_timeout` well more than the capture at start-up took (the `cudagraph capture ... cost` line of
+the log) plus these 30 s. One call at a time: a second one while the first runs is a 409.
 
 200, every engine has its graphs again:
 
@@ -102,8 +102,8 @@ call at a time: a second one while the first runs is a 409.
 `graphs` is `"captured"`, `"eager"` (the runner was started with `enforce_eager`: nothing to
 record), `"failed"`, or `"unchanged"` (when no graph was dropped, e.g. a preflight wedge or a
 refused peer in a mixed DP 500 report). Other statuses: 409 `{"detail": reason}` when no graph was dropped (an
-engine cannot drain, DWDP is enabled, a rank is not ready to capture, a restart is required
-already; a held request whose KV was already loaded has given it back by then and recomputes);
+engine cannot drain, DWDP is enabled, a rank is not ready to capture, a KV transfer does not end,
+a restart is required already; a held request whose KV was already loaded has given it back by then and recomputes);
 504 the drain missed its deadline (nothing changed); 422 malformed body. **500 with the report
 above** when a capture did not end well: `recaptured` is false and each engine's `status` is
 `"failed"` (the graphs are gone on every rank of that engine, which serves eagerly;

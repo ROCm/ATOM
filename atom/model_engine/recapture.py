@@ -358,7 +358,7 @@ class UtilityRecapture:
                 )
                 handler.scheduler.release_held_kv()
             except Exception as exc:
-                logger.exception(f"{handler.label}: release_held_kv failed")
+                logger.exception(f"{handler.label}: KV not ready for a recapture")
                 blocked = str(exc) or repr(exc)
         payload = RpcPayload(
             request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(blocked,)
