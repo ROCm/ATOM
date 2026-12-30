@@ -319,6 +319,47 @@ pub enum PrefixCacheUse {
     /// The engine reads no cached block for the request (vLLM, for prompt logprobs): it
     /// computes the whole prompt on whichever worker it runs.
     Unread,
+    /// Both: the engine reads no cached block for the request, and keys the blocks it
+    /// then holds with the request's salt.
+    SaltedUnread,
+}
+
+impl PrefixCacheUse {
+    /// The characters of a salt's digest ([`Self::salt_digest`]), a byte each.
+    pub(crate) const SALT_DIGEST_CHAR_COUNT: usize = 23;
+
+    /// What it is to a request with a salt or without one, which its engine reads cached
+    /// blocks for or not.
+    pub(crate) fn of(is_salted: bool, is_read: bool) -> Self {
+        match (is_salted, is_read) {
+            (false, true) => Self::ByTokens,
+            (true, true) => Self::Salted,
+            (false, false) => Self::Unread,
+            (true, false) => Self::SaltedUnread,
+        }
+    }
+
+    /// Whether the engine keys the request's blocks with a salt of the request's.
+    pub(crate) fn is_salted(self) -> bool {
+        matches!(self, Self::Salted | Self::SaltedUnread)
+    }
+
+    /// Whether the engine reads cached blocks for the request.
+    pub(crate) fn is_read(self) -> bool {
+        matches!(self, Self::ByTokens | Self::Salted)
+    }
+
+    /// A salt as its request's routing text starts with it. An engine shares no block
+    /// between two salts, and the text tree keeps the texts of one salt under its digest:
+    /// the digest names the salt and is no part of the prompt, so a text match counts
+    /// from after it ([`PrefixMatchResult::past_front`]), and one that ends within it, as
+    /// that of another salt's text does, is of nothing.
+    pub(crate) fn salt_digest(salt: &str) -> String {
+        format!(
+            "\u{1}salt:{:016x}\u{1}",
+            xxhash_rust::xxh3::xxh3_64(salt.as_bytes())
+        )
+    }
 }
 
 impl<'a> SelectWorkerInfo<'a> {
@@ -333,11 +374,30 @@ impl<'a> SelectWorkerInfo<'a> {
 
     /// The request's text where a worker that served a prompt it starts with holds
     /// something its engine will use: none for a request its engine reads no cached
-    /// block for. The text of a request with a salt starts with the salt's digest.
+    /// block for. The text of a request with a salt starts with the salt's digest
+    /// ([`Self::salt_digest_char_count`]).
     pub(crate) fn matchable_text(&self) -> Option<&'a str> {
         (self.request_text)
             .filter(|text| !text.is_empty())
-            .filter(|_| self.prefix_cache != PrefixCacheUse::Unread)
+            .filter(|_| self.prefix_cache.is_read())
+    }
+
+    /// The characters at the start of the request's text that are its salt's digest
+    /// ([`PrefixCacheUse::salt_digest`]), a byte each and no part of its prompt: none
+    /// without a salt.
+    pub(crate) fn salt_digest_char_count(&self) -> usize {
+        if self.prefix_cache.is_salted() {
+            PrefixCacheUse::SALT_DIGEST_CHAR_COUNT
+        } else {
+            0
+        }
+    }
+
+    /// The bytes of the request's text that are its prompt's, for an estimate of its
+    /// tokens: its text without its salt's digest. None where it has none.
+    pub(crate) fn prompt_text_len(&self) -> Option<usize> {
+        let len = (self.request_text?.len()).saturating_sub(self.salt_digest_char_count());
+        (len > 0).then_some(len)
     }
 }
 
@@ -345,6 +405,60 @@ impl<'a> SelectWorkerInfo<'a> {
 mod tests {
     use super::*;
     use crate::core::{BasicWorkerBuilder, WorkerType};
+
+    /// A salt's digest is as long as the policies count past, a byte a character, and
+    /// its salt's own.
+    #[test]
+    fn a_salts_digest_is_as_long_as_the_policies_count_past() {
+        let digest = PrefixCacheUse::salt_digest("tenant-a");
+        assert_eq!(digest.len(), PrefixCacheUse::SALT_DIGEST_CHAR_COUNT);
+        assert_eq!(
+            digest.chars().count(),
+            PrefixCacheUse::SALT_DIGEST_CHAR_COUNT
+        );
+        assert_eq!(digest, PrefixCacheUse::salt_digest("tenant-a"));
+        assert_ne!(digest, PrefixCacheUse::salt_digest("tenant-b"));
+    }
+
+    /// A request's text is matched where its engine reads cached blocks for it, and its
+    /// prompt is its text without its salt's digest.
+    #[test]
+    fn a_requests_prompt_is_its_text_without_its_salts_digest() {
+        use PrefixCacheUse::{ByTokens, Salted, SaltedUnread, Unread};
+        let digest = PrefixCacheUse::salt_digest("tenant-a");
+        let salted = format!("{digest}hello");
+        for (prefix_cache, is_salted, is_read) in [
+            (ByTokens, false, true),
+            (Salted, true, true),
+            (Unread, false, false),
+            (SaltedUnread, true, false),
+        ] {
+            assert_eq!(PrefixCacheUse::of(is_salted, is_read), prefix_cache);
+            assert_eq!(prefix_cache.is_salted(), is_salted, "{prefix_cache:?}");
+            assert_eq!(prefix_cache.is_read(), is_read, "{prefix_cache:?}");
+            let text = if is_salted { salted.as_str() } else { "hello" };
+            let info = SelectWorkerInfo {
+                request_text: Some(text),
+                prefix_cache,
+                ..Default::default()
+            };
+            assert_eq!(info.matchable_text(), is_read.then_some(text));
+            let digest_char_count = if is_salted { digest.len() } else { 0 };
+            assert_eq!(info.salt_digest_char_count(), digest_char_count);
+            assert_eq!(info.prompt_text_len(), Some(5), "{prefix_cache:?}");
+            // A text that is the digest alone has no prompt, and no text has none.
+            let bare = SelectWorkerInfo {
+                request_text: Some(&text[..digest_char_count]),
+                ..info.clone()
+            };
+            assert_eq!(bare.prompt_text_len(), None, "{prefix_cache:?}");
+            let none = SelectWorkerInfo {
+                request_text: None,
+                ..info.clone()
+            };
+            assert_eq!(none.prompt_text_len(), None, "{prefix_cache:?}");
+        }
+    }
 
     #[tokio::test]
     async fn test_get_healthy_worker_indices() {

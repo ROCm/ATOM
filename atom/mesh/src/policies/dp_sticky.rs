@@ -155,12 +155,12 @@ pub(crate) fn prefill_load(worker: &dyn Worker, request_token_equivalent: u64) -
     .inflight_load(&Candidate::of(0, worker, None))
 }
 
-/// A request's prompt tokens: its tokens, or its routing text's estimate.
+/// A request's prompt tokens: its tokens, or the estimate of its routing text without
+/// the digest of its salt in front of it.
 pub(crate) fn prompt_tokens(info: &SelectWorkerInfo<'_>) -> Option<usize> {
     info.tokens.map(<[u32]>::len).or_else(|| {
-        info.request_text
-            .filter(|text| !text.is_empty())
-            .map(|text| text.len().div_ceil(TEXT_BYTES_PER_TOKEN))
+        info.prompt_text_len()
+            .map(|text_len| text_len.div_ceil(TEXT_BYTES_PER_TOKEN))
     })
 }
 
@@ -392,6 +392,33 @@ mod tests {
         };
         let (selected, decision) = policy.select_with_decision(workers, &info).await;
         (selected, decision.branch)
+    }
+
+    /// A prompt is sized by its tokens, else by the bytes of its text, without the digest
+    /// of its salt in front of the text.
+    #[test]
+    fn a_prompt_is_sized_without_its_salts_digest() {
+        use crate::policies::PrefixCacheUse::{self, ByTokens, Salted, SaltedUnread};
+        let digest = PrefixCacheUse::salt_digest("tenant-a");
+        let salted = format!("{digest}{}", "p".repeat(400));
+        let of = |text, prefix_cache| SelectWorkerInfo {
+            request_text: Some(text),
+            prefix_cache,
+            ..Default::default()
+        };
+        let unsalted = of(&salted[digest.len()..], ByTokens);
+        assert_eq!(prompt_tokens(&unsalted), Some(100));
+        for prefix_cache in [Salted, SaltedUnread] {
+            assert_eq!(prompt_tokens(&of(&salted, prefix_cache)), Some(100));
+        }
+        // The digest alone is no prompt, and tokens size a prompt whatever its text.
+        assert_eq!(prompt_tokens(&of(&digest, Salted)), None);
+        let tokens = [1u32, 2, 3];
+        let tokenized = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..of(&salted, Salted)
+        };
+        assert_eq!(prompt_tokens(&tokenized), Some(3));
     }
 
     #[test]

@@ -284,13 +284,13 @@ async fn chats_tokenize_with_the_effort_their_model_takes() {
 }
 
 /// What a vLLM engine's prefix cache is to a request is told in its preparation: one with
-/// a salt has the salt's digest in front of its routing text, and one that asks for
-/// prompt logprobs is unread. Both keep their tokens, which size them. An ATOM backend
-/// reads neither field from a request.
+/// a salt has the salt's digest in front of its routing text, one that asks for prompt
+/// logprobs is unread, and one that is both is both. All keep their tokens, which size
+/// them. An ATOM backend reads neither field from a request.
 #[tokio::test]
 async fn preparation_tells_what_vllms_prefix_cache_is_to_a_request() {
     use crate::config::{BackendType, PolicyConfig};
-    use crate::policies::PrefixCacheUse::{ByTokens, Salted, Unread};
+    use crate::policies::PrefixCacheUse::{ByTokens, Salted, SaltedUnread, Unread};
     let agentic = || PolicyConfig::Agentic {
         request_token_equivalent: 512,
         store_load_cost: 0,
@@ -307,6 +307,12 @@ async fn preparation_tells_what_vllms_prefix_cache_is_to_a_request() {
         (BackendType::Vllm, agentic(), salt("tenant-a"), Salted),
         (BackendType::Vllm, agentic(), salt("tenant-b"), Salted),
         (BackendType::Vllm, agentic(), json!({"echo": true}), Unread),
+        (
+            BackendType::Vllm,
+            agentic(),
+            json!({"cache_salt": "tenant-a", "prompt_logprobs": 1}),
+            SaltedUnread,
+        ),
         (BackendType::Vllm, prefix_hash(), salt("tenant-a"), Salted),
         (BackendType::Atom, agentic(), salt("tenant-a"), ByTokens),
     ] {
@@ -347,15 +353,17 @@ async fn preparation_tells_what_vllms_prefix_cache_is_to_a_request() {
         prompts.push(tokens.expect("the prompt is tokenized"));
     }
     // The tokens are the prompt's, whatever its engine's prefix cache is to it.
-    assert!(prompts[1..4].iter().all(|prompt| *prompt == prompts[0]));
+    assert!(prompts[1..5].iter().all(|prompt| *prompt == prompts[0]));
     // The routing text is the prompt's, behind its salt's digest where the engine keys
-    // its blocks by one: the same for one salt, another for another.
-    let [plain, salt_a, salt_b, unread, needed, atom] = &texts[..] else {
-        panic!("six requests");
+    // its blocks by one, read for the request or not: the same for one salt, another for
+    // another.
+    let [plain, salt_a, salt_b, unread, both, needed, atom] = &texts[..] else {
+        panic!("seven requests");
     };
-    assert!(salt_a.len() > plain.len() && salt_a.ends_with(plain.as_str()));
+    let digest = crate::policies::PrefixCacheUse::salt_digest("tenant-a");
+    assert_eq!(*salt_a, format!("{digest}{plain}"));
     assert!(salt_b.ends_with(plain.as_str()) && salt_b != salt_a);
-    assert_eq!((unread, needed, atom), (plain, salt_a, plain));
+    assert_eq!((unread, both, needed, atom), (plain, salt_a, salt_a, plain));
 }
 
 fn json_headers() -> HeaderMap {

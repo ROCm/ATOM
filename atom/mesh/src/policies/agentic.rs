@@ -278,16 +278,21 @@ fn estimated_tokens(bytes: usize) -> usize {
 /// Each worker's hit in `tree`: the healthy candidate holding the longest text match
 /// holds the prompt's tokens in proportion to the text it matched, and every other
 /// worker none. The routing text omits `tools` and `tool_calls`, so a byte estimate of
-/// the match would not be in the prompt's units.
+/// the match would not be in the prompt's units. The text's first
+/// `salt_digest_char_count` characters are its salt's digest, no part of the prompt: the
+/// match counts from after them, so the text of another salt matches nothing.
 fn text_hits(
     tree: &Tree,
     text: &str,
+    salt_digest_char_count: usize,
     prompt_tokens: usize,
     workers: &[Arc<dyn Worker>],
     healthy: &[usize],
 ) -> Vec<Option<usize>> {
     let candidates: Vec<&str> = healthy.iter().map(|&idx| workers[idx].url()).collect();
-    let matched = tree.prefix_match_among(text, &candidates);
+    let matched = tree
+        .prefix_match_among(text, &candidates)
+        .past_front(salt_digest_char_count);
     let cached = if matched.input_char_count == 0 {
         0
     } else {
@@ -315,9 +320,9 @@ impl LoadBalancingPolicy for AgenticPolicy {
         }
         let tokens = info.tokens.filter(|tokens| !tokens.is_empty());
         let text = info.request_text.filter(|text| !text.is_empty());
-        let prompt_tokens = match (tokens, text) {
+        let prompt_tokens = match (tokens, info.prompt_text_len()) {
             (Some(tokens), _) => tokens.len(),
-            (None, Some(text)) => estimated_tokens(text.len()),
+            (None, Some(text_len)) => estimated_tokens(text_len),
             (None, None) => 0,
         };
         // The index and the stores match neither media nor a prompt whose blocks its
@@ -352,10 +357,18 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let credited = info.matchable_text().zip(tree.as_deref());
         let (source, hits) = match (index_hits, credited) {
             (Some(hits), _) => (Hits::Index, hits),
-            (None, Some((text, tree))) => (
-                Hits::Text,
-                text_hits(tree, text, prompt_tokens, workers, &healthy),
-            ),
+            (None, Some((text, tree))) => {
+                let salt_digest_char_count = info.salt_digest_char_count();
+                let hits = text_hits(
+                    tree,
+                    text,
+                    salt_digest_char_count,
+                    prompt_tokens,
+                    workers,
+                    &healthy,
+                );
+                (Hits::Text, hits)
+            }
             (None, None) => (Hits::Unmatched, vec![None; workers.len()]),
         };
 
@@ -915,7 +928,13 @@ mod tests {
         };
         assert_eq!(consulted(), (1, 1, 1));
 
-        let texts = ["a".repeat(400), "b".repeat(400), "c".repeat(400)];
+        // The text of a request with a salt starts with the salt's digest.
+        let salted = format!(
+            "{}{}",
+            PrefixCacheUse::salt_digest("tenant-a"),
+            "a".repeat(400)
+        );
+        let texts = [salted, "b".repeat(400), "c".repeat(400)];
         let unmatched = [
             SelectWorkerInfo {
                 prefix_cache: PrefixCacheUse::Salted,
@@ -951,6 +970,20 @@ mod tests {
             let (_, branch, estimate, charged) = decide(&policy, &workers, &unread).await;
             assert_eq!((branch, estimate, charged), ("unmatched", None, Some(100)));
         }
+        // So is one that has a salt too, without text and with the text the tree holds
+        // under its salt.
+        let both = SelectWorkerInfo {
+            prefix_cache: PrefixCacheUse::SaltedUnread,
+            ..matched.clone()
+        };
+        let held = SelectWorkerInfo {
+            request_text: Some(texts[0].as_str()),
+            ..both.clone()
+        };
+        for info in [&both, &held] {
+            let (_, branch, estimate, charged) = decide(&policy, &workers, info).await;
+            assert_eq!((branch, estimate, charged), ("unmatched", None, Some(100)));
+        }
         // The tree learned where it went: the same text without tokens is that worker's.
         let known = SelectWorkerInfo {
             request_text: Some(texts[2].as_str()),
@@ -959,6 +992,71 @@ mod tests {
         let (_, branch, estimate, _) = decide(&policy, &workers, &known).await;
         assert_eq!((branch, estimate), ("text_hit", Some(1.0)));
         assert_eq!(consulted(), (1, 1, 1));
+    }
+
+    /// The text tree keeps the texts of one salt apart from every other's, as an engine
+    /// keeps their blocks: a request is credited what a worker served of its own salt's
+    /// texts, counted from after the salt's digest, which is no part of its prompt. One
+    /// its engine reads no cached block for leaves its text under its salt.
+    #[tokio::test]
+    async fn a_salted_request_is_credited_only_the_texts_of_its_salt() {
+        use PrefixCacheUse::{ByTokens, Salted, SaltedUnread};
+        fn of(text: &str, prefix_cache: PrefixCacheUse) -> SelectWorkerInfo<'_> {
+            SelectWorkerInfo {
+                request_text: Some(text),
+                prefix_cache,
+                ..Default::default()
+            }
+        }
+        let salted =
+            |salt: &str, prompt: &str| format!("{}{prompt}", PrefixCacheUse::salt_digest(salt));
+        let workers = workers();
+        workers[0].increment_load();
+        let policy = agentic(512, None);
+
+        // The prompt is estimated from its own 400 bytes, not from the digest's too.
+        let prompt = "p".repeat(400);
+        let own = salted("tenant-a", &prompt);
+        let miss = (Some(1), "text_miss", None, Some(100));
+        assert_eq!(decide(&policy, &workers, &of(&own, Salted)).await, miss);
+        let hit = (Some(1), "text_hit", Some(1.0), Some(0));
+        assert_eq!(decide(&policy, &workers, &of(&own, Salted)).await, hit);
+        // The first request of another salt matches nothing of it, though the two digests
+        // start alike; nor does another prompt of the same salt, whose digest is the same;
+        // nor the prompt without a salt.
+        let others = [
+            (salted("tenant-b", &prompt), Salted),
+            (salted("tenant-a", &"q".repeat(400)), Salted),
+            (prompt.clone(), ByTokens),
+        ];
+        for (text, prefix_cache) in &others {
+            let decided = decide(&policy, &workers, &of(text, *prefix_cache)).await;
+            assert_eq!(decided, miss, "{prefix_cache:?} {}", &text[..30]);
+        }
+        // A prompt of the salt that starts as the first is credited the share it matched,
+        // as the same text without a salt would be.
+        let half = salted(
+            "tenant-a",
+            &format!("{}{}", &prompt[..200], "r".repeat(200)),
+        );
+        let shared = (Some(1), "text_hit", Some(0.5), Some(50));
+        assert_eq!(decide(&policy, &workers, &of(&half, Salted)).await, shared);
+
+        // A request with a salt that its engine reads no cached block for is credited
+        // nothing, and the tree learns where its text went under its salt: the same text
+        // without a salt is not credited there, the same salt is.
+        workers[1].increment_load();
+        workers[1].increment_load();
+        let unread = salted("tenant-c", &"s".repeat(400));
+        let unmatched = (Some(0), "unmatched", None, Some(100));
+        let both = of(&unread, SaltedUnread);
+        assert_eq!(decide(&policy, &workers, &both).await, unmatched);
+        let plain = "s".repeat(400);
+        let elsewhere = (Some(0), "text_miss", None, Some(100));
+        let unsalted = of(&plain, ByTokens);
+        assert_eq!(decide(&policy, &workers, &unsalted).await, elsewhere);
+        let held = (Some(0), "text_hit", Some(1.0), Some(0));
+        assert_eq!(decide(&policy, &workers, &of(&unread, Salted)).await, held);
     }
 
     /// A worker selected because the queue of one that is credited more outweighs the

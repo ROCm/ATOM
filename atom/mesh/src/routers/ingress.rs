@@ -836,9 +836,9 @@ impl IngressRouting {
         ctx: &JobContext,
     ) -> Result<RoutingPreparation, IngressError> {
         let (mut metadata, routed) = parsed.routing_metadata(media_count, self.front_media_digest);
-        let mut salt = None;
+        let mut salt_digest = None;
         if self.vllm_backend {
-            (metadata.prefix_cache, salt) = parsed.vllm_prefix_cache(body);
+            (metadata.prefix_cache, salt_digest) = parsed.vllm_prefix_cache(body);
         }
         let routed = routed.as_ref();
         let tokens = match tokens {
@@ -868,9 +868,10 @@ impl IngressRouting {
             Tokens::Unused => None,
         };
         // The text tree keeps the prompts of one salt apart from another's, as the engine
-        // keeps their blocks. The tokens are the prompt's own: they size the request.
-        if let Some(salt) = salt {
-            metadata.text.insert_str(0, &salt);
+        // keeps their blocks: the request's text, where it has one, follows its salt's
+        // digest. The tokens are the prompt's own: they size the request.
+        if let Some(salt_digest) = salt_digest {
+            metadata.lead_with_salt_digest(&salt_digest);
         }
         Ok((metadata, tokens))
     }
