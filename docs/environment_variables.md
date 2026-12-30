@@ -561,8 +561,9 @@ What a server's Sessions did with each is in `GetServerInfo`'s
 
 ## KV pool backend
 
-The paged KV pool is the engine's own unless a KV connector provides it
-(`KVConnectorBase.kv_pool_memory`, `KVConnectorSchedulerBase.make_block_pool`). The `umbp_pool` connector hands it to
+No variables. The paged KV pool is the engine's own unless a KV connector
+provides it (`KVConnectorBase.kv_pool_memory`,
+`KVConnectorSchedulerBase.make_block_pool`). The `umbp_pool` connector hands it to
 a MORI-UMBP standalone server so DP ranks share cached prefixes. At
 `share_ratio` 0 it hands UMBP no HBM and is the KV offload tier instead
 (it puts and gets KV chunks to a UMBP server and leaves the pool
@@ -577,12 +578,6 @@ are documented in `atom/kv_transfer/pool/umbp/settings.py`. In pool
 mode it serves DeepSeek-V4.1 under data-parallel attention (one runner per engine rank) and
 needs a MORI build whose UMBP L1 client copies into held slots (`Fetch` with
 `dst_slots`); startup refuses other models and tensor-parallel attention.
-
-One variable, for ATOM's own pool as well:
-
-| Variable | Type | Default | Description |
-|----------|------|---------|-------------|
-| **ATOM_KV_BLOCK_RUNS** | bool | 0 (false) | An admission takes the fresh blocks of its prompt from the pool in one call (`KVBlockPool.take_fresh`) instead of one by one, and reports what they still held as evicted in one. The blocks, their order, the evictions, the KV events and the calls to a UMBP server are the same; the scheduler thread spends less on a long prompt. Off by default while this second path through the allocator is new. Applies to ATOM's own pool and to a `umbp_pool` with a share ratio of 1. Blocks go one by one as before from ATOM's own pool with `ATOM_PREFIX_CACHE_POLICY=slru` or `ATOM_SCHED_RETAIN_WAITING_PREFIX`, from a hybrid sliding-window pool, from a `umbp_pool` with a share ratio below 1, and from any pool while it holds a PAGE state checkpoint, which may have to go before a cached block, or with one. An engine that checkpoints its prompts nearly always holds one, and so does a P/D decode engine at the default `--state-checkpoint-interval-tokens`, which checkpoints while it decodes. With `-1`, also the default for a windowed DSpark draft kept as state (`draft_window_state`), a P/D decode engine holds none unless it recomputed a request. |
 
 ## State checkpoints
 

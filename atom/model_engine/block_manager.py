@@ -349,8 +349,6 @@ class BlockManager:
         self._event_log: list[KVCacheEvent] | None = (
             [] if self._events_enabled else None
         )
-        # An admission takes its fresh blocks in one call (`_take_fresh_run`).
-        self._block_runs: bool = envs.ATOM_KV_BLOCK_RUNS
         # The compressed KV blocks. Same class the sliding window uses for its
         # own index space — hash eviction has to happen at the same moment in
         # both or a prefix hit could be honoured by one pool and not the other.
@@ -856,12 +854,12 @@ class BlockManager:
             self.swa_checkpoints.unindex(h)
 
     def _take_fresh_run(self, block_table, count: int) -> bool:
-        """`ATOM_KV_BLOCK_RUNS`: append to `block_table`, in one call to the
-        pool, the `count` blocks `_fresh_block` would take one by one, or as
-        many as the pool has. False, with nothing done, where they have to go
-        one by one: a checkpoint image may be spent before a block is, or go
-        with it (`_ensure_page_units`, `_record_evicted`), a block's window page
-        is dropped with its old content, or the pool takes no runs."""
+        """Append to `block_table`, in one call to the pool, the `count` blocks
+        `_fresh_block` would take one by one, or as many as the pool has. False,
+        with nothing done, where they have to go one by one: a checkpoint image
+        may be spent before a block is, or go with it (`_ensure_page_units`,
+        `_record_evicted`), a block's window page is dropped with its old
+        content, or the pool hands no runs out."""
         paged = self.paged_state_checkpoints
         if self.swa is not None or (paged is not None and not paged.names_no_image):
             return False
@@ -2614,7 +2612,7 @@ class BlockManager:
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
         fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
-        if not (self._block_runs and self._take_fresh_run(seq.block_table, fresh)):
+        if not self._take_fresh_run(seq.block_table, fresh):
             self.kv.prepare(fresh)
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())

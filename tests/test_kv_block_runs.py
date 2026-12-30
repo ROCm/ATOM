@@ -2,15 +2,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""`ATOM_KV_BLOCK_RUNS`: an admission takes its fresh blocks in one call to the
-pool, with the outcome of taking them one by one.
+"""An admission takes its fresh blocks in one call to the pool
+(`KVBlockPool.take_fresh`), with the outcome of taking them one by one.
 
 A block handed out twice, or an eviction the index, the event stream or a
 memoised walk does not hear of, ends as one prompt reading another prompt's KV.
-So two managers, the switch off and on, get the same random requests here, and
-what each hands out, keeps, evicts and reports has to be equal after every one
-of them, for ATOM's own pool in each of its eviction orders, with a PAGE
-checkpoint store beside it, and for UMBP's.
+So two managers get the same random requests here, one of them over a pool that
+hands blocks out one by one only, and what each hands out, keeps, evicts and
+reports has to be equal after every one of them, for ATOM's own pool in each of
+its eviction orders, with a PAGE checkpoint store beside it, and for UMBP's.
 """
 
 import array
@@ -35,11 +35,9 @@ from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
-from atom.utils import envs
 
 BLOCK = 4
-# Pools that hand a run out in one call, and pools that hand blocks out one by
-# one whatever the switch says.
+# Pools that hand a run out in one call, and pools that never do.
 RUNS = ("own", "slot checkpoints", "page checkpoints", "umbp")
 ONE_BY_ONE = ("slru", "retained", "umbp split")
 
@@ -82,8 +80,13 @@ class _Consumer:
         return True
 
 
-def _manager(monkeypatch, shape, num_blocks, *, runs, client=None, events=True):
-    monkeypatch.setenv("ATOM_KV_BLOCK_RUNS", str(int(runs)))
+def _one_by_one(bm):
+    """`bm` over the same pool, which hands no run out: the loop alone."""
+    bm.kv.take_fresh = lambda count: None
+    return bm
+
+
+def _manager(monkeypatch, shape, num_blocks, *, client=None, events=True):
     monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", "slru" if shape == "slru" else "lru")
     overrides, kwargs = {}, {}
     if shape.endswith("checkpoints"):
@@ -116,7 +119,8 @@ def _manager(monkeypatch, shape, num_blocks, *, runs, client=None, events=True):
 
 
 class Twins:
-    """A manager with the switch off and one with it on, given the same work."""
+    """A manager that takes its blocks one by one and one that takes runs,
+    given the same work."""
 
     def __init__(self, monkeypatch, shape, num_blocks):
         # One clock that moves with every reading: which of two things is
@@ -126,27 +130,21 @@ class Twins:
         monkeypatch.setattr(checkpoint_module, "monotonic", clock)
         self.calls = ([], [])
         self.managers = [
-            _manager(
-                monkeypatch,
-                shape,
-                num_blocks,
-                runs=runs,
-                client=_Spy(FakeL1(), self.calls[runs]),
-            )
-            for runs in (False, True)
+            _manager(monkeypatch, shape, num_blocks, client=_Spy(FakeL1(), calls))
+            for calls in self.calls
         ]
+        _one_by_one(self.managers[0])
         self.shape = shape
         self.blocks_in_runs = 0
-        off, on = (bm.kv for bm in self.managers)
-        off.take_fresh = lambda count: pytest.fail("a run with the switch off")
-        take_fresh = on.take_fresh
+        kv = self.managers[1].kv
+        take_fresh = kv.take_fresh
 
         def counted(count):
             run = take_fresh(count)
             self.blocks_in_runs += len(run[0]) if run else 0
             return run
 
-        on.take_fresh = counted
+        kv.take_fresh = counted
 
     def new(self, tokens):
         return [
@@ -183,10 +181,10 @@ class Twins:
                 }
             )
             calls.clear()
-        off, on = outcomes
-        differs = {key: (off[key], on[key]) for key in off if off[key] != on[key]}
+        loop, run = outcomes
+        differs = {key: (loop[key], run[key]) for key in loop if loop[key] != run[key]}
         assert not differs
-        return on["answer"]
+        return run["answer"]
 
 
 def admit(bm, seq):
@@ -307,16 +305,11 @@ def test_the_same_requests_leave_the_same_pool(monkeypatch, shape):
         with monkeypatch.context() as m:
             twins = Twins(m, shape, num_blocks=80)
             _random_work(twins, random.Random(seed), steps=250, seen=seen)
-    # The work reached what the switch could get wrong.
+    # The work reached what a run could get wrong.
     assert min(seen[k] for k in ("hit", "missed", "refused", "probed", "cleared")) > 5
     assert seen["evicted"] > 500
     assert (seen["images"] > 20) is ("checkpoints" in shape)
     assert (seen["in runs"] > 500) is (shape in RUNS)
-
-
-def test_the_switch_is_off_by_default(monkeypatch):
-    monkeypatch.delenv("ATOM_KV_BLOCK_RUNS", raising=False)
-    assert envs.ATOM_KV_BLOCK_RUNS is False
 
 
 @pytest.mark.parametrize("shape", RUNS)
@@ -384,7 +377,7 @@ def test_an_image_that_is_not_ready_goes_with_its_hash(monkeypatch, filed):
 def test_a_run_of_evictions_is_refused_while_an_image_is_held(monkeypatch, image):
     """An eviction gives up the image filed under its hash. A run does not look
     for one, so it must not be told to the store while there is any."""
-    bm = _manager(monkeypatch, "page checkpoints", 40, runs=True)
+    bm = _manager(monkeypatch, "page checkpoints", 40)
     images = bm.paged_state_checkpoints
     changes = images.store.generation
     images.unindex_many([11, 12, 13])
@@ -407,7 +400,7 @@ def test_a_run_of_evictions_is_refused_while_an_image_is_held(monkeypatch, image
 def test_a_run_evicts_without_an_event_stream(monkeypatch, shape):
     """KV events are off by default: a run then has nobody to report to."""
     client = _Spy(FakeL1(), [])
-    bm = _manager(monkeypatch, shape, 40, runs=True, client=client, events=False)
+    bm = _manager(monkeypatch, shape, 40, client=client, events=False)
     size = bm.kv.num_usable_blocks
     stateful = "checkpoints" in shape
     for start in (0, 1000):
@@ -443,14 +436,13 @@ def _evictions_of_two_admissions(bm, stateful):
 def test_the_evictions_of_two_admissions_are_one_event(monkeypatch, shape):
     """What a run evicts joins the event of the evictions right before it, as
     block by block."""
-    off, on = (
-        _evictions_of_two_admissions(
-            _manager(monkeypatch, shape, 40, runs=runs, client=_Spy(FakeL1(), [])),
-            stateful="checkpoints" in shape,
-        )
-        for runs in (False, True)
-    )
-    assert off == on and len(set(on)) == 13
+    managers = [
+        _manager(monkeypatch, shape, 40, client=_Spy(FakeL1(), [])) for _ in range(2)
+    ]
+    _one_by_one(managers[0])
+    stateful = "checkpoints" in shape
+    loop, run = (_evictions_of_two_admissions(bm, stateful) for bm in managers)
+    assert loop == run and len(set(run)) == 13
 
 
 @pytest.mark.parametrize("shape", ["own", "page checkpoints", "umbp"])
@@ -474,14 +466,12 @@ def test_a_waiting_request_hears_that_its_prefix_went(monkeypatch, shape):
     assert twins.do(probe, waiting) == (10, 10)
 
 
-def test_a_block_with_a_window_page_drops_it(monkeypatch):
+def test_a_block_with_a_window_page_drops_it():
     """Hybrid sliding-window KV: the page that describes an evicted block's old
     content goes with it, so the forward of the prompt that takes the block
     gets a page of its own."""
     pages = []
-    for runs in ("0", "1"):
-        monkeypatch.setenv("ATOM_KV_BLOCK_RUNS", runs)
-        bm = make_window_manager(blocks=20)
+    for bm in (_one_by_one(make_window_manager(20)), make_window_manager(20)):
         old = Sequence(list(range(20 * BLOCK)), BLOCK)
         assert admit(bm, old) == 0
         bm.swa_prepare([(old, 0, 20 * BLOCK)])
