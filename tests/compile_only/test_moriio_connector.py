@@ -1245,6 +1245,8 @@ class SchedulerSlotTest(unittest.TestCase):
         sched._push_keeps_prefix = False
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
+        sched._source_timeout_s = 0.0
+        sched._source_expiry = {}
         sched._server_id = ""
         sched.request_id_to_transfer_id = {}
         sched.transfer_id_to_request_id = {}

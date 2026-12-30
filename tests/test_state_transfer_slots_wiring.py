@@ -25,7 +25,7 @@ from atom.kv_transfer.disaggregation.factory import (
     requested_state_transfer_slots,
     warn_unsized_state_transfer_slots,
 )
-from atom.kv_transfer.disaggregation.types import ConnectorMetadata
+from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
 
 with atom_without_aiter() as load:
     moriio = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
@@ -584,3 +584,28 @@ def test_a_released_transfer_forgets_its_copy():
     assert conn._staged_sources == {}
     # Unsized, the worker keeps main's `get_finished`.
     assert "get_finished" not in vars(producer(transfer=0))
+
+
+def test_a_send_that_expired_unasked_forgets_its_copy(monkeypatch):
+    """The scheduler takes such a source back, and its transfer slot goes to another
+    request, without a report from any worker: the next metadata has the workers
+    drop the copy."""
+    monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", "30")
+    sched, conn = scheduler(), producer()
+    seq = types.SimpleNamespace(
+        id=9, block_table=[1], output_tokens=[42], leave_reason="max_tokens"
+    )
+    sched.stage_state_for_send(seq, 1, 4)
+    sched.request_finished(seq)
+    stage(conn, sched.build_connector_meta().state_stages)
+    assert set(conn._staged_sources) == {9}
+    clock = types.SimpleNamespace(monotonic=lambda: time.monotonic() + 1e6)
+    with mock.patch.object(moriio, "time", clock):
+        output = sched.process_pd_completions(KVConnectorOutput())
+    assert output.finished_sending == {"9"}
+    sched.send_finished("9")
+    meta = sched.build_connector_meta()
+    assert meta.has_work()
+    conn.start_load_kv(meta)
+    assert conn._staged_sources == {}
+    assert not sched.build_connector_meta().has_work()
