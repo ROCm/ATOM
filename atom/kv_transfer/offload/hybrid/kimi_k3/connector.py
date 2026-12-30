@@ -830,7 +830,7 @@ class KimiK3StateScheduling(StateOffloadFace):
         cap = self._max_pending_saves
         return (
             not self._save_stalled
-            and (cap is None or len(self._all_saves_in_flight()) < cap)
+            and (cap is None or self._num_saves_in_flight() < cap)
             and super()._may_emit_save()
         )
 

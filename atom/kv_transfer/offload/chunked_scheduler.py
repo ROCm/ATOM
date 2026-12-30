@@ -1268,7 +1268,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
 
     # -- saves in flight --------------------------------------------------
     # One per request here. A scheduler whose store takes a request's saves in
-    # any order overrides these four (`KVStoreOffloadScheduler`).
+    # any order overrides these (`KVStoreOffloadScheduler`), and
+    # `_block_retry` and `_retry_covers` below.
     def _may_overlap_save(self, seq, saved: int) -> bool:
         """Whether ``seq`` may emit a save from ``saved`` beside one in flight."""
         return False
@@ -1276,6 +1277,10 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def _saves_in_flight(self, sid: str) -> list:
         """``sid``'s saves in flight, oldest first."""
         return [self._save_inflight[sid]] if sid in self._save_inflight else []
+
+    def _num_saves_in_flight(self) -> int:
+        """How many saves of all requests are in flight."""
+        return len(self._save_inflight)
 
     def _add_save_in_flight(self, sid: str, operation: SaveOperationId) -> None:
         self._save_inflight[sid] = operation
@@ -1631,21 +1636,25 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def _block_retry(self, sid: str, operation: SaveOperationId) -> None:
         """Hold ``sid``'s saves until ``operation`` is quiescent everywhere.
 
-        Of two such failures one is held. Of one request's, the one starting
-        lower: its retry covers both. An earlier request's of a reused ID gives
-        way: that request is tracked no more, so its save has no retry.
+        One such failure is held. An earlier one, of the earlier request of a
+        reused ID, gives way: that request is tracked no more, so its save has
+        no retry.
         """
-        held = self._save_retry_blocked.setdefault(sid, operation)
-        if held == operation:
-            return
-        frontier, owner = self._save_previous_frontier, self._save_previous_owner
-        if owner.get(held) is not owner.get(operation) or (
-            frontier.get(operation, 0) < frontier.get(held, 0)
-        ):
-            self._save_retry_blocked[sid] = operation
-            operation = held
-        frontier.pop(operation, None)
-        owner.pop(operation, None)
+        held = self._save_retry_blocked.get(sid)
+        self._save_retry_blocked[sid] = operation
+        if held is not None and held != operation:
+            self._forget_failed_save(held)
+
+    def _forget_failed_save(self, operation: SaveOperationId) -> None:
+        """Drop the record a failed save is retried from."""
+        self._save_previous_frontier.pop(operation, None)
+        self._save_previous_owner.pop(operation, None)
+
+    def _retry_covers(self, sid: str, seq) -> bool:
+        """Whether a retry of ``seq`` already set up covers one more failed save
+        of it. Never with one save in flight: the retry has gone out before
+        another can fail."""
+        return False
 
     def _source_quiescent(self, operation: SaveOperationId) -> None:
         sid = str(operation.req_id)
@@ -1693,15 +1702,12 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._retire_finished_save(sid, seq)
             self._report_given_up_save(operation.req_id)
             return False
-        retries = self._failed_save_retries.get(sid)
-        if retries is None or retries[0] is not seq:
-            retries = self._failed_save_retries[sid] = [seq, 0, False]
-        if retries[2]:
-            # Another save of this request in flight with this one failed
-            # first and set up a retry that has not gone out yet; it goes out
-            # from the lower of the two starts, so one retry covers both.
+        if self._retry_covers(sid, seq):
             entry[1] = min(int(entry[1]), previous)
             return False
+        retries = self._failed_save_retries.get(sid)
+        if retries is None or retries[0] is not seq:
+            retries = self._failed_save_retries[sid] = [seq, 0]
         retries[1] += 1
         expired = self._save_retries_expired(sid, seq)
         if retries[1] > self._max_failed_save_retries or expired:
@@ -1722,7 +1728,6 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._report_given_up_save(operation.req_id)
             return False
         entry[1] = min(int(entry[1]), previous)
-        retries[2] = True
         logger.warning(
             "LMCache offload: retrying failed dense save req=%s from token %d "
             "(retry %d of %d)",
@@ -1772,16 +1777,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self._save_given_up: set = set()
 
     def _note_save_dispatch(self, sid: str, seq, frontier: int) -> None:
-        """Record a dispatched save; a range past every earlier one is progress.
-
-        A retry set up for ``seq`` goes out with its next dispatch: it starts
-        below what was sent, so it waits until none of the request's saves is
-        in flight (`_may_overlap_save`), and none goes out before it.
-        """
+        """Record a dispatched save; a range past every earlier one is progress."""
         self._ensure_save_retry_state()
-        retries = self._failed_save_retries.get(sid)
-        if retries is not None and retries[0] is seq:
-            retries[2] = False
         progress = self._save_progress.get(sid)
         if progress is None or progress[0] is not seq:
             self._save_progress[sid] = [seq, int(frontier), time.monotonic()]

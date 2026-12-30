@@ -812,9 +812,10 @@ class OffloadSchedulerMixin(ABC):
     def _refresh_save_reclaim_clock(self, seq) -> None:
         """Give every newly dispatched save a full source-retention window.
 
-        A finished, deferred request dispatches its chunks serially, but the
-        clock is stamped once at park time -- so generation k+1 would inherit
-        the remains of generation 1's window and be abandoned by
+        A finished, deferred request dispatches its chunks one save after
+        another (batch by batch with `ATOM_STORE_UNCAPPED_SAVES`), but the clock
+        is stamped once at park time -- so generation k+1 would inherit the
+        remains of generation 1's window and be abandoned by
         `_reconcile_stalled_deferred_saves` mid-copy. Restart it per dispatch;
         holding older work longer is the safe direction.
         """
@@ -890,6 +891,12 @@ class OffloadSchedulerMixin(ABC):
                 blocks_waiting_for_store=self.blocks_waiting_for_store(),
                 abnormal_lease_reclaims=self.total_abnormal_lease_reclaims,
                 truncated_late_saves=self.total_truncated_late_saves,
+            )
+        if hasattr(self, "pinned_save_blocks"):  # a scheduler with a save budget
+            statistics.update(
+                save_pinned_blocks=self.pinned_save_blocks(),
+                save_budget_skips=self.f1_budget_skips,
+                held_saves_dropped=self.f1_stale_dropped,
             )
         return statistics
 

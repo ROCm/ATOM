@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """ATOM_STORE_UNCAPPED_SAVES: the KV-store scheduler's saves, batch by batch.
 
@@ -20,7 +21,11 @@ import test_mooncake_store_offload as offload
 import test_mooncake_store_state_tier as state_tier
 import test_offload_early_block_release as lmcache
 
+from atom.kv_transfer.disaggregation.multi.multi_connector import (
+    MultiConnectorScheduler,
+)
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
 from atom.kv_transfer.offload.kv_store.scheduler import (
     _SAVE_RETRY_BASE_S,
@@ -309,7 +314,7 @@ def test_failures_one_retry_covers_count_once_against_the_retry_budget(
     [retry] = scheduler.build_connector_meta().requests
     assert retry.save_spec.skip_leading_tokens == 0
     assert len(retry.chunk_hashes) == 4 * DIGEST_BYTES
-    assert scheduler._failed_save_retries[sid][2] is False  # the retry went out
+    assert not scheduler._unsent_retries  # the retry went out
     # That retry failing is the second: past a budget of one, it is dropped.
     _stored(scheduler, retry.save_operation, ok=False)
     assert sid not in scheduler._save_tracker
@@ -494,6 +499,27 @@ def test_the_occupancy_line_counts_saves_not_requests(store_scheduler):
     assert f1_diag.snapshot(engine)["save_inflight"] == 4
 
 
+def test_the_occupancy_line_reads_the_save_budget_through_wrappers(store_scheduler):
+    """The pinned blocks, held saves and dropped tails of `[KV-OCC]` were read off
+    attributes that neither `multi` nor the LMCache shell passes on."""
+    scheduler = store_scheduler(offload._config("kv_producer"))
+    seq = offload._seq(111, 24)
+    scheduler.update_state_after_alloc(seq)
+    _save_each_batch(scheduler, seq, (8, 16, 24))
+    scheduler.f1_budget_skips, scheduler.f1_stale_dropped = 5, 2
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    multi._connectors = [SimpleNamespace(), scheduler]
+    shell = LMCacheOffloadConnectorScheduler.__new__(LMCacheOffloadConnectorScheduler)
+    shell._impl = scheduler
+    for connector in (scheduler, multi, shell):
+        line = f1_diag.snapshot(SimpleNamespace(kv_connector=connector))
+        assert line["save_pinned"] == 24 // offload.BLOCK
+        assert (line["budget_skips"], line["held_dropped"]) == (5, 2)
+    # Without a save budget there is nothing to report.
+    line = f1_diag.snapshot(SimpleNamespace(kv_connector=None))
+    assert (line["save_pinned"], line["budget_skips"]) == (-1, 0)
+
+
 def test_the_pin_budget_counts_every_save_in_flight(store_scheduler):
     scheduler = store_scheduler(offload._config("kv_producer"))
     seq = offload._seq(104, 24)
@@ -672,6 +698,7 @@ def _replay(scheduler, rng, events, clock, *, early_release=True):
         scheduler._save_operation_safe,
         scheduler._save_operation_owner,
         scheduler._failed_save_retries,
+        scheduler._unsent_retries,
         scheduler._save_progress,
     ):
         assert not table, table

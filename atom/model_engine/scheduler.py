@@ -370,7 +370,9 @@ def _offload_max_pending_saves() -> int:
     knob of its own: a KV save and a state store both hold the bytes they are
     reading out of the same pool while they run, so the queue depth is one
     question about one resource. Two independent numbers would let an operator
-    raise one and unknowingly double what a slow backend can pin.
+    raise one and unknowingly double what a slow backend can pin. The one
+    exception is a connector's own bound for its state stores
+    (`_state_store_pending_cap`).
     """
     global _MAX_PENDING_OFFLOAD
     if _MAX_PENDING_OFFLOAD is not None:

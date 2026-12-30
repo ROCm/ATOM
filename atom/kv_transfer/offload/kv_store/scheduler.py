@@ -262,6 +262,8 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         # is one, this the later ones: sid -> operations in emission order.
         self._overlapping_saves = envs.ATOM_STORE_UNCAPPED_SAVES
         self._save_followers: dict[str, list[SaveOperationId]] = {}
+        # sid -> the request, while a retry set up for it has not gone out.
+        self._unsent_retries: dict[str, Any] = {}
         # Unbounded unless asked for, in the connector config or through
         # OFFLOAD_MAX_PENDING_SAVES. A bound counts saves in flight.
         self._max_pending_saves = (
@@ -331,18 +333,26 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         if time.monotonic() < self._saves_paused_until:
             return False
         cap = self._max_pending_saves
-        return cap is None or len(self._all_saves_in_flight()) < cap
+        return cap is None or self._num_saves_in_flight() < cap
 
     def _may_overlap_save(self, seq: Any, saved: int) -> bool:
         """Only from where the request's saves so far end: one from below (a
         retry, a range a failed load reopened) could overlap one in flight, and
         waits until none is. So does a request whose ID was reused, for the
         earlier request's saves."""
+        if not self._overlapping_saves:
+            return False
         owner, sent_to, *_ = self._save_progress.get(str(seq.id), (None, 0))
-        return self._overlapping_saves and owner is seq and saved >= sent_to
+        return owner is seq and saved >= sent_to
 
     def _saves_in_flight(self, sid: str) -> list:
         return [*super()._saves_in_flight(sid), *self._save_followers.get(sid, ())]
+
+    def _num_saves_in_flight(self) -> int:
+        followers = self._save_followers
+        return super()._num_saves_in_flight() + (
+            sum(map(len, followers.values())) if followers else 0
+        )
 
     def _add_save_in_flight(self, sid: str, operation: SaveOperationId) -> None:
         if sid in self._save_inflight:
@@ -371,6 +381,42 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             self._saves_paused_until = 0.0
         super()._store_finished(operation, succeeded=succeeded)
 
+    def _block_retry(self, sid: str, operation: SaveOperationId) -> None:
+        """Of two failures of one request the one starting lower is held: its
+        retry covers both."""
+        held = self._save_retry_blocked.get(sid)
+        frontier, owner = self._save_previous_frontier, self._save_previous_owner
+        if (
+            held is not None
+            and held != operation
+            and owner.get(held) is owner.get(operation)
+            and frontier.get(held, 0) <= frontier.get(operation, 0)
+        ):
+            self._forget_failed_save(operation)
+            return
+        super()._block_retry(sid, operation)
+
+    def _retry_covers(self, sid: str, seq: Any) -> bool:
+        """A save in flight with the one that set the retry up failed too: the
+        retry goes out from the lower of the two starts."""
+        return self._unsent_retries.get(sid) is seq
+
+    def _note_save_dispatch(self, sid: str, seq: Any, frontier: int) -> None:
+        """A retry goes out with its request's next save: it starts below what was
+        sent, so it waits until none of them is in flight (`_may_overlap_save`),
+        and none goes out before it."""
+        self._unsent_retries.pop(sid, None)
+        super()._note_save_dispatch(sid, seq, frontier)
+
+    def _forget_save_retries(self, sid: str, seq: Any) -> None:
+        if self._unsent_retries.get(sid) is seq:
+            del self._unsent_retries[sid]
+        super()._forget_save_retries(sid, seq)
+
+    def abandon_save(self, req_id: Any) -> None:
+        self._unsent_retries.pop(str(getattr(req_id, "req_id", req_id)), None)
+        super().abandon_save(req_id)
+
     def _retry_or_retire_failed_save(self, operation: SaveOperationId) -> bool:
         """Pace the retry the base sets up; see `_SAVE_RETRY_BASE_S`.
 
@@ -381,6 +427,8 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         """
         if not super()._retry_or_retire_failed_save(operation):
             return False
+        sid = str(operation.req_id)
+        self._unsent_retries[sid] = self._save_tracker[sid][0]
         self._failed_saves_in_a_row += 1
         pause = min(
             _SAVE_RETRY_MAX_S,
