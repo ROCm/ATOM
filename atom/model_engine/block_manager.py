@@ -2408,7 +2408,7 @@ class BlockManager:
             seq.offload_joint.load_hash = -1
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_restore(seq)
-            if getattr(seq, "state_slot", -1) >= 0:
+            if seq.state_slot >= 0:
                 self.paged_state_checkpoints.store.cancel_queued_restore(seq.state_slot)
 
     def _bind_existing_slot(self, seq: Sequence, hit_hash: int) -> bool:

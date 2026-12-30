@@ -28,11 +28,13 @@ class DemoteSuperseded(StateRetention):
     only which images are in the tier, so the order their stores land in does
     not change what is demoted.
 
-    Demoted means evicted first, not removed: the index queues the image to be
-    trimmed after the images demoted before it and ahead of every image not
-    demoted, and the worker codecs, whose cap evicts in the same order, do the
-    same (`take_reorders`). It stays loadable until then, and a request that
-    uses it again moves it back to the warm end.
+    Demoted means evicted first, not removed: the image is trimmed after the
+    images demoted before it and ahead of every image not demoted. A request
+    that uses it again moves it back to the warm end (a rewarm). Both are only
+    queued when decided; the index and the worker codecs, whose cap evicts in
+    the same order, apply them at one point, when they go out with the next
+    metadata (`take_reorders`), so a trim in between takes the same image on
+    both sides. It stays loadable until it is trimmed.
 
     An image resumed from more than once (a shared prefix), and one a load is
     still bringing back, are not demoted. Decided here, not on the worker:
@@ -63,7 +65,7 @@ class DemoteSuperseded(StateRetention):
         # No rewarm: the codec's `put` already moved its copy to the warm
         # end, as `note_stored` just did here, and one applied next step
         # would move it past the stores landed since. A queued demote (also
-        # of an image the index trimmed after demoting it) is dropped too.
+        # one left by an image trimmed before it went out) is dropped too.
         self._demoted.discard(h)
         self._demote_wanted.pop(h, None)
         self._rewarm_wanted.pop(h, None)
@@ -84,18 +86,19 @@ class DemoteSuperseded(StateRetention):
     def load_offered(self, index, h: int) -> None:
         # Its rewarm rides the same metadata as the load and is applied first,
         # so no store queued ahead of the load evicts it.
-        self._undemote(index, h)
+        self._undemote(h)
 
     def touched(self, index, h: int) -> None:
         # The codec applied the touch when it went out, maybe before a demote
-        # decided since; a rewarm, applied after the step's demotes, puts it
-        # where the index just did.
-        self._undemote(index, h)
+        # decided since, and the index applied it on the verdict; the rewarm,
+        # applied on both sides after the step's demotes, keeps `h` off the
+        # demoted queue.
+        self._undemote(h)
 
     def restored(self, index, h: int) -> None:
         super().restored(index, h)
         # Its prefix is in use again: its CPU image is no longer demoted.
-        self._undemote(index, int(h))
+        self._undemote(int(h))
 
     def released(
         self, index, req_id, resumed: int, stored, is_shared, prompt_chain
@@ -126,13 +129,16 @@ class DemoteSuperseded(StateRetention):
         step's loads and stores. Never throttled: a dropped rewarm leaves an
         image in use at the evict end.
 
-        The codecs apply the rewarms only now, after every store put since
-        they were decided, so `index` moves them to its warm end again here,
-        in the same order: stores reported meanwhile, and touches, then sit
-        before them in both."""
+        The one point where `index` applies them too, demotes first and then
+        rewarms, as `KimiK3OffloadConnector._reorder_states` does: the codecs
+        apply them only now, after every store put since they were decided,
+        so until now both trim by the order they had, and stores reported
+        meanwhile, and touches, sit before the rewarms in both."""
         demotes, rewarms = list(self._demote_wanted), list(self._rewarm_wanted)
         self._demote_wanted.clear()
         self._rewarm_wanted.clear()
+        for h in demotes:
+            index.demote(h)
         for h in rewarms:
             index.move_to_warm_end(h)
         self.superseded_rewarmed += len(rewarms)
@@ -168,7 +174,7 @@ class DemoteSuperseded(StateRetention):
         superseded; rewarm each that was demoted and is not."""
         for x in (parent, self._parent.get(parent, -1)):
             if x in self._demoted and not self._superseded(index, x):
-                self._undemote(index, x)
+                self._undemote(x)
 
     def _demote_around(self, index, h: int, *, itself: bool) -> None:
         """`h` entered the tier, or was linked to its parent: demote what that
@@ -186,7 +192,7 @@ class DemoteSuperseded(StateRetention):
                 and self._superseded(index, x)
                 and not index.is_loading(x)
             ):
-                self._queue_demote(index, x)
+                self._queue_demote(x)
 
     def _superseded(self, index, x: int) -> bool:
         """Whether a child of `x` is in the tier and has a child there too."""
@@ -206,26 +212,26 @@ class DemoteSuperseded(StateRetention):
             or self.is_shared(h, self._hbm_shared)
         )
 
-    def _queue_demote(self, index, h: int) -> None:
-        index.demote(h)  # indexed: `_demotable`
+    def _queue_demote(self, h: int) -> None:
+        """Queue `h`'s demote; the index and the codecs apply it when it goes
+        out (`take_reorders`)."""
         self._demoted.add(h)
         self._rewarm_wanted.pop(h, None)
         self._demote_wanted[h] = None
         self.superseded_demoted += 1
 
-    def _undemote(self, index, h: int) -> None:
-        """An image this policy demoted is in use again: back to the warm end
-        of the index, and of the codecs.
+    def _undemote(self, h: int) -> None:
+        """An image this policy demoted is in use again: queue its rewarm, back
+        to the warm end of the index and of the codecs when it goes out
+        (`take_reorders`).
 
         Always by a rewarm, also when the demote has not gone out yet (it is
-        dropped then): the codec never saw the demote, but its LRU must still
-        move `h` to the warm end as the index does here, and an HBM restore
-        is no use the codec sees. Applied after the step's demotes, which
-        only touch the demoted queue, so the codecs end in the index's
-        order."""
+        dropped then): neither side applied the demote, but both must still
+        move `h` to the warm end, and an HBM restore is no use the codec
+        sees. Applied after the step's demotes, on both sides, so they end in
+        the same order."""
         if h not in self._demoted:
             return
         self._demoted.discard(h)
         self._demote_wanted.pop(h, None)
         self._rewarm_wanted[h] = None
-        index.move_to_warm_end(h)

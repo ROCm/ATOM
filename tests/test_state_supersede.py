@@ -58,9 +58,10 @@ def _codec_order(codec):
 
 
 class _Codec:
-    """The real `demote`/`rewarm` on a codec with only its eviction order."""
+    """The real `demote`/`rewarm` on a codec with only its eviction order, and
+    with `cap`, the real `put`, which trims at the put."""
 
-    def __init__(self, keys):
+    def __init__(self, keys, cap=None):
         import threading
 
         from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import (
@@ -71,9 +72,15 @@ class _Codec:
         for k in keys:
             self._eviction.add(k)
         self._cache_lock = threading.Lock()
+        self._store_lock = threading.Lock()
+        self._max_entries = cap
+        self._storage = SimpleNamespace(remove=lambda key: None)
+        self._touch_key = lambda key: None  # not held by LMCache already
+        self._put = lambda h, unit_ids, on_source_released: True
         self.key = lambda h: h
         self.demote = StateByteCodec.demote.__get__(self)
         self.rewarm = StateByteCodec.rewarm.__get__(self)
+        self.put = StateByteCodec.put.__get__(self)
 
     def apply(self, reorders):
         """What `KimiK3OffloadConnector._reorder_states` does."""
@@ -162,21 +169,28 @@ class TestWhatIsDemoted:
         _turns(ix, 1, 2, 3, 4)
         assert _order(ix)[:2] == [1, 2]
         ix.on_restore(1)
-        assert _order(ix) == [2, 3, 4, 1]
+        assert _order(ix) == [1, 2, 3, 4]  # nothing applied before it goes out
         reorders = ix.retention.take_reorders(ix)
         assert reorders == ([2], [1])
+        assert _order(ix) == [2, 3, 4, 1]
         # The codec saw the four stores; it ends in the index's order.
         codec = _Codec([1, 2, 3, 4])
         codec.apply(reorders)
         assert _codec_order(codec) == _order(ix)
 
-    def test_the_cap_takes_the_demoted_image_first(self):
+    @pytest.mark.parametrize("sent", [True, False])
+    def test_the_cap_takes_the_demoted_image_first(self, sent):
+        # Once the demote went out; until then the codec, not yet told, trims
+        # the LRU image, and so does the index.
         ix = _index(cap=4)
         ix.note_stored(9)  # older than all of the session's
         _turns(ix, 11, 22, 33)
-        assert _order(ix) == [11, 9, 22, 33]
+        assert _order(ix) == [9, 11, 22, 33]
+        if sent:
+            assert ix.retention.take_reorders(ix) == ([11], [])
+            assert _order(ix) == [11, 9, 22, 33]
         ix.note_stored(44)
-        assert ix.hashes == {9, 22, 33, 44}
+        assert ix.hashes == ({9, 22, 33, 44} if sent else {11, 22, 33, 44})
 
     def test_a_request_resumed_by_a_tier_load(self):
         ix = _index()
@@ -293,9 +307,11 @@ class TestWhatIsDemoted:
         _turns(ix, 11, 22)
         _release(ix, "r", 22, 33)
         ix.note_stored(33)
-        assert ix.hashes == {9, 22, 33}
-        # The codec has not been told yet: it still needs the demote.
+        # The codec, not yet told, trims the LRU image (9); so does the index.
+        assert ix.hashes == {11, 22, 33}
+        # It still needs the demote.
         assert ix.retention.take_reorders(ix) == ([11], [])
+        assert _order(ix) == [11, 22, 33]
 
     def test_a_purge_keeps_the_links_of_indexed_images(self):
         ix = _index(cap=20)
@@ -455,7 +471,7 @@ class TestFanOut:
                         and self._demotable(index, x)
                         and not index.is_loading(x)
                     ):
-                        self._queue_demote(index, x)
+                        self._queue_demote(x)
 
         rng = random.Random(seed)
         ixs = [_index(cap=40), _index(cap=40)]
@@ -496,7 +512,9 @@ class TestUsedAgain:
         ix = _index(verified_for_s=1.0)
         ix.note_stored(9)
         _turns(ix, 11, 22, 33)
-        assert _order(ix)[0] == 11
+        # Demoted, not yet sent: the index applies it when it goes out.
+        assert ix.retention._demoted == {11}
+        assert _order(ix) == [9, 11, 22, 33]
         return ix
 
     def test_before_the_demote_goes_out_a_rewarm_replaces_it(self):
@@ -564,6 +582,37 @@ class TestUsedAgain:
         ix.note_stored(44)
         codec.apply(ix.retention.take_reorders(ix))
         assert _codec_order(codec) == _order(ix) == [9, 22, 44, 11]
+
+    @pytest.mark.parametrize("sent", [True, False])
+    def test_a_rewarm_decided_before_a_full_tiers_stores_trims_alike(self, sent):
+        # 9, then 11 -> 22 -> 33 fill the tier; 11's demote went out, or not
+        # yet. One step puts 44 and 45, each codec trimming at its put; in the
+        # update, 33's touch comes back gone first, which rewarms 11, and the
+        # stores are reported after it, the index trimming at each.
+        ix = _index(cap=4, verified_for_s=1.0)
+        ix.note_stored(9)
+        _turns(ix, 11, 22, 33)
+        codec = _Codec([9, 11, 22, 33], cap=4)
+        if sent:
+            codec.apply(ix.retention.take_reorders(ix))
+        ix.want_touch(33)
+        assert ix.take_touches() == [33]
+        codec._eviction.discard(33)  # the touch found it gone
+        codec.put(44, ())
+        codec.put(45, ())
+        ix.apply_touch_verdict(33, False)
+        ix.note_stored(44)
+        ix.note_stored(45)
+        codec.apply(ix.retention.take_reorders(ix))
+        # Sent: both trimmed the demoted 11 at 45. Not sent: both trimmed 9,
+        # and the rewarm moves 11 on both.
+        assert _order(ix) == ([9, 22, 44, 45] if sent else [22, 44, 45, 11])
+        assert _codec_order(codec) == _order(ix)
+        for h in (46, 47):  # and they stay equal
+            codec.put(h, ())
+            ix.note_stored(h)
+        codec.apply(ix.retention.take_reorders(ix))
+        assert _codec_order(codec) == _order(ix)
 
     def test_mixed_touch_verdicts_keep_the_rewarm_order(self):
         # 11 and 44 demoted and sent. 11's touch goes out (the codec moves it);
@@ -904,6 +953,8 @@ def test_the_policys_reorders_reach_the_codec_before_the_steps_loads(monkeypatch
     _turns(ix, 11, 15, 16)
     meta = k3.build_connector_meta()
     assert (meta.state_demotes, meta.state_rewarms) == ([11], [12])
+    # Applied to the engine's own index too, as the codecs apply them.
+    assert _order(ix) == [11, 13, 14, 15, 16, 12]
     after = k3.build_connector_meta()
     assert (after.state_demotes, after.state_rewarms) == ([], [])
 
