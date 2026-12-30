@@ -1539,7 +1539,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # picks the same bound: the last count before the sharded head first loses (0:
     # it loses at 1 token, so no decode shards). A losing count is timed again
     # before it ends the ladder (`calibrate_dp_head_bound`). Rank 0 logs the
-    # table, the losses it timed again and how long that took. A set value
+    # table, the timings that led to a repeat and how long that took. A set value
     # overrides the measurement for both modes; 0 keeps every unified
     # decode sharded (the old behaviour), so a measured 0 is pinned with
     # ATOM_DP_LM_HEAD_MODE="default" instead. Negative or unparsable warns and
