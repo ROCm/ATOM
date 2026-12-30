@@ -20,10 +20,13 @@ def digest(value):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def _stream(response):
+def _stream(response, pending):
     """Collect visible text only. Ignore separate reasoning deltas."""
     text, finish, usage = [], None, None
     for line in response:
+        # Heartbeats can keep the socket readable while scoring elsewhere
+        # delays the event loop's timeout callback.
+        pending.check_active()
         if not line.startswith(b"data:"):
             continue
         data = line[5:].strip()
@@ -109,7 +112,11 @@ def post(url, body, timeout, pending):
         with closing(connection.getresponse()) as response:
             if response.status != 200:
                 raise RuntimeError(f"chat HTTP status {response.status}")
-            result = _stream(response) if body.get("stream") else json.load(response)
+            result = (
+                _stream(response, pending)
+                if body.get("stream")
+                else json.load(response)
+            )
             # The event loop may be busy scoring another task when the
             # deadline passes. Check completion here, in the HTTP worker.
             pending.check_active()

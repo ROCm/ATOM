@@ -101,12 +101,18 @@ def test_compare_refuses_different_prompt_ids_of_same_length(tmp_path, api):
         main(["compare", str(a), str(b)])
 
 
-@pytest.mark.parametrize("busy_loop", [False, True])
-def test_heartbeats_cannot_extend_request_deadline(busy_loop):
+@pytest.mark.parametrize("scenario", ["heartbeats", "busy-heartbeats", "busy-late"])
+def test_heartbeats_cannot_extend_request_deadline(scenario):
     released = threading.Event()
     disconnected = threading.Event()
     sent = threading.Event()
     heartbeats = []
+    independent = []
+
+    def occupy_loop():
+        # Simulate another task scoring synchronously. The worker has to
+        # finish without waiting for the asyncio timeout callback.
+        independent.append(released.wait(timeout=4))
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -114,17 +120,18 @@ def test_heartbeats_cannot_extend_request_deadline(busy_loop):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            if busy_loop:
-                # Simulate another task scoring synchronously. Do not process
-                # the asyncio timeout until the worker has finished.
-                self.server.loop.call_soon_threadsafe(released.wait, 5)
+            if scenario != "heartbeats":
+                self.server.loop.call_soon_threadsafe(occupy_loop)
             try:
                 # Bound even a broken client's wait so the test cannot hang.
-                for _ in range(25 if busy_loop else 100):
+                for _ in range(12 if scenario == "busy-late" else 100):
                     self.wfile.write(b": heartbeat\n\n")
                     heartbeats.append(1)
                     time.sleep(0.05)
-                if busy_loop:
+                if scenario == "busy-late":
+                    # Finish after the deadline, within one socket timeout
+                    # of the last heartbeat.
+                    time.sleep(0.6)
                     self.wfile.write(
                         b'data: {"choices":[{"delta":{"content":"late"},"finish_reason":"stop"}],'
                         b'"usage":{"prompt_tokens":2,"completion_tokens":1}}\n\ndata: [DONE]\n'
@@ -155,7 +162,9 @@ def test_heartbeats_cannot_extend_request_deadline(busy_loop):
         try:
             asyncio.run(request(f"http://127.0.0.1:{server.server_port}/v1"))
             assert len(heartbeats) > 1
-            assert (sent if busy_loop else disconnected).wait(timeout=2)
+            assert (sent if scenario == "busy-late" else disconnected).wait(timeout=2)
+            if scenario != "heartbeats":
+                assert independent == [True]
         finally:
             server.shutdown()
             thread.join()
@@ -393,7 +402,7 @@ def test_reject_tool_calls_with_text(tmp_path, finish):
         "usage": {"prompt_tokens": 2, "completion_tokens": 1},
     }
     with pytest.raises(ValueError, match="unexpected tool calls"):
-        _stream([b"data: " + json.dumps(data).encode(), b"data: [DONE]"])
+        _stream([b"data: " + json.dumps(data).encode(), b"data: [DONE]"], Mock())
     media_args(tmp_path, [exact("q")])
     _, _, payload = next(multimodal.cases(tmp_path / "cases.jsonl"))
     chat = AsyncMock(return_value=Reply(message, finish, 2, 1, {}))
@@ -402,6 +411,8 @@ def test_reject_tool_calls_with_text(tmp_path, finish):
 
 
 def test_incomplete_stream_and_usage():
+    pending = Mock()
+
     def event(data):
         return b"data: " + json.dumps(data).encode()
 
@@ -411,11 +422,12 @@ def test_incomplete_stream_and_usage():
         event({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}),
     ]
     assert (
-        _stream([*chunks, b"data: [DONE]"])["choices"][0]["message"]["content"] == "yes"
+        _stream([*chunks, b"data: [DONE]"], pending)["choices"][0]["message"]["content"]
+        == "yes"
     )
     for bad in (chunks, [*chunks[:2], b"data: [DONE]"], [chunks[-1], b"data: [DONE]"]):
         with pytest.raises(ValueError):
-            _stream(bad)
+            _stream(bad, pending)
     progress = event(
         {
             "choices": [{"delta": {"content": "Answer: "}}],
@@ -423,9 +435,12 @@ def test_incomplete_stream_and_usage():
         }
     )
     with pytest.raises(ValueError, match="incomplete stream"):
-        _stream([progress, chunks[1], b"data: [DONE]"])
+        _stream([progress, chunks[1], b"data: [DONE]"], pending)
     assert (
-        _stream([progress, *chunks, b"data: [DONE]"])["usage"]["completion_tokens"] == 2
+        _stream([progress, *chunks, b"data: [DONE]"], pending)["usage"][
+            "completion_tokens"
+        ]
+        == 2
     )
 
 
