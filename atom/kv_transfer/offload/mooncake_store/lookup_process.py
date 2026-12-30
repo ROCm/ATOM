@@ -14,6 +14,7 @@ as without the switch.
 
 from __future__ import annotations
 
+import importlib
 import logging
 import signal
 from collections.abc import Callable
@@ -105,7 +106,7 @@ class ProcessStoreLookup(_StoreLookup):
                     return None
                 self._conn.recv()
                 self._is_up = True
-            self._conn.send((kind, args))
+            self._conn.send((kind, args, _tainted(self)))
             answer, tainted = self._conn.recv()
         except (EOFError, OSError) as exc:
             if self._closed:
@@ -118,9 +119,7 @@ class ProcessStoreLookup(_StoreLookup):
                 exc,
             )
             return None
-        # Tainted for this scheduler's life, whichever process asks next.
-        for index in tainted:
-            self._pools[index].tainted = True
+        _taint(self, tainted)
         return answer
 
     def close(self) -> None:
@@ -128,6 +127,16 @@ class ProcessStoreLookup(_StoreLookup):
         # Killed, not asked: it may be inside a master RPC that hangs.
         self.proc.kill()
         super().close()
+
+
+def _tainted(lookups: _StoreLookup) -> list[int]:
+    return [i for i, pool in enumerate(lookups._pools) if pool.tainted]
+
+
+def _taint(lookups: _StoreLookup, pools: list[int]) -> None:
+    """A Store one process saw tainted is so for the scheduler's life in both."""
+    for index in pools:
+        lookups._pools[index].tainted = True
 
 
 def _prompt(seq: Any, chunk_tokens: int, has_probe: bool) -> SimpleNamespace:
@@ -166,16 +175,18 @@ def serve(conn: Any, backend: Callable[..., _StoreLookup], cfg: Any, kwargs: dic
     # Ctrl-C reaches the whole group; the engine ends this process.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     lookups = backend(cfg, **kwargs)
+    # What an image probe needs, before the first one comes in a call.
+    importlib.import_module("atom.kv_transfer.offload.mooncake_store.state_tier")
     conn.send("up")
     while True:
         try:
-            kind, args = conn.recv()
+            kind, args, tainted = conn.recv()
         except EOFError:
             return
+        _taint(lookups, tainted)
         try:
             answer = _CALLS[kind](lookups, *args)
         except Exception:
             logger.exception("Mooncake Store: a %s failed in its process", kind)
             answer = None  # the engine asks itself
-        tainted = [i for i, pool in enumerate(lookups._pools) if pool.tainted]
-        conn.send((answer, tainted))
+        conn.send((answer, _tainted(lookups)))

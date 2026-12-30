@@ -123,6 +123,10 @@ def test_the_helper_answers_as_the_in_process_lookup(lookups):
     assert remote.lookup(a, "1") == local.lookup(b, "1") == 3 * CHUNK
     assert a._kv_store_chunk_hashes == b._kv_store_chunk_hashes
     assert remote.take_found_images("1") == local.take_found_images("1") == images[:1]
+    # Asked again, with the hashes known: the probe needs the tokens still.
+    assert remote.lookup(a, "1") == 3 * CHUNK
+    assert remote.take_found_images("1") == images[:1]
+    assert remote._pools[0].client is None
     # The next lookup has the hashes, and no probe asks for the tokens.
     remote.image_probe = None
     a.token_ids = None
@@ -173,6 +177,26 @@ def test_a_tainted_store_stays_tainted_when_the_helper_is_lost(lookups):
     remote.proc.join(10)
     remote._connect = lambda pool: pytest.fail("a tainted Store is asked again")
     assert remote.lookup(_seq(), "2") == 0
+
+
+def test_a_store_this_process_saw_tainted_is_tainted_in_the_helper(
+    monkeypatch, lookups
+):
+    """The marker found while the helper starts, and gone before it asks."""
+    remote, _ = lookups(_held())
+    with monkeypatch.context() as starting:
+        starting.setattr(remote._conn.__class__, "poll", lambda *_: False)
+        starting.setattr(
+            remote,
+            "_connect",
+            lambda pool: _Backend._connect(
+                SimpleNamespace(held={*_held(), STORE_TAINT_KEY}), pool
+            ),
+        )
+        assert remote.lookup(_seq(), "1") == 0
+    remote._pools[0].client = None
+    assert remote.lookup(_seq(), "2") == 0
+    assert remote._pools[0].client is None  # the helper said so
 
 
 def test_a_lookup_that_raises_in_the_helper_is_asked_again_here(lookups):
