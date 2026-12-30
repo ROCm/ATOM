@@ -2108,8 +2108,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "OFFLOAD_MIN_SAVE_TOKENS": lambda: max(
         0, _int_env_or_default("OFFLOAD_MIN_SAVE_TOKENS", 8192)
     ),
-    # Scheduler steps a memoised tier-lookup answer is replayed, and steps a
-    # failed lookup suppresses the next attempt.
+    # Scheduler steps a memoised tier-lookup answer is replayed (with
+    # ATOM_STORE_LAZY_SAVE it lasts as long as its lease), and steps a failed
+    # lookup suppresses the next attempt.
     "OFFLOAD_LOOKUP_MEMO_STEPS": lambda: _nonnegative_int_env(
         "OFFLOAD_LOOKUP_MEMO_STEPS", 32
     ),
