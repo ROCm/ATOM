@@ -47,7 +47,6 @@ from atom.model_ops.deepseek_v41.paged_scoring import (
     score_topk_paged,
     score_topk_quantized,
 )
-from atom.model_ops.engram.ordering import wait_side_gather
 from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
 from atom.model_ops.indexer.layout import _MAX_FUSED_PROJECT_ROWS, NATURAL
 from atom.model_ops.indexer.query import project_query_fp4
@@ -489,7 +488,7 @@ class Attention(nn.Module):
                 rows, self.groups, self.o_rank, dtype=output.dtype, device=output.device
             )
             torch.bmm(x.transpose(0, 1), w.transpose(1, 2), out=y.transpose(0, 1))
-            return self._combine(y.view(*output.shape[:-2], -1))
+            return self.wo_b(y.view(*output.shape[:-2], -1))
         x_fp8, x_scale = inverse_rope_group_quant(
             output.reshape(rows, self.heads, self.head_dim),
             positions.flatten(),
@@ -511,7 +510,7 @@ class Attention(nn.Module):
             y8, y_scale = batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
                 x_fp8, wo_a_w, x_scale, wo_a_ws
             )
-            return self._combine(
+            return self.wo_b(
                 y8.view(*leading_shape, -1),
                 x_scale=y_scale.view(*leading_shape, -1),
             )
@@ -522,14 +521,7 @@ class Attention(nn.Module):
             wo_a_ws,
             dtype=dtype,
         )
-        return self._combine(y.view(*leading_shape, -1))
-
-    def _combine(self, y, **scales):
-        """`wo_b`, whose TP reduce is in layer 0 the forward's first: it waits
-        for the all-gather Engram left on its side stream."""
-        if self.spec.layer_id == 0:
-            wait_side_gather()
-        return self.wo_b(y, **scales)
+        return self.wo_b(y.view(*leading_shape, -1))
 
     def _use_fused_attention(self, activation, cache, rope):
         """Whether this forward attends through `fused_sparse_attn_v41_paged_2src`:

@@ -840,7 +840,8 @@ def apply_v41_eager_break(graphs_enabled: bool) -> bool:
 # piecewise graph segments." A break ends the current segment, runs the call
 # eagerly on the capture stream and starts a fresh one, so the wait is issued
 # where no segment owns it and the lookup keeps running across the ones that
-# follow (under TP it does not: `_prefetch` waits for its all-gather).
+# follow. Under the private TP collective it does not: the all-gather is
+# ordered at the fork, as core's `start` orders it (see `_prefetch`).
 #
 # An earlier version stood the fork down instead, issuing the gather on the
 # compute stream. That was correct and cost the overlap between a largely-UVA
@@ -875,8 +876,9 @@ class VllmEngramStaging(EngramStaging):
     The fork is kept, not stood down. The overlap between a largely-UVA gather
     and the layers consuming it is the whole point of the side stream, and
     upstream's own V4.1 keeps it for the same reason; standing it down also
-    works and costs exactly that. TP is the exception: its all-gather has to
-    finish before the embedding's TP reduce, so `_prefetch` waits at the fork.
+    works and costs exactly that. The private TP collective is the exception,
+    decided once at the fork as core's `start` decides it: the compute stream
+    waits there for the all-gather, before any TP collective of the forward.
     """
 
     # `_prefetch` is broken out as well as the waits. An earlier version broke
@@ -932,9 +934,11 @@ def _prefetch(self, width):
         # decode included, and the cap is measured only for core's prefill fork.
         self._lookup(width)
     if self.collective is not None:
-        # The all-gather before every TP reduce of the forward, the embedding's
-        # first: unordered, the two deadlock the group. Here, inside the break,
-        # because a captured segment can neither wait on it nor run a hook.
+        # The one ordering point under the private TP collective, as core's
+        # `start` (which runs it inline): its all-gather ends before any TP
+        # collective of the forward, the embedding's first. On another order
+        # across ranks the two deadlock the group. At the fork, inside this
+        # break, because a captured segment cannot wait on the side stream.
         compute.wait_event(self.done[host.layer_ids[-1]])
 
 

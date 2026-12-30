@@ -298,8 +298,6 @@ def exercise_replay(group=None, verify=False):
 
     from aiter.dist.parallel_state import graph_capture
 
-    from atom.model_ops.engram.ordering import wait_side_gather
-
     mapping = build(tiny_config())
     staging, _ = make_staging(mapping, group)
     tables = staging.uva.hash_tables
@@ -318,15 +316,16 @@ def exercise_replay(group=None, verify=False):
 
     def forward(rows):
         rows.stage()
+        # the private TP gather never forks (`EngramStaging.start`)
+        assert group is None or staging._inline
         # Stand in for layer 0, including a main-stream collective for TP.
         # Unequal work across ranks makes overlap with the independent
         # side-stream communicator sensitive to accidental shared state.
         for _ in range(rank + 1):
             torch.mm(x, x, out=y)
         if group is not None:
-            # as layer 0 does: on another order across ranks the reduce and
-            # the side stream's all-gather deadlock
-            wait_side_gather()
+            # `start` ran the private all-gather inline, ahead of this reduce
+            # on every rank: on another order across ranks the two deadlock
             reduced.copy_(group.all_reduce(y))
         for layer in mapping.config.layer_ids:
             output[layer][: rows.width].copy_(rows.get(layer)[0])
@@ -474,7 +473,8 @@ if __name__ == "__main__":
         if rank == 0:
             print(
                 "PASS: private TP gather + main all-reduce, 2 graph buckets, "
-                "120 changing replays with rank skew, forked and inline"
+                "120 changing replays with rank skew, the private gather "
+                "inline on every path"
             )
     finally:
         destroy_model_parallel()

@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Graph-replayable Engram lookup and TP reassembly beside early layers.
+"""Graph-replayable Engram lookup and TP reassembly.
 
-A private collective instance isolates side-stream synchronization/scratch
-from model collectives. Storage and IPC registration precede graph capture.
+A prefill's lookup forks beside the early layers unless the private TP
+collective serves: its all-gather then runs inline on the compute stream
+(`EngramStaging.start`), so every rank orders it the same way against the
+forward's TP collectives. The private instance keeps its synchronization and
+scratch apart from the model's. Storage and IPC registration precede graph capture.
 Every forward (including warmup) records the same kernels, fork and joins on
 fixed addresses (`EngramStep`): a replay reads its own step.
 """
@@ -16,7 +19,6 @@ from dataclasses import dataclass
 
 import torch
 
-from atom.model_ops.engram import ordering
 from atom.model_ops.engram.device.hashing import (
     EngramBatch,
     engram_cursor_rows,
@@ -170,7 +172,8 @@ class EngramStaging:
             device=host.device,
         )
         logger.info(
-            "engram: hash/UVA/TP gather on one side stream with private IPC state"
+            "engram: TP gather on a private IPC collective, inline on the "
+            "compute stream"
         )
 
     def _rows(self, width):
@@ -312,15 +315,23 @@ class EngramStaging:
             self._advance_cursor(width)
             return
         context = get_forward_context().context
-        if graph_records_single_stream() or (
-            context is not None and not context.is_prefill
+        if (
+            self.collective is not None
+            or graph_records_single_stream()
+            or (context is not None and not context.is_prefill)
         ):
-            # A graph window kept on one stream (ATOM_GRAPH_SIDE_STREAMS), or a
-            # decode step: the snapshot looks the rows up itself, before the
-            # cursor advance, and `join` has no fork to close.
-            # On a decode step the fork and join cost the graph its other side
-            # streams' overlap (the MoE's shared expert): 1 ms a 16-request TP4
-            # step, for a lookup of a fraction of that.
+            # Inline: the snapshot looks the rows up itself, before the cursor
+            # advance, and `join` has no fork to close. Taken
+            # - under the private TP collective, every step: its all-gather is
+            #   then on the compute stream, ahead of every TP collective of the
+            #   forward on every rank. On a side stream nothing orders the two
+            #   across ranks, and ranks that start different ones first wait
+            #   for each other forever (a collective's kernel holds its GPU
+            #   until every rank has joined it);
+            # - in a graph window kept on one stream (ATOM_GRAPH_SIDE_STREAMS);
+            # - on a decode step, where the fork and join cost the graph its
+            #   other side streams' overlap (the MoE's shared expert): 1 ms a
+            #   16-request TP4 step, for a lookup of a fraction of that.
             self._inline = True
             rows = self._rows(width)
             self._snapshot(width, rows)
@@ -337,22 +348,6 @@ class EngramStaging:
         with torch.cuda.stream(self.stream):
             # a prefill's lookup overlapping the early layers: capped
             self._lookup(width, max_programs=self.side_programs)
-        self._order_gather(compute)
-
-    def _order_gather(self, compute):
-        """Put the side stream's all-gather before the forward's TP reduces on
-        every rank: unordered, the two deadlock the group. The model waits
-        ahead of its first one (`ordering.wait_side_gather`)."""
-        if self.collective is None:
-            return
-        from atom.utils.forward_context import get_forward_context
-
-        done = self.done[self.host.layer_ids[-1]]
-        if get_forward_context().tr_graph is not None:
-            # a token graph replays its reduces without Python: order them all
-            compute.wait_event(done)
-        else:
-            ordering.order_reduces_after(done)
 
     def consume(self, layer, width):
         host = self.host
@@ -366,8 +361,6 @@ class EngramStaging:
     def join(self):
         if self._served or self._inline:
             return
-        # joined before any TP reduce: the join itself orders them
-        ordering.order_reduces_after(None)
         # Close the fork even if a partial forward did not consume every layer.
         torch.cuda.current_stream(self.host.device).wait_stream(self.stream)
 
@@ -393,8 +386,6 @@ class EngramStagedRows(dict):
         # Only TBO must serialize shared-communicator gathers before workers
         # start. Ordinary TP consumes each layer just before it is needed.
         if tbo:
-            # the workers' reduces too, whichever thread runs one first
-            ordering.wait_side_gather()
             for layer in self.staging.fallback_done:
                 self.get(layer)
 
