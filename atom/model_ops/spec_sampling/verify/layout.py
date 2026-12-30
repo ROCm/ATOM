@@ -99,8 +99,8 @@ def q_ragged(num_q_candidates: int) -> bool:
 class PendingRecord(enum.IntEnum):
     """A pending slot's record, a word each of its head
     (`pending_record_words`): what the renorm's slot CTA holds of the slot
-    when it queues it, none of it waiting on the floor, written there
-    (`renorm._queue_pending_slot`) and read by the slot's finish
+    when it finds it pending, none of it waiting on the floor, written there
+    (`pending_floor_queue.store_pending_slot`) and read by the slot's finish
     (`renorm.finish_pending_slot`) beside its floor counts and its stored
     q's ids and probabilities; a fine count reads its Z. Past the head, each
     thread's share of the stored q's logits (`q_entries_per_thread_for`)."""

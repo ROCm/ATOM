@@ -107,6 +107,34 @@ def test_a_region_no_rank_writes_takes_no_bytes(pl):
         assert (layout.bytes("ixrdy") > 0) == split, pk
 
 
+def test_only_a_race_head_layout_holds_the_race_records(pl):
+    # the race regions take bytes only where the plan holds race builds (and
+    # not under DP attention); every other region lies where it lies without
+    # them, and MTOP / MRANK keep their two pairs a slot either way
+    race_regions = {"mtopr", "mrankr"}
+    for tp, ep, moe_tp in DEPLOYMENTS:
+        for rows in ROWS:
+            plain = pl.PeerKey.of(rows, tp, ep, moe_tp)
+            race = pl.PeerKey.of(rows, tp, ep, moe_tp, has_race_head=True)
+            lp, lr = pl.peer_layout(plain), pl.peer_layout(race)
+            for name in race_regions:
+                assert lp.bytes(name) == 0, (plain, name)
+                assert (lr.bytes(name) > 0) == (not race.dp_attention), (race, name)
+            for name, (off, nbytes) in lp.items():
+                if name not in race_regions and nbytes:
+                    assert lr[name] == (off, nbytes), (race, name)
+            # the race records are the top-k's, written by the same ranks
+            writers = {name: w for _, name, _, w in pl._regions(race)}
+            assert writers["mtopr"] == writers["mtop"], race
+            assert writers["mrankr"] == writers["mrank"], race
+    # TP8, 6 rows: MTOP / MRANK at 2 pairs (8 B each) a slot, the race rest 4
+    pk = pl.PeerKey.of(6, 8, 1, 1, has_race_head=True)
+    layout = pl.peer_layout(pk)
+    assert layout.bytes("mrank") == 8 * 6 * 2 * 8
+    assert layout.bytes("mrankr") == 8 * 6 * pl.RACE_REST_PAIRS_PER_RECORD * 8
+    assert layout.bytes("mtopr") == 2 * layout.bytes("mtop")
+
+
 def test_every_region_starts_a_cache_line_of_its_own(pl):
     # at every width, odd ones included: no line holds two regions' pairs
     line = sys.modules["atom.mono.plan.layout"].CACHE_LINE

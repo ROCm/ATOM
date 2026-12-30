@@ -10,7 +10,7 @@ checks the race verify's words at their key and counter."""
 from atom.model_ops.spec_sampling.verify import (
     chain_speculative_sampling_from_renorm as chain,
 )
-from atom.model_ops.spec_sampling.verify import race_verify
+from atom.model_ops.spec_sampling.verify import race_plan
 
 
 def test_every_philox_consumer_of_a_step_has_its_own_key():
@@ -18,7 +18,7 @@ def test_every_philox_consumer_of_a_step_has_its_own_key():
         0,
         chain.ACCEPT_TEST_PURPOSE,
         chain.RESIDUAL_SAMPLE_PURPOSE,
-        race_verify.ACCEPT_PURPOSE,
-        race_verify.RESIDUAL_PURPOSE,
+        race_plan.ACCEPT_PURPOSE,
+        race_plan.RESIDUAL_PURPOSE,
     ]
     assert len(set(purposes)) == len(purposes), purposes

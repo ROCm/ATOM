@@ -371,13 +371,17 @@ class StateOffloadIndex:
         if self.retention is not None:
             self.retention.restored(self, int(h))
 
-    def on_release(self, req_id, resumed: int, stored, is_shared) -> None:
+    def on_release(self, req_id, resumed: int, stored, is_shared, prompt_chain) -> None:
         """`req_id`'s blocks are released: `resumed` is the HBM image it
-        resumed from (-1 for none), `stored` the images it left in HBM, and
-        `is_shared(h)` whether HBM saw `h` restored by more than one request.
+        resumed from (-1 for none), `stored` the images it queued for storing
+        (some may never have landed, or HBM may have evicted them),
+        `is_shared(h)` whether HBM saw `h` restored by more than one request,
+        and `prompt_chain()` its prompt's prefix hashes, hashed only if asked.
         Passed on to the tier's retention policy, if it has one."""
         if self.retention is not None:
-            self.retention.released(self, req_id, resumed, stored, is_shared)
+            self.retention.released(
+                self, req_id, resumed, stored, is_shared, prompt_chain
+            )
 
     def stats(self) -> dict[str, int]:
         """Counters for the periodic `state checkpoints:` line.
@@ -437,7 +441,8 @@ def tier_verified_for_s(pool_gib: float) -> float:
 STATE_TIER_LAYOUTS = {
     "lmcache_offload": frozenset({"kimi_k3", "qwen"}),
     # `m3`'s state is a draft window kept as state (`spec_decode.draft_window`).
-    "mooncake_store": frozenset({"kimi_k3", "m3"}),
+    # `muse`'s is the DFlash2 draft's ring, likewise.
+    "mooncake_store": frozenset({"kimi_k3", "m3", "muse"}),
 }
 
 #: The connector backends whose worker half can build a `StateOffloadTier`.

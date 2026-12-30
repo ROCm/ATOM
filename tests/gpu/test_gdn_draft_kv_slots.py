@@ -3,14 +3,15 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Where an MTP draft mid-step writes its KV on a GDN hybrid (Qwen3.5 / Next).
 
-`EagleProposer._propose` takes the draft's write slots from what
-`prepare_mtp_decode` returns, and falls back to `kv_indices[kv_indptr[1:] - 1]`
-when it returns none. That fallback is a token slot only at page size 1 (MLA).
-The GDN builder used to return none, so at `block_size` 16 the draft wrote its
-K/V at token slot = PAGE id, i.e. into block `id // 16` -- another request's KV
-or the units of a PAGE state checkpoint. A Qwen3.5 checkpoint image overwritten
-that way restores as garbage, and the resumed request answers in one token
-(multi-turn GSM8K, ATOM_GDN_STATE_MIDSTEP=1).
+`EagleProposer._propose` writes the draft's KV at the slots
+`prepare_mtp_decode` returns: every builder with a flat KV returns its own,
+-1 on a pad row. The GDN builder used to return none, and the proposer then
+fell back to `kv_indices[kv_indptr[1:] - 1]`, a token slot only at page size 1
+(MLA). At `block_size` 16 that is a PAGE id, so the draft wrote its K/V into
+block `id // 16` -- another request's KV or the units of a PAGE state
+checkpoint. A Qwen3.5 checkpoint image overwritten that way restores as
+garbage, and the resumed request answers in one token (multi-turn GSM8K,
+ATOM_GDN_STATE_MIDSTEP=1).
 """
 
 from types import SimpleNamespace
@@ -132,3 +133,36 @@ def test_the_kernel_matches_the_reference():
     got = torch.full((len(TABLES),), 7, dtype=torch.int64, device="cuda")
     gdn_attn.draft_kv_write_slots(ctx.cuda(), tables.cuda(), BLOCK, got, 3)
     assert got.cpu().tolist() == ref.tolist() == expected()
+
+
+def test_a_dummy_mid_step_writes_no_kv():
+    """The MHA builder's dummy run (`skip_update`, the kernel GDN's slots go
+    through): no length or position is touched, and every one of the step's
+    rows gets -1, which is what the drafter installs; the buffer past them
+    stays as it is."""
+    tables = torch.tensor(TABLES, dtype=torch.int32, device="cuda")
+    ctx = torch.tensor(CTX, dtype=torch.int32, device="cuda")
+    positions = torch.arange(len(TABLES), dtype=torch.int64, device="cuda")
+    slots = torch.full((len(TABLES) + 2,), 7, dtype=torch.int64, device="cuda")
+    rows = len(TABLES)
+    gdn_attn._mtp_prepare_decode_metadata_kernel[(1,)](
+        ctx,
+        tables,
+        slots,
+        positions,
+        positions,
+        slots,
+        rows,
+        3,
+        True,  # skip_update: a dummy run
+        True,  # update_context_lens
+        True,  # update_positions
+        False,  # select_positions
+        BLOCK,
+        tables.stride(0),
+        1,
+        BLOCK=128,
+    )
+    assert slots.cpu().tolist() == [-1] * rows + [7, 7]
+    assert ctx.cpu().tolist() == CTX
+    assert positions.cpu().tolist() == list(range(rows))

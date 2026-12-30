@@ -25,13 +25,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from models.deepseek_v41 import ci_deploy
 
 FIXTURE = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
 WIDTHS = (6, 12, 24, 30, 48)
-DEPLOYS = {
-    "tp8": {"tp": 8},
-    "dep8": {"tp": 1, "dp": 8, "ep_on": True, "mega": True},
-}
+# the served deployments whose selecting layers it checks
+DEPLOYS = {name: ci_deploy.DEPLOYS[name] for name in ("tp8", "dep8")}
 
 
 @pytest.fixture(scope="module")
@@ -42,35 +41,17 @@ def mods():
             kl=load("atom.models.deepseek_v41.mono.kernels.layer"),
             ip=load("atom.mono.dsa_indexer.plan"),
             runner=load("atom.models.deepseek_v41.mono.runner"),
+            dr=load("atom.models.deepseek_v41.mono.draft_runner"),
             fp4_mfma=load("atom.model_ops.deepseek_v41.index_plane").FP4_MFMA,
             config=load("atom.config").get_hf_config(str(FIXTURE)),
         )
-
-
-MAX_MODEL_LEN = 1 << 20
-
-
-def _deploy(m, deploy: dict):
-    """The CI deployment over the fixture."""
-    return m.bp.Deploy(
-        kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
-        max_model_len=MAX_MODEL_LEN,
-        aux_ids=tuple(m.config.dspark_target_layer_ids),
-        num_speculative_tokens=m.config.dspark_block_size, **deploy,
-    )  # fmt: skip
-
-
-def _plan(m, deploy: dict, draft: bool):
-    """The deployment's target (or DSpark draft) plan."""
-    of = m.bp.of_draft_config if draft else m.bp.of_target_config
-    return of(m.config, _deploy(m, deploy)).with_scratch_placed()
 
 
 def _geometry(m, deploy: dict):
     """The pool the engine lays out for the deployment
     (``build_v41_pool_geometry``, the pool's one authority), not the plan's
     view of it."""
-    d = _deploy(m, deploy)
+    d = ci_deploy.deploy(m, deploy)
     return m.bp.build_v41_pool_geometry(
         m.config, d.block_size, kv_dtype="fp8",
         speculative_tokens=d.num_speculative_tokens, index_fp4=True,
@@ -97,7 +78,7 @@ def _selection_args(m, geometry, shape):
         candidate_table=[_tensor(4, m.ip.TOPK_BLOCKS)],
     )  # fmt: skip
     cache = SimpleNamespace(geometry=geometry, index_units=defaultdict(lambda: units))
-    cols = -(-MAX_MODEL_LEN // geometry.block_size)
+    cols = -(-ci_deploy.MAX_MODEL_LEN // geometry.block_size)
     step = SimpleNamespace(block_tables=_tensor(4, cols), batch_ids=_tensor(4))
     kind = shape.index_kind
     spec = SimpleNamespace(
@@ -115,7 +96,7 @@ def _cases(m):
     for name, deploy in DEPLOYS.items():
         geometry = _geometry(m, deploy)
         for draft in (False, True):
-            plan = _plan(m, deploy, draft)
+            plan = ci_deploy.plan(m, deploy, draft)
             for s in WIDTHS:
                 if s > plan.max_rows or (plan.block_rows and s % plan.block_rows):
                     continue
@@ -161,14 +142,33 @@ def test_the_target_and_the_draft_fix_the_engines_pool(mods, monkeypatch, name):
     monkeypatch.setattr(mods.runner, "deploy_ranks", lambda: (tp, dp))
     spec = mods.config.dspark_block_size
     engine = SimpleNamespace(
-        index_cache_dtype="fp4", index_cache_layout=mods.fp4_mfma,
-        enable_expert_parallel=ranks.get("ep_on", False), kv_cache_dtype="fp8",
-        max_model_len=1 << 20, kv_cache_block_size=128,
+        index_cache_dtype="fp4",
+        index_cache_layout=mods.fp4_mfma,
+        enable_expert_parallel=ranks.get("ep_on", False),
+        kv_cache_dtype="fp8",
+        max_model_len=1 << 20,
+        kv_cache_block_size=128,
         speculative_config=SimpleNamespace(num_speculative_tokens=spec),
-    )  # fmt: skip
+        dspark=SimpleNamespace(confidence_schedule=False),
+    )
     deploy = mods.runner.engine_deploy(engine, ranks.get("mega", False))
     pool = mods.bp.deploy_pool(mods.config, deploy)
     for of in (mods.bp.of_target_config, mods.bp.of_draft_config):
         plan = of(mods.config, deploy)
         assert (plan.page_tokens, plan.ring_slots, plan.compress_ring) == pool
     assert pool[1] > pool[0] and deploy.num_speculative_tokens == spec
+
+
+def test_the_draft_runners_head_args_are_the_heads_abi(mods):
+    """`DraftMonoRunner._bind_head`'s arguments: every ABI one the runner owns
+    (not the anchor or the peer buffer's, set at the call); the race build's
+    own (`dh.RACE_ARGS`) are bound per sampling (`_race_head_args`)."""
+    dh, ns, t = mods.dr.dh, SimpleNamespace, torch.zeros
+    w = lambda *shape: ns(weight=t(*shape))
+    markov = ns(markov_w1=w(64, 8), markov_w2=w(64, 8))
+    layer = ns(norm=w(32), markov_head=markov, confidence_head=ns(proj=w(1, 40)))
+    me = ns(heads={2: None}, scratch=t(1), plan=ns(max_rows=12), gates_ffn=(t(1),) * 3)
+    me.res_ffn = me.ffn_out = t(1)
+    mods.dr.DraftMonoRunner._bind_head(me, ns(head=w(64, 32), mtp=[layer]))
+    assert set(me.head_args) == set(dh.ABI.names) - {"anchor", "sym", "peers", "rank"}
+    assert not set(me.head_args) & set(dh.RACE_ARGS)
