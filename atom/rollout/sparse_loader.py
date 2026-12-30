@@ -196,8 +196,12 @@ class BucketWrite:
                 # are on that device and written in this one kernel.
                 runner._await_readers_of(params[0])
                 scatter_many(self.table, self.positions, self.values, self.additive)
-        for param in params:
-            runner._sync.credit(param)
+        for param, part in zip(params, self.parts):
+            if part.part is None:
+                runner._sync.credit(param)
+            else:
+                whole = runner._packed_shards_of(part.name, mapping)
+                runner._sync.credit_part(param, part.part, whole)
 
 
 def _build_table(entries, parts, wire, mapping):
@@ -209,15 +213,19 @@ def _build_table(entries, parts, wire, mapping):
     for entry, part in zip(entries, parts):
         if (
             not isinstance(part, Shard)
-            or part.part is not None
+            or part.start != 0
+            or part.offset < 0
+            or part.offset + part.width > mapping[part.name][2].numel()
             or part.width != part.stride
             or part.width * 2 != entry["nbytes"]
             or entry["offset"] != offset
             or mapping[part.name][2].device != wire.device
         ):
             return None
-        spans.append((part.address, part.address + entry["nbytes"]))
-        table.append((offset // 2, part.address))
+        # TP1 packed QKV and gate/up have a shared base and disjoint slices.
+        address = part.address + 2 * part.offset
+        spans.append((address, address + entry["nbytes"]))
+        table.append((offset // 2, address))
         offset += entry["nbytes"]
     spans.sort()
     if offset != wire.numel() or any(

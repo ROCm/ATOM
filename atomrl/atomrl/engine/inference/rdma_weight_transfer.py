@@ -137,6 +137,7 @@ def send_weight_stream(
     version: int,
     publication=None,
     codec="full",
+    prepared=False,
 ) -> dict[str, float]:
     """Pack HF-named tensors into bounded GPU buckets and RCCL-broadcast them.
 
@@ -161,17 +162,21 @@ def send_weight_stream(
 
     # Queue the previous bucket on a dedicated stream while the producer
     # packs the next one. Bound live wire buffers to two submissions.
-    comm = _send_stream(group, device) if publication is not None else None
+    comm = _send_stream(group, device) if publication is not None or prepared else None
     inflight = []
 
-    def flush() -> None:
+    def flush(ready=None) -> None:
         nonlocal bucket, bucket_bytes, total_bytes, total_weights, total_buckets, pack_s
-        if not bucket:
+        if not bucket and ready is None:
             return
         t0 = time.perf_counter()
-        if publication is not None:
-            if len(inflight) == 2:
-                inflight.pop(0).synchronize()
+        if comm is not None and len(inflight) == 2:
+            inflight.pop(0).synchronize()
+        if ready is not None:
+            payload = ready.payload
+            raw = json.dumps(ready.frame, separators=(",", ":")).encode()
+            metadata = torch.tensor(list(raw), dtype=torch.uint8, device=device)
+        elif publication is not None:
             metadata, payload = _encode_bucket(bucket, publication, codec)
         else:
             metadata, payload = _encode_bucket(bucket)
@@ -199,7 +204,7 @@ def send_weight_stream(
             inflight.append(end)
         bcast_events.append((begin, end))
         total_bytes += payload.numel()
-        total_weights += len(bucket)
+        total_weights += len(ready.frame["entries"]) if ready is not None else len(bucket)
         total_buckets += 1
         bucket = []
         bucket_bytes = 0
@@ -208,11 +213,15 @@ def send_weight_stream(
     while True:
         t0 = time.perf_counter()
         try:
-            name, tensor = next(it)
+            item = next(it)
         except StopIteration:
             break
         finally:
             gather_s += time.perf_counter() - t0
+        if prepared:
+            flush(item)
+            continue
+        name, tensor = item
         nbytes = _tensor_nbytes(tensor)
         if bucket and bucket_bytes + nbytes > bucket_size_bytes:
             flush()

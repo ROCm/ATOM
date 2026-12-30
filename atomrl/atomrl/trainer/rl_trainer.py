@@ -2558,6 +2558,8 @@ class RLTrainer:
                 acknowledged_version=acknowledged,
                 direct_sparse=getattr(cfg.rdma, "direct_sparse", False),
             )
+            if getattr(cfg.rdma, "local_diff", False):
+                options["local_diff"] = True
         self._rdma_ack = None
         version = max(int(self.global_step) + 1, (acknowledged or 0) + 1)
         started = time.perf_counter()
@@ -3091,6 +3093,9 @@ class RLTrainer:
         self._ray_vllm_engine = None
         cfg = self.config.weight_sync
         check_initial = getattr(cfg, "check_initial_update", False)
+        if getattr(getattr(cfg, "rdma", None), "local_diff", False):
+            if cfg.rdma.codec != "index32" or self.config.policy.training_backend != "megatron_native":
+                raise ValueError("local_diff requires megatron_native and index32")
         if getattr(getattr(cfg, "rdma", None), "direct_sparse", False):
             if cfg.rdma.codec == "full" or vcfg.enable_sleep_mode:
                 raise ValueError("direct_sparse needs a delta codec and resident weights")
