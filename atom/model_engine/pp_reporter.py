@@ -17,6 +17,7 @@ from collections.abc import Callable
 import zmq
 
 from atom.distributed.pp_transport import completion_payload
+from atom.model_engine.output_transfer import D2HQueue
 from atom.utils import envs
 from atom.utils.host_wait import wait_event
 
@@ -40,6 +41,7 @@ class PPReporter:
     def __init__(
         self,
         token_addr: str,
+        copy_stream=None,
         *,
         on_error: Callable[[], None] = _exit_worker,
         max_queued: int = MAX_QUEUED,
@@ -49,6 +51,10 @@ class PPReporter:
         self._sock.connect(token_addr)
         # Read here: a bad value fails the stage's start, not a report.
         self._poll_us = envs.ATOM_HOST_WAIT_POLL_US
+        # Deferred sampled ids: sent by the forward thread, received by this
+        # one; the lock keeps the two apart (`send_ids`, `complete_ids_after`).
+        self._ids = D2HQueue(None, copy_stream)
+        self._ids_lock = threading.Lock()
         self._on_error = on_error
         self._max_queued = max_queued
         self._cond = threading.Condition()
@@ -86,6 +92,23 @@ class PPReporter:
             done,
             lambda: self._sock.send(completion_payload(req_ids, build()), copy=False),
         )
+
+    def send_ids(self, sampled, ready):
+        """Forward thread: queue `sampled`'s copy to the host after `ready`;
+        -> the copy's event (None for a host-mirrored output)."""
+        with self._ids_lock:
+            return self._ids.send(sampled, ready=ready)
+
+    def complete_ids_after(self, done, req_ids, build: Callable[[object], object]):
+        """Send `req_ids`' completion with `build(ids)`'s output once `done`
+        completed, `ids` the oldest sampled ids `send_ids` queued."""
+
+        def output():
+            with self._ids_lock:
+                ids = self._ids.receive()
+            return build(ids)
+
+        self.complete_after(done, req_ids, output)
 
     def check(self) -> None:
         """Raise if a report failed."""

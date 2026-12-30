@@ -5,7 +5,6 @@
 completion itself, later stages' runners push their KV status, and the stage
 loop only launches forwards; off keeps the loop's own reports."""
 
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -200,14 +199,21 @@ def test_without_the_switch_the_forward_output_is_returned():
     assert _end(runner, _batch(1), "out") == "out"
 
 
-class _LaterReporter:
-    """Keeps each deferred completion's event and builder for the test to run."""
+def _later_reporter(cls, copy_stream):
+    """A `PPReporter` with no thread: each completion's event and builder are
+    kept for the test to run."""
+    import threading
 
-    def __init__(self):
-        self.after = []
+    from atom.model_engine.output_transfer import D2HQueue
 
-    def complete_after(self, done, req_ids, build):
-        self.after.append((done, list(req_ids), build))
+    reporter = cls.__new__(cls)
+    reporter._ids = D2HQueue(None, copy_stream)
+    reporter._ids_lock = threading.Lock()
+    reporter.after = []
+    reporter.complete_after = lambda done, req_ids, build: reporter.after.append(
+        (done, list(req_ids), build)
+    )
+    return reporter
 
 
 @pytest.fixture
@@ -229,8 +235,12 @@ def test_deferred_ids_ride_the_reporters_own_queue_and_go_out_in_order(
     thread receives from; the runner's own output queue is left alone."""
     import threading
 
-    reporter = _LaterReporter()
-    monkeypatch.setattr(runner_module, "PPReporter", lambda addr: reporter)
+    made, cls = [], runner_module.PPReporter
+    monkeypatch.setattr(
+        runner_module,
+        "PPReporter",
+        lambda addr, stream: made.append(_later_reporter(cls, stream)) or made[-1],
+    )
     tokens = runner_module.tokenIDProcessor.__new__(runner_module.tokenIDProcessor)
     tokens.async_copy_stream = MagicMock()
     tokens._output_request_capacity, tokens.num_spec_tokens = 4, 0
@@ -241,15 +251,16 @@ def test_deferred_ids_ride_the_reporters_own_queue_and_go_out_in_order(
     runner.structured_output = None
     runner.config = SimpleNamespace(parallel_config=SimpleNamespace(pp_token_addr="t"))
     model_runner = runner_module.ModelRunner
-    runner._pp_reported_output = partial(model_runner._pp_reported_output, runner)
     assert model_runner.start_pp_reporting(runner) and runner._pp_last_async_out
+    (reporter,) = made
+    queue = reporter._ids
+    assert queue.stream is tokens.async_copy_stream
     for ids, sampled in (([7, 9], [11, 12]), ([8], [13])):
         pending = model_runner._defer_pp_last_output(
             runner, SimpleNamespace(req_ids=ids), torch.tensor(sampled)
         )
         assert _end(runner, _batch(ids[0]), pending) == runner_module.PP_OUTPUT_REPORTED
     assert not runner._pp_pending_out and len(tokens.token_ids_cpu) == 0
-    queue = runner._pp_report_ids
     # Each report waits for its own copy, the event the queue's send returned.
     assert [done for done, _, _ in reporter.after] == [
         slot.copy_done for slot in queue._pending

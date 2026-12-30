@@ -1981,8 +1981,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Host waits on GPU work (atom/utils/host_wait.py). 1: model runner workers and
     # P/D send processes take hipDeviceScheduleBlockingSync before their first queue.
     "ATOM_HIP_BLOCKING_SYNC": lambda: _flag_env("ATOM_HIP_BLOCKING_SYNC", "0"),
-    # > 0: background event waits (P/D send relay) poll query() with this many us
-    # of sleep in between; 0 = synchronize().
+    # > 0: background event waits (P/D send relay, PP reporter) poll query()
+    # with this many us of sleep in between; 0 = synchronize().
     "ATOM_HOST_WAIT_POLL_US": lambda: _int_env("ATOM_HOST_WAIT_POLL_US", 0),
     # Batches the PP head keeps in flight, middle prefill chunks included,
     # before it waits for the oldest to come back. At the default (the stage

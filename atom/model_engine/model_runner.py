@@ -10,7 +10,6 @@ import inspect
 import logging
 import math
 import os
-import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
@@ -4732,10 +4731,7 @@ class ModelRunner:
         `pp_collect_output` takes them after the next forward is launched;
         with a reporter, its thread does once the copy is done."""
         if self._pp_reporter is not None:
-            with self._pp_report_lock:
-                done = self._pp_report_ids.send(
-                    sampled_tokens, ready=self.forward_done_event
-                )
+            done = self._pp_reporter.send_ids(sampled_tokens, self.forward_done_event)
             # None: a host-mirrored output, read after its own ready handle.
             self._pp_pending_out.append(
                 (list(batch.req_ids), constraint_errors(self), done)
@@ -4764,12 +4760,10 @@ class ModelRunner:
         """ATOM_PP_RUNNER_REPORTS, the last stage's loop runs: from now on this
         runner defers its sampled ids and sends every completion itself, off
         the forward's thread."""
-        # The reporter's thread receives the ids this queue carries, so it is
-        # the runner's queue for no other output; the lock keeps its send
-        # (forward thread) and receive (reporter thread) apart.
-        self._pp_report_ids = D2HQueue(None, self.tokenID_processor.async_copy_stream)
-        self._pp_report_lock = threading.Lock()
-        self._pp_reporter = PPReporter(self.config.parallel_config.pp_token_addr)
+        self._pp_reporter = PPReporter(
+            self.config.parallel_config.pp_token_addr,
+            self.tokenID_processor.async_copy_stream,
+        )
         self._pp_last_async_out = True
         return True
 
@@ -4800,8 +4794,8 @@ class ModelRunner:
             return fwd_output
         if fwd_output is PP_OUTPUT_PENDING:
             req_ids, errors, done = self._pp_pending_out.pop(0)
-            reporter.complete_after(
-                done, req_ids, partial(self._pp_reported_output, req_ids, errors)
+            reporter.complete_ids_after(
+                done, req_ids, lambda ids: _pp_last_output(req_ids, ids, errors)
             )
         elif batch.produces_output():
             # Not deferrable (logprobs, constraints, a drafter): in turn.
@@ -4809,12 +4803,6 @@ class ModelRunner:
         elif batch.pp_completion_ack:
             reporter.complete(batch.req_ids)
         return PP_OUTPUT_REPORTED
-
-    def _pp_reported_output(self, req_ids, errors) -> ScheduledBatchOutput:
-        """On the reporter's thread, its copy done: the oldest deferred output."""
-        with self._pp_report_lock:
-            ids = self._pp_report_ids.receive()
-        return _pp_last_output(req_ids, ids, errors)
 
     def _run_post_forward_state_stores(self, batch: ScheduledBatch) -> None:
         """Copy the PAGE checkpoints this batch files after its forward
