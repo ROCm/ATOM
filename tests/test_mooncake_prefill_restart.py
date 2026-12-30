@@ -209,3 +209,12 @@ def test_an_answer_of_an_older_version_gets_no_kv_after_the_update():
     assert not ranks[0].written and len(d_rank.failed_recving) == 1
     poll(prefill, ranks)
     assert new.id in prefill.deferred_free_blocks
+
+
+def test_a_refusal_that_cannot_be_sent_is_logged(caplog):
+    old = prefilled(*started("5f0c"), [1, 2, 3, 4])
+    _, ranks = started("a91e")
+    ranks[0]._notify_transfer_result = mock.MagicMock(side_effect=OSError("no route"))
+    transfer_id = old.kv_transfer_params_output["transfer_id"]
+    ranks[0]._serve_write_request({"request_id": "d1", "transfer_id": transfer_id})
+    assert "telling decode that write request d1 was refused failed" in caplog.text
