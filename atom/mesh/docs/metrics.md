@@ -107,7 +107,7 @@ Defaults are the CLI defaults.
 | `power_of_two` | `single_worker` | The only healthy candidate. | |
 | | `token_load` | The lower of two random workers by the load the load monitor last sampled from each: tokens for SGLang, requests for ATOM and vLLM. A sampled request count (ATOM, vLLM) is held to at least this router's own in-flight requests on that worker; SGLang's token count is compared as sampled. | |
 | | `request_load` | The same by active requests, when either worker has no sampled load. | |
-| `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. | ratio |
+| `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. A request with a vLLM `cache_salt` is matched to the texts of its salt alone. | ratio |
 | | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. So goes a request a vLLM engine reads no cached block for (prompt logprobs), whose match is not looked for. | ratio |
 | | `imbalanced` | The max minus min load exceeds `--balance-abs-threshold` (64) and the max exceeds `--balance-rel-threshold` (1.5) times the min: the least-loaded worker, without a tree lookup. | |
 | | `no_tree` | No tree for the model and pool: a random healthy worker. | |
@@ -122,7 +122,7 @@ Defaults are the CLI defaults.
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless a store the worker reads that could add to its device gave no answer, and none before it adds |
 | | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless a store it reads that could add to its device gave no answer, and none before it adds |
 | | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless a store it reads that could add to its device gave no answer, and none before it adds |
-| | `text_hit` | The request cannot match the index (no tokens, media, a vLLM `cache_salt`, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
+| | `text_hit` | The request cannot match the index (no tokens, media, a vLLM `cache_salt`, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree; a request with a `cache_salt` is matched to the texts of its salt alone. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
 | | `unmatched` | Neither tokens nor text, or a request a vLLM engine reads no cached block for (prompt logprobs), which is credited nothing: the lowest cost by load. | |
