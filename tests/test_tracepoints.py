@@ -388,12 +388,12 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
         "request_id": "r",
         "consumer_host": "d",
         "consumer_rpc_port": 1,
-        "consumer_tp_rank": 0,
     }
     messages = [  # two consumer TP ranks write transfer 11
-        {**request, "transfer_id": 11, "dst_block_ids": [5, 6]},
+        {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 0},
         {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 1},
         {**request, "transfer_id": 13},  # malformed: refused where it is served
+        # An older decode names no TP rank.
         {**request, "transfer_id": 12, "dst_block_ids": [7], "chunked_transfer": True},
     ]
 
