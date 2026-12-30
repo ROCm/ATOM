@@ -21,8 +21,9 @@ which the profiler's hook records). An id that crosses processes or nodes is a
 `key`: a P->D transfer's, the transfer key below, is key(producer IP, producer
 handshake port, transfer_id). P's handoff params carry transfer_id to D and D
 echoes it in each write request (the port tells apart producers sharing a host).
-transfer_id is the producer's seq.id, or on a chunked or early handoff the
-string the request came with.
+transfer_id is the producer's seq.id, at a PP producer the string it gives each
+source ("<seq.id>.<n>"), or on a chunked or early handoff the string the request
+came with.
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)

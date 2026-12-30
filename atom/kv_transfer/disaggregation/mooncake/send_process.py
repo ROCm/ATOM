@@ -46,7 +46,6 @@ STATE_KEYS = (
     "tp_rank", "tp_size", "dp_rank", "dp_size", "pp_rank", "pp_size", "num_hidden_layers",
     "base_handshake_port",
     "block_size", "dcp_size", "_start_layer", "_num_local_layers", "local_ip",
-    "base_handshake_port",
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
