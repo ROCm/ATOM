@@ -69,6 +69,7 @@ from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ArrivalOrder,
     choose_prefill_order,
+    chunk_rows,
 )
 from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
@@ -2477,14 +2478,6 @@ class Scheduler:
                 self.max_num_batched_tokens,
             )
 
-    def _prefill_rows_left(self, seq: Sequence, start: int, cap_from: int) -> int:
-        """The rows a running prefill's next chunk from `start` can take: the rest
-        of the prompt, up to the long-prefill cap counted from `cap_from`."""
-        cap = self.long_prefill_token_threshold
-        if 0 < cap < seq.num_tokens - cap_from:
-            return cap + cap_from - start
-        return seq.num_tokens - start
-
     def _partial_prefill_chunk(
         self,
         seq: Sequence,
@@ -2507,8 +2500,11 @@ class Scheduler:
         `max_num_batched_tokens` unless decode-first reservation has held back
         the in-flight decodes' share."""
         chunk = self._chunked_prefill_size(
-            self._prefill_rows_left(
-                seq, start, resume if cap_from is None else cap_from
+            chunk_rows(
+                seq,
+                start,
+                resume if cap_from is None else cap_from,
+                self.long_prefill_token_threshold,
             ),
             self._prefill_room(batched_tokens, start, budget),
             batched_tokens,

@@ -41,6 +41,15 @@ if TYPE_CHECKING:
     from atom.model_engine.scheduler import Scheduler
 
 
+def chunk_rows(seq: Sequence, start: int, cap_from: int, cap: int) -> int:
+    """The rows a running prefill's next chunk from `start` can take: the rest of
+    the prompt, up to the long-prefill cap `cap` (0: none) counted from
+    `cap_from`."""
+    if 0 < cap < seq.num_tokens - cap_from:
+        return cap + cap_from - start
+    return seq.num_tokens - start
+
+
 class ArrivalOrder:
     """Partial prefills in the order they run in, then `waiting` as it stands."""
 
@@ -287,8 +296,11 @@ class ShortFirstOrder(ArrivalOrder):
         starts = [replay_start(seq, seq.num_cached_tokens, hit=False) for seq in long]
         # No more than their next chunks can take: the rest would be nobody's.
         can_take = sum(
-            sched._prefill_rows_left(
-                seq, start, max(seq.num_cached_tokens, seq.replay_until)
+            chunk_rows(
+                seq,
+                start,
+                max(seq.num_cached_tokens, seq.replay_until),
+                sched.long_prefill_token_threshold,
             )
             for seq, start in zip(long, starts)
         )
