@@ -204,7 +204,12 @@ class Workflow(unittest.TestCase):
             },
         )
         report = self.jobs["report"]["steps"]
-        self.assertIn("owner=", report[-1]["run"])
+        self.assertEqual(
+            report[-1]["run"], "python3 -I .github/scripts/fork_gpu.py --report"
+        )
+        self.assertEqual(
+            report[-1]["env"]["RESULT"], "${{ needs.gpu-unit-tests.result }}"
+        )
         for steps in (self.job["steps"], report):
             verify = next(
                 i for i, step in enumerate(steps) if "RECHECK_PR" in step.get("env", {})
@@ -235,7 +240,10 @@ class Workflow(unittest.TestCase):
         action = yaml.safe_load(
             Path(".github/actions/setup-gpu-container/action.yml").read_text()
         )
-        script = action["runs"]["steps"][0]["run"]
+        launch = action["runs"]["steps"][0]
+        self.assertEqual(launch["env"]["ISOLATED"], "${{ inputs.isolated }}")
+        script = launch["run"]
+        self.assertRegex(script, r"exit 0\s+fi\s+docker run -dt")
         isolated = script.split('if [ "$ISOLATED" = "true" ]; then', 1)[1].split(
             "exit 0", 1
         )[0]
@@ -279,36 +287,53 @@ class Workflow(unittest.TestCase):
         )
         self.assertEqual(action["with"]["isolated"], "${{ env.FORK_MERGE != '' }}")
 
-    def test_late_result_cannot_overwrite_new_owner(self):
-        publish = self.jobs["report"]["steps"][-1]["run"]
-        mock = """
-gh() {
-  if [[ "$2" == */status* && "$2" == */commits/* ]]; then
-    echo "$OWNER"
-  else
-    echo "$@"
-  fi
-}
-"""
+    def test_status_ownership_and_retries(self):
+        env = {
+            "GITHUB_REPOSITORY": "ROCm/ATOM",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_RUN_ID": "1",
+            "HEAD_SHA": "head",
+            "MERGE_SHA": "tested",
+        }
         url = "https://github.com/ROCm/ATOM/actions/runs/"
-        for owner, expected in [(url + "1", True), (url + "2", False), ("", False)]:
-            result = subprocess.run(
-                ["bash", "-ec", mock + publish],
-                capture_output=True,
-                text=True,
-                check=True,
-                env={
-                    "PATH": os.environ["PATH"],
-                    "GITHUB_REPOSITORY": "ROCm/ATOM",
-                    "GITHUB_SERVER_URL": "https://github.com",
-                    "GITHUB_RUN_ID": "1",
-                    "HEAD_SHA": "head",
-                    "MERGE_SHA": "tested",
-                    "RESULT": "success",
-                    "OWNER": owner,
+        for owner, previous, result, expected in [
+            ("1", "pending", "success", "success"),
+            ("1", "success", "failure", "failure"),
+            ("1", "failure", "success", "success"),
+            ("1", "pending", "cancelled", "failure"),
+            ("2", "failure", "success", None),
+            ("2", "pending", "failure", None),
+        ]:
+            rows = [
+                {"context": "Other", "target_url": url + "3"},
+                {
+                    "context": "Fork GPU unit tests",
+                    "target_url": url + owner,
+                    "state": previous,
                 },
-            )
-            self.assertEqual("state=success" in result.stdout, expected)
+                {
+                    "context": "Fork GPU unit tests",
+                    "target_url": url + "1",
+                    "state": "pending",
+                },
+            ]
+            with (
+                self.subTest(owner=owner, previous=previous, result=result),
+                patch.dict(os.environ, env, RESULT=result),
+                patch.object(policy, "api", return_value=rows) as get,
+                patch.object(policy.subprocess, "run") as post,
+            ):
+                policy.report()
+                get.assert_called_once_with("commits/head/statuses?per_page=100", True)
+                if expected is None:
+                    post.assert_not_called()
+                else:
+                    post.assert_called_once()
+                    args = post.call_args.args[0]
+                    self.assertIn("repos/ROCm/ATOM/statuses/head", args)
+                    self.assertIn("context=Fork GPU unit tests", args)
+                    self.assertIn(f"state={expected}", args)
+                    self.assertIn(f"target_url={url}1", args)
 
     def test_transfer_ignores_export_attributes(self):
         import tarfile

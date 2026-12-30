@@ -337,14 +337,4 @@ jobs:
           HEAD_SHA: ${{ needs.fork-policy.outputs.head }}
           MERGE_SHA: ${{ needs.fork-policy.outputs.merge }}
           RESULT: ${{ needs.gpu-unit-tests.result }}
-        run: |
-          # A manual rerun of just this job must still own the pending status.
-          owner=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/status" \
-            --jq '.statuses[] | select(.context == "Fork GPU unit tests" and .state == "pending") | .target_url')
-          [[ "$owner" == "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" ]] || exit 0
-          state=failure
-          [[ "$RESULT" != success ]] || state=success
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-            -f context="Fork GPU unit tests" -f state="$state" \
-            -f description="GPU and compile-only tests on merge ${MERGE_SHA:0:12}: $RESULT" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        run: python3 -I .github/scripts/fork_gpu.py --report

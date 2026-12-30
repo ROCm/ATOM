@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -111,6 +113,40 @@ def decide(number, get=api):
     return result
 
 
+def report():
+    """A retry keeps its run ID even when the prior attempt was terminal."""
+    repo = os.environ["GITHUB_REPOSITORY"]
+    head = os.environ["HEAD_SHA"]
+    url = f"{os.environ['GITHUB_SERVER_URL']}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+    context = "Fork GPU unit tests"
+    # GitHub lists statuses newest first. Only the first matching context
+    # owns the result, including when only the GPU job was re-run.
+    statuses = api(f"commits/{head}/statuses?per_page=100", True)
+    owner = next((s["target_url"] for s in statuses if s["context"] == context), None)
+    if owner != url:
+        print("This run no longer owns the fork GPU status")
+        return
+    result = os.environ["RESULT"]
+    state = "success" if result == "success" else "failure"
+    merge = os.environ["MERGE_SHA"][:12]
+    subprocess.run(
+        [
+            "gh",
+            "api",
+            f"repos/{repo}/statuses/{head}",
+            "-f",
+            f"context={context}",
+            "-f",
+            f"state={state}",
+            "-f",
+            f"description=GPU and compile-only tests on merge {merge}: {result}",
+            "-f",
+            f"target_url={url}",
+        ],
+        check=True,
+    )
+
+
 def main():
     if "RECHECK_PR" in os.environ:
         valid = still_approved(int(os.environ["RECHECK_PR"]), os.environ["HEAD_SHA"])
@@ -132,4 +168,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--report"]:
+        report()
+    else:
+        main()
