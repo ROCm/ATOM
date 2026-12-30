@@ -37,6 +37,7 @@ from atom.model_ops import module_dispatch_ops as _module_dispatch_ops
 from atom.model_ops.attention_mha import (
     MiniMaxM3DenseAttentionImpl,
     SparseMHAPagedAttentionImpl,
+    qkv_gemm_with_insert,
 )
 from atom.model_ops.base_attention import (
     Attention,
@@ -357,9 +358,6 @@ def _fused_qkv_chain_supported(attn: nn.Module) -> bool:
         return False
     from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import mxfp8_qkv_chain_supported
 
-    from atom.distributed.ulysses_sp import get_sp_world_size
-    from atom.plugin.prepare import is_plugin_mode
-
     served = mxfp8_qkv_chain_supported(
         1,
         attn.num_heads,
@@ -378,11 +376,29 @@ def _fused_qkv_chain_supported(attn: nn.Module) -> bool:
         f"(q {attn.num_heads} / kv {attn.num_kv_heads} / index-q "
         f"{attn.num_idx_heads})",
     )
+    return served and _rope_cache_takes_qkv_input(attn)
+
+
+def _qkv_gemm_inserts(attn: nn.Module) -> bool:
+    """Whether ``attn``'s QKV GEMM may do the norm, RoPE and inserts of its projection
+    itself (`qkv_gemm_with_insert`), for which rope_cache takes its MXFP8 input too."""
+    return (
+        qkv_gemm_with_insert() is not None
+        and not attn.skip_index_topk
+        and _rope_cache_takes_qkv_input(attn)
+    )
+
+
+def _rope_cache_takes_qkv_input(attn: nn.Module) -> bool:
+    """What both need of ``attn``: the sparse attention's own rope_cache, no sequence
+    parallelism and no plugin bridge."""
+    from atom.distributed.ulysses_sp import get_sp_world_size
+    from atom.plugin.prepare import is_plugin_mode
+
     return (
         not is_plugin_mode()
         and get_sp_world_size() == 1
         and attn.idx_head_dim == attn.head_dim
-        and served
         and isinstance(getattr(attn.attn, "impl", None), SparseMHAPagedAttentionImpl)
         # sp_attention_fp8 (per-token FP8 o_proj input) has no q_scale to carry
         # the activation scales.
@@ -2563,9 +2579,11 @@ class MiniMaxM3SparseAttention(nn.Module):
                 prefix,
             )
         # Opt-in: the QKV GEMM moves into rope_cache, which fuses it with the
-        # norm / RoPE / NVFP4 inserts where aiter's chain kernel takes the call
-        # and runs the GEMM itself otherwise (SparseMHAPagedAttentionImpl).
-        self.fused_qkv_chain = _fused_qkv_chain_supported(self)
+        # norm / RoPE / NVFP4 inserts where aiter's chain kernel, or its GEMM with
+        # the insert, takes the call and runs the GEMM itself otherwise
+        # (SparseMHAPagedAttentionImpl).
+        chain, inserts = _fused_qkv_chain_supported(self), _qkv_gemm_inserts(self)
+        self.fused_qkv_chain = chain or inserts
         # Opt-in: o_proj's MXFP8 GEMM through aiter's gfx1250 decode GEMM, by
         # the custom op that looks the linear up by name; whether its weight
         # qualifies is asked at the op's first call (_fast_oproj_resolved).
@@ -2697,9 +2715,8 @@ class MiniMaxM3SparseAttention(nn.Module):
     def _qkv_inputs(self, hidden_states, hidden_states_scale):
         """``(q, k, v, qkv, q_scale)`` as the attention takes them."""
         if self._chain_takes(hidden_states, hidden_states_scale):
-            # ATOM_M3_FUSED_QKV_CHAIN: the MXFP8 activation rides to rope_cache
-            # as `qkv` with its E8M0 scales as `q_scale`; q/k/v only size the
-            # attention's outputs.
+            # The MXFP8 activation rides to rope_cache as `qkv` with its E8M0
+            # scales as `q_scale`; q/k/v only size the attention's outputs.
             rows = hidden_states.new_empty(
                 (hidden_states.shape[0], self.q_size + 2 * self.kv_size),
                 dtype=torch.bfloat16,
@@ -2737,8 +2754,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self._attention(positions, hidden_states, hidden_states_scale)
 
     def _chain_takes(self, hidden_states, hidden_states_scale) -> bool:
-        """Whether this call hands the MXFP8 QKV input to rope_cache's fused
-        chain (ATOM_M3_FUSED_QKV_CHAIN) instead of running the QKV GEMM."""
+        """Whether this call hands the MXFP8 QKV input to rope_cache, for its fused
+        chain (ATOM_M3_FUSED_QKV_CHAIN) or the GEMM with the insert
+        (ATOM_MINIMAX_M3_QKV_HEAD_NORM), instead of running the QKV GEMM."""
         return (
             self.fused_qkv_chain
             and hidden_states_scale is not None

@@ -66,8 +66,13 @@ def qk_norm_insert(
     num_heads: int,
     num_kv_heads: int,
     num_index_heads: int,
+    gemm=None,
 ) -> bool:
-    """Run the insert; False: nothing launched, the caller runs aiter's (another arch, layout or head count)."""
+    """Run the insert; False: nothing launched, the caller runs aiter's (another arch, layout or head count).
+
+    ``gemm``: the QKV GEMM not run yet, which does all of this in its epilogue (``qkv_head_norm.py``). It is called
+    once nothing can be declined any more, in place of the kernel here; ``qkv`` then has no contents.
+    """
     if not _arch_served():
         return False
     from .kernels.qk_norm_insert import (
@@ -127,6 +132,11 @@ def qk_norm_insert(
     ):
         return _decline("outputs are not a bf16 q and a bf16 or E4M3 index q")
     if not n:
+        return True
+
+    if gemm is not None:
+        pools = (k_cache, v_cache, k_scale, v_scale, index_cache, index_scale)
+        gemm(q_out, index_q_out, weights, slot_mapping, index_slot_mapping, pools, eps)
         return True
 
     iq_fp8 = index_q_out.dtype != torch.bfloat16

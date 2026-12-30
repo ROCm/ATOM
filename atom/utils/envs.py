@@ -1349,6 +1349,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # FlyDSL kernel (mono/gfx1250/qk_norm_insert.py) instead of aiter's
     # fused_qknorm_idxrqknorm. Same bytes.
     "ATOM_MINIMAX_M3_FLY_QK_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_QK_NORM"),
+    # With ATOM_MINIMAX_M3_FLY_QK_NORM, from 2048 rows a step on: the QKV GEMM does
+    # the norms, RoPE and inserts in its epilogue (mono/gfx1250/qkv_head_norm.py), one
+    # launch for both. Needs the MXFP8 rows the input norms write for a native MXFP8
+    # QKV, and an aiter with that GEMM (else the two launches stay). Same bytes.
+    # Where it is unset, the name it had in earlier builds is read.
+    "ATOM_MINIMAX_M3_QKV_HEAD_NORM": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_QKV_HEAD_NORM", os.getenv("M3F_QKV_HEAD_NORM", "0")
+    ),
     # MiniMax-M3 gfx1250 decode graphs under indexer CP, NVFP4 K/V and
     # ATOM_M3_PA_FUSED_REDUCE: one launch of an extension runs the candidate
     # exchange and the sparse attention behind it (minimax_m3/indexer_cp_attention.py;
