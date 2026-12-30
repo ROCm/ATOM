@@ -618,9 +618,14 @@ router's own `/metrics` endpoint, which returns 503 when the exporter is not
 running. The router port serves the whole registry whatever `--prometheus-host`
 is set to, so binding the exporter to a private address does not hide these
 metrics from clients that can reach the router. Worker engine metrics remain
-available through the router's `/engine_metrics` endpoint, which scrapes backend
-workers, injects `worker_addr`, and aggregates their Prometheus text without
-changing worker metric names.
+available through the router's `/engine_metrics` endpoint, which scrapes the
+`/metrics` of each worker instance once (the DP ranks of an instance, registered
+as `url@rank`, share it), injects `worker_addr`, the instance's URL, and merges
+the Prometheus text without changing worker metric names: `vllm:...`,
+`atom:...` and `sglang:...` keep their colons, and a sample keeps its name, its
+label values and its value as the engine wrote them. Each metric family is
+listed once, with every instance's samples. A sample that already has a
+`worker_addr` label keeps it as `exported_worker_addr`.
 
 | Layer | Prefix | Description |
 |-------|--------|-------------|

@@ -63,6 +63,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 )
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.muse_admission_policy import STREAM_INTERVAL, is_muse_spark
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.request import RequestOutput, server_abort
@@ -82,6 +83,7 @@ from atom.structured_output.validation import (
     configure_tool_call_grammar,
     declared_tool_names,
     framed_reasoning,
+    raise_for_structured_error,
     schema_from_format,
     strict_tool_schemas,
     structured_response_channel,
@@ -160,6 +162,7 @@ from .serving_anthropic import (
     AnthropicMessagesRequest,
     anthropic_context_length_message,
     anthropic_to_openai_messages,
+    anthropic_to_openai_tool_choice,
     anthropic_to_openai_tools,
     build_anthropic_response,
     completes_a_tool_call,
@@ -170,6 +173,7 @@ from .serving_anthropic import (
     stream_message_start,
     stream_message_stop,
     tool_event_frames,
+    validate_anthropic_tool_choice,
 )
 from .serving_chat import (
     MAX_STOP_CHARS,
@@ -774,14 +778,59 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     return n
 
 
+#: Model types whose generation routes (completions, chat, messages and
+#: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
+#: one choice, as the outputs would otherwise be identical siblings. Muse's
+#: verify head implements the greedy pick path (its temperature scaling at
+#: ``T > 0`` differs), so the routes pin greedy sampling instead, unless
+#: ``ATOM_SPEC_LOSSLESS_SAMPLING`` is set (`_serves_greedy_sampling`).
+_GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
+_greedy_sampling_logged = False
+
+
+def _serves_greedy_sampling() -> bool:
+    """Whether the served model runs its generation routes greedy.
+
+    With ``ATOM_SPEC_LOSSLESS_SAMPLING`` enabled, Muse's ``T > 0`` requests
+    run probabilistic DFlash2 drafting and probability-ratio verification over
+    softcapped target logits instead of pinning greedy sampling. The engine
+    decides this from the flag alone, so a DFlash2 draft that cannot arm the
+    sampled draft refuses to start (`DSparkLossless.arm`) rather than serve
+    those requests on the greedy pair.
+    """
+    if envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+        return False
+    config = _get_engine_config()
+    hf_config = getattr(config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES
+
+
+def _admitted_temperature(requested: float | None) -> float | None:
+    """The temperature a generation route admits a request with: the one it
+    asked for, or 0.0 where the served model runs greedy. Every route that builds
+    SamplingParams takes its temperature through here."""
+    global _greedy_sampling_logged
+    if not _serves_greedy_sampling():
+        return requested
+    if not _greedy_sampling_logged:
+        logger.info(
+            "greedy sampling backend: completions, chat, messages and responses "
+            "run at temperature=0.0"
+        )
+        _greedy_sampling_logged = True
+    return 0.0
+
+
 def request_sampling_params(
     request: ChatCompletionRequest | CompletionRequest, **chat_fields
 ) -> SamplingParams:
     """The SamplingParams the completions and chat routes admit `request` with: its
     sampling fields, with the request model's defaults, and its effective n.
-    `chat_fields` are the ones only the chat route sets."""
+    A model in ``_GREEDY_MODEL_TYPES`` runs greedy (``temperature=0.0`` and one
+    choice). `chat_fields` are the ones only the chat route sets."""
+    temperature = _admitted_temperature(request.temperature)
     return _build_sampling_params(
-        temperature=request.temperature,
+        temperature=temperature,
         # 0 (only /beta/completions takes it) is answered without the engine.
         max_tokens=max(request.get_max_tokens(), 1),
         max_tokens_is_default=not any(
@@ -792,7 +841,7 @@ def request_sampling_params(
         ignore_eos=request.ignore_eos,
         top_k=request.top_k,
         top_p=request.top_p,
-        n=_coerce_n(request.n, request.temperature),
+        n=_coerce_n(request.n, temperature),
         **chat_fields,
     )
 
@@ -2081,6 +2130,16 @@ def _with_kv_transfer_params(response: dict, final_output: dict) -> dict:
     return response
 
 
+def _stream_interval() -> int:
+    """Token ids a stream's collector buffers before it publishes a delta.
+
+    Muse Spark coalesces (``STREAM_INTERVAL``); every other model, and a server
+    whose engine is not up, publishes each delta as it arrives (0).
+    """
+    hf_config = getattr(getattr(engine, "config", None), "hf_config", None)
+    return STREAM_INTERVAL if is_muse_spark(hf_config) else 0
+
+
 async def setup_streaming_request(
     prompt_or_tokens: str | list[int] | PrefixEncoding,
     sampling_params: SamplingParams,
@@ -2100,7 +2159,9 @@ async def setup_streaming_request(
     response generator does not have to re-tokenize the prompt on the event
     loop. ``decode=False`` leaves the chunks without text: token ids only.
     """
-    stream_collector = StreamOutputCollector(request_id)
+    stream_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2163,9 +2224,9 @@ def cleanup_stream(seq_id: int, aborted: bool = False) -> None:
     ``aborted`` says the stream did NOT reach its normal end (client disconnect
     or abnormal generator teardown), so the seq is likely still running in the
     engine and must be stopped. On normal completion pass False (the default):
-    the engine has already dropped the seq, so an abort would be a guaranteed
-    no-op that just floods the control path (one broadcast per engine core, per
-    request).
+    an abort would only flood the control path (one broadcast per engine core,
+    per request), and on a P/D prefill it can retire the KV that decode has
+    not pulled yet (`Scheduler.abort_request`).
     """
     _seq_id_to_request_id.pop(seq_id, None)
     if aborted:
@@ -2311,7 +2372,9 @@ async def setup_streaming_request_fanout(
     n = int(sampling_params.n)
     assert n >= 1
 
-    shared_collector = StreamOutputCollector(request_id)
+    shared_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2650,7 +2713,7 @@ async def openai_http_error_handler(request: Request, exc: HTTPException):
 
 
 @app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
+async def value_error_handler(request: Request, exc: ValueError | TemplateError):
     return JSONResponse(
         status_code=400,
         content={
@@ -2767,10 +2830,13 @@ async def configure_chat_structured_output(
     multimodal=False,
     custom_stops=False,
     framed_refusal=None,
+    tool_grammar=True,
 ):
     """A chat's grammar: its response format or strict tools, else its tool calls
     held to `all_tools`, the top-level tools and those its messages declare.
-    `custom_stops`: stops given as ids, which `sampling_params` does not carry."""
+    `custom_stops`: stops given as ids, which `sampling_params` does not carry.
+    `tool_grammar=False`: the route sets the tool-call grammar itself, once its
+    stop strings are read on the answer (`configure_chat_tool_grammar`)."""
     await _configure_structured_output(
         sampling_params,
         schema,
@@ -2784,6 +2850,36 @@ async def configure_chat_structured_output(
         all_tools=all_tools,
         framed_refusal=framed_refusal,
     )
+    if tool_grammar:
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            channel,
+            all_tools=all_tools,
+            tool_choice=tool_choice,
+            strict_schemas=strict_schemas,
+            kv_transfer=kv_transfer,
+            multimodal=multimodal,
+            custom_stops=custom_stops,
+        )
+
+
+async def configure_chat_tool_grammar(
+    sampling_params,
+    schema,
+    channel,
+    *,
+    all_tools,
+    tool_choice,
+    strict_schemas=None,
+    kv_transfer=None,
+    multimodal=False,
+    custom_stops=False,
+):
+    """Tool calls held to `all_tools` (ATOM_TOOL_CALL_GRAMMAR), for a request
+    without a response format or strict tools. Run after `stops_on_the_answer`,
+    the stop strings it moved off `sampling_params` do not refuse the grammar:
+    they cut the answer, not the calls."""
     if schema is None and not strict_schemas and tool_call_parser_cls is not None:
         await configure_tool_call_grammar(
             engine,
@@ -3119,16 +3215,19 @@ async def _chat_completions(
                 prompt_or_tokens, assistant_prefix, _reasoning
             )
 
+        all_tools = request_tools(request)
+        multimodal = _has_multimodal_content(messages)
         await configure_chat_structured_output(
             sampling_params,
             schema,
             _reasoning,
             tools=request.tools,
-            all_tools=request_tools(request),
+            all_tools=all_tools,
             tool_choice=request.tool_choice,
             strict_schemas=strict_schemas,
             kv_transfer=request.kv_transfer_params,
-            multimodal=_has_multimodal_content(messages),
+            multimodal=multimodal,
+            tool_grammar=False,
         )
 
         _reasoning = structured_response_channel(
@@ -3139,6 +3238,16 @@ async def _chat_completions(
             _reasoning,
             sampling_params,
             tool_parser_for_request(tool_call_parser_cls, request.tools),
+        )
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            _reasoning,
+            all_tools=all_tools,
+            tool_choice=request.tool_choice,
+            strict_schemas=strict_schemas,
+            kv_transfer=request.kv_transfer_params,
+            multimodal=multimodal,
         )
 
         # Streaming
@@ -3336,7 +3445,9 @@ async def _chat_completions(
         # The same 400 body as any other, but with OpenAI's
         # context_length_exceeded code, which Codex reads.
         return await value_error_handler(raw_request, e)
-    except ValueError as e:
+    except (ValueError, TemplateError) as e:
+        # A chat template that refuses the request (its raise_exception or
+        # Jinja's own errors) is a 400, as on vLLM.
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
     except ServerAborted:
@@ -3701,6 +3812,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     try:
         validate_model(request.model)
         validate_tool_list(anthropic_to_openai_tools(request.tools))
+        validate_anthropic_tool_choice(request.tool_choice, request.tools)
         validate_max_tokens(request.max_tokens)
     except (ValueError, HTTPException) as exc:
         message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
@@ -3766,7 +3878,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             model_top_k = DEFAULT_TOP_K
 
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -3796,7 +3908,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             # startup probe let through (mid_system_supported), yet refused on
             # this request's shape. Claude Code answers this 400 by resending
             # with them folded into user turns -- so only when they are what
-            # the template refused.
+            # the template refused; otherwise the template's own error, as a
+            # 400 below.
             if await asyncio.to_thread(
                 _renders_without_mid_system,
                 messages,
@@ -3813,6 +3926,16 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs),
             sampling_params,
             tool_call_parser_cls,  # the parser this route runs, tools or not
+        )
+        # Tool calls held to their schemas, as on chat (ATOM_TOOL_CALL_GRAMMAR).
+        await configure_chat_tool_grammar(
+            sampling_params,
+            None,
+            channel,
+            all_tools=anthropic_to_openai_tools(request.tools),
+            tool_choice=anthropic_to_openai_tool_choice(request.tool_choice),
+            kv_transfer=kv_transfer_params,
+            multimodal=multimodal_data is not None,
         )
 
         if request.stream:
@@ -3924,6 +4047,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                                     yield _frame
 
                         if finished:
+                            # A grammar's decode error is a failure, not an end.
+                            raise_for_structured_error(engine_reason)
                             # Flush remaining tool call events
                             events = tool_parser.flush()
                             has_tool_calls = has_tool_calls or (
@@ -4009,6 +4134,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         if final_output is None:
             raise RuntimeError("No output generated")
         input_tokens = final_output["num_tokens_input"]
+        raise_for_structured_error(final_output.get("finish_reason"))
 
         raw_text = final_output["text"]
         # Separating is unconditional -- the same call the chat path makes,
@@ -4054,7 +4180,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            # A broken server template refuses every request: leave a trace.
+            logger.warning("Chat template refused anthropic_messages: %s", exc)
         message = (
             anthropic_context_length_message(
                 exc.prompt_tokens, exc.max_tokens, exc.limit
@@ -4207,7 +4336,7 @@ async def responses_create(raw_request: Request):
             else DEFAULT_MAX_OUTPUT_TOKENS
         )
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -4256,6 +4385,16 @@ async def responses_create(raw_request: Request):
         # Stop strings end the answer, not the reasoning.
         _reasoning = stops_on_the_answer(
             _reasoning, sampling_params, tool_call_parser_cls
+        )
+        # Tool calls held to their schemas, as on chat (ATOM_TOOL_CALL_GRAMMAR).
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            _reasoning,
+            all_tools=openai_tools,
+            tool_choice=request.tool_choice,
+            kv_transfer=kv_transfer_params,
+            multimodal=multimodal_data is not None,
         )
 
         if request.stream:
@@ -4327,6 +4466,9 @@ async def responses_create(raw_request: Request):
                                     yield _frame
 
                         if finished:
+                            # A grammar's decode error is a failure, not an end:
+                            # raised before the flush sends a cut call.
+                            raise_for_structured_error(reason)
                             events = tool_parser.flush()
                             if schema is not None:
                                 structured_text.extend(
@@ -4392,6 +4534,7 @@ async def responses_create(raw_request: Request):
         if final_output is None:
             raise RuntimeError("No output generated")
         input_tokens = final_output["num_tokens_input"]
+        raise_for_structured_error(final_output.get("finish_reason"))
 
         raw_text = final_output["text"]
         events = read_whole_blocks(
@@ -4425,7 +4568,9 @@ async def responses_create(raw_request: Request):
 
     except _ClientDisconnected:
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            logger.warning("Chat template refused responses_create: %s", exc)
         return await value_error_handler(raw_request, exc)
     except ServerAborted as exc:
         return await openai_http_error_handler(raw_request, exc)

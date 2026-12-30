@@ -26,6 +26,13 @@ def test_mega_method_is_mxfp4_specialization():
     assert issubclass(moe_mod.MegaMxfp4MoEMethod, moe_mod.Mxfp4MoEMethod)
 
 
+def test_only_the_mega_method_reads_the_slot_order():
+    # EPLBConfig.slot_order serves MegaMoE's large-input kernel alone.
+    assert moe_mod.MegaMxfp4MoEMethod.reads_slot_order is True
+    assert moe_mod.Mxfp4MoEMethod.reads_slot_order is False
+    assert moe_mod.FusedMoEMethodBase.reads_slot_order is False
+
+
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("backend_name", ["standard", "mega"])
 def test_mxfp4_method_selection(monkeypatch, backend_name, ep):
@@ -51,7 +58,7 @@ def _mxfp4_method(monkeypatch, gfx, fp8_activations):
     monkeypatch.setattr(
         moe_mod, "get_current_atom_config", lambda: SimpleNamespace(eplb_enable=False)
     )
-    monkeypatch.setattr(moe_mod, "get_gfx", lambda: gfx)
+    monkeypatch.setattr(moe_mod, "get_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", False)
     monkeypatch.setattr(moe_mod.envs, "ATOM_MOE_GU_ITLV", False)
@@ -102,7 +109,7 @@ def test_eplb_controls_effective_triton_backend(
 ):
     config = SimpleNamespace(eplb_enable=eplb_enabled)
     monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
-    monkeypatch.setattr(moe_mod, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(moe_mod, "get_gfx_runtime", lambda: "gfx942")
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE_DECODE", True)

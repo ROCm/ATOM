@@ -13,7 +13,8 @@ import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.build_targets import is_gfx1250_family
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
@@ -61,6 +62,7 @@ from atom.model_ops.fused_moe.expert_layout import (
     expert_region,
     expert_shard_dim,
     expert_shard_view,
+    is_expert_parallel,
     physical_expert_id,
     shares_square_scale_block,
     zero_pad_tail,
@@ -656,6 +658,10 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     # Whether `place_experts` maps routes to EPLB's placement and records
     # their load; EPLB refuses to place the layers of a method that does not.
     places_experts: bool = False
+    # Whether the method's kernel reads the order of a GPU's slots
+    # (`EPLBConfig.slot_order`); EPLB refuses that key on the layers of a
+    # method that does not.
+    reads_slot_order: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()
@@ -1697,8 +1703,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.quant_method = quant_config.quant_method or ""
         self.static_input_scales = not quant_config.is_dynamic
         self.fp8_activations = moe.mxfp4_fp8_activations
-        gfx = get_gfx()
-        self.is_gfx1250 = gfx == "gfx1250"
+        gfx = get_gfx_runtime()
+        self.is_gfx1250 = is_gfx1250_family(gfx)
         # aiter's gfx1250 fused_moe rejects the separated gate/up layout for every
         # G1U1 MoE, so on gfx1250 GU interleave is required, not opt-in.
         self.is_guinterleave = (
@@ -2911,6 +2917,10 @@ def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
+    # MegaMoEV2's large-input kernel sends a destination's rows by their lowest
+    # local expert and claims GEMM1's m-tiles in slot order.
+    reads_slot_order = True
+
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:
         """Activation x weight format of the MegaMoEV2 instances. ``auto`` (the
@@ -3667,6 +3677,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             self._process_channel_quant(layer)
         else:
             self._process_tensor_quant(layer)
+
+    def checkpoint_sync_refusal(self, layer: nn.Module) -> str | None:
+        """`atom.rollout.checkpoint_sync`: only the 128x128 block path keeps
+        its scales as loaded, leaving a layout `finish_checkpoint_sync` restores."""
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} FP8 experts are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles their scales"
+        return None
+
+    def finish_checkpoint_sync(self, layer: nn.Module) -> None:
+        """The shuffle `_process_block_quant` gives a per_1x128 layer."""
+        shuffle_weights(layer.w13_weight, layer.w2_weight)
 
     def _process_block_quant(self, layer: nn.Module) -> None:
         assert self.quant_config.is_dynamic
@@ -4443,6 +4466,36 @@ class FusedMoE(torch.nn.Module):
         if self.shared_expert_staging is not None:
             self.shared_expert_staging.fuse(self)
         self._validate_moe_backend()
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: what the expert layout at load
+        depends on that a sync does not redo."""
+        if is_expert_parallel(self):
+            return "expert-parallel or with redundant expert replicas"
+        if self.online_quant:
+            return (
+                "quantized online at load, which a checkpoint-format sync does not redo"
+            )
+        check = getattr(self.quant_method, "checkpoint_sync_refusal", None)
+        if not callable(check):
+            return f"{type(self.quant_method).__name__} experts have no checkpoint-format sync"
+        return check(self)
+
+    def prepare_checkpoint_sync(self) -> None:
+        """Restore the loaders lost when post-processing rewrapped the expert
+        parameters.
+
+        The shared gate bias also lives here but needs its default loader,
+        not the expert loader that requires a shard id.
+        """
+        for name, param in self.named_parameters(recurse=False):
+            if name.startswith(("w13_", "w2_")):
+                param.weight_loader = self.weight_loader
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the expert layout, once every
+        expert has been rewritten."""
+        self.quant_method.finish_checkpoint_sync(self)
 
     def _validate_moe_backend(self) -> None:
         config = get_current_atom_config()

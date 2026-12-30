@@ -69,7 +69,7 @@ class EngramStaging:
         self.side_stream_collective = side_stream_collective
         # The UVA gather's programs a layer when `start` forks a prefill's
         # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
-        # CU, as inline). The gather is bound by host-memory latency and
+        # CU). The gather is bound by host-memory latency and
         # bandwidth, not by CUs: one a CU holds every CU for the whole gather
         # and starves the compute stream it is meant to overlap.
         self.side_programs = envs.ATOM_ENGRAM_UVA_SIDE_PROGRAMS
@@ -105,7 +105,11 @@ class EngramStaging:
             device=host.device,
         )
         self.gather = UvaGather(
-            [host.prefetcher._tables[layer] for layer in host.layer_ids], host.device
+            {layer: host.prefetcher._tables[layer] for layer in host.layer_ids},
+            host.device,
+            head_start=host.head_start,
+            local_heads=host.local_heads,
+            total_heads=host.total_heads,
         )
         # the all-gather's output, alike [layer, row, embed_width] (`_gathered`)
         self.gathered = None
@@ -192,27 +196,32 @@ class EngramStaging:
             return {layer: gathered[i] for i, layer in enumerate(self.host.layer_ids)}
         return {layer: buf.gpu[:width] for layer, buf in self.host.buffers.items()}
 
-    def _lookup(self, width, stream=None, max_programs=0):
-        """Every layer's rows looked up from their hashed ids (`_snapshot`'s),
-        on the current stream, ``stream`` (default: the side stream; the
-        compute stream when `start` does not fork), then reassembled over TP
-        by one all-gather where the private collective serves; each layer's
-        `done` recorded once its rows are complete. ``max_programs`` caps the
-        gather's programs a layer (0: one a CU); only `start`'s prefill fork
-        passes one (`side_programs`), the caller that knows the lookup overlaps
-        compute. Inline it is the compute stream's own work and keeps every
-        CU."""
+    def _local_rows(self, rows):
+        """``rows`` (`_rows`'s) by head, [layer, row, local head, head_dim]:
+        where a lookup writes them."""
         host = self.host
-        stream = self.stream if stream is None else stream
+        return rows.view(len(host.layer_ids), rows.shape[1], host.local_heads, -1)
+
+    def _lookup(self, width, max_programs=0):
+        """Every layer's rows looked up from their hashed ids (`_snapshot`'s)
+        on the side stream, then published (`_assemble`). ``max_programs``
+        caps the gather's programs a layer (0: one a CU); only `start`'s
+        prefill fork passes one (`side_programs`), the caller that knows the
+        lookup overlaps compute."""
         rows = self._rows(width)
         self.gather(
             self.uva.row_ids[:, :width],
-            rows.view(len(host.layer_ids), width, host.local_heads, -1),
-            head_start=host.head_start,
-            local_heads=host.local_heads,
-            total_heads=host.total_heads,
+            self._local_rows(rows),
             max_programs=max_programs,
         )
+        self._assemble(width, rows, self.stream)
+
+    def _assemble(self, width, rows, stream):
+        """Publish a step's looked-up ``rows`` (`_rows`'s), on the current
+        stream, ``stream``: reassembled over TP by one all-gather where the
+        private collective serves, each layer's `done` recorded once its rows
+        are complete."""
+        host = self.host
         if self.collective is None:
             for i, layer in enumerate(host.layer_ids):
                 if host._tp_group is None:
@@ -232,11 +241,18 @@ class EngramStaging:
         self.step = step
         return EngramStagedRows(self, width)
 
-    def _snapshot(self, width):
+    def _snapshot(self, width, rows=None):
         """One launch: the compressed ids, the lookbacks (and a verify step's
         cursor candidates) before the cursor advance, they alias, and every
-        layer's row ids hashed from them (`uva.row_ids`, `_lookup`'s)."""
-        step, tables = self.step, self.uva.hash_tables
+        layer's row ids hashed from them (`uva.row_ids`, `_lookup`'s); given
+        ``rows`` (`_rows`'s), the rows those ids name looked up into them
+        instead."""
+        host, step, tables = self.host, self.step, self.uva.hash_tables
+        row_ids = gather = None
+        if rows is None:
+            row_ids = (host.layer_ids, self.uva.row_ids[:, :width])
+        else:
+            gather = (self.gather, self._local_rows(rows))
         batch = EngramBatch(
             compressed=self.compressed[:width],
             batch_ids=step.batch_ids[:width],
@@ -252,7 +268,8 @@ class EngramStaging:
             cursor_out=step.candidates,
             live=step.live,
             compress=(step.input_ids[:width], step.dead[:width]),
-            rows=(self.host.layer_ids, self.uva.row_ids[:, :width]),
+            row_ids=row_ids,
+            gather=gather,
         )
 
     def _advance_cursor(self, width):
@@ -293,23 +310,24 @@ class EngramStaging:
         if self._served:
             self._advance_cursor(width)
             return
-        host = self.host
-        self._snapshot(width)
-        compute = torch.cuda.current_stream(host.device)
         context = get_forward_context().context
         if graph_records_single_stream() or (
             context is not None and not context.is_prefill
         ):
             # A graph window kept on one stream (ATOM_GRAPH_SIDE_STREAMS), or a
-            # decode step: the lookup runs inline after the cursor advance,
-            # which reads the snapshot too, and `join` has no fork to close.
+            # decode step: the snapshot looks the rows up itself, before the
+            # cursor advance, and `join` has no fork to close.
             # On a decode step the fork and join cost the graph its other side
             # streams' overlap (the MoE's shared expert): 1 ms a 16-request TP4
             # step, for a lookup of a fraction of that.
             self._inline = True
+            rows = self._rows(width)
+            self._snapshot(width, rows)
             self._advance_cursor(width)
-            self._lookup(width, compute)
+            self._assemble(width, rows, torch.cuda.current_stream(self.host.device))
             return
+        self._snapshot(width)
+        compute = torch.cuda.current_stream(self.host.device)
         # Get the parent BEFORE entering the guard: waiting on ourselves
         # would neither order the inputs nor join the graph capture.
         self.stream.wait_stream(compute)
