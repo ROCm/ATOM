@@ -185,7 +185,7 @@ on the seconds.
 
 | Part | Recorded by | What it covers |
 | --- | --- | --- |
-| `prepare` | runner, host | From the start of `forward` to the upstream receive (stage 0: to the model call): staging, `prepare_model` and `run_model` up to the receive. It can hold waits for the device, so a large value is not host work alone: `forward` first waits for a staging slot when more forwards are queued than there are slots, and some models wait in `prepare_model` for an upload (state checkpoint copies, image inputs). |
+| `prepare` | runner, host | From the start of `forward` to the upstream receive (stage 0: to the model call): staging, `prepare_model` and `run_model` up to the receive. It can hold waits for the device, so a large value is not host work alone: `forward` first waits for a staging slot when more forwards are queued than there are slots, and some models wait for an upload, in `prepare_model` (state checkpoint copies) or in `run_model` before the model call (image inputs on stage 0). |
 | `recv_wait` | runner, host | The host's side of the receive, up to the model call: waiting for the upstream stage's metadata, which it sends once it has launched its forward, and issuing the receive of the hidden states (IPC ring or NCCL). Their arrival is the device's wait (`gpu_recv_wait`). 0 on stage 0. |
 | `launch` | runner, host | Issuing the model forward. |
 | `send` | runner, host | The host's side of handing the outputs to the next stage. Over the IPC boundary: the aux pack and issuing the ring copy, whose wait for a free slot is the copy stream's. Over NCCL: the previous step's `commit_pp_send_work` and issuing this step's sends. 0 on the last stage. |
@@ -212,7 +212,9 @@ Reading them:
   `loop_report` or `loop_held`.
 - `atom:gpu_forward_seconds` times all of `run_model` from before the receive,
   so on a downstream stage its sum covers `gpu_recv_wait` + `gpu_forward`, and
-  what `run_model` queues around them. `gpu_forward` alone is the stage's compute.
+  what `run_model` queues around them. `gpu_forward` alone is the compute of the
+  stage's layers. No device part holds what runs outside the model call: the LM
+  head, sampling and drafts of the last stage, and a vision tower on stage 0.
 - Every series exists at zero from startup, and none without the timer. Stage 0
   has runner parts only: its engine loop is the scheduler's.
 - Only TP rank 0 of each stage records runner parts. When the stage's engine
