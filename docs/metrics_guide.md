@@ -172,13 +172,12 @@ individual step timestamps or request records.
 
 ### P/D send phases
 
-Observed on a Mooncake producer by the send worker that runs each write
-request, after its write-done went out. Labels: `dp_rank`, `pp_rank`,
-`tp_rank`, `phase`, `outcome`. Always on for a Mooncake producer.
+Timed on a server's Mooncake producer by the send worker that runs each write
+request. Labels: `dp_rank`, `pp_rank`, `tp_rank`, `phase`, `outcome`.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:pd_send_phase_seconds` | Histogram, s | One non-chunked write request (one request to one decode rank), by `phase`: `queue` (listener receipt, through the write ack and landing-partition sync, until a send worker takes it), `lookup` (until the worker starts the transfer), `write` (the whole transfer, until its last RDMA write returned), `notify` (the success write-done) and `total` (receipt to the last phase that ended, or to the failure). `outcome` is `ok` once the success write-done went out, else `failed`; a failed send observes only the phases it ended, plus `total`. |
+| `atom:pd_send_phase_seconds` | Histogram, s | One non-chunked write request (one request to one decode rank), by `phase`: `queue` (listener receipt, through the write ack and landing-partition sync, until a send worker takes it), `lookup` (until the worker starts the transfer), `write` (the whole transfer, until its last RDMA write returned), `notify` (the success write-done) and `total` (receipt to the end of `notify`). `outcome` is `ok` once the success write-done went out, else `failed`; a failed send observes only `total`, from its receipt to the failure. |
 
 The phases run back to back, so an `ok` send's four phases sum to its `total`.
 `write` is more than RDMA time: the worker also plans the request's descriptors
@@ -217,12 +216,18 @@ pairs' sends when some do.
 
 Each producer rank, or its send process, records under its own ranks. A rank's
 failed `total` is there from the start, at zero, so a rate over it shows the first
-failure; its other series appear with their first send: 150 exposition lines a rank
-without failures. Buckets run to the 120 s transfer deadline and are finer than the
-shared latency bounds between 15 and 75 ms.
-Recording costs four `time.monotonic()` reads and five histogram observations
-per send, after the write-done, so it is off the request's latency. The
-decode-side end-to-end wait is `atom:pd_kv_transfer_seconds` (Scheduler).
+failure; its other series appear with its first ok send. The buckets are the shared
+latency ones up to 10 s with 0.5, 15, 30, 75, 150, 300 and 750 ms added, then 30 s
+and the 120 s transfer deadline. A wait that runs into its 60 s limit fails the
+send, so it shows in the failed `total`, above 30 s. The decode-side end-to-end
+wait is `atom:pd_kv_transfer_seconds` (Scheduler).
+
+**Cost**: medians, measured on one CPU core with the real `prometheus_client` 0.25
+and multiprocess storage. Timing a send and queueing it takes 0.8 µs of the send
+worker. The process's `metrics-observer` thread makes the observations once a
+second, 10 µs a send, so a send reaches `/metrics` up to a second late. Each scrape
+reads every sample: a rank's 150 add 1.8 ms to it, a TP8 PP2 producer's 16 ranks
+29 ms. Without a metrics directory (`PROMETHEUS_MULTIPROC_DIR`) nothing is recorded.
 
 ### Prefix cache and KV reuse
 
@@ -300,19 +305,18 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 
 ### Process and exporter health
 
-`gc_collections`, `gc_collected`, `gc_uncollectable` and `gc_threshold`
-describe the API process's own collector, not the engine's — each interpreter
-keeps its own counters. With `--api-server-count` > 1 these series also carry a
-`process` label: `hub` for the process that owns the engine and `worker0`,
-`worker1`, ... for the front-end workers (published by each worker on the
-`ATOM_METRICS_UPDATE_INTERVAL_S` cadence). `gc_pause_seconds` covers the
-engine side instead: the pauses of the engine cores and ModelRunner workers.
+`gc_*` describe the API process's own collector, not the engine's — each
+interpreter keeps its own counters — but for `gc_pause_seconds`, which every
+serving process records. With `--api-server-count` > 1 every other series
+also carries a `process` label: `hub` for the process that owns the engine and
+`worker0`, `worker1`, ... for the front-end workers (published by each worker
+on the `ATOM_METRICS_UPDATE_INTERVAL_S` cadence).
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
 | `atom:gc_collections` / `atom:gc_collected` / `atom:gc_uncollectable` | Counter | Per-generation collections run, objects reclaimed, objects found unreclaimable. Labels: `generation`, plus `process` with `--api-server-count` > 1. `gc_collected` flat after startup means raising `ATOM_GC_THRESHOLD` costs nothing; growth means it would defer real work. |
 | `atom:gc_threshold` | Gauge | Collection threshold in effect. Labels: `generation`, plus `process` with `--api-server-count` > 1. |
-| `atom:gc_pause_seconds` | Histogram, s | Wall time of each collection in an engine core or ModelRunner worker, from the collector's start callback to its stop callback, finalizers included. Labels: `generation` (`0`-`2`) and `process`: the engine core's process name (`EngineCore`, `EngineCore_PP<k>`, `EngineCore_DP<d>`, `PrefillEngineCore`, `DecodeEngineCore`), or `<engine core>/<worker>` for a worker, for example `EngineCore_PP3/TP0`. Buckets start at 100 µs. |
+| `atom:gc_pause_seconds` | Histogram, s | Wall time of each collection, from the collector's start callback to its stop callback, finalizers included. Labels: `generation` (`0`-`2`), `process` (`api_server`, with `--api-server-count` > 1 also `api_server_worker<i>` for each front-end worker, `engine_core`, `model_runner`) and `dp_rank`, `pp_rank`, `tp_rank`, `engine_role` as on `atom:gpu_forward_seconds`, empty where a process has none, so no two processes share a series. Buckets start at 100 µs. |
 | `atom:metrics_snapshot_available` | Gauge, 0/1 | Whether a runtime snapshot has been collected successfully. |
 | `atom:metrics_refresh_errors` | Counter | Failed refreshes. Refresh failure, not scrape failure. |
 | `atom:metrics_last_refresh_timestamp_seconds` | Gauge, unix s | Timestamp of the last successful refresh. Stale value with a live scrape means the engine stopped answering. |
@@ -324,31 +328,20 @@ engine side instead: the pauses of the engine cores and ModelRunner workers.
 > delivery for CPU and the GIL. Both live in `/debug/gc_census`, which is asked
 > for rather than scraped.
 
-`atom:gc_pause_seconds` is on by default wherever a metrics directory exists
-(`PROMETHEUS_MULTIPROC_DIR`, set by `python -m atom.entrypoints.openai_server`);
-without one, as in offline inference, nothing is installed. Each engine core and
-worker then records three more histogram series, one per generation; a worker
-writes a histogram file even with the device timer off.
+`setup_process_gc` (`atom/utils/gc_utils.py`) installs one `gc.callbacks` entry in
+each serving process. It times every collection for `atom:gc_pause_seconds` where a
+metrics directory exists (`PROMETHEUS_MULTIPROC_DIR`, set by
+`python -m atom.entrypoints.openai_server`), and writes the `ATOM_GC_DEBUG` log.
 
-- **Recording.** A `gc.callbacks` entry reads `time.perf_counter` at the start
-  and stop of each collection and queues the pause. A collection can run while
-  the process holds `prometheus_client`'s multiprocess lock, which is not
-  reentrant, so the callback never observes; a daemon thread
-  (`gc-pause-metrics`) observes the queue once a second. A pause therefore
-  reaches `/metrics` up to a second late. The cost is two callback calls per
-  collection, wherever it runs, and one thread wake per second per process;
-  no code is added to the step itself.
-- **Shared labels.** Series with the same labels are summed. With intra-GPU
-  disaggregation, the prefill and decode engines' workers are both
-  `EngineCore/TP<r>`. With DP and PP together, stage `k`'s engine core of every
-  DP replica is `EngineCore_PP<k>` (its workers stay apart:
-  `EngineCore_PP<k>/DP<d>TP<r>`).
-- **Recorded, not exported.** The engine cores and workers of an ATOMesh
-  standalone server (`USE_ATOMESH_ENTRYPOINTS=1`), and the workers of a
-  multi-node TP deployment on its other nodes: they write into a metrics
-  directory that no endpoint reads.
-- **Not timed.** The API server (its `gc_*` above), ATOMesh's own server process
-  and the P/D send process.
+- **Recording.** A collection can run while its thread holds `prometheus_client`'s
+  lock, which is not reentrant, so the callback only queues the pause. The
+  `metrics-observer` thread observes it, up to a second later. The callback adds
+  0.5 µs to every collection, also to those a step triggers, and a process's 39
+  samples add 0.5 ms to a scrape (measured as for the P/D send phases).
+- **Recorded, not exported.** Every process of an ATOMesh standalone server
+  (`USE_ATOMESH_ENTRYPOINTS=1`), and the workers of a multi-node TP deployment on
+  its other nodes: no endpoint reads their metrics directory.
+- **Not timed.** The P/D send process and the weight cache daemon.
 
 ---
 
@@ -403,6 +396,7 @@ it on the event loop before rendering in a worker thread.
 | `metrics/scheduler.py` | Scheduler observations using standard Histograms. |
 | `metrics/gpu.py` | Bounded device-event lifecycle and standard Histograms. |
 | `metrics/pd_transfer.py` | P/D producer send phase timing and its Histogram. |
-| `metrics/gc_pause.py` | Engine core and worker GC pause timing: the `gc.callbacks` entry and its flush thread. |
+| `metrics/gc_pause.py` | The GC pause Histogram, one process's series. |
+| `metrics/background.py` | The thread that makes the observations other threads queue. |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |
