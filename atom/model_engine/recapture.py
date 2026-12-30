@@ -29,6 +29,9 @@ logger = logging.getLogger("atom")
 
 RECAPTURE_CMD = "recapture"
 DEFAULT_CAPTURE_TIMEOUT_S = 120.0
+#: At most this, and half of the capture's time, goes to the KV transfers in flight:
+#: the peers wait meanwhile in the capture's first vote.
+KV_WAIT_S = 30.0
 
 
 class _AgreementBroken(RuntimeError):
@@ -323,9 +326,12 @@ class UtilityRecapture:
         return True
 
     def handle(self, handler, args: dict, remaining_timeout_fn) -> tuple[dict, bool]:
-        capture_timeout = remaining_timeout_fn(args, DEFAULT_CAPTURE_TIMEOUT_S)
-        if args.get("dp_sync") and handler.engine.dp_group is not None:
-            capture_timeout = max(capture_timeout, 1.0)
+        def capture_timeout() -> float:
+            left = remaining_timeout_fn(args, DEFAULT_CAPTURE_TIMEOUT_S)
+            if args.get("dp_sync") and handler.engine.dp_group is not None:
+                return max(left, 1.0)
+            return left
+
         if handler.engine.dp_group is not None and not args.get("dp_sync"):
             reply = {
                 "cmd": RECAPTURE_CMD,
@@ -347,7 +353,9 @@ class UtilityRecapture:
             try:
                 # The capture writes to KV blocks, and a DP rank may have started a
                 # save after it answered `drained`.
-                handler.engine.finish_kv_transfers(time.monotonic() + capture_timeout)
+                handler.engine.finish_kv_transfers(
+                    time.monotonic() + min(KV_WAIT_S, capture_timeout() / 2)
+                )
                 handler.scheduler.release_held_kv()
             except Exception as exc:
                 logger.exception(f"{handler.label}: release_held_kv failed")
@@ -357,7 +365,7 @@ class UtilityRecapture:
         )
         try:
             replies = handler.runner_mgr.utility_rpc(
-                "recapture_graphs", payload, timeout=capture_timeout
+                "recapture_graphs", payload, timeout=capture_timeout()
             )
         except Exception as exc:
             logger.exception(f"{handler.label}: recapture utility_rpc failed")

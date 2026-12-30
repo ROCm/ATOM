@@ -242,8 +242,15 @@ def test_the_kv_transfers_in_flight_end_before_the_capture_writes():
     # One that never reports back: the engine votes no, and nothing is written.
     runners.asked.clear()
     rounds[0] = 1 << 30
-    result = handler._handle_recapture({"timeout": 0.05})["result"]
+    result = handler._handle_recapture({"deadline": time.time() + 1})["result"]
     assert result["status"] == "refused" and "still in flight" in result["error"]
+    assert 0 < runners.timeouts["recapture_graphs"] <= 0.5  # the wait came out of it
+    # Its peers are in the capture's first vote meanwhile: time is left to vote no.
+    waits = []
+    engine.finish_kv_transfers = lambda by: waits.append(by - time.monotonic())
+    for args in ({}, {"timeout": 10}):
+        handler._handle_recapture(args)
+    assert 29 < waits[0] <= 30 and 4 < waits[1] <= 5
 
 
 def test_a_rank_whose_graphs_could_not_be_recorded_fails_the_whole_engine():

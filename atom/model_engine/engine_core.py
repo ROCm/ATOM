@@ -629,8 +629,8 @@ class EngineCore:
 
     def finish_kv_transfers(self, deadline: float) -> None:
         """Wait until the KV transfers in flight have reported back, or raise at
-        *deadline*. Starts none, but for the GET of a load parked on its lease
-        renewal (``ATOM_STORE_ASYNC_RENEW``)."""
+        *deadline*. What finished requests still owe goes out meanwhile, a transfer
+        no request waits for does not (`build_drain_meta`)."""
         if self.has_pending_kv_work():
             logger.info(
                 f"{self.label}: waiting up to "

@@ -85,7 +85,9 @@ Body (all optional): `{"timeout": 300, "capture_timeout": 120}`, seconds in `(0,
 waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer never reached);
 the engines call it a little before `capture_timeout` is over, so that their answer arrives in time.
 It cannot tell a slow capture from a stuck one, and its verdict (`wedged`, below) is final: give
-it well more than the capture at start-up took (the `cudagraph capture ... cost` line of the log). One
+it well more than the capture at start-up took (the `cudagraph capture ... cost` line of the log). Before
+it captures, an engine waits for its KV transfers in flight, for at most 30 s and half of `capture_timeout`;
+if they do not end, no graph is dropped and the call is a 409. One
 call at a time: a second one while the first runs is a 409.
 
 200, every engine has its graphs again:

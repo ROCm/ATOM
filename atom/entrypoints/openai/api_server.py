@@ -4916,7 +4916,8 @@ async def stop_profile():
 
 
 class RecaptureRequest(BaseModel):
-    """`timeout` bounds the drain, `capture_timeout` the capture itself (seconds)."""
+    """`timeout` bounds the drain, `capture_timeout` the capture with its wait for the
+    KV transfers in flight (seconds)."""
 
     timeout: float = Field(300.0, gt=0, le=3600)
     capture_timeout: float = Field(DEFAULT_CAPTURE_TIMEOUT_S, gt=0, le=3600)
@@ -4928,8 +4929,9 @@ async def recapture(raw_request: Request):
     (``LLMEngine.recapture``). Off (404) unless ``ATOM_ENABLE_RECAPTURE=1``. 200 with the
     report when every engine has its graphs again. 500 with the report otherwise: the
     engines serve eagerly and a later call tries again, unless ``restart_required``. 409:
-    no graph was dropped (an engine cannot, a rank is not ready, a restart is required
-    already, or another recapture is running: one drain at a time). 504: the drain missed
+    no graph was dropped (an engine cannot, a rank is not ready, a KV transfer does not
+    end, a restart is required already, or another recapture is running: one drain at a
+    time). 504: the drain missed
     its deadline. The blocking work runs in a thread: /health and /metrics never wait for
     it.
     """
