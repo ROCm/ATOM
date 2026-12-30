@@ -321,21 +321,30 @@ def test_fences_reuse_events_and_retire_them_after_the_record_limit(monkeypatch)
     assert fences._retired == []
 
 
-def _hip_handle(kind: int) -> bytes:
+def _hip_handle(kind: int, pid: int | None = None) -> bytes:
     """A HIP interprocess event handle: type, creator pid, payload."""
-    return (kind.to_bytes(4, "little") + os.getpid().to_bytes(4, "little")).ljust(
-        64, b"\0"
-    )
+    pid = os.getpid() if pid is None else pid
+    return (kind.to_bytes(4, "little") + pid.to_bytes(4, "little")).ljust(64, b"\0")
 
 
 _SHARED_SIGNAL = _hip_handle(1)
-_EMULATED = [_hip_handle(0), b"/hip_4242_0".ljust(64, b"\0"), b""]
+# The last two are a shared-signal handle of another process and an event
+# whose handle cannot be read: neither may be pooled as a shared one.
+_EMULATED = [
+    _hip_handle(0),
+    b"/hip_4242_0".ljust(64, b"\0"),
+    b"",
+    _hip_handle(1, os.getpid() + 1),
+    RuntimeError("no IPC handle"),
+]
 
 
 class _HipEvent(_FakeEvent):
     handle = _SHARED_SIGNAL
 
     def ipc_handle(self):
+        if isinstance(self.handle, Exception):
+            raise self.handle
         return self.handle
 
 
@@ -354,7 +363,7 @@ def _hip_events(monkeypatch, handle, done=True):
 @pytest.mark.parametrize(
     "handle, shared",
     [(_SHARED_SIGNAL, True)] + [(h, False) for h in _EMULATED],
-    ids=["shared-signal", "emulated", "name-only", "empty"],
+    ids=["shared-signal", "emulated", "name-only", "empty", "other-pid", "unreadable"],
 )
 def test_inline_fences_record_an_emulated_hip_event_only_once(
     monkeypatch, handle, shared
@@ -383,7 +392,9 @@ class _NoScan(list):
         raise AssertionError("scanned the pool")
 
 
-@pytest.mark.parametrize("handle", [_SHARED_SIGNAL, _EMULATED[0]])
+@pytest.mark.parametrize(
+    "handle", [_SHARED_SIGNAL, _EMULATED[0]], ids=["shared-signal", "emulated"]
+)
 def test_fences_answer_for_the_last_recorded_fence_without_a_scan(monkeypatch, handle):
     """Every transfer of a step asks about the fence recorded last."""
     _hip_events(monkeypatch, handle)
