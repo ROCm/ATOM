@@ -465,17 +465,6 @@ def test_a_follower_on_a_pd_producer(monkeypatch, stateful):
     assert engine.computed[follower.id] <= 8 + 3 * BLOCK
 
 
-class _Tier(_Connector):
-    """An offload tier that loads early and holds the first `hit` tokens."""
-
-    def __init__(self, hit):
-        super().__init__()
-        self.match = (hit, True)
-
-    def should_park_partial_prefill_for_load(self, seq):
-        return False
-
-
 @pytest.mark.parametrize("hit, loads", [(32, False), (596, True)])
 def test_a_tier_load_waits_unless_it_brings_the_prompt_end(monkeypatch, hit, loads):
     """The early load starts it on any step, ahead of admission: it asks too."""
