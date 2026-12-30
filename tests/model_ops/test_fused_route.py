@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """CPU checks of where `FusedRoute` takes a layer's routing and where
-`FusedMoE` uses it. The kernel itself: test_fused_route_gpu.py."""
+`FusedMoE` uses it. The kernel itself: tests/gpu/model_ops/test_fused_route.py."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -274,6 +274,8 @@ def _forward_layer(
     }
     for name, value in values.items():
         setattr(layer, name, value)
+    # What `FusedMoE.__init__` binds.
+    layer.expert_pass = layer._run_experts
     context = SimpleNamespace(
         is_dummy_run=False,
         pcp_split=False,
@@ -318,6 +320,54 @@ def test_forward_takes_the_placed_routes_where_no_gather_moves_rows(
     applied = method.apply.call_args.kwargs
     assert applied["topk_weights"] is placed[0]
     assert applied["topk_ids"] is placed[1]
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_the_dwdp_runtime_rebinds_the_forwards_expert_pass(fr, monkeypatch, bound):
+    """`init_dwdp_runtime` binds each target MoE layer's expert pass to the
+    runtime's run on the staged table, and the forward takes the bound pass;
+    unbound, the layer's own `_run_experts` runs as is."""
+    import sys
+
+    from atom.model_ops.fused_moe import dwdp
+
+    layer, method, _, placed = _forward_layer(
+        fr, monkeypatch, dp_world=2, all2all=False
+    )
+    layer.prefix = "model.layers.0.mlp.experts"
+    staged = []
+
+    class Runtime:
+        def __init__(self, layers, rank, world, device, group):
+            assert layers == [layer]
+
+        def run(self, i, owner, fn, /, *args, **kwargs):
+            staged.append((i, owner))
+            return fn(*args, **kwargs)
+
+    if bound:
+        group = SimpleNamespace(rank_in_group=0, world_size=2, cpu_group=None)
+        monkeypatch.setitem(
+            sys.modules,
+            "aiter.dist.parallel_state",
+            SimpleNamespace(get_dp_group=lambda: group),
+        )
+        monkeypatch.setattr(dwdp, "DWDPRuntime", Runtime)
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+        model = torch.nn.Module()
+        model.experts = layer
+        runner = SimpleNamespace(
+            model=model,
+            device="cpu",
+            config=SimpleNamespace(speculative_config=None),
+        )
+        dwdp.init_dwdp_runtime(runner)
+        # Bound once: a second runtime would stage inside the first.
+        with pytest.raises(RuntimeError, match="already rebound"):
+            dwdp.init_dwdp_runtime(runner)
+    layer.forward_impl(torch.randn(ROWS, 8), torch.randn(ROWS, 384))
+    assert staged == ([(0, layer)] if bound else [])
+    assert method.apply.call_args.kwargs["topk_ids"] is placed[1]
 
 
 @pytest.mark.parametrize(

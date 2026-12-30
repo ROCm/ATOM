@@ -5,7 +5,7 @@
 linears take one (`mxfp8_input_config`), which quant configs put
 `GemmaRMSNorm` in its per_1x32 FP8 mode, how `DSparkGQADecoderLayer` hands
 the quantized input on (`x_scale`), and when several linears' rows concatenate
-into one GEMM (`concat_row_shards`, the draft's context K/V), and that the
+into one GEMM (`concat_linears`, the draft's context K/V), and that the
 MiniMax-M3.1 draft layer, built through its own `__init__`, wires its norms and
 `qkv_proj` that way. CPU."""
 
@@ -176,14 +176,14 @@ _M3_CONFIG = SimpleNamespace(
 def _m3_layer(m, monkeypatch, native_mxfp8, tp=1, first=True, arch="gfx950", pull=True):
     """`M3DSparkDecoderLayer` through its own `__init__` at TP ``tp`` (rank 0),
     on a native 1x32 FP8 checkpoint config or an unquantized one. Only the TP
-    size, the arch, aiter's pull MXFP8 probe and the rope (which build no
+    size, the arch, aiter's pull MXFP8 switch and the rope (which build no
     linear or norm) are stood in."""
     group = SimpleNamespace(world_size=tp, rank_in_group=0)
     monkeypatch.setattr(m.linear, "get_tp_group", lambda: group)
     for mod in (m.m3, m.m3_mlp, m.layernorm):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: tp)
     monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: arch)
-    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: pull)
+    monkeypatch.setattr(m.layernorm, "pull_mxfp8_enabled", lambda: pull)
     monkeypatch.setattr(m.m3, "get_rope", lambda *a, **k: torch.nn.Identity())
     qc = None
     if native_mxfp8:
@@ -276,10 +276,14 @@ def _shard(rows=4, **kw):
 
 def test_shards_of_one_layout_concatenate(m):
     a, b = _shard(), _shard(weight=torch.ones(4, 8))
-    got = m.draft.concat_row_shards([a, b])
+    got = m.draft.concat_linears([a, b])
     assert torch.equal(got.weight, torch.cat([a.weight, b.weight]))
     assert torch.equal(got.weight_scale, torch.cat([a.weight_scale, b.weight_scale]))
-    assert (got.group_rows, got.width, got.weight.is_shuffled) == (1, 4, False)
+    assert (
+        got.native_a8_group_rows,
+        got.output_size_per_linear,
+        got.weight.is_shuffled,
+    ) == (1, 4, False)
 
 
 @pytest.mark.parametrize(
@@ -295,10 +299,10 @@ def test_shards_of_one_layout_concatenate(m):
 )
 def test_shards_that_one_gemm_cannot_serve_do_not_concatenate(m, kw):
     other = _shard(**kw)
-    assert m.draft.concat_row_shards([_shard(), other]) is None
+    assert m.draft.concat_linears([_shard(), other]) is None
     # a shard that is not native A8, runs bf16 or has a bias: not even alone
     if {"runs_bf16", "bias"} & kw.keys() or kw.get("native_a8_group_rows", 1) is None:
-        assert m.draft.concat_row_shards([other, other]) is None
+        assert m.draft.concat_linears([other, other]) is None
 
 
 @pytest.mark.parametrize(
@@ -349,7 +353,7 @@ def test_the_folded_mxfp8_norm_returns_the_fused_ops_outputs_in_order(m, monkeyp
     `_pre_norm` unpacks."""
     monkeypatch.setattr(m.layernorm, "get_tensor_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(m.layernorm, "get_gfx_runtime", lambda: "gfx950")
-    monkeypatch.setattr(m.layernorm, "_aiter_pull_mxfp8", lambda: True)
+    monkeypatch.setattr(m.layernorm, "pull_mxfp8_enabled", lambda: True)
     norm = _norm(m, "per_1x32", mxfp8_out=True, fused_allreduce=True)
     assert norm.fused_allreduce and norm.mxfp8_quant
     x, residual = torch.randn(3, 64), torch.randn(3, 64)

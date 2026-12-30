@@ -29,6 +29,7 @@ Locking: one lock guards the LRU, the prefix index and the counters; hashing,
 splitting, encoding, comparing and assembling ids all run outside it.
 """
 
+import array
 import hashlib
 import logging
 import sys
@@ -93,7 +94,7 @@ class _Prefix(NamedTuple):
 
 
 class PrefixEncoding(NamedTuple):
-    token_ids: list[int]
+    token_ids: list[int] | array.array
     block_hashes: PrefixBlockHashes | None
 
 

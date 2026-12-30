@@ -27,7 +27,7 @@ import triton.language as tl
 from aiter.ops.triton._triton_kernels.quant.quant import _mxfp8_quant_op
 
 from atom.model_ops.blockscale_kernels.quantization import fp8_groups
-from atom.model_ops.v4_kernels.pool_index import window_row
+from atom.model_ops.v4_kernels.pool_index import prefill_commit_row, window_row
 
 # A token's query heads rotated by one program rather than one each. The
 # per-head programs each move one 64-element tail, so a launch of hundreds of
@@ -37,9 +37,19 @@ from atom.model_ops.v4_kernels.pool_index import window_row
 # reference.
 _HEAD_BLOCK = True
 
-# At this token count the norm grid is large enough for one-warp programs;
-# group-aligned Q splitting also reduces padding for the 1280-wide latent.
-_NORM_PREFILL_MIN_TOKENS = 768
+# `norm_rope_quant_window` launch by architecture: `(lanes_below,
+# split_from, short_warps)`. Below `lanes_below` tokens the Q and KV chains
+# get a program each; from `split_from` group-aligned Q splitting reduces
+# padding for the 1280-wide latent, and below it programs get `short_warps`
+# warps (one otherwise). gfx1250, measured on MI455X: one-warp programs at
+# every size, two lanes below 8192 tokens (decode 12 rows 1.78 -> 1.57 us,
+# prefill 2048 rows 3.47 -> 2.90 us; from 16384 rows the second program costs
+# more than it hides), the split from 4096 (neutral to slower below it).
+# Other architectures, gfx950's FP8 fused attention among them, keep one
+# program per token: four warps below 768 tokens, one warp and the split
+# from 768.
+_NORM_LAUNCH_BY_ARCH = {"gfx1250": (8192, 4096, 1)}
+_NORM_LAUNCH_DEFAULT = (0, 768, 4)
 
 # The MXFP8 query's heads quantized by one program rather than one each, with
 # the same bytes out. 8 heads on 2 warps, 64 heads at 1344 / 16384 tokens:
@@ -66,6 +76,13 @@ _FP8_HEADS_MIN_PROGRAMS_PER_CU = 2
 @functools.lru_cache
 def _cu_count(device):
     return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@functools.lru_cache
+def _arch_norm_launch():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return _NORM_LAUNCH_BY_ARCH.get(get_gfx_runtime(), _NORM_LAUNCH_DEFAULT)
 
 
 @functools.lru_cache
@@ -357,6 +374,91 @@ def _rope_window_kernel(
     PLANAR_RING: tl.constexpr,
     HEAD_BLOCK: tl.constexpr,
     FP8_HEADS: tl.constexpr,
+    QUERY_PROGRAMS: tl.constexpr,
+):
+    """`_rope_window_snapshot_kernel` without a prefill history: main's
+    arguments, so an unfused launch binds nothing it does not use."""
+    _rope_window_snapshot_kernel(
+        query,
+        kv,
+        cos,
+        sin,
+        positions,
+        qat,
+        values,
+        scales,
+        values_stride,
+        scales_stride,
+        query_values,
+        query_scales,
+        pool,
+        pool_scale,
+        None,
+        None,
+        None,
+        batches,
+        cu,
+        slots,
+        ring_start,
+        kv_stride,
+        tokens,
+        HEADS,
+        D,
+        ROPE,
+        RING_SLOTS,
+        SLOT_ROWS,
+        RING_STRIDE,
+        RUN_ROWS,
+        EMIT_QAT,
+        EMIT_PACKED,
+        EMIT_QUERY_FP8,
+        WRITE_RING,
+        PLANAR_RING,
+        HEAD_BLOCK,
+        FP8_HEADS,
+        QUERY_PROGRAMS,
+    )
+
+
+@triton.jit
+def _rope_window_snapshot_kernel(
+    query,
+    kv,
+    cos,
+    sin,
+    positions,
+    qat,
+    values,
+    scales,
+    values_stride,
+    scales_stride,
+    query_values,
+    query_scales,
+    pool,
+    pool_scale,
+    staged,
+    staged_scale,
+    cached,
+    batches,
+    cu,
+    slots,
+    ring_start,
+    kv_stride,
+    tokens,
+    HEADS: tl.constexpr,
+    D: tl.constexpr,
+    ROPE: tl.constexpr,
+    RING_SLOTS: tl.constexpr,
+    SLOT_ROWS: tl.constexpr,
+    RING_STRIDE: tl.constexpr,
+    RUN_ROWS: tl.constexpr,
+    EMIT_QAT: tl.constexpr,
+    EMIT_PACKED: tl.constexpr,
+    EMIT_QUERY_FP8: tl.constexpr,
+    WRITE_RING: tl.constexpr,
+    PLANAR_RING: tl.constexpr,
+    HEAD_BLOCK: tl.constexpr,
+    FP8_HEADS: tl.constexpr,
     QUERY_PROGRAMS: tl.constexpr,  # a token's query slots
 ):
     """One program per (token, slot); slot `QUERY_PROGRAMS` of a token is its KV.
@@ -424,7 +526,26 @@ def _rope_window_kernel(
         if EMIT_PACKED:
             tl.store(values + token * values_stride + dim, tl.reshape(quantized, (D,)))
             tl.store(scales + token * scales_stride + tl.arange(0, D // 32), code)
-        if WRITE_RING:
+        if staged is not None:
+            _snapshot_commit_prefill_row(
+                token,
+                position,
+                quantized,
+                code,
+                pool,
+                pool_scale,
+                staged,
+                staged_scale,
+                positions,
+                batches,
+                cu,
+                slots,
+                cached,
+                D,
+                RING_SLOTS,
+                16,
+            )
+        elif WRITE_RING:
             _store_ring(
                 quantized,
                 code,
@@ -512,6 +633,7 @@ def rope_quant_window(
     scales=None,
     ring=None,
     query_fp8=None,
+    prefill_history=None,
 ):
     """Rotate `query`, optionally quantizing it, and write the requested KV sinks.
 
@@ -525,6 +647,8 @@ def rope_quant_window(
     `ring`'s pool is either `(data, scale)` with contiguous uint8 planes or a
     `[rows, head_dim]` BF16 tensor. `window_row` returns a row index in both
     layouts; the data and scale planes have their own row strides.
+    With prefill_history the KV program snapshots the old ring into staging
+    before committing the new row; values/scales receive the current rows.
     """
     tokens, heads, dim = query.shape
     kv_half = ring is not None or qat is not None or values is not None
@@ -547,6 +671,51 @@ def rope_quant_window(
     )
     fp8_heads = 1 if query_fp8 is None else _fp8_heads(tokens, heads, query.device)
     query_programs = 1 if head_block else heads // fp8_heads
+    if prefill_history is not None:
+        # The fused prefill producer: always a KV half into planar `ring` rows.
+        _rope_window_snapshot_kernel[(tokens * (query_programs + 1),)](
+            query,
+            kv,
+            cos,
+            sin,
+            positions,
+            qat,
+            values,
+            scales.view(torch.uint8),
+            values.stride(-2),
+            scales.stride(-2),
+            query_values,
+            None if query_scales is None else query_scales.view(torch.uint8),
+            pool,
+            pool_scale,
+            *prefill_history,
+            step.swa_cached_until,
+            step.batch_ids,
+            step.cu_seqlens_q,
+            step.slots,
+            window.ring_start,
+            kv.stride(0),
+            tokens,
+            HEADS=heads,
+            D=dim,
+            ROPE=rope_dim,
+            RING_SLOTS=window.ring_slots,
+            SLOT_ROWS=window.slot_rows,
+            RING_STRIDE=window.ring_stride,
+            RUN_ROWS=window.run_rows,
+            PLANAR_RING=planar_ring,
+            EMIT_QAT=qat is not None,
+            EMIT_PACKED=True,
+            EMIT_QUERY_FP8=query_fp8 is not None,
+            WRITE_RING=True,
+            HEAD_BLOCK=head_block,
+            FP8_HEADS=fp8_heads,
+            QUERY_PROGRAMS=query_programs,
+            num_warps=(
+                2 if fp8_heads > 1 else max(1, dim * query.element_size() // (64 * 16))
+            ),
+        )
+        return
     _rope_window_kernel[(tokens * (query_programs + kv_half),)](
         query,
         kv if kv_half else query,
@@ -591,6 +760,91 @@ def rope_quant_window(
 
 
 @triton.jit
+def _snapshot_commit_prefill_row(
+    token,
+    position,
+    quantized,
+    code,
+    history,
+    history_scale,
+    staged,
+    staged_scale,
+    positions,
+    batches,
+    cu,
+    slots,
+    cached,
+    D: tl.constexpr,
+    RING: tl.constexpr,
+    STAGE_ROWS: tl.constexpr,
+):
+    batch = tl.load(batches + token)
+    slot = tl.full((), -1, tl.int64)
+    commit_row = tl.full((), -1, tl.int64)
+    if batch >= 0:
+        slot = tl.load(slots + batch).to(tl.int64)
+        begin = tl.load(cu + batch)
+        end = tl.load(cu + batch + 1)
+        cached_until = tl.load(cached + batch)
+        if slot >= 0 and token == begin:
+            # First KV CTA copies the complementary, never-overwritten
+            # rows. No extra history CTAs.
+            final_position = tl.load(positions + end - 1)
+            writes = tl.maximum(
+                0,
+                tl.minimum(
+                    tl.minimum(end - begin, RING), final_position - cached_until + 1
+                ),
+            )
+            remaining = RING - writes
+            for offset in range(0, remaining, STAGE_ROWS):
+                index = offset + tl.arange(0, STAGE_ROWS)
+                history_row = (final_position + 1 + index) % RING
+                mask = index < remaining
+                hd = tl.arange(0, D)
+                hg = tl.arange(0, D // 32)
+                history_src = slot * RING + history_row
+                history_dst = batch.to(tl.int64) * RING + history_row
+                prior_data = tl.load(
+                    history + history_src[:, None] * D + hd[None, :],
+                    mask[:, None],
+                    other=0,
+                )
+                prior_scale = tl.load(
+                    history_scale + history_src[:, None] * (D // 32) + hg[None, :],
+                    mask[:, None],
+                    other=0,
+                )
+                tl.store(
+                    staged + history_dst[:, None] * D + hd[None, :],
+                    prior_data,
+                    mask[:, None],
+                )
+                tl.store(
+                    staged_scale + history_dst[:, None] * (D // 32) + hg[None, :],
+                    prior_scale,
+                    mask[:, None],
+                )
+        commit_row = prefill_commit_row(token, position, end, slot, cached_until, RING)
+    row = position % RING
+    d = tl.arange(0, D)
+    g = tl.arange(0, D // 32)
+    if commit_row >= 0:
+        # The sole writer owns the snapshot too. No other program reads
+        # this persistent row, and both old planes are loaded before stores.
+        old_data = tl.load(history + commit_row * D + d)
+        old_scale = tl.load(history_scale + commit_row * (D // 32) + g)
+        dst = batch.to(tl.int64) * RING + row
+        tl.store(staged + dst * D + d, old_data)
+        tl.store(staged_scale + dst * (D // 32) + g, old_scale)
+        tl.store(
+            history + commit_row * D + d,
+            tl.reshape(quantized, (D,)).to(tl.uint8, bitcast=True),
+        )
+        tl.store(history_scale + commit_row * (D // 32) + g, code)
+
+
+@triton.jit
 def _norm_rope_window_kernel(
     q,
     kv,
@@ -628,10 +882,102 @@ def _norm_rope_window_kernel(
     EMIT_PACKED: tl.constexpr,
     WRITE_RING: tl.constexpr,
     PLANAR_RING: tl.constexpr,
+    LANES: tl.constexpr,
+):
+    """`_norm_rope_window_snapshot_kernel` without a prefill history, as
+    `_rope_window_kernel` is for its body."""
+    _norm_rope_window_snapshot_kernel(
+        q,
+        kv,
+        q_weight,
+        kv_weight,
+        q_values,
+        q_scales,
+        cos,
+        sin,
+        positions,
+        values,
+        scales,
+        values_stride,
+        scales_stride,
+        pool,
+        pool_scale,
+        None,
+        None,
+        None,
+        batches,
+        cu,
+        slots,
+        ring_start,
+        q_stride,
+        kv_stride,
+        eps_q,
+        eps_kv,
+        KQ,
+        BLOCK_KQ,
+        SPLIT_Q,
+        Q_AMAX_FLOOR,
+        D,
+        ROPE,
+        RING_SLOTS,
+        SLOT_ROWS,
+        RING_STRIDE,
+        RUN_ROWS,
+        EMIT_PACKED,
+        WRITE_RING,
+        PLANAR_RING,
+        LANES,
+    )
+
+
+@triton.jit
+def _norm_rope_window_snapshot_kernel(
+    q,
+    kv,
+    q_weight,
+    kv_weight,
+    q_values,
+    q_scales,
+    cos,
+    sin,
+    positions,
+    values,
+    scales,
+    values_stride,
+    scales_stride,
+    pool,
+    pool_scale,
+    staged,
+    staged_scale,
+    cached,
+    batches,
+    cu,
+    slots,
+    ring_start,
+    q_stride,
+    kv_stride,
+    eps_q,
+    eps_kv,
+    KQ: tl.constexpr,
+    BLOCK_KQ: tl.constexpr,
+    SPLIT_Q: tl.constexpr,
+    Q_AMAX_FLOOR: tl.constexpr,
+    D: tl.constexpr,
+    ROPE: tl.constexpr,
+    RING_SLOTS: tl.constexpr,
+    SLOT_ROWS: tl.constexpr,
+    RING_STRIDE: tl.constexpr,
+    RUN_ROWS: tl.constexpr,
+    EMIT_PACKED: tl.constexpr,
+    WRITE_RING: tl.constexpr,
+    PLANAR_RING: tl.constexpr,
+    LANES: tl.constexpr,
 ):
     """One program per token: Q's RMSNorm to MXFP8, and the KV row's RMSNorm
-    through `_rope_window_kernel`'s KV chain. `SPLIT_Q` holds Q as a
-    `BLOCK_KQ` head and a power-of-two tail rather than one padded tile.
+    through `_rope_window_kernel`'s KV chain. `LANES` 2 gives each token two
+    programs, one per chain, so a short grid runs them side by side.
+    `SPLIT_Q` holds Q as a `BLOCK_KQ` head and a power-of-two tail rather than
+    one padded tile.
 
     This extends AITER's dual latent RMSNorm with ATOM's window addressing.
     Compared with `DualRMSNormMXFP8` followed by `rope_quant_window`, it
@@ -640,19 +986,107 @@ def _norm_rope_window_kernel(
     `_mxfp8_quant_op`; the KV chain shares `_quantized_values` and `_store_ring`
     with the unfused attention path.
     """
+    dim = tl.arange(0, D)
+    activation = kv.dtype.element_ty
+    token = tl.program_id(0).to(tl.int64)
+    if LANES == 2:
+        lane = tl.program_id(1)
+    else:
+        lane = 0
+    if lane == 0:
+        _norm_q_mxfp8(
+            q,
+            q_weight,
+            q_values,
+            q_scales,
+            token,
+            q_stride,
+            eps_q,
+            KQ,
+            BLOCK_KQ,
+            SPLIT_Q,
+            Q_AMAX_FLOOR,
+        )
+    if lane == LANES - 1:
+        gk = tl.load(kv_weight + dim).to(tl.float32)
+        xk = tl.load(kv + token * kv_stride + dim).to(tl.float32)
+        # Rounded where the dual RMSNorm stored its BF16 row, for the same bytes.
+        normed = (
+            (xk * tl.math.rsqrt((tl.sum(xk * xk, axis=-1) / D) + eps_kv) * gk)
+            .to(activation)
+            .to(tl.float32)
+        )
+        position = tl.load(positions + token)
+        quantized, code, step = _quantized_values(
+            normed, activation, position, cos, sin, D, ROPE
+        )
+        if EMIT_PACKED:
+            tl.store(values + token * values_stride + dim, tl.reshape(quantized, (D,)))
+            tl.store(scales + token * scales_stride + tl.arange(0, D // 32), code)
+        if staged is not None:
+            _snapshot_commit_prefill_row(
+                token,
+                position,
+                quantized,
+                code,
+                pool,
+                pool_scale,
+                staged,
+                staged_scale,
+                positions,
+                batches,
+                cu,
+                slots,
+                cached,
+                D,
+                RING_SLOTS,
+                16,
+            )
+        elif WRITE_RING:
+            _store_ring(
+                quantized,
+                code,
+                step,
+                token,
+                position,
+                pool,
+                pool_scale,
+                batches,
+                cu,
+                slots,
+                ring_start,
+                D,
+                RING_SLOTS,
+                SLOT_ROWS,
+                RING_STRIDE,
+                RUN_ROWS,
+                PLANAR_RING,
+            )
+
+
+@triton.jit
+def _norm_q_mxfp8(
+    q,
+    q_weight,
+    q_values,
+    q_scales,
+    token,
+    q_stride,
+    eps_q,
+    KQ: tl.constexpr,
+    BLOCK_KQ: tl.constexpr,
+    SPLIT_Q: tl.constexpr,
+    Q_AMAX_FLOOR: tl.constexpr,
+):
     groups: tl.constexpr = BLOCK_KQ // 32
     cols = tl.arange(0, BLOCK_KQ)
     mask = cols < KQ
     group = tl.arange(0, groups)
-    dim = tl.arange(0, D)
-    activation = kv.dtype.element_ty
     g = tl.load(q_weight + cols, mask=mask, other=0.0).to(tl.float32)
-    gk = tl.load(kv_weight + dim).to(tl.float32)
     if SPLIT_Q:
         TAIL: tl.constexpr = KQ - BLOCK_KQ
         cols_t = BLOCK_KQ + tl.arange(0, TAIL)
         g_t = tl.load(q_weight + cols_t).to(tl.float32)
-    token = tl.program_id(0).to(tl.int64)
     x = tl.load(q + token * q_stride + cols, mask=mask, other=0.0).to(tl.float32)
     if SPLIT_Q:
         x_t = tl.load(q + token * q_stride + cols_t).to(tl.float32)
@@ -685,41 +1119,6 @@ def _norm_rope_window_kernel(
         mask=group < KQ // 32,
     )
 
-    xk = tl.load(kv + token * kv_stride + dim).to(tl.float32)
-    # Rounded where the dual RMSNorm stored its BF16 row, for the same bytes.
-    normed = (
-        (xk * tl.math.rsqrt((tl.sum(xk * xk, axis=-1) / D) + eps_kv) * gk)
-        .to(activation)
-        .to(tl.float32)
-    )
-    position = tl.load(positions + token)
-    quantized, code, step = _quantized_values(
-        normed, activation, position, cos, sin, D, ROPE
-    )
-    if EMIT_PACKED:
-        tl.store(values + token * values_stride + dim, tl.reshape(quantized, (D,)))
-        tl.store(scales + token * scales_stride + tl.arange(0, D // 32), code)
-    if WRITE_RING:
-        _store_ring(
-            quantized,
-            code,
-            step,
-            token,
-            position,
-            pool,
-            pool_scale,
-            batches,
-            cu,
-            slots,
-            ring_start,
-            D,
-            RING_SLOTS,
-            SLOT_ROWS,
-            RING_STRIDE,
-            RUN_ROWS,
-            PLANAR_RING,
-        )
-
 
 def norm_rope_quant_window(
     q,
@@ -736,12 +1135,15 @@ def norm_rope_quant_window(
     scales=None,
     ring=None,
     q_out=None,
+    prefill_history=None,
 ):
     """The dual RMSNorm and `rope_quant_window`'s KV half in one launch.
 
     Returns Q's `(e4m3, e8m0)` pair, as `DualRMSNormMXFP8` does; the KV row
     goes to `values`/`scales` (an FP8 attention's extend rows) or `ring`
     (`(pool, step, window)`, a decode's store), and is not returned.
+    With `prefill_history`, as in `rope_quant_window`, the KV lane snapshots
+    the old ring into staging and commits the prefill's rows to `ring`.
     """
     tokens, q_dim = q.shape
     dim = kv.shape[-1]
@@ -759,12 +1161,13 @@ def norm_rope_quant_window(
     pool, pool_scale = pool if planar_ring else (pool, None)
     # A long prefill is bound by the padded lanes of a 2048-wide tile for a
     # 1280-wide Q; a decode bucket is too short to notice them.
+    lanes_below, split_from, short_warps = _arch_norm_launch()
     block_kq = triton.next_power_of_2(q_dim)
     tail = q_dim - block_kq // 2
     # Both pieces are reshaped into group-32 rows. In particular, a 32-wide
     # Q must stay unsplit: two 16-wide pieces contain no quantization group.
     split_q = (
-        tokens >= _NORM_PREFILL_MIN_TOKENS
+        tokens >= split_from
         and block_kq // 2 % 32 == 0
         and tail > 0
         and tail % 32 == 0
@@ -772,7 +1175,52 @@ def norm_rope_quant_window(
     )
     if split_q:
         block_kq //= 2
-    _norm_rope_window_kernel[(tokens,)](
+    lanes = 2 if tokens < lanes_below else 1
+    if prefill_history is not None:
+        _norm_rope_window_snapshot_kernel[(tokens, lanes)](
+            q,
+            kv,
+            q_norm.weight,
+            kv_norm.weight,
+            q_values,
+            q_scales.view(torch.uint8),
+            cos,
+            sin,
+            positions,
+            values,
+            scales.view(torch.uint8),
+            values.stride(-2),
+            scales.stride(-2),
+            pool,
+            pool_scale,
+            *prefill_history,
+            step.swa_cached_until,
+            step.batch_ids,
+            step.cu_seqlens_q,
+            step.slots,
+            window.ring_start,
+            q.stride(0),
+            kv.stride(0),
+            q_norm.eps,
+            kv_norm.eps,
+            KQ=q_dim,
+            BLOCK_KQ=block_kq,
+            SPLIT_Q=split_q,
+            Q_AMAX_FLOOR=q_amax_floor,
+            D=dim,
+            ROPE=rope_dim,
+            RING_SLOTS=window.ring_slots,
+            SLOT_ROWS=window.slot_rows,
+            RING_STRIDE=window.ring_stride,
+            RUN_ROWS=window.run_rows,
+            EMIT_PACKED=True,
+            WRITE_RING=True,
+            PLANAR_RING=planar_ring,
+            LANES=lanes,
+            num_warps=short_warps if tokens < split_from else 1,
+        )
+        return q_values, q_scales
+    _norm_rope_window_kernel[(tokens, lanes)](
         q,
         kv,
         q_norm.weight,
@@ -809,8 +1257,7 @@ def norm_rope_quant_window(
         EMIT_PACKED=values is not None,
         WRITE_RING=ring is not None,
         PLANAR_RING=planar_ring,
-        # Use more warps for short grids. Large prefills combine one warp
-        # with group-aligned Q splitting; the measured gain includes both.
-        num_warps=4 if tokens < _NORM_PREFILL_MIN_TOKENS else 1,
+        LANES=lanes,
+        num_warps=short_warps if tokens < split_from else 1,
     )
     return q_values, q_scales

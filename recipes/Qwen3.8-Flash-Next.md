@@ -97,6 +97,21 @@ and draft share the embedding and output head.
   it can fail MoE warmup on gfx950 due to an MoE dispatch limitation.
 - Video inference and long-context accuracy have not been validated.
 
+## Testing weight cache checkpoint changes
+
+On gfx950 and gfx942, where the PLE table is page-locked on the host by
+default (`ATOM_ENGRAM_UVA`), it can exceed the
+[host tensor limit](../docs/weight_cache.md#what-goes-through-the-daemon).
+For the [checkpoint change test](../docs/weight_cache_rules.md#check-a-change-of-checkpoint)
+with mono disabled, set `ATOM_ENGRAM_UVA=0` on both fresh and cached
+launches to keep the table in HBM. If it does not fit, run only the
+[hook test](../docs/weight_cache_rules.md#test-the-hook).
+
+`ATOM_ENGRAM_UVA` is outside the [cache key](../docs/weight_cache.md#cache-key).
+If you tried the host layout first, stop the test servers and run
+`python -m atom.model_loader.weight_cache shutdown` in the isolated test
+environment before restarting with the new setting.
+
 ## GSM8K evaluation
 
 Install the evaluation client:
@@ -118,7 +133,7 @@ lm_eval --model local-chat-completions \
 
 The model emits reasoning before its final answer, so allow enough output
 tokens to avoid truncation. The explicit stop string replaces GSM8K's default
-`Question:` stop, which can prematurely end a reasoning response.
+`Question:` stop, which can end a response early.
 The harness scores the final `content`, not `reasoning_content`.
 The timeout accommodates long requests under load; it does not change the
 generation limit or scoring. Set evaluation concurrency to suit the server's

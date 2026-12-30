@@ -16,6 +16,30 @@ from atom.model_engine.collective_rpc import DISCARD_WEIGHT_SYNC_CMD
 logger = logging.getLogger("atom")
 
 
+def _check_weight_scope(scope: str) -> None:
+    # A draft update is the common command with ``scope="draft"`` in every
+    # bucket; the engine routes it to the runners' draft updater.
+    if scope not in {"policy", "draft"}:
+        raise ValueError(f"invalid weight scope {scope!r}")
+
+
+def _scope_metadata(
+    scope: str,
+    expected_names,
+    *,
+    first_bucket: bool,
+    joint_draft_pending: bool = False,
+) -> dict:
+    metadata = {"scope": scope}
+    if joint_draft_pending and scope == "policy":
+        # The engine keeps serving fenced after this policy sync commits, until
+        # the draft half of the same joint version commits too.
+        metadata["joint_draft_pending"] = True
+    if first_bucket and expected_names is not None:
+        metadata["expected_names"] = list(expected_names)
+    return metadata
+
+
 def _serialized_weight_sync(func):
     """Hold CoreManager's session lock across every bucket and abort/finish."""
 
@@ -108,7 +132,15 @@ def _abort_weight_sync(core_mgr, path: str) -> None:
 
 
 @_serialized_weight_sync
-def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
+def load_weights_via_shm(
+    core_mgr,
+    weights,
+    bucket_size_mb: int = 2048,
+    *,
+    scope: str = "policy",
+    expected_names=None,
+    joint_draft_pending: bool = False,
+):
     """Load weights from a generator/iterator using shared memory.
 
     Tensor data is written to a POSIX shared-memory segment so that
@@ -137,6 +169,11 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
     total_params = 0
     started = False
     completed = False
+    first_bucket = True
+    _check_weight_scope(scope)
+    command = "update_weights_shm"
+    if scope == "draft" and expected_names is None:
+        raise ValueError("draft SHM weight load requires expected_names")
     try:
         offset = 0
         bucket_meta: dict = {}
@@ -153,11 +190,18 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
             if bucket_meta and offset + tensor_nbytes > bucket_size:
                 started = True
                 core_mgr.broadcast_utility_command_sync(
-                    "update_weights_shm",
+                    command,
                     shm_name=shm_name,
                     bucket_meta=bucket_meta,
                     is_last=False,
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
+                first_bucket = False
                 total_params += len(bucket_meta)
                 bucket_meta = {}
                 offset = 0
@@ -186,11 +230,18 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
         if bucket_meta:
             started = True
             core_mgr.broadcast_utility_command_sync(
-                "update_weights_shm",
+                command,
                 shm_name=shm_name,
                 bucket_meta=bucket_meta,
                 is_last=True,
+                **_scope_metadata(
+                    scope,
+                    expected_names,
+                    first_bucket=first_bucket,
+                    joint_draft_pending=joint_draft_pending,
+                ),
             )
+            first_bucket = False
             completed = True
             total_params += len(bucket_meta)
         else:
@@ -200,7 +251,7 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
 
     finally:
         if started and not completed:
-            _abort_weight_sync(core_mgr, "update_weights_shm")
+            _abort_weight_sync(core_mgr, command)
         shm.close()
         shm.unlink()
 
@@ -209,7 +260,14 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
 
 @_serialized_weight_sync
 def load_weights_via_ipc(
-    core_mgr, weights, bucket_size_mb: int = 2048, num_gpus: int = 1
+    core_mgr,
+    weights,
+    bucket_size_mb: int = 2048,
+    num_gpus: int = 1,
+    *,
+    scope: str = "policy",
+    expected_names=None,
+    joint_draft_pending: bool = False,
 ):
     """Load weights using CUDA IPC for zero-copy GPU-to-GPU transfer.
 
@@ -298,6 +356,11 @@ def load_weights_via_ipc(
 
     started = False
     completed = False
+    first_bucket = True
+    _check_weight_scope(scope)
+    command = "update_weights_ipc"
+    if scope == "draft" and expected_names is None:
+        raise ValueError("draft IPC weight load requires expected_names")
     try:
         import itertools
 
@@ -319,19 +382,32 @@ def load_weights_via_ipc(
                 if use_per_gpu:
                     _relay_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                     core_mgr.broadcast_utility_command_sync(
-                        "update_weights_ipc",
+                        command,
                         ipc_handle=None,
                         ipc_handles=per_gpu_ipc_handles,
                         bucket_meta=bucket_meta,
                         is_last=False,
+                        **_scope_metadata(
+                            scope,
+                            expected_names,
+                            first_bucket=first_bucket,
+                            joint_draft_pending=joint_draft_pending,
+                        ),
                     )
                 else:
                     core_mgr.broadcast_utility_command_sync(
-                        "update_weights_ipc",
+                        command,
                         ipc_handle=ipc_handle,
                         bucket_meta=bucket_meta,
                         is_last=False,
+                        **_scope_metadata(
+                            scope,
+                            expected_names,
+                            first_bucket=first_bucket,
+                            joint_draft_pending=joint_draft_pending,
+                        ),
                     )
+                first_bucket = False
                 total_params += len(bucket_meta)
                 bucket_meta = {}
                 offset = 0
@@ -362,25 +438,38 @@ def load_weights_via_ipc(
             if use_per_gpu:
                 _relay_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                 core_mgr.broadcast_utility_command_sync(
-                    "update_weights_ipc",
+                    command,
                     ipc_handle=None,
                     ipc_handles=per_gpu_ipc_handles,
                     bucket_meta=bucket_meta,
                     is_last=True,
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
             else:
                 core_mgr.broadcast_utility_command_sync(
-                    "update_weights_ipc",
+                    command,
                     ipc_handle=ipc_handle,
                     bucket_meta=bucket_meta,
                     is_last=True,
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
+            first_bucket = False
             completed = True
             total_params += len(bucket_meta)
 
     finally:
         if started and not completed:
-            _abort_weight_sync(core_mgr, "update_weights_ipc")
+            _abort_weight_sync(core_mgr, command)
         del buffer
         del per_gpu_buffers
         del per_gpu_ipc_handles

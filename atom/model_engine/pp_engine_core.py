@@ -47,6 +47,7 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
 class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
+    _pending_wake: tuple[str, tuple[str, ...]] | None = None
 
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
@@ -164,6 +165,29 @@ class PPEngineCoreProc(EngineCore):
         if self.is_head:
             self._drain_pipeline(deadline)
 
+    def defer_memory_wake(self, args: dict, tags: tuple[str, ...]) -> bool:
+        if not self.is_head or not args.get("pp_wake"):
+            return False
+        # The workers voted, but a later stage may still miss a worker reply.
+        self._pending_wake = (args["request_id"], tags)
+        return True
+
+    def hold_group_command(self, cmd: str, args: object) -> bool:
+        if not self.is_head:
+            return False
+        if cmd != "finish_pp_wake" or not isinstance(args, dict):
+            return False
+        reply = {"cmd": cmd, "request_id": args.get("request_id")}
+        pending = self._pending_wake
+        if pending is None or pending[0] != args.get("wake_id"):
+            reply["error"] = "no matching pipeline wake"
+        else:
+            self._pending_wake = None
+            self.utility_handler.finish_memory_wake(self, pending[1])
+            reply["result"] = True
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return True
+
     def prepare_kv_change(self, *, weights: bool, deadline: float) -> None:
         """A KV change also waits for an empty pipeline: a batch in flight
         still writes KV into blocks the change would zero or free. The later
@@ -171,6 +195,9 @@ class PPEngineCoreProc(EngineCore):
         they forward what it sent."""
         if self.is_head:
             self._drain_pipeline(deadline)
+            # Deferred chunks refer to the sequence's current block table.
+            # File them before preemption can replace it with unwritten KV.
+            self._flush_pending_prefix_hashes()
         super().prepare_kv_change(weights=weights, deadline=deadline)
 
     def _drain_pipeline(self, deadline: float) -> None:

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import functools
 import gc
 import logging
 import os
@@ -14,14 +15,16 @@ import resource
 import shutil
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
+from atomrl.algorithms.advantage_estimators import aligned_response_mask
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
     policy_gradient_loss,
@@ -30,6 +33,7 @@ from atomrl.algorithms.loss_functions import (
     sft_loss,
 )
 from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
+from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, MegatronConfig
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName, TrainingBackend
 from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
@@ -40,6 +44,7 @@ from atomrl.insight.api.stages import (
     STAGE_UPDATE_ACTOR,
     STAGE_UPDATE_WEIGHTS,
 )
+from atomrl.lumen.models.utils import sha256_file
 from atomrl.moe.r3_scope import assert_supported_r3, r3_fields_from_config
 from atomrl.utils.checkpoint import (
     checkpoint_rank_phases,
@@ -56,6 +61,21 @@ from atomrl.workers.numa_affinity import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Defaults of the megatron_native-only options, for an engine config built from
+# a partial megatron_cfg.
+_NATIVE_ONLY_DEFAULTS = {
+    f.name: f.default
+    for f in fields(MegatronConfig)
+    if f.name in MEGATRON_NATIVE_ONLY_OPTIONS
+}
+
+
+def _atom_policy_weight_name(name: str, model_type: str) -> str:
+    """Restore the checkpoint namespace consumed by ATOM's online loader."""
+    if model_type == "qwen3_5_text" and name.startswith("model."):
+        return f"model.language_model.{name.removeprefix('model.')}"
+    return name
 
 
 def apply_memory_cap(training_cfg: Mapping[str, Any]) -> None:
@@ -101,6 +121,51 @@ def _layers_in_bf16(config: dict[str, Any], key: str) -> int:
     return 0
 
 
+def _resolve_draft_parameter_dtype(
+    policy_module: torch.nn.Module, explicit_param_dtype: Any
+) -> torch.dtype:
+    if explicit_param_dtype is not None:
+        if isinstance(explicit_param_dtype, torch.dtype):
+            return explicit_param_dtype
+        aliases = {
+            "bf16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+            "fp16": torch.float16,
+            "float16": torch.float16,
+            "fp32": torch.float32,
+            "float32": torch.float32,
+        }
+        try:
+            return aliases[str(explicit_param_dtype).lower()]
+        except KeyError as exc:
+            raise ValueError(
+                f"Unsupported FSDP parameter dtype: {explicit_param_dtype!r}"
+            ) from exc
+    for parameter in policy_module.parameters():
+        if parameter.is_floating_point():
+            return parameter.dtype
+    raise ValueError("policy module has no floating-point parameter dtype")
+
+
+def _build_draft_fsdp_config(
+    engine: BaseEngine, training_config: dict[str, Any]
+) -> dict[str, Any]:
+    del training_config
+    valid_keys = {
+        "param_dtype",
+        "reduce_dtype",
+        "reshard_after_forward",
+        "param_offload",
+    }
+    draft_config = {
+        key: value
+        for key, value in engine._make_fsdp_config().items()
+        if key in valid_keys
+    }
+    draft_config.update(enabled=True, strategy="full_shard")
+    return draft_config
+
+
 def _whole_tensors(params):
     """Each parameter whole, gathered on every rank in the same order.
 
@@ -113,6 +178,50 @@ def _whole_tensors(params):
 
     for name, param in params:
         yield name, param.full_tensor() if isinstance(param, DTensor) else param
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_vram_fallback() -> None:
+    logger.warning(
+        "Cannot read driver VRAM usage. Falling back to mem_get_info, which "
+        "can report memory as free before the driver has cleared it."
+    )
+
+
+# How far a release may still be from cleared when the waits below stop. The
+# driver's used count also moves with anything else allocating on the device,
+# so it gets more slack than the gap between the driver's and the runtime's
+# counts, where those allocations cancel out.
+_DRIVER_USED_SLACK_BYTES = 2 << 30
+_DRIVER_GAP_SLACK_BYTES = 1 << 30
+_RUNTIME_FREE_SLACK_BYTES = 1 << 30
+
+
+def _poll(
+    pred: Callable[[], bool], timeout_s: float, interval_s: float
+) -> tuple[float, bool]:
+    """Check ``pred`` every ``interval_s`` until it holds or ``timeout_s`` has
+    passed; return the seconds waited and whether it timed out."""
+    start = time.monotonic()
+    while not pred():
+        elapsed = time.monotonic() - start
+        if elapsed >= timeout_s:
+            return elapsed, True
+        time.sleep(interval_s)
+    return time.monotonic() - start, False
+
+
+def _runtime_freed(
+    free_before: float, released: float, need_free_bytes: float | None = None
+) -> bool:
+    """Without the driver's count: does the runtime count the ``released``
+    bytes free again, or, given ``need_free_bytes``, that much free?"""
+    _warn_vram_fallback()
+    free, total = torch.cuda.mem_get_info()
+    target = min(total, free_before + released - _RUNTIME_FREE_SLACK_BYTES)
+    if need_free_bytes is not None:
+        target = min(target, need_free_bytes)
+    return free >= target
 
 
 class AtomActorWorker(BaseWorker):
@@ -130,9 +239,23 @@ class AtomActorWorker(BaseWorker):
     ) -> None:
         super().__init__(rank, world_size, config)
         self._engine: BaseEngine | None = None
+        self._draft_trainer = None
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self._peak_carry_alloc = 0.0
         self._peak_carry_reserved = 0.0
+        # The driver's used count minus the runtime's, before the last release
+        # (free_cached_memory); None until one is measured.
+        self._vram_count_offset: float | None = None
+
+    @staticmethod
+    def _build_draft_optimizer_policy(policy: Mapping[str, Any]):
+        from types import SimpleNamespace
+
+        values = dict(policy)
+        values["optimizer"] = str(
+            values.get("optimizer") or values.get("optimizer_type") or "adamw"
+        )
+        return SimpleNamespace(**values)
 
     def init_model(self, forward_only: bool = False) -> None:
         """Build policy network via EngineRegistry."""
@@ -211,6 +334,44 @@ class AtomActorWorker(BaseWorker):
             )
 
         self._engine.initialize()
+
+        draft_cfg = policy.get("draft", {}) or {}
+        if backend_key in ("fsdp", "fsdp2") and bool(draft_cfg.get("enabled", False)):
+            from transformers import AutoConfig
+
+            from atomrl.core.config import PolicyDraftConfig
+            from atomrl.draft_capture import DraftCaptureService
+            from atomrl.draft_trainer import build_qwen3_dspark_trainer
+
+            draft_config = PolicyDraftConfig(**draft_cfg)
+            optimizer_policy = self._build_draft_optimizer_policy(policy)
+            draft_fsdp_config = _build_draft_fsdp_config(self._engine, training_cfg)
+            dtype = _resolve_draft_parameter_dtype(
+                self._engine.module, draft_fsdp_config.get("param_dtype")
+            )
+            policy_hf_config = AutoConfig.from_pretrained(
+                model_name, trust_remote_code=True
+            )
+            self._draft_trainer = build_qwen3_dspark_trainer(
+                self._engine.module,
+                policy_hf_config,
+                draft_config,
+                total_steps=int(self.config.get("num_training_steps", 1000)),
+                device=self._device,
+                dtype=dtype,
+                max_grad_norm=float(policy.get("max_grad_norm", 1.0)),
+                optimizer_policy=optimizer_policy,
+                fsdp_config=draft_fsdp_config,
+                world_size=self.world_size,
+                actor_rank=self.rank,
+                anchor_seed=int(self.config.get("seed", 0)),
+            )
+            self._engine.draft_capture_service = DraftCaptureService(
+                self._engine.module,
+                target_layer_ids=self._draft_trainer.target_layer_ids,
+                mask_token_id=self._draft_trainer.mask_token_id,
+            )
+            self._engine.draft_trainer = self._draft_trainer
 
         self._dispatch_dp_rank = self._engine.get_data_parallel_rank()
         self._is_collect = self._engine.is_mp_src_rank_with_outputs()
@@ -328,6 +489,7 @@ class AtomActorWorker(BaseWorker):
             # Compute/all-gather in bf16 via FSDP2 MixedPrecisionPolicy.
             compute_dtype = training_cfg.get("optimizer_dtype", "bf16")
             return {
+                "dcp_path": fsdp_cfg.get("dcp_path"),
                 "param_offload": fsdp_cfg.get("param_offload", False),
                 "optimizer_offload": fsdp_cfg.get("optimizer_offload", False),
                 "grad_offload": fsdp_cfg.get("grad_offload", False),
@@ -360,6 +522,30 @@ class AtomActorWorker(BaseWorker):
                         if is_dataclass(meg_cfg)
                         else dict(vars(meg_cfg))
                     )
+            native = backend in ("megatron_native", "megatron-native")
+            if not native:
+                # overlap_grad_reduce has its own warning below.
+                ignored = [
+                    name
+                    for name in MEGATRON_NATIVE_ONLY_OPTIONS
+                    if name != "overlap_grad_reduce" and meg_cfg.get(name)
+                ]
+                if ignored:
+                    logger.warning(
+                        "Ignoring %s for %s. These settings require megatron_native.",
+                        ", ".join(ignored),
+                        backend,
+                    )
+            overlap = meg_cfg.get("overlap_grad_reduce", False)
+            # Only native defers DDP synchronization until the last backward.
+            # Other loops can start reduction before all microbatches contribute.
+            if overlap and not native:
+                logger.warning(
+                    "Ignoring overlap_grad_reduce for %s: only megatron_native "
+                    "synchronizes on the last backward.",
+                    backend,
+                )
+                overlap = False
             r3_cfg = get_nested_config(self.config, "moe", "r3", default={}) or {}
             if not isinstance(r3_cfg, dict):
                 from dataclasses import asdict, is_dataclass
@@ -489,7 +675,13 @@ class AtomActorWorker(BaseWorker):
                 "use_distributed_optimizer": meg_cfg.get(
                     "use_distributed_optimizer", False
                 ),
-                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", False),
+                # Native has always reduced in FP32, even for a partial config.
+                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", native),
+                **{
+                    name: meg_cfg.get(name, default)
+                    for name, default in _NATIVE_ONLY_DEFAULTS.items()
+                },
+                "overlap_grad_reduce": overlap,
                 "attention_softmax_in_fp32": meg_cfg.get(
                     "attention_softmax_in_fp32", False
                 ),
@@ -790,6 +982,13 @@ class AtomActorWorker(BaseWorker):
         self._sc = ScoreCentering.from_algo_config(batch.meta.get("algo_config", {}))
         if self._sc.enabled:
             data["sc_chunk_rows"] = self._sc.chunk_rows
+        if getattr(self, "_draft_trainer", None) is not None:
+            response_mask = data.get("response_mask")
+            if response_mask is None:
+                raise RuntimeError("online draft co-training requires a response_mask")
+            from atomrl.draft_capture import build_full_width_draft_loss_mask
+
+            data["draft_loss_mask"] = build_full_width_draft_loss_mask(response_mask)
         # Pack micros to the same token budget verl uses for
         # ppo_max_token_len_per_gpu. Falls back to one row per micro only if the
         # budget is unset.
@@ -829,6 +1028,14 @@ class AtomActorWorker(BaseWorker):
                 )
             else:
                 metrics["loss"] = reduce_reported_loss(lv)
+        policy_units = output.get("metrics", {}).get("policy_loss_unit")
+        metrics.pop("policy_loss_unit", None)
+        if isinstance(policy_units, list) and policy_units:
+            # Report the policy objective as "loss" so it is comparable with a
+            # no-draft run; keep the optimized total (policy + weighted draft)
+            # separately.
+            metrics["loss_with_draft"] = metrics["loss"]
+            metrics["loss"] = reduce_reported_loss(policy_units)
         metrics["lr"] = self._engine.lr_scheduler_step()
         return metrics
 
@@ -840,24 +1047,139 @@ class AtomActorWorker(BaseWorker):
             torch.cuda.reset_peak_memory_stats()
         return True
 
-    def free_cached_memory(self) -> dict[str, float]:
+    def atom_export_size(self) -> int | None:
+        """Bound the ATOM sender bucket without consuming the export."""
+        try:
+            return self._engine.largest_export_tensor_bytes(
+                os.environ.get("ATOMRL_SYNC_FP32") == "1"
+            )
+        except (NotImplementedError, RuntimeError):
+            # Without a size bound, wait for the complete allocator release.
+            return None
+
+    def free_cached_memory(
+        self,
+        need_free_bytes: float | None = None,
+        drain: bool = False,
+        release_runtime_caches: bool = False,
+        wait: bool = True,
+    ) -> dict[str, float]:
         """Give the allocator's unused cached segments back to the driver.
 
         FSDP2 sharding frees the pre-shard full-precision weights, but they stay
         in the caching allocator until the first micro-batch calls
         ``empty_cache()``. A colocated rollout engine that budgets its KV cache
         from ``mem_get_info`` sees that cache as occupied, so it has to be
-        returned before the engine is created.
+        returned before the engine is created. ``release_runtime_caches`` first
+        drops the engine's rebuildable caches (rotary tables and, under native
+        FP8, TE's FP8 weight copies); the trainer asks for it only with
+        ``release_grads_between_updates``.
+
+        By default this waits until the driver has cleared all of it. With
+        ``need_free_bytes`` it returns as soon as the device has that much free
+        -- what the rollout allocates next -- and leaves the rest clearing;
+        ``drain`` then waits until the driver has cleared everything released
+        since, before an allocation that needs it all. With ``wait=False`` it
+        returns as soon as the allocator has given the segments back, without
+        waiting for the driver (the trainer asks for that for vLLM).
         """
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
         before = float(torch.cuda.memory_reserved())
+        used_before = self._device_vram_used()
+        free_before, total = (float(x) for x in torch.cuda.mem_get_info())
+        if used_before is not None and not drain:
+            self._vram_count_offset = used_before - (total - free_before)
+        if release_runtime_caches and self._engine is not None:
+            self._engine.release_runtime_caches()
         gc.collect()
         torch.cuda.empty_cache()
+        after = float(torch.cuda.memory_reserved())
+        if drain and self._vram_count_offset is not None:
+            wait_s, timed_out = self._wait_until_cleared(free_before, before - after)
+        elif not drain and (not wait or after >= before):
+            # Not asked to wait, or no newly released segments to wait for. A
+            # KV wake still drains earlier releases, even if this call freed
+            # nothing.
+            wait_s, timed_out = 0.0, False
+        else:
+            wait_s, timed_out = self._wait_until_free(
+                used_before, free_before, before - after, need_free_bytes
+            )
         return {
             "reserved_before_bytes": before,
-            "reserved_after_bytes": float(torch.cuda.memory_reserved()),
+            "reserved_after_bytes": after,
+            "free_wait_s": wait_s,
+            "free_wait_timed_out": timed_out,
         }
+
+    @staticmethod
+    @functools.lru_cache(maxsize=16)
+    def _vram_counter_path(device: int) -> str:
+        p = torch.cuda.get_device_properties(device)
+        bdf = f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+        return f"/sys/bus/pci/devices/{bdf}/mem_info_vram_used"
+
+    @staticmethod
+    def _device_vram_used() -> float | None:
+        """Read the current count each time. Only the PCI path is stable."""
+        try:
+            path = AtomActorWorker._vram_counter_path(torch.cuda.current_device())
+            with open(path) as f:
+                return float(f.read())
+        except (AttributeError, OSError, RuntimeError, ValueError):
+            return None
+
+    @classmethod
+    def _wait_until_free(
+        cls,
+        used_before: float | None,
+        free_before: float,
+        released: float,
+        need_free_bytes: float | None = None,
+        timeout_s: float = 30.0,
+    ) -> tuple[float, bool]:
+        """Wait until the driver counts the ``released`` bytes as free again,
+        or, given ``need_free_bytes``, until the device has that much free.
+
+        The runtime can report free memory before the driver finishes
+        clearing it. Allocating rollout weights too early can evict peer-mapped
+        RCCL buffers and stall subsequent collectives.
+        """
+
+        def freed() -> bool:
+            used = cls._device_vram_used()
+            if used is not None and used_before is not None:
+                if (
+                    need_free_bytes is not None
+                    and torch.cuda.mem_get_info()[1] - used >= need_free_bytes
+                ):
+                    return True
+                return used <= used_before - released + _DRIVER_USED_SLACK_BYTES
+            return _runtime_freed(free_before, released, need_free_bytes)
+
+        return _poll(freed, timeout_s, interval_s=0.1)
+
+    def _wait_until_cleared(
+        self, free_before: float, released: float, timeout_s: float = 30.0
+    ) -> tuple[float, bool]:
+        """Wait until the driver has cleared everything this device released.
+
+        The runtime counts released memory free at once and the driver's used
+        count drops only as it clears it. The gap
+        between the two, beyond the one measured before the last release, is
+        what is still being cleared.
+        """
+
+        def cleared() -> bool:
+            used = self._device_vram_used()
+            if used is None:
+                return _runtime_freed(free_before, released)
+            free, total = torch.cuda.mem_get_info()
+            gap = used - (total - free)
+            return gap <= self._vram_count_offset + _DRIVER_GAP_SLACK_BYTES
+
+        return _poll(cleared, timeout_s, interval_s=0.05)
 
     def get_memory_stats(self) -> dict[str, float]:
         """Return current-step peak memory counters for this actor rank."""
@@ -900,9 +1222,42 @@ class AtomActorWorker(BaseWorker):
         L = token_log_probs.shape[-1]
         dev = token_log_probs.device
         meta = getattr(self, "_pol_meta", {}) or {}
+        draft_trainer = getattr(self, "_draft_trainer", None)
+
+        def add_draft_loss(
+            policy_loss: torch.Tensor, metrics: dict[str, float]
+        ) -> tuple[torch.Tensor, dict[str, float]]:
+            if draft_trainer is None:
+                return policy_loss, metrics
+            teacher_batch = model_output.pop("draft_teacher_batch", None)
+            if teacher_batch is None:
+                raise RuntimeError(
+                    "online draft co-training requires a captured teacher batch"
+                )
+            draft_loss, draft_metrics = draft_trainer.compute_loss(teacher_batch)
+            combined = policy_loss + draft_trainer.loss_weight * draft_loss
+            metrics.update(
+                {
+                    f"draft/{name}": (
+                        float(value.detach())
+                        if isinstance(value, torch.Tensor)
+                        else float(value)
+                    )
+                    for name, value in draft_metrics.items()
+                }
+            )
+            metrics["loss"] = float(combined.detach())
+            # Per-unit policy-only loss: the draft term is not normalized per
+            # unit, so the reported loss is rebuilt from this to match AR.
+            metrics["policy_loss_unit"] = float(policy_loss.detach())
+            return combined, metrics
 
         # SFT dispatch: when task_type is "sft", use supervised loss instead of RL.
         if meta.get("task_type") == "sft":
+            if draft_trainer is not None:
+                raise NotImplementedError(
+                    "online draft co-training does not support SFT"
+                )
             lm = data.get("loss_mask")
             if lm is None:
                 lm = data.get("attention_mask")
@@ -937,7 +1292,7 @@ class AtomActorWorker(BaseWorker):
                 ),
                 shift_labels.reshape(-1),
             )
-            return loss, {"loss": float(loss.detach())}
+            return add_draft_loss(loss, {"loss": float(loss.detach())})
 
         # response mask aligned to [., L]
         resp_mask = data.get("response_mask")
@@ -947,8 +1302,8 @@ class AtomActorWorker(BaseWorker):
                 mask = mask[:, 1:]
             mask = mask[..., :L]
         else:
-            am = data.get("attention_mask")
-            mask = am.to(dev)[..., :L].float() if am is not None else None
+            am = aligned_response_mask(data, L)
+            mask = am.to(dev).float() if am is not None else None
 
         old_logp = old_logp.to(dev)[..., :L]
         adv = adv.to(dev)
@@ -1069,7 +1424,7 @@ class AtomActorWorker(BaseWorker):
                     out_metrics["rollout_corr_kl_sum"] = float(delta.sum())
                     out_metrics["rollout_corr_kl_tok"] = tok
                     out_metrics.update(self._mismatch_metrics(delta, mask, tok))
-        return loss, out_metrics
+        return add_draft_loss(loss, out_metrics)
 
     @staticmethod
     def _mismatch_metrics(delta, mask, tok: float) -> dict[str, float]:
@@ -1088,9 +1443,15 @@ class AtomActorWorker(BaseWorker):
         # exp() of a log-ratio: clamp so a pathological sequence cannot turn the
         # whole metric into inf and hide the rest.
         w = torch.exp(delta.clamp(-10.0, 10.0))
-        seq_delta = delta.sum(dim=-1).clamp(-10.0, 10.0)
-        w_seq = torch.exp(seq_delta)
-        n_seq = float(delta.shape[0])
+        # FSDP2 pads uneven microbatch counts with fully masked rows. They
+        # contribute neither a sequence observation nor a squared deviation.
+        valid_seq = mask.bool().any(dim=-1)
+        seq_delta = delta.sum(dim=-1).masked_fill(~valid_seq, 0.0)
+        w_seq = torch.exp(seq_delta.clamp(-10.0, 10.0))
+        # Read the total and count together to keep one device synchronization.
+        seq_sum, n_seq = torch.stack(
+            ((w_seq - 1.0).square().sum(), valid_seq.sum())
+        ).tolist()
         return {
             # mean |delta|: the magnitude that the signed mean cancels away
             "mismatch_abs_sum": float(delta.abs().sum()),
@@ -1099,7 +1460,7 @@ class AtomActorWorker(BaseWorker):
             # second moment of the token-level IS weight: predicts gradient variance
             "mismatch_chi2_tok_sum": float((((w - 1.0) ** 2) * mask).sum()),
             # same at sequence level, where TIS actually clips
-            "mismatch_chi2_seq_sum": float(((w_seq - 1.0) ** 2).sum()),
+            "mismatch_chi2_seq_sum": seq_sum,
             "mismatch_seq_n": n_seq,
             # tail mass: the population driving the divergence (expert flips)
             "mismatch_tail_sum": float(((delta.abs() > 0.1).float() * mask).sum()),
@@ -1146,14 +1507,9 @@ class AtomActorWorker(BaseWorker):
         return {"address": address, "port": self.find_free_port()}
 
     def rdma_preflight(self, interface: str, hca: str) -> dict[str, Any]:
-        from pathlib import Path
+        from atomrl.utils.ib_devices import require_rdma
 
-        uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        hca_path = Path("/sys/class/infiniband") / hca
-        if not uverbs or not hca_path.exists():
-            raise RuntimeError(
-                f"RDMA unavailable in actor container: uverbs={uverbs}, hca={hca}"
-            )
+        uverbs = require_rdma(hca, "actor container")
         rendezvous = self.get_rdma_rendezvous(interface)
         return {
             "interface": interface,
@@ -1218,14 +1574,23 @@ class AtomActorWorker(BaseWorker):
             raise RuntimeError("init_model() must be called before RDMA weight sync")
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
-        params, _ = self._engine.get_per_tensor_param()
+        # Only rank zero sends, so only it needs the whole model: an engine that
+        # streams it across PP stages (megatron_native) sends the stages there
+        # alone instead of to every rank.
+        params, _ = self._engine.get_per_tensor_param(sink_rank=0)
         params = _whole_tensors(params)
         if self.rank != 0:
-            # Consume the conversion iterator on every rank: Megatron's TP/EP
-            # collectives and FSDP2's all-gathers run as it advances.
+            # All ranks must participate in TP/EP gathers and FSDP2 all-gathers.
             for _ in params:
                 pass
             return {"writer": False}
+        return self._broadcast_weights_rdma(
+            params, version, bucket_size_mb, fp8_quantize, integrity_check
+        )
+
+    def _broadcast_weights_rdma(
+        self, params, version, bucket_size_mb, fp8_quantize, integrity_check
+    ) -> dict[str, Any]:
 
         group = getattr(self, "_rdma_weight_group", None)
         if group is None:
@@ -1297,6 +1662,7 @@ class AtomActorWorker(BaseWorker):
         sync_dir: str,
         max_shard_bytes: int = 4 * 1024 * 1024 * 1024,
         include_names: list[str] | None = None,
+        publish_http: bool = True,
     ) -> dict[str, Any]:
         """Collectively export HF weights without returning them through Ray.
 
@@ -1374,13 +1740,98 @@ class AtomActorWorker(BaseWorker):
                 json.dumps(index, indent=2)
             )
 
-        weight_url = self._ensure_weight_http_server(output_dir) if is_writer else ""
+        weight_url = (
+            self._ensure_weight_http_server(output_dir)
+            if is_writer and publish_http
+            else ""
+        )
         return {
             "writer": is_writer,
             "num_params": num_params,
             "total_bytes": total_bytes,
             "num_shards": len(temp_paths),
             "weight_url": weight_url,
+            "tensor_names": list(weight_map) if is_writer else [],
+        }
+
+    def export_draft_state_dict_safetensors(
+        self,
+        sync_dir: str,
+        max_shard_bytes: int = 4 * 1024 * 1024 * 1024,
+    ) -> dict[str, Any]:
+        """Collectively export the private draft weights under ATOM names."""
+        draft_trainer = getattr(self, "_draft_trainer", None)
+        if draft_trainer is None:
+            raise RuntimeError("online draft trainer is not initialized")
+
+        import json
+
+        from safetensors.torch import save_file
+
+        output_dir = Path(sync_dir)
+        is_writer = self.rank == 0
+        if is_writer:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for old in output_dir.glob("model-*.safetensors"):
+                old.unlink()
+
+        params = draft_trainer.iter_export_parameters(world_size=self.world_size)
+        shard: dict[str, torch.Tensor] = {}
+        shard_keys: list[list[str]] = []
+        temp_paths: list[Path] = []
+        current_bytes = 0
+        total_bytes = 0
+        num_params = 0
+
+        def flush_shard() -> None:
+            nonlocal shard, current_bytes
+            if not shard:
+                return
+            idx = len(temp_paths) + 1
+            path = output_dir / f"model-{idx:05d}.safetensors.tmp"
+            save_file(shard, str(path))
+            temp_paths.append(path)
+            shard_keys.append(list(shard))
+            shard = {}
+            current_bytes = 0
+
+        for name, param in params:
+            if not is_writer:
+                continue
+            tensor = param.detach().to("cpu").contiguous()
+            tensor_bytes = tensor.numel() * tensor.element_size()
+            if shard and current_bytes + tensor_bytes > max_shard_bytes:
+                flush_shard()
+            shard[name] = tensor
+            current_bytes += tensor_bytes
+            total_bytes += tensor_bytes
+            num_params += 1
+
+        weight_map: dict[str, str] = {}
+        if is_writer:
+            flush_shard()
+            shard_count = len(temp_paths)
+            for idx, (temp_path, keys) in enumerate(zip(temp_paths, shard_keys), 1):
+                filename = f"model-{idx:05d}-of-{shard_count:05d}.safetensors"
+                temp_path.replace(output_dir / filename)
+                for key in keys:
+                    weight_map[key] = filename
+            (output_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "metadata": {"total_size": total_bytes},
+                        "weight_map": weight_map,
+                    },
+                    indent=2,
+                )
+            )
+
+        return {
+            "writer": is_writer,
+            "num_params": num_params,
+            "total_bytes": total_bytes,
+            "num_shards": len(temp_paths),
+            "tensor_names": list(weight_map) if is_writer else [],
         }
 
     def _ensure_weight_http_server(self, output_dir: Path) -> str:
@@ -1413,7 +1864,7 @@ class AtomActorWorker(BaseWorker):
         host = ray.util.get_node_ip_address()
         return f"http://{host}:{server.server_port}"
 
-    def save_checkpoint(self, local_path: str, global_step: int = 0) -> bool:
+    def save_checkpoint(self, local_path: str, global_step: int = 0) -> Any:
         """Save this actor rank's sharded training state.
 
         This mirrors verl's Ray worker checkpoint contract: every actor writes
@@ -1421,6 +1872,9 @@ class AtomActorWorker(BaseWorker):
         """
         if self._engine is None:
             raise RuntimeError("init_model() must be called before save_checkpoint().")
+        rank = int(self.rank)
+        world = int(self.world_size)
+        draft_trainer = getattr(self, "_draft_trainer", None)
         path = Path(local_path)
         path.mkdir(parents=True, exist_ok=True)
         # Native Megatron engine: use sharded dist-checkpoint (no DP duplication,
@@ -1431,17 +1885,14 @@ class AtomActorWorker(BaseWorker):
         if not use_rank_local and hasattr(self._engine, "save_dist_checkpoint"):
             self._engine.save_dist_checkpoint(str(path), global_step=global_step)
             return True
-        rank = int(self.rank)
-        world = int(self.world_size)
         module = getattr(self._engine, "module", None)
         optimizer = getattr(self._engine, "optimizer", None)
         scheduler = getattr(self._engine, "lr_scheduler", None)
         if module is None:
             raise RuntimeError("Engine has no module to checkpoint.")
 
-        distributed = torch.distributed.is_initialized()
-        for active_ranks in checkpoint_rank_phases(rank, world):
-            if rank in active_ranks:
+        def _save_rank_state() -> None:
+            if module is not None:
                 torch.save(
                     module.state_dict(),
                     path / f"model_world_size_{world}_rank_{rank}.pt",
@@ -1458,6 +1909,12 @@ class AtomActorWorker(BaseWorker):
                                 / f"optim_parameter_state_world_size_{world}_rank_{rank}.pt"
                             )
                         )
+                if draft_trainer is not None and world == 1:
+                    draft_trainer.save_checkpoint(
+                        path,
+                        world_size=world,
+                        rank=rank,
+                    )
                 extra = {
                     "global_step": int(global_step),
                     "lr_scheduler": (
@@ -1486,12 +1943,115 @@ class AtomActorWorker(BaseWorker):
                     ctypes.CDLL("libc.so.6").malloc_trim(0)
                 except (OSError, AttributeError):
                     pass
-            if distributed:
-                torch.distributed.barrier()
-        return True
 
-    def prune_checkpoints(self, checkpoint_root: str, max_to_keep: int) -> list[str]:
-        """Prune actor shards on the node-local filesystem that owns them."""
+        checkpoint_group = create_checkpoint_control_group(world)
+        try:
+            phases = checkpoint_rank_phases(
+                rank,
+                world,
+                group=checkpoint_group,
+            )
+            for active_ranks in phases:
+                run_checkpoint_phase(
+                    rank,
+                    world,
+                    _save_rank_state if rank in active_ranks else None,
+                    group=checkpoint_group,
+                )
+        finally:
+            if checkpoint_group is not None:
+                torch.distributed.destroy_process_group(checkpoint_group)
+        if draft_trainer is not None and world > 1:
+            # FSDP2/DCP is collective: every actor must enter together, after
+            # the serialized policy writes have completed on every rank.
+            draft_trainer.save_checkpoint(
+                path,
+                world_size=world,
+                rank=rank,
+            )
+        policy_paths = [
+            path / f"model_world_size_{world}_rank_{rank}.pt",
+            path / f"optim_world_size_{world}_rank_{rank}.pt",
+            path / f"optim_parameter_state_world_size_{world}_rank_{rank}.pt",
+            path / f"extra_state_world_size_{world}_rank_{rank}.pt",
+        ]
+        # Only a co-training resume verifies these digests; hashing multi-GB
+        # policy and optimizer shards on every save of a plain run is a cost
+        # nothing reads back.
+        policy_files = [
+            {
+                "filename": item.name,
+                "size": item.stat().st_size,
+                "sha256": sha256_file(item) if draft_trainer is not None else None,
+            }
+            for item in policy_paths
+            if item.is_file()
+        ]
+        draft_manifest = None
+        if draft_trainer is not None:
+            draft_paths = (
+                draft_trainer.distributed_checkpoint_paths(path, world_size=world)
+                if world > 1
+                else draft_trainer.checkpoint_paths(path, world_size=world, rank=rank)
+            )
+            draft_manifest_path = draft_paths["manifest"]
+            draft_manifest = {
+                "filename": draft_manifest_path.name,
+                "size": draft_manifest_path.stat().st_size,
+                "sha256": sha256_file(draft_manifest_path),
+            }
+        commit = {
+            "version": 1,
+            "global_step": int(global_step),
+            "world_size": world,
+            "rank": rank,
+            "policy_files": policy_files,
+            "draft_manifest": draft_manifest,
+        }
+        commit_path = path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
+        temporary_commit = commit_path.with_name(f".{commit_path.name}.tmp")
+        torch.save(commit, temporary_commit)
+        os.replace(temporary_commit, commit_path)
+        return commit
+
+    def get_checkpoint_commit(self, local_path: str) -> dict[str, Any] | None:
+        path = (
+            Path(local_path)
+            / f"actor_commit_world_size_{int(self.world_size)}_rank_{int(self.rank)}.pt"
+        )
+        if not path.is_file():
+            return None
+        commit = torch.load(path, map_location="cpu", weights_only=False)
+        if not isinstance(commit, dict):
+            raise TypeError(f"actor checkpoint commit must be a mapping: {path}")
+        return commit
+
+    def prune_checkpoints(
+        self,
+        checkpoint_root: str,
+        max_to_keep: int,
+        discard_step: int | None = None,
+        committed_step: int | None = None,
+        drop_newer: bool = True,
+    ) -> list[str]:
+        """Prune actor shards on the node-local filesystem that owns them.
+
+        ``discard_step`` names a step whose directory the controller knows is an
+        uncommitted leftover of a crashed save that is about to be written
+        again. It is removed first and not counted, so that step-ordered
+        pruning cannot keep it and delete the last committed checkpoint.
+
+        ``committed_step`` names the last committed step: it is never removed,
+        and every newer directory is the leftover of a crashed save (the
+        tracker only moves once a save commits) and is removed too. That covers
+        what ``discard_step`` cannot: after a resume with a different save
+        interval a leftover can sit at a step other than the one about to be
+        saved, and would otherwise take a keep slot and push out a real
+        checkpoint. The committed directory still counts toward
+        ``max_to_keep``; the oldest others go first. ``drop_newer=False`` keeps
+        the protection but not the removal, for a prune after a commit, where a
+        newer directory may be a real commit of a rewound run.
+        """
         if int(self.rank) != 0:
             return []
         root = Path(checkpoint_root)
@@ -1499,14 +2059,35 @@ class AtomActorWorker(BaseWorker):
             return []
         pattern = re.compile(r"global_step_(\d+)$")
         checkpoints: list[tuple[int, Path]] = []
+        removed: list[str] = []
         for child in root.iterdir():
             match = pattern.match(child.name)
             if child.is_dir() and match:
-                checkpoints.append((int(match.group(1)), child))
+                if discard_step is not None and int(match.group(1)) == discard_step:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(str(child))
+                    logger.info("Dropped stale actor-node checkpoint: %s", child)
+                    continue
+                step = int(match.group(1))
+                if drop_newer and committed_step is not None and step > committed_step:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(str(child))
+                    logger.info("Dropped uncommitted actor-node checkpoint: %s", child)
+                    continue
+                checkpoints.append((step, child))
         checkpoints.sort(key=lambda item: item[0])
-        removed: list[str] = []
         while len(checkpoints) > max(0, int(max_to_keep)):
-            _, old = checkpoints.pop(0)
+            index = next(
+                (
+                    i
+                    for i, (step, _) in enumerate(checkpoints)
+                    if step != committed_step
+                ),
+                None,
+            )
+            if index is None:
+                break
+            _, old = checkpoints.pop(index)
             shutil.rmtree(old)
             removed.append(str(old))
             logger.info("Pruned actor-node checkpoint: %s", old)
@@ -1516,14 +2097,15 @@ class AtomActorWorker(BaseWorker):
         """Load this actor rank's sharded training state and return global_step."""
         if self._engine is None:
             raise RuntimeError("init_model() must be called before load_checkpoint().")
+        rank = int(self.rank)
+        world = int(self.world_size)
+        draft_trainer = getattr(self, "_draft_trainer", None)
         path = Path(local_path)
         use_rank_local = (
             os.environ.get("ATOMRL_CHECKPOINT_FORMAT", "").lower() == "rank_local"
         )
         if not use_rank_local and hasattr(self._engine, "load_dist_checkpoint"):
             return self._engine.load_dist_checkpoint(str(path))
-        rank = int(self.rank)
-        world = int(self.world_size)
         module = getattr(self._engine, "module", None)
         optimizer = getattr(self._engine, "optimizer", None)
         scheduler = getattr(self._engine, "lr_scheduler", None)
@@ -1537,9 +2119,146 @@ class AtomActorWorker(BaseWorker):
         )
         extra_path = path / f"extra_state_world_size_{world}_rank_{rank}.pt"
         global_step = 0
+        committed_global_step: int | None = None
+        validated_draft = None
+        legacy_policy_only = False
+        distributed_draft = draft_trainer is not None and world > 1
+
+        def _preflight_draft_state() -> None:
+            nonlocal committed_global_step, legacy_policy_only, validated_draft
+            commit_path = path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
+            draft_metadata = None
+            if commit_path.is_file():
+                commit = torch.load(commit_path, map_location="cpu", weights_only=False)
+                if (
+                    not isinstance(commit, dict)
+                    or commit.get("version") != 1
+                    or int(commit.get("world_size", -1)) != world
+                    or int(commit.get("rank", -1)) != rank
+                ):
+                    raise ValueError("actor checkpoint commit descriptor is invalid")
+                committed_global_step = int(commit.get("global_step", -1))
+                expected_policy_files = {
+                    f"model_world_size_{world}_rank_{rank}.pt",
+                    f"extra_state_world_size_{world}_rank_{rank}.pt",
+                }
+                if optimizer is not None:
+                    expected_policy_files.add(
+                        f"optim_world_size_{world}_rank_{rank}.pt"
+                    )
+                    if hasattr(optimizer, "load_parameter_state"):
+                        expected_policy_files.add(
+                            "optim_parameter_state_"
+                            f"world_size_{world}_rank_{rank}.pt"
+                        )
+                policy_metadata = commit.get("policy_files")
+                if not isinstance(policy_metadata, list):
+                    raise ValueError("actor checkpoint policy file manifest is invalid")
+                metadata_names = [
+                    metadata.get("filename")
+                    for metadata in policy_metadata
+                    if isinstance(metadata, dict)
+                ]
+                if (
+                    len(metadata_names) != len(policy_metadata)
+                    or any(not isinstance(name, str) for name in metadata_names)
+                    or len(metadata_names) != len(set(metadata_names))
+                    or set(metadata_names) != expected_policy_files
+                ):
+                    raise ValueError(
+                        "actor checkpoint policy payload set mismatch: "
+                        f"expected={sorted(expected_policy_files)!r}, "
+                        f"actual={metadata_names!r}"
+                    )
+                for metadata in policy_metadata:
+                    filename = (
+                        metadata.get("filename") if isinstance(metadata, dict) else None
+                    )
+                    if not isinstance(filename, str) or Path(filename).name != filename:
+                        raise ValueError("actor checkpoint filename is unsafe")
+                    payload = path / filename
+                    # A save without a draft records no digest (hashing every
+                    # multi-GB shard of a plain run is a cost nothing reads):
+                    # the size alone is checked then.
+                    expected_digest = metadata.get("sha256")
+                    if (
+                        not payload.is_file()
+                        or payload.stat().st_size != metadata.get("size")
+                        or (
+                            expected_digest is not None
+                            and sha256_file(payload) != expected_digest
+                        )
+                    ):
+                        raise ValueError(
+                            f"actor checkpoint payload integrity failed: {filename}"
+                        )
+                draft_metadata = commit.get("draft_manifest")
+                # ``None``: saved by a run without a draft, so a co-training
+                # resume finds no draft state below and takes the policy-only
+                # (or, distributed, the refusing) branch with its own message.
+                if draft_metadata is not None and not isinstance(draft_metadata, dict):
+                    raise ValueError("actor checkpoint draft manifest is invalid")
+            elif distributed_draft:
+                raise FileNotFoundError(
+                    "distributed actor checkpoint commit descriptor is missing"
+                )
+            draft_paths = (
+                draft_trainer.distributed_checkpoint_paths(path, world_size=world)
+                if distributed_draft
+                else draft_trainer.checkpoint_paths(
+                    path,
+                    world_size=world,
+                    rank=rank,
+                )
+            )
+            if any(draft_path.is_file() for draft_path in draft_paths.values()):
+                if commit_path.is_file():
+                    if draft_metadata is None:
+                        raise ValueError(
+                            "actor checkpoint holds draft state its commit "
+                            "descriptor does not list"
+                        )
+                    draft_manifest_path = draft_paths["manifest"]
+                    if (
+                        draft_manifest_path.name != draft_metadata.get("filename")
+                        or draft_manifest_path.stat().st_size
+                        != draft_metadata.get("size")
+                        or sha256_file(draft_manifest_path)
+                        != draft_metadata.get("sha256")
+                    ):
+                        raise ValueError(
+                            "actor checkpoint draft manifest integrity failed"
+                        )
+                # Keep all reads and structural checks ahead of every rank's
+                # policy/draft mutation pass.
+                validated_draft = draft_trainer.validate_checkpoint(
+                    path,
+                    world_size=world,
+                    rank=rank,
+                )
+            elif distributed_draft:
+                raise FileNotFoundError(
+                    "distributed online-draft checkpoint is missing; refusing "
+                    "to resume policy weights with a freshly initialized draft"
+                )
+            elif draft_metadata is not None:
+                raise FileNotFoundError(
+                    "actor checkpoint commit lists a draft manifest but the "
+                    "draft checkpoint files are missing; refusing to resume "
+                    "policy weights with a freshly initialized draft"
+                )
+            else:
+                legacy_policy_only = True
 
         def _load_rank_state() -> None:
             nonlocal global_step
+            if legacy_policy_only and not distributed_draft:
+                logger.warning(
+                    "Loading legacy policy-only checkpoint on actor rank %d; "
+                    "the online draft model and optimizer remain freshly "
+                    "initialized at draft step zero.",
+                    rank,
+                )
             if not model_path.is_file():
                 raise FileNotFoundError(f"Missing actor checkpoint shard: {model_path}")
             module_state = torch.load(
@@ -1573,6 +2292,14 @@ class AtomActorWorker(BaseWorker):
             if extra_path.is_file():
                 extra = torch.load(extra_path, map_location="cpu", weights_only=False)
                 global_step = int(extra.get("global_step", 0))
+                if (
+                    committed_global_step is not None
+                    and global_step != committed_global_step
+                ):
+                    raise ValueError(
+                        "actor checkpoint commit/global-step mismatch: "
+                        f"commit={committed_global_step}, extra={global_step}"
+                    )
                 sched_state = extra.get("lr_scheduler")
                 if scheduler is not None and sched_state is not None:
                     scheduler.load_state_dict(sched_state)
@@ -1582,6 +2309,13 @@ class AtomActorWorker(BaseWorker):
                 if torch.cuda.is_available() and rng.get("cuda") is not None:
                     torch.cuda.set_rng_state(rng["cuda"])
                 del extra
+            if validated_draft is not None and not distributed_draft:
+                draft_trainer.load_checkpoint(
+                    path,
+                    world_size=world,
+                    rank=rank,
+                    validated_checkpoint=validated_draft,
+                )
             import gc
 
             gc.collect()
@@ -1594,11 +2328,29 @@ class AtomActorWorker(BaseWorker):
 
         checkpoint_group = create_checkpoint_control_group(world)
         try:
-            for active_ranks in checkpoint_rank_phases(
+            if distributed_draft:
+                # Validate every rank's view before any policy or draft mutation,
+                # and propagate one rank's filesystem error to every peer.
+                run_checkpoint_phase(
+                    rank,
+                    world,
+                    _preflight_draft_state,
+                    group=checkpoint_group,
+                )
+            phases = checkpoint_rank_phases(
                 rank,
                 world,
                 group=checkpoint_group,
-            ):
+            )
+            if draft_trainer is not None and not distributed_draft:
+                for active_ranks in phases:
+                    run_checkpoint_phase(
+                        rank,
+                        world,
+                        _preflight_draft_state if rank in active_ranks else None,
+                        group=checkpoint_group,
+                    )
+            for active_ranks in phases:
                 run_checkpoint_phase(
                     rank,
                     world,
@@ -1608,7 +2360,22 @@ class AtomActorWorker(BaseWorker):
         finally:
             if checkpoint_group is not None:
                 torch.distributed.destroy_process_group(checkpoint_group)
+        if distributed_draft and validated_draft is not None:
+            draft_trainer.load_checkpoint(
+                path,
+                world_size=world,
+                rank=rank,
+                validated_checkpoint=validated_draft,
+            )
         return global_step
+
+    @staticmethod
+    def _sent_nbytes(param: torch.Tensor, keep_fp32: bool) -> int:
+        """Bytes sent for one parameter after the optional FP32-to-BF16 cast."""
+        itemsize = param.element_size()
+        if param.dtype == torch.float32 and not keep_fp32:
+            itemsize = torch.bfloat16.itemsize
+        return int(param.numel()) * itemsize
 
     @stage_marker(STAGE_UPDATE_WEIGHTS)
     def update_weights_ipc_send(
@@ -1617,6 +2384,47 @@ class AtomActorWorker(BaseWorker):
         use_shm: bool = False,
         version: int | None = None,
         fp8_quantize: bool = False,
+        rollout_tp: int = 1,
+        is_atom: bool = False,
+    ) -> dict[str, float]:
+        return self._update_weights_ipc_send(
+            scope="policy",
+            bucket_size_mb=bucket_size_mb,
+            use_shm=use_shm,
+            version=version,
+            fp8_quantize=fp8_quantize,
+            rollout_tp=rollout_tp,
+            is_atom=is_atom,
+        )
+
+    def update_draft_weights_ipc_send(
+        self,
+        bucket_size_mb: int = 512,
+        use_shm: bool = False,
+        version: int | None = None,
+        rollout_tp: int = 1,
+        is_atom: bool = True,
+    ) -> dict[str, float]:
+        return self._update_weights_ipc_send(
+            scope="draft",
+            bucket_size_mb=bucket_size_mb,
+            use_shm=use_shm,
+            version=version,
+            fp8_quantize=False,
+            rollout_tp=rollout_tp,
+            is_atom=is_atom,
+        )
+
+    def _update_weights_ipc_send(
+        self,
+        *,
+        scope: str,
+        bucket_size_mb: int,
+        use_shm: bool,
+        version: int | None,
+        fp8_quantize: bool,
+        rollout_tp: int = 1,
+        is_atom: bool = False,
     ) -> dict[str, float]:
         """Stream full (all-gathered) weights to the colocated vLLM replica.
 
@@ -1638,7 +2446,10 @@ class AtomActorWorker(BaseWorker):
         -- the same order VLLMReplicaManager used to build the engine's
         ``CUDA_VISIBLE_DEVICES``, so each actor talks to the worker sitting on
         its own GPU. Every worker receives the full tensors; vLLM's weight
-        loaders take their own slice.
+        loaders take their own slice. An ATOM replica has only the rank-0 socket
+        and copies each bucket to its other GPUs, so there only local rank 0
+        sends. The trainer passes N as ``rollout_tp`` and whether the rollout is
+        ATOM as ``is_atom``, both from its replica manager.
 
         Returns a dict of sync-only timing and peak-memory metrics. The trainer
         aggregates the max across ranks.
@@ -1647,6 +2458,21 @@ class AtomActorWorker(BaseWorker):
             raise RuntimeError(
                 "init_model() must be called before update_weights_ipc_send()."
             )
+        if scope not in {"policy", "draft"}:
+            raise ValueError(f"invalid weight scope {scope!r}")
+        if scope == "draft" and fp8_quantize:
+            raise ValueError("online draft weight sync does not support FP8 transport")
+        if scope == "draft":
+            timeout_s = int(
+                get_nested_config(
+                    self.config,
+                    "weight_sync",
+                    "timeout_s",
+                    default=600,
+                )
+                or 600
+            )
+            os.environ["LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS"] = str(timeout_s * 1000)
 
         import asyncio
 
@@ -1658,20 +2484,6 @@ class AtomActorWorker(BaseWorker):
         )
 
         job_id = ray.get_runtime_context().get_job_id()
-        rollout_tp = max(
-            1,
-            int(
-                get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation",
-                    "vllm_cfg",
-                    "tensor_parallel_size",
-                    default=1,
-                )
-                or 1
-            ),
-        )
         replica_rank = self.rank // rollout_tp
         local_rank = self.rank % rollout_tp
         handle = (
@@ -1696,28 +2508,67 @@ class AtomActorWorker(BaseWorker):
             # The training-peak cache is already back: the trainer calls
             # free_cached_memory on every actor before this send.
 
-        is_atom = (
-            str(
-                get_nested_config(
-                    self.config,
-                    "policy",
-                    "generation_backend",
-                    default="",
-                )
-                or ""
-            )
-            == "atom"
-        )
         # Expert stacks load as one copy per stack instead of vLLM's per-expert
         # loader; only vLLM's receiver understands the stacked names.
         stack_experts = (
             not is_atom
             and os.environ.get("ATOMRL_WEIGHT_SYNC_STACK_EXPERTS", "1") != "0"
         )
-        params, _ = self._engine.get_per_tensor_param(
-            stack_experts=stack_experts, stage_on_gpu=False
+        expected_names = None
+        # An ATOM replica only reads the export on its first rank.
+        consumers = (
+            frozenset(range(0, self.world_size, rollout_tp)) if is_atom else None
+        )
+        if scope == "draft":
+            draft_trainer = getattr(self, "_draft_trainer", None)
+            if draft_trainer is None:
+                raise RuntimeError("online draft trainer is not initialized")
+            expected_names = draft_trainer.export_parameter_names(
+                world_size=self.world_size
+            )
+            params = draft_trainer.iter_export_parameters(world_size=self.world_size)
+        else:
+            params, _ = self._engine.get_per_tensor_param(
+                stack_experts=stack_experts,
+                stage_on_gpu=False,
+                consumer_ranks=consumers,
+            )
+        policy_model_type = str(
+            getattr(
+                getattr(getattr(self._engine, "module", None), "config", None),
+                "model_type",
+                "",
+            )
+            or ""
         )
         gather_s = 0.0
+
+        def _gather_ipc_tensor(param):
+            # CPU-offloaded shards must reach the mesh device on every rank,
+            # including those that only participate in the all-gather.
+            if not isinstance(param, DTensor):
+                return param
+            if param.device.type != param.device_mesh.device_type:
+                param = param.to("cuda", non_blocking=True)
+            return param.full_tensor()
+
+        if is_atom and local_rank != 0:
+            # ATOM listens on its replica's rank-0 socket only; its weight loader
+            # packs each bucket and copies it to the replica's other GPUs. The
+            # export still has to be drained: its gathers are collectives the
+            # sending rank waits on.
+            t0 = time.perf_counter()
+            for _name, param in params:
+                _gather_ipc_tensor(param)
+            gather_s = time.perf_counter() - t0
+            peak = torch.cuda.max_memory_allocated() if torch.cuda.is_available() else 0
+            return {
+                "gather_s": gather_s,
+                "send_s": 0.0,
+                "total_s": gather_s,
+                "peak_alloc_gb": peak / gb,
+                "peak_extra_gb": max(0.0, peak - alloc0) / gb,
+            }
 
         def _gen():
             nonlocal gather_s
@@ -1728,19 +2579,16 @@ class AtomActorWorker(BaseWorker):
                     name, param = next(it)
                 except StopIteration:
                     break
-                if isinstance(param, DTensor):
-                    if param.device.type != param.device_mesh.device_type:
-                        param = param.to("cuda", non_blocking=True)
-                    full = param.full_tensor()
-                else:
-                    full = param
-                full = full.detach()
+                full = _gather_ipc_tensor(param).detach()
                 if full.dtype == torch.float32 and not keep_fp32:
                     full = full.to(torch.bfloat16)
                 if not full.is_cuda:
                     full = full.to("cuda", non_blocking=True)
                 gather_s += time.perf_counter() - t0
+                if scope == "policy" and is_atom:
+                    name = _atom_policy_weight_name(name, policy_model_type)
                 yield name, full
+                del full, param, name
 
         # ATOM's ModelRunner opens the staging buffer once per update cycle and
         # holds that mapping until the last bucket, so the bucket must be able to
@@ -1750,9 +2598,18 @@ class AtomActorWorker(BaseWorker):
         # bucket and needs no such floor.
         # The engine says how large that is: the Megatron engines hand out a
         # one-shot stream gathered by collectives, which only the send drains.
-        min_bucket_bytes = (
-            self._engine.largest_export_tensor_bytes(keep_fp32) if is_atom else 0
-        )
+        min_bucket_bytes = 0
+        if is_atom:
+            if scope == "draft":
+                min_bucket_bytes = max(
+                    (
+                        self._sent_nbytes(p, keep_fp32)
+                        for _, p in self._draft_trainer.model.named_parameters()
+                    ),
+                    default=0,
+                )
+            else:
+                min_bucket_bytes = self._engine.largest_export_tensor_bytes(keep_fp32)
 
         # ATOM's receive loop needs the whole bucket for its largest tensor
         # and one mapping per cycle, so it keeps the verl protocol.
@@ -1784,6 +2641,8 @@ class AtomActorWorker(BaseWorker):
             bucket_size_mb=int(bucket_size_mb),
             use_shm=bool(use_shm),
             version=version,
+            scope=scope,
+            expected_names=expected_names,
             min_bucket_bytes=min_bucket_bytes,
             **legacy,
         )
@@ -1793,7 +2652,7 @@ class AtomActorWorker(BaseWorker):
         peak_alloc = 0.0
         if torch.cuda.is_available():
             peak_alloc = float(torch.cuda.max_memory_allocated())
-        return {
+        result = {
             "gather_s": gather_s,
             "send_s": max(0.0, total_s - gather_s),
             "total_s": total_s,
@@ -1801,6 +2660,12 @@ class AtomActorWorker(BaseWorker):
             "peak_extra_gb": max(0.0, peak_alloc - alloc0) / gb,
             **{f"sender_{k}": float(v) for k, v in sender.stats.items()},
         }
+        if scope == "draft":
+            result["joint_local_version"] = float(
+                self._draft_trainer.joint_local_version
+            )
+            result["rollout_refit_version"] = float(version or 0)
+        return result
 
     def cleanup(self) -> None:
         self._engine = None

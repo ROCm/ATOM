@@ -24,11 +24,12 @@ def python_signature(fn) -> inspect.Signature:
 
 def kernarg_fields(signature: inspect.Signature) -> dict[str, tuple[int, bool]]:
     """Each parameter's (byte offset in the kernel's argument segment, wide):
-    from its annotation, an ``Int64`` 8 bytes (wide), an ``Int32`` 4, each
-    aligned to its size, in order (``kernargs.kernarg_load``)."""
+    from its annotation, an ``Int64`` 8 bytes (wide), an ``Int32`` or a
+    ``Float32`` 4, each aligned to its size, in order
+    (``kernargs.kernarg_load``)."""
     out, at = {}, 0
     for name, param in signature.parameters.items():
-        size = {"Int64": 8, "Int32": 4}[
+        size = {"Int64": 8, "Int32": 4, "Float32": 4}[
             getattr(param.annotation, "__name__", param.annotation)
         ]
         at = -(-at // size) * size

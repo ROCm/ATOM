@@ -23,23 +23,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/dsv4_paths.sh"
 
 CONTAINER="lumen-dsv4-bootstrap-extract-$$"
-MEGATRON_STAMP="${BOOTSTRAP_DIR}/.megatron_rocm_ref"
 SITE_PACKAGES="${BOOTSTRAP_DIR}/site-packages"
 VENV_SITE="/opt/venv/lib/python3.10/site-packages"
 THIRD_PARTY_IMAGE_SOURCES="${BOOTSTRAP_DIR}/THIRD_PARTY_IMAGE_SOURCES"
 
-_megatron_prepared() {
-    [[ -f "${MEGATRON_STAMP}" ]] \
-        && [[ "$(cat "${MEGATRON_STAMP}")" == "${MEGATRON_ROCM_REF}" ]] \
-        && [[ -e "${BOOTSTRAP_DIR}/Megatron-LM/megatron/core/__init__.py" ]]
-}
-
 _prepare_rocm_megatron_bootstrap() {
     echo "[bootstrap] ROCm Megatron-LM (${MEGATRON_ROCM_REF})"
+    local link="${BOOTSTRAP_DIR}/Megatron-LM"
+    if [[ -e "${link}" && ! -L "${link}" ]]; then
+        echo "[ERROR] Refusing to replace a non-symlink bootstrap path: ${link}" >&2
+        exit 1
+    fi
     bash "${SCRIPT_DIR}/prepare_rocm_megatron.sh"
-    rm -rf "${BOOTSTRAP_DIR}/Megatron-LM"
-    ln -sfn "${MEGATRON_ROCM_DIR}" "${BOOTSTRAP_DIR}/Megatron-LM"
-    echo "${MEGATRON_ROCM_REF}" > "${MEGATRON_STAMP}"
+    if [[ ! "${link}" -ef "${MEGATRON_ROCM_DIR}" ]]; then
+        ln -sfn "${MEGATRON_ROCM_DIR}" "${link}"
+    fi
 }
 
 _install_pip_packages() {
@@ -126,7 +124,6 @@ _install_site_packages() {
     local extract_source=""
     if extract_source="$(_resolve_extract_source)"; then
         echo "[bootstrap] optional docker overlay from ${extract_source}"
-        # tile_kernels remains a runtime dependency only for DSV4 FP8 QAT.
         for pkg in tile_kernels compressed_tensors ring_flash_attn torch_memory_saver tvm_ffi mooncake; do
             _copy_from_extract_source "${pkg}" "${extract_source}" || true
         done
@@ -142,19 +139,14 @@ _install_site_packages() {
     fi
 }
 
-if [[ -f "${BOOTSTRAP_DIR}/.ready" ]] && _megatron_prepared; then
+# .ready describes the Python packages, not the current set of SOURCE patches.
+mkdir -p "${BOOTSTRAP_DIR}"
+_prepare_rocm_megatron_bootstrap
+if [[ -f "${BOOTSTRAP_DIR}/.ready" ]]; then
     echo "[bootstrap] already prepared at ${BOOTSTRAP_DIR}"
     exit 0
 fi
 
-if [[ -f "${BOOTSTRAP_DIR}/.ready" ]]; then
-    echo "[bootstrap] refreshing Megatron only (ROCm ref changed or missing)"
-    _prepare_rocm_megatron_bootstrap
-    echo "[bootstrap] Megatron refresh done: ${BOOTSTRAP_DIR}/Megatron-LM"
-    exit 0
-fi
-
-_prepare_rocm_megatron_bootstrap
 _install_site_packages
 
 touch "${BOOTSTRAP_DIR}/.ready"

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """FP4 scoring for a DSA sparse indexer: the predicate and the ABI.
 
@@ -37,9 +38,9 @@ def _gfx() -> str:
     """The chip this is running on, imported on use rather than at module scope:
     a non-GPU install carries `aiter` without `aiter.jit`, and the rest of this
     module is ABI constants such an install still has to be able to read."""
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx()
+    return get_gfx_runtime()
 
 
 def sparse_indexer_fp4_enabled(

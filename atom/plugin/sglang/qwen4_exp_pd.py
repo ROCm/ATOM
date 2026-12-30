@@ -47,6 +47,30 @@ class NativePLESlotState:
         yield "atom_ple_ngram", self.ngram, None, (1 << 32) - 4
 
 
+def register_ple_slot_state(req_pool, conv, ngram, eos):
+    """Register Native PLE pools with SGLang's MambaPool slot lifecycle.
+
+    Shared by ordinary serving (radix prefix-cache ``copy_from`` /
+    ``clear_slots``) and PD disaggregation (Mooncake wire descriptors).
+    Idempotent per ``req_pool`` and refreshes tensor refs if the pools grow
+    before CUDA-graph capture.
+    """
+    mamba_pool = getattr(req_pool, "mamba_pool", None)
+    register = getattr(mamba_pool, "register_slot_state", None)
+    if not callable(register):
+        return None
+    existing = getattr(req_pool, "_atom_pd_ple", None)
+    if existing is not None:
+        existing.conv = conv
+        existing.ngram = ngram
+        existing.eos = int(eos)
+        return existing
+    sibling = NativePLESlotState(conv, ngram, int(eos))
+    register(sibling)
+    req_pool._atom_pd_ple = sibling
+    return sibling
+
+
 def prepare_native_pd_buffers(runner):
     from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 
@@ -75,6 +99,7 @@ def prepare_native_pd_buffers(runner):
         _ensure_ple_states,
         _hf_text_config,
         _mamba_physical_slots,
+        _ple_spec_scratch_rows,
         bind_qsa_caches,
     )
 
@@ -98,17 +123,22 @@ def prepare_native_pd_buffers(runner):
         from atom.plugin.sglang.qwen4_exp_pd_verify import register_verify_views
 
         register_verify_views(pool, layers, is_draft)
-    if not is_draft and not hasattr(req_pool, "_atom_pd_ple"):
+    if not is_draft:
         hf = _hf_text_config(wrapper.atom_config)
         if getattr(hf, "ple_layer_ids", None):
+            # Match `_decode_graph_capacity`'s floor of 8 and size from the real
+            # request pool before `_DECODE_GRAPH.active` locks scratch growth.
+            spec_rows = _ple_spec_scratch_rows(batch, 8)
             conv, ngram = _ensure_ple_states(
-                native, wrapper.atom_config, _mamba_physical_slots(req_pool)
+                native,
+                wrapper.atom_config,
+                _mamba_physical_slots(req_pool),
+                False,
+                spec_rows,
             )
             eos = getattr(hf, "eos_token_id", 0)
             eos = eos[0] if isinstance(eos, (tuple, list)) else eos
-            sibling = NativePLESlotState(conv, ngram, int(eos))
-            req_pool.mamba_pool.register_slot_state(sibling)
-            req_pool._atom_pd_ple = sibling
+            register_ple_slot_state(req_pool, conv, ngram, int(eos))
     logger.info(
         "ATOM Flash PD buffers ready: draft=%s, QSA page planes=%s, PLE=%s",
         is_draft,

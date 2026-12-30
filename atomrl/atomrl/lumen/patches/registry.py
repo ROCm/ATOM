@@ -16,6 +16,7 @@ import logging
 import typing
 from collections import deque
 from collections.abc import Callable, Iterable
+from importlib import import_module, reload
 from typing import Any
 
 from atomrl.lumen.patches.types import PatchPhase, PatchResult, PatchSpec
@@ -27,6 +28,17 @@ class PatchRegistry:
     """Global store of :class:`PatchSpec` entries."""
 
     _patches: typing.ClassVar[dict[str, PatchSpec]] = {}
+
+    @classmethod
+    def ensure_module(cls, module: str, patch_name: str) -> None:
+        """Load a patch module, including after tests clear the registry.
+
+        A test may already have restored other modules. Check one registration
+        owned by this module before replaying its decorators.
+        """
+        loaded = import_module(f".{module}", __package__)
+        if patch_name not in cls._patches:
+            reload(loaded)
 
     @classmethod
     def register(cls, spec: PatchSpec) -> PatchSpec:

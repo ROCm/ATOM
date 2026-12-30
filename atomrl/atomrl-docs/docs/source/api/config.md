@@ -124,7 +124,7 @@ same = load_config("configs/grpo_dense_bf16.yaml", overrides=["seed=123"])
 ### `RewardConfig`, `CheckpointConfig`, `LoggerConfig`, `WandbConfig`
 
 - `RewardConfig`: `scorer` (the `REWARD_REGISTRY` scorer every trainer scores math rollouts with), `num_workers`, `dataset` and `dataset_split`.
-- `CheckpointConfig`: `checkpoint_dir`, `save_steps`, `save_total_limit`.
+- `CheckpointConfig`: `checkpoint_dir`, `save_steps`, `save_total_limit` (a save prunes to `limit - 1` first, so peak disk is `limit` checkpoints; on the Ray-controller path at `1` the previous checkpoint is kept until the new one commits, so two, while the single-process path prunes to 0 first).
 - `LoggerConfig`: `wandb_enabled`, nested `wandb` (`project`, `name`, `entity`), `log_interval`, `num_val_samples_to_print`.
 
 ### Runtime assembly
@@ -143,10 +143,12 @@ OmegaConf merges the structured schema with the YAML file, so missing keys keep 
 Any trailing `key=value` arguments passed to `AtomRLConfig.from_yaml(..., overrides=[...])` use OmegaConf dotlist syntax:
 
 ```bash
-python examples/run_grpo.py --config configs/grpo_dense_bf16.yaml \
+python -m atomrl.trainer.main --config configs/grpo_dense_bf16.yaml \
   cluster.gpus_per_node=8 \
   algorithm.name=dapo
 ```
+
+`examples/run_grpo.py` takes the same overrides but accepts only `algorithm.name=grpo`.
 
 ```{note}
 Dataclasses are the source of truth; if a YAML key is misspelled, OmegaConf raises during merge rather than silently falling back.

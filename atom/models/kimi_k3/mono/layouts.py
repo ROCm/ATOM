@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Undoing the two AITER weight layouts, so a loaded tensor can be read back.
 
 The mono kernels read every large weight where the model already keeps it. Two
@@ -15,7 +16,7 @@ are dequantized once at bind time (``weights.py``). Dequantizing needs the
 
 Each function here is the exact inverse of its AITER counterpart, derived from
 that function's own view / permute, and
-``tests/models/test_kimi_k3_mono_layouts.py`` holds it to a round trip through
+``tests/compile_only/models/test_kimi_k3_mono_layouts.py`` holds it to a round trip through
 the real AITER one.
 """
 

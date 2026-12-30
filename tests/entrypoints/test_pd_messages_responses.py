@@ -49,6 +49,10 @@ class _FinishedCollector:
 
 @pytest.fixture
 def server(monkeypatch):
+    return stub_engine(monkeypatch)
+
+
+def stub_engine(monkeypatch):
     """Stub the engine and record what each endpoint hands to it."""
     calls = SimpleNamespace(generate=[], setup=[], template="<rendered prompt>")
 
@@ -411,8 +415,8 @@ class TestNotCut:
             raise TemplateError("Tool names may not contain '::'.")
 
         reply = self._with_mid_system(server, monkeypatch, fail)
-        # Not the retry-on-fold 400: folding would fail the same way.
-        assert reply.status_code == 500
+        # Not the retry-on-fold wording: folding would fail the same way.
+        assert reply.status_code == 400
         assert json.loads(reply.body)["error"]["message"] == (
             "Tool names may not contain '::'."
         )
@@ -435,7 +439,7 @@ class TestNotCut:
             system="top",
             messages=[AnthropicMessage(role="user", content="hi")],
         )
-        assert reply.status_code == 500
+        assert reply.status_code == 400
         assert json.loads(reply.body)["error"]["message"] == "System role not supported"
 
     def test_a_failing_re_render_keeps_the_original_error(self, server, monkeypatch):
@@ -445,7 +449,7 @@ class TestNotCut:
             raise ValueError("something unrelated")
 
         reply = self._with_mid_system(server, monkeypatch, refuse_then_raise)
-        assert reply.status_code == 500
+        assert reply.status_code == 400
         assert json.loads(reply.body)["error"]["message"] == (
             "System message must be at the beginning."
         )
@@ -491,5 +495,5 @@ class TestStructuredResponsesSeeding:
         sent, _kwargs = server.generate[0]
         assert configured == ['{"type": "object"}']
         # The engine is handed the encoded ids, and does not tokenize again.
-        assert sent == [0] * LONG_PROMPT_TOKENS
+        assert list(sent) == [0] * LONG_PROMPT_TOKENS
         assert seeds[0] == "<long prompt>"

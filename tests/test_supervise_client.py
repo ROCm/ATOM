@@ -1,20 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Run .github/scripts/supervise_client.sh (and scripts/wait_infer_drain.sh
 under it) against fake server and client processes: a healthy run returns the
 client's status, a hang or fault stops the client early with the drain code."""
 
 import os
+import re
 import signal
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 SUPERVISE = REPO / ".github" / "scripts" / "supervise_client.sh"
+
+POLL_S = 1
+STUCK_POLLS = 3
 
 TICKING = "while :; do echo tick; sleep 0.3; done"
 SILENT = "exec sleep 600"
@@ -52,10 +56,9 @@ def _supervise(tmp_path, server_pid, client, engine="sglang"):
     env = {
         **os.environ,
         "WAIT_SERVER_PID": str(server_pid),
-        "WAIT_POLL_SEC": "1",
-        "WAIT_STUCK_POLLS": "3",
+        "WAIT_POLL_SEC": str(POLL_S),
+        "WAIT_STUCK_POLLS": str(STUCK_POLLS),
     }
-    started = time.monotonic()
     result = subprocess.run(
         [
             "bash",
@@ -74,7 +77,7 @@ def _supervise(tmp_path, server_pid, client, engine="sglang"):
         timeout=120,
         check=False,
     )
-    return result.returncode, result.stdout, time.monotonic() - started
+    return result.returncode, result.stdout
 
 
 def _client_gone(tmp_path):
@@ -88,36 +91,39 @@ def _client_gone(tmp_path):
 
 def test_healthy_run_returns_the_clients_status(tmp_path, server):
     srv = server(TICKING)
-    code, _, _ = _supervise(tmp_path, srv.pid, "sleep 2; echo done")
+    code, _ = _supervise(tmp_path, srv.pid, "sleep 2; echo done")
     assert code == 0
     assert "done" in (tmp_path / "client.log").read_text()
 
 
 def test_client_failure_status_is_kept(tmp_path, server):
     srv = server(TICKING)
-    code, _, _ = _supervise(tmp_path, srv.pid, "sleep 1; exit 3")
+    code, _ = _supervise(tmp_path, srv.pid, "sleep 1; exit 3")
     assert code == 3
 
 
 def test_a_silent_server_with_a_waiting_client_is_a_hang(tmp_path, server):
     srv = server(SILENT)
-    code, out, elapsed = _supervise(tmp_path, srv.pid, "exec sleep 600")
+    code, out = _supervise(tmp_path, srv.pid, "exec sleep 600")
     assert code == 1
     assert "HANG detected" in out
-    assert elapsed < 30
+    # Within the stuck window after the first poll, not at MAX_MIN: counted in
+    # the drain's polls, which a loaded host stretches but does not add to.
+    last_poll_s = int(re.findall(r"^\[t=(\d+)s\]", out, re.MULTILINE)[-1])
+    assert last_poll_s <= (1 + STUCK_POLLS) * POLL_S, out
     assert _client_gone(tmp_path)
 
 
 def test_vllm_zero_throughput_stats_are_not_progress(tmp_path, server):
     srv = server(VLLM_IDLE_STATS)
-    code, out, _ = _supervise(tmp_path, srv.pid, "exec sleep 600", engine="vllm")
+    code, out = _supervise(tmp_path, srv.pid, "exec sleep 600", engine="vllm")
     assert code == 1
     assert "HANG detected" in out
 
 
 def test_gpu_fault_in_the_server_log_stops_the_client(tmp_path, server):
     srv = server("sleep 1; echo 'Memory access fault by GPU node-2'; exec sleep 600")
-    code, out, _ = _supervise(tmp_path, srv.pid, "exec sleep 600")
+    code, out = _supervise(tmp_path, srv.pid, "exec sleep 600")
     assert code == 2
     assert "GPU fault detected" in out
     assert _client_gone(tmp_path)
@@ -127,13 +133,13 @@ def test_vllm_engine_death_is_a_fault(tmp_path, server):
     srv = server(
         "echo tick; sleep 1; echo 'ERROR EngineCore_DP0 died unexpectedly'; exec sleep 600"
     )
-    code, _, _ = _supervise(tmp_path, srv.pid, "exec sleep 600", engine="vllm")
+    code, _ = _supervise(tmp_path, srv.pid, "exec sleep 600", engine="vllm")
     assert code == 2
 
 
 def test_server_exiting_under_a_running_client_is_a_fault(tmp_path, server):
     srv = server("echo tick; sleep 1")
-    code, out, _ = _supervise(tmp_path, srv.pid, "exec sleep 600")
+    code, out = _supervise(tmp_path, srv.pid, "exec sleep 600")
     assert code == 2
     assert "server exited while the client is still running" in out
     assert _client_gone(tmp_path)

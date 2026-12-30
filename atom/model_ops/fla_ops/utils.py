@@ -6,19 +6,17 @@
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
-# ruff: noqa: E501
 import contextlib
 import functools
 import logging
 import os
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, Literal
+from typing import Any
 
 import torch
-
-# from vllm.platforms import current_platform
 import triton
+from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -115,60 +113,13 @@ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     return wrapper
 
 
-@functools.cache
-def get_available_device() -> str:
-    try:
-        return triton.runtime.driver.active.get_current_target().backend
-    except (RuntimeError, AttributeError):
-        return "cpu"
-
-
-@functools.cache
-def _check_platform() -> Literal["nvidia", "amd", "intel", "musa"]:
-    device = get_available_device()
-    mapping = {
-        "cuda": "nvidia",
-        "hip": "amd",
-        "xpu": "intel",
-    }
-    # return the mapped value, or the original if not found
-    return mapping.get(device, device)
-
-
-# For AMD GPUs, the triton backend is 'hip', while for Nvidia GPUs, the triton backend is 'cuda'.
-# However, the torch backend is 'cuda' for both Nvidia and AMD GPUs.
-# Therefore, we need to check the triton backend to determine the actual GPU vendor.
-# device = "cuda" if current_platform.is_cuda_alike() else get_available_device()
-device = "cuda"
-device_torch_lib = getattr(torch, device, None)
-device_platform = _check_platform()
-
-is_amd = device_platform == "amd"
-is_intel = device_platform == "intel"
-is_nvidia = device_platform == "nvidia"
-is_intel_alchemist = is_intel and "Intel(R) Arc(TM) A" in torch.xpu.get_device_name(0)
-is_nvidia_hopper = is_nvidia and (
-    "NVIDIA H" in torch.cuda.get_device_name(0)
-    or torch.cuda.get_device_capability()[0] >= 9
-)
-use_cuda_graph = is_nvidia and os.environ.get("FLA_USE_CUDA_GRAPH", "0") == "1"
+# ATOM runs on ROCm alone, so the vendor is fixed rather than asked of a
+# device.
+is_amd = True
+is_nvidia_hopper = False
+use_cuda_graph = False
 is_gather_supported = hasattr(triton.language, "gather")
-is_tma_supported = (is_nvidia and torch.cuda.get_device_capability(0)[0] >= 9) and (
-    hasattr(triton.language, "_experimental_make_tensor_descriptor")
-    or hasattr(triton.language, "make_tensor_descriptor")
-)
-
-
-def get_all_max_shared_mem():
-    try:
-        return [
-            triton.runtime.driver.active.utils.get_device_properties(i)[
-                "max_shared_mem"
-            ]
-            for i in range(device_torch_lib.device_count())
-        ]
-    except BaseException:
-        return [-1]
+is_tma_supported = False
 
 
 class Backend(Enum):
@@ -186,10 +137,6 @@ class Backend(Enum):
 
 
 @functools.cache
-def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
-    try:
-        device_shared_mem_list = get_all_max_shared_mem()
-        max_shared_memory = device_shared_mem_list[tensor_idx]
-        return max_shared_memory >= Backend.get_shared_memory(arch)
-    except Exception:
-        return False
+def check_shared_mem(arch: str = "none") -> bool:
+    lds_bytes = get_lds_capacity_bytes(get_gfx_runtime())
+    return lds_bytes >= Backend.get_shared_memory(arch)

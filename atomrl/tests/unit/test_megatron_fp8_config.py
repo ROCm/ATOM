@@ -101,12 +101,31 @@ def test_no_keepout_fields_when_none_requested():
 def test_keepout_beyond_a_pipeline_stage_is_refused_here():
     """Caught by the mapper with the computed limit, rather than deep in Megatron's
     config validation where the message does not mention pp."""
-    with pytest.raises(ValueError, match="exceeds layers per pipeline stage"):
+    with pytest.raises(ValueError, match="exceeds Megatron Core.*limit of 12"):
         megatron_fp8_kwargs(
             FP8Config(precision="fp8", num_first_layers_in_bf16=20),
             num_layers=48,
             pp_size=4,
         )  # 12 layers per stage
+
+
+@pytest.mark.parametrize("side", ["first", "last"])
+def test_uneven_pipeline_uses_megatron_global_bf16_limit(side):
+    # For a 1/2/3 split, Core counts global layer indices and caps each
+    # end at floor(6 / 3), even when the end stages have different sizes.
+    ec = {
+        "fp8_precision": "e4m3",
+        "fp8_recipe": "tensorwise",
+        "num_layers_in_first_pipeline_stage": 1,
+        "num_layers_in_last_pipeline_stage": 3,
+        f"fp8_num_{side}_layers_in_bf16": 2,
+    }
+    kw = MegatronNativeEngine._fp8_kwargs(ec, num_layers=6, pp=3)
+    edge = "start" if side == "first" else "end"
+    assert kw[f"num_layers_at_{edge}_in_bf16"] == 2
+    ec[f"fp8_num_{side}_layers_in_bf16"] = 3
+    with pytest.raises(ValueError, match="Megatron Core.*uneven"):
+        MegatronNativeEngine._fp8_kwargs(ec, num_layers=6, pp=3)
 
 
 def test_delayed_scaling_with_keepouts_is_refused():
