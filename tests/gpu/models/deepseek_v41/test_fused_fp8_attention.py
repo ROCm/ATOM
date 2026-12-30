@@ -635,10 +635,16 @@ def test_fused_forward_t32_small_heads(
         ("fused_prefill", True),
     ],
 )
+@pytest.mark.parametrize("mla", [False, True], ids=["mla-eager", "mla-graph"])
 @needs_fused
-def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
+def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle, mla):
+    """`mla` records the MLA too, as a TP recording does (an idle DPA rank keeps
+    it eager): it reads the graph's fixed CSR lists and must match the eager
+    forward for every request composition."""
     unfused = kind == "bounded_prefill_unfused"
     bounded = kind == "bounded_prefill" or unfused
+    if mla and not (bounded and not idle):
+        pytest.skip("only a TP bounded-prefill recording captures the MLA")
     capture_prefill = bounded
     trace_prefill = capture_prefill or kind == "fused_prefill"
     case = fused_factory(
@@ -655,9 +661,11 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
     builder.model_runner = SimpleNamespace(forward_vars=buffers, model=model)
     builder._bounded_producer_end = model.spec.layer_id + 1 if bounded else 0
+    builder._prefill_mla_graph = mla
 
     def set_graph_layout(step):
         step.prefill_window_fusion = trace_prefill and step.is_prefill
+        step.prefill_mla_graph = mla and step.is_prefill
         if step.prefill_window_fusion or (
             builder._bounded_producer_end and step.is_prefill
         ):
@@ -728,11 +736,12 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         graph.record(forward, (hidden,), {}, key="attention", phase="prefill")
         if trace_prefill:
             # The preparation records, also over a padding-only step; the MLA
-            # always runs live and has nothing to run without requests.
+            # runs live, and has nothing to run without requests, unless a TP
+            # recording captures it too.
             assert host_calls == (
                 ([(0, True)] if capture_prefill else [])
                 if idle
-                else [(0, capture_prefill), (1, False)]
+                else [(0, capture_prefill), (1, mla)]
             )
         ctx.in_hipgraph = False
     torch.cuda.current_stream().wait_stream(stream)
@@ -749,8 +758,10 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
                 phases += [(True, (1,) * 8), (True, (2, 4))]
             if capture_prefill:
                 # An idle DPA rank replays the recorded preparation over padding
-                # only, then serves real rows again.
-                phases += [(True, ()), (True, (2, 6))]
+                # only, then serves real rows again; a TP recording has no idle
+                # rank, so its captured MLA is never replayed over padding only.
+                phases += [] if mla else [(True, ())]
+                phases += [(True, (2, 6))]
             else:
                 phases += [(False, (1,) * 8), (True, ()), (True, (2, 6))]
         previous = None
@@ -797,7 +808,7 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
                 expected_calls = []
                 if lengths and not capture_prefill:
                     expected_calls.append((0, False))
-                if lengths:
+                if lengths and not mla:
                     expected_calls.append((1, False))
                 assert host_calls == expected_calls
             restore_windows(cache, case.initial)
