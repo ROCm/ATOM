@@ -162,9 +162,8 @@ Any of the following ends with P encoding locally, as in PD:
 - an E answer without an `ec_transfer_params` object,
 - on a P rank: a reader that cannot start (unknown transport, Mooncake
   missing), a failed read, a given-up or reused slot, a `cache_seed` or
-  dtype mismatch, a malformed handle, embeddings larger than its read
-  buffer, or four read buffers set aside because Mooncake may still write
-  them (D12), which lasts until P restarts.
+  dtype mismatch, a malformed handle, or embeddings larger than its read
+  buffer.
 
 The first three are ATOMesh's decision for the whole request. For the
 last, P's ranks agree: if any rank's read fails, every rank encodes (D12).
@@ -545,20 +544,7 @@ only if the slot's generation, address and length are the handle's. A
 carries it), a malformed handle or a generation of 0, a failed read, a
 given-up or reused slot, or rows larger than its buffer make it return
 `None`. Each such read is logged with its reason and the running counts per
-reason (`MooncakeEcReader.fallbacks`). Mooncake gives up on a read at
-`MC_TRANSFER_TIMEOUT` (or at `MC_SLICE_TIMEOUT`, if that is set lower) without
-cancelling it, so it may still write the buffer, also after a read that took
-that long and succeeded on a second try, whose rows it does not take either:
-the reader never reads into that buffer again, keeps it registered, and takes
-a new one for the next read.
-After `MAX_RETIRED_BUFFERS` (4) of them every read returns `None`. Rows of
-more than 15 MiB (less where `MC_MAX_WR` or `MC_SLICE_SIZE` is lower) are read
-in parts that Mooncake posts whole or not at all, so that a read that fails at
-once leaves nothing behind and keeps its buffer. With `MC_MAX_WR` at 16 or
-less, or `MC_MAX_MR_SIZE` below about 2 MiB, there is no such part, and any
-failed read sets its buffer aside. No part starts after `MC_TRANSFER_TIMEOUT`
-in all, so a slow link costs P no more than one read did. A reader that cannot
-start
+reason (`MooncakeEcReader.fallbacks`). A reader that cannot start
 (`create_reader` raises: unknown transport, Mooncake missing, no memory or
 HCA) is recorded as unavailable for that transport, and the rank's verdict
 is `None` as for a failed read.

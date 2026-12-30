@@ -116,7 +116,6 @@ from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
-from atom.utils.mooncake_transfer import sync_transfer_timeout_s
 from atom.utils.network import get_ip
 from atom.utils.omp_threads import one_omp_thread
 from atom.utils.pci_topology import gpu_pci_bdf
@@ -220,13 +219,26 @@ class SlotPool:
             self._cv.notify()
 
 
+def _mc_transfer_timeout_s() -> float:
+    """Mooncake's sync-write timeout, read as Mooncake reads it.
+
+    ``MC_TRANSFER_TIMEOUT`` in seconds, parsed like ``atoi`` (an unparsable
+    value is 0) and raised to Mooncake's 5 s floor; 30 s when unset.
+    """
+    raw = os.getenv("MC_TRANSFER_TIMEOUT")
+    if raw is None:
+        return 30.0
+    match = re.match(r"\s*[+-]?\d+", raw)
+    return float(max(5, int(match.group()) if match else 0))
+
+
 def _write_window_s() -> float:
     """Seconds after receiving a write request by which this stage stops writing.
 
     It starts no RDMA write after ``PD_TRANSFER_DEADLINE_S``, and Mooncake ends
     a sync write within ``MC_TRANSFER_TIMEOUT`` plus about 1 s per GB.
     """
-    return PD_TRANSFER_DEADLINE_S + sync_transfer_timeout_s() + PD_WRITE_WINDOW_SLACK_S
+    return PD_TRANSFER_DEADLINE_S + _mc_transfer_timeout_s() + PD_WRITE_WINDOW_SLACK_S
 
 
 def _swa_ring_ids(seq) -> list[int]:
@@ -4946,7 +4958,7 @@ class MooncakeConnector(KVConnectorBase):
                     (
                         ": Mooncake's sync timeout, so the writes it posted "
                         "may still land"
-                        if elapsed >= sync_transfer_timeout_s()
+                        if elapsed >= _mc_transfer_timeout_s()
                         else ""
                     ),
                 )
