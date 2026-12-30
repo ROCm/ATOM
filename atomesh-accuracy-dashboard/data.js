@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798563279802,
+  "lastUpdate": 1798649643712,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -8454,6 +8454,46 @@ window.BENCHMARK_DATA = {
             "value": 0.9037,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52560707248 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612291136 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1941 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangYajie",
+            "username": "Jasen2201",
+            "email": "yajizhan@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3a857ee748daec45ddea6cb5911360668c413407",
+          "message": "[P/D] pd_admission on a MoRIIO decode (#4955)\n\n### What\n`pd_admission` bounds how much of a decode's KV pool pending receives\nmay hold, and can keep room free for the running requests to grow. It\nrefused every consumer but Mooncake. A MoRIIO decode reserves its\ndestination blocks before the transfer in the same way, so it can fill\nits pool with pending receives too.\n\nA MoRIIO consumer now declares `supports_pd_admission`. Everything else\nthe controller asks for was already there: `pd_receive_block_offset`\nnames the first block a receive writes (0 unless a `write` keeps the\nprefix the decode holds), and the terminal reports go through the\nscheduler's common path. Credits do not decide when blocks are freed. An\naborted receive keeps its blocks and its credit until its worker\nreports, as before.\n\nA request that waits for a credit and is then aborted never tells its\nprefill to release the source blocks. Any receive that ends on `main`\nbefore it was allocated has the same gap (it waits for blocks or for a\nseat, or is aborted before its first admission pass). This change does\nnot close it, and no open PR does yet.\n\n### Switch\n`pd_admission.enabled` in the consumer's `--kv-transfer-config`, off by\ndefault. A MoRIIO decode that set it was refused at startup until now.\n\n### Tests\n`tests/test_pd_admission_moriio.py` runs the real scheduler, block\nmanager and MoRIIO scheduler connector: a receive past the budget waits\nfor the first forward of the one ahead; an aborted receive holds its\nblocks and credit until a success or failure report; a cached prefix is\ncharged when the receive rewrites it (`read`) and not when a push skips\nit (`write`); a producer is refused. The workers' reports are the\ntest's.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T14:25:25Z",
+          "url": "https://github.com/ROCm/ATOM/commit/3a857ee748daec45ddea6cb5911360668c413407"
+        },
+        "date": 1798649642777,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9469,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52788568257 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9431 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8923,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52788568257 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1569 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8916,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52788568257 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1622 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
