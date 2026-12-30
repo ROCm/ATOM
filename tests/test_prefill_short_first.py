@@ -10,8 +10,9 @@ request that ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS steps have overtaken stay in
 arrival order at the front; the rest goes by the prefill work left, the
 requests with at most ATOM_PREFILL_SHORT_FIRST_ROWS new tokens left ahead of
 the longer prompts. With one of those waiting, admission takes them and no
-other request, inside the step less ATOM_PREFILL_SHORT_FIRST_LONG_ROWS tokens,
-and the long prompts in progress take what is left.
+other request, inside the step less ATOM_PREFILL_SHORT_FIRST_LONG_ROWS tokens
+(no more than the next chunks of the long prompts in progress can take), and
+those prompts take what is left.
 
 The schedulers below take 16 tokens a step, a long prompt 8 of them.
 """
@@ -923,6 +924,20 @@ def test_the_held_tokens_are_costed_from_where_the_forward_starts(
     sched._tick_cost_limit = 10_000.0
     sched.prefill_order._hold(sched, [long_one], 1)
     assert sched._tick_cost_limit == 10_000.0 - sched._chunk_cost(24, 65)
+
+
+def test_replayed_rows_are_held_on_top_of_the_chunk_cap(monkeypatch, seq_factory):
+    """The next chunk of a prompt still replaying a hit takes the rows below the
+    hit on top of the long-prefill cap, and so much is held for it."""
+    sched = _sched(monkeypatch, rows=4, long_rows=64, max_num_batched_tokens=1024)
+    assert sched.long_prefill_token_threshold == 8
+    long_one = _prompt(seq_factory, 1000, 96)
+    long_one.num_cached_tokens = 32
+    sched.prefill_order._hold(sched, [long_one], 1)
+    assert sched.prefill_order.held == 8
+    long_one.replay = SimpleNamespace(until=48)
+    sched.prefill_order._hold(sched, [long_one], 1)
+    assert sched.prefill_order.held == 48 - 32 + 8
 
 
 @pytest.mark.parametrize("rows", [0, 64])

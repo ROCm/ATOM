@@ -131,9 +131,10 @@ class ShortFirstOrder(ArrivalOrder):
     The long prompts in progress take what is left of the step, in tokens and
     in cost. Nothing of Phase 2 is foreseen: with a request waiting to go
     ahead of them, `resume` resumes the front tier and the short prompts only,
-    holds `long_rows` tokens and their cost out of Phase 2 and bounds it to
-    the waiting requests that go ahead (`phase2_heads`), and `after_admission`
-    gives the long prompts whatever is really left. The tokens are held back
+    holds `long_rows` tokens, or as many as the long prompts' next chunks can
+    take, and their cost out of Phase 2 and bounds it to the waiting requests
+    that go ahead (`phase2_heads`), and `after_admission` gives the long
+    prompts whatever is really left. The tokens are held back
     from admission, not from the prompts `resume` serves, so a step can still
     leave the long prompts nothing: the skip bound covers that. A long prompt
     still waiting is not admitted in such a step: it gets its first chunk
@@ -284,10 +285,14 @@ class ShortFirstOrder(ArrivalOrder):
         self._deferred = long
         replay_start = sched.block_manager.replay_start
         starts = [replay_start(seq, seq.num_cached_tokens, hit=False) for seq in long]
-        # No more than their chunks can take: the rest would be nobody's.
-        cap = sched.long_prefill_token_threshold or math.inf
-        takes = (min(seq.num_tokens - at, cap) for seq, at in zip(long, starts))
-        self.held = min(self.long_rows, sum(takes))
+        # No more than their next chunks can take: the rest would be nobody's.
+        can_take = sum(
+            sched._prefill_rows_left(
+                seq, start, max(seq.num_cached_tokens, seq.replay_until)
+            )
+            for seq, start in zip(long, starts)
+        )
+        self.held = min(self.long_rows, can_take)
         self.phase2_heads = ahead
         self._cost_limit = limit = sched._tick_cost_limit
         if limit < math.inf:
