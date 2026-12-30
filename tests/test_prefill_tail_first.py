@@ -103,11 +103,6 @@ class _Engine:
             batch=batch,
         )
 
-    def preempt(self, seq):
-        """As KV pressure does (`Scheduler._preempt_one_running`)."""
-        self.sched.running.remove(seq)
-        assert self.sched.preempt(seq)
-
     def drain(self, limit=2000):
         """Step until nothing is left; the steps it took."""
         for n in range(limit):
@@ -138,6 +133,33 @@ def test_a_short_tail_goes_ahead_of_a_long_prefill(monkeypatch, tail):
         assert engine.step() == [(long.id, 128)]
     else:
         assert engine.step() == [(short.id, 20), (long.id, 64)]
+
+
+def test_a_tail_goes_first_in_a_step_that_also_decodes(monkeypatch):
+    """--enable-mixed-prefill-decode: the decodes keep their token, and the
+    prefills beside them take what is left in the same order."""
+    engine = _Engine(monkeypatch, tail=20, enable_mixed_prefill_decode=True)
+    decode = engine.add(range(5000, 5010), max_tokens=100)
+    assert engine.step() == [(decode.id, 10)]
+    engine.sched.long_prefill_token_threshold = 48
+    long, short = engine.add(range(1000, 1600)), engine.add(range(2000, 2060))
+    assert engine.step() == [(long.id, 48), (short.id, 48), (decode.id, 1)]
+    engine.sched.long_prefill_token_threshold = 0
+    taken = engine.step()
+    assert [q for q, _ in taken] == [short.id, long.id, decode.id]
+    assert dict(taken)[short.id] == 12
+    engine.drain()
+
+
+def test_a_tail_goes_first_with_batches_in_flight(monkeypatch):
+    """Under pipeline parallelism a prefill gets its next chunk while the last
+    one is still in the pipeline: what it has left counts that chunk as done."""
+    engine = _Engine(monkeypatch, tail=20, pipeline_parallel_size=2)
+    long, short = _long_and_tail(engine)
+    assert len(engine.in_flight) == 1
+    assert engine.step() == [(short.id, 20), (long.id, 64)]
+    engine.drain()
+    assert engine.computed == {long.id: 600, short.id: 84}
 
 
 def test_the_cost_estimate_reads_the_order_that_runs(monkeypatch):
@@ -210,6 +232,8 @@ def test_the_reserve_of_shortest_first_admission_keeps_its_tails_moving(monkeypa
 def test_tail_first_is_refused_where_it_would_not_apply(monkeypatch):
     with pytest.raises(ValueError, match="--enable-rapidserve"):
         _Engine(monkeypatch, tail=64, enable_rapidserve=True)
+    with pytest.raises(ValueError, match="--scheduler-delay-factor"):
+        _Engine(monkeypatch, tail=64, scheduler_delay_factor=0.5)
     monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "8")
     with pytest.raises(ValueError, match="ATOM_PREFILL_SHORT_FIRST_ROWS"):
         _Engine(monkeypatch, tail=64)

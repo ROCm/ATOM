@@ -18,8 +18,8 @@ Phase 2 by nothing and keeps no state.
 
 `ShortestFirstAdmission` (ATOM_SCHED_SHORTEST_FIRST_AGE_S,
 ATOM_SCHED_PARTIAL_RESERVE_TOKENS) sorts the head of `waiting` shortest prefill
-first and leaves part of Phase 1's budget to the waiting requests; unlike the
-order below it runs with a KV connector.
+first and leaves part of Phase 1's budget to the waiting requests; unlike
+`ShortFirstOrder` it runs with a KV connector.
 
 `TailFirstOrder` (ATOM_PREFILL_TAIL_FIRST) only reorders the partial prefills:
 the ones with little left before the longer ones. `ShortestFirstAdmission`
@@ -65,7 +65,8 @@ class ArrivalOrder:
         """The running requests in the order `resume` offers the step to the
         partial prefills among them. `Scheduler._partial_prefill_chunks` reads
         it too, so the prefill probes and the DP cost estimate size the chunks
-        that will run."""
+        that will run. `ShortFirstOrder` has a `resume` of its own and leaves
+        them on running order."""
         return sched.running
 
     def resume(
@@ -613,13 +614,18 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         if value
     ]
     tail_tokens = envs.ATOM_PREFILL_TAIL_FIRST
-    if tail_tokens and (rows or config.enable_rapidserve):
-        # The short-first order has its own rule for them, and RapidServe's
-        # schedulers ask no order.
-        other = "ATOM_PREFILL_SHORT_FIRST_ROWS" if rows else "--enable-rapidserve"
-        raise ValueError(
-            f"ATOM_PREFILL_TAIL_FIRST does not apply with {other}; unset one"
-        )
+    if tail_tokens:
+        # The short-first order has its own rule for them, RapidServe's schedulers
+        # ask no order, and none has been run with a delay factor (below).
+        for other, is_set in (
+            ("ATOM_PREFILL_SHORT_FIRST_ROWS", rows),
+            ("--enable-rapidserve", config.enable_rapidserve),
+            ("--scheduler-delay-factor", config.scheduler_delay_factor > 0),
+        ):
+            if is_set:
+                raise ValueError(
+                    f"ATOM_PREFILL_TAIL_FIRST does not apply with {other}; unset one"
+                )
     if tail_tokens and not switches:
         return TailFirstOrder(tail_tokens)
     if not switches:

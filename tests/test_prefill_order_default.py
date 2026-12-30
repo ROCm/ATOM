@@ -4,10 +4,11 @@
 """The default prefill order (`prefill_order.ARRIVAL_ORDER`) step by step.
 
 `Scheduler._schedule` hands Phase 1 to its prefill order. With
-ATOM_PREFILL_SHORT_FIRST_ROWS, ATOM_SCHED_SHORTEST_FIRST_AGE_S and
-ATOM_SCHED_PARTIAL_RESERVE_TOKENS unset or 0 that is arrival order, and every step
-of the scenario below has to be the one recorded for it: the partial prefills
-in the order they run in, then `waiting` as it stands.
+ATOM_PREFILL_SHORT_FIRST_ROWS, ATOM_SCHED_SHORTEST_FIRST_AGE_S,
+ATOM_SCHED_PARTIAL_RESERVE_TOKENS and ATOM_PREFILL_TAIL_FIRST unset or 0 that is
+arrival order, and every step of the scenario below has to be the one recorded
+for it: the partial prefills in the order they run in, then `waiting` as it
+stands.
 """
 
 from types import SimpleNamespace
@@ -159,6 +160,7 @@ def test_arrival_order_takes_the_recorded_steps(
         *SWITCHES,
         "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
         "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+        "ATOM_PREFILL_TAIL_FIRST",
     ):
         monkeypatch.delenv(name, raising=False)
     if explicit_zero:
