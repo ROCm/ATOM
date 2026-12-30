@@ -24,7 +24,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Iterable, Union
+from collections.abc import Iterable
+from typing import Any, ClassVar
 
 import torch
 
@@ -258,6 +259,18 @@ class Qwen3DecoderLayer(nn.Module):
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
 
+    @staticmethod
+    def aux_hidden_state(
+        output: tuple[torch.Tensor, torch.Tensor | None],
+    ) -> torch.Tensor:
+        """Reconstruct the semantic post-layer residual stream.
+
+        Qwen keeps the current sublayer output separate from the running
+        residual so fused RMSNorm can consume both on the next layer.
+        """
+        hidden_states, residual = output
+        return hidden_states if residual is None else hidden_states + residual
+
 
 @token_graph
 @support_torch_compile(
@@ -293,7 +306,7 @@ class Qwen3Model(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         **model_kwargs: dict[str, Any],
-    ) -> Union[torch.Tensor, tuple[torch.Tensor, dict[int, torch.Tensor]]]:
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[int, torch.Tensor]]:
         capture_layer_ids = model_kwargs.pop("capture_hidden_state_layers", None)
 
         hidden_states = self.embed_tokens(input_ids)
@@ -316,7 +329,7 @@ class Qwen3Model(nn.Module):
 
 
 class Qwen3ForCausalLM(nn.Module):
-    packed_modules_mapping = {
+    packed_modules_mapping: ClassVar = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),

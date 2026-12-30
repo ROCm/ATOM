@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 from typing import NamedTuple
 
@@ -98,12 +99,81 @@ def mega_swiglu_limit(layer) -> float:
 
 def mega_act(layer) -> str:
     """The GEMM1 activation a Mega instance for ``layer`` is built with:
-    ``"swigluoai"`` for SwiGLU-OAI experts, else ``"silu"``."""
+    ``"silu"``, ``"swigluoai"`` for SwiGLU-OAI experts or ``"situv2"`` for SiTUv2
+    ones. Any other activation is refused."""
     from aiter import ActivationType
 
-    if getattr(layer, "activation", None) == ActivationType.Swiglu:
+    if layer.activation == ActivationType.Silu:
+        return "silu"
+    if layer.activation == ActivationType.Swiglu:
         return "swigluoai"
-    return "silu"
+    if layer.activation == ActivationType.Situv2:
+        return "situv2"
+    raise ValueError(
+        f"--moe-backend mega cannot run the experts of {layer.prefix}: it runs "
+        f"SiLU, SwiGLU-OAI or SiTUv2 gating, got activation={layer.activation}"
+    )
+
+
+def mega_situ_betas(layer) -> tuple[float, float]:
+    """A SiTUv2 layer's ``(beta, linear_beta)``, from its model config.
+    ``MegaMoEV2`` refuses missing or non-positive betas itself, at the first
+    forward. Checked here too so that ``refuse_unsupported_mega_layer`` refuses
+    them before the checkpoint loads, and because AITER takes non-finite ones."""
+    beta, linear_beta = layer.activation_situ_beta, layer.activation_situ_linear_beta
+    if not all(
+        value is not None and math.isfinite(value) and value > 0
+        for value in (beta, linear_beta)
+    ):
+        raise ValueError(
+            f"--moe-backend mega: the SiTUv2 experts of {layer.prefix} need "
+            "positive, finite activation_situ_beta and activation_situ_linear_beta "
+            f"in the model config, got {beta} and {linear_beta}"
+        )
+    return float(beta), float(linear_beta)
+
+
+def refuse_unsupported_mega_layer(layer) -> None:
+    """Refuse at model construction, before any weight is read, experts MegaMoE
+    cannot run: another activation, unusable SiTUv2 betas, a hidden size that
+    needs padding, or a layout past the fused kernels' limits (AITER's
+    ``fused_limit_violation``, which ``MegaMoEV2`` asks itself at the first
+    forward)."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
+        fused_limit_violation,
+    )
+
+    from atom.model_ops.moe import MegaMxfp4MoEMethod
+
+    act = mega_act(layer)
+    if act == "situv2":
+        mega_situ_betas(layer)
+    where = f"--moe-backend mega cannot run the experts of {layer.prefix}"
+    model_dim, inter_dim = MegaMxfp4MoEMethod.mega_dims(layer)
+    if model_dim != layer.hidden_size:
+        raise ValueError(
+            f"{where}: hidden_size={layer.hidden_size} would be padded to "
+            f"{model_dim}, but the rows reach MegaMoE unpadded"
+        )
+    moe = layer.moe_config
+    violation = fused_limit_violation(
+        arch=get_gfx_runtime(),
+        world_size=moe.ep_size,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=moe.num_experts,
+        topk=moe.experts_per_token,
+        quant=MegaMxfp4MoEMethod.mega_quant(moe),
+        swiglu_limit=mega_swiglu_limit(layer),
+        act=act,
+        mtpr=moe.max_num_tokens,
+    )
+    if violation is not None:
+        raise ValueError(
+            f"{where}: {violation} (max_tok_per_rank is --max-num-batched-tokens, "
+            "times the DP size when no all-to-all backend is in use)"
+        )
 
 
 def mega_combine_wire(layer) -> str:
@@ -414,6 +484,8 @@ def mega_route(
         "act": act,
         "combine_wire": combine_wire,
     }
+    if act == "situv2":
+        key_args["situ_beta"], key_args["situ_linear_beta"] = mega_situ_betas(layer)
     # Built at the first forward, whatever it is (prefill, profiling): the
     # construction has symmetric allocations and barriers, so every rank must
     # build it in the same call.
@@ -522,13 +594,15 @@ def _mega_cache_key(
     swiglu_limit,
     act="silu",
     combine_wire="auto",
+    situ_beta=None,
+    situ_linear_beta=None,
 ):
-    # act, swiglu_limit and combine_wire belong in the key: aiter bakes the
-    # activation and its clamp into the GEMM1 kernel at trace time (gemm_util.py
-    # `if self._swiglu_limit <= 0`) and the wire into the routes it builds, so
-    # two layers that differ in any cannot share one instance. Without them in
-    # the key they would silently reuse whichever was built first -- wrong
-    # numerics, no error.
+    # act (SiTUv2 with its betas), swiglu_limit and combine_wire belong in the
+    # key: aiter bakes the activation, its betas and its clamp into the GEMM1
+    # kernel at trace time (gemm_util.py `if self._swiglu_limit <= 0`) and the
+    # wire into the routes it builds, so two layers that differ in any cannot
+    # share one instance. Without them in the key they would silently reuse
+    # whichever was built first -- wrong numerics, no error.
     return (
         rank,
         world_size,
@@ -541,6 +615,8 @@ def _mega_cache_key(
         swiglu_limit,
         act,
         combine_wire,
+        situ_beta,
+        situ_linear_beta,
     )
 
 
@@ -557,6 +633,8 @@ def get_or_build_mega_moe(
     swiglu_limit,
     act="silu",
     combine_wire="auto",
+    situ_beta=None,
+    situ_linear_beta=None,
     w1,
     w1_scale,
     w2,
@@ -574,6 +652,8 @@ def get_or_build_mega_moe(
         swiglu_limit=swiglu_limit,
         act=act,
         combine_wire=combine_wire,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
     )
     m = _MEGA_CACHE.get(key)
     if m is None:
@@ -604,6 +684,8 @@ def get_or_build_mega_moe(
                 max_tok_per_rank=mtpr,
                 swiglu_limit=swiglu_limit,
                 act=act,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
                 large_m_state_slots=_mega_layer_slots(),
                 combine_wire=combine_wire,
             )
@@ -768,24 +850,16 @@ class MegaFusedExperts:
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         global_num_experts: int = -1,
-        activation=None,
         apply_router_weight_on_input: bool = False,
         expert_map: torch.Tensor | None = None,
         x_scale: torch.Tensor | None = None,
         **_ignored,
     ) -> torch.Tensor:
-        from aiter import ActivationType
-
         # The method declares no routed-rows wire: MegaMoE quantizes bf16 rows.
         assert x_scale is None, "MegaMoE takes bf16 rows, not pre-quantized ones"
         if apply_router_weight_on_input:
             raise NotImplementedError(
                 "mega does not support apply_router_weight_on_input=True"
-            )
-        acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
-        if activation is not None and activation not in acts:
-            raise NotImplementedError(
-                f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
             )
         # w1/w2 are the emptied AITER staging buffers -- mega reads layer._mega_*.
         # expert_map is intentionally unused: Mega consumes backend dispatch ids,
