@@ -400,6 +400,8 @@ class EngineCore:
                 max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
                 prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
                 prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
+                prefill_decode_interval_min_bs=envs.ATOM_PREFILL_DECODE_INTERVAL_MIN_BS,
+                prefill_decode_interval_min_steps=envs.ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS,
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
                 admit_policy=config.prefill_admit_policy,
