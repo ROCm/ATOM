@@ -571,11 +571,11 @@ def test_verify_checks_the_prefix_a_push_kept(monkeypatch, moriio, caplog, stray
     errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
     if strays:
         (error,) = errors
-        assert "1 of 2 cache buffers changed in the 24 prefix blocks" in error
+        assert "1 of 2 cache buffers changed in the 6 prefix blocks" in error
         assert "(first layer_1)" in error
     else:
         assert not errors
-        assert "24 kept prefix blocks unchanged" in caplog.text
+        assert "6 kept prefix blocks unchanged" in caplog.text
     assert worker._verify_kept == {}
 
 

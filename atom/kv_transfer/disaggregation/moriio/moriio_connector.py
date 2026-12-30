@@ -281,7 +281,8 @@ class MoRIIOConnector(KVConnectorBase):
         self._verify_rows: dict[ReqId, Any] = {}
         self._verify_state_before: dict[ReqId, tuple[int, dict[str, int]]] = {}
         # The prefix blocks a push skips, digested before it.
-        self._verify_kept: dict[ReqId, tuple[Any, dict[str, int]]] = {}
+        # req_id -> (blocks, their rows in the cache, digest).
+        self._verify_kept: dict[ReqId, tuple[int, Any, dict[str, int]]] = {}
         self._write_state_digests: dict[ReqId, dict[str, int]] = {}
         self._logged_layout = False
 
@@ -964,7 +965,7 @@ class MoRIIOConnector(KVConnectorBase):
         if kept_ids:
             is_mla, _per_block_bytes = self._kv_layout()
             rows = self._verify_rows_for(kept_ids, is_mla)
-            self._verify_kept[req_id] = (rows, self._verify_digest(rows))
+            self._verify_kept[req_id] = len(kept_ids), rows, self._verify_digest(rows)
 
     def _discard_write_verify(self, req_id: ReqId) -> None:
         self._verify_rows.pop(req_id, None)
@@ -1369,7 +1370,7 @@ class MoRIIOConnector(KVConnectorBase):
         kept = self._verify_kept.pop(req_id, None)
         if kept is None:
             return
-        rows, before = kept
+        num_blocks, rows, before = kept
         after = self._verify_digest(rows)
         changed = [name for name, value in before.items() if after[name] != value]
         if changed:
@@ -1380,14 +1381,14 @@ class MoRIIOConnector(KVConnectorBase):
                 req_id,
                 len(changed),
                 len(before),
-                rows.numel(),
+                num_blocks,
                 changed[0],
             )
         else:
             logger.info(
                 "[moriio-verify] req %s: %d kept prefix blocks unchanged",
                 req_id,
-                rows.numel(),
+                num_blocks,
             )
 
     def _state_digest(self, slot: int) -> dict[str, int]:

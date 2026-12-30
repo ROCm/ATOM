@@ -309,7 +309,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             rows = torch.as_tensor(
                 kept_ids, dtype=torch.int64, device=self._page_views[0].device
             )
-            self._verify_kept[req_id] = (rows, self._verify_digest(rows))
+            self._verify_kept[req_id] = len(kept_ids), rows, self._verify_digest(rows)
 
     def _verify_digest(self, rows: torch.Tensor) -> dict[str, int]:
         """Position-weighted byte digest of the blocks ``rows`` in each PAGE
