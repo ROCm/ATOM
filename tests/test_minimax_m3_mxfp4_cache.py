@@ -97,6 +97,7 @@ def check(*, hf=None, arch="gfx950", plugin_mode=False, **kw):
         "torch_dtype": torch.bfloat16,
         "kv_transfer_config": {},
         "decode_context_parallel_size": 1,
+        "pipeline_parallel_size": 1,
         "prefill_context_parallel_size": 1,
         "sequence_parallel_size": 1,
         "speculative_config": None,

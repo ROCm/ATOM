@@ -16,6 +16,7 @@ def check(**kw):
         "kv_cache_dtype": "fp8",
         "index_cache_dtype": "fp8",
         "kv_transfer_config": {"kv_connector": "moriio"},
+        "pipeline_parallel_size": 1,
         "speculative_config": None,
         "hf_config": PretrainedConfig(num_hidden_layers=4),
     }
@@ -47,6 +48,13 @@ def test_other_layouts_over_moriio_are_refused(kw, match):
         check(**kw)
 
 
+@pytest.mark.parametrize("dtype", ["fp8", "nvfp4"])
+def test_a_pipeline_stage_over_moriio_is_refused(dtype):
+    """It would register its own layers' pages, the decode those of all layers."""
+    with pytest.raises(ValueError, match="--pipeline-parallel-size 1, got 4"):
+        check(kv_cache_dtype=dtype, index_cache_dtype=dtype, pipeline_parallel_size=4)
+
+
 def test_the_fabric_refusal_offers_fp8_alone():
     fabric = {"kv_connector": "moriio", "moriio_backend": "fabric"}
     with pytest.raises(ValueError, match="--index-cache-dtype both fp8, got"):
@@ -65,6 +73,7 @@ def test_the_fabric_refusal_offers_fp8_alone():
 def test_the_layout_is_only_held_to_moriio(kw):
     check(**kw, kv_cache_dtype="bf16", index_cache_dtype="bf16")
     check(**kw, speculative_config=SimpleNamespace(draft_kv_dtype="bf16"))
+    check(**kw, pipeline_parallel_size=4)
 
 
 def test_moriio_inside_multi_still_enforces_the_layout():
