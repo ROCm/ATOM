@@ -574,7 +574,7 @@ class ShortestFirstAdmission(TailFirstOrder):
                 if seq.offload_joint.kv_prefix_tokens > resume:
                     continue  # Phase 2 loads it from the tier first
                 if (
-                    sched._local_prefill_coalescing
+                    sched._has_inflight_prefix_wait
                     and sched._waits_for_inflight_prefix(seq, resume)
                 ):
                     break

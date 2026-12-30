@@ -270,6 +270,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_TAIL_FIRST": lambda: _nonnegative_int_env(
         "ATOM_PREFILL_TAIL_FIRST", 0
     ),
+    # A waiting request waits for a running prefill whose prompt it starts with,
+    # when at least this many of its tokens would be computed twice. 0: off.
+    "ATOM_PREFILL_FOLLOW": lambda: _nonnegative_int_env("ATOM_PREFILL_FOLLOW", 0),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
