@@ -397,6 +397,7 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
         # Malformed: refused where it is served.
         {**request, "transfer_id": 13},
         {**request, "transfer_id": 14, "dst_block_ids": None, "consumer_tp_rank": "0"},
+        {**request, "transfer_id": 15, "dst_block_ids": "x"},
         # An older decode names no TP rank.
         {**request, "transfer_id": 12, "dst_block_ids": [7], "chunked_transfer": True},
     ]
@@ -421,6 +422,7 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
         (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 11), 1 << 32 | 2),
         (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 13), 0),
         (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 14), 0),
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 15), 0),
         (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 12), 1),  # chunked: noted on arrival
     ]
 

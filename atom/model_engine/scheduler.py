@@ -4717,6 +4717,16 @@ class Scheduler:
             ended += 1
         return ended
 
+    def _waiting_receive(self, req_id) -> Sequence | None:
+        """The request parked for the P/D KV receive the connector calls `req_id`."""
+        for seq in self.waiting:
+            if (
+                seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                and self._has_req_id([seq.id], req_id)
+            ):
+                return seq
+        return None
+
     def _abort_failed_remote_receive(self, req_id) -> None:
         """End a request whose P/D KV receive failed, as aborted.
 
@@ -4728,15 +4738,7 @@ class Scheduler:
         reported it never started writing (Mooncake), so the reservation can now be freed.
         Offload load failures (``failed_loading``) still resume local prefill.
         """
-        seq = next(
-            (
-                s
-                for s in self.waiting
-                if s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-                and self._has_req_id([s.id], req_id)
-            ),
-            None,
-        )
+        seq = self._waiting_receive(req_id)
         if seq is None:
             logger.error(
                 "KV receive failed for request %s, which is not waiting for it; "
@@ -7548,14 +7550,13 @@ class Scheduler:
 
     def _note_landed(self, req_id) -> None:
         """Note a finished receive now: its first decode may wait for a seat."""
-        for seq in self.waiting:
-            if self._has_req_id([seq.id], req_id):
-                tracepoints.note(
-                    tracepoints.D_LANDED,
-                    seq.id,
-                    seq.num_cached_tokens << 32 | seq.num_prompt_tokens,
-                )
-                return
+        seq = self._waiting_receive(req_id)
+        if seq is not None:
+            tracepoints.note(
+                tracepoints.D_LANDED,
+                seq.id,
+                seq.num_cached_tokens << 32 | seq.num_prompt_tokens,
+            )
 
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """Reconcile scheduler state with completed KV transfers.
