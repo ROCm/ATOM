@@ -297,6 +297,10 @@ class RLHFModelRunner(
                 f"{self.label}: hidden-state export reads every prefill row; "
                 "launch with --no-decoder-swa-bounded-replay"
             )
+        # MiniMax-M3's last layer may run the LM head's rows alone.
+        every_row = self._find_model_attr("compute_every_row")
+        if every_row is not None:
+            every_row()
         from torchspec.config.mooncake_config import MooncakeConfig
         from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
 

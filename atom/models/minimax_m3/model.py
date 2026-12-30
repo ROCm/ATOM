@@ -66,7 +66,7 @@ from atom.model_ops.linear import (
     splitk_consumer_reduce_supported,
 )
 from atom.model_ops.minimax_m3 import gate_up as fused_gate_up_ops
-from atom.model_ops.minimax_m3 import tp1_prefill
+from atom.model_ops.minimax_m3 import last_rows, tp1_prefill
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
     QkvChainCodes,
@@ -2663,7 +2663,12 @@ class MiniMaxM3SparseAttention(nn.Module):
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        attn_output = self._attention(positions, hidden_states, hidden_states_scale)
+        return self.project_output(
+            self._attention(positions, hidden_states, hidden_states_scale)
+        )
+
+    def project_output(self, attn_output) -> torch.Tensor:
+        """o_proj of `_attention`'s output."""
         if isinstance(attn_output, tuple):
             if self.sparse_pa_mxfp8_out and self.fast_oproj:
                 return torch.ops.aiter.minimax_m3_o_proj_mxfp8(
@@ -2686,6 +2691,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         """The attention up to o_proj: its input, as ``(codes, scales)`` where
         the gfx1250 NVFP4 attention writes o_proj's MXFP8 input
         (``sparse_pa_mxfp8_out``)."""
+        q, k, v, qkv, q_scale = self._qkv_inputs(hidden_states, hidden_states_scale)
+        return self._attend_qkv(q, k, v, positions, qkv, q_scale)
+
+    def _qkv_inputs(self, hidden_states, hidden_states_scale):
+        """``(q, k, v, qkv, q_scale)`` as the attention takes them."""
         if self._chain_takes(hidden_states, hidden_states_scale):
             # ATOM_M3_FUSED_QKV_CHAIN: the MXFP8 activation rides to rope_cache
             # as `qkv` with its E8M0 scales as `q_scale`; q/k/v only size the
@@ -2695,15 +2705,23 @@ class MiniMaxM3SparseAttention(nn.Module):
                 dtype=torch.bfloat16,
             )
             q, k, v = rows.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            return self._attend_qkv(
-                q, k, v, positions, hidden_states, hidden_states_scale
-            )
+            return q, k, v, hidden_states, hidden_states_scale
         # Keep index Q/K packed with main QKV. Layers that reuse cached top-k
         # skip the indexer norm/rope/top-k path, but still compute the packed
         # GEMM. `project_qkv`: the qkv linear, or `qkv_front` on a chain
         # layer (post_load).
         qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
-        return self.attend(positions, qkv)
+        q, k, v = self._split_qkv(qkv)
+        return q, k, v, qkv, None
+
+    def attend_rows(self, positions, hidden_states, hidden_states_scale, rows):
+        """`_attention` of a prefill whose output only ``rows`` read
+        (`last_rows.LogitRows`; None: nobody): the K, V and index keys of every row
+        written, those rows attended."""
+        q, k, v, qkv, q_scale = self._qkv_inputs(hidden_states, hidden_states_scale)
+        return self.attn.impl.forward_rows(
+            q, k, v, positions, qkv, q_scale, rows, mxfp8_out=self.sparse_pa_mxfp8_out
+        )
 
     def attend_mxfp8(
         self,
@@ -2738,6 +2756,10 @@ class MiniMaxM3SparseAttention(nn.Module):
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
         """The attention on the packed qkv projection, before o_proj."""
+        return self._attend_qkv(*self._split_qkv(qkv), positions, qkv)
+
+    def _split_qkv(self, qkv: torch.Tensor):
+        """The packed qkv projection's (q, k, v)."""
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -2748,7 +2770,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             ],
             dim=-1,
         )
-        return self._attend_qkv(q, k, v, positions, qkv)
+        return q, k, v
 
     def _attn_qout(self) -> bool:
         """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950 with
@@ -2783,6 +2805,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
     # Stage O's seam name (`launch_a.bind`, set in `__init__`); None: the
     # production post-attention path (also for a layer built without it).
     launch_a_seam: str | None = None
+    # The model's last layer, where the LM head alone reads its rows: the name its op
+    # finds it by (`MiniMaxM3Model._bind_last_rows`).
+    last_rows: str | None = None
 
     def __init__(
         self,
@@ -3049,22 +3074,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
         input_ar_quant = _fused_ar_rms_quant(
             self.self_attn.qkv_proj, self.input_ar_mxfp8
         )
-        post_attention_ar_quant = (
-            None
-            if self.is_moe_layer
-            else _fused_ar_rms_quant(
-                self.mlp.gate_up_proj, self.post_attention_ar_mxfp8
-            )
-        )
-        # TP 1: the MoE's post-attention norm also writes the shared expert's
-        # MXFP8 input (its gate_up's own quant of the same row, bit for bit).
-        post_attention_norm_shared_mxfp8 = (
-            envs.ATOM_M3_TP1_NORM_MXFP8
-            and not _enable_tbo()
-            and self.is_moe_layer
-            and get_tensor_model_parallel_world_size() == 1
-            and self.block_sparse_moe.takes_shared_mxfp8_input()
-        )
         if isinstance(hidden_states, tuple):  # ATOM_M3_EMBED_NORM (layer 0)
             hidden_states, hidden_states_scale = hidden_states
         elif residual is None:
@@ -3157,10 +3166,43 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if aux_hidden_state is not None:
                 return hidden_states, residual, aux_hidden_state
             return hidden_states, residual
+        if self.last_rows is not None:
+            # The LM head alone reads this layer: the two calls below and the model's
+            # final norm in one op, on a prefill for the rows the head takes.
+            hidden_states = torch.ops.aiter.minimax_m3_last_layer(
+                positions, hidden_states, hidden_states_scale, residual, self.last_rows
+            )
+            return hidden_states, residual
         hidden_states = self.self_attn(
             positions=positions,
             hidden_states=hidden_states,
             hidden_states_scale=hidden_states_scale,
+        )
+        hidden_states, residual = self.feed_forward(hidden_states, residual)
+        if aux_hidden_state is not None:
+            return hidden_states, residual, aux_hidden_state
+        return hidden_states, residual
+
+    def feed_forward(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The layer behind its attention: the post-attention add + norm, then the
+        MoE or the MLP. (Its output, the residual.)"""
+        post_attention_ar_quant = (
+            None
+            if self.is_moe_layer
+            else _fused_ar_rms_quant(
+                self.mlp.gate_up_proj, self.post_attention_ar_mxfp8
+            )
+        )
+        # TP 1: the MoE's post-attention norm also writes the shared expert's
+        # MXFP8 input (its gate_up's own quant of the same row, bit for bit).
+        post_attention_norm_shared_mxfp8 = (
+            envs.ATOM_M3_TP1_NORM_MXFP8
+            and not _enable_tbo()
+            and self.is_moe_layer
+            and get_tensor_model_parallel_world_size() == 1
+            and self.block_sparse_moe.takes_shared_mxfp8_input()
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         if self.fly_norm and post_attention_ar_quant == _MXFP8_QUANT:
@@ -3209,8 +3251,6 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 hidden_states, residual, self.post_attention_layernorm
             )
             hidden_states = ffn(hidden_states)
-        if aux_hidden_state is not None:
-            return hidden_states, residual, aux_hidden_state
         return hidden_states, residual
 
     def _forward_sp_ar(
@@ -3525,6 +3565,7 @@ class MiniMaxM3Model(nn.Module):
         self._bind_ep_tail_norm()
         self._bind_moe_tail_norm()
         self._bind_norm_fp4_rows()
+        self._bind_last_rows(atom_config, f"{prefix}.layers.{self.end_layer - 1}")
 
         # aiter's chain row predicate, bound by `post_load` when a layer enabled the
         # QKV chain; None: no step asks the chain anything (`runs_eager`)
@@ -3575,6 +3616,7 @@ class MiniMaxM3Model(nn.Module):
         """The drafter's tap buffers (spec decode ``arm_aux_capture``): a MoE layer's tap
         then goes through the next all-reduce at decode sizes
         (``MiniMaxM3DecoderLayer.tap_via_next_ar``)."""
+        self.compute_every_row()
         for lid, buf in zip(layer_ids, buffers):
             if 0 <= lid < len(self.layers):
                 layer = self.layers[lid]
@@ -3687,6 +3729,47 @@ class MiniMaxM3Model(nn.Module):
             "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM) on steps of at least "
             f"{min_rows or TAIL_NORM_MIN_ROWS} rows",
         )
+
+    def _bind_last_rows(self, atom_config: Config, name: str) -> None:
+        """ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS: give the last layer (``name``) its
+        op, which on a prefill runs the rows the LM head reads (`last_rows`), where
+        nothing else reads that layer (`last_rows.conditions`)."""
+        layer = self.layers[self.end_layer - 1]
+        if not (
+            envs.ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS
+            and isinstance(layer, MiniMaxM3DecoderLayer)
+        ):
+            return
+        conditions = last_rows.conditions(atom_config, layer)
+        _log_conditions_once(
+            "last layer on its logit rows (ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS)",
+            conditions,
+            name,
+        )
+        if not all(conditions.values()):
+            return
+        name = f"{name}.last_rows"
+        static_context = atom_config.compilation_config.static_forward_context
+        if name in static_context:
+            raise ValueError(f"Duplicate layer name: {name}")
+        static_context[name] = last_rows.LastLayer(
+            layer, self._final_norm, atom_config.max_model_len
+        )
+        layer.last_rows = name
+
+    def compute_every_row(self) -> None:
+        """Back to every row on a prefill, for a reader of the last layer or of the
+        model's output besides the LM head (a tap, a hidden-state export)."""
+        layer = self.layers[self.end_layer - 1]
+        name = getattr(layer, "last_rows", None)
+        if name is None:
+            return
+        layer.last_rows = None
+        # Code compiled before this call keeps the op, which then runs every row.
+        static_context = (
+            get_current_atom_config().compilation_config.static_forward_context
+        )
+        static_context[name].every_row = True
 
     def post_load(self) -> None:
         """Bind aiter's chain row predicate when some layer did enable the QKV chain
@@ -3821,12 +3904,19 @@ class MiniMaxM3Model(nn.Module):
             hidden_states, _ = sp_fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm
             )
-        else:
-            hidden_states, _ = fused_allreduce_gemma_rms_norm(
-                hidden_states, residual, self.norm, reduced=self.norm_input_reduced
-            )
+        elif getattr(self.layers[self.end_layer - 1], "last_rows", None) is None:
+            hidden_states = self._final_norm(hidden_states, residual)
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
+        return hidden_states
+
+    def _final_norm(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor
+    ) -> torch.Tensor:
+        """The norm behind the last layer (run by its op where it has one)."""
+        hidden_states, _ = fused_allreduce_gemma_rms_norm(
+            hidden_states, residual, self.norm, reduced=self.norm_input_reduced
+        )
         return hidden_states
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
@@ -3895,6 +3985,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         return self.get_input_embeddings(input_ids)
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.compute_every_row()
         self.model.aux_hidden_state_layers = layers
 
     def bind_mono_drafter(self, drafter) -> None:
@@ -3995,6 +4086,9 @@ class MiniMaxM3SparseForConditionalGenerationTextOnly(nn.Module):
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.language_model.set_aux_hidden_state_layers(layers)
+
+    def compute_every_row(self) -> None:
+        self.language_model.model.compute_every_row()
 
     def bind_mono_drafter(self, drafter) -> None:
         self.language_model.bind_mono_drafter(drafter)

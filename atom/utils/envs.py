@@ -1320,8 +1320,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of its BF16 output, which o_proj then quantized itself. Opt-in for A/B.
     "ATOM_MINIMAX_M3_PA_MXFP8_OUT": lambda: _flag_env("ATOM_MINIMAX_M3_PA_MXFP8_OUT"),
     # Prefill token graphs: an eager region that takes its result tensor from
-    # `region_graph.region_output` (the MXFP8 attention) writes it into the next
-    # segment's buffer, in place of a new tensor and a copy. Same bytes.
+    # `region_graph.region_output` (MiniMax-M3's MXFP8 attention and its last layer on
+    # the logit rows) writes it into the next segment's buffer, in place of a new tensor
+    # and a copy. Same bytes.
     "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT": lambda: _flag_env(
         "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT"
     ),
@@ -1642,6 +1643,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (mono/gfx1250/kernels/gather_norm.py). The same bytes. Opt-in for A/B.
     "ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM": lambda: _flag_env(
         "ATOM_MINIMAX_M3_MOE_TAIL_IN_NORM"
+    ),
+    # MiniMax-M3 on one gfx1250 rank with NVFP4 K/V and a v4g_fp4 index: a prefill's last
+    # layer writes the K, V and index keys of every row, then runs its attention, MoE and
+    # the final norm on each request's last row alone -- on none where the step ends no
+    # prompt (model_ops/minimax_m3/last_rows.py). Those rows take the decode kernels, the
+    # block selection's too: the logits may differ, by more than rounding where another
+    # block makes the cut. Off with a draft model and wherever else the other rows are
+    # read (`last_rows.conditions`). Opt-in for A/B.
+    "ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS"
     ),
     # MiniMax-M3 at TP 1 on gfx1250, with ATOM_M3_TP1_NORM_MXFP8, the fused router
     # (ATOM_MINIMAX_M3_MOE_FRONT_FUSION), ATOM_MINIMAX_M3_MOE_ROUTED_FIRST, the glue
