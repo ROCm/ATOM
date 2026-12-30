@@ -2740,8 +2740,7 @@ def _layout_keeps_prefix(config: Config) -> bool:
     and over this backend.
 
     On a decode without DCP: MiniMax-M3's pool, moved as regions, over RDMA and
-    the fabric (a slot region beside its PAGE regions goes whole), and over RDMA
-    MLA rows, moved layer by layer (Kimi-K3's KDA state beside them goes whole).
+    the fabric (which would move a slot region whole), and over RDMA MLA rows, moved layer by layer (Kimi-K3's KDA state beside them goes whole).
     Any other receives every block, for want of a GPU run: K and V pools, other
     pools moved as regions (DeepSeek-V4's and V4.1's), MLA rows over the fabric.
     """

@@ -398,7 +398,7 @@ def _pushed(moriio, meta, *, regions=None):
         (DENSE_MLA, False, {}),
         (MINIMAX_M3, False, {}),
         (MINIMAX_M3, False, FABRIC),
-        # With a draft window's ring, which the fabric moves as slot regions.
+        # As if it kept state beside its pages: a slot goes whole, whatever is held.
         (MINIMAX_M3, True, FABRIC),
     ],
 )
@@ -445,8 +445,8 @@ def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     "decode, receive, warns",
     [
         ({"moriio_mode": "read"}, {}, False),
-        # Layouts no GPU run covers: over the fabric any but MiniMax-M3's; DCP, a
-        # K and V pool, and a pool moved as regions. DeepSeek-V4 has a latent
+        # Layouts that receive every block: over the fabric any but MiniMax-M3's;
+        # DCP, a K and V pool, and a pool moved as regions. DeepSeek-V4 has a latent
         # rank too, and is no MLA model.
         (FABRIC | {"hf_config": DENSE_MLA}, {}, False),
         (FABRIC | {"hf_config": V41}, {}, False),
