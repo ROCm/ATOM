@@ -479,6 +479,7 @@ class WritePathTest(unittest.TestCase):
         request = {
             "transfer_id": 9,
             "decode_req_id": "d1",
+            "decode_server_id": "d1d1",
             "decode_host": "10.0.0.2",
             "decode_handshake_port": 7400,
             "decode_dp_rank": 0,
@@ -607,7 +608,8 @@ class WritePathTest(unittest.TestCase):
         ((frames, host, port),) = conn.sent
         self.assertEqual(frames[0], self.constants.WRITE_DONE)
         self.assertEqual(
-            self.msgpack.loads(frames[1]), {"decode_req_id": "d1", "ok": True}
+            self.msgpack.loads(frames[1]),
+            {"decode_req_id": "d1", "decode_server_id": "d1d1", "ok": True},
         )
         # Back to rank 1 of the consumer, the rank that asked.
         self.assertEqual((host, port), ("10.0.0.2", 7401))
@@ -637,9 +639,10 @@ class WritePathTest(unittest.TestCase):
                 {"transfer_id": "not-an-id"},
                 ["not", "a", "dict"],
                 self.push_request(decode_host=None),
+                self.push_request(decode_server_id=["not", "a", "name"]),
             ):
                 conn._queue_write_request(bad)
-        self.assertEqual(len(logs.output), 4)
+        self.assertEqual(len(logs.output), 5)
         self.assertTrue(conn._write_requests.empty())
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())
@@ -678,6 +681,10 @@ class WritePathTest(unittest.TestCase):
         self.assertIsNone(conn._write_target_ready(request))
         self.assertEqual(submitted, [("10.0.0.2", 7400, 8, "10.0.0.2:7400_dp0", 0)])
 
+        # What `_execute_handshake` leaves.
+        conn.remote_moriio_metadata["10.0.0.2:7400_dp0"] = types.SimpleNamespace(
+            server_id="d1d1"
+        )
         future.set_result({"agent"})
         self.assertTrue(conn._write_target_ready(request))
         self.assertEqual(conn._remote_agents["10.0.0.2:7400_dp0"], {"agent"})
@@ -919,8 +926,8 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(
             reports,
             [
-                {"decode_req_id": "d1", "ok": True},
-                {"decode_req_id": "d3", "ok": False},
+                {"decode_req_id": "d1", "decode_server_id": "d1d1", "ok": True},
+                {"decode_req_id": "d3", "decode_server_id": "d1d1", "ok": False},
             ],
         )
 

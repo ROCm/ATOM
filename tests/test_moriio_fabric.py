@@ -1266,8 +1266,8 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
             self.assertIn("refusing without re-handshaking", hlogs.output[-1])
         self.assertEqual(len(submitted), 1)
         # Expired entries are pruned even when a different peer arrives.
-        conn._incompatible_peers["10.0.0.99:7400_dp0"] = ("old", time.monotonic() - 1.0)
-        conn._incompatible_peers[bad_engine] = ("stale", time.monotonic() - 1.0)
+        for peer in ("10.0.0.99:7400_dp0", bad_engine):
+            conn._incompatible_peers[peer] = ("", "old", time.monotonic() - 1.0)
         self.assertIsNone(conn._write_target_ready({**req, "transfer_id": 3}))
         self.assertEqual(conn._incompatible_peers, {})
         self.assertEqual(len(submitted), 2)
