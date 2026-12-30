@@ -436,6 +436,87 @@ class Workflow(unittest.TestCase):
                     "target_url=https://github.com/ROCm/ATOM/actions/runs/42", args
                 )
 
+    def test_disconnect_must_leave_no_network(self):
+        setup = next(
+            s for s in self.job["steps"] if "network disconnect" in s.get("run", "")
+        )
+        stub = """
+docker() {
+  case "$*" in
+    "exec test bash "*) return 0 ;;
+    "network disconnect bridge test") echo disconnected ;;
+    "inspect -f {{len .NetworkSettings.Networks}} test") echo "$NETWORKS" ;;
+    *) exit 99 ;;
+  esac
+}
+"""
+        for count in ("0", "1", "unknown"):
+            result = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", stub + setup["run"]],
+                env={
+                    "PATH": os.environ["PATH"],
+                    "CONTAINER_NAME": "test",
+                    "NETWORKS": count,
+                },
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("disconnected", result.stdout)
+            self.assertEqual(result.returncode == 0, count == "0", result.stderr)
+
+    def test_device_allocation(self):
+        action = yaml.safe_load(
+            (ROOT / ".github/actions/setup-gpu-container/action.yml").read_text()
+        )
+        script = action["runs"]["steps"][0]["run"]
+        start = script.index('if [ -f "/etc/podinfo/gha-render-devices" ]')
+        choose = script[start : script.index('MODEL_HOST_ROOT=""', start)].replace(
+            "/etc/podinfo/gha-render-devices", "allocation"
+        )
+        launch = script[script.index('IMAGE_TAG="') : script.index("docker run -dt")]
+        stub = """
+docker() { echo "$*"; }
+getent() { echo render:x:777:; }
+"""
+        with tempfile.TemporaryDirectory() as d:
+            for devices in (None, "--device /dev/dri/renderD131", ""):
+                if devices is not None:
+                    (Path(d) / "allocation").write_text(devices)
+                result = subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", stub + choose + launch],
+                    cwd=d,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "ENV_FILE": "/dev/null",
+                        "ISOLATED": "true",
+                        "RUNNER_LABEL": "linux-atom-do-mi350x-8",
+                        "CONTAINER_NAME": "test",
+                        "ATOM_BASE_IMAGE": "test-image",
+                    },
+                )
+                if devices == "":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("run -d", result.stdout)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()[-1]
+                for arg in (
+                    "run -d --pull always",
+                    "--device=/dev/kfd",
+                    devices or "--device /dev/dri",
+                    "--group-add video",
+                    "--group-add 777",
+                    "--security-opt=no-new-privileges",
+                    "--name test test-image",
+                ):
+                    self.assertIn(arg, args)
+                if devices:
+                    self.assertNotIn("--device /dev/dri ", args)
+
     def test_both_suite_exit_codes_reach_the_job(self):
         step = next(
             s
@@ -446,14 +527,16 @@ class Workflow(unittest.TestCase):
 cat() { if [[ "$1" == /proc/sys/kernel/random/uuid ]]; then echo test-marker; else command cat "$@"; fi; }
 docker() {
   case "$*" in
-    *"/trusted-scripts/run_gpu_unit_tests.sh"*) echo GPU; return "$GPU_RC" ;;
-    *"/trusted-scripts/run_compile_only_unit_tests.sh"*) echo COMPILE; return "$COMPILE_RC" ;;
+    *"$EXPECTED/run_gpu_unit_tests.sh"*) echo GPU; return "$GPU_RC" ;;
+    *"$EXPECTED/run_compile_only_unit_tests.sh"*) echo COMPILE; return "$COMPILE_RC" ;;
     *) exit 99 ;;
   esac
 }
 """
         with tempfile.TemporaryDirectory() as d:
-            for gpu, compile_only in [(0, 0), (1, 0), (0, 1), (1, 1)]:
+            for merge, gpu, compile_only in [
+                (m, g, c) for m in ("", "merge") for g in (0, 1) for c in (0, 1)
+            ]:
                 result = subprocess.run(
                     ["bash", "-ec", mock + step["run"]],
                     cwd=d,
@@ -462,7 +545,8 @@ docker() {
                     text=True,
                     env={
                         "PATH": os.environ["PATH"],
-                        "FORK_MERGE": "merge",
+                        "FORK_MERGE": merge,
+                        "EXPECTED": "/trusted-scripts" if merge else ".github/scripts",
                         "CONTAINER_NAME": "test",
                         "GPU_RC": str(gpu),
                         "COMPILE_RC": str(compile_only),
