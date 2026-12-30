@@ -3997,7 +3997,7 @@ class MooncakeConnector(KVConnectorBase):
         tracepoints.note(
             kind,
             self._transfer_key(request_data),
-            request_data["consumer_tp_rank"] << 32 | int(value),
+            request_data.get("consumer_tp_rank", 0) << 32 | int(value),
         )
 
     def _acquire_chunked_reader(

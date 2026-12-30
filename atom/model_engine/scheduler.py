@@ -2959,10 +2959,11 @@ class Scheduler:
             if self.caps_handoff_output:
                 self._cap_handoff_output(seq)
             if tracepoints.ON:
+                request_id = seq.external_request_id or seq.parent_request_id
                 tracepoints.note(
                     tracepoints.REQ_ARRIVE,
                     seq.id,
-                    tracepoints.key(seq.external_request_id),
+                    tracepoints.key(request_id) if request_id else 0,
                 )
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)

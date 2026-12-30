@@ -29,7 +29,8 @@ producer the string it gives each source ("<seq.id>.<n>"), or on a chunked or
 early handoff the string the request came with.
 
 Kinds (readers store the number: never renumber one). a, b:
-  REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
+  REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id), the
+                 same for every sample of an n > 1 request; 0 without an id
   REQ_ADMIT      EngineCore: seq.id, num_tokens - num_cached_tokens, noted once
                  the blocks are allocated: the tokens past the cached prefix the
                  allocation kept, which can be shorter than the HBM hit. Not the

@@ -212,6 +212,16 @@ def test_scheduler_notes_arrive_admit_first_token_and_landing(seq_factory):
             (tp.D_FIRST, seq.id, 0),
         ]
 
+        # The samples of an n > 1 request share its id; one may have none.
+        samples = [seq_factory([7], parent_request_id="req-b") for _ in range(2)]
+        anonymous = seq_factory([8])
+        notes.clear()
+        sched.extend([*samples, anonymous])
+        assert notes == [
+            *((tp.REQ_ARRIVE, sample.id, tp.key("req-b")) for sample in samples),
+            (tp.REQ_ARRIVE, anonymous.id, 0),
+        ]
+
         # D: the KV landed over a 4-token prefix hit of its own.
         landed = seq_factory(list(range(10)))
         landed.num_cached_tokens = 4
