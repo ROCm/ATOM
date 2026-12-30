@@ -687,6 +687,7 @@ def _make_builder_cls():
             *,
             num_prefills=None,
             uniform_decoder_tail=False,
+            decoder_tail_rows=0,
         ):
             if not self._sglang_decoder_replays:
                 # `step.decoder` stays None, so the runtime model's
@@ -699,6 +700,7 @@ def _make_builder_cls():
                 running_bs,
                 num_prefills=num_prefills,
                 uniform_decoder_tail=uniform_decoder_tail,
+                decoder_tail_rows=decoder_tail_rows,
             )
 
         def build_for_sglang_capture(self, bs, *, input_ids, slots):
@@ -748,14 +750,21 @@ def _make_builder_cls():
         # on (`record_deepseek_v41_prefill_token_graphs` sets them).
         _sglang_capture_inputs = None
 
-        def _build_for_prefill_capture(self, lengths, finishing):
+        def _build_for_prefill_capture(
+            self, lengths, finishing, *, decoder_tail_rows=0
+        ):
             """Native's prefill capture step, as its
             ``build_for_token_graph_capture`` calls it (that one runs as is:
             the buckets' request layout is native's), on the proxy pool's
             reserved capture slots and the padded-prefill ids buffer."""
             slots, input_ids = self._sglang_capture_inputs
             return _prefill_capture_step(
-                self, lengths, finishing=finishing, slots=slots, input_ids=input_ids
+                self,
+                lengths,
+                finishing=finishing,
+                slots=slots,
+                input_ids=input_ids,
+                decoder_tail_rows=decoder_tail_rows,
             )
 
     return SGLangDeepseekV41MetadataBuilder
@@ -2577,7 +2586,9 @@ def _pad_prefill_ids(input_ids: torch.Tensor, bucket: int) -> torch.Tensor:
     return ids
 
 
-def _prefill_capture_step(builder, lengths, *, finishing, slots, input_ids):
+def _prefill_capture_step(
+    builder, lengths, *, finishing, slots, input_ids, decoder_tail_rows=0
+):
     """Native ``_build_for_prefill_capture``: a prefill of requests of
     ``lengths`` from position 0, each ``finishing`` its prompt or not, every
     row on SGLang's padding PAGE 0, Engram on no token -- on the given STATE
@@ -2605,7 +2616,12 @@ def _prefill_capture_step(builder, lengths, *, finishing, slots, input_ids):
         decoder_replays=True,
     )
     metadata, positions = builder._prepare(
-        batch, count, tokens, is_prefill=True, engram_live=False
+        batch,
+        count,
+        tokens,
+        is_prefill=True,
+        engram_live=False,
+        decoder_tail_rows=decoder_tail_rows,
     )
     # No slot reset, host Engram lookup or cursor advance for it.
     metadata.dummy = True

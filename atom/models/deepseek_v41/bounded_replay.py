@@ -25,19 +25,17 @@ global KV and the encoder's window rows stay as the cache has them, and the
 rows from where the forward resumed read those rows, exact; only what the rows
 feed the decoder is new.
 
-The tail is a request bucket. Its rows are laid out for the step's
-``running_bs`` requests, ``W`` each (``tail_width``): the finishing requests'
-first, then zero-length padding requests and rows no request owns
-(``lay_out_tail``). One shape per ``running_bs`` is what lets the decoder
-record as a request graph (`decoder_graph.DecoderGraph`).
+A request graph fixes two dimensions. Layer 39 has one slot per request
+in the group's ``running_bs`` bucket. Layers 20-38 use a full window per
+slot (``tail_width``) or the recorded mixed tail width (``ReplayPlan.bucket_rows``).
+``lay_out_tail`` packs live rows first, then zero-length padding requests
+and rows no request owns.
 
-DP attention. The decoder's MoE collectives are sized by every rank's rows,
-which the tail changes. ``running_bs`` is the group's, so every prefilling
-rank runs the same tail width and request count, and a rank still decoding
-its own rows; each derives that table from the step's DP sync
-(``decoder_stages``). While any rank runs the decoder, a rank finishing no
-prompt runs it on its tail of padding alone, to join the collectives. TBO-split
-steps compute every row.
+With DP attention, all ranks replay the same shape, including ranks that
+publish zero live rows. Without a shared recording, a mixed rank uses its
+live tail, a pure prefill uses its request bucket and a decode-only rank
+uses its own rows. Each rank derives the MoE collective sizes from the same
+step sync (``decoder_stages``). TBO-split steps compute every row.
 
 On by default (``--no-decoder-swa-bounded-replay`` turns it off). The runtime
 model compiles layers 0-19 and 21-38 as two graphs (``runtime._EarlyLayers`` /
@@ -141,6 +139,41 @@ def replayable(forward, running_tokens: int) -> bool:
         and (not step.decode or peer)
         and running_tokens == step.running_tokens
     )
+
+
+class DecoderGraphSelector:
+    """Select a common decoder width from the actual recording keys."""
+
+    def __init__(self, keys):
+        self.windows = set()
+        widths = {}
+        for key in keys:
+            if isinstance(key, int):
+                self.windows.add(key)
+            else:
+                requests, rows = key
+                widths.setdefault(requests, []).append(rows)
+        self.widths = {n: sorted(values) for n, values in widths.items()}
+
+    def __call__(self, requests, sync) -> int | None:
+        if requests in self.windows:
+            return 0
+        widths = self.widths.get(requests)
+        if not widths:
+            return None
+        # Only a locally mixed rank publishes a positive tail. Pure decode
+        # peers need one row per request. A finishing prefill's unpadded
+        # input is a safe upper bound, even without a per-request breakdown.
+        rows = sync.backend_rows_per_dp_rank
+        if rows is None or not rows.any():
+            return None
+        required = max(
+            tail or (tokens if final else 0)
+            for tail, tokens, final in zip(
+                rows, sync.scheduled_tokens_per_dp_rank, sync.final_requests_per_dp_rank
+            )
+        )
+        return next((w for w in widths if w >= required), None)
 
 
 def tail_width(requests: int, window: int, capacity: int) -> int:

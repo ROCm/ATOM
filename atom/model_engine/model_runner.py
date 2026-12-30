@@ -1177,8 +1177,6 @@ class ModelRunner:
         # The activation peak `get_num_blocks` profiled, for the torch cap;
         # 0: none profiled (a RapidServe decode runner returns before it).
         self.profiled_activation_bytes = 0
-        self.decoder_peer_graph_sizes: frozenset[int] = frozenset()
-        self.decoder_tail_buckets: dict[int, tuple[int, ...]] = {}
         # Whether it recorded every bucket that splits (`decode_bucket_splits`)
         # as a TBO graph, so a decode the DP group splits replays
         # (`ForwardMode.decide`).
@@ -3459,8 +3457,8 @@ class ModelRunner:
         running_bs = forward_mode.running_bs
         running_tokens = forward_mode.running_tokens
         spec_decode_metadata = None
-        width = getattr(forward_mode, "decoder_tail_rows", 0)
-        tail_args = {"decoder_tail_rows": width} if width else {}
+        shared_tail = forward_mode.uniform_decoder_tail
+        width = forward_mode.decoder_tail_rows if shared_tail else 0
         attn_metadata, positions = self.attn_metadata_builder.build(
             batch=batch,
             running_bs=running_bs,
@@ -3469,12 +3467,12 @@ class ModelRunner:
             is_prefill=is_prefill,
             ubatch_slices=forward_mode.ubatch_slices,
             pcp_groups=forward_mode.pcp_groups,
-            uniform_decoder_tail=forward_mode.uniform_decoder_tail,
-            **tail_args,
+            uniform_decoder_tail=shared_tail,
+            decoder_tail_rows=width,
         )
-        if forward_mode.uniform_decoder_tail and not is_prefill:
+        if shared_tail and not is_prefill:
             self.attn_metadata_builder.prepare_decoder_peer(
-                attn_metadata, running_bs, **tail_args
+                attn_metadata, running_bs, decoder_tail_rows=width
             )
         if spec_decode_indices is not None:
             sampled_ids = (
@@ -3665,8 +3663,9 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
-            decoder_peer_graph_sizes=getattr(self, "decoder_peer_graph_sizes", ()),
-            decoder_tail_buckets=getattr(self, "decoder_tail_buckets", None),
+            select_request_graph=getattr(
+                self.attn_metadata_builder, "select_request_graph", None
+            ),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
@@ -5982,9 +5981,7 @@ class ModelRunner:
         forward ("record_req"), every rank at once. Empty tails use the same
         recording with zero live rows so all peers join the same collectives."""
         builder = self.attn_metadata_builder
-        sizes = sorted(builder.prefill_req_graph_sizes, reverse=True)
-        if self.config.enable_mixed_prefill_decode:
-            sizes.extend(getattr(builder, "mixed_decoder_shapes", ()))
+        sizes = builder.prefill_req_graph_sizes
         for running_bs in sizes:
             for mode in (None, "record_req"):
                 attn_metadata, context = self._build_capture(
@@ -5996,24 +5993,14 @@ class ModelRunner:
             torch.cuda.synchronize()
         if sizes and self.rank == 0:
             logger.info("Prefill request graphs recorded for running_bs %s", sizes)
-        self.decoder_peer_graph_sizes = frozenset()
-        self.decoder_tail_buckets = {}
-        if sizes and self.config.enable_mixed_prefill_decode:
-            # Only models with a bounded decoder can stage a decode-only peer
-            # into its prefill graph. Query the recordings, not the requested
-            # sizes: a topology carrying encoder selections cannot record.
-            recorded_sizes = getattr(self.model, "decoder_peer_graph_sizes", None)
-            if recorded_sizes is not None:
-                keys = recorded_sizes()
-                self.decoder_peer_graph_sizes = frozenset(
-                    k for k in keys if isinstance(k, int)
-                )
-                # Only advertise shapes actually captured, including after wake.
-                for k in keys:
-                    if isinstance(k, tuple):
-                        bs, width = k
-                        prev = self.decoder_tail_buckets.get(bs, ())
-                        self.decoder_tail_buckets[bs] = tuple(sorted((*prev, width)))
+        # Let the backend bind actual recordings, clearing stale keys on wake.
+        bind = getattr(builder, "bind_request_graphs", None)
+        if bind is not None:
+            bind(
+                self.model
+                if sizes and self.config.enable_mixed_prefill_decode
+                else None
+            )
 
     def _bucket_ubatches(self, bs: int, max_q_len: int):
         """The decode ubatches a recorded bucket of ``bs`` requests of

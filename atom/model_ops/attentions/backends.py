@@ -164,6 +164,7 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         ubatch_slices: tuple[UBatchSlice, ...] | None = None,
         pcp_groups: "tuple[PcpBalGroup, ...] | None" = None,
         uniform_decoder_tail: bool = False,
+        decoder_tail_rows: int = 0,
     ):
         raise NotImplementedError
 
@@ -1796,9 +1797,6 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             )
         if state_ops.block_copies:
             self.copy_paged_blocks(state_ops.block_copies)
-        tail_args = (
-            {"decoder_tail_rows": decoder_tail_rows} if decoder_tail_rows else {}
-        )
         if batch.is_mixed:
             if uniform_decoder_tail:
                 return self.prepare_mixed(
@@ -1807,17 +1805,21 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
                     running_tokens,
                     ubatch_slices,
                     uniform_decoder_tail=True,
-                    **tail_args,
+                    decoder_tail_rows=decoder_tail_rows,
                 )
             return self.prepare_mixed(batch, running_bs, running_tokens, ubatch_slices)
-        if is_prefill:
+        if is_prefill and decoder_tail_rows:
             built = self.prepare_prefill(
                 batch,
                 running_bs,
                 running_tokens,
                 ubatch_slices,
                 pcp_groups,
-                **tail_args,
+                decoder_tail_rows=decoder_tail_rows,
+            )
+        elif is_prefill:
+            built = self.prepare_prefill(
+                batch, running_bs, running_tokens, ubatch_slices, pcp_groups
             )
         else:
             built = self.prepare_decode(
@@ -1869,7 +1871,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
     # The `running_bs` a prefill's model records some of its layers at as
     # `ReqGraph`s, each on `build_for_req_graph_capture`'s step
     # (`ModelRunner._record_prefill_req_graphs`). Empty: none.
-    prefill_req_graph_sizes: tuple[int, ...] = ()
+    prefill_req_graph_sizes: tuple[int | tuple[int, int], ...] = ()
 
     def build_mixed_prefill_banks(self) -> None:
         """Reserve separate prefill publication banks if a backend splits mixed attention."""

@@ -58,6 +58,176 @@ def builder():
         yield b
 
 
+def test_mixed_capture_keys_follow_request_ladder_and_buffer_limits(
+    builder, monkeypatch
+):
+    builder._decoder_replays = True
+    builder.max_bs = 6
+    builder.model_runner.capture_sizes = [4, 2, 1]
+    monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "1,2")
+    monkeypatch.setenv(
+        "ATOM_MIXED_DECODER_GRAPH_SIZES",
+        "3x5,4x7,4x7,4x16,4x17,5x9,7x7",
+    )
+    assert builder.prefill_req_graph_sizes == ()  # FP8 index
+    builder.geometry = replace(
+        builder.geometry,
+        index_fp4=True,
+        index_layout=None,
+        index_dim=128,
+        index_block_rows=8,
+    )
+    assert builder.prefill_req_graph_sizes == (2, 1)  # BF16 KV
+    builder.geometry = replace(builder.geometry, kv_dtype="fp8", index_layout="natural")
+    assert builder.prefill_req_graph_sizes == (2, 1)  # gfx1250
+    builder.geometry = replace(builder.geometry, index_layout="mfma")
+    # Full windows take precedence. Three rounds up to four, five stays exact.
+    assert builder.prefill_req_graph_sizes == ((4, 16), (5, 9), 2, (4, 7), 1)
+    with pytest.raises(ValueError, match="Invalid mixed"):
+        builder.build_for_req_graph_capture((3, 5))
+    monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "2x4")
+    with pytest.raises(ValueError, match="conflicts"):
+        _ = builder.prefill_req_graph_sizes
+    for invalid in ("4", "4x", "4x3", "0x4", "4x4x4"):
+        monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", invalid)
+        with pytest.raises(ValueError, match="ATOM_MIXED_DECODER_GRAPH_SIZES"):
+            _ = builder.prefill_req_graph_sizes
+    builder.model_runner.config.enable_mixed_prefill_decode = False
+    assert builder.prefill_req_graph_sizes == (2, 1)
+    builder.model_runner.config.enable_mixed_prefill_decode = True
+    monkeypatch.delenv("ATOM_MIXED_DECODER_GRAPH_SIZES")
+    assert builder.prefill_req_graph_sizes == (2, 1)
+    builder._decoder_replays = False
+    assert builder.prefill_req_graph_sizes == ()
+
+
+def test_mixed_recordings_and_peers_use_the_same_tail_shape(builder, monkeypatch):
+    """Exercise the runner and metadata publisher. Only GPU launches and DP
+    communication are replaced. The last rank has no requests at all."""
+    from test_forward_mode import _batch, _decide
+
+    from atom.model_ops.attentions.deepseek_v41.backend import DECODER_ROWS
+
+    with atom_without_aiter() as load:
+        mr = load("atom.model_engine.model_runner")
+        runtime = load("atom.models.deepseek_v41.runtime")
+    runner = builder.model_runner
+    runner.capture_sizes = [4, 2, 1]
+    builder.max_bs, builder._decoder_replays = 4, True
+    builder.geometry = replace(
+        builder.geometry,
+        index_fp4=True,
+        index_layout=None,
+        index_dim=128,
+        index_block_rows=8,
+        kv_dtype="fp8",
+    )
+    monkeypatch.setenv("ATOM_DECODER_GRAPH_SIZES", "1")
+    monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "4x4,4x7,4x7,3x5")
+    var = runner.forward_vars
+    tail = builder._step_buffer_copies(DECODER_ROWS, builder._step_buffer_names())
+    tail.update(builder._decoder_layout_buffers())
+    var.update(tail)
+    var["batch_info"] = SimpleNamespace(gpu=torch.zeros(2, dtype=torch.int32))
+    owner = runner.h2d_owner = PublicationOwner("cpu")
+    members = {
+        "early": ("cu_seqlens_q", "batch_id_per_q_token"),
+        "step_metadata": builder.h2d_group_members()["step_metadata"],
+        f"{DECODER_ROWS}v41_step": tail,
+    }
+    runner.h2d_groups = {
+        group: owner.group(group, [owner.bind(var[n], n) for n in names])
+        for group, names in members.items()
+    }
+    builder.cache = builder._allocate_cache(8, 4)
+    recorded = {}
+    model = SimpleNamespace(replay=True, decoder=SimpleNamespace(graph=recorded))
+    model.decoder_peer_graph_sizes = (
+        lambda: runtime.DeepseekV41RuntimeModel.decoder_peer_graph_sizes(model)
+    )
+    runner.model, runner.rank, runner.attn_metadata_builder = model, 1, builder
+    runner.running_tokens_per_dp_rank = np.zeros(3, np.int32)
+    runner.capture_vote = lambda: None
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    def build(fn, key):
+        owner.begin()
+        built = fn(key)
+        owner.finish()
+        return built
+
+    def capture(metadata, context, mode):
+        if mode == "record_req":
+            plan = metadata.step.decoder
+            n = plan.last.numel()
+            key = (n, plan.bucket_rows) if plan.bucket_rows else n
+            recorded[key] = [span.length for span in metadata.step.requests]
+
+    runner._build_capture, runner._run_capture_prefill = build, capture
+    mr.ModelRunner._record_prefill_req_graphs(runner)
+    assert recorded == {(4, 7): [2, 2, 2, 1], (4, 4): [1] * 4, 1: [4]}
+    assert builder.select_request_graph(1, None) == 0
+
+    # A finishing prompt with four live rows, two local decodes, a
+    # decode-only peer and an idle peer share a seven-row recording.
+    votes = [(6, 3, 1, 0, 3, 6), (2, 2, 0, 0, 2, 0), (0, 0, 0, 0, 0, 0)]
+
+    def gather(out, local, group):
+        assert tuple(local.tolist()) == votes[rank]
+        for dest, vote in zip(out, votes):
+            dest.copy_(torch.tensor(vote, dtype=local.dtype))
+
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+    context = {}
+    monkeypatch.setattr(mr, "set_forward_context", lambda **kw: context.update(kw))
+    for rank, lengths in enumerate(([4, 1, 1], [1, 1], [])):
+        n, mixed = len(lengths), rank == 0
+        batch = _batch(seqs=n, tokens=sum(lengths), prefill_tokens=4 if mixed else 0)
+        batch.is_mixed = mixed
+        batch.total_seqs_num_prefill = int(mixed)
+        batch.total_seqs_num_decode = batch.total_tokens_num_decode = n - int(mixed)
+        batch.num_scheduled_tokens = np.asarray(lengths, np.int32)
+        batch.req_ids = tuple(range(n))
+        batch.is_final_chunk = [True] * n
+        batch.context_lens = lengths
+        batch.state_slots_committed = list(range(n))
+        batch.block_tables = [BlockTable([i + 1]) for i in range(n)]
+        batch.replaying = {}
+        batch.state_maintenance_ops = StateMaintenanceOps()
+        batch.decoder_output_requests = lambda n=n: n
+        mode = _decide(
+            batch,
+            dp_size=3,
+            dp_group=object(),
+            capture_sizes=np.array([1, 2, 4], np.int32),
+            prefill_buckets=(8,),
+            backend_rows=builder.dp_step_rows(batch),
+            select_request_graph=builder.select_request_graph,
+            running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
+        )
+        assert mode.uniform_decoder_tail and mode.decoder_tail_rows == 7
+        owner.begin()
+        builder.publish_query_metadata(
+            np.ones(batch.total_seqs_num_decode, np.int32), 4, 8
+        )
+        mr.ModelRunner.prepare_inputs(
+            runner, batch, torch.arange(8), mode, spec_decode_indices=None
+        )
+        owner.finish()
+        plan = context["attn_metadata"].step.decoder
+        assert (plan.last.numel(), plan.bucket_rows) == (4, 7)
+        assert plan.tail.running_tokens == 7
+        assert plan.filled == (6, 2, 0)[rank]
+        assert plan.tail_rows[: plan.filled].tolist() == list(range(plan.filled))
+
+    # A wake capture that omitted a key must not advertise it.
+    recorded.clear()
+    monkeypatch.setenv("ATOM_MIXED_DECODER_GRAPH_SIZES", "4x4")
+    mr.ModelRunner._record_prefill_req_graphs(runner)
+    assert set(recorded) == {1, (4, 4)}
+    assert builder.select_request_graph(4, mode.sync) is None
+
+
 def test_sglang_pure_prefill_and_capture_publish_decoder(builder, monkeypatch):
     from atom.model_ops.attentions.deepseek_v41.backend import DECODER_ROWS
 
@@ -207,8 +377,8 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         tail = plan.tail
         real_rows = [5, 6, 7, 8, 9] if finishing else [9]
         assert builder.dp_step_rows(batch) == len(real_rows)
-        # The encoder ran 12 tokens. The recorded decoder has four
-        # request slots of four rows each, independently of that bucket.
+        # The encoder ran 12 tokens. The decoder has four slots and
+        # either four full windows or the selected mixed width.
         assert tail.running_tokens == ((width or 16) if recorded else len(real_rows))
         assert plan.bucket_rows == width
         assert plan.last.numel() == (4 if recorded else (2 if finishing else 1))
@@ -522,7 +692,7 @@ def test_bounded_mixed_exchange_with_unfinished_prefill_peer(
     runner.attn_metadata_builder = builder
     runner.capture_sizes_np = np.array([1, 2], dtype=np.int32)
     runner.tbo_decode_graphs = False
-    runner.decoder_peer_graph_sizes = frozenset(recordings)
+    builder.select_request_graph = bounded.DecoderGraphSelector(recordings)
     runner.tokenID_processor = SimpleNamespace(is_pd_producer=False)
     running = runner.running_tokens_per_dp_rank = np.zeros(2, dtype=np.int32)
     monkeypatch.setattr(mr, "get_dp_group", lambda: SimpleNamespace(cpu_group=object()))
@@ -585,3 +755,46 @@ def test_compact_mixed_tail_cannot_alias_a_smaller_decoder_recording():
     mode.uniform_decoder_tail = True
     forward.context.running_bs = 2
     assert decoder._replays(forward, 2)
+
+
+@pytest.mark.parametrize(
+    "tails,scheduled,finals,expected",
+    [
+        ((60, 64, 55, 1), (960, 1024, 2048, 128), (60, 64, 55, 1), 64),
+        ((47, 180, 0, 0), (2048, 768, 1000, 64), (47, 53, 0, 64), 192),
+        ((0, 180, 0, 0), (500, 768, 0, 64), (1, 53, 0, 64), 512),
+        ((30, 513, 0, 0), (2048, 768, 0, 64), (30, 53, 0, 64), 0),
+        ((0, 0, 0, 0), (128, 128, 0, 64), (1, 1, 0, 64), 0),
+    ],
+)
+def test_choose_mixed_decoder_width(tails, scheduled, finals, expected):
+    sync = SimpleNamespace(
+        backend_rows_per_dp_rank=np.array(tails),
+        scheduled_tokens_per_dp_rank=np.array(scheduled),
+        final_requests_per_dp_rank=np.array(finals),
+    )
+    with atom_without_aiter() as load:
+        selector = load("atom.models.deepseek_v41.bounded_replay").DecoderGraphSelector
+    pick = selector([(64, w) for w in (64, 192, 512)])
+    assert pick(64, sync) == (expected or None)
+
+
+@pytest.mark.parametrize("veto,expected", [(False, 192), (True, 0)])
+def test_recorded_tail_uses_request_key_and_live_width(veto, expected):
+    from test_forward_mode import _batch, _decide
+
+    with atom_without_aiter() as load:
+        selector = load("atom.models.deepseek_v41.bounded_replay").DecoderGraphSelector
+    batch = _batch(seqs=60, tokens=1024, prefill_tokens=960)
+    batch.decoder_output_requests = lambda: 55
+    mode = _decide(
+        batch,
+        capture_sizes=[32, 64],
+        prefill_buckets=(1024,),
+        select_request_graph=selector([(32, 128), (64, 64), (64, 192), (64, 512)]),
+        backend_rows=100,
+        step_needs_eager=veto,
+    )
+    assert mode.decoder_tail_rows == expected
+    assert mode.uniform_decoder_tail == bool(expected)
+    assert mode.running_bs == 64 and mode.running_tokens == 1024

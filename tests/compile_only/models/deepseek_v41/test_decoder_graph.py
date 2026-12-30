@@ -15,14 +15,15 @@ from atom.models.deepseek_v41.decoder_graph import DecoderGraph
 class _Graph:
     """A `ReqGraph` that logs instead of capturing."""
 
-    def __init__(self, recorded=()):
+    def __init__(self, recorded=(), width=256):
         self.recorded, self.log = set(recorded), []
-        self.recorded_inputs = (torch.zeros(256, 4), torch.zeros(256, 4))
+        self.recorded_inputs = (torch.zeros(width, 4), torch.zeros(width, 4))
 
     def has(self, key, phase=None):
         return key in self.recorded
 
     def inputs(self, key, phase=None):
+        assert key in self.recorded
         return self.recorded_inputs
 
     def record(self, forward, args, kwargs=None, key=None, phase=None):
@@ -51,27 +52,34 @@ def _run(
     requests=_FINISHING,
     group_replays=True,
     specs=(),
+    bucket_rows=0,
 ):
     monkeypatch.setattr(decoder_graph, "gather_rows", _gather)
     graph = DecoderGraph(SimpleNamespace(decoder_specs=specs, parallel_config=None))
-    graph.graph = _Graph(recorded)
+    width = bucket_rows or 256
+    graph.graph = _Graph(recorded, width)
     graph._decode = lambda forward, plan, stages, rows, fused: "decoded"
     step = SimpleNamespace(indptrs={1: 0}, tiles={1: 0}, selected={}, candidates={})
     forward = SimpleNamespace(
         tr_graph=mode,
         context=SimpleNamespace(
             is_prefill=True,
-            forward_mode=SimpleNamespace(req_graphs=group_replays),
+            forward_mode=SimpleNamespace(
+                req_graphs=group_replays, uniform_decoder_tail=bool(bucket_rows)
+            ),
         ),
         dp_metadata=None,
-        attn_metadata=SimpleNamespace(step=step),
+        attn_metadata=SimpleNamespace(
+            step=step, is_mixed=bool(bucket_rows and requests)
+        ),
     )
     plan = SimpleNamespace(
-        tail=SimpleNamespace(running_tokens=256, requests=requests),
+        tail=SimpleNamespace(running_tokens=width, requests=requests),
+        bucket_rows=bucket_rows,
         tail_rows=None,
         last=torch.zeros(2),
     )
-    rows = torch.zeros(1, 256, 4)
+    rows = torch.zeros(1, width, 4)
     out = graph.run(forward, plan, rows, [rows])
     return out, graph.graph.log, step
 
@@ -79,6 +87,23 @@ def _run(
 def test_the_request_bucket_pass_records_each_bucket_under_its_key(monkeypatch):
     out, log, _ = _run(monkeypatch, mode="record_req")
     assert out == "decoded" and log == [("record", 2)]
+
+
+@pytest.mark.parametrize("width", [64, 192])
+def test_decoder_uses_both_dimensions_for_record_and_replay(monkeypatch, width):
+    key = (2, width)
+    _, log, _ = _run(monkeypatch, mode="record_req", bucket_rows=width)
+    assert log == [("record", key)]
+    for requests in (_FINISHING, ()):
+        out, log, _ = _run(
+            monkeypatch,
+            recorded={(2, 64), (2, 192)},
+            requests=requests,
+            bucket_rows=width,
+        )
+        assert out == "replayed" and log == [("replay", key)]
+    out, log, _ = _run(monkeypatch, recorded={2, (2, 128)}, bucket_rows=width)
+    assert out == "decoded" and log == []
 
 
 @pytest.mark.parametrize("requests", [_FINISHING, ()], ids=["active", "idle"])
@@ -134,6 +159,7 @@ def test_a_fused_quant_tail_gathers_its_three_planes_together(monkeypatch):
     )
     plan = SimpleNamespace(
         tail=SimpleNamespace(running_tokens=4, requests=_FINISHING),
+        bucket_rows=0,
         tail_rows=None,
         last=torch.zeros(1),
     )

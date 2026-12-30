@@ -411,6 +411,28 @@ decoder request graph even if the encoder has no matching token bucket.
 With an FP8 index the decoder runs its bounded stages directly because its
 score tile tables depend on the live context.
 
+By default each decoder request graph reserves a window per request. With
+128 rows per window and a 2,048-token limit, 16 requests fill the buffer.
+For native mixed scheduling with bounded decoder replay, FP8 KV and a
+gfx950 FP4 index layout,
+`ATOM_MIXED_DECODER_GRAPH_SIZES=64x64,64x192` additionally records two
+graphs for 64 request slots with a total of 64 and 192 rows respectively.
+This leaves the token limit and pure decode FULL capture unchanged.
+
+A mixed rank contributes the last window of each finishing prompt and one
+row per decode. A decode-only peer contributes its scheduled rows. A pure
+prefill peer finishing a prompt contributes its unpadded input length as a
+safe upper bound. An idle peer or a prefill with no final output contributes
+zero. Each rank uses the same DP exchange to pick the smallest recorded width
+that covers the maximum. For example, 100 live rows select `64x192` when the
+group request bucket is 64. More than 192 rows fall back to the existing
+path. Groups with no locally mixed rank use no extra recordings.
+
+Keep request counts with a full-window recording out of the mixed list.
+The server rejects overlaps at startup. Extra recordings use GPU memory
+even when a workload never selects them, so this option defaults to empty.
+Choose the shape list from observed tail sizes and available memory.
+
 An image prefill or multiple score-workspace bands on any rank make the
 entire group run eagerly. Startup measures
 workspace with a private pool, then primes the allocator on serving KV before

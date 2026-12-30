@@ -4,7 +4,7 @@
 
 import logging
 import threading
-from collections.abc import Container
+from collections.abc import Callable, Container
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -20,7 +20,7 @@ from atom.model_engine.capabilities import forward_dp_size
 # and `envs` reads a variable each time it is asked.
 from atom.utils import envs, region_graph
 from atom.utils.tbo.ubatch_splitting import UBatchSlice, decode_bucket_splits
-from atom.utils.tbo.ubatching import sync_dp_metadata
+from atom.utils.tbo.ubatching import DPSyncResult, sync_dp_metadata
 
 if TYPE_CHECKING:
     from atom.distributed.pcp_utils import PcpBalGroup
@@ -233,8 +233,7 @@ class ForwardMode:
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
         backend_rows: int | None = None,
-        decoder_peer_graph_sizes: Container[int] = (),
-        decoder_tail_buckets: dict[int, tuple[int, ...]] | None = None,
+        select_request_graph: Callable[[int, DPSyncResult], int | None] | None = None,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -377,23 +376,16 @@ class ForwardMode:
         # With a decode-only peer the common token bucket is also needed.
         # All-prefill groups can use a recorded tail independently. A mixed
         # rank must choose the request bucket before publishing its rows.
-        uniform_decoder_tail = bool(
-            sync.any_rank_has_prefill
-            and (token_graph or req_graphs)
-            and running_bs in decoder_peer_graph_sizes
-        )
-        decoder_tail_rows = 0
+        # Only the backend interprets its row vote. None declines replay,
+        # zero selects a request-only graph, a positive count fixes its rows.
+        tail_rows = None
         if (
-            decoder_tail_buckets
-            and not uniform_decoder_tail
+            select_request_graph is not None
             and sync.any_rank_has_prefill
             and (token_graph or req_graphs)
-            and running_bs in decoder_tail_buckets
         ):
-            decoder_tail_rows = cls._mixed_tail_bucket(
-                sync, decoder_tail_buckets[running_bs]
-            )
-            uniform_decoder_tail = decoder_tail_rows > 0
+            tail_rows = select_request_graph(running_bs, sync)
+        uniform_decoder_tail = tail_rows is not None
         if token_graph:
             running_tokens = token_graph
         if unified:
@@ -414,28 +406,8 @@ class ForwardMode:
             prefill_token_graph=bool(token_graph),
             req_graphs=req_graphs or uniform_decoder_tail,
             uniform_decoder_tail=uniform_decoder_tail,
-            decoder_tail_rows=decoder_tail_rows,
+            decoder_tail_rows=tail_rows or 0,
         )
-
-    @staticmethod
-    def _mixed_tail_bucket(sync, widths: tuple[int, ...]) -> int:
-        """Select once from the existing all-gather, including non-mixed peers.
-
-        A positive backend row count is a mixed rank's exact tail. Decode
-        peers contribute their scheduled rows. A pure prefill finishing a
-        prompt contributes at most its unpadded input, otherwise nothing.
-        No rank may independently shrink the collective's two stages.
-        """
-        rows = sync.backend_rows_per_dp_rank
-        if rows is None or not rows.any():
-            return 0
-        required = max(
-            tail or (tokens if final else 0)
-            for tail, tokens, final in zip(
-                rows, sync.scheduled_tokens_per_dp_rank, sync.final_requests_per_dp_rank
-            )
-        )
-        return next((w for w in widths if w >= required), 0)
 
     @staticmethod
     def _pad_to_token_graph(graphable, sync, running_tokens_per_dp_rank) -> int:

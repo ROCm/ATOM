@@ -41,6 +41,7 @@ from atom.model_ops.engram.device.staging import (
 )
 from atom.model_ops.v4_kernels import make_compress_plans, move_compress_plans
 from atom.models.deepseek_v41.bounded_replay import (
+    DecoderGraphSelector,
     ReplayPlan,
     decoder_replay_unsupported,
     lay_out_tail,
@@ -1073,11 +1074,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             # A native scheduled batch supplies the prefill/decode boundary.
             # Plugin prefills and synthetic capture batches contain only prefills.
             num_prefills = getattr(batch, "total_seqs_num_prefill", len(spans))
-            # SGLang overrides the legacy publisher and never selects a
-            # native mixed bucket. Keep its request-only call unchanged.
-            tail_args = (
-                {"decoder_tail_rows": decoder_tail_rows} if decoder_tail_rows else {}
-            )
             step.decoder = self._publish_decoder(
                 step,
                 rows,
@@ -1085,7 +1081,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 running_bs,
                 num_prefills=num_prefills,
                 uniform_decoder_tail=uniform_decoder_tail,
-                **tail_args,
+                decoder_tail_rows=decoder_tail_rows,
             )
         metadata = self._assemble_metadata(
             cache,
@@ -1890,39 +1886,53 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             running_tokens=tokens,
         )
 
-    @property
-    def prefill_req_graph_sizes(self):
-        """The decoder's request buckets (`DecoderGraph`,
-        `ATOM_DECODER_GRAPH_SIZES`) a step can hold: no more requests than a
-        batch, one window each within the token buffer
-        (`build_for_req_graph_capture`); a larger step's tail runs eagerly.
-        Not on an FP8 index plane, whose tile tables follow each request's
-        context (`PagedAttentionCache.unit_tiles`), which a recording would
-        fix."""
-        if not (self._decoder_replays and self.geometry.index_fp4):
-            return ()
-        window = self.geometry.window_size
-        return tuple(
-            n
-            for n in envs.ATOM_DECODER_GRAPH_SIZES
-            if n <= self.max_bs and n * window <= self.max_num_batched_tokens
+    def bind_request_graphs(self, model):
+        """Only advertise recordings the model made on this capture pass."""
+        recorded = getattr(model, "decoder_peer_graph_sizes", None)
+        self.select_request_graph = (
+            DecoderGraphSelector(recorded()) if recorded else None
         )
 
     @property
-    def mixed_decoder_shapes(self):
-        """Extra (request slots, tail rows) independent of full-window buckets."""
-        if not self._decoder_replays or not self.geometry.index_fp4:
+    def prefill_req_graph_sizes(self):
+        """Decoder recordings in descending row order to share input buffers.
+
+        The FP8 index plane's tile tables depend on the current context.
+        Only the FP4 index layout can replay a recording.
+        """
+        if not (self._decoder_replays and self.geometry.index_fp4):
             return ()
-        shapes = set()
-        for bs, rows in envs.ATOM_MIXED_DECODER_GRAPH_SIZES:
-            if (
-                0 < bs <= self.max_bs
-                and bs <= rows <= self.max_num_batched_tokens
-                and rows <= bs * self.geometry.window_size
-                and bs not in self.prefill_req_graph_sizes
-            ):
-                shapes.add((bs, rows))
-        return sorted(shapes, key=lambda shape: (shape[1], shape[0]), reverse=True)
+        window = self.geometry.window_size
+        capacity = self.max_num_batched_tokens
+        widths = {
+            n: n * window
+            for n in envs.ATOM_DECODER_GRAPH_SIZES
+            if 0 < n <= self.max_bs and n * window <= capacity
+        }
+        # Extra shapes have been validated on the FP8 KV path with
+        # gfx950 FP4 index layouts. Preserve the existing graphs elsewhere.
+        if (
+            self.model_runner.config.enable_mixed_prefill_decode
+            and self.geometry.kv_dtype == "fp8"
+            and self.geometry.index_layout in ("mfma", "preshuffle")
+        ):
+            # Capture runs before capture_sizes_np is populated. A request
+            # count below the last rung rounds up, one above it stays exact.
+            ladder = self.model_runner.capture_sizes
+            largest = max(ladder, default=0)
+            for bs, rows in envs.ATOM_MIXED_DECODER_GRAPH_SIZES:
+                if bs in widths:
+                    raise ValueError(
+                        f"ATOM_MIXED_DECODER_GRAPH_SIZES={bs}x{rows} conflicts with "
+                        f"the full-window ATOM_DECODER_GRAPH_SIZES entry {bs}"
+                    )
+                if (
+                    0 < bs <= self.max_bs
+                    and bs <= rows <= min(capacity, bs * window)
+                    and (bs in ladder or bs > largest)
+                ):
+                    widths[bs, rows] = rows
+        return tuple(sorted(widths, key=widths.__getitem__, reverse=True))
 
     def build_for_token_graph_capture(self, tokens):
         """A prefill of ``tokens`` rows for recording that token-graph bucket:
@@ -1941,13 +1951,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         return self._build_for_prefill_capture(lengths, finishing=True)
 
     def build_for_req_graph_capture(self, running_bs):
-        """A prefill of ``running_bs`` requests of one window each, for
-        recording that request bucket of the decoder (`DecoderGraph`). Every
-        request contributes its full window at capture; replay publishes the
-        live tail rows, including an empty tail on an idle rank."""
+        """Capture one window per request or distribute a mixed key's
+        row budget across its slots. Each replay publishes its own live rows,
+        including an empty tail on an idle rank."""
         if isinstance(running_bs, tuple):
             requests, width = running_bs
-            if running_bs not in self.mixed_decoder_shapes:
+            if running_bs not in self.prefill_req_graph_sizes:
                 raise ValueError("Invalid mixed decoder capture shape")
             # Exercise all request slots and exactly width live rows. Real
             # replays publish their own lengths, offsets and finishing counts.
