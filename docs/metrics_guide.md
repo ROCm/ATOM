@@ -198,8 +198,8 @@ on the seconds.
 | `loop_held` | engine loop | Iterations while the engine is held, including a held last stage's pending reports. |
 | `loop_meta` | engine loop | A batch-metadata receive that returned a batch, with its wait. |
 | `loop_idle` | engine loop | Metadata receives that timed out, with their idle KV status poll and send flush. |
-| `loop_connector` | engine loop | Dispatching a batch's KV connector metadata to the runner. |
-| `loop_rpc` | engine loop | The forward RPC: the runner's whole `forward` plus the round trip. |
+| `loop_connector` | engine loop | Sending a batch's KV connector metadata to the runner, without waiting for its dispatch there (`connector`). |
+| `loop_rpc` | engine loop | The forward RPC: what is left of the `connector` dispatch sent just before it, the runner's whole `forward` and the round trip. |
 | `loop_kv` | engine loop | The KV status poll after a batch (KV transfer only). |
 | `loop_report` | engine loop | The last stage's completions to the head; over the IPC boundary this includes `pp_collect_output`. |
 
@@ -207,8 +207,9 @@ Reading them:
 
 - `prepare`, `recv_wait`, `launch`, `send` and `post` sum to the wall time of the
   stage's counted forwards; the loop parts sum to a downstream engine loop's
-  wall time. Never add the two: the forward runs inside `loop_rpc`, and
-  `out_wait` inside `loop_report` or `loop_held`.
+  wall time. Never add the two: the forward runs inside `loop_rpc`, and so does
+  the `connector` dispatch of a batch with a forward; `out_wait` runs inside
+  `loop_report` or `loop_held`.
 - `atom:gpu_forward_seconds` times all of `run_model` from before the receive,
   so on a downstream stage its sum covers `gpu_recv_wait` + `gpu_forward`, and
   what `run_model` queues around them. `gpu_forward` alone is the stage's compute.

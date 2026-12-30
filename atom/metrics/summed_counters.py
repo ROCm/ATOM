@@ -7,8 +7,9 @@ WRITE_INTERVAL_S = 1.0
 
 
 class SummedCounters:
-    """Sums increments and writes them at most once a second: with multiprocess
-    storage every write is a locked mmap store. One thread only."""
+    """Sums increments and writes them at most once a second, or when the caller
+    forces it: with multiprocess storage every write is a locked mmap store. One
+    thread only."""
 
     def __init__(self):
         self._sums = {}

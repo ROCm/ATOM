@@ -437,7 +437,7 @@ def test_out_wait_is_the_wait_for_a_deferred_outputs_ids(monkeypatch):
 # -- Downstream engine loop ---------------------------------------------------
 
 
-def _downstream_loop(monkeypatch, script, *, kv=True, async_last=False):
+def _downstream_loop(monkeypatch, script, *, kv=True, last=True, async_last=False):
     """Run `_downstream_busy_loop` over `script`, one (held, batch) per
     iteration, on a fake clock where every operation takes a fixed time; the
     loop parts it charged."""
@@ -447,7 +447,7 @@ def _downstream_loop(monkeypatch, script, *, kv=True, async_last=False):
     monkeypatch.setattr(pp_core_module, "PPLoopMetrics", timed)
     proc = pp_core_module.PPEngineCoreProc.__new__(pp_core_module.PPEngineCoreProc)
     proc.pp_rank, proc.dp_rank = 3, 0
-    proc.is_last = True
+    proc.is_last = last
     proc.pp_last_async_out = async_last
     proc.kv_transfer_enabled = kv
     proc._is_rl_weights_offloaded = False
@@ -483,9 +483,9 @@ def _downstream_loop(monkeypatch, script, *, kv=True, async_last=False):
 
     def call_func(name, *args, wait_out=False):
         clock.advance(costs.get(name, 0))
-        if name == "forward" and async_last:
+        if name == "forward" and async_last and args[0].produces_output():
             return "PP_OUTPUT_PENDING"
-        return "out"
+        return SimpleNamespace(token_ids=[])
 
     proc.runner_mgr = mock.MagicMock()
     proc.runner_mgr.call_func.side_effect = call_func
@@ -493,12 +493,12 @@ def _downstream_loop(monkeypatch, script, *, kv=True, async_last=False):
     return values(registry)
 
 
-def _batch(req_ids=(1,), meta=True):
+def _batch(req_ids=(1,), meta=True, output=True, ack=False):
     return SimpleNamespace(
         req_ids=list(req_ids),
         connector_meta_output=object() if meta else None,
-        produces_output=lambda: True,
-        pp_completion_ack=False,
+        produces_output=lambda: output,
+        pp_completion_ack=ack,
     )
 
 
@@ -521,6 +521,30 @@ def test_the_loop_charges_each_branch_to_its_part(monkeypatch):
         "loop_rpc": 300,
         "loop_kv": 100,
         "loop_report": 4,
+    }
+
+
+@pytest.mark.parametrize(
+    "last, batch, report",
+    [
+        (False, _batch(meta=False), 0),  # a middle stage reports nothing
+        (True, _batch(meta=False, output=False), 0),  # a middle chunk
+        (True, _batch(meta=False, output=False, ack=True), 4),  # its ack alone
+    ],
+)
+@pytest.mark.parametrize("async_last", [False, True])
+def test_a_round_without_an_output_to_report(
+    monkeypatch, last, batch, report, async_last
+):
+    got = _downstream_loop(
+        monkeypatch, [(False, batch)], last=last, async_last=last and async_last
+    )
+    assert {part: s for part, s in got.items() if s} == {
+        "loop_util": 1,
+        "loop_meta": 10,
+        "loop_rpc": 300,
+        "loop_kv": 50,
+        **({"loop_report": report} if report else {}),
     }
 
 
