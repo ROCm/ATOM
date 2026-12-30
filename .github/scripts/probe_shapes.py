@@ -18,6 +18,8 @@ def call(path, payload=None):
         or (os.getenv("V41_B1_SPLIT") == "true" and path == "/v1/completions")
         else 350
     )
+    if os.getenv("ATOM_V4P_TRACE_C256") == "1":
+        timeout = 5100
     conn = HTTPConnection(
         "127.0.0.1", int(os.getenv("ATOM_SERVER_PORT", "8000")), timeout=timeout
     )
@@ -59,11 +61,13 @@ def sample_8k1k(model):
         raise RuntimeError(f"Expected B1 8k1k completion, got token counts {lengths}")
 
 
-def probe_r1_c32():
-    """One measured wave with 32 independent, reproducible prompts."""
+def probe_wave(count, name, variant):
+    """One measured wave of distinct, reproducible 8k1k requests."""
     model = call("/v1/models")["data"][0]["id"]
-    prompts = [random.Random(i).choices(range(1000, 30000), k=8192) for i in range(32)]
-    barrier = threading.Barrier(32, timeout=90)
+    prompts = [
+        random.Random(i).choices(range(1000, 30000), k=8192) for i in range(count)
+    ]
+    barrier = threading.Barrier(count, timeout=90)
 
     def request(ids, tokens):
         res = call(
@@ -82,7 +86,7 @@ def probe_r1_c32():
             or usage.get("prompt_tokens") != len(ids)
             or usage.get("completion_tokens") != tokens
         ):
-            raise ValueError("Unexpected R1 token counts")
+            raise ValueError(f"Unexpected {variant} token counts: {usage}")
         return [len(ids), tokens]
 
     def send(i):
@@ -92,13 +96,15 @@ def probe_r1_c32():
     request([1001] * 64, 4)
     call("/start_profile", {})
     try:
-        with ThreadPoolExecutor(max_workers=32) as pool:
-            observed = list(pool.map(send, range(32)))
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            observed = list(pool.map(send, range(count)))
     finally:
         call("/stop_profile", {})
-    print("R1 C32 verified input and output counts", observed, flush=True)
-    with open("/app/trace/r1_usage.json", "x", encoding="utf8") as f:
-        json.dump({"observed": observed, "seeds": list(range(32))}, f)
+    print(f"{variant}: verified {count} x (8192, 1024)", flush=True)
+    with open(f"/app/trace/{name}_usage.json", "x", encoding="utf8") as f:
+        json.dump(
+            {"observed": observed, "seeds": list(range(count)), "variant": variant}, f
+        )
 
 
 def probe():
@@ -143,6 +149,8 @@ def probe():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--r1-c32"]:
-        probe_r1_c32()
+        probe_wave(32, "r1", "r1")
+    elif len(sys.argv) == 3 and sys.argv[1] == "--v4p-c256":
+        probe_wave(256, "v4p", sys.argv[2])
     else:
         probe()

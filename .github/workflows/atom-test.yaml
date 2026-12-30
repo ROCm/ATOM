@@ -179,6 +179,10 @@ jobs:
       - id: load
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PROFILE_V4P_C256: >-
+            ${{ github.event_name == 'pull_request'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.body, '[v4p-c256]') }}
           # The non-speculative control is normally a main-only accuracy test.
           # Allow it alongside the PR's MTP case only for a requested, gated pair.
           PROFILE_R1_PAIR: >-
@@ -201,6 +205,15 @@ jobs:
               if m.get("test_level", "nightly") in allowed
               or (r1_pair and m["model_name"] == "DeepSeek-R1-0528-FP4")
           ]
+          if event == "pull_request" and os.environ.get("PROFILE_V4P_C256") == "true":
+              # Preserve the standard PR suite and the original scoring thresholds.
+              by_name = {m["model_name"]: m for m in models}
+              for variant in ("tp8", "dpa", "dspark"):
+                  base = "DeepSeek-V4-Pro" + (" DSpark" if variant == "dspark" else "")
+                  item = dict(by_name[base], model_name=f"V4-Pro C256 {variant}", trace_variant=variant)
+                  if variant == "dpa":
+                      item["extraArgs"] += " --enable-dp-attention"
+                  filtered.append(item)
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"models_json={json.dumps(filtered)}\n")
           print(f"Event={event} level={current}: {len(filtered)}/{len(models)} models")
@@ -335,7 +348,7 @@ jobs:
       # Request with [kernel-shapes:MODEL_NAME] in the PR body.
       COLLECT_PR_SHAPES: >-
         ${{ github.event.pull_request.head.repo.full_name == github.repository
-            && contains(github.event.pull_request.body, format('[kernel-shapes:{0}]', matrix.model_name)) }}
+            && (matrix.trace_variant != '' || contains(github.event.pull_request.body, format('[kernel-shapes:{0}]', matrix.model_name))) }}
       # Requires both markers on an already gated same-repository PR.
       V41_B1_SPLIT: >-
         ${{ github.event.pull_request.head.repo.full_name == github.repository
@@ -718,7 +731,7 @@ jobs:
           # (e.g. single-quoted JSON in --default-chat-template-kwargs) naturally.
           echo ".github/scripts/atom_test.sh launch $model_path $launch_args" | \
             docker exec \
-              -e ATOM_PR_SHAPES="${{ env.COLLECT_PR_SHAPES == 'true' && env.V41_B1_SPLIT != 'true' && env.R1_C32 != 'true' }}" \
+              -e ATOM_PR_SHAPES="${{ env.COLLECT_PR_SHAPES == 'true' && env.V41_B1_SPLIT != 'true' && env.R1_C32 != 'true' && !matrix.trace_variant }}" \
               -e ATOM_DEBUG_DEVICE_MAPPING="${ATOM_DEBUG_DEVICE_MAPPING}" \
               -e ATOM_DIAG_DIR="${{ matrix.output_length_check && 'accuracy_test_results/diag' || '' }}" \
               -i "$CONTAINER_NAME" bash -l
@@ -931,8 +944,22 @@ jobs:
           fi
           docker exec -e R1_MTP "$CONTAINER_NAME" bash -l .github/scripts/profile_r1_c32.sh "$MODEL_PATH"
 
+      - name: Profile V4-Pro at concurrency 256 after standard scoring
+        if: success() && matrix.trace_variant
+        timeout-minutes: 100
+        env:
+          MODEL_PATH: ${{ matrix.model_path }}
+          VARIANT: ${{ matrix.trace_variant }}
+        run: |
+          set -euo pipefail
+          docker restart --timeout 30 "$CONTAINER_NAME"
+          if [ -n "${MODEL_HOST_ROOT:-}" ] && docker exec "$CONTAINER_NAME" test -d "/models/$MODEL_PATH"; then
+            MODEL_PATH="/models/$MODEL_PATH"
+          fi
+          docker exec "$CONTAINER_NAME" bash -l .github/scripts/profile_v4p_c256.sh "$MODEL_PATH" "$VARIANT"
+
       - name: Profile a bounded synthetic workload
-        if: success() && env.COLLECT_PR_SHAPES == 'true' && env.R1_C32 != 'true'
+        if: success() && env.COLLECT_PR_SHAPES == 'true' && env.R1_C32 != 'true' && !matrix.trace_variant
         timeout-minutes: ${{ env.V41_B1_SPLIT == 'true' && 55 || 12 }}
         env:
           ATOM_8K1K_PROBE: >-
@@ -956,13 +983,15 @@ jobs:
             pr-traces/**/*.json.gz
             pr-traces/**/r1_steps.csv
             pr-traces/r1_usage.json
+            pr-traces/**/v4p_steps.csv
+            pr-traces/v4p_usage.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
       - name: Collect operator inputs, GPU launches and Linear shapes
         if: always() && env.COLLECT_PR_SHAPES == 'true'
-        timeout-minutes: ${{ (env.V41_B1_SPLIT == 'true' || env.R1_C32 == 'true') && 60 || 15 }}
+        timeout-minutes: ${{ (env.V41_B1_SPLIT == 'true' || env.R1_C32 == 'true' || matrix.trace_variant) && 60 || 15 }}
         env:
           PROFILE_MODEL: ${{ matrix.model_name }}
         run: |

@@ -976,8 +976,8 @@ def _profile_runner_stage(method):
 
     @wraps(method)
     def wrapped(self, *args, **kwargs):
-        if name == "forward" and getattr(self, "_r1_trace_counts", None) is not None:
-            self._sample_r1_forward(args[0] if args else kwargs["batch"])
+        if name == "forward" and getattr(self, "_trace_counts", None) is not None:
+            self._sample_trace_forward(args[0] if args else kwargs["batch"])
         if getattr(self, "profiler", None) is None:
             return method(self, *args, **kwargs)
         stage_label = label
@@ -1680,9 +1680,9 @@ class ModelRunner:
             torch.cuda.empty_cache()
         return True
 
-    def _sample_r1_forward(self, batch):
+    def _sample_trace_forward(self, batch):
         """Bound eager tracing while retaining a census of all scheduled batches."""
-        counts = self._r1_trace_counts
+        counts = self._trace_counts
         shape = (
             batch.total_seqs_num_prefill,
             batch.total_seqs_num_decode,
@@ -1690,18 +1690,30 @@ class ModelRunner:
         )
         counts[shape] = counts.get(shape, 0) + 1
         sample = counts[shape] <= 2
+        filename = "r1_steps.csv"
+        if envs.ATOM_V4P_TRACE_C256:
+            filename = "v4p_steps.csv"
+            # Ragged verification can produce hundreds of lengths at the same B.
+            # Keep the first occurrence of up to four widths per local batch,
+            # allowing the budget to cover the draining requests as well.
+            phase = bool(shape[0])
+            same_batch = sum(key[:2] == shape[:2] for key in counts)
+            limit = 16 if phase else 64
+            used = sum(bool(key[0]) == phase for key in self._v4p_sampled)
+            sample = counts[shape] == 1 and same_batch <= 4 and used < limit
+            if sample:
+                self._v4p_sampled.add(shape)
         # Close the previous fragment between forwards. Re-arm sampling after
         # internal stops only. An external stop always ends the whole probe.
         if self.profiler is not None and (not sample or self._split_profile_steps >= 8):
             self.stop_profiler()
         if sample and self.profiler is None:
+            self._trace_counts = counts
             self.start_profiler()
-        self._r1_trace_counts = counts
+        self._trace_counts = counts
         if sample:
             self._split_profile_steps += 1
-        with open(
-            os.path.join(self.profiler_dir, "r1_steps.csv"), "a", encoding="utf8"
-        ) as f:
+        with open(os.path.join(self.profiler_dir, filename), "a", encoding="utf8") as f:
             print(*shape, int(sample), sep=",", file=f)
 
     def start_profiler(self, trace_name: str | None = None):
@@ -1771,8 +1783,13 @@ class ModelRunner:
                         if os.path.exists(p):
                             os.remove(p)
 
-            if envs.ATOM_R1_TRACE_C32:
-                self._r1_trace_counts = {}
+            if envs.ATOM_R1_TRACE_C32 or envs.ATOM_V4P_TRACE_C256:
+                if (
+                    envs.ATOM_V4P_TRACE_C256
+                    and getattr(self, "_trace_counts", None) is None
+                ):
+                    self._v4p_sampled = set()
+                self._trace_counts = {}
             self._split_profile_steps = 0
             self.profiler = torch_profiler.profile(
                 activities=[
@@ -1802,7 +1819,7 @@ class ModelRunner:
         Returns a dict with ``trace_dir`` and ``elapsed`` so the caller
         can report where the trace was written.
         """
-        self._r1_trace_counts = None
+        self._trace_counts = None
         if self.profiler is None:
             return {"trace_dir": self.profiler_dir, "elapsed": 0.0}
         t0 = time.monotonic()
