@@ -72,9 +72,19 @@ def _stage_key_rope_positions(plan_buffers, ratio, compress_buffer, count):
     sentinel rows get the same arithmetic the live ones do rather than a
     constant that would have to be kept in agreement with it.
     """
+    if ratio <= 0:
+        raise ValueError(f"compression ratio must be positive, got {ratio}")
     buffer = plan_buffers[ratio].get("key_rope")
     if buffer is not None and count:
-        buffer.np[:count] = (compress_buffer.np[:count, 2] // ratio) * ratio
+        dst = buffer.np[:count]
+        pos = compress_buffer.np[:count, 2]
+        if ratio == 1:
+            dst[:] = pos
+        elif (ratio & (ratio - 1)) == 0:
+            dst[:] = pos
+            dst &= ~(ratio - 1)
+        else:
+            dst[:] = (pos // ratio) * ratio
     return buffer
 
 
@@ -132,9 +142,17 @@ def plan_context_lens(
 
 def _boundary_rows(rows, positions, ratio, write_from=None, batch_ids=None):
     """Completed groups in token order, excluding any already in the cache."""
-    if ratio == 1 and write_from is None:
-        return rows
-    mask = (positions + 1) % ratio == 0
+    if ratio <= 0:
+        raise ValueError(f"compression ratio must be positive, got {ratio}")
+    if ratio == 1:
+        if write_from is None:
+            return rows
+        return rows[positions >= write_from[batch_ids]]
+    if (ratio & (ratio - 1)) == 0:
+        mask_bits = ratio - 1
+        mask = (positions & mask_bits) == mask_bits
+    else:
+        mask = (positions + 1) % ratio == 0
     if write_from is not None:
         mask &= positions >= write_from[batch_ids]
     return rows[mask]
@@ -374,6 +392,7 @@ def make_compress_plans(
     plan_rows = template.copy()
     plan_rows[:, 2] = positions
 
+    token_ends = None
     for ratio, is_overlap in unique_ratios_overlap:
         K = ratio * (2 if is_overlap else 1)
         # What the write plan retains. `K_pool` alone is the READ width: a fwd
@@ -403,7 +422,8 @@ def make_compress_plans(
         if running_bs is not None and max_q_len <= K_pool_size:
             write_plan = plan_rows
         else:
-            token_ends = context_lens_cpu[batch_ids]
+            if token_ends is None:
+                token_ends = context_lens_cpu[batch_ids]
             write_plan = plan_rows[positions + K_pool_size >= token_ends]
 
         n_compress = int(compress_plan.shape[0])

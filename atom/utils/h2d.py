@@ -460,11 +460,13 @@ class PublicationGroup:
         A name that is not a member raises: dropping it would leave its
         destination holding the previous step's rows.
         """
-        unknown = counts.keys() - self.indices.keys()
-        if unknown:
+        indices = self.indices
+        if not counts.keys() <= indices.keys():
+            unknown = counts.keys() - indices.keys()
             raise KeyError(f"{self.name}: not members: {sorted(unknown)}")
+        target = self.counts
         for name, count in counts.items():
-            self.counts[self.indices[name]] = count
+            target[indices[name]] = count
 
     def check_writable(self):
         """Check fresh sources before a producer writes any group member.
