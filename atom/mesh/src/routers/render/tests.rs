@@ -4086,8 +4086,13 @@ mod f_atom_reasoning_opener {
     }
 
     /// `model`'s chat prepared over gRPC to a vLLM worker (the router's own dialect),
-    /// its prompt rendered by `template`.
-    async fn prepared_for_vllm(model: &str, template: &str, stream: bool) -> ResponseContext {
+    /// its prompt rendered by `template`, `parser` the router's `--reasoning-parser`.
+    async fn prepared_for_vllm(
+        model: &str,
+        template: &str,
+        stream: bool,
+        parser: Option<&str>,
+    ) -> ResponseContext {
         use crate::routers::prepare::prepare_chat;
         use crate::tokenizer::registry::TokenizerRegistry;
 
@@ -4100,7 +4105,8 @@ mod f_atom_reasoning_opener {
         let id = TokenizerRegistry::generate_id();
         let loaded = registry.load(&id, model, "test", || async { Ok(tokenizer) });
         loaded.await.unwrap();
-        let app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
+        let mut app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
+        Arc::get_mut(&mut app).unwrap().configured_reasoning_parser = parser.map(Into::into);
         crate::reasoning::register(app.reasoning_parser_factory.as_ref().unwrap());
         let body = serde_json::json!({
             "model": model, "messages": [{"role": "user", "content": "hi"}],
@@ -4118,18 +4124,26 @@ mod f_atom_reasoning_opener {
     #[tokio::test]
     async fn a_minimax_m3_reply_to_a_thinking_prompt_splits_at_mm_think() {
         let template = "]~b]ai\n<mm:think>\n";
-        let ctx = prepared_for_vllm("minimax-m3", template, false).await;
+        let ctx = prepared_for_vllm("minimax-m3", template, false, None).await;
         assert_eq!(ctx.prompt_opener.as_deref(), Some("<mm:think>"));
         let reply = "plan it</mm:think>The answer";
         let expected = ("plan it".to_string(), "The answer".to_string());
         assert_eq!(unary_in(reply, ctx).await, expected);
-        let ctx = prepared_for_vllm("minimax-m3", template, true).await;
+        let ctx = prepared_for_vllm("minimax-m3", template, true, None).await;
         let (reasoning, content) = streamed_in(reply, ctx).await;
         assert_eq!(
             (reasoning.trim(), content.trim()),
             ("plan it", "The answer")
         );
-        let other = prepared_for_vllm("m", "hi<think>", false).await;
+        let other = prepared_for_vllm("m", "hi<think>", false, None).await;
+        assert_eq!(other.prompt_opener, None);
+        // A served name that does not say minimax-m3 takes the opener from the configured parser.
+        let served = prepared_for_vllm("served", template, false, Some("minimax_m3")).await;
+        assert_eq!(served.prompt_opener.as_deref(), Some("<mm:think>"));
+        let served = prepared_for_vllm("served", template, false, None).await;
+        assert_eq!(served.prompt_opener, None);
+        // A configured parser of another family wins over the model name.
+        let other = prepared_for_vllm("minimax-m3", template, false, Some("minimax")).await;
         assert_eq!(other.prompt_opener, None);
     }
 
