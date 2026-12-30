@@ -4716,6 +4716,13 @@ class TestGenerationIsHeldToSpacingNotTheGrid:
         seq = stateful_seq(PROMPT)
         assert self.keepers(bm, seq, INTERVAL + BLOCK, aimed=False)
 
+    def test_generation_keeps_nothing_with_its_ladder_off(self, monkeypatch):
+        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_LADDER_DECODE", "0")
+        bm = make_block_manager(demand_config())
+        seq = stateful_seq(PROMPT)
+        assert not self.keepers(bm, seq, INTERVAL + BLOCK, aimed=False)
+        assert self.keepers(bm, seq, INTERVAL, aimed=True)  # a prompt's rung stays
+
     def test_an_unaimed_step_still_has_to_land_on_a_block(self):
         bm = make_block_manager(demand_config())
         seq = stateful_seq(PROMPT)

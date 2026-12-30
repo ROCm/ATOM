@@ -449,6 +449,7 @@ class BlockManager:
         self.state_checkpoint_ladder_max_rungs = (
             envs.ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS
         )
+        self.state_checkpoint_ladder_decode = envs.ATOM_STATE_CHECKPOINT_LADDER_DECODE
         if not self.state_checkpoint_demand:
             logger.info(
                 "[State Cache] demand rung disabled: the prompt-end anchor is "
@@ -4179,7 +4180,7 @@ class BlockManager:
                 and pos != seq.checkpoint_end_pos
             ):
                 return []
-        elif interval < 0:
+        elif interval < 0 or not self.state_checkpoint_ladder_decode:
             # Decode-side spacing has no grid to fall back on either. The two
             # aimed placements are both prompt positions, so nothing here is
             # reachable and generation keeps no checkpoints under -1.

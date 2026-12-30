@@ -881,6 +881,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS": lambda: max(
         0, int(os.getenv("ATOM_STATE_CHECKPOINT_LADDER_MAX_RUNGS", "0"))
     ),
+    # Whether generation keeps ladder images too, one an interval past the last
+    # image. Traffic whose next turn repeats another answer never uses one.
+    "ATOM_STATE_CHECKPOINT_LADDER_DECODE": lambda: _flag_env(
+        "ATOM_STATE_CHECKPOINT_LADDER_DECODE", "1"
+    ),
     # Mooncake Store state tier: seconds a state image counts as held after it was
     # last stored, loaded or found. An admission that needs one longer unseen waits
     # up to OFFLOAD_LOOKUP_DEFER_S for the workers' word on it, which under pipeline
