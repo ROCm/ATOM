@@ -217,7 +217,7 @@ def test_every_serving_frontend_applies_the_gc_policy():
     ]
     assert not missing, (
         f"these build an engine and serve, but never apply the GC policy: "
-        f"{missing}. Add tune_gc/maybe_attach_gc_debug_callback/freeze_gc_heap "
+        f"{missing}. Add setup_process_gc/freeze_gc_heap "
         f"once startup is done, as atom/entrypoints/openai/api_server.py does."
     )
 

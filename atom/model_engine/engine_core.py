@@ -20,7 +20,6 @@ from atom.kv_transfer.disaggregation import KVOutputAggregator
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
 from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
-from atom.metrics.gc_pause import install_gc_pause_metrics
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
@@ -53,6 +52,7 @@ from atom.utils import (
     envs,
     init_exit_handler,
     make_zmq_socket,
+    rank_labels,
     set_process_title,
     torch_reserved_cap,
 )
@@ -61,8 +61,7 @@ from atom.utils.distributed.utils import (
 )
 from atom.utils.gc_utils import (
     freeze_gc_heap,
-    maybe_attach_gc_debug_callback,
-    tune_gc,
+    setup_process_gc,
     unfreeze_gc_heap,
 )
 
@@ -421,9 +420,8 @@ class EngineCore:
             logger.warning(f"{self._process_name}: worker heap freeze skipped: {e}")
 
     @staticmethod
-    def _setup_engine_process(name: str):
-        """Identity, orphan reaping, GC policy and GC pause metrics, for every
-        `run_engine`.
+    def _setup_engine_process(name: str, config: Config):
+        """Identity, orphan reaping and GC policy, for every `run_engine`.
 
         The disaggregated overrides do not call the base one, and each omission
         is silent: an unreaped orphan pins VRAM, an untitled process is
@@ -434,9 +432,7 @@ class EngineCore:
         EngineCore._process_name = name
         set_process_title(name)
         enable_orphan_reaping()  # orphans pin VRAM + IPC handles; see its docs
-        tune_gc()
-        maybe_attach_gc_debug_callback(name)
-        install_gc_pause_metrics(name)
+        setup_process_gc(name, "engine_core", **rank_labels(config))
 
     def _init_utility_handler(self, runner_capabilities):
         self.utility_handler = EngineUtilityHandler(
@@ -557,7 +553,7 @@ class EngineCore:
 
     @staticmethod
     def run_engine(config: Config, input_address: str, output_address: str):
-        EngineCore._setup_engine_process(engine_process_name(config))
+        EngineCore._setup_engine_process(engine_process_name(config), config)
 
         engine: EngineCore = None
         try:
@@ -1945,7 +1941,7 @@ class PrefillEngineCore(EngineCore):
 
     @staticmethod
     def run_engine(config: Config, input_address: str, output_address: str):
-        EngineCore._setup_engine_process("PrefillEngineCore")
+        EngineCore._setup_engine_process("PrefillEngineCore", config)
         engine = None
         try:
             engine = PrefillEngineCore(config, input_address, output_address)
@@ -2214,7 +2210,7 @@ class DecodeEngineCore(EngineCore):
 
     @staticmethod
     def run_engine(config: Config, input_address: str, output_address: str):
-        EngineCore._setup_engine_process("DecodeEngineCore")
+        EngineCore._setup_engine_process("DecodeEngineCore", config)
         engine = None
         try:
             engine = DecodeEngineCore(config, input_address, output_address)

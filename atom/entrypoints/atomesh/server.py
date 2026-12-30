@@ -25,8 +25,7 @@ from atom.entrypoints.openai.tool_parser.registry import (
 )
 from atom.utils.gc_utils import (
     freeze_gc_heap,
-    maybe_attach_gc_debug_callback,
-    tune_gc,
+    setup_process_gc,
 )
 
 logger = logging.getLogger("atom")
@@ -345,8 +344,7 @@ def launch_atom_standalone(atomesh_runner: Any, raw_args: list[str]) -> None:
     # This frontend is the api_server's counterpart -- same tokenizer, same
     # per-request accumulators -- but it builds its engine itself and never
     # runs that FastAPI lifespan, so it has to apply the GC policy here.
-    tune_gc()
-    maybe_attach_gc_debug_callback("atomesh")
+    setup_process_gc("atomesh", "atomesh")
     freeze_gc_heap("atomesh")
 
     print("\033[32mATOM starting...\033[0m")

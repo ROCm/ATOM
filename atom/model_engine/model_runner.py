@@ -174,6 +174,7 @@ from atom.utils import (
     envs,
     get_hf_text_config,
     init_exit_handler,
+    rank_labels,
     resolve_obj_by_qualname,
     torch_reserved_cap,
     worker_process_name,
@@ -1364,14 +1365,7 @@ class ModelRunner:
         if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER:
             self.gpu_forward_metrics = GPUForwardMetrics(
                 lambda: torch.cuda.Event(enable_timing=True),
-                dp_rank=config.parallel_config.data_parallel_rank,
-                pp_rank=config.parallel_config.pipeline_parallel_rank,
-                tp_rank=self.rank,
-                engine_role=(
-                    ("decode" if config.disagg_is_decode else "prefill")
-                    if config.enable_rapidserve
-                    else "default"
-                ),
+                **rank_labels(config, self.rank),
             )
 
     def _init_dp_argmax_head(self):

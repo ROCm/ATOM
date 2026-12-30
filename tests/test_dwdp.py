@@ -582,7 +582,7 @@ def test_a_dwdp_engine_runs_without_the_dp_loop(monkeypatch, dwdp, engine):
     built = []
 
     class _Fake:
-        _setup_engine_process = staticmethod(lambda name: None)
+        _setup_engine_process = staticmethod(lambda name, config: None)
 
         def __init__(self, kind):
             self.kind = kind

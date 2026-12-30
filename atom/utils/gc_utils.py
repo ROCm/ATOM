@@ -18,8 +18,10 @@ import gc
 import logging
 import time
 import types
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+
+from atom.metrics.gc_pause import gc_pause_recorder
 
 logger = logging.getLogger("atom")
 
@@ -188,43 +190,67 @@ def gc_paused() -> Iterator[None]:
             gc.enable()
 
 
-def maybe_attach_gc_debug_callback(context: str) -> None:
-    """Under ``ATOM_GC_DEBUG``, log every collection.
+class _GCCallback:
+    """A process's one ``gc.callbacks`` entry: it times each collection, hands
+    the pause to ``record`` and, where ``is_logging``, logs it.
 
-    Deliberately expensive: it counts the tracked set on each pass, which cost
-    ~90s of extra startup on a V4-Flash tp1. The API server's ``/metrics`` has
-    the pause times of its engine cores and their workers without it
-    (``atom:gc_pause_seconds``). For the API server itself, every process of an
-    ATOMesh standalone server, TP workers on other nodes and offline inference,
-    this log is the only way to see them. A torch trace is none: a stall in the
-    EngineCore idles the workers, and an idle worker emits no trace event at all.
+    The log is deliberately expensive: it counts the tracked set on each pass,
+    which cost ~90s of extra startup on a V4-Flash tp1. The count and the log
+    line stay outside the pause."""
+
+    def __init__(
+        self,
+        context: str,
+        record: Callable[[int, float], None] | None,
+        is_logging: bool,
+    ):
+        self._context = context
+        self._record = record
+        self._is_logging = is_logging
+        self._num_tracked = 0
+        self._started = None
+
+    def __call__(self, phase: str, info: dict) -> None:
+        if phase == "start":
+            if self._is_logging:
+                self._num_tracked = len(gc.get_objects(info["generation"]))
+            self._started = time.perf_counter()
+            return
+        if self._started is None:
+            return  # installed inside this collection
+        seconds = time.perf_counter() - self._started
+        self._started = None
+        if self._record is not None:
+            self._record(info["generation"], seconds)
+        if self._is_logging:
+            logger.info(
+                "[gc] %s: gen-%d took %.2f ms, reclaimed %s of %d tracked",
+                self._context,
+                info["generation"],
+                seconds * 1e3,
+                info["collected"],
+                self._num_tracked,
+            )
+
+
+def setup_process_gc(context: str, process: str, **ranks) -> None:
+    """A serving process's GC policy, called once before it serves: the
+    thresholds (`tune_gc`), and one callback that times its collections for
+    `atom:gc_pause_seconds`, where a metrics directory exists, and logs them
+    under ``ATOM_GC_DEBUG``. A torch trace shows neither: a stall in the
+    EngineCore idles the workers, and an idle worker emits no trace event.
+
+    ``context`` names the process in the log. ``process``, its kind, and
+    ``ranks`` (`atom.utils.rank_labels`) label its series, one per process.
     """
     from atom.utils import envs
 
-    if not envs.ATOM_GC_DEBUG:
-        return
-
-    started: dict[str, float | int] = {"at": 0.0, "tracked": 0}
-
-    def _log(phase: str, info: dict) -> None:
-        gen = info.get("generation")
-        if gen is None:
-            return
-        if phase == "start":
-            started["at"] = time.perf_counter()
-            started["tracked"] = len(gc.get_objects(gen))
-            return
-        logger.info(
-            "[gc] %s: gen-%d took %.2f ms, reclaimed %s of %d tracked",
-            context,
-            gen,
-            (time.perf_counter() - started["at"]) * 1e3,
-            info.get("collected", "?"),
-            started["tracked"],
-        )
-
-    gc.callbacks.append(_log)
-    logger.info("[gc] %s: debug callback attached", context)
+    tune_gc()
+    record = gc_pause_recorder(process, **ranks)
+    if record is not None or envs.ATOM_GC_DEBUG:
+        gc.callbacks.append(_GCCallback(context, record, envs.ATOM_GC_DEBUG))
+    if envs.ATOM_GC_DEBUG:
+        logger.info("[gc] %s: debug callback attached", context)
 
 
 def _most_common(counts: dict[str, int], n: int) -> list[str]:

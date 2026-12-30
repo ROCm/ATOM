@@ -32,7 +32,6 @@ from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import fly_ar_pull_default, local_device_index, quick_reduce_int4
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
-from atom.metrics.gc_pause import install_gc_pause_metrics
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
     BlockTableDeltaDecoder,
@@ -54,19 +53,19 @@ from atom.process_env import (
     setup_model_runner_process,
 )
 from atom.utils import (
-    engine_process_name,
     envs,
     get_engine_inbound_addr,
     get_mp_context,
     get_open_zmq_ipc_path,
     init_exit_handler,
     make_zmq_socket,
+    rank_labels,
     resolve_obj_by_qualname,
     set_process_title,
     shutdown_all_processes,
     worker_process_name,
 )
-from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
+from atom.utils.gc_utils import setup_process_gc
 from atom.utils.numa_utils import cap_worker_threads, numa_bind_to_node
 from atom.utils.zmq_push import PushSender
 
@@ -167,7 +166,8 @@ class AsyncIOProc:
         # Named once, before anything logs: `ps`, the GC lines here and the
         # freeze line the runner emits over RPC all have to be the same string,
         # or a dp deployment's workers are indistinguishable from each other.
-        name = worker_process_name(args[0] if args else None, rank)
+        config = args[0]
+        name = worker_process_name(config, rank)
         set_process_title(name)
 
         # Second-order next to the EngineCore's call but not zero: without it
@@ -175,17 +175,14 @@ class AsyncIOProc:
         # churns enough objects to trigger gen-2 here. Runs before the model
         # is built so the thresholds cover the startup heap. Freezing that heap
         # happens later, via the EngineCore's `freeze_gc_heap` RPC.
-        tune_gc()
-        maybe_attach_gc_debug_callback(name)
-        install_gc_pause_metrics(f"{engine_process_name(args[0])}/{name}")
+        setup_process_gc(name, "model_runner", **rank_labels(config, rank))
 
         # NUMA-local CPU/memory pinning (see atom.utils.numa_utils): the node
         # of the GPU ModelRunner picks (`local_device_index`), gated by
         # ATOM_NUMA_BIND. Before any large allocation, so first-touch lands
         # memory locally. A failure warns and leaves the worker unbound
         # (numa_bind_to_node's own handling).
-        numa_bind_to_node(local_device_index(args[0], rank), label)
-        config = args[0]
+        numa_bind_to_node(local_device_index(config, rank), label)
         # Before the worker's first ATen call (cap_worker_threads' docstring).
         cap_worker_threads(config)
         self.label = f"AsyncIOProc({label})"

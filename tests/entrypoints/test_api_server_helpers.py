@@ -1035,10 +1035,12 @@ class TestLifespanOwnsTheBackgroundTasks:
     does -- the tasks above are only reachable through here."""
 
     @staticmethod
-    def _run(monkeypatch, interval="3600"):
-        started = []
-        for name in ("tune_gc", "maybe_attach_gc_debug_callback", "freeze_gc_heap"):
-            monkeypatch.setattr(api_server, name, lambda *a, **k: 0)
+    def _run(monkeypatch, interval="3600", gc_setups=None):
+        started, gc_setups = [], [] if gc_setups is None else gc_setups
+        monkeypatch.setattr(
+            api_server, "setup_process_gc", lambda *a: gc_setups.append(a)
+        )
+        monkeypatch.setattr(api_server, "freeze_gc_heap", lambda *a, **k: 0)
         monkeypatch.setattr(api_server, "arm_reclaim_watch", lambda: None)
         monkeypatch.setattr(api_server, "engine", None)
         # Long enough that neither step runs: this is about the tasks existing
@@ -1054,6 +1056,18 @@ class TestLifespanOwnsTheBackgroundTasks:
 
         _run_bounded(drive())
         return started
+
+    @pytest.mark.parametrize(
+        "stats, process",
+        [(None, "api_server"), ((None, 1), "api_server_worker1")],
+    )
+    def test_each_front_end_process_has_gc_series_of_its_own(
+        self, monkeypatch, stats, process
+    ):
+        monkeypatch.setattr(api_server, "_frontend_stats", stats)
+        gc_setups = []
+        self._run(monkeypatch, gc_setups=gc_setups)
+        assert gc_setups == [("api_server", process)]
 
     def test_both_jobs_get_a_task_of_their_own(self, monkeypatch):
         """Two cadences and two failure meanings, so two tasks. Riding one loop
@@ -1191,8 +1205,7 @@ def test_tracing_initializes_off_event_loop_before_lifespan_yields(monkeypatch):
         events.append("initialize")
 
     for name in (
-        "tune_gc",
-        "maybe_attach_gc_debug_callback",
+        "setup_process_gc",
         "freeze_gc_heap",
         "arm_reclaim_watch",
     ):
@@ -1216,8 +1229,7 @@ def test_shutdown_stops_grpc_before_closing_the_engine(monkeypatch):
     """A gRPC call still running when the engine closes waits forever."""
     events = []
     for name in (
-        "tune_gc",
-        "maybe_attach_gc_debug_callback",
+        "setup_process_gc",
         "freeze_gc_heap",
         "arm_reclaim_watch",
         "initialize_tracing",
