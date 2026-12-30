@@ -9,9 +9,10 @@ import torch
 from atom.model_ops.qwen4_exp.ops import qsa
 
 
-def _make_inputs(num_tokens, *, fp8=False, decode=True, topk=2051):
+def _make_inputs(num_tokens, *, fp8=False, decode=True):
     torch.manual_seed(num_tokens)
     num_heads, kv_heads, head_dim = 16, 2, 256
+    topk = 2051
     page_size = 64
     num_reqs = (num_tokens + 3) // 4
     num_pages = num_reqs * ((topk + page_size - 1) // page_size)

@@ -15,22 +15,15 @@ def qsa():
 
 
 @pytest.mark.parametrize(
-    "num_tokens, kv_heads, topk, num_cu, mi308x_decode, expected",
+    "num_tokens, kv_heads, topk, num_cu, use_mi308x_tuned_decode, expected",
     [
-        (16, 2, 2051, 80, True, 8),
-        (32, 2, 2051, 80, True, 4),
         (33, 2, 2051, 80, True, 8),
-        (64, 1, 2051, 80, True, 4),
         (65, 1, 2051, 80, True, 8),
         (128, 1, 2051, 80, True, 8),
         (128, 2, 2051, 80, True, 8),
         (256, 2, 2051, 80, True, 8),
         (257, 2, 2051, 80, True, 4),
         (512, 2, 2051, 80, True, 4),
-        (4, 2, 2051, 80, True, 32),
-        (128, 2, 511, 80, True, 1),
-        (128, 2, 512, 80, True, 1),
-        (128, 2, 1023, 80, True, 1),
         (128, 2, 1024, 80, True, 8),
         (16384, 2, 2051, 80, False, 1),
         (128, 2, 2051, 80, False, 1),
@@ -38,7 +31,7 @@ def qsa():
     ],
 )
 def test_kv_splits_heuristic_mi308x_and_others(
-    qsa, num_tokens, kv_heads, topk, num_cu, mi308x_decode, expected
+    qsa, num_tokens, kv_heads, topk, num_cu, use_mi308x_tuned_decode, expected
 ):
     assert (
         qsa._kv_splits_heuristic(
@@ -46,7 +39,7 @@ def test_kv_splits_heuristic_mi308x_and_others(
             kv_heads,
             topk,
             num_cu=num_cu,
-            mi308x_decode=mi308x_decode,
+            use_mi308x_tuned_decode=use_mi308x_tuned_decode,
         )
         == expected
     )
@@ -60,6 +53,7 @@ def test_kv_splits_heuristic_mi308x_and_others(
         (512, 2051, 128, False, True, 80, "", 4, 1),
         (32, 2051, 8, False, True, 80, ".cg", 4, 0),
         (128, 1023, 32, False, True, 80, ".cg", 1, 0),
+        (128, 1024, 32, False, True, 80, "", 8, 1),
         (128, 2051, None, False, True, 80, ".cg", 1, 0),
         (128, 2051, 32, True, True, 80, ".cg", 1, 0),
         (128, 2051, 32, False, False, 304, ".cg", 4, 1),
@@ -70,6 +64,7 @@ def test_kv_splits_heuristic_mi308x_and_others(
         "mi308x-bf16-decode-4split",
         "mi308x-bf16-decode-low-grid",
         "mi308x-bf16-decode-narrow-topk",
+        "mi308x-bf16-decode-topk-1024",
         "mi308x-bf16-prefill",
         "mi308x-fp8-decode",
         "mi300x-304cu",

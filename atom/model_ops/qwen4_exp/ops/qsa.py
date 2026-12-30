@@ -360,12 +360,12 @@ def _kv_splits_heuristic(
     target_wg_per_cu: float = 4.0,
     max_kv_splits: int = 64,
     *,
-    mi308x_decode: bool = False,
+    use_mi308x_tuned_decode: bool = False,
 ) -> int:
     if topk < 512:
         return 1
     base_ctas = max(1, T * kv_heads)
-    if topk >= 1024 and base_ctas > 64 and mi308x_decode:
+    if use_mi308x_tuned_decode:
         # MI308X (80 CU) BF16 decode/verify: measured 8/4 split-K buckets.
         return 8 if base_ctas <= 512 else 4
     if num_cu is None:
@@ -2737,7 +2737,7 @@ def qsa_sparse_paged_gqa(
     group_size = q.shape[1] // k_cache.shape[2]
     block_d = max(16, triton.next_power_of_2(q.shape[2]))
     is_decode = num_decode_requests is not None
-    mi308x_decode = (
+    use_mi308x_tuned_decode = (
         is_decode
         and not kv_fp8
         and logical_indices.shape[1] >= 1024
@@ -2752,7 +2752,7 @@ def qsa_sparse_paged_gqa(
             split_rows,
             k_cache.shape[2],
             logical_indices.shape[1],
-            mi308x_decode=mi308x_decode,
+            use_mi308x_tuned_decode=use_mi308x_tuned_decode,
         )
     if kv_splits < 1 or kv_splits & (kv_splits - 1):
         raise ValueError("kv_splits must be a positive power of two")
@@ -2769,7 +2769,7 @@ def qsa_sparse_paged_gqa(
         return out.zero_()
     target, partial_max, partial_sum, widths = split_k_buffers(out, kv_splits)
     grid_y = k_cache.shape[2] * num_head_groups
-    kv_cache_modifier = "" if mi308x_decode else ".cg"
+    kv_cache_modifier = "" if use_mi308x_tuned_decode else ".cg"
     _sparse_paged_gqa[(q.shape[0], grid_y, kv_splits)](
         q,
         k_cache,
