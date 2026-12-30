@@ -50,6 +50,8 @@ _CONFIG_FIELDS = (
     # Whether its servers move the drafter's experts too: a drafter they
     # moved is held moved, which a launch not placing it would misread.
     "eplb_config.include_draft_layers",
+    # Turns `ATOM_M3_SP_PREFILL` off, and its unsharded output projections.
+    "enable_return_routed_experts",
 )
 # The environment variables that do, under the same rule.
 _ENV_VARS = (

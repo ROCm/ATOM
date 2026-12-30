@@ -8,13 +8,16 @@ Each constructor is the real one, stopped right after the line under test. What
 the hooks do once reached is `test_routed_experts_{runner,scheduler}.py` and
 `test_plugin_routed_experts.py`."""
 
+import sys
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_under_stubs, atom_without_aiter
 from conftest import MockConfig
+from test_mixed_kv_reserve import _budgeted_runner
 from test_plugin_extensions import _stub_package, _stub_sglang_modules
 
 from atom.model_engine.routed_experts import request_routes
@@ -129,6 +132,162 @@ def test_the_runner_shares_its_hook_with_the_token_copy(monkeypatch, load, enabl
     assert [type(hook).__name__ for hook in output_hooks] == (
         ["RoutedExpertsRunnerHook"] if enabled else []
     )
+
+
+def test_the_kv_budget_pays_for_the_hooks_buffer(monkeypatch, load):
+    """Its rows per block join the PAGE pool's entry; its fixed bytes come off
+    the budget before the blocks are counted."""
+    mr = load("atom.model_engine.model_runner")
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        mr,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    without = runner.get_num_blocks()["num_kvcache_blocks"]
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        mr,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    hook = SimpleNamespace(
+        fixed_bytes=lambda: 10 << 30, sub_pool_specs=lambda: ["routes"]
+    )
+    runner.step_hooks = (hook,)
+    assert runner.get_num_blocks()["num_kvcache_blocks"] == without - 10
+
+    del runner._sub_pool_specs  # the harness's stand-in
+    runner.attn_metadata_builder = SimpleNamespace(sub_pool_specs=lambda: ["kv"])
+    assert runner._sub_pool_specs() == ["kv", "routes"]
+
+
+def test_the_hooks_buffer_is_allocated_with_the_kv_cache(monkeypatch, load):
+    """Bound inside the measured allocation, whose expected size leaves out what
+    the hook was charged for and did not allocate."""
+    mr = load("atom.model_engine.model_runner")
+    allocated = [0]
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_stats",
+        lambda: {"allocated_bytes.all.current": allocated[0]},
+    )
+    monkeypatch.setattr(mr, "kv_cache_bindings", lambda _: ())
+    monkeypatch.setattr(mr, "set_kv_cache_data", lambda *_, **__: None)
+    warning = mock.Mock()
+    monkeypatch.setattr(mr.logger, "warning", warning)
+    bound = []
+
+    def bind(num_blocks):
+        bound.append(num_blocks)
+        allocated[0] += 600
+
+    runner = mock.MagicMock()
+    runner._back_paged_pools.return_value = torch.empty(0)
+    runner.attn_metadata_builder.get_kv_transfer_tensors.return_value = None
+    runner.attn_metadata_builder.owned_pool_layout.return_value = None
+    runner._kv_pool_memory.return_value.shares_blocks = False
+    runner.pool_plan.total_reserved_bytes = 1000
+    runner.step_hooks = (
+        SimpleNamespace(bind_kv_cache=bind, unallocated_bytes=lambda num_blocks: 400),
+    )
+
+    mr.ModelRunner.allocate_kv_cache(runner, 7, barrier=False)
+
+    assert bound == [7]
+    warning.assert_not_called()
+
+
+def test_a_forward_gives_its_hook_the_batch_before_the_head(monkeypatch, load):
+    mr = load("atom.model_engine.model_runner")
+    context = SimpleNamespace(spec_decode_metadata=None)
+    monkeypatch.setattr(mr, "get_forward_context", lambda: context)
+    monkeypatch.setattr(mr, "prepare_token_constraints", lambda *_: None)
+    monkeypatch.setattr(
+        mr, "get_pp_group", lambda: SimpleNamespace(world_size=1, is_last_rank=True)
+    )
+    runner = mock.MagicMock()
+    runner.profiler = runner.drafter = None
+    runner.prepare_model.return_value = (torch.zeros(1), None, None, None, True, False)
+    runner._dp_draft_lockstep_active.return_value = False
+    runner.run_lm_head.side_effect = AssertionError("the head ran first")
+    hook = mock.Mock()
+    hook.after_forward.side_effect = _Stop
+    runner.step_hooks = (hook,)
+    batch = mock.MagicMock()
+
+    with pytest.raises(_Stop):
+        mr.ModelRunner.forward(runner, batch)
+
+    runner.run_model.assert_called_once()
+    hook.after_forward.assert_called_once_with(batch)
+
+
+def test_every_output_with_token_ids_passes_the_hook(monkeypatch, load):
+    """The step's own, and the previous step's handed back on its own."""
+    mr = load("atom.model_engine.model_runner")
+    seen = []
+    runner = object.__new__(mr.ModelRunner)
+    runner.step_hooks = (SimpleNamespace(attach_output=seen.append),)
+    runner._served = runner._settle_outputs = runner.structured_output = None
+    runner.sampler = lambda logits, *_, **__: logits.argmax(-1)
+    runner.forward_done_event = SimpleNamespace(record=lambda *_: None)
+    runner.tokenID_processor = SimpleNamespace(
+        is_deferred_out=False,
+        prev_batch=None,
+        zero_spec_counts=torch.zeros(2, dtype=torch.int32),
+        prepare_sampled_ids=lambda *_, **__: ({5: (3,)}, None),
+        take_prev_output=lambda: ({4: (2,)}, None, None, None, None),
+    )
+    context = SimpleNamespace(spec_decode_metadata=None)
+    monkeypatch.setattr(mr, "get_forward_context", lambda: context)
+    monkeypatch.setattr(mr, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(mr, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
+    batch = SimpleNamespace(
+        total_seqs_num=1,
+        req_ids=[5],
+        any_logprobs=False,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=0,
+    )
+
+    stepped = runner.postprocess(
+        batch,
+        mr._step_sampling(batch, torch.zeros(1), None, None, True, False),
+        mr.LmHeadOutput(None, torch.eye(4)[3:]),
+        None,
+    )
+    flushed = runner._take_prev_output()
+
+    assert [output.req_ids for output in seen] == [[5], [4]]
+    assert seen[0] is stepped and seen[1] is flushed
+
+
+@ENABLED
+@pytest.mark.parametrize("server", ["openai", "atomesh"])
+def test_a_server_refuses_to_start_with_routes(monkeypatch, capsys, server, enabled):
+    flags = ["--model", "m"] + ["--enable-return-routed-experts"] * enabled
+    if server == "openai":
+        api_server = pytest.importorskip("atom.entrypoints.openai.api_server")
+        # The first call after the arguments are checked.
+        monkeypatch.setattr(api_server, "_setup_frontend", _stop)
+        monkeypatch.setattr(sys, "argv", ["atom", *flags])
+        start = api_server.main
+    else:
+        from atom.entrypoints.atomesh.server import parse_standalone_args
+
+        def start():
+            parse_standalone_args(flags)
+            _stop()
+
+    with pytest.raises(SystemExit if enabled else _Stop):
+        start()
+
+    assert ("offline-only" in capsys.readouterr().err) is enabled
 
 
 @pytest.mark.parametrize("routed", [False, True])

@@ -247,14 +247,23 @@ def attach_sp(model: nn.Module, quant_config) -> None:
     ``model`` can run SP, give each attention an unsharded copy of its o_proj
     (``o_proj_full``, +3.1 GB per rank at TP4) whose parameters load with the
     sharded ones (and are recorded loaded through ``weight_loader_fanout``).
-    Anywhere else no copy is made and SP stays off."""
+    Anywhere else no copy is made and SP stays off, as it does with
+    ``enable_return_routed_experts``: a rank's MoE sees its own rows only in an
+    SP step, and the capture needs every token's routes on each rank."""
+    from atom.config import get_current_atom_config
     from atom.model_ops.linear import ReplicatedLinear
 
     layers = model.layers[model.start_layer : model.end_layer]
-    model.sp_state = SpState(
-        supported=_wanted() and all(_layer_supports_sp(x) for x in layers)
-    )
-    if envs.ATOM_M3_SP_PREFILL and not model.sp_state.supported:
+    supported = _wanted() and all(_layer_supports_sp(x) for x in layers)
+    routed = supported and get_current_atom_config().enable_return_routed_experts
+    model.sp_state = SpState(supported=supported and not routed)
+    if routed:
+        logger.warning(
+            "ATOM_M3_SP_PREFILL is ignored with enable_return_routed_experts: a "
+            "sequence-parallel prefill routes only part of the tokens on each "
+            "rank. Long prompts take the regular prefill."
+        )
+    elif envs.ATOM_M3_SP_PREFILL and not model.sp_state.supported:
         logger.info(
             "MiniMax-M3 sequence-parallel prefill off: it needs ATOM's own engine "
             "(not a vLLM / SGLang plugin), pure TP (TP > 1, no PP / DP / PCP), a "

@@ -205,7 +205,9 @@ class M3(torch.nn.Module):
 
 
 @pytest.fixture
-def sp_everywhere(sp, monkeypatch):
+def sp_everywhere(load, sp, monkeypatch):
+    cfg = NS(enable_return_routed_experts=False)
+    monkeypatch.setattr(load("atom.config"), "get_current_atom_config", lambda: cfg)
     linear = types.ModuleType("atom.model_ops.linear")
     linear.ReplicatedLinear = FakeReplicatedLinear
     monkeypatch.setitem(sys.modules, "atom.model_ops.linear", linear)
@@ -260,6 +262,28 @@ def test_unsharded_o_proj_loads_with_o_proj_and_is_recorded_loaded(load, sp_ever
 def test_unsharded_o_proj_refuses_what_it_cannot_load(sp_everywhere, attention_kw):
     with pytest.raises(ValueError, match="o_proj"):
         sp_everywhere.attach_sp(M3(1, **attention_kw), None)
+
+
+@pytest.mark.parametrize("wanted, routed", [(True, True), (True, False), (False, True)])
+def test_routed_experts_turn_sp_off_with_a_warning(
+    load, sp_everywhere, monkeypatch, caplog, wanted, routed
+):
+    """An SP rank's MoE routes its own rows only, so R3 takes the regular
+    prefill; it says so only where SP would have run."""
+    cfg = NS(enable_return_routed_experts=routed)
+    monkeypatch.setattr(load("atom.config"), "get_current_atom_config", lambda: cfg)
+    monkeypatch.setattr(sp_everywhere, "_wanted", lambda: wanted)
+    monkeypatch.setattr(sp_everywhere.logger, "propagate", True)
+    model = M3(1)
+    with caplog.at_level("WARNING", logger="atom"):
+        sp_everywhere.attach_sp(model, "qc")
+    runs = wanted and not routed
+    assert model.sp_state.supported is runs
+    assert hasattr(model.layers[0].self_attn, "o_proj_full") is runs
+    warned = [r for r in caplog.records if "ATOM_M3_SP_PREFILL" in r.message]
+    assert len(warned) == (wanted and routed)
+    if not runs:
+        assert sp_everywhere.plan_model(model, 8192) is None
 
 
 # The FlyDSL MXFP4 MoE chain
