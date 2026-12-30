@@ -202,8 +202,10 @@ class StateOffloadIndex:
         return self._eviction.use(h)
 
     def is_demoted(self, h: int) -> bool:
-        """Whether `h` is queued to be trimmed ahead of the LRU (`demote`)."""
-        return self._eviction.is_demoted(h)
+        """Whether the retention policy demoted `h` and it was not used since.
+        Decided there; the index trims it ahead of the LRU once the demote
+        goes out (`take_reorders`)."""
+        return self.retention is not None and self.retention.is_demoted(h)
 
     def queue_retirement(self, h: int) -> bool:
         """Queue indexed image `h` to be retired when a later store lands

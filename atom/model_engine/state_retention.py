@@ -68,10 +68,6 @@ class DemotedFirstLRU:
         self._demoted[key] = None
         return True
 
-    def is_demoted(self, key) -> bool:
-        """Whether `key` is demoted and not used or added since."""
-        return key in self._demoted
-
     def discard(self, key) -> bool:
         """Drop `key`; False if absent."""
         if key not in self._lru:
@@ -148,6 +144,11 @@ class StateRetention:
     def demote(self, index, h: int) -> bool:
         """Have the tier evict `h` before the images not demoted, where this
         policy orders its evictions (`orders_evictions`); False here."""
+        return False
+
+    def is_demoted(self, h: int) -> bool:
+        """Whether this policy demoted `h` and it was not used since, sent
+        to the workers or not; False here."""
         return False
 
     # -- for the policies --------------------------------------------------

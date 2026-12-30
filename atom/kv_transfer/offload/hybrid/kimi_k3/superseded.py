@@ -219,8 +219,11 @@ class DemoteSuperseded(StateRetention):
         demoted, shared, or being loaded."""
         if not self._demotable(index, h) or index.is_loading(h):
             return False
-        self._queue_demote(index, h)
+        self._queue_demote(h)
         return True
+
+    def is_demoted(self, h: int) -> bool:
+        return h in self._demoted
 
     def _demotable(self, index, h: int) -> bool:
         """The O(1) refusals: `h` is not indexed, already demoted, or shared.
