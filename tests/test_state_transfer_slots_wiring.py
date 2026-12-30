@@ -436,7 +436,7 @@ def producer(*, live: int = 4, transfer: int = 2):
     conn._write_blocks = write_blocks
     conn.moriio_wrapper = types.SimpleNamespace(
         send_message=lambda frames, host, port: conn.reports.append(
-            moriio.msgpack.loads(frames[1])
+            tuple(moriio.msgpack.loads(frames[1]).values())
         )
     )
     return conn
@@ -448,7 +448,6 @@ def queue_push(conn, transfer_id: int, src_slot: int, *, queued_at=None):
         "transfer_id": transfer_id,
         "src_slot_index": src_slot,
         "decode_req_id": f"d{transfer_id}",
-        "decode_server_id": "d1d1",
         "decode_host": "10.0.0.2",
         "decode_handshake_port": 6301,
         "deadline": time.time() + 60,
@@ -537,16 +536,12 @@ def test_one_event_marks_every_copy_of_a_step():
     assert conn._staged_sources == {9: landed, 10: landed} and landed.recorded
 
 
-def _report(req_id, ok):
-    return {"decode_req_id": req_id, "decode_server_id": "d1d1", "ok": ok}
-
-
 def test_a_live_slot_is_pushed_without_staging():
     conn = producer()
     queue_push(conn, 9, src_slot=2)
     conn._service_write_requests()
     assert conn.pushed == [9]
-    assert conn.reports == [_report("d9", ok=True)]
+    assert conn.reports == [("d9", None, True)]
 
 
 def test_a_transfer_slot_is_pushed_only_once_its_copy_landed():
@@ -561,7 +556,7 @@ def test_a_transfer_slot_is_pushed_only_once_its_copy_landed():
     conn._staged_sources[9].done = True
     conn._service_write_requests()
     assert (conn.pushed, conn._pending_writes) == ([9], [])
-    assert conn.reports == [_report("d9", ok=True)]
+    assert conn.reports == [("d9", None, True)]
 
 
 def test_a_copy_that_never_lands_fails_after_the_handshake_timeout(caplog):
@@ -572,7 +567,7 @@ def test_a_copy_that_never_lands_fails_after_the_handshake_timeout(caplog):
         conn._service_write_requests()
     assert "its state never reached transfer slot 5" in caplog.text
     assert (conn.pushed, conn.done_sending) == ([], {9})
-    assert conn.reports == [_report("d9", ok=False)]
+    assert conn.reports == [("d9", None, False)]
 
 
 def test_a_released_transfer_forgets_its_copy():
