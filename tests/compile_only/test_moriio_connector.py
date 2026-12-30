@@ -479,6 +479,7 @@ class WritePathTest(unittest.TestCase):
         request = {
             "transfer_id": 9,
             "decode_req_id": "d1",
+            "decode_server_id": "d1d1",
             "decode_host": "10.0.0.2",
             "decode_handshake_port": 7400,
             "decode_dp_rank": 0,
@@ -607,7 +608,8 @@ class WritePathTest(unittest.TestCase):
         ((frames, host, port),) = conn.sent
         self.assertEqual(frames[0], self.constants.WRITE_DONE)
         self.assertEqual(
-            self.msgpack.loads(frames[1]), {"decode_req_id": "d1", "ok": True}
+            self.msgpack.loads(frames[1]),
+            {"decode_req_id": "d1", "decode_server_id": "d1d1", "ok": True},
         )
         # Back to rank 1 of the consumer, the rank that asked.
         self.assertEqual((host, port), ("10.0.0.2", 7401))
@@ -630,16 +632,15 @@ class WritePathTest(unittest.TestCase):
 
     def test_a_malformed_push_request_is_dropped_not_raised(self):
         conn = self.make(producer=True)
-        # Queued, it would take down the producer rank's worker loop.
-        with self.assertLogs("atom", "ERROR") as logs:
-            for bad in (
-                {},
-                {"transfer_id": "not-an-id"},
-                ["not", "a", "dict"],
-                self.push_request(decode_host=None),
-            ):
+        for bad in (
+            {},
+            {"transfer_id": "not-an-id"},
+            ["not", "a", "dict"],
+            self.push_request(decode_host=None),
+        ):
+            # Queued, it would take down the producer rank's worker loop.
+            with self.assertLogs("atom", "ERROR"):
                 conn._queue_write_request(bad)
-        self.assertEqual(len(logs.output), 4)
         self.assertTrue(conn._write_requests.empty())
         self.assertEqual(conn.sent, [])
         self.assertEqual(conn.done_sending, set())
@@ -919,8 +920,8 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(
             reports,
             [
-                {"decode_req_id": "d1", "ok": True},
-                {"decode_req_id": "d3", "ok": False},
+                {"decode_req_id": "d1", "decode_server_id": "d1d1", "ok": True},
+                {"decode_req_id": "d3", "decode_server_id": "d1d1", "ok": False},
             ],
         )
 

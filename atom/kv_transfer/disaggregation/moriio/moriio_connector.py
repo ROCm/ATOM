@@ -732,12 +732,12 @@ class MoRIIOConnector(KVConnectorBase):
             peer = self._engine_name_with_dp(
                 remote_engine_id, int(meta.remote_dp_rank or 0)
             )
+            _, server_id = read_transfer_id(meta.transfer_id)
             with self._handshake_lock:
                 known = peer in self._remote_agents
-            if known and not self._answered_by(peer, meta):
+            if known and not self._is_server(peer, server_id):
                 # The answer or our handshake is from before a restart: ask, unless
                 # a later handshake has shown that it is the answer.
-                _, server_id = read_transfer_id(meta.transfer_id)
                 if server_id not in self._replaced_servers:
                     self._forget_peer(peer)
                     known = False
@@ -852,14 +852,15 @@ class MoRIIOConnector(KVConnectorBase):
             self._fail_before_transfer(req_id, meta)
             return
         peer = self._engine_name_with_dp(meta.remote_engine_id, meta.remote_dp_rank)
+        _, server_id = read_transfer_id(meta.transfer_id)
         # A handshake that ends meanwhile, on its own thread, publishes under this
         # lock too: the server asked about here is the one read from.
         with self._handshake_lock:
-            if self._answered_by(peer, meta):
+            if self._is_server(peer, server_id):
                 self._post_read(req_id, meta)
                 return
         logger.error(
-            "req %s: its prefill %s restarted since it answered; failing it",
+            "req %s: the server now at %s is not the one that answered it; failing it",
             req_id,
             meta.remote_engine_id,
         )
@@ -889,18 +890,11 @@ class MoRIIOConnector(KVConnectorBase):
             if not posted:
                 self._fail_before_transfer(req_id, meta)
 
-    def _answered_by(self, peer: EngineId, meta: ReqMeta) -> bool:
-        """Whether the prefill ``peer`` was at our last handshake with it is the
-        one that answered this request. A prefill cannot refuse a read. One over a
-        handshake of before its restart fails by itself: its connection ended with
-        that prefill."""
-        _, server_id = read_transfer_id(meta.transfer_id)
-        return self._is_server(peer, server_id)
-
     def _is_server(self, peer: EngineId, server_id: str) -> bool:
         """Whether ``peer`` was ``server_id`` at our last handshake with it. Not when
         that was dropped (`_forget_peer`) just as it ended, before its agent was
-        noted."""
+        noted. A prefill cannot refuse a read; one over a handshake of before its
+        restart fails by itself, as its connection ended with that prefill."""
         known = self.remote_moriio_metadata.get(peer)
         return known is not None and known.server_id == server_id
 
@@ -1061,7 +1055,7 @@ class MoRIIOConnector(KVConnectorBase):
         request = {
             "transfer_id": self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
             "decode_req_id": req_id,
-            # As in our handshake. The producer does not compare the two yet.
+            # For its report; the producer does not compare it with our handshake.
             "decode_server_id": self._server_id,
             "decode_host": self.local_ip,
             "decode_handshake_port": self.base_handshake_port,
@@ -1777,8 +1771,8 @@ class MoRIIOConnector(KVConnectorBase):
         transfer_id, server_id = read_transfer_id(request["transfer_id"])
         if server_id != self._server_id:
             logger.error(
-                "transfer %s was not answered by this prefill (%s) but by one before "
-                "it; its KV is gone, failing the push",
+                "transfer %s was answered by another prefill than this one (%s); "
+                "failing the push",
                 request["transfer_id"],
                 self._server_id,
             )
@@ -1900,6 +1894,7 @@ class MoRIIOConnector(KVConnectorBase):
     ) -> dict[str, Any]:
         report: dict[str, Any] = {
             "decode_req_id": request["decode_req_id"],
+            "decode_server_id": request.get("decode_server_id"),
             "ok": ok,
         }
         if ok and "state_digest" in request:
@@ -2046,8 +2041,8 @@ class MoRIIOConnector(KVConnectorBase):
                     req_id, server_id = read_transfer_id(parts[2].decode())
                     if server_id != self._server_id:
                         logger.warning(
-                            "Ignoring the release of transfer %s: not this prefill "
-                            "(%s) but one before it answered it",
+                            "Ignoring the release of transfer %s: another prefill "
+                            "than this one (%s) answered it",
                             parts[2].decode(),
                             self._server_id,
                         )
@@ -2070,8 +2065,18 @@ class MoRIIOConnector(KVConnectorBase):
                     try:
                         report = msgpack.loads(parts[2])
                         req_id, ok = report["decode_req_id"], bool(report["ok"])
+                        # None from a producer of an older version.
+                        asked_by = report.get("decode_server_id")
                     except Exception:
                         logger.exception("Dropping undecodable WRITE_DONE")
+                        continue
+                    if asked_by not in (None, self._server_id):
+                        logger.warning(
+                            "Ignoring the report on req %s: another decode than this "
+                            "one (%s) asked for the push",
+                            req_id,
+                            self._server_id,
+                        )
                         continue
                     with self._write_reports_lock:
                         self._write_reports[req_id] = ok
