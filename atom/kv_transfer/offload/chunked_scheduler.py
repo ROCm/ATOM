@@ -1151,13 +1151,16 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                     self._save_tracker[sid][0], "_offload_finished", False
                 )
             )
+        may_emit = None  # asked again only after a save went out
         for sid in tracker_sids:
             entry = self._save_tracker.get(sid)
             if entry is None:
                 continue  # dropped by the budget pass earlier in this loop
             if not self._do_save:
                 continue
-            if not self._may_emit_save():
+            if may_emit is None:
+                may_emit = self._may_emit_save()
+            if not may_emit:
                 self._perf_bump("save_cap_block_steps")
                 break
             seq, saved = entry
@@ -1222,6 +1225,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._save_previous_frontier[save_operation] = saved
             self._save_previous_owner[save_operation] = seq
             self._add_save_in_flight(sid, save_operation)
+            may_emit = None
             self._note_save_dispatch(sid, seq, aligned)
             # Every dispatch, a retry too: the workers count a save's source
             # read deadline from its own dispatch, so the reclaim may not
@@ -1293,11 +1297,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         return True
 
     def _all_saves_in_flight(self) -> list:
-        return [
-            operation
-            for sid in self._save_inflight
-            for operation in self._saves_in_flight(sid)
-        ]
+        return list(self._save_inflight.values())
 
     def should_defer_free(self, seq) -> bool:
         if self._has_active_load(seq):

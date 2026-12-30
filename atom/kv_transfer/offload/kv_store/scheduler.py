@@ -17,6 +17,7 @@ the base asks a transport -- how much of a prompt the store holds -- built on
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
 import time
 from typing import Any
@@ -346,11 +347,15 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
     def _saves_in_flight(self, sid: str) -> list:
         return [*super()._saves_in_flight(sid), *self._save_followers.get(sid, ())]
 
+    def _all_saves_in_flight(self) -> list:
+        return [
+            *super()._all_saves_in_flight(),
+            *itertools.chain.from_iterable(self._save_followers.values()),
+        ]
+
     def _num_saves_in_flight(self) -> int:
-        followers = self._save_followers
-        return super()._num_saves_in_flight() + (
-            sum(map(len, followers.values())) if followers else 0
-        )
+        later = sum(map(len, self._save_followers.values()))
+        return super()._num_saves_in_flight() + later
 
     def _add_save_in_flight(self, sid: str, operation: SaveOperationId) -> None:
         if sid in self._save_inflight:

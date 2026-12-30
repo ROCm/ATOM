@@ -488,6 +488,32 @@ def test_a_reused_ids_save_waits_for_the_earlier_requests(store_scheduler):
     assert request.save_spec.skip_leading_tokens == 0
 
 
+@pytest.mark.parametrize("uncapped", [False, True])
+def test_a_reused_ids_failed_save_is_retried_beside_a_held_one(
+    store_scheduler, scheduler_clock, monkeypatch, uncapped
+):
+    """Both requests' first save fails while its source may still be read, and both
+    start at token 0: the finished one's must not count as covering the new
+    one's, which would then never be stored."""
+    if not uncapped:
+        monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES")
+    scheduler = store_scheduler(offload._config("kv_producer"))
+    old, new = offload._seq(112, 8), offload._seq(112, 8, offset=100)
+    scheduler.update_state_after_alloc(old)
+    [(first,)] = _save_each_batch(scheduler, old, (8,))
+    lmcache._finish_and_lease(scheduler, old)
+    _stored(scheduler, first.save_operation, ok=False, quiescent=False)
+    scheduler.update_state_after_alloc(new)
+    [(second,)] = _save_each_batch(scheduler, new, (8,))
+    _stored(scheduler, second.save_operation, ok=False, quiescent=False)
+    assert scheduler.build_connector_meta().requests == []  # may still be read
+    _quiesced(scheduler, second.save_operation)
+    scheduler_clock.now += _SAVE_RETRY_BASE_S
+    [retry] = scheduler.build_connector_meta().requests
+    assert retry.save_spec.skip_leading_tokens == 0
+    assert retry.chunk_hashes == second.chunk_hashes != first.chunk_hashes
+
+
 def test_the_occupancy_line_counts_saves_not_requests(store_scheduler):
     """`[KV-OCC]`'s `save_inflight` shows the backlog the switch lets grow."""
     scheduler = store_scheduler(offload._config("kv_producer"))
