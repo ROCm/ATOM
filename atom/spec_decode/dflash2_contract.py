@@ -83,14 +83,6 @@ class DFlash2Profile:
         return tuple(identity[0] for identity in self.target_identities)
 
     @property
-    def target_model_types(self) -> tuple[str, ...]:
-        return tuple(identity[1] for identity in self.target_identities)
-
-    @property
-    def target_text_model_types(self) -> tuple[str, ...]:
-        return tuple(identity[2] for identity in self.target_identities)
-
-    @property
     def tap_width(self) -> int:
         return self.hidden_size * len(self.target_layer_ids)
 

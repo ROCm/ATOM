@@ -122,6 +122,16 @@ def test_text_only_contract_rejects_remote_prefill_media():
     ],
     ids=["dflash2", "vllm-dflash", "other-method"],
 )
+def test_the_matcher_does_not_claim_a_config_without_a_draft_model():
+    """vLLM's suffix decoding has no draft model (`draft_model_config` is
+    None): the matcher, which every plugin run's input processor asks, says no."""
+    from atom.plugin.vllm.dflash2_target import is_dflash2_speculative_config
+
+    assert not is_dflash2_speculative_config(
+        SimpleNamespace(method="suffix", draft_model_config=None)
+    )
+
+
 def test_the_matcher_claims_only_a_dflash2_draft_under_dflash(
     method, draft_architecture, is_dflash2
 ):

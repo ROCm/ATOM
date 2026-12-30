@@ -364,10 +364,6 @@ class DFlash2Model(DSparkDraftModel):
             self._ctx_kv = (binding, plan)
         return self._ctx_kv[1]
 
-    def write_projected_context_kv(self, hidden, positions, slot_mapping):
-        for layer in self.context_layers:
-            layer.write_context_kv(hidden, positions, slot_mapping)
-
     def rope_positions(self, positions):
         return validate_dflash2_positions(positions, self._rope_max_row)
 

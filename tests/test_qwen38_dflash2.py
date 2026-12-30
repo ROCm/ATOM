@@ -768,7 +768,20 @@ def test_tap_contract_rejects_hyperconnection_ple_and_unknown_tuples():
     assert spec.capture == "output"
 
 
-def test_context_projection_is_fc_then_norm_and_fans_out_to_all_layers():
+def test_the_real_model_answers_the_lossless_questions_of_its_selector():
+    """`DSparkLossless` asks the draft model how wide a q row is and whether the
+    sampled op can run; the base answers (the Markov head's: top-n wide, and
+    `markov_head` read) are wrong for a model with a candidate selector."""
+    mod = _dflash2()
+    model = mod.DFlash2Model.__new__(mod.DFlash2Model)
+    nn.Module.__init__(model)
+    model.candidate_selector = types.SimpleNamespace(top_k=16)
+
+    assert model.lossless_num_q_candidates() == 16
+    assert model.lossless_draft_unsupported(torch.device("cpu")) is None
+
+
+def test_context_projection_is_fc_then_norm():
     mod = _dflash2()
     model = mod.DFlash2Model.__new__(mod.DFlash2Model)
     nn.Module.__init__(model)
@@ -778,19 +791,6 @@ def test_context_projection_is_fc_then_norm_and_fans_out_to_all_layers():
     projected = model.project_context([torch.ones(2, 2), torch.ones(2, 2) * 3])
     torch.testing.assert_close(projected, torch.tensor([[15.0, 15.0, 25.0]] * 2))
     assert seen == [("fc", torch.Size([2, 4])), ("norm", torch.Size([2, 3]))]
-
-    writes = []
-    model.layers = [
-        types.SimpleNamespace(
-            write_context_kv=lambda hidden, positions, slots, i=i: writes.append(
-                (i, hidden, positions, slots)
-            )
-        )
-        for i in range(5)
-    ]
-    positions, slots = torch.arange(2), torch.arange(2)
-    model.write_projected_context_kv(projected, positions, slots)
-    assert [write[0] for write in writes] == list(range(5))
 
 
 def _kv_writing_attention(mod, monkeypatch, num_kv_heads=1, head_dim=2):

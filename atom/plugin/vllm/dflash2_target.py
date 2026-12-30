@@ -22,7 +22,9 @@ DFLASH2_TARGET_INSTALLER = (
 
 def is_dflash2_speculative_config(speculative_config) -> bool:
     """Match the DFlash2 draft from vLLM's canonical HF model config."""
-    if speculative_config is None:
+    # vLLM leaves `draft_model_config` None for a method with no draft model
+    # (suffix decoding): such a config is not a DFlash2 draft.
+    if speculative_config is None or speculative_config.draft_model_config is None:
         return False
     from atom.spec_decode.dflash2_contract import is_native_dflash2_draft
 

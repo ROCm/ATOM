@@ -86,8 +86,11 @@ def test_a_dflash2_input_processor_refuses_multimodal_requests(input_processor_c
         SimpleNamespace(speculative_config=None),
         _vllm_config("dflash", "DFlashDraftModel"),
         _vllm_config("eagle3", "Eagle3LlamaModel"),
+        SimpleNamespace(
+            speculative_config=SimpleNamespace(method="suffix", draft_model_config=None)
+        ),
     ],
-    ids=["no-speculation", "vllm-dflash", "eagle3"],
+    ids=["no-speculation", "vllm-dflash", "eagle3", "suffix"],
 )
 def test_other_input_processors_keep_vllms_process_inputs(
     input_processor_cls, vllm_config

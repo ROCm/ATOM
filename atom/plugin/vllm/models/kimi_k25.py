@@ -31,6 +31,7 @@ from atom.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model
 from atom.models.utils import (
     IntermediateTensors,
     PPMissingLayer,
+    default_aux_hidden_state_layers,
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
@@ -176,7 +177,7 @@ class KimiK25ForCausalLM(nn.Module):
 
     def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = len(self.model.layers)
-        return (2, num_layers // 2, num_layers - 3)
+        return default_aux_hidden_state_layers(num_layers)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()

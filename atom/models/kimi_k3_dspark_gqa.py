@@ -75,7 +75,9 @@ def successor_aux_extract(target_layers, layer_ids, *, draft_name: str):
     successors: dict[int, nn.Module] = {}
     for layer_id in layer_ids:
         if layer_id == -1:
-            continue
+            continue  # the embedding tap: no mixture below the first layer
+        # Anything else that cannot form the aggregate would leave this tap on
+        # the prefix, a feature the checkpoint was not trained on.
         if not 0 <= layer_id < len(target_layers) - 1:
             raise ValueError(
                 f"{draft_name} aggregate tap on target layer {layer_id}: needs "
@@ -98,8 +100,11 @@ def successor_aux_extract(target_layers, layer_ids, *, draft_name: str):
         layer.check_aggregate_source(successor)
         successors[layer_id] = successor
 
-    def extract(output, layer):
-        return layer.aggregate_hidden_state(output, successors[layer.layer_idx])
+    def extract(output, block):
+        # The base hook copies the mix in place into the same fixed capture
+        # buffer the prefix would have filled, so cudagraph capture is
+        # unaffected.
+        return block.aggregate_hidden_state(output, successors[block.layer_idx])
 
     return extract
 
@@ -153,7 +158,7 @@ class KimiK3DSparkGQA(DSparkGQADraft):
         extract = successor_aux_extract(
             target_layers, layer_ids, draft_name="Kimi-K3 DSpark GQA"
         )
-        tapped = [layer_id for layer_id in layer_ids if layer_id != -1]
+        tapped = sorted(layer_id for layer_id in layer_ids if layer_id != -1)
         if tapped:
             logger.info("DSpark GQA aggregate tap armed on target layers %s", tapped)
 
