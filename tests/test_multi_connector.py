@@ -565,7 +565,7 @@ def test_role_attrs_aggregate():
 def test_offload_methods_forwarded_to_owning_sub():
     # The load-side decisions route to the sub that armed the load, recorded at
     # `get_num_new_matched_tokens` time. Here the offload sub is the sole match,
-    # so it owns the load and answers all three.
+    # so it owns the load and answers them all.
     moriio = FakeSchedSub(is_producer=True)  # no offload methods, no match
     off = FakeSchedSub(is_offload=True, offload_methods=True, match=(4, True))
     off.park = True
