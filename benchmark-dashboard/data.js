@@ -1,66 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798584530785,
+  "lastUpdate": 1798591595528,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "xysheng-AMD",
-            "username": "xysheng-AMD",
-            "email": "xysheng@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "e8f2357d250683dc03da3cdf2803f2db64ea4ad9",
-          "message": "[rollout] Requantize FP8 experts in an RL weight sync (#3929)\n\n## Motivation\n\nAn online-quantized MoE keeps its routed experts in FP8, and an RL\ntrainer sends\nBF16. Until now an RL run could not use such a rollout. #2028 refused a\nquantized\nexpert buffer, because `weight_loader` would cast BF16 into it under the\nscale of\nthe old weight. Since #3058 the whole sync is refused before it writes:\n\n```\nutility command 'update_weights_ipc' refused before any engine ran it: 96 parameter(s),\n['model.layers.0.mlp.experts.w13_weight', 'model.layers.0.mlp.experts.w2_weight', ...]\namong them, are held in a format a full-precision write cannot produce ...\n```\n\nThat is Qwen3-30B-A3B with `--online_quant_config\n'{\"global_quant_config\": \"per_block_fp8\", ...}'`.\n`ptpc_fp8` gives the same message, and `mxfp8` gives it with 192\nparameters. Dense\nmodels were never affected: their linears are requantized by\n`_requantize_fp8_weight`.\nSo an MoE trained with RL could only use a BF16 rollout.\n\n## Technical Details\n\n**Approach.** A sync replays, for each expert shard it receives, what\nonline\nquantization did to that shard at load: take this rank's slice, quantize\nit with the\nfunction the load uses (`quant_weight_online`), and write the weight and\nits scale in\nplace through the loaders the load uses. Once every shard of an expert\nhas arrived, the\nexisting per-slice relayout (`shuffle_expert_slices`) re-establishes\n`shuffle_weights`'\nlayout. The same function on the same slice gives the load's bytes, and\nthe load and the\nsync write each shard through one helper (`_write_online_quant_shard`),\nso they cannot\ndrift apart.\n\n**Changes.**\n\n- `atom/model_ops/moe.py` (`FusedMoE`):\n- `_write_online_quant_shard(expert_id, shard_id, weight, quant_type,\nquant_dtype, *, w2_full_row=False)`:\nquantize one expert shard and write its weight and scale through the\nload's loaders.\nTaken out of `_online_quant`'s per-expert loop (its non-NVFP4 branch),\nwhich now calls\nit; the NVFP4 branch and `_online_quant_row_local_batched` are\nunchanged, and so are the\n    load's bytes.\n- `requantize_expert_shard(param, loaded_weight, shard_id, expert_id, *,\nrank_local=False)`,\nwith `weight_loader`'s signature: this rank's rows of w1 / w3 or columns\nof w2, trimmed\nto `intermediate_size_per_partition`, through\n`_write_online_quant_shard`.\n- Whether w2 is gathered across TP ranks before it is quantized stays\nthe load's\ndecision: `_online_quant_gathers_w2` (a closure in `_online_quant`\nbefore), recorded as\n`_online_quant_gathered_w2`. A layer whose w2 scales span the ranks\n(per-channel FP8 at\nTP>1 loaded without `ATOM_ONLINE_QUANT_STREAMING`, or an offline\nper-channel\ncheckpoint) cannot be reproduced from a rank-local w2, and which form a\nsender uses is\n    not known before the first write, so it is refused up front.\n- `requantizes_synced_experts()`: `Fp8MoEMethod` with `per_1x128` or\n`per_Token`, FP8\nstorage, no FNUZ normalization (its scales are rewritten after load), no\nfused shared\nexpert (its slot is filled after the routed experts), and w2 scales\nwithin each rank.\n`synced_experts_refusal()` gives the reason when only the w2 scales\nstand in the way.\n- Whether a sync requantizes a parameter is one predicate,\n`WeightUpdaterMixin._requantized_on_sync(module, name, param)`: an FP8\n`w13_weight` /\n`w2_weight` of a layer for which `requantizes_synced_experts()` holds,\nor an FP8 parameter\nwhose quant type `FP8_REQUANTISERS` covers. The reload policy, the three\nexpert routes and\n  the `fp8_weight_update` capability all read it.\n- `atom/rollout/reload_policy.py`: the `w13_weight` / `w2_weight` of\nsuch a layer are no\nlonger \"a format a full-precision write cannot produce\"; everything else\nthe policy\nrefuses is still refused. A layer `synced_experts_refusal()` names is\nrefused before any\nwrite with that reason, which points at `ATOM_ONLINE_QUANT_STREAMING=1`\nor TP1.\n- `atom/rollout/weight_updater.py`: all three expert routes take the\nrequantizer for an FP8\nbuffer: one tensor per expert, a fused `(E, out, in)` tensor\n(rank-local), and the buffer\nunder ATOM's own name. Writes go through `_load_into_param`, so they\nkeep the fence before\nevery in-place write. A sync that has to rewrite every parameter\n(`require_full`) also\ncounts the scales a requantized slice rewrote: the load records them as\nloaded and no\n  trainer sends them.\n- `atom/rollout/capabilities.py`: `fp8_weight_update` is reported when\nany loaded\nparameter is one a sync requantizes, which now includes a rollout whose\nonly FP8 weights\n  are its experts (`ptpc_fp8` with the experts alone quantized).\n\n**Scope.**\n\n| Layer | Before | After |\n|---|---|---|\n| FP8 `per_1x128` (`per_block_fp8`) experts, TP1 / TP>1, no EP | refused\n| requantized |\n| FP8 `per_Token` (`ptpc_fp8`) experts, TP1, or TP>1 loaded with\n`ATOM_ONLINE_QUANT_STREAMING=1`, no EP | refused | requantized |\n| FP8 `per_Token` experts, TP>1, non-streaming load (w2 scaled over\nwhole rows) | refused | refused before any write, naming streaming |\n| MXFP8 (`per_1x32`) experts: gate/up-interleaved weights, shuffled E8M0\nscales | refused | refused |\n| per-tensor FP8 experts: one scale shared by w1 and w3 | refused |\nrefused |\n| FNUZ-normalized FP8 checkpoint, fused shared expert | refused |\nrefused |\n| expert parallel, redundant experts, MLA, PCP > 1 | refused | refused\n(unchanged) |\n\n**What else this touches.** Only the RL weight sync: the updater and the\nreload policy are\nmixed into `RLHFModelRunner` (`atom/rollout/model_runner_ext.py`), not\nthe serving runner,\nand the new `FusedMoE` sync methods are called only from them;\n`_online_quant` now writes\nthrough the shared helper, with the same bytes. Within the sync, a\nbuffer\ntakes the new path only if it is stored in FP8 and its layer passes\n`requantizes_synced_experts()`. BF16 models, other FP8 formats, dense\nFP8 linears\n(`FP8_REQUANTISERS`) and expert-parallel layers behave as before.\n\n**Notes for reviewers.**\n\n- Why not re-run `_online_quant` / `process_weights_after_loading`: they\nswap the quant\nmethod, allocate new buffers and rebind parameters that captured graphs\nhold, and the\nper-tensor path is not idempotent. `_finalize_expert_weight_sync`\ndocuments this, and\n  `test_the_fp8_post_load_hook_cannot_be_run_twice` shows it.\n- Qwen3-30B-A3B at TP1 loads `per_1x128` through\n`_online_quant_row_local_batched`.\n`test_moe_online_quant_batch.py` holds that path equal to expertwise\nquantization, which\n  is what the sync does.\n- Seen on the way, not changed here: the dense `per_Token` requantizer\n(`_requantise_per_token`) divides and casts in torch, while the load\nuses aiter's kernel.\nOn Qwen3-8B a sync of unchanged weights leaves the scales identical but\nrounds some FP8\nelements differently. The MoE path uses `quant_weight_online`, so its\nbytes match the\n  load exactly.\n- MXFP8 would need the gate/up-interleaved relayout and an E8M0 scale\nshuffle per slice;\n  left for a follow-up.\n\n## Test Plan\n\n- `tests/test_weight_sync_requantized_experts.py` (CPU, run by the\nnon-GPU CI): which layers\nthe policy refuses; all three routes calling the requantizer, and never\n`weight_loader`,\nfor an FP8 buffer; a BF16 MoE keeping its loader; a full sync counting\nthe rewritten\nscales; a full sync still missing an expert nobody sent; a global fused\ntensor and an FP8\nexpert refused. On the real `FusedMoE` (under `atom_without_aiter`, with\na torch\n`quant_weight_online`), rank 1 of TP2: one set of weights loaded through\n`_online_quant`,\nanother synced through `requantize_expert_shard`, every byte of weights\nand scales equal\nto a fresh load of the second set (`per_1x128`, and `per_Token` with a\nstreaming load;\nwhole tensors and rank-local slices), and a layer whose w2 scales span\nthe ranks refused\n  before any write.\n- `tests/test_capabilities.py` (CPU): `fp8_weight_update` reported for a\nrollout whose only\nFP8 weights are experts a sync requantizes, and not for one whose\nexperts it does not.\n- `tests/test_rollout_expert_weight_sync.py` (GPU), on the production\n`FusedMoE` loading\nmethods: a synced FP8 layer byte-identical, in weight, scale and layout,\nto the same\nweights quantized independently and shuffled, for `per_1x128` and\n`per_Token` at TP1 and\nTP2 rank 1; two consecutive syncs keeping buffer addresses; the fused\nroute against the\nper-expert one; a layer whose w2 scales span the TP ranks refused before\nany write; MXFP8\n  still refused.\n- The existing weight-sync suites (`test_weight_sync_expert_routing`,\n`test_weight_sync_coverage`, `test_weight_sync_failure_cleanup`,\n`test_kv_change`) and the\nonline-quantization load suites (`test_moe_online_quant_batch`,\n`test_nvfp4_loading`,\n  `test_online_quant_e4m3fnuz`, `test_e8m0_online_blockscale`,\n  `test_online_quant_streaming`, `test_qwen4_exp_online_moe_padding`).\n\n## Submission Checklist\n\n- [x] Look over the contributing guidelines at\nhttps://github.com/ROCm/TheRock/blob/main/GOVERNANCE.md#pull-requests.\n- [x] `black .` and `ruff check .` pass (ruff as `pre-checks` runs it: 0\nblocking findings in the diff context).\n- [x] `python -m pytest tests/` passes: no failure that `main` does not\nhave.\n- [x] No `@support_torch_compile` decorated file is modified.\n- [ ] New model / CI matrix entry: not applicable, no model is added.\n- [ ] Local `lm_eval` GSM8K: not applicable, the change only runs inside\nan RL weight sync; loading and inference are unchanged.",
-          "timestamp": "2026-12-08T16:45:19Z",
-          "url": "https://github.com/ROCm/ATOM/commit/e8f2357d250683dc03da3cdf2803f2db64ea4ad9"
-        },
-        "date": 1796751895483,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::MI308 DeepSeek-V4-Flash accuracy (GSM8K)",
-            "value": 0.9538,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48101402062 | Threshold: 0.94 | BaselineModel: sgl-project/DeepSeek-V4-Flash-FP8 | BaselineNote: MI308 SGLang DeepSeek-V4-Flash uses the FP8 weight checkpoint with a BF16 KV cache because AITER DSV4 FP8 KV decode kernels are unavailable on gfx942; refresh baseline after nightly measurements land. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.953 | fewshot: 5 | Model: /models/sgl-project/DeepSeek-V4-Flash-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-FP8 TP1 accuracy (GSM8K)",
-            "value": 0.8044,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48101402062 | Threshold: 0.76 | BaselineModel: Qwen/Qwen3.5-35B-A3B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.7923 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-35B-A3B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 accuracy (GSM8K)",
-            "value": 0.8287,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48101402062 | Threshold: 0.76 | BaselineModel: amd/Qwen3.5-35B-A3B-PTPC-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8135 | fewshot: 3 | Model: /models/amd/Qwen3.5-35B-A3B-PTPC-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP4 accuracy (GSM8K)",
-            "value": 0.865,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48101402062 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8522 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP8 accuracy (GSM8K)",
-            "value": 0.8741,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48101402062 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8537 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.8-Flash-Next-FP8 TP2 accuracy (GSM8K)",
-            "value": 0.9727,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48101402062 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9697 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -215705,6 +215647,209 @@ window.BENCHMARK_DATA = {
             "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 8192/1024 c=8 _tp",
             "value": 4,
             "unit": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "lirzhang@amd.com",
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "17aca887a14ba33fed4e9a40ce9f5f75371d896c",
+          "message": "fix(pd): a Mooncake producer reclaims a finished request decode never pulls (abort + ATOM_PD_SEND_TIMEOUT_S) (#4405)\n\nA Mooncake prefill (P) rank wedges for good when decode (D) never pulls a finished request's KV: its send claim is never retired, so the request's blocks and state slot leak and `has_pending_kv_work()` stays True. This PR retires such claims, on an abort and after an idle timeout, and refuses late writes to a retired source.\n\n## Problem\n\nA non-chunked Mooncake producer parks a finished request in `Scheduler.deferred_free_blocks` until its send claim is retired, and today only a successful RDMA write from D retires it. When D never writes, nothing does:\n\n- the request is aborted after P finished but before D pulled;\n- D never received the request (for example the router's connection to D got a GOAWAY), so D sends no write request and no abort;\n- D went away mid-pull, so the last write failed.\n\nIn each case the blocks and the state slot stay claimed for the life of the process, `has_pending_kv_work()` stays True, and the stalled-save reconciler logs `survived 12 release attempts`. Under load the rank runs out of state slots and stops admitting.\n\nSeen in SemiAnalysis InferenceX run 48245557757 (DeepSeek-V4.1-Flash P/D, c2048):\n\n- D logged 706 aborts after a GOAWAY on its router connection;\n- 998 requests stayed stuck on P;\n- P logged `Blocks for request(s) [...] survived 12 release attempts (60s) after their save was abandoned -- a connector still claims the source ...`;\n- two P ranks sat at `state: 128/128 used` in `[Pool Pressure]` and never recovered.\n\n## Mechanism and change\n\n- `Scheduler.abort_request` also searches `deferred_free_blocks`. For a finished, parked request it calls the connector's new `abort_advertised_send(seq)` hook instead of reporting \"not found\". The base-class default keeps the claim (a backend that cannot see its reads must not free blocks under them); `MultiConnector` forwards it to its sub-connectors.\n- `MooncakeConnectorScheduler.abort_advertised_send` (producer, not chunked, claim still held) queues the id, and the next connector metadata ships it to the workers in `reqs_not_processed`, after that step's saves.\n- The Mooncake worker tracks, per transfer, the writes running now and an idle clock per cached prefill (`_UnpulledSends`). `_expire_unpulled_sends` retires a source that no write is running for: at once when the abort reached it, otherwise after `ATOM_PD_SEND_TIMEOUT_S` of idleness. A retired source is reported in `finished_sending`, so the normal path frees the blocks and the state slot. The idle clock restarts when a write exits. A failed write may still leave RDMA it posted (Mooncake does not cancel it), and an abort retires such a source at once. That RDMA only reads the retired pages, and it lands in a receive D has already failed and holds (`ATOM_PD_FAILED_WRITE_HOLD_S`), so no live request reads those bytes.\n- The sweep runs from `start_load_kv`, from `get_finished` (also when P is idle), and from the write listener's poll loop, so a send process without its own `get_finished` also expires sources.\n- A write request for a retired transfer is refused with `started_writes=False`, so D fails that receive at once (no `ATOM_PD_FAILED_WRITE_HOLD_S` hold) instead of reading reused pages. At TP-TP the refusal ends when a prefill is saved under that id again, or 30 minutes after the retirement (the transfer id is the sequence id, which is reissued after 2^24 requests); a late write after that still finds no saved prefill and fails.\n- New env `ATOM_PD_SEND_TIMEOUT_S` (float, default 480 s, as vLLM's NIXL abort timeout; 0 = no idle expiry; an explicit abort still retires), read once when the worker starts and documented in `docs/environment_variables.md`.\n- PP prefill: every stage writes from the pages stage 0 owns, from the block ids D sends, and only stage 0 hears D's releases and reports to the scheduler. A PP source gets a transfer id of its own when P advertises it (the request id with a per-engine source number); D carries it back unchanged in its write requests and releases, and the stages key the source by it, so no record ever names a later request that reuses the sequence id. Each stage serves a write request only for a source it holds: from its save until stage 0 frees it (a write request that arrives before the stage's save waits for it, up to `PREFILL_LOOKUP_TIMEOUT`, as a TP-TP write waits for its saved prefill, and is woken and refused if the stage lets the source go first). Stage 0 keeps the idle clock and takes the abort (the scheduler names the request; stage 0 maps it to its source). When it retires a source it stops holding it and asks every later stage to do the same (`MSG_RETIRE_SOURCE`, to that stage's write listener; a prefill's stages share a host, as D already assumes). A stage lets the source go and answers (`MSG_SOURCE_RETIRED`) once no write of it runs there; a stage that has not yet taken its save lets it go and answers at once, and that save, arriving later, does not take it. Stage 0 reports the send only when every stage answered, and asks again every 5 s, which also repeats a lost answer. On D's releases stage 0 frees the source and tells the later stages to let it go; that notice is sent again from the write listener if its send raises. A release counts only for a source stage 0 holds or is retiring, checked and freed in one critical section, so a duplicate frees nothing. Each stage keeps the newest `PP_LET_GO_LIMIT` ids it let go, to refuse their late write requests at once; a later stage keeps a source it let go before its save arrived apart, uncapped, until that save comes, and skips the save. With `ATOM_PD_SEND_PROCESS` the send process, which serves the writes and hears the releases, keeps the holds and the clock (new `AWAITED` message from the stage).\n- Unchanged: the TP-TP normal path (D pulls after P finishes) and chunked transfer (it has its own terminal timeout). At PP the normal path changes as described above: a stage serves a write request only for a source it holds (waiting for its save if needed), and stage 0 tells the later stages when decode released a source.\n\n## Scope\n\nThis PR changes the Mooncake non-chunked producer, TP-TP and PP. MoRIIO parks a finished request on the same kind of send claim and can wedge the same way when D never pulls; it is left out on purpose, and the analogous timeout is proposed in #3740 (`ATOM_MORIIO_SEND_TIMEOUT_S`).\n\n## Risk\n\n- A D that sends its write request more than `ATOM_PD_SEND_TIMEOUT_S` after P's answer (a very long D queue) finds the source retired; it fails that receive cleanly (`started_writes=False`) instead of reading reused pages. 480 s is well above the waits seen so far; set it higher, or 0, where D can queue longer.\n- TP-TP keeps at most `RETIRED_SEND_LIMIT` retired ids (oldest dropped first; a late write past it still finds no saved prefill). At PP the holds, clocks, request maps and counts end with their source, and the let-go record keeps the newest `PP_LET_GO_LIMIT` ids. Past that limit a late write request waits up to `PREFILL_LOOKUP_TIMEOUT` and is refused. A source a later stage let go before its save arrived is kept apart until that save comes (or `RETIRED_SEND_REFUSE_S` passes, which bounds a record whose save never comes), so a save trailing the free by any number of later let-gos does not take it.\n- PP: a write request that reaches a stage before that stage's save waits for it (at most `PREFILL_LOOKUP_TIMEOUT`); one for a source the stage let go is refused at once. Each released PP source costs one side message per later stage.\n- Bookkeeping is under the existing `_completed_prefills_lock`. A sweep with no abort queued and no source a timeout idle returns before taking the lock (see the sweep cost below); only a sweep that may retire something takes it and scans.\n\n## Testing\n\n`tests/test_pd_producer_abort_reclaim.py` drives the real `Scheduler`, the Mooncake scheduler connector and the Mooncake producer worker, with RDMA and ZMQ stubbed. The engine poll is the worker's real `get_finished()`; no test calls the sweep in its place. Time passes on a test clock (the Mooncake module's `time.monotonic()`), so every idle stamp and the sweep's lower bound come from production code. Covered:\n\n- an abort before the pull frees the blocks and the state slot;\n- an unpulled send expires with no abort, through `get_finished()` and through the `_write_listener` loop alone (the send-process path);\n- D gone mid-pull: freed a timeout after the failed write's exit, not after the park;\n- with two parked sources, a failed write restarts only its own idle clock;\n- an abort waits for every one of two overlapping writes; an abort during or after a write that succeeds leaves no mark behind;\n- a late write request after retirement is refused (`started_writes=False`); a prefill saved under a retired id is served; a write request that arrives before the save is refused for 30 minutes after the retirement, then served;\n- D TP > P TP with one of two readers served: retiring the source also drops its fan-out count;\n- the TP-TP retired set keeps only the newest ids up to its cap;\n- `ATOM_PD_SEND_TIMEOUT_S=0` keeps the source until a write or an abort;\n- an abort the connector cannot retire (a chunked source) or of an unknown or released request is not found;\n- PP (stage 0 and a later stage, their side messages delivered through each stage's handlers, and once through each stage's real write listener): every stage serves a source it holds; after a timeout, an abort or a release every stage refuses it, with no time window; stage 0 refuses a source it is retiring; a stage still writing holds the source until its write exits; a stage that does not answer is asked again; a later stage behind stage 0's abort or release lets the source go at once and its later save does not take it, also after more let-gos than the let-go record keeps; a write request ahead of its save waits for it; with three stages, stage 0 waits for both; releases while the stages are asked free the source once; a duplicate or stray release frees nothing; a reissued id is retired by an abort or the timeout, or freed by its own release; after 30 sources freed every way only the capped let-go record is left on either stage; a later stage drops a partly served fan-out count; a failed release notice is sent again, also from the write listener's loop, while a lost retire request or answer is not kept and stage 0's next retire request repeats it; freeing an earlier source of a request while a later one is held leaves the later one to the request's abort; a release that frees a source an abort reached during a write leaves no abort behind; a let-go source is refused without waiting;\n- `MultiConnectorScheduler` forwards the abort to the Mooncake sub behind an offload sub that keeps the base default;\n- a request already waiting for its aborted load's cleanup is not handed to the connector.\n\nThe scheduler and `MultiConnectorScheduler` call `abort_advertised_send` directly (`KVConnectorSchedulerBase` defines it). Partial connector stand-ins in other tests set only the fields their tests reach.\n\n`tests/compile_only/` needs aiter and runs in CI's \"GPU unit tests\" job.\n\nSweep cost: `_expire_unpulled_sends` runs on every `get_finished` (once per P step) and at the top of every write-listener loop iteration (each received message, and at least once per second). `ATOM_PD_SEND_TIMEOUT_S` is read once when the worker starts, and a lower bound on the oldest idle clock lets a call with no abort queued and no source a timeout idle return before taking `_completed_prefills_lock`; only a call that may retire something takes the lock and walks the sources. Per call with nothing due: 0.13 us with no source parked and 0.19 us with 32, 128 or 256 parked; 0.11 us at any count with `ATOM_PD_SEND_TIMEOUT_S=0`.\n\n## GPU repro: D killed mid-run (MI355X, one node)\n\nThe setup is 1P1D on one node with DeepSeek-V4.1-Flash. P is DEP2 on GPUs 0-1 and D is DEP2 on GPUs 2-3, connected through Mooncake RDMA and the atomesh router. Image `rocm/atom-dev:nightly_202612180811`, with this PR's `atom/` (TP-TP retire path) or main's at `a09b501` mounted over it. P runs the legacy relay (`ATOM_PD_EARLY_HANDOFF=0`), the non-chunked TP-TP path this PR changes, with `ATOM_PD_SEND_TIMEOUT_S=60` and `MC_TRANSFER_TIMEOUT=30`; each P DP rank has 128 state slots.\n\nEach arm runs the same steps: a warm probe, then a closed loop at c48 (prompts of about 1.5K tokens, 256 output tokens) for 90 s. D is SIGKILLed at 30 s and the client keeps sending through the router, so P keeps prefilling requests D never receives. The arm then watches P's `/metrics` with D gone, restarts D and probes again through a fresh router. P gauges are summed over both DP ranks:\n\n| | this PR | main `a09b501` |\n|---|---|---|\n| after the kill (client still sending) | `requests_deferred_free` 256 (both ranks' 128 state slots), 2877 blocks, 0 running, 48 waiting: P wedged | 256 deferred, 2885 blocks, 0 running; the waiting requests time out at the client (48 x 180 s) |\n| 60 s after the last write | 256 sources retired (`[PRODUCER] Retiring the send ... no write of it ran for 60s`). The 48 waiting requests were admitted and prefilled (180 deferred, 1741 blocks), and those sources were retired 60 s later (436 retirements in all). From then on: 0 deferred requests and 0 used blocks | still 256 deferred and 2885 blocks 3 min later. 25 min after the kill, still 256 with 8 new requests waiting and 0 running |\n| D restarted, 32 requests through the router | 32 of 32 complete (in 5 s), and P stays at 0 deferred | 0 of 32 complete (all time out after 180 s). P still shows 256 deferred and 0 running: it never admits again |\n\n`Refusing write request` did not fire: D was killed, not delayed, so no late write request arrived, and no `survived 12 release attempts` warning was logged.",
+          "timestamp": "2026-12-30T07:53:12+08:00",
+          "tree_id": "1a996c1accda52345205a27602b2447f3b84a458",
+          "url": "https://github.com/ROCm/ATOM/commit/17aca887a14ba33fed4e9a40ce9f5f75371d896c"
+        },
+        "date": 1798591594624,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM::DeepSeek-R1-0528 MTP accuracy (GSM8K)",
+            "value": 0.9522,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9462 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528 MTP MTP acceptance (%)",
+            "value": 67.38,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9462 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528 MTP avg toks/fwd (tok/fwd)",
+            "value": 3.02,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 accuracy (GSM8K)",
+            "value": 0.9447,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9378 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP accuracy (GSM8K)",
+            "value": 0.9393,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9356 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP MTP acceptance (%)",
+            "value": 64.78,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9356 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP avg toks/fwd (tok/fwd)",
+            "value": 2.94,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::DeepSeek-V4.1-Flash DSpark accuracy (GSM8K)",
+            "value": 0.9196,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/gpu/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9189 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
+          },
+          {
+            "name": "ATOM::DeepSeek-V4.1-Flash DSpark MTP acceptance (%)",
+            "value": 49.16,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/gpu/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9189 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
+          },
+          {
+            "name": "ATOM::DeepSeek-V4.1-Flash DSpark avg toks/fwd (tok/fwd)",
+            "value": 3.46,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::GLM-5.3-Flash-kpool-16shot accuracy (GSM8K)",
+            "value": 0.9659,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.94 | Baseline: 0.9682 | BaselineModel: zai-org/GLM-5.3-Flash | BaselineNote: Guards the POOLED (kpool) indexer path. 16-shot prompts run 1939-3591 tokens (mean 2728), so all but one of the 1319 questions exceed index_topk=2048 and pooled scoring plus pooled top-k decide what the model attends to. The GLM-5.3-Flash entry above does NOT cover this: at or below index_topk the indexer selects every token, attention_mla runs dense, and the pooled selection is computed but never used -- a short-context score only shows the pooled writes did no harm. KV is fp8: aiter's bf16 MLA decode misreads KV past 4 GiB inside a layer (ROCm/ATOM#3120), which a long-running server reaches and a GSM8K run does not. fp8 measured 2026-11-10 with this exact command: flexible-extract 0.9682 and 0.9697 over two runs. bf16, measured 2026-08-28: flexible-extract=0.9659, strict-match=0.9666, matching the 0.9682/0.9689 of the dense 3-shot entry within run-to-run spread (two runs of identical code disagree on ~28 of 1319 questions in each direction). Needs --max-model-len 8192, not 4096: lm_eval samples its shots at random, the longest prompt is 3591 tokens, and 3591 + max_gen_toks 512 overflows a 4096 cap -- 4 requests then 400 and lm_eval aborts the whole eval after its retries. The short-context GLM-5.3-Flash entry (max-model-len 2048, 3-shot) was removed in favour of this one: below index_topk the indexer selects every token and attention_mla runs dense, so that entry exercised a strict subset of this path while costing a second 8-GPU nightly. Threshold stays at 0.94. This entry is test_level pr, so every unrelated PR runs it on 8 GPUs; repeat bf16 runs of IDENTICAL code have landed at 0.9613/0.9629/0.9644/0.9659, so a 0.96 threshold is cleared by 0.0013 in the worst case and would fail roughly one PR in four on unchanged code -- a gate that flaky trains people to re-run until green and stops carrying information. Baseline is 0.9682, the lower of the two fp8 runs. | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9666 | fewshot: 16 | Model: /models/zai-org/GLM-5.3-Flash"
+          },
+          {
+            "name": "ATOM::Kimi-K3 DSpark PP2 accuracy (GSM8K)",
+            "value": 0.9659,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9659 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
+          },
+          {
+            "name": "ATOM::Kimi-K3 DSpark PP2 MTP acceptance (%)",
+            "value": 51.42,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9659 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
+          },
+          {
+            "name": "ATOM::Kimi-K3 DSpark PP2 avg toks/fwd (tok/fwd)",
+            "value": 4.6,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro accuracy (GSM8K)",
+            "value": 0.9719,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro | BaselineNote: Kimi-K3.1-Pro, TP8 DCP8, BF16 MLA KV, FP8 index cache, mono decode on, at the server's default compilation level and graph mode. Measured GSM8K 5-shot flexible-extract 0.9765 / 0.9757 on MI355X with the recipes/Kimi-K3.1.md launch (which also pins level 0, FULL graphs, 2048 batched tokens, 0.85 memory and AITER_CUSTOM_AR_MAX_SIZE); CI runs 3-shot at the defaults, so baseline 0.97 and threshold 0.96 until the first CI run reports its own value. | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9719 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro DSpark accuracy (GSM8K)",
+            "value": 0.9704,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9704 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro DSpark MTP acceptance (%)",
+            "value": 45.75,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9704 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro DSpark avg toks/fwd (tok/fwd)",
+            "value": 4.2,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::Llama-3.3-70B-Instruct-MXFP4-Preview accuracy (GSM8K)",
+            "value": 0.9045,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.88 | Baseline: 0.9 | BaselineModel: meta-llama/Llama-3.3-70B-Instruct | BaselineNote: HF page inaccessible; needs CI measurement of baseline | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.6202 | fewshot: 3 | Model: /models/amd/Llama-3.3-70B-Instruct-MXFP4-Preview"
+          },
+          {
+            "name": "ATOM::MiniMax-M3-MXFP4 accuracy (GSM8K)",
+            "value": 0.9447,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.93 | Baseline: 0.9363 | BaselineModel: amd/MiniMax-M3-MXFP4 | BaselineNote: FP4 M3 tp8. GSM8K 5-shot chat (apply_chat_template + fewshot_as_multiturn, num_concurrent=32, max_gen_toks=16384) | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9454 | fewshot: 5 | Model: /models/amd/MiniMax-M3-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3-235B-A22B-Instruct-2507-FP8 accuracy (GSM8K)",
+            "value": 0.8999,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.87 | Baseline: 0.909 | BaselineModel: Qwen/Qwen3-235B-A22B-Instruct-2507 | BaselineNote: HF: amd/Qwen3-235B-A22B-Instruct-2507-MXFP4 card shows baseline=0.909 | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8787 | fewshot: 3 | Model: /models/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+          },
+          {
+            "name": "ATOM::Qwen3-Next-80B-A3B-Thinking accuracy (GSM8K)",
+            "value": 0.6899,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.65 | Baseline: 0.69 | BaselineModel: Qwen/Qwen3-Next-80B-A3B-Thinking | BaselineNote: No public GSM8K baseline; HF card has no GSM8K | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.7961 | fewshot: 3 | Model: /models/Qwen/Qwen3-Next-80B-A3B-Thinking"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP accuracy (GSM8K)",
+            "value": 0.8711,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8552 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP MTP acceptance (%)",
+            "value": 84.97,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8552 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP avg toks/fwd (tok/fwd)",
+            "value": 3.55,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 accuracy (GSM8K)",
+            "value": 0.8552,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8393 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP accuracy (GSM8K)",
+            "value": 0.8537,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8423 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP MTP acceptance (%)",
+            "value": 85.19,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8423 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP avg toks/fwd (tok/fwd)",
+            "value": 3.56,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1531 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOM::gpt-oss-120b (2 GPUs) accuracy (GSM8K)",
+            "value": 0.8916,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52640690961 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1554 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
