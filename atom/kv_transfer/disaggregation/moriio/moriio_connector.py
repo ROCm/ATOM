@@ -280,7 +280,7 @@ class MoRIIOConnector(KVConnectorBase):
         self._verify_before: dict[ReqId, dict[str, int]] = {}
         self._verify_rows: dict[ReqId, Any] = {}
         self._verify_state_before: dict[ReqId, tuple[int, dict[str, int]]] = {}
-        # The prefix rows a push skips, digested before it.
+        # The prefix blocks a push skips, digested before it.
         self._verify_kept: dict[ReqId, tuple[Any, dict[str, int]]] = {}
         self._write_state_digests: dict[ReqId, dict[str, int]] = {}
         self._logged_layout = False
@@ -1374,8 +1374,8 @@ class MoRIIOConnector(KVConnectorBase):
         changed = [name for name, value in before.items() if after[name] != value]
         if changed:
             logger.error(
-                "[moriio-verify] req %s: %d of %d K/V planes changed in the %d "
-                "prefix rows the receive kept (first %s) -- it wrote into blocks "
+                "[moriio-verify] req %s: %d of %d cache buffers changed in the %d "
+                "prefix blocks the receive kept (first %s) -- it wrote into blocks "
                 "other requests may share",
                 req_id,
                 len(changed),
@@ -1385,7 +1385,7 @@ class MoRIIOConnector(KVConnectorBase):
             )
         else:
             logger.info(
-                "[moriio-verify] req %s: %d kept prefix rows unchanged",
+                "[moriio-verify] req %s: %d kept prefix blocks unchanged",
                 req_id,
                 rows.numel(),
             )

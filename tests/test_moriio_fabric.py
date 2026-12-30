@@ -797,8 +797,8 @@ class FabricBatchAndSlotTest(unittest.TestCase):
 
     def test_verify_holds_a_kept_prefix_to_what_it_was(self):
         for stray, level, message in (
-            (False, "INFO", "2 kept prefix rows unchanged"),
-            (True, "ERROR", "1 of 2 K/V planes changed in the 2 prefix rows"),
+            (False, "INFO", "2 kept prefix blocks unchanged"),
+            (True, "ERROR", "1 of 2 cache buffers changed in the 2 prefix blocks"),
         ):
             with self.subTest(stray=stray):
                 producer, consumer, request, _ = self.kept_prefix_receive()
