@@ -514,8 +514,8 @@ class BlockPool(KVBlockPool):
             if block_id in self._free and self.blocks[block_id].hash == -1:
                 self._free.discard(block_id)
                 return block_id
-        # `self._cached.popleft()`, inlined: past the vacant blocks every
-        # allocation comes through here.
+        # `self._cached.popleft()`, inlined: past the vacant blocks every block
+        # taken by itself comes through here (`take_fresh` takes a run).
         cached = self._cached
         nxt, prev, end = cached.next, cached.prev, cached.end
         block_id = nxt[end]

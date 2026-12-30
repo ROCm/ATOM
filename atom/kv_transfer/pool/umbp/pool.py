@@ -446,7 +446,9 @@ class UmbpL1Pool(KVBlockPool):
         stash.extend(slots)
         taken = [stash.popleft() for _ in range(min(count, len(stash)))]
         for block_id in taken:
-            blocks[block_id].reset()
+            block = blocks[block_id]
+            assert block.ref_count == 0
+            block.reset()
         self._used.update(taken)
         return taken, evicted
 

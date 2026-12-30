@@ -561,6 +561,13 @@ class TestUmbpPool:
         blocks, evicted = pool.take_fresh(2)
         assert evicted == [103] and len({*left, *blocks}) == 4
 
+    def test_a_granted_slot_still_held_here_is_an_error(self, pool):
+        """It holds no content yet, so the check of what was evicted passes."""
+        (held,), _ = pool.take_fresh(1)
+        self.model.allocate = lambda *args: ([held], [])
+        with pytest.raises(AssertionError):
+            pool.take_fresh(1)
+
     def test_a_grant_that_evicted_other_content_is_an_error(self, pool):
         """The two views differ: serving on would hand out a block that still
         holds what the index names."""
