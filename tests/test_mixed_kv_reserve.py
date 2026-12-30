@@ -2032,6 +2032,45 @@ def test_the_memory_plan_sizes_the_pool_and_reaches_the_settle_and_report(
     assert report.planned_peak == plan.planned_peak and report.headroom == 0
 
 
+def test_the_memory_plan_counts_its_margin_in_the_pool_too_small_advice(
+    monkeypatch, runner_module
+):
+    """Under the plan the budget never passes total - margin, so per-request
+    pools that would fit below 1.0 without the margin get the "even 1.0 is
+    insufficient" advice, not a utilization that cannot work."""
+    import torch
+
+    from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
+        InsufficientPoolBudget,
+    )
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.label, runner.rank = "stage0", 0
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    # Free memory is not the binding limit, so the advice is about utilization.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (199 * gib, 200 * gib))
+    plan_pools = runner_module.plan_pools
+
+    def pools_too_large(specs, available, max_num_seqs):
+        if available >= 200 * gib:  # the per-request sizing at full HBM
+            return plan_pools(specs, available, max_num_seqs)
+        # Fits under 1.0 x total (about 199.6 GiB with the overhead), not
+        # under total - margin (198 GiB).
+        raise InsufficientPoolBudget(84 * gib, available, max_num_seqs)
+
+    monkeypatch.setattr(runner_module, "plan_pools", pools_too_large)
+    with pytest.raises(RuntimeError, match="Even --gpu-memory-utilization 1.0"):
+        runner.get_num_blocks()
+
+
 @pytest.mark.parametrize(
     "sizes, req_sizes, records",
     [
