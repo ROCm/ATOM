@@ -87,6 +87,9 @@ class DSparkProposer(Drafter):
     block_greedy: DraftGraph | None = None
     # The block builds its own attention metadata (`_build_paged_block_metadata`).
     reads_dense_decode_metadata = False
+    # A prefill's rows are written to the draft's K/V without attention
+    # (`compute_draft_kv`), and the block behind it runs as a decode.
+    reads_dense_prefill_metadata = False
     # Where the block pass waits for a step's context write itself
     # (`_arm_context_gate`), or None.
     context_gate: "StreamGate | None" = None

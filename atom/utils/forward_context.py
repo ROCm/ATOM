@@ -845,7 +845,8 @@ class AttentionMetaData:
         self.sparse_cu_seqlens_q = sparse_cu_seqlens_q
         self.batch_id_per_q_token = batch_id_per_q_token
         # [total_kv] int32 — the KV-axis twin, over the gathered cached+new KV.
-        # Layer-invariant, so the prefill builder makes it once per fwd.
+        # Layer-invariant, so the prefill builder makes it once per fwd; None
+        # without a cached prefix, or where nothing gathers one.
         self.batch_id_per_k_token = batch_id_per_k_token
 
 
