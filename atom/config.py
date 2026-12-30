@@ -4635,7 +4635,7 @@ class Config:
         # `get_pp_indices`), and the cache dir is keyed per rank: another stage
         # count or VLLM_PP_LAYER_PARTITION over the same source would load a
         # graph traced for other layers (unpack / assert_size_stride errors).
-        pp = getattr(self, "pipeline_parallel_size", 1)
+        pp = self.pipeline_parallel_size
         if pp > 1:
             factors.append(("pp", pp, os.environ.get("VLLM_PP_LAYER_PARTITION")))
         # PCP changes the compiled graph: when pcp>1 the indexer runs through the
