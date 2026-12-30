@@ -9,6 +9,7 @@ import functools
 import logging
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,10 +17,40 @@ from typing import Any
 
 from atom.kv_transfer.offload._offload_common import CACHE_SALT_TAG
 from atom.kv_transfer.offload.lookup_client import LookupClient
+from atom.kv_transfer.offload.mp.chunk_hashes import HashedPrompt
 from atom.kv_transfer.offload.mp.deployment import _mp_session_id
 from atom.kv_transfer.offload.mp.lookup_driver import _DRIVER_POLL_S, _LookupDriver
 
 logger = logging.getLogger("atom")
+
+
+def _status_returns_tokens(adapter: Any) -> bool:
+    """Whether ``adapter._client.query_prefetch_status`` returns matched tokens.
+
+    LMCache >= 0.5.8 (#5886) changed ``query_prefetch_status`` from chunk count
+    to token count; adapters from LMCache >= 0.5.9 (#6347) declare
+    ``ACCEPTS_CALLER_CHUNK_HASHES``. Older adapters and chunk-based test doubles
+    return chunks and must be multiplied by ``lmcache_tokens_per_chunk``.
+    """
+    return bool(getattr(adapter, "ACCEPTS_CALLER_CHUNK_HASHES", False))
+
+
+# A prompt to look up: its token ids, or their chunk hashes.
+PromptTokens = array | list[int] | HashedPrompt
+
+
+def _prompt_tokens_and_hashes(
+    prompt: PromptTokens,
+    *,
+    end: int | None = None,
+    chunk_size: int | None = None,
+) -> tuple[Any, bytes | None]:
+    if isinstance(prompt, HashedPrompt):
+        if end is None or chunk_size is None:
+            return (), prompt.hashes
+        return (), prompt.prefix(end, chunk_size)
+    return prompt, None
+
 
 _ASYNC_ADAPTER_ATTRS = (
     "_client",
@@ -64,7 +95,7 @@ def _locked(method):
 
 @dataclass
 class _LookupState:
-    token_ids: list[int]
+    token_ids: PromptTokens
     hit: int | None = None
     retrieve_start: int | None = None
     retrieve_end: int | None = None
@@ -101,7 +132,7 @@ class _MPLookupClient(LookupClient):
         # lookup_id -> [request_id, prompt length, phase, future]
         self._async: dict[str, list] = {}
         # Prompts of submitted lookups not yet consumed, to free their locks.
-        self._async_tokens: dict[str, list[int]] = {}
+        self._async_tokens: dict[str, PromptTokens] = {}
         # Answered async hits. Kept here, not only in the adapter's result
         # cache, which `cleanup_lookup_result` clears by request ID.
         self._async_hits: dict[str, int] = {}
@@ -115,7 +146,9 @@ class _MPLookupClient(LookupClient):
         # Driver only: arrived requests whose lookup is not sent yet, in
         # arrival order. Each maps to a callable returning the prompt to look
         # up, or None once the request no longer wants a lookup.
-        self._offered: OrderedDict[str, Callable[[], list[int] | None]] = OrderedDict()
+        self._offered: OrderedDict[str, Callable[[], PromptTokens | None]] = (
+            OrderedDict()
+        )
         # When each unconsumed async hit was answered (monotonic seconds).
         self._answered_at: dict[str, float] = {}
         self._max_unconsumed_hold_s = read_ttl_s * _UNCONSUMED_HOLD_TTL_FRACTION
@@ -164,7 +197,7 @@ class _MPLookupClient(LookupClient):
     def offer(
         self,
         lookup_id: str,
-        tokens: Callable[[], list[int] | None],
+        tokens: Callable[[], PromptTokens | None],
         request_configs: dict | None = None,
     ) -> bool:
         """Queue an arrived request's lookup for the driver. False if not queued."""
@@ -209,8 +242,9 @@ class _MPLookupClient(LookupClient):
                 ):
                     break
                 lookup_id, tokens = self._offered.popitem(last=False)
-            # Outside the lock: copying a long prompt takes milliseconds, and
-            # `submit` re-checks whether admission took the request meanwhile.
+            # Outside the lock: `client_chunk_hashes` hashes the whole prompt
+            # here. `submit` re-checks whether admission took the request
+            # meanwhile.
             token_ids = tokens()
             if token_ids is None:
                 continue
@@ -255,7 +289,7 @@ class _MPLookupClient(LookupClient):
     @_locked
     def submit(
         self,
-        token_ids: list[int],
+        token_ids: PromptTokens,
         lookup_id: str,
         request_configs: dict | None = None,
     ) -> bool:
@@ -282,12 +316,17 @@ class _MPLookupClient(LookupClient):
         aligned_end = (len(token_ids) // chunk) * chunk
         if aligned_end == 0:
             return False
+        tokens, hashes = _prompt_tokens_and_hashes(
+            token_ids, end=aligned_end, chunk_size=chunk
+        )
+        create_kwargs = {"chunk_hashes": hashes} if hashes is not None else {}
         key = adapter._create_key(
-            token_ids,
+            tokens,
             start=0,
             end=aligned_end,
             request_id=request_id,
             worker_id=None,
+            **create_kwargs,
         )
         future = adapter._client.lookup(key, adapter._parallel.tp_size)
         self._async[lookup_id] = [request_id, len(token_ids), "lookup", future]
@@ -364,7 +403,11 @@ class _MPLookupClient(LookupClient):
         if result is None:
             entry[3] = adapter._client.query_prefetch_status(request_id)
             return False
-        hit = int(result) * int(adapter.lmcache_tokens_per_chunk)
+        hit = (
+            int(result)
+            if _status_returns_tokens(adapter)
+            else int(result) * int(adapter.lmcache_tokens_per_chunk)
+        )
         adapter._lookup_results[request_id] = hit
         self._async_hits[lookup_id] = hit
         self._answered_at[lookup_id] = time.monotonic()
@@ -515,6 +558,31 @@ class _MPLookupClient(LookupClient):
             self._try_cleanup_lookup_result(lookup_id)
         self._window_freed()
 
+    def _free_lookup_locks(
+        self,
+        prompt: PromptTokens,
+        *,
+        start: int,
+        end: int,
+        request_id: str,
+    ) -> None:
+        if isinstance(prompt, HashedPrompt):
+            chunk = int(self._adapter.lmcache_tokens_per_chunk)
+            self._adapter.free_lookup_locks(
+                token_ids=(),
+                start=start,
+                end=end,
+                request_id=request_id,
+                chunk_hashes=prompt.prefix(end, chunk),
+            )
+            return
+        self._adapter.free_lookup_locks(
+            token_ids=prompt,
+            start=start,
+            end=end,
+            request_id=request_id,
+        )
+
     def _release_unconsumed(self, lookup_id: str) -> None:
         request_id = _mp_session_id(self._config, lookup_id)
         hit = self._async_hits.pop(lookup_id, None)
@@ -525,9 +593,7 @@ class _MPLookupClient(LookupClient):
             # needs it as a save floor (`pop_discarded_hits`).
             self._discarded_hits[lookup_id] = int(hit)
         if hit and token_ids is not None:
-            self._adapter.free_lookup_locks(
-                token_ids=token_ids, start=0, end=hit, request_id=request_id
-            )
+            self._free_lookup_locks(token_ids, start=0, end=hit, request_id=request_id)
         self._adapter.cleanup_lookup_result(request_id)
 
     @_locked
@@ -551,7 +617,7 @@ class _MPLookupClient(LookupClient):
 
     def lookup(
         self,
-        token_ids: list[int],
+        token_ids: PromptTokens,
         lookup_id: str,
         request_configs: dict | None = None,
     ) -> int | None:
@@ -599,14 +665,19 @@ class _MPLookupClient(LookupClient):
             self._async_tokens.pop(lookup_id, None)
             self._answered_at.pop(lookup_id, None)
             async_hit = self._async_hits.pop(lookup_id, None)
-            state = _LookupState(token_ids=list(token_ids))
+            state = _LookupState(token_ids=token_ids)
             self._lookups[lookup_id] = state
             if async_hit is not None:
                 state.hit = async_hit
                 self._window_freed()
                 return async_hit
             request_id = _mp_session_id(self._config, lookup_id)
-            self._adapter.maybe_submit_lookup_request(request_id, token_ids)
+            if isinstance(token_ids, HashedPrompt):
+                self._adapter.maybe_submit_lookup_request(
+                    request_id, (), chunk_hashes=token_ids.hashes
+                )
+            else:
+                self._adapter.maybe_submit_lookup_request(request_id, token_ids)
         deadline = time.monotonic() + self._timeout
         while True:
             with self._lock:
@@ -665,8 +736,8 @@ class _MPLookupClient(LookupClient):
                 f"retrieve end {end} exceeds lookup hit {state.hit} for {lookup_id}"
             )
         if state is not None and state.hit is not None and start > 0:
-            self._adapter.free_lookup_locks(
-                token_ids=state.token_ids,
+            self._free_lookup_locks(
+                state.token_ids,
                 start=0,
                 end=min(start, state.hit),
                 request_id=request_id,
@@ -677,8 +748,8 @@ class _MPLookupClient(LookupClient):
             and end is not None
             and end < state.hit
         ):
-            self._adapter.free_lookup_locks(
-                token_ids=state.token_ids,
+            self._free_lookup_locks(
+                state.token_ids,
                 start=end,
                 end=state.hit,
                 request_id=request_id,
@@ -733,8 +804,8 @@ class _MPLookupClient(LookupClient):
             and state.hit
             and state.hit > 0
         ):
-            self._adapter.free_lookup_locks(
-                token_ids=state.token_ids,
+            self._free_lookup_locks(
+                state.token_ids,
                 start=0,
                 end=state.hit,
                 request_id=request_id,

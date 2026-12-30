@@ -13,6 +13,7 @@ from aiter_stub import atom_without_aiter
 from torch import nn
 
 drafter_module = None
+aux_capture = None
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -20,11 +21,13 @@ def kernel_imports():
     # The drafter chain imports AITER; the shared import seam stands in for
     # the kernel modules where AITER cannot run (the CPU job) and restores the
     # module state afterwards.
-    global drafter_module
+    global drafter_module, aux_capture
     with atom_without_aiter() as load:
         drafter_module = load("atom.spec_decode.drafter")
+        aux_capture = load("atom.spec_decode.aux_capture")
         yield
     drafter_module = None
+    aux_capture = None
 
 
 def _context(monkeypatch, *, offset=0, order=None, is_draft=False):
@@ -32,15 +35,12 @@ def _context(monkeypatch, *, offset=0, order=None, is_draft=False):
         is_draft=is_draft, ubatch_token_offset=offset, ubatch_token_order=order
     )
     monkeypatch.setattr(
-        drafter_module, "get_forward_context", lambda: SimpleNamespace(context=ctx)
+        aux_capture, "get_forward_context", lambda: SimpleNamespace(context=ctx)
     )
 
 
 def _hook(buffer, extract, writes_into):
-    drafter = SimpleNamespace(_aux_buffers=[buffer])
-    return drafter_module.Drafter._make_aux_hook(
-        drafter, 0, extract, writes_into=writes_into
-    )
+    return aux_capture.aux_hook(extract, buffer, writes_into=writes_into)
 
 
 def _writing_extract(calls):
@@ -154,6 +154,56 @@ class _Target(nn.Module):
         self.layers = nn.ModuleList([nn.Identity()])
 
 
+class _ResidualLayer(nn.Module):
+    """A Qwen-style decoder layer: returns ``(hidden, residual)`` apart, for
+    the next layer's fused add + RMSNorm, and says how they sum
+    (`Qwen3NextDecoderLayer.aux_hidden_state`)."""
+
+    def forward(self, x):
+        return x * 2, x + 1
+
+    @staticmethod
+    def aux_hidden_state(output):
+        hidden_states, residual = output
+        return hidden_states if residual is None else hidden_states + residual
+
+
+class _ResidualTarget(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = nn.Identity()
+        self.layers = nn.ModuleList([_ResidualLayer()])
+
+
+@pytest.mark.parametrize("offset", [0, 2])
+def test_a_residual_layer_tap_captures_hidden_plus_residual(monkeypatch, offset):
+    """The one aux capture a Qwen target gets (it binds no buffers of its
+    own): the layer hook writes ``hidden + residual`` at this forward's rows,
+    including a TBO micro-batch's offset."""
+    _context(monkeypatch, offset=offset)
+    spec = drafter_module.AuxCaptureSpec(
+        layer_ids=(0,),
+        hidden_size=4,
+        extract=lambda output, module: module.aux_hidden_state(output),
+    )
+    drafter = SimpleNamespace(
+        _aux_capture_spec=lambda: spec,
+        max_num_tokens=8,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+    )
+    target = _ResidualTarget()
+    drafter_module.Drafter.arm_aux_capture(drafter, target)
+    assert target.layers[0]._forward_hooks
+
+    x = torch.arange(12.0).view(3, 4)
+    target.layers[0](x)
+
+    [rows] = drafter._aux_buffers
+    assert torch.equal(rows[offset : offset + 3], x * 3 + 1)
+    assert not rows[:offset].any() and not rows[offset + 3 :].any()
+
+
 def test_the_embedding_tap_of_a_writes_into_spec_is_copied(monkeypatch):
     """A `writes_into` spec with taps (-1, 0): the embedding tap takes its
     tensor verbatim (`_identity_extract` is not offered rows) and is copied;
@@ -171,9 +221,6 @@ def test_the_embedding_tap_of_a_writes_into_spec_is_copied(monkeypatch):
         max_num_tokens=8,
         device=torch.device("cpu"),
         dtype=torch.float32,
-    )
-    drafter._make_aux_hook = lambda *args, **kwargs: (
-        drafter_module.Drafter._make_aux_hook(drafter, *args, **kwargs)
     )
     target = _Target()
     drafter_module.Drafter.arm_aux_capture(drafter, target)

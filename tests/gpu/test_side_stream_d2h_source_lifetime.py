@@ -257,8 +257,8 @@ def _clean_trial(proc):
     proc.spec_status_queue.send(verdict[:2], ready=ready)
     proc.send_draft_token_ids_to_cpu(draft)
     host = [
-        proc.token_ids_cpu[0][0],
-        proc.logprobs_cpu[0],
+        proc.token_ids_cpu._pending[0].tensor_view,
+        proc.logprobs_cpu._pending[0].tensor_view,
         proc.spec_status_queue._pending[0].tensor_view,
         proc._draft_token_ids_queue._pending[0].tensor_view,
     ]
@@ -284,17 +284,11 @@ TRIAL_FNS = {
 def _remove_holds(monkeypatch):
     """Drop every source reference right after its copy is queued."""
     send = D2HQueue.send
-    send_to_cpu_async = tokenIDProcessor.send_to_cpu_async
     record_ell = VerifyScheduler.record_ell
 
     def queue_send(self, source, **kwargs):
         send(self, source, **kwargs)
         self._pending[-1].source = None
-
-    def processor_send(self, gpu_tensor, cpu_tensor_handle, *args, **kwargs):
-        send_to_cpu_async(self, gpu_tensor, cpu_tensor_handle, *args, **kwargs)
-        cpu_tensor, copy_done, _ = cpu_tensor_handle[-1]
-        cpu_tensor_handle[-1] = (cpu_tensor, copy_done, ())
 
     def verify_record_ell(self, req_ids):
         record_ell(self, req_ids)
@@ -302,7 +296,6 @@ def _remove_holds(monkeypatch):
         self._ell_oneoff_inflight = []
 
     monkeypatch.setattr(D2HQueue, "send", queue_send)
-    monkeypatch.setattr(tokenIDProcessor, "send_to_cpu_async", processor_send)
     monkeypatch.setattr(VerifyScheduler, "record_ell", verify_record_ell)
 
 

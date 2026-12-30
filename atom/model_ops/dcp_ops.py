@@ -34,6 +34,7 @@ from atom.distributed.dcp_layout import (  # noqa: F401
     dcp_global_pos,
     dcp_local_index,
     dcp_owner_rank,
+    dcp_padded_local_lens,
     get_dcp_local_seq_lens,
 )
 from atom.distributed.dcp_utils import get_dcp_group, get_dcp_world_size
@@ -176,16 +177,19 @@ def dcp_all_gather_prefill_query_heads(cp_group, q: torch.Tensor, padded_heads: 
 
 
 class CPTritonContext:
-    """Cache compiled Triton kernel to avoid recompilation on every call."""
+    """Reuse one layer's compiled correction kernel across decode steps."""
 
     def __init__(self):
         self.inner_kernel = None
 
-    def call_kernel(self, kernel, grid, *regular_args, **const_args):
+    def call_kernel(self, kernel, grid, *args):
+        # Both launchers take the full signature, constexpr slots included:
+        # the launcher of Triton 3.6 parses a compiled kernel's constexpr
+        # arguments too, and raises without them.
         if self.inner_kernel is None:
-            self.inner_kernel = kernel[grid](*regular_args, **const_args)
+            self.inner_kernel = kernel[grid](*args)
         else:
-            self.inner_kernel[grid](*regular_args)
+            self.inner_kernel[grid](*args)
 
 
 @triton.jit
@@ -292,7 +296,8 @@ def correct_attn_out(out, lses, cp_rank, ctx=None):
     )
 
     grid = (B, H, 1)
-    regular_args = (
+    # In the kernel's signature order, HEAD_DIM and N_ROUNDED last.
+    args = (
         out,
         out,
         lses,
@@ -304,13 +309,14 @@ def correct_attn_out(out, lses, cp_rank, ctx=None):
         lses.stride(1),
         lses.stride(2),
         cp_rank,
+        D,
+        N,
     )
-    const_args = {"HEAD_DIM": D, "N_ROUNDED": N}
 
     if ctx is not None:
-        ctx.call_kernel(_correct_attn_cp_out_kernel, grid, *regular_args, **const_args)
+        ctx.call_kernel(_correct_attn_cp_out_kernel, grid, *args)
     else:
-        _correct_attn_cp_out_kernel[grid](*regular_args, **const_args)
+        _correct_attn_cp_out_kernel[grid](*args)
 
     return out, lse
 
@@ -1092,6 +1098,12 @@ def _dcp_mailbox_merge(cp_attn_out, cp_attn_lse, cp_group, owned_counts, quant_d
     # No quantizing combine here: hand back the bf16 rows unquantized, which
     # the caller then quantizes as it would without the fused path.
     return out if quant_dtype is None else (out, None)
+
+
+def reset_dcp_mailbox_launches() -> None:
+    """Clear per-capture mailbox launch counts before starting or after aborting
+    a graph capture so a failed capture never poisons a later recapture."""
+    _MAILBOX_LAUNCHES.clear()
 
 
 def check_dcp_mailbox_launches() -> None:
@@ -2024,18 +2036,9 @@ class DcpSparsePrefillKV:
     rows_pad: int
 
 
-def dcp_padded_local_lens(
-    context_lens, dcp_world_size: int, block_size: int
-) -> np.ndarray:
-    """Each request's length on one DCP rank padded to whole local blocks: the
-    same on every rank, since every rank holds ceil(len / (block_size * dcp))
-    blocks of it."""
-    context_lens = np.asarray(context_lens, dtype=np.int64)
-    return -(-context_lens // (block_size * dcp_world_size)) * block_size
-
-
 def dcp_sparse_prefill_kv_rows(context_lens, dcp_world_size: int, block_size: int):
     """Rows one rank contributes to a "kv" step."""
+    context_lens = np.asarray(context_lens, dtype=np.int64)
     return int(dcp_padded_local_lens(context_lens, dcp_world_size, block_size).sum())
 
 

@@ -459,6 +459,7 @@ def test_a8w4_prefill_reuses_mxfp8_window_and_keeps_history(monkeypatch):
         positions=torch.tensor([8, 9, 13]),
         slots=torch.tensor([2, 0]),
         cu_seqlens_q=torch.tensor([0, 2, 3]),
+        prefill_window_fusion=False,
     )
     rope = SimpleNamespace(
         rope_dim=64, cos_cache=torch.empty(16, 32), sin_cache=torch.empty(16, 32)

@@ -4,7 +4,7 @@
 
 **FP8 训练发散**（entropy ~0.04 / `grad_norm` 1e4+ / `rollout_corr/kl` 1e4+）：
 基本只有两个原因——`FP8_PARAM_MANAGER` 没设成 0（它与 native FSDP2 的 fp32-master 冲突），
-或 [vLLM RMSNorm patch](02-dependencies_cn.md#27-vllm-aiter-rmsnorm-patch例子-2-3-4-必需) 没打（新容器要重打）。
+或 [vLLM RMSNorm patch](02-dependencies_cn.md#27-vllm-aiter-rmsnorm-patch例子-234-必需) 没打（新容器要重打）。
 
 **显存回退（OOM）**：
 - 降 `policy.max_response_length=8192` + `max_total_sequence_length=9216` + `max_token_len_per_gpu=9216`；

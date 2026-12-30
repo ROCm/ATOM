@@ -39,6 +39,9 @@ from atom.model_loader.weight_utils import swap_param
 
 _DEEP_DEPTH = 6  # how far below a module the fingerprints of unwalked objects go
 _STATE = ("atom", "aiter")  # the packages whose globals process_snapshot covers
+# The place of a daemon's drafter among the places of its plan (its modules
+# are at DRAFT_PLACE.<their path in the drafter>), which EPLB moves experts at.
+DRAFT_PLACE = "<drafter>"
 
 
 def snapshot(model: nn.Module, config=None) -> dict:
@@ -827,7 +830,7 @@ def run_post_load_hooks(model: nn.Module) -> int:
     (``ModelRunner.weights_changed``). Never inside the daemon's load: its
     process changes would be exported to every client."""
     n = 0
-    # children first: a parent's hook sees what its children's hooks decided
+    # In a tree, a parent's hook sees what its children's hooks decided.
     for mod in reversed(list(model.modules())):
         if has_post_load(mod):
             mod.post_load()

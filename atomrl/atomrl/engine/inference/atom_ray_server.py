@@ -8,12 +8,17 @@ This mirrors the native Ray vLLM rollout path, but hosts ATOM's
 ``AsyncLLMEngine`` in each colocated Ray actor. The public RPC surface matches
 ``VLLMRayServer`` closely enough for ``VLLMHttpEngine`` to route token-in
 generation and for the trainer to reuse the existing ZMQ CUDA-IPC weight sync.
+
+``AtomTeacherRayActor`` is the other ATOM Ray actor: a disaggregated
+speculative-distillation teacher, which only publishes hidden states.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
+import json
 import logging
 import os
 import socket
@@ -21,7 +26,8 @@ import sys
 import time
 from collections import deque
 from multiprocessing import shared_memory
-from typing import Any
+from pathlib import Path
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import torch
@@ -44,6 +50,13 @@ from atomrl.insight.api.launch import (
 from atomrl.utils.process_info import process_info
 
 logger = logging.getLogger(__name__)
+
+# Engine kwargs -> `build_speculative_config` arguments, as the ATOM CLI names them.
+_SPEC_DECODE_KWARGS = {
+    "spec_decode_kv_cache_dtype": "kv_cache_dtype",
+    "spec_decode_acceptance_rate": "synthetic_acceptance_rate",
+    "spec_decode_acceptance_length": "synthetic_acceptance_length",
+}
 
 # How often ATOM's engine cores push the snapshot get_metrics_statistics()
 # reads, so how much older than its read time a snapshot may be.
@@ -82,6 +95,8 @@ class ATOMRayServer:
         engine_kwargs: dict[str, Any],
         replica_rank: int,
         base_seed: int | None = None,
+        draft_cotraining_enabled: bool = False,
+        initial_weight_version: int = 0,
     ) -> None:
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
@@ -95,12 +110,45 @@ class ATOMRayServer:
         # Set by the first generate_group(); from then on every request goes
         # through it (see AtomGroupPump).
         self._pump: Any = None
+        self.draft_cotraining_enabled = bool(draft_cotraining_enabled)
+        initial_weight_version = int(initial_weight_version)
+        if initial_weight_version < 0:
+            raise ValueError("initial_weight_version cannot be negative")
+        # Weight versions apply to every run, not only draft co-training: each
+        # IPC/SHM update must name its version, and one at or below the active
+        # version is rejected as stale (`_begin_weight_update`). A co-training
+        # run also rejects a skipped version and a draft without its target.
+        self.target_version = initial_weight_version
+        self.draft_version = initial_weight_version
+        self.active_version = initial_weight_version
+        self._proposed_version: int | None = None
+        self._joint_update_in_progress = False
+        self._joint_update_failed = False
+        self._joint_fail_stop = False
+        # What this replica last released and has not woken. ATOM's engine
+        # cores keep their own `_is_rl_weights_offloaded` / `_is_rl_kv_offloaded`
+        # flags, but in the engine-core processes: reading them costs a utility
+        # round trip, too much for the per-request `_assert_generation_ready`,
+        # and a held engine would make generation wait rather than fail.
+        # They cannot tell a sleep that raised partway from one that never ran
+        # either (`_sleep_incomplete`), which is what makes a retried sleep or
+        # wake go only to the resources and replicas still missing.
+        self._weights_residency_ready = True
+        self._kv_residency_ready = True
+        self._sleep_incomplete = False
 
     async def launch(self) -> bool:
         from atom.rollout.async_engine import AsyncLLMEngine
 
         kwargs = dict(self.engine_kwargs)
         kwargs.setdefault("model", self.model_name)
+        self._normalize_speculative_config(kwargs)
+        if self.draft_cotraining_enabled and "speculative_config" not in kwargs:
+            raise ValueError(
+                "draft co-training needs a speculative draft in the rollout "
+                "engine (method / draft_model / num_speculative_tokens); "
+                "without one a joint weight publication can never complete"
+            )
         kwargs.setdefault("master_addr", self._get_node_ip())
         kwargs.setdefault("port", self._get_free_port())
         self._pin_cudagraph_mode(kwargs)
@@ -114,6 +162,58 @@ class ATOMRayServer:
             kwargs.get("online_quant_config"),
         )
         return True
+
+    @staticmethod
+    def _normalize_speculative_config(
+        kwargs: dict[str, Any],
+        *,
+        build_speculative_config=None,
+    ) -> None:
+        """Translate CLI-style draft kwargs into ATOM's Config field.
+
+        ``AsyncLLMEngine`` accepts only fields declared on :class:`atom.config.Config`;
+        unlike the CLI parser, it does not translate ``method``/``draft_model``/
+        ``num_speculative_tokens`` itself. The config is built by ATOM's own
+        ``build_speculative_config``, the one ``EngineArgs`` uses, so the
+        eagle3/mtp checks and the ``spec_decode_*`` flags apply here too.
+        """
+        method = kwargs.pop("method", None)
+        draft_model = kwargs.pop("draft_model", None)
+        num_speculative_tokens = kwargs.pop("num_speculative_tokens", None)
+        # None is the CLI's own default for each: unset, as if never given.
+        spec_flags = {
+            field: value
+            for key, field in _SPEC_DECODE_KWARGS.items()
+            if (value := kwargs.pop(key, None)) is not None
+        }
+        if not method:
+            if (
+                draft_model is not None
+                or num_speculative_tokens is not None
+                or spec_flags
+            ):
+                raise ValueError(
+                    "draft_model/num_speculative_tokens/spec_decode_* require a "
+                    "speculative method"
+                )
+            return
+        if "speculative_config" in kwargs:
+            raise ValueError(
+                "set either speculative_config or method/draft_model, not both"
+            )
+        # Stricter than the CLI, where zero tokens turns speculation off: an
+        # explicit method here is a request for a draft.
+        if num_speculative_tokens is None or int(num_speculative_tokens) <= 0:
+            raise ValueError("num_speculative_tokens must be positive")
+        if build_speculative_config is None:
+            from atom.model_engine.arg_utils import build_speculative_config
+        kwargs["speculative_config"] = build_speculative_config(
+            model=str(kwargs["model"]),
+            method=str(method),
+            num_speculative_tokens=int(num_speculative_tokens),
+            draft_model=None if draft_model is None else str(draft_model),
+            **spec_flags,
+        )
 
     @staticmethod
     def _is_no_eager(kwargs: dict[str, Any]) -> bool:
@@ -247,6 +347,132 @@ class ATOMRayServer:
         self._insight_boundaries.clear()
         return snapshot
 
+    def _get_mtp_statistics_sync(self) -> dict[str, Any]:
+        """Return this replica's cumulative speculative-decoding counters."""
+        if self.engine is None:
+            return {"enabled": False}
+        return self.engine.get_mtp_statistics()
+
+    async def get_mtp_statistics(self) -> dict[str, Any]:
+        """Ray RPC for a non-resetting speculative-decoding snapshot."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._get_mtp_statistics_sync)
+
+    def get_joint_weight_status(self) -> dict[str, Any]:
+        return {
+            "target_version": self.target_version,
+            "draft_version": self.draft_version,
+            "active_version": self.active_version,
+            "proposed_version": self._proposed_version,
+            "in_progress": self._joint_update_in_progress,
+            "failed": self._joint_update_failed,
+            "weights_residency_ready": self._weights_residency_ready,
+            "kv_residency_ready": self._kv_residency_ready,
+            "sleep_incomplete": self._sleep_incomplete,
+        }
+
+    def get_weight_sync_status(self) -> list[dict]:
+        """Per-engine fence state, including any scope still held inconsistent
+        (a stuck ``joint_draft_pending`` shows up here)."""
+        return self.engine.get_weight_sync_status()
+
+    def prepare_joint_weight_update(self, version: int) -> bool:
+        """Fence generation before a manager starts a multi-replica reload."""
+        if not self.draft_cotraining_enabled:
+            raise RuntimeError("joint weight sync is not enabled on this ATOM server")
+        if self._joint_fail_stop:
+            raise RuntimeError(
+                "joint weight sync is fail-stop; recreate the ATOM replica"
+            )
+        self._begin_weight_update("policy", int(version))
+        return True
+
+    def fail_joint_weight_update(self) -> bool:
+        """Keep this replica fenced after any peer fails the joint transaction."""
+        self._joint_fail_stop = True
+        self._fail_weight_update()
+        return True
+
+    def _assert_generation_ready(self) -> None:
+        if self._sleep_incomplete or not (
+            self._weights_residency_ready and self._kv_residency_ready
+        ):
+            raise RuntimeError(
+                "generation refused while rollout residency is incomplete"
+            )
+        if not self.draft_cotraining_enabled:
+            return
+        if (
+            self._joint_update_in_progress
+            or self._joint_update_failed
+            or self.target_version != self.draft_version
+        ):
+            raise RuntimeError(
+                "generation refused while a joint weight update is incomplete "
+                f"or failed: {self.get_joint_weight_status()}"
+            )
+
+    def _begin_weight_update(self, scope: str, version: int) -> None:
+        # Every run, co-training or not, versions its weights: a stale or
+        # repeated version is refused (see __init__).
+        if self._joint_fail_stop:
+            raise RuntimeError(
+                "joint weight sync is fail-stop; recreate the ATOM replica"
+            )
+        if scope not in {"policy", "draft"}:
+            raise ValueError(f"invalid weight scope {scope!r}")
+        version = int(version)
+        expected = self.active_version + 1
+        if version <= self.active_version:
+            raise RuntimeError(
+                f"stale {scope} weight version {version}; active={self.active_version}"
+            )
+        if self.draft_cotraining_enabled and version > expected:
+            raise RuntimeError(
+                f"skipped {scope} weight version {version}; expected={expected}"
+            )
+        if self._proposed_version not in (None, version):
+            raise RuntimeError(
+                f"mismatched proposed weight version {version}; "
+                f"pending={self._proposed_version}"
+            )
+        if (
+            self.draft_cotraining_enabled
+            and scope == "draft"
+            and self.target_version != version
+        ):
+            raise RuntimeError(
+                f"draft version {version} requires target version {version}; "
+                f"target={self.target_version}"
+            )
+        self._proposed_version = version
+        self._joint_update_in_progress = self.draft_cotraining_enabled
+        self._joint_update_failed = False
+
+    def _complete_weight_update(self, scope: str, version: int) -> None:
+        if scope == "policy":
+            self.target_version = int(version)
+        else:
+            self.draft_version = int(version)
+        if not self.draft_cotraining_enabled:
+            self.draft_version = self.target_version
+            self.active_version = int(version)
+        elif self.target_version == self.draft_version == int(version):
+            self.active_version = int(version)
+        if self._joint_fail_stop:
+            self._joint_update_in_progress = False
+            self._joint_update_failed = True
+            return
+        if self.active_version == int(version):
+            self._proposed_version = None
+            self._joint_update_in_progress = False
+            self._joint_update_failed = False
+
+    def _fail_weight_update(self) -> None:
+        if self.draft_cotraining_enabled:
+            self._joint_update_in_progress = False
+            self._joint_update_failed = True
+
     def _build_sampling_params(self, params: dict[str, Any], prompt_length: int):
         from atom.sampling_params import SamplingParams
 
@@ -294,7 +520,7 @@ class ATOMRayServer:
                     key,
                     params.pop(key),
                 )
-        if params:
+        if params and logger.isEnabledFor(logging.DEBUG):
             logger.debug(
                 "ATOM rollout dropping unsupported sampling params: %s", sorted(params)
             )
@@ -320,6 +546,7 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate()."
             )
+        self._assert_generation_ready()
 
         prompt_ids = list(prompt)
         rid = request_id or uuid4().hex
@@ -350,6 +577,7 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate_batch()."
             )
+        self._assert_generation_ready()
 
         prompt_ids_list = [list(p) for p in prompts]
         grouped_prompts: list[list[int]] = []
@@ -423,6 +651,7 @@ class ATOMRayServer:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before generate_group()."
             )
+        self._assert_generation_ready()
         if self._pump is None:
             from atomrl.engine.inference.atom_group_pump import AtomGroupPump
 
@@ -552,22 +781,43 @@ class ATOMRayServer:
         )
 
     async def update_weights_from_ipc(
-        self, use_shm: bool = False, version: int | None = None
+        self,
+        use_shm: bool = False,
+        version: int | None = None,
+        *,
+        scope: str = "policy",
     ) -> bool:
+        """Receive one versioned weight publication for *scope* over IPC/SHM."""
         if self.engine is None:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
-        # AsyncLLMEngine.weight_sync_session wraps the core manager's session;
-        # the ATOM in the release image has only the core manager's.
-        session = getattr(self.engine, "weight_sync_session", None)
-        with (session or self.engine.core_mgr.weight_sync_session)():
-            if use_shm:
-                self._update_weights_from_shm_sync(version)
-            else:
-                self._update_weights_from_ipc_sync(version)
-        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
+        if scope == "draft" and not self.draft_cotraining_enabled:
+            raise RuntimeError("draft weight sync is not enabled on this ATOM server")
+        if version is None:
+            raise ValueError(f"version is required for ATOM {scope} weight sync")
+        self._begin_weight_update(scope, version)
+        try:
+            session = getattr(self.engine, "weight_sync_session", None)
+            with (session or self.engine.core_mgr.weight_sync_session)():
+                if use_shm:
+                    self._update_weights_from_shm_sync(version, scope=scope)
+                else:
+                    self._update_weights_from_ipc_sync(version, scope=scope)
+        except BaseException:
+            self._fail_weight_update()
+            raise
+        self._complete_weight_update(scope, version)
+        if scope == "policy":
+            self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
+
+    async def update_draft_weights_from_ipc(
+        self, use_shm: bool = False, version: int | None = None
+    ) -> bool:
+        """The draft half of a joint version: ``update_weights_from_ipc``
+        with ``scope="draft"``, under the name the trainer calls."""
+        return await self.update_weights_from_ipc(use_shm, version, scope="draft")
 
     def _get_zmq_handle(self) -> str:
         replica_rank = os.environ.get("LUMEN_REPLICA_RANK", "0")
@@ -576,49 +826,21 @@ class ATOMRayServer:
             f"ipc:///tmp/lumen-colocate-zmq-{job_id}-replica-{replica_rank}-rank-0.sock"
         )
 
-    def _counts_are_exact(self) -> bool:
-        """Whether ATOM's per-bucket ``updated`` can be compared for equality.
-
-        Only on a BF16 rollout. With online quantization on, a fused parameter's
-        shards accumulate in a staging buffer and are requantized when the last
-        one arrives, so ATOM counts one update for the group and nothing for the
-        shards ahead of it -- a bucket that ends mid-group reports fewer updates
-        than it holds, with nothing wrong. See assert_bucket_fully_applied.
-        """
-        return not (self.engine_kwargs.get("online_quant_config") or {})
-
-    @staticmethod
-    def _bucket_meta(
-        raw_bucket_meta: dict[str, Any],
-    ) -> tuple[dict[str, dict[str, Any]], int]:
-        bucket_meta: dict[str, dict[str, Any]] = {}
-        used_bytes = 0
-        for name, meta in raw_bucket_meta.items():
-            shape = tuple(meta["shape"])
-            dtype = meta["dtype"]
-            offset = int(meta["offset"])
-            nbytes = int(dtype.itemsize * torch.Size(shape).numel())
-            bucket_meta[name] = {
-                "shape": shape,
-                "dtype": str(dtype),
-                "offset": offset,
-                "nbytes": nbytes,
-            }
-            used_bytes = max(used_bytes, offset + nbytes)
-        return bucket_meta, used_bytes
-
-    def _update_weights_from_ipc_sync(self, version: int | None = None) -> None:
+    def _update_weights_from_ipc_sync(
+        self, version: int | None = None, *, scope: str = "policy"
+    ) -> None:
         from atom.rollout.weight_sync import rebuild_ipc_handle
         from atomrl.engine.inference.bucketed_weight_transfer import (
+            _configure_socket,
+            check_bucket_scope,
             check_bucket_version,
         )
 
         ctx = zmq.Context()
         socket = ctx.socket(zmq.REP)
-        socket.setsockopt(zmq.LINGER, 0)
+        _configure_socket(socket, "atom-receiver", self._get_zmq_handle())
         socket.connect(self._get_zmq_handle())
 
-        per_gpu_buffers = None
         ipc_buffer = None
         try:
             comm_metadata = socket.recv_pyobj()
@@ -628,106 +850,78 @@ class ATOMRayServer:
             num_gpus = int(
                 self.engine_kwargs.get("tensor_parallel_size", 1) or 1
             ) * int(self.engine_kwargs.get("data_parallel_size", 1) or 1)
-            per_gpu_buffers = {
-                gpu_idx: torch.empty(
-                    bucket_size, dtype=torch.uint8, device=f"cuda:{gpu_idx}"
-                )
-                for gpu_idx in range(num_gpus)
-            }
             stats = {"buckets": 0, "weights": 0}
             first_metadata = socket.recv_pyobj()
             check_bucket_version(first_metadata, version)
-            first_used_bytes = self._bucket_meta(first_metadata["bucket_meta"])[1]
-            public_bucket_mb = max(
-                1,
-                (max(bucket_size, first_used_bytes) + (1 << 20) - 1) >> 20,
-            )
-            pending_ack = False
-            last_bucket_seen = False
-            shared_ipc_buffer = ipc_buffer
+            check_bucket_scope(first_metadata, scope)
+            expected_names = first_metadata.get("expected_names")
+            if scope == "draft" and not expected_names:
+                raise RuntimeError(
+                    "first draft IPC bucket must carry a complete expected_names manifest"
+                )
+            # Direct handles bypass the actor slot, but ATOM still repacks them.
+            # Allow a larger first tensor before the engine fixes its bucket size.
+            # For later tensors the ATOM sender sizes the slot to the largest weight.
+            for meta in first_metadata["bucket_meta"].values():
+                nbytes = meta["dtype"].itemsize * torch.Size(meta["shape"]).numel()
+                bucket_size = max(bucket_size, nbytes)
+            public_bucket_mb = max(1, (bucket_size + (1 << 20) - 1) >> 20)
 
-            def weights():
-                nonlocal bucket_size, pending_ack, last_bucket_seen, per_gpu_buffers
+            def weights(ipc_buffer):
                 metadata = first_metadata
                 while True:
-                    if pending_ack:
-                        socket.send(b"")
-                        pending_ack = False
-                    if metadata is None:
-                        metadata = socket.recv_pyobj()
-                    check_bucket_version(metadata, version)
-                    raw_bucket_meta = metadata["bucket_meta"]
-                    is_last = bool(metadata["is_last"])
-                    bucket_meta, used_bytes = self._bucket_meta(raw_bucket_meta)
+                    raw = metadata["bucket_meta"]
+                    direct = {}
+                    for name, meta in raw.items():
+                        if meta.get("handle") is not None:
+                            # The engine enqueues each copy before advancing this
+                            # iterator. Hold the imports until the read fence below.
+                            direct[name] = rebuild_ipc_handle(
+                                meta["handle"], device_id=0
+                            )
+                            yield name, direct[name]
+                            continue
+                        shape = torch.Size(meta["shape"])
+                        dtype = meta["dtype"]
+                        start = int(meta["offset"])
+                        end = start + dtype.itemsize * shape.numel()
+                        yield name, ipc_buffer[start:end].view(dtype).reshape(shape)
 
-                    direct_tensors = {
-                        name: rebuild_ipc_handle(meta["handle"], device_id=0)
-                        for name, meta in raw_bucket_meta.items()
-                        if meta.get("handle") is not None
-                    }
-                    if used_bytes > bucket_size:
-                        if stats["buckets"] > 0:
-                            raise RuntimeError(
-                                f"bucket needs {used_bytes} B but the staging buffer is "
-                                f"{bucket_size} B and ATOM's runner has already mapped it; "
-                                "the sender must size its bucket to the largest tensor "
-                                "(see AtomActorWorker.update_weights_ipc_send)"
-                            )
-                        del per_gpu_buffers
-                        bucket_size = used_bytes
-                        per_gpu_buffers = {
-                            gpu_idx: torch.empty(
-                                bucket_size,
-                                dtype=torch.uint8,
-                                device=f"cuda:{gpu_idx}",
-                            )
-                            for gpu_idx in range(num_gpus)
-                        }
-                    for gpu_idx, dst in per_gpu_buffers.items():
-                        for name, tensor in direct_tensors.items():
-                            meta = raw_bucket_meta[name]
-                            nbytes = (
-                                meta["dtype"].itemsize
-                                * torch.Size(meta["shape"]).numel()
-                            )
-                            offset = int(meta["offset"])
-                            dst[offset : offset + nbytes].copy_(
-                                tensor.contiguous().view(-1).view(torch.uint8),
-                                non_blocking=True,
-                            )
-                        if not direct_tensors:
-                            dst[:used_bytes].copy_(
-                                shared_ipc_buffer[:used_bytes], non_blocking=True
-                            )
-                        torch.cuda.synchronize(gpu_idx)
-                    source = per_gpu_buffers[0]
-                    for name, meta in raw_bucket_meta.items():
-                        nbytes = (
-                            meta["dtype"].itemsize * torch.Size(meta["shape"]).numel()
-                        )
-                        offset = int(meta["offset"])
-                        yield (
-                            name,
-                            source[offset : offset + nbytes]
-                            .view(meta["dtype"])
-                            .reshape(tuple(meta["shape"])),
-                        )
                     stats["buckets"] += 1
-                    stats["weights"] += len(bucket_meta)
-                    pending_ack = True
-                    if is_last:
-                        last_bucket_seen = True
+                    stats["weights"] += len(raw)
+                    if metadata["is_last"]:
                         return
-                    metadata = None
+                    # The engine packs each view asynchronously before asking
+                    # for the next one. Finish reads before the actor reuses
+                    # this slot, even if the engine's own bucket hasn't flushed.
+                    torch.cuda.synchronize(ipc_buffer.device)
+                    socket.send(b"")
+                    metadata = socket.recv_pyobj()
+                    check_bucket_version(metadata, version)
+                    check_bucket_scope(metadata, scope)
+                    if "expected_names" in metadata:
+                        raise RuntimeError(
+                            "expected_names is allowed only on the first draft bucket"
+                        )
 
-            self.engine.load_weights(
-                weights(),
-                bucket_size_mb=public_bucket_mb,
-                num_gpus=num_gpus,
-                mode="ipc",
-            )
-            if pending_ack or last_bucket_seen:
-                socket.send(b"")
+            if scope == "draft":
+                self.engine.load_draft_weights(
+                    weights(ipc_buffer),
+                    expected_names=expected_names,
+                    bucket_size_mb=public_bucket_mb,
+                    num_gpus=num_gpus,
+                    mode="ipc",
+                )
+            else:
+                self.engine.load_weights(
+                    weights(ipc_buffer),
+                    bucket_size_mb=public_bucket_mb,
+                    num_gpus=num_gpus,
+                    mode="ipc",
+                    joint_draft_pending=self.draft_cotraining_enabled,
+                )
+            # The engine synchronously flushes the final bucket.
+            socket.send(b"")
             logger.info(
                 "ATOM online weight reload: buckets=%d weights=%d",
                 stats["buckets"],
@@ -736,34 +930,51 @@ class ATOMRayServer:
         finally:
             socket.close()
             ctx.term()
-            del per_gpu_buffers
             del ipc_buffer
             gc.collect()
             torch.cuda.ipc_collect()
             torch.cuda.empty_cache()
 
-    def _update_weights_from_shm_sync(self, version: int | None = None) -> None:
+    def _update_weights_from_shm_sync(
+        self, version: int | None = None, *, scope: str = "policy"
+    ) -> None:
         from atomrl.engine.inference.bucketed_weight_transfer import (
+            _configure_socket,
+            check_bucket_scope,
             check_bucket_version,
         )
 
         ctx = zmq.Context()
         socket = ctx.socket(zmq.REP)
-        socket.setsockopt(zmq.LINGER, 0)
+        _configure_socket(socket, "atom-receiver", self._get_zmq_handle())
         socket.connect(self._get_zmq_handle())
         shm = None
         try:
             comm_metadata = socket.recv_pyobj()
             socket.send(b"")
             shm = shared_memory.SharedMemory(name=comm_metadata["name"])
+            first_metadata = socket.recv_pyobj()
+            check_bucket_version(first_metadata, version)
+            check_bucket_scope(first_metadata, scope)
+            expected_names = first_metadata.get("expected_names")
+            if scope == "draft" and not expected_names:
+                raise RuntimeError(
+                    "first draft SHM bucket must carry a complete expected_names manifest"
+                )
 
             def weights():
                 pending_ack = False
+                metadata = first_metadata
                 while True:
                     if pending_ack:
                         socket.send(b"")
-                    metadata = socket.recv_pyobj()
+                        metadata = socket.recv_pyobj()
                     check_bucket_version(metadata, version)
+                    check_bucket_scope(metadata, scope)
+                    if metadata is not first_metadata and "expected_names" in metadata:
+                        raise RuntimeError(
+                            "expected_names is allowed only on the first draft bucket"
+                        )
                     raw_bucket_meta = metadata["bucket_meta"]
                     for name, meta in raw_bucket_meta.items():
                         nbytes = int(
@@ -780,7 +991,33 @@ class ATOMRayServer:
                     if metadata["is_last"]:
                         return
 
-            self.engine.load_weights(weights(), mode="shm")
+            # The sender grows the bucket to fit its largest tensor. ATOM
+            # repacks it in a second SHM segment sized in whole MiB.
+            bucket_bytes = (
+                int(comm_metadata["size"])
+                if "size" in comm_metadata
+                else shm.buf.nbytes
+            )
+            bucket_size_mb = max(1, (bucket_bytes + (1 << 20) - 1) >> 20)
+            if scope == "draft":
+                self.engine.load_draft_weights(
+                    weights(),
+                    expected_names=expected_names,
+                    bucket_size_mb=bucket_size_mb,
+                    mode="shm",
+                )
+            else:
+                extra = (
+                    {"joint_draft_pending": True}
+                    if self.draft_cotraining_enabled
+                    else {}
+                )
+                self.engine.load_weights(
+                    weights(), bucket_size_mb=bucket_size_mb, mode="shm", **extra
+                )
+            # The sender waits for a reply even on the final bucket. Only let
+            # it release the shared buffer after the engine has consumed it.
+            socket.send(b"")
         finally:
             if shm is not None:
                 shm.close()
@@ -790,13 +1027,51 @@ class ATOMRayServer:
     async def sleep(self, level: int = 2) -> bool:
         if self.engine is None:
             raise RuntimeError("ATOMRayServer.launch() must be called first.")
-        self.engine.sleep(level=level)
+        effective_level = int(level)
+        release_kv = effective_level >= 1
+        release_weights = effective_level >= 2
+        if not release_kv:
+            self.engine.sleep(level=effective_level)
+            return True
+        requested_resources_asleep = not self._kv_residency_ready and (
+            not release_weights or not self._weights_residency_ready
+        )
+        if requested_resources_asleep and not self._sleep_incomplete:
+            return True
+        self._kv_residency_ready = False
+        if release_weights:
+            self._weights_residency_ready = False
+        self._sleep_incomplete = True
+        self.engine.sleep(level=effective_level)
+        self._sleep_incomplete = False
         return True
 
     async def wake_up(self, tags: list[str] | None = None) -> bool:
         if self.engine is None:
             raise RuntimeError("ATOMRayServer.launch() must be called first.")
-        self.engine.wake_up(tags=tags or ["weights", "kv_cache"])
+        # An empty list has always meant "everything", as it did before the
+        # residency flags existed.
+        requested = set(tags) if tags else {"weights", "kv_cache"}
+        missing: list[str] = []
+        if "weights" in requested and not self._weights_residency_ready:
+            missing.append("weights")
+        if "kv_cache" in requested and not self._kv_residency_ready:
+            missing.append("kv_cache")
+        if not missing:
+            return True
+        if "kv_cache" in missing and not (
+            self._weights_residency_ready or "weights" in missing
+        ):
+            raise RuntimeError(
+                "cannot wake KV cache while rollout weights are not ready"
+            )
+        self.engine.wake_up(tags=missing)
+        if "weights" in missing:
+            self._weights_residency_ready = True
+        if "kv_cache" in missing:
+            self._kv_residency_ready = True
+        if self._weights_residency_ready and self._kv_residency_ready:
+            self._sleep_incomplete = False
         return True
 
     async def generation_pause_modes(self) -> list[str]:
@@ -899,16 +1174,9 @@ class ATOMRayServer:
         saying so. Checked before the rendezvous because a missing device here
         would otherwise surface as all nine ranks hanging for the full timeout.
         """
-        from pathlib import Path
+        from atomrl.utils.ib_devices import require_rdma
 
-        uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        if not uverbs or not (Path("/sys/class/infiniband") / hca).exists():
-            raise RuntimeError(
-                f"RDMA unavailable in ATOM rollout container: "
-                f"uverbs={[p.name for p in uverbs]}, hca={hca!r}"
-            )
-        if os.environ.get("NCCL_IB_DISABLE", "0") == "1":
-            raise RuntimeError("NCCL_IB_DISABLE=1 would force Socket transport")
+        uverbs = require_rdma(hca, "ATOM rollout container")
         return {
             "replica": self.replica_rank,
             "interface": interface,
@@ -1023,6 +1291,104 @@ class ATOMRayServer:
         self.engine = None
         return True
 
+    async def reload_joint_weights_from_path(
+        self, version_dir: str, version: int
+    ) -> bool:
+        """Load one immutable target+draft snapshot and publish it atomically."""
+        if self.engine is None:
+            raise RuntimeError(
+                "ATOMRayServer.launch() must be called before joint weight reload."
+            )
+        if not self.draft_cotraining_enabled:
+            raise RuntimeError("joint path reload requires online draft co-training")
+
+        from safetensors.torch import load_file
+
+        root = Path(version_dir).resolve()
+        manifest_path = root / "manifest.json"
+        if not manifest_path.is_file():
+            raise FileNotFoundError(
+                f"joint weight manifest is missing: {manifest_path}"
+            )
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get("format_version") != 1:
+            raise ValueError(
+                f"unsupported joint weight format {manifest.get('format_version')!r}"
+            )
+        if int(manifest.get("joint_version", -1)) != int(version):
+            raise ValueError(
+                f"joint weight version mismatch: manifest="
+                f"{manifest.get('joint_version')!r}, requested={version}"
+            )
+
+        def inspect(scope: str) -> tuple[Path, list[str], tuple[str, ...], int]:
+            section = manifest.get(scope)
+            if not isinstance(section, dict):
+                raise ValueError(  # noqa: TRY004
+                    f"joint weight manifest is missing {scope!r}"
+                )
+            relative = section.get("path")
+            expected = section.get("tensor_names")
+            if not isinstance(relative, str) or not isinstance(expected, list):
+                raise ValueError(  # noqa: TRY004
+                    f"invalid {scope} entry in joint weight manifest"
+                )
+            directory = (root / relative).resolve()
+            if not directory.is_relative_to(root) or not directory.is_dir():
+                raise FileNotFoundError(
+                    f"joint {scope} weight directory is missing: {directory}"
+                )
+            layout = _read_safetensors_layout(directory, f"joint {scope}")
+            if set(layout.tensor_names) != set(expected):
+                raise ValueError(
+                    f"joint {scope} tensor manifest mismatch: "
+                    f"expected={sorted(expected)!r}, "
+                    f"actual={sorted(layout.tensor_names)!r}"
+                )
+            return directory, layout.filenames, tuple(expected), layout.largest
+
+        self._begin_weight_update("policy", version)
+        try:
+            # Header reads touch every shard: keep them off the event loop.
+            policy, draft = await asyncio.to_thread(
+                lambda: (inspect("policy"), inspect("draft"))
+            )
+
+            def weights(source):
+                directory, filenames, _expected, _largest = source
+                for filename in filenames:
+                    yield from load_file(str(directory / filename)).items()
+
+            def load_joint() -> None:
+                with self.engine.weight_sync_session():
+                    self.engine.load_weights(
+                        weights(policy),
+                        bucket_size_mb=max(2048, -(-policy[3] // (1 << 20))),
+                        mode="shm",
+                        joint_draft_pending=True,
+                    )
+                    self._complete_weight_update("policy", version)
+                    self._begin_weight_update("draft", version)
+                    self.engine.load_draft_weights(
+                        weights(draft),
+                        expected_names=draft[2],
+                        bucket_size_mb=max(1, -(-draft[3] // (1 << 20))),
+                        mode="shm",
+                    )
+                    self._complete_weight_update("draft", version)
+
+            await asyncio.to_thread(load_joint)
+        except BaseException:
+            self._fail_weight_update()
+            raise
+        logger.info(
+            "ATOMRayServer[%d]: activated joint target+draft version %d from %s",
+            self.replica_rank,
+            version,
+            root,
+        )
+        return True
+
     async def reload_weights_from_path(self, weight_dir: str) -> bool:
         """Reload weights from a safetensors directory (for multi-GPU TP replicas)."""
         if self.engine is None:
@@ -1030,35 +1396,12 @@ class ATOMRayServer:
                 "ATOMRayServer.launch() must be called before reload_weights_from_path()."
             )
 
-        import json
-
         from safetensors.torch import load_file
 
-        def read_weight_metadata() -> tuple[list[str], int]:
-            index_path = os.path.join(weight_dir, "model.safetensors.index.json")
-            if os.path.exists(index_path):
-                with open(index_path) as index_file:
-                    index = json.load(index_file)
-                filenames = sorted(set(index["weight_map"].values()))
-            else:
-                filenames = sorted(
-                    name
-                    for name in os.listdir(weight_dir)
-                    if name.endswith(".safetensors")
-                )
-
-            largest_tensor = 0
-            for filename in filenames:
-                with open(os.path.join(weight_dir, filename), "rb") as weight_file:
-                    header_size = int.from_bytes(weight_file.read(8), "little")
-                    header = json.loads(weight_file.read(header_size))
-                for key, entry in header.items():
-                    if key != "__metadata__":
-                        begin, end = entry["data_offsets"]
-                        largest_tensor = max(largest_tensor, end - begin)
-            return filenames, largest_tensor
-
-        files, largest = await asyncio.to_thread(read_weight_metadata)
+        layout = await asyncio.to_thread(
+            _read_safetensors_layout, Path(weight_dir), "reload"
+        )
+        files, largest = layout.filenames, layout.largest
 
         def weight_iter():
             for fname in files:
@@ -1069,16 +1412,81 @@ class ATOMRayServer:
         # carries FP32 master weights: Qwen3-8B's embedding alone is 2.3 GiB.
         # Sized from the safetensors headers, which give every tensor's bytes.
         bucket_size_mb = max(2048, -(-largest // (1 << 20)))
-        self.engine.load_weights(
-            weight_iter(),
-            bucket_size_mb=bucket_size_mb,
-            mode="shm",
+        # Colocated replicas that each default to one OpenMP thread per core
+        # turn the bucket copies into contention: an eight-replica 30B reload
+        # took ten minutes, against seconds with a few threads each.
+        threads = torch.get_num_threads()
+        torch.set_num_threads(
+            min(threads, int(os.environ.get("ATOMRL_RELOAD_CPU_THREADS", "4")))
         )
+        try:
+            self.engine.load_weights(
+                weight_iter(),
+                bucket_size_mb=bucket_size_mb,
+                mode="shm",
+            )
+        finally:
+            torch.set_num_threads(threads)
         logger.info(
             "ATOMRayServer[%d]: reloaded weights from %s", self.replica_rank, weight_dir
         )
         self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
+
+
+class _SafetensorsLayout(NamedTuple):
+    filenames: list[str]
+    tensor_names: list[str]
+    # Bytes of the largest tensor: the smallest bucket that can carry it whole.
+    largest: int
+
+
+def _read_safetensors_layout(directory: Path, label: str) -> _SafetensorsLayout:
+    """Shard files, tensor names and largest tensor of a safetensors directory.
+
+    Reads only the shard headers. The shard list comes from the index when
+    there is one, which must then name exactly the tensors the shards hold;
+    a shard name must be a plain file inside *directory*.
+    """
+    index_path = directory / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text()).get("weight_map")
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"invalid {label} safetensors index")
+        indexed_names = set(weight_map)
+        filenames = sorted(set(weight_map.values()))
+    else:
+        indexed_names = None
+        filenames = sorted(path.name for path in directory.glob("*.safetensors"))
+    if not filenames:
+        raise FileNotFoundError(f"no {label} safetensors found in {directory}")
+    largest = 0
+    tensor_names: list[str] = []
+    for filename in filenames:
+        if (
+            not isinstance(filename, str)
+            or Path(filename).name != filename
+            or filename in {"", ".", ".."}
+        ):
+            raise ValueError(f"unsafe {label} safetensors filename {filename!r}")
+        # A shard may be a symlink (hub snapshots link their blobs); the bare
+        # filename check above already keeps it inside ``directory``.
+        shard_path = directory / filename
+        if not shard_path.is_file():
+            raise FileNotFoundError(
+                f"{label} safetensors shard is missing: {shard_path}"
+            )
+        with open(shard_path, "rb") as weight_file:
+            header_size = int.from_bytes(weight_file.read(8), "little")
+            header = json.loads(weight_file.read(header_size))
+        for name, entry in header.items():
+            if name != "__metadata__":
+                tensor_names.append(name)
+                begin, end = entry["data_offsets"]
+                largest = max(largest, int(end) - int(begin))
+    if indexed_names is not None and indexed_names != set(tensor_names):
+        raise ValueError(f"{label} safetensors index does not match shard headers")
+    return _SafetensorsLayout(filenames, tensor_names, largest)
 
 
 def _alignment_startup_dir() -> str:
@@ -1107,12 +1515,16 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         max_concurrency: int = 64,
         base_seed: int | None = None,
         launch_hook: LaunchHook = NULL_LAUNCH_HOOK,
+        draft_cotraining_enabled: bool = False,
+        initial_weight_version: int = 0,
     ) -> None:
         self.actor_wg = actor_wg
         self.model_name = model_name
         self.engine_kwargs = dict(engine_kwargs)
         self.max_concurrency = int(max_concurrency)
         self.base_seed = base_seed
+        self.draft_cotraining_enabled = bool(draft_cotraining_enabled)
+        self.initial_weight_version = int(initial_weight_version)
         self.num_replicas = actor_wg.num_workers
         self.servers: list = []
         self.launch_hook = launch_hook
@@ -1151,7 +1563,14 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         num_replicas = max(1, num_workers // atom_tp)
         self.num_replicas = num_replicas
 
-        true_vocab_size = self._get_true_vocab_size()
+        # The trainer passes the vocabulary it masks scoring with; only a run
+        # that did not is resolved here.
+        true_vocab_size = (
+            None
+            if "true_vocab_size" in self.engine_kwargs
+            else self._get_true_vocab_size()
+        )
+        gdn_state_overrides = self._gdn_state_overrides()
         # ATOM's no-eager compilation_config.level>0 rollout needs a live Dynamo, but the
         # FSDP2 training actors must stay on TORCHDYNAMO_DISABLE=1. Scope the opt-in to the
         # rollout actors here instead of letting the launcher export it process-tree wide.
@@ -1209,6 +1628,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 "ATOM_USE_TRITON_GEMM",
                 "AITER_CONFIG_GEMM_BF16",
                 "AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE",
+                "LUMEN_WEIGHT_TRANSFER_ZMQ_TIMEOUT_MS",
                 "VERL_ATOM_AGENT_LOG",
                 "VERL_MEMORY_AGENT_LOG",
             ):
@@ -1218,10 +1638,23 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             engine_kwargs = self._engine_kwargs_for_replica(r, job_id)
             if true_vocab_size is not None:
                 engine_kwargs.setdefault("true_vocab_size", int(true_vocab_size))
+            if gdn_state_overrides:
+                hf_overrides = dict(engine_kwargs.get("hf_overrides") or {})
+                for key, value in gdn_state_overrides.items():
+                    hf_overrides.setdefault(key, value)
+                engine_kwargs["hf_overrides"] = hf_overrides
             engine_kwargs.setdefault(
                 "disable_custom_all_reduce",
                 disable_custom_ar in ("1", "true", "True"),
             )
+            if atom_tp > 1:
+                # Forward the driver's choice even when custom all-reduce is on.
+                # Without its communicator, default to RCCL for all-gather too.
+                gather_key = "ATOM_USE_CUSTOM_ALL_GATHER"
+                if gather_key in os.environ:
+                    env_vars[gather_key] = os.environ[gather_key]
+                elif engine_kwargs["disable_custom_all_reduce"]:
+                    env_vars[gather_key] = "0"
 
             _dbg = os.environ.get("ATOMRL_DEBUG", "0") in ("1", "true", "True")
             if _dbg:
@@ -1257,6 +1690,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 engine_kwargs=engine_kwargs,
                 replica_rank=r,
                 base_seed=self.base_seed,
+                draft_cotraining_enabled=self.draft_cotraining_enabled,
+                initial_weight_version=self.initial_weight_version,
             )
             self.servers.append(server)
 
@@ -1265,11 +1700,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             "0" if dynamo_required else "<inherited>",
             os.environ.get("TORCHDYNAMO_DISABLE", "<unset>"),
         )
-        for i, s in enumerate(self.servers):
-            ray.get(s.launch.remote())
-            logger.info(
-                "ATOMReplicaManager: replica %d/%d launched.", i + 1, num_replicas
-            )
+        self._launch_servers()
         logger.info(
             "ATOMReplicaManager: launched %d colocated rollout replicas (atom_tp=%d, workers=%d).",
             num_replicas,
@@ -1277,11 +1708,61 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             num_workers,
         )
 
+    def _launch_servers(self) -> None:
+        """Start every replica's engine, one after another unless
+        ``ATOMRL_ATOM_PARALLEL_LAUNCH=1``.
+
+        Each replica loads its own copy of the weights from local disk.
+        Serial launch trades startup time for lower peak resource use.
+        """
+        import ray
+
+        n = len(self.servers)
+        if os.environ.get("ATOMRL_ATOM_PARALLEL_LAUNCH", "0") == "1":
+            ray.get([s.launch.remote() for s in self.servers])
+            logger.info("ATOMReplicaManager: %d replicas launched together.", n)
+            return
+        for i, s in enumerate(self.servers):
+            ray.get(s.launch.remote())
+            logger.info("ATOMReplicaManager: replica %d/%d launched.", i + 1, n)
+
     def _torch_compile_enabled(self) -> bool:
         """True when the ATOM engine will run torch.compile (no-eager or level>0)."""
         comp_cfg = self.engine_kwargs.get("compilation_config") or {}
         level = int(comp_cfg.get("level", 0) or 0)
         return level > 0 or not bool(self.engine_kwargs.get("enforce_eager", True))
+
+    def _gdn_state_overrides(self) -> dict[str, str]:
+        """Rollout opt-in to the fp32 GDN temporal state of a Qwen3.5-family model.
+
+        Native ATOM serves these models' state at the model dtype. The trainer
+        recurs in the checkpoint's declared ``mamba_ssm_dtype`` (normally fp32),
+        so an RL rollout asks for that dtype with an ``hf_overrides`` entry,
+        and a rollout that sampled from a bf16 state would score against a
+        different recurrence than the one training uses. Plain serving is not
+        affected.
+        """
+        try:
+            from transformers import AutoConfig
+
+            config = AutoConfig.from_pretrained(self.model_name, trust_remote_code=True)
+        except (ImportError, KeyError, OSError, ValueError) as exc:
+            # Not every model ATOM serves loads through AutoConfig, and the path may
+            # not be visible on the driver; those just keep the engine's own dtype.
+            logger.warning(
+                "ATOMReplicaManager: cannot read %s's config for GDN state dtype: %s",
+                self.model_name,
+                exc,
+            )
+            return {}
+        text = getattr(config, "text_config", config)
+        declared = str(getattr(text, "mamba_ssm_dtype", None)).removeprefix("torch.")
+        if (
+            getattr(text, "model_type", None) in ("qwen3_5_text", "qwen3_5_moe_text")
+            and declared == "float32"
+        ):
+            return {"mamba_ssm_dtype": "float32"}
+        return {}
 
     def _get_true_vocab_size(self) -> int | None:
         try:
@@ -1399,6 +1880,70 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         import ray
 
         return ray.get([s.get_capabilities.remote() for s in self.servers])
+
+    def get_mtp_statistics(self) -> dict[str, Any]:
+        """Aggregate cumulative speculative counters across every replica."""
+        import ray
+
+        snapshots = ray.get(
+            [server.get_mtp_statistics.remote() for server in self.servers]
+        )
+        enabled_indices = [
+            replica
+            for replica, stats in enumerate(snapshots)
+            if stats.get("enabled", False)
+        ]
+        disabled_indices = [
+            replica
+            for replica, stats in enumerate(snapshots)
+            if not stats.get("enabled", False)
+        ]
+        if enabled_indices and disabled_indices:
+            raise RuntimeError(
+                "mixed speculative statistics enabled state across replicas: "
+                f"enabled={enabled_indices}, disabled={disabled_indices}"
+            )
+        if not enabled_indices:
+            return {"enabled": False}
+        enabled = snapshots
+
+        distribution: dict[int, int] = {}
+        for stats in enabled:
+            for accepted, count in stats.get("distribution", {}).items():
+                position = int(accepted)
+                distribution[position] = distribution.get(position, 0) + int(count)
+
+        distribution = dict(sorted(distribution.items()))
+        total_steps = sum(distribution.values())
+        total_draft_tokens = sum(
+            int(stats.get("total_draft_tokens", 0)) for stats in enabled
+        )
+        total_accepted_tokens = sum(
+            int(stats.get("total_accepted_tokens", 0)) for stats in enabled
+        )
+        return {
+            "enabled": True,
+            # Kept replica-ordered so a caller taking two snapshots can detect
+            # one restarted actor even when growth on the other replicas hides
+            # the regression in the aggregate totals.
+            "replica_statistics": snapshots,
+            "total_steps": total_steps,
+            "total_draft_tokens": total_draft_tokens,
+            "total_accepted_tokens": total_accepted_tokens,
+            "acceptance_rate": (
+                total_accepted_tokens / total_draft_tokens
+                if total_draft_tokens
+                else 0.0
+            ),
+            "average_tokens_per_forward": (
+                1 + total_accepted_tokens / total_steps if total_steps else 0.0
+            ),
+            "distribution": distribution,
+            "distribution_percent": {
+                position: count / total_steps if total_steps else 0.0
+                for position, count in distribution.items()
+            },
+        }
 
     # ── RDMA weight transfer ──────────────────────────────────────────────
     #
@@ -1572,12 +2117,76 @@ class ATOMReplicaManager(EngineStatsPollMixin):
     def reload_weights_from_path(self, weight_dir: str) -> None:
         """Synchronously reload every replica before returning to the caller.
 
-        The ``ray.get`` barrier keeps temporary checkpoint paths valid until
-        all server actors have finished reading them.
+        Every replica settles before any error surfaces, so callers may delete
+        ``weight_dir`` as soon as this returns or raises.
         """
         import ray
 
-        ray.get([s.reload_weights_from_path.remote(weight_dir) for s in self.servers])
+        refs = [s.reload_weights_from_path.remote(weight_dir) for s in self.servers]
+        ray.wait(refs, num_returns=len(refs))
+        ray.get(refs)
+
+    def reload_joint_weights_from_path(
+        self,
+        version_dir: str,
+        version: int,
+        *,
+        timeout_s: float = 600.0,
+    ) -> None:
+        """Activate the same immutable target+draft version on every replica."""
+        import ray
+
+        timeout_s = float(timeout_s)
+        prepare_refs = [
+            server.prepare_joint_weight_update.remote(version)
+            for server in self.servers
+        ]
+        reload_refs: list = []
+        try:
+            ray.get(prepare_refs, timeout=timeout_s)
+            reload_refs = [
+                server.reload_joint_weights_from_path.remote(version_dir, version)
+                for server in self.servers
+            ]
+            ray.get(reload_refs, timeout=timeout_s)
+            statuses = ray.get(
+                [server.get_joint_weight_status.remote() for server in self.servers],
+                timeout=timeout_s,
+            )
+        except BaseException:
+            if reload_refs:
+                # Let every replica settle before the caller may delete the
+                # version directory a slower one is still reading.
+                with contextlib.suppress(Exception):
+                    ray.wait(
+                        reload_refs, num_returns=len(reload_refs), timeout=timeout_s
+                    )
+            fence_refs = [
+                server.fail_joint_weight_update.remote() for server in self.servers
+            ]
+            try:
+                ray.get(fence_refs, timeout=min(timeout_s, 30.0))
+            except BaseException:
+                logger.exception(
+                    "failed to fence every ATOM replica after joint reload failure"
+                )
+            raise
+        invalid = [
+            (replica, status)
+            for replica, status in enumerate(statuses)
+            if int(status.get("active_version", -1)) != int(version)
+            or bool(status.get("in_progress"))
+            or bool(status.get("failed"))
+        ]
+        if invalid:
+            ray.get(
+                [server.fail_joint_weight_update.remote() for server in self.servers],
+                timeout=min(timeout_s, 30.0),
+            )
+            raise RuntimeError(
+                f"joint version {version} was not activated on every ATOM replica: "
+                f"{invalid}"
+            )
 
     def shutdown(self) -> None:
         import ray
@@ -1590,3 +2199,153 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         stop_actors(self.servers, self._graceful_exit_s)
         self.servers = []
         self._graceful_exit_s = []
+
+
+# The Ray namespace the launcher creates the teacher actors in and the draft
+# trainer looks them up in.
+TEACHER_RAY_NAMESPACE = "atomrl-sddd"
+
+
+def _object_to_dict(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        result = dict(value)
+    else:
+        result = {
+            key: getattr(value, key)
+            for key in dir(value)
+            if not key.startswith("_") and not callable(getattr(value, key))
+        }
+    extra = result.pop("extra_args", None)
+    if isinstance(extra, dict):
+        result.update(extra)
+    return result
+
+
+def _assigned_gpu_ids() -> list[int]:
+    """GPUs Ray gave this actor; empty when not running as a Ray worker."""
+    import ray
+
+    # Asking an unconnected process for its GPUs makes Ray start a local
+    # cluster as a side effect, so only ask once Ray is already up.
+    if not ray.is_initialized():
+        return []
+    return [int(gpu) for gpu in ray.get_gpu_ids()]
+
+
+class AtomTeacherRayActor:
+    """Own one TP ATOM engine and publish hidden states to Mooncake.
+
+    The actor deliberately returns only tokens, masks, and Mooncake keys.  It
+    never returns hidden-state tensors through Ray's object store.
+    """
+
+    def __init__(
+        self,
+        config_path: str,
+        overrides: list[str],
+        replica_index: int,
+    ) -> None:
+        from atomrl.core.config import AtomRLConfig
+        from atomrl.engine.inference.atom_teacher_engine import AtomTeacherEngine
+
+        self.config = AtomRLConfig.from_yaml(config_path, overrides=overrides)
+        self.replica_index = replica_index
+        teacher_cfg = self.config.algorithm.teacher
+        spec_cfg = self.config.algorithm.spec_distill
+
+        if teacher_cfg.inference_backend != "atom":
+            raise ValueError("AtomTeacherRayActor requires inference_backend=atom")
+        if teacher_cfg.transport != "mooncake":
+            raise ValueError("AtomTeacherRayActor requires Mooncake transport")
+        if not self.config.mooncake.master_server_address:
+            raise ValueError(
+                "Mooncake master_server_address must be set before actor startup"
+            )
+
+        gpu_ids = _assigned_gpu_ids() or list(range(teacher_cfg.tensor_parallel_size))
+        if len(gpu_ids) != teacher_cfg.tensor_parallel_size:
+            raise RuntimeError(
+                f"replica {replica_index} received {len(gpu_ids)} GPUs, "
+                f"expected TP={teacher_cfg.tensor_parallel_size}: {gpu_ids}"
+            )
+
+        atom_config = _object_to_dict(teacher_cfg.atom)
+
+        self._engine = AtomTeacherEngine(
+            model_name=teacher_cfg.model_name or self.config.policy.model_name,
+            tensor_parallel_size=teacher_cfg.tensor_parallel_size,
+            gpu_ids=gpu_ids,
+            mooncake_config=self.config.mooncake,
+            transport="mooncake",
+            quantization=teacher_cfg.quantization,
+            atom_config=atom_config,
+            max_batch_size=max(1, int(self.config.policy.train_global_batch_size)),
+            max_seq_len=int(self.config.policy.max_total_sequence_length),
+            local_device=torch.device("cpu"),
+            aux_layer_ids=list(spec_cfg.aux_hidden_state_layer_ids or []),
+            key_prefix=f"atom_ray_t{replica_index}",
+            consume_hidden_states=False,
+            strict_engine_config=True,
+            worker_mooncake_from_config=True,
+        )
+        self._engine.start()
+
+    def process_prefill_batch(
+        self,
+        batch_id: int,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        loss_mask: torch.Tensor,
+    ) -> dict[str, Any]:
+        """Extract teacher states for a response already stored in the dataset."""
+        if (
+            input_ids.shape != attention_mask.shape
+            or input_ids.shape != loss_mask.shape
+        ):
+            raise ValueError(
+                "input_ids, attention_mask, and loss_mask must have identical shapes"
+            )
+        manifest = self._engine.extract_hidden_state_manifest(
+            input_ids.contiguous(),
+            attention_mask.contiguous(),
+        )
+        manifest.update(
+            {
+                "batch_id": int(batch_id),
+                "input_ids": input_ids,
+                "attention_mask": attention_mask,
+                "loss_mask": loss_mask,
+                "replica_index": self.replica_index,
+            }
+        )
+        return manifest
+
+    def export_static_weights(self, output_path: str) -> str:
+        """Write one shared copy for the draft ranks; avoid Ray tensor transfer."""
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f"{path.suffix}.tmp-{os.getpid()}")
+        norm_weight, norm_eps = self._engine.get_norm_weight()
+        torch.save(
+            {
+                "lm_head_weight": self._engine.get_lm_head_weight(),
+                "embed_weight": self._engine.get_embed_weight(),
+                "norm_weight": norm_weight,
+                "norm_eps": norm_eps,
+            },
+            tmp,
+        )
+        os.replace(tmp, path)
+        return str(path)
+
+    def identity(self) -> dict[str, Any]:
+        return {
+            "replica_index": self.replica_index,
+            "hostname": socket.gethostname(),
+            "gpu_ids": list(self._engine._gpu_ids),
+        }
+
+    def shutdown(self) -> None:
+        self._engine.shutdown()

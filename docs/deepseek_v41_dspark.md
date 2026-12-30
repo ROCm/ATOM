@@ -84,9 +84,9 @@ request's window; `validate_runtime --graph` is what asserts it does not.
 - Preemption replays only finalized host token IDs, excluding deferred output and
   draft placeholders. A replayed prefill discards stale deferred results for the
   same request ID. Output timing likewise counts finalized tokens only.
-- Greedy verification matches target argmax. Stochastic verification draws from
+- Greedy verification matches target argmax. Stochastic verification samples from
   each request's target distribution with independent noise per row, accepts
-  matching proposals, and stops at the first mismatch. Draws are broadcast before
+  matching proposals, and stops at the first mismatch. Samples are broadcast before
   rejection so all TP ranks commit the same prefix. This preserves the target
   sampling distribution; it is not probability-ratio rejection sampling and
   does not promise the latter's acceptance rate.

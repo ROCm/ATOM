@@ -96,7 +96,13 @@ class M3OffloadConnector(DenseOffloadConnector):
         self.chunk_size = int(cfg.chunk_size)
 
         try:
-            from lmcache.v1.lookup_client.factory import LookupClientFactory
+            from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+            LookupClientFactory = import_inprocess(
+                "lmcache.v1.lookup_client.factory",
+                "lmcache.inprocess.v1.lookup_client.factory",
+                "LookupClientFactory",
+            )
 
             self._lookup_server = LookupClientFactory.create_lookup_server(
                 self._engine, meta

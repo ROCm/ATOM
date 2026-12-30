@@ -184,7 +184,10 @@ def _cu_count(device):
 
 @functools.lru_cache
 def _lds_bytes(device):
-    return torch.cuda.get_device_properties(device).shared_memory_per_block
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return triton.runtime.driver.active.utils.get_device_properties(index)[
+        "max_shared_mem"
+    ]
 
 
 def _head_tile(rows, block_d, block_k, elem_bytes, lds_bytes):

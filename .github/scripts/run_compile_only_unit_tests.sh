@@ -4,11 +4,11 @@
 #
 # tests/compile_only holds every unit test that needs the aiter / triton /
 # FlyDSL stack but no GPU: kernels built for gfx950 and checked for what they
-# compile to, none launched. It runs with no GPU visible, so a test that
-# reaches for one fails here instead of passing in the wrong suite
-# (tests/compile_only/conftest.py). The compile-only env below is what lets
-# aiter and FlyDSL build without a device: without the arch and CU count each
-# process probes the GPU through rocminfo.
+# compile to, none launched. It runs with no GPU visible, and
+# tests/compile_only/conftest.py makes capability queries see no devices.
+# It rejects PyTorch initialization and low-level driver probes during the
+# guarded collection and test hooks. The environment below supplies the arch
+# and CU count so aiter and FlyDSL can build without running rocminfo.
 #
 # CI runs it beside the GPU suite in the same container
 # (.github/workflows/atom-gpu-unit-test.yaml): the GPU suite keeps one worker

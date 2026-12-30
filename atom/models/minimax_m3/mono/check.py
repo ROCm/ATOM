@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Layer-by-layer comparison of the mono path against the original modules.
 
 Debug only (``ATOM_MONO_CHECK=1``, meant for ``--enforce-eager``). The dense
@@ -169,6 +170,7 @@ def trace_logits(
     if isinstance(hidden, tuple):
         hidden = hidden[0]
     raw = causal_lm.compute_logits(hidden)
+    raw = raw.reshape(raw.shape[0], -1)
     pick = topk_select(raw, 1, tie="low")[1].view(-1)
     vals, ids = raw.float().topk(2, dim=-1)
     if rank == 0:

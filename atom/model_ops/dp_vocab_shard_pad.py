@@ -81,13 +81,13 @@ def _exact_pads(head, rows: int, rank: int, world: int) -> list[bool]:
     GEMM equals the replicated GEMM bitwise on random rows."""
     weight = head.weight
     vocab, dim = weight.shape
-    vshard = vocab // world
+    vocab_shard_size = vocab // world
     gen = torch.Generator(device=weight.device)
     gen.manual_seed(0)
     x = torch.randn(
         world * rows, dim, generator=gen, device=weight.device, dtype=torch.float32
     ).to(weight.dtype)
-    cols = slice(rank * vshard, (rank + 1) * vshard)
+    cols = slice(rank * vocab_shard_size, (rank + 1) * vocab_shard_size)
     # What each DP rank's replicated head computes for its own rows.
     ref = torch.cat(
         [head.local_logits(x[s * rows : (s + 1) * rows])[:, cols] for s in range(world)]
