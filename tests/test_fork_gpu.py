@@ -1,13 +1,15 @@
 """CPU regression tests for the fork GPU workflow and its hosted policy."""
 
 import importlib.util
+import io
 import json
 import os
+import runpy
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import yaml
@@ -56,6 +58,108 @@ class ForkGPU(unittest.TestCase):
         if recheck:
             return still_approved(1, "h", get)
         return decide(1, get)
+
+    def test_pr_eligibility(self):
+        self.pr["base"]["ref"] = "release"
+        self.assertEqual(self.check(), {})
+        self.assertFalse(self.check(recheck=True))
+        self.pr["base"]["ref"] = "main"
+        self.pr["state"] = "closed"
+        self.assertEqual(self.check(), {})
+        self.pr["state"] = "open"
+        self.pr["draft"] = True
+        self.assertEqual(self.check()["state"], "wait")
+        self.pr["draft"] = False
+        self.pr["head"]["repo"]["fork"] = False
+        self.assertEqual(self.check(), {})
+        self.pr["head"]["repo"] = None
+        self.assertEqual(self.check(), {})
+
+    def test_exact_paths_and_lookup_failures(self):
+        self.assertTrue(policy.relevant([{"filename": "pyproject.toml"}]))
+        self.assertFalse(
+            policy.relevant(
+                [{"filename": "pyproject.toml.bak"}, {"filename": "atomrl/file.py"}]
+            )
+        )
+        self.reviews.insert(0, {"state": "APPROVED", "user": None, "commit_id": "h"})
+        self.assertTrue(self.check(recheck=True))
+        for code in (403, 500):
+            with (
+                HTTPError("url", code, "error", {}, None) as error,
+                self.assertRaises(HTTPError),
+            ):
+                policy.approved(self.reviews, "h", Mock(side_effect=error))
+
+    def test_paged_api_and_script_entry(self):
+        prefix = "https://api.github.com/repos/ROCm/ATOM/"
+        url = "https://github.com/ROCm/ATOM/actions/runs/42"
+        files = "pulls/1/files?per_page=100&page="
+        reviews = "pulls/1/reviews?per_page=100&page="
+        statuses = "commits/h/statuses?per_page=100&page="
+        self.pr["changed_files"] = 101
+        responses = {
+            files + "1": [{"filename": f"docs/{i}.md"} for i in range(100)],
+            files + "2": self.files,
+            reviews + "1": self.reviews + [{"user": None, "state": "COMMENTED"}] * 99,
+            reviews + "2": [{**self.reviews[0], "state": "CHANGES_REQUESTED"}],
+            statuses + "1": [{"context": "Other"}] * 100,
+            statuses + "2": [{"context": "Fork GPU unit tests", "target_url": url}],
+        }
+        calls = []
+
+        def respond(request, timeout):
+            self.assertEqual(request.get_header("Authorization"), "Bearer fixture")
+            self.assertTrue(request.full_url.startswith(prefix))
+            path = request.full_url[len(prefix) :]
+            calls.append(path)
+            data = responses[path] if path in responses else self.get(path)
+            return io.BytesIO(json.dumps(data).encode())
+
+        env = {
+            "GITHUB_API_URL": "https://api.github.com",
+            "GITHUB_REPOSITORY": "ROCm/ATOM",
+            "GH_TOKEN": "fixture",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_RUN_ID": "42",
+            "HEAD_SHA": "h",
+            "MERGE_SHA": "m",
+            "RESULT": "success",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("urllib.request.urlopen", side_effect=respond),
+        ):
+            self.assertEqual(policy.decide(1)["state"], "wait")
+            self.assertFalse(policy.still_approved(1, "h"))
+            self.assertEqual(calls.count(reviews + "2"), 2)
+            self.assertIn(files + "2", calls)
+            responses[reviews + "2"] = []
+            with tempfile.TemporaryDirectory() as d:
+                event = Path(d) / "event"
+                event.write_text('{"number":1}')
+                output = Path(d) / "output"
+                with (
+                    patch.dict(
+                        os.environ,
+                        GITHUB_EVENT_PATH=str(event),
+                        GITHUB_OUTPUT=str(output),
+                    ),
+                    patch("sys.argv", [str(spec.origin)]),
+                ):
+                    runpy.run_path(spec.origin, run_name="__main__")
+                self.assertEqual(
+                    set(output.read_text().splitlines()),
+                    {"number=1", "head=h", "state=run", "merge=m"},
+                )
+            with (
+                patch("sys.argv", [str(spec.origin), "--report"]),
+                patch("subprocess.run") as post,
+            ):
+                runpy.run_path(spec.origin, run_name="__main__")
+                self.assertEqual(calls[-2:], [statuses + "1", statuses + "2"])
+                post.assert_called_once()
+                self.assertIn("state=success", post.call_args.args[0])
 
     def test_ordered_reviews(self):
         self.permissions = {"admin": True}
