@@ -66,6 +66,7 @@ class MemoryEngine:
 
 def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    c._unpulled = mc._UnpulledSends()
     c.is_producer = True
     c.tp_size = c.dcp_size = 1
     c.tp_rank = 0
