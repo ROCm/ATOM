@@ -65,8 +65,9 @@ class EngramStep:
 class EngramStaging:
     def __init__(self, uva, side_stream_collective=True):
         # ``side_stream_collective``: reassemble over TP on a private
-        # side-stream collective (default); False gathers on the compute
-        # stream. Fixed here, before any storage or IPC registration: a model
+        # collective (default), its state apart from the model's; core runs
+        # its all-gather inline on the compute stream (`start`). False
+        # gathers with the TP group on the compute stream. Fixed here, before any storage or IPC registration: a model
         # whose decode step is one persistent launch passes False (its
         # preparation graph and the side-stream collective cannot share the GPU).
         self.side_stream_collective = side_stream_collective
@@ -140,7 +141,8 @@ class EngramStaging:
             or self.local_width * group.world_size != host.embed_width
         ):
             logger.warning(
-                "engram: side-stream TP gather unsupported; using main stream"
+                "engram: private TP gather unsupported; using the TP group's"
+                " all-gather"
             )
             return
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
@@ -151,7 +153,10 @@ class EngramStaging:
         # the communicator's own pool, which stays at its smallest).
         collective = CustomAllreduce(group.cpu_group, host.device, max_size=1 << 20)
         if collective.disabled:
-            logger.warning("engram: private TP gather unavailable; using main stream")
+            logger.warning(
+                "engram: private TP gather unavailable; using the TP group's"
+                " all-gather"
+            )
             return
         # only IPC registers a buffer peers read in place: VMM registers a
         # copy made now, symm_mem registers nothing; and IPC exports no
@@ -161,7 +166,7 @@ class EngramStaging:
         if collective._use_vmm or collective._use_symm_mem or _expandable_segments():
             logger.warning(
                 "engram: private TP gather needs the IPC transport and a "
-                "non-expandable allocation; using main stream"
+                "non-expandable allocation; using the TP group's all-gather"
             )
             return
         collective.register_input_buffer(self.lookup)
@@ -323,8 +328,9 @@ class EngramStaging:
             # Inline: the snapshot looks the rows up itself, before the cursor
             # advance, and `join` has no fork to close. Taken
             # - under the private TP collective, every step: its all-gather is
-            #   then on the compute stream, ahead of every TP collective of the
-            #   forward on every rank. On a side stream nothing orders the two
+            #   then on the compute stream, after the embedding's TP reduce and
+            #   ahead of the layers' TP collectives, in that order on every
+            #   rank. On a side stream nothing orders the two
             #   across ranks, and ranks that start different ones first wait
             #   for each other forever (a collective's kernel holds its GPU
             #   until every rank has joined it);

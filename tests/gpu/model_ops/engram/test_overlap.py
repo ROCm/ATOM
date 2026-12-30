@@ -319,8 +319,8 @@ def exercise_replay(group=None, verify=False):
         # the private TP gather never forks (`EngramStaging.start`)
         assert group is None or staging._inline
         # Stand in for layer 0, including a main-stream collective for TP.
-        # Unequal work across ranks makes overlap with the independent
-        # side-stream communicator sensitive to accidental shared state.
+        # Unequal work across ranks makes state the private communicator
+        # accidentally shares with the TP group's show up here.
         for _ in range(rank + 1):
             torch.mm(x, x, out=y)
         if group is not None:
