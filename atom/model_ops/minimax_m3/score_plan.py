@@ -17,7 +17,6 @@ it.
 `index_topk` for the launch.
 """
 
-import inspect
 import logging
 
 from atom.config import M3_V4G_INDEX_DTYPE
@@ -58,14 +57,9 @@ def score_planner(index_cache_dtype: str | None, num_idx_heads: int, device):
         except (ImportError, AttributeError):
             why = "this aiter has no index_score_prefill_plan"
         else:
-            # Workgroups of 128 rows where they are the faster, short steps mostly; an
-            # aiter that does not know the argument has them of 256.
+            # Workgroups of 128 rows where they are the faster, short steps mostly.
             tiles = {}
-            if (
-                envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS > 0
-                and "short_tiles"
-                in inspect.signature(index_score_prefill_plan).parameters
-            ):
+            if envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS > 0:
                 tiles["short_tiles"] = True
 
             def plan(new_tokens, seq_lens):

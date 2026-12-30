@@ -79,31 +79,21 @@ def test_a_step_of_the_triton_scorer_has_none(m, op, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "step_rows, knows_tiles, new, planned",
+    "step_rows, new, planned",
     [
-        ("128", True, [16] * 8, [{"short_tiles": True}]),
-        ("128", False, [16] * 8, [{}]),
-        ("129", True, [16] * 8, []),
-        ("0", True, [16] * 8, []),
-        ("0", True, [2048], [{}]),  # the switch off: as before it, the tiles too
+        ("128", [16] * 8, [{"short_tiles": True}]),
+        ("129", [16] * 8, []),
+        ("0", [16] * 8, []),
+        ("0", [2048], [{}]),  # the switch off: as before it, the workgroups too
     ],
 )
 def test_short_requests_by_the_rows_of_the_step(
-    m, op, monkeypatch, step_rows, knows_tiles, new, planned
+    m, op, monkeypatch, step_rows, new, planned
 ):
-    """ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS: the plan is made where the scorer runs, and an
-    aiter that has workgroups of 128 rows is asked for them."""
+    """ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS: the plan is made where the scorer runs, and
+    may have workgroups of 128 rows."""
     made = []
-
-    def maker(new, seq, heads, device, *, short_tiles=False):
-        made.append({"short_tiles": True} if short_tiles else {})
-        return "plan"
-
-    def older(new, seq, heads, device):
-        made.append({})
-        return "plan"
-
-    op.index_score_prefill_plan = maker if knows_tiles else older
+    op.index_score_prefill_plan = lambda *a, **tiles: made.append(tiles) or "plan"
     monkeypatch.setenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", step_rows)
     plan = m.score_plan.score_planner("v4g_fp4", HEADS, "cuda")
     new = np.array(new)
