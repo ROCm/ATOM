@@ -319,8 +319,10 @@ class Workflow(unittest.TestCase):
         decision = next(
             step for step in policy_job["steps"] if step.get("id") == "check"
         )
+        self.assertEqual(decision["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(decision["run"], "python3 .github/scripts/fork_gpu.py")
         initial = policy_job["steps"][-1]
+        self.assertEqual(initial["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(initial["env"]["HEAD_SHA"], "${{ steps.check.outputs.head }}")
         self.assertEqual(initial["env"]["DECISION"], "${{ steps.check.outputs.state }}")
         self.assertIn('context="Fork GPU unit tests"', initial["run"])
@@ -552,6 +554,12 @@ docker() {
                         "COMPILE_RC": str(compile_only),
                     },
                 )
+                lines = result.stdout.splitlines()
+                if merge:
+                    self.assertEqual(lines[0], "::stop-commands::test-marker")
+                    self.assertEqual(lines[-1], "::test-marker::")
+                else:
+                    self.assertNotIn("::stop-commands::", result.stdout)
                 self.assertIn("GPU", result.stdout.splitlines())
                 self.assertIn("COMPILE", result.stdout.splitlines())
                 self.assertEqual(
@@ -579,7 +587,15 @@ docker() {
   case "$*" in
     "cp - test:/workspace") tar -xf - -C workspace ;;
     "cp .github/scripts test:/trusted-scripts") cp -r .github/scripts trusted-scripts ;;
+    "exec test bash -ec "*"pip uninstall -y atom"*)
+      [[ "$*" == *"find /workspace -mindepth 1 -delete"* ]] || exit 96
+      find workspace -mindepth 1 -delete ;;
+    "network disconnect bridge test") return 0 ;;
+    "inspect -f {{len .NetworkSettings.Networks}} test") echo 0 ;;
     "exec test bash -ec "*"pip install --no-index --no-deps --no-build-isolation"*)
+      echo candidate-output
+      [[ "$INSTALL_RC" == 0 ]] || return "$INSTALL_RC"
+      test ! -e workspace/.github/removed
       grep -qx candidate workspace/source
       test ! -e workspace/untracked
       echo installed > ready ;;
@@ -601,13 +617,21 @@ docker() {
                 "GITHUB_RUN_ATTEMPT": "2",
             }
 
-            def run(index):
-                subprocess.run(
+            def run(index, rc=0):
+                result = subprocess.run(
                     ["bash", "-eo", "pipefail", "-c", stub + steps[index]["run"]],
                     cwd=d,
-                    env=env,
-                    check=True,
+                    env={**env, "INSTALL_RC": str(rc)},
+                    capture_output=True,
+                    text=True,
+                    check=False,
                 )
+                self.assertEqual(result.returncode, rc, result.stderr)
+                if index == install:
+                    self.assertEqual(
+                        result.stdout.splitlines(),
+                        ["::stop-commands::marker", "candidate-output", "::marker::"],
+                    )
 
             (root / "workspace").mkdir()
             candidate = root / "candidate-1-2"
@@ -616,6 +640,8 @@ docker() {
                 scripts.mkdir(parents=True)
                 for name in ("run_gpu_unit_tests.sh", "run_compile_only_unit_tests.sh"):
                     (scripts / name).write_text(value)
+                if tree == root:
+                    (tree / ".github/removed").write_text("trusted-only")
                 (tree / "source").write_text(value)
                 subprocess.run(["git", "init", "-q"], cwd=tree, env=env, check=True)
                 subprocess.run(
@@ -644,6 +670,12 @@ docker() {
             self.assertEqual((root / "workspace/source").read_text(), "trusted")
             self.assertFalse((root / "workspace/untracked").exists())
             self.assertFalse((root / "workspace/.git").exists())
+            removed = root / "workspace/.github/removed"
+            self.assertTrue(removed.is_file())
+            run(disconnect)
+            self.assertFalse(removed.exists())
+            run(install, rc=7)
+            self.assertFalse((root / "ready").exists())
             run(install)
             self.assertTrue((root / "ready").exists())
             run(suites)
@@ -687,6 +719,7 @@ docker() {
             self.assertEqual(
                 steps[verify]["run"], "python3 -I .github/scripts/fork_gpu.py"
             )
+            self.assertEqual(steps[verify]["env"]["GH_TOKEN"], "${{ github.token }}")
             self.assertLess(verify, len(steps) - 1)
 
     def test_credentials_and_host_cleanup_excluded(self):
