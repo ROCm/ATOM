@@ -43,16 +43,23 @@ def mega(monkeypatch):
 def _method():
     """A MegaMoE method with only what init_prepare_finalize reads."""
     method = object.__new__(Method)
-    method.hidden_size = 64
-    method.intermediate_size = 32
     method.moe = SimpleNamespace(max_num_tokens=256)
     method.get_fused_moe_quant_config = lambda layer: None
     return method
 
 
+def _init(method):
+    """`init_prepare_finalize` on a layer with only the sizes it reads."""
+    method.init_prepare_finalize(
+        SimpleNamespace(
+            quant_method=method, hidden_size=512, intermediate_size_per_partition=256
+        )
+    )
+
+
 def _build(calls):
     """Build the instances."""
-    _method().init_prepare_finalize(SimpleNamespace())
+    _init(_method())
     return calls.built
 
 
@@ -75,7 +82,7 @@ def test_env_selects_the_quant_of_every_instance(monkeypatch, mega, raw, quant):
 def test_unknown_quant_fails_at_build(monkeypatch, mega, raw):
     monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", raw)
     with pytest.raises(ValueError, match="ATOM_MEGA_MOE_QUANT"):
-        _method().init_prepare_finalize(SimpleNamespace())
+        _init(_method())
     assert mega.built == []
 
 
@@ -139,7 +146,7 @@ def test_draft_and_target_instances_differ(monkeypatch, mega):
             checkpoint_a_quant_dtype="fp8_e4m3",
             is_draft=is_draft,
         )
-        method.init_prepare_finalize(SimpleNamespace())
+        _init(method)
     assert mega.built == ["a4w4", "a8w4"]
 
 

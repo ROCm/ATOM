@@ -68,8 +68,10 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import (
+    captured_decode_sizes,
     max_schedulable_decode,
     max_schedulable_decode_bs,
+    num_tokens_per_req,
 )
 from atom.model_engine.mixed_profile import (
     dp_decode_probe_shapes,
@@ -2143,6 +2145,10 @@ class ModelRunner:
                 self.device,
                 spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
+                # The draft q store's own width: a narrower candidate set
+                # (Muse Spark DFlash2's 16) is the scratch's and the warmup's
+                # build too.
+                num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             # Without a drafter there is no draft to sample, and a DSpark
@@ -5453,7 +5459,7 @@ class ModelRunner:
         # Set by this capture's priming; a capture failing before it must not
         # leave the last one's for the cap (a failed recapture sets it).
         self.primed_cache_bytes = 0
-        full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
+        full_q_len = num_tokens_per_req(self.config, hasattr(self, "drafter"))
         warmup_exchange(
             self.device, self.config.max_num_seqs * full_q_len, self.capture_vote
         )
@@ -5472,8 +5478,7 @@ class ModelRunner:
         start_time = time.time()
         # Config owns the declared ladder; the runner only narrows it to what
         # this deployment can actually schedule (see the bound below).
-        self.capture_sizes = self.config.capture_sizes
-        self.capture_sizes.sort(reverse=True)
+        ladder = sorted(self.config.capture_sizes, reverse=True)
 
         # Drop any capture size the scheduler could never produce. `schedule_decode`
         # bounds a decode batch two ways: at most `max_num_seqs` sequences, and at
@@ -5501,12 +5506,12 @@ class ModelRunner:
             max_seq_bs, self.config.max_num_batched_tokens, full_q_len
         )
         if tr_hybrid and sp_is_enabled():
-            self.capture_sizes = split_rows_graph_ladder(
-                self.capture_sizes, get_sp_world_size(), max_bs
-            )
-        oversized = [s for s in self.capture_sizes if s > max_bs]
+            ladder = split_rows_graph_ladder(ladder, get_sp_world_size(), max_bs)
+        # The one rule of which batch sizes get a graph, which the mono
+        # runners' AOT preloads read too (`aot_keys.graph_rows`).
+        self.capture_sizes = captured_decode_sizes(self.config, full_q_len, ladder)
+        oversized = [s for s in ladder if s not in self.capture_sizes]
         if oversized:
-            self.capture_sizes = [s for s in self.capture_sizes if s <= max_bs]
             logger.warning(
                 "cudagraph capture sizes %s exceed the schedulable batch size "
                 "min(max_num_seqs=%d, max_num_batched_tokens=%d // (mtp_k+1)=%d "

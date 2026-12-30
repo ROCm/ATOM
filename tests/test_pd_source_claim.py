@@ -67,11 +67,18 @@ def _mooncake(is_producer=True):
         pp_size=1,
         # Early handoff off: no early-handoff state may be touched.
         _speculative=False,
+        _aborted_sends=set(),
     )
 
 
 def _moriio(is_producer=True):
-    return _build(MoRIIOConnectorScheduler, is_producer)
+    return _build(
+        MoRIIOConnectorScheduler,
+        is_producer,
+        block_size=16,
+        dcp_size=1,
+        _push_keeps_prefix=False,
+    )
 
 
 def _seq(seq_id=7, **params):
@@ -243,6 +250,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     with stubbed_aiter():
         from atom.kv_transfer.disaggregation.mooncake.mooncake_connector import (
             MooncakeConnector,
+            _UnpulledSends,
         )
 
     sched = _mooncake()
@@ -254,6 +262,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     worker.is_producer = True
     worker.pp_size = 1
     worker._completed_prefills = {}
+    worker._unpulled = _UnpulledSends()
     worker._completed_prefills_lock = threading.Lock()
     worker._completed_prefills_cv = threading.Condition(worker._completed_prefills_lock)
     # The input contains no chunked requests; isolate its unrelated dispatcher.
