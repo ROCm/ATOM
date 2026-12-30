@@ -13,6 +13,8 @@ the long prefill instead of queueing them until its last chunk. The reserve is
 what the waiting heads would compute, capped.
 """
 
+import itertools
+import random
 import time
 import types
 from unittest import mock
@@ -20,7 +22,9 @@ from unittest import mock
 import pytest
 from aiter_stub import atom_without_aiter
 from conftest import MockConfig
+from test_multi_connector import FakeSchedSub
 
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ShortestFirstAdmission,
@@ -306,7 +310,7 @@ class TestPartialReserve:
 
     def test_no_reserve_when_the_head_cannot_be_allocated(self, seq_factory):
         sched = _reserve_sched(128)
-        sched.block_manager.can_allocate_memoized = lambda seq: -1
+        sched.block_manager.can_allocate_memoized = lambda seq, probe=None: -1
         *_, batch2 = _long_then_short(sched, seq_factory)
         assert list(batch2.num_scheduled_tokens) == [BUDGET]
 
@@ -335,8 +339,8 @@ def _partial_running(sched, seq_factory, *lens):
 
 
 class TestPartialReserveCount:
-    """`ShortestFirstAdmission.reserve` counts only the heads admission will prefill
-    now, whole, in order."""
+    """`ShortestFirstAdmission.reserve` counts the requests admission would take
+    now (`Scheduler._admission_walk`), whole, in order."""
 
     def test_whole_heads_in_order_until_one_does_not_fit(self, seq_factory):
         sched = _reserve_sched(200)
@@ -391,17 +395,23 @@ class TestPartialReserveCount:
         a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
         assert _reserve(sched, BUDGET) == 40
 
-    def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
+    def test_a_head_that_waits_for_an_in_flight_prefix_is_not_counted(
+        self, seq_factory
+    ):
+        """Phase 2 parks it and admits the one behind."""
         sched = _reserve_sched(200)
         a, _ = _partial_running(sched, seq_factory, 64, 40)
         sched._local_prefill_coalescing = True
-        sched._waits_for_inflight_prefix = lambda seq, cached: seq is a
-        # The 40 behind the waiting head is not counted either.
-        assert _reserve(sched, BUDGET) == 0
+        sched._waits_for_inflight_prefix = lambda seq, cached, admitted=(): seq is a
+        assert _reserve(sched, BUDGET) == 40
 
     def test_stops_at_the_remote_kv_slots(self, seq_factory):
+        """With an offload tier each request may need a slot for its load."""
         sched = _reserve_sched(200)
         _partial_running(sched, seq_factory, 64)
+        sched.kv_connector = FakeSchedSub(is_offload=True, offload_methods=True)
+        sched.kv_connector.admission_ready = lambda seq: True
+        assert _reserve(sched, BUDGET) == 64
         sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
         assert _reserve(sched, BUDGET) == 0
 
@@ -477,7 +487,7 @@ def _choose(age_s, reserve, **config):
 
 @SWITCHES
 def test_runs_with_an_offload_connector(age_s, reserve):
-    """The order is for servers with a KV offload tier, where it was measured."""
+    """The order runs beside a KV offload tier, whatever the tier's role."""
     for kv in (
         {},
         {"kv_connector": "lmcache_mp", "kv_role": "offload"},
@@ -677,6 +687,19 @@ class TestPrefillServer:
         got = _step(sched)
         assert late.id not in got and big.id not in got
 
+    def test_behind_a_passed_head_the_gate_held_requests_spend_the_bound(
+        self, prefill_server, seq_factory, clock
+    ):
+        """Three entries behind the head that is short of the pool: the last
+        is reached with a bound of three."""
+        sched = prefill_server(reserve=200, blocks=270)
+        _, *held, _ = _partial_running(sched, seq_factory, 200, 64, 64, 40)
+        sched.kv_connector.admission_ready = lambda seq: seq not in held
+        sched._prefix_bypass_limit = lambda: 2
+        assert _reserve(sched, BUDGET) == 0
+        sched._prefix_bypass_limit = lambda: 3
+        assert _reserve(sched, BUDGET) == 40
+
     def test_heads_short_of_the_pool_are_passed_as_far_as_phase_2_walks(
         self, prefill_server, seq_factory, clock
     ):
@@ -686,3 +709,70 @@ class TestPrefillServer:
         assert _reserve(sched, BUDGET) == 0
         sched._prefix_bypass_limit = lambda: 2
         assert _reserve(sched, BUDGET) == 40
+
+
+@pytest.mark.parametrize("trial", range(300))
+def test_the_reserve_is_what_phase_2_then_admits(monkeypatch, seq_factory, trial):
+    """Generated queues behind a long prefill in progress: requests that fit,
+    held at the admission gate, short of the pool, with a pending tier lookup
+    or a shared prefix on its way; on a P/D prefill server, which walks past a
+    blocked head, or not; under bypass bounds of 0, 1 and 16.
+
+    Phase 2 is asked twice. Left the whole reserve, it admits the requests the
+    count should hold: those that finish, up to the first that does not. Left
+    the count, it admits these and no other, and leaves none of it."""
+    monkeypatch.setattr(
+        "atom.kv_transfer.disaggregation.blocked_head_walk.WALK_PAST_MAX_S", 1e9
+    )
+    budget, cap = 1024, 512
+    chunked = 8000  # tokens of the prefill in progress
+
+    def step(reserve):
+        rng = random.Random(trial)
+        kinds = rng.choices(
+            "sgblp", [6, rng.choice([1, 9]), 2, 1, 1], k=rng.randint(1, 40)
+        )
+        sched = _sched(
+            budget,
+            reserve=cap,
+            max_len=8192,
+            blocks=chunked // 4 + rng.choice([60, 150, 5000]),
+            max_num_seqs=rng.choice([3, 6, 64]),
+        )
+        if rng.random() < 0.7:
+            sched.blocked_head_walk = BlockedHeadWalk()
+        bypass = rng.choice([0, 1, 16])
+        sched._prefix_bypass_limit = lambda: bypass
+        sched.add(seq_factory(list(range(chunked))))
+        _step(sched)
+        # Sizes on the chunk grid: the partial then takes exactly the rest.
+        queue = [
+            seq_factory([10000 + i, *range(64 * rng.choice([1, 1, 2, 3, 6]) - 1)])
+            for i in range(len(kinds))
+        ]
+        _add(sched, queue)
+        of = {seq.id: kind for seq, kind in zip(queue, kinds)}
+        bm = sched.block_manager
+        evaluate = bm._evaluate
+        bm._evaluate = lambda seq, *args, **kwargs: (
+            -1 if of.get(seq.id) == "b" else evaluate(seq, *args, **kwargs)
+        )
+        bm.shared_prefix_pending = lambda seq: of.get(seq.id) == "p"
+        conn = sched.kv_connector = FakeSchedSub()
+        conn.admission_ready = lambda seq: of.get(seq.id) != "g"
+        conn.lookup_pending = conn.lookup_would_defer = lambda seq: (
+            of.get(seq.id) == "l"
+        )
+        counted = _reserve(sched, budget)
+        if reserve is not None:
+            sched.prefill_order.reserve = lambda *_: reserve
+        got = _step(sched)
+        # In the order of the queue: whole prefills, and what a last one got.
+        took = [(queue.index(s), got[s.id], s.num_tokens) for s in queue if s.id in got]
+        return counted, took
+
+    counted, left_the_cap = step(cap)
+    whole = list(itertools.takewhile(lambda row: row[1] == row[2], left_the_cap))
+    assert counted == sum(tokens for _, tokens, _ in whole)
+    _, left_the_count = step(None)
+    assert left_the_count == whole
