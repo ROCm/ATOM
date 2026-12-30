@@ -379,11 +379,11 @@ class Glm5MonoKernel:
         self.sym_storage = self.peer_buffer.storage
         self.sym = self.peer_buffer.local_address
         self.peers = self.peer_buffer.addresses
-        self.launch = build_glm5_monokernel(
-            samples,
-            W.heads,
-            npes,
-            topk,
+        build_args = dict(
+            S=samples,
+            heads=W.heads,
+            npes=npes,
+            topk=topk,
             launches_per_step=launches_per_step,
             with_indexer=with_indexer,
             index_max_seq=index_max_seq,
@@ -408,6 +408,12 @@ class Glm5MonoKernel:
             ),
             indexer_cp=indexer_cp,
         )
+        # Every argument the launcher is built from. The layer is a launch argument,
+        # so a width's layers that share a runtime are one build: the runner holds
+        # one launcher a build to the gate (``runner._gate_shared``), since FlyDSL
+        # traces a launcher at every compile, even on a disk-cache hit.
+        self.build_args = tuple(sorted(build_args.items()))
+        self.launch = build_glm5_monokernel(**build_args)
 
     def debug(self, name: str, shape, dtype=torch.float32, pairs=True, bf2=False) -> torch.Tensor:
         """Values of a scratch mailbox (``(value, tag)`` pairs unless ``pairs=False``;
