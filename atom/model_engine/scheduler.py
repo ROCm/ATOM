@@ -1549,6 +1549,10 @@ class Scheduler:
         # requests added since the previous schedule, the delayer's to weigh
         self._arrived_requests = 0
         self._local_prefill_coalescing = False
+        # ATOM_PREFILL_FOLLOW: `_waits_for_inflight_prefix` without the local
+        # coalescer; the tokens of a running prompt worth waiting for.
+        self._follow_tokens: int = envs.ATOM_PREFILL_FOLLOW
+        self._num_prefill_steps = 0
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
@@ -1579,13 +1583,39 @@ class Scheduler:
         self._local_prefill_coalescing = delayer is not None and delayer.is_local
         self._inflight_prefix_wait = {}
 
+    @property
+    def _has_inflight_prefix_wait(self) -> bool:
+        """Whether admission holds a request for the prefix a running prefill
+        is computing: under the local coalescer, or with ATOM_PREFILL_FOLLOW."""
+        return self._local_prefill_coalescing or self._follow_tokens > 0
+
+    def _prefix_wait_clock(self) -> int:
+        """What the deadlines of `_inflight_prefix_wait` count: every tick under
+        the local coalescer, else the ticks that ran prefill. A pipeline head
+        that waits for its batches polls `schedule()` every millisecond, and
+        those ticks bring no prefill closer to its end."""
+        if self._local_prefill_coalescing:
+            return self._schedule_tick
+        return self._num_prefill_steps
+
     def _wait_for_inflight_prefix(self, seq: Sequence, cached_tokens: int) -> bool:
-        """Bounded wait for a hybrid producer's planned prompt-end checkpoint."""
+        """Bounded wait for the prompt end a running prefill will leave."""
         if not self._waits_for_inflight_prefix(seq, cached_tokens):
             return False
-        self._inflight_prefix_wait.setdefault(
-            seq.id, self._schedule_tick + self.prefill_delayer.ttft_max_ticks
-        )
+        if seq.id not in self._inflight_prefix_wait:
+            if self._local_prefill_coalescing:
+                limit = self.prefill_delayer.ttft_max_ticks
+            else:
+                limit = max(envs.ATOM_PREFILL_DELAYER_TTFT_MAX_TICKS, 1)
+            self._inflight_prefix_wait[seq.id] = self._prefix_wait_clock() + limit
+            if self._follow_tokens:
+                logger.info(
+                    "Request %s (%d prompt tokens, %d cached) waits for a running "
+                    "prefill of the prompt it starts with",
+                    seq.id,
+                    seq.num_prompt_tokens,
+                    cached_tokens,
+                )
         return True
 
     def _waits_for_inflight_prefix(
@@ -1598,17 +1628,18 @@ class Scheduler:
         `admitted`: `(seq, start, chunk)` of the prefills an admission walk
         counts as running ahead of `seq`."""
         bm = self.block_manager
-        if (
-            not bm.enable_prefix_caching
-            or not bm.state.enabled
-            or bm.state_checkpoint_interval_tokens == 0
-            or not seq.has_per_req_cache
-            or seq.multimodal_data is not None
-        ):
+        if not bm.enable_prefix_caching or seq.multimodal_data is not None:
+            return False
+        is_stateful = bm.state.enabled and seq.has_per_req_cache
+        if is_stateful:
+            if bm.state_checkpoint_interval_tokens == 0:
+                return False
+        elif not self._follow_tokens:
             return False
         deadline = self._inflight_prefix_wait.get(seq.id)
-        if deadline is not None and self._schedule_tick >= deadline:
+        if deadline is not None and self._prefix_wait_clock() >= deadline:
             return False
+        min_gain = self._follow_tokens or self.max_num_batched_tokens
         producers = itertools.chain(
             (
                 (producer, producer.num_cached_tokens)
@@ -1618,26 +1649,35 @@ class Scheduler:
             ((producer, start) for producer, start, _ in admitted),
         )
         for producer, num_cached_tokens in producers:
-            anchor = producer.checkpoint_end_pos
+            if is_stateful:
+                anchor = producer.checkpoint_end_pos
+            else:  # its last full block, short of the token a prefill must run
+                hbs = bm.hash_block_size
+                anchor = (producer.num_prompt_tokens - 1) // hbs * hbs
             if (
-                num_cached_tokens >= anchor
-                or anchor - cached_tokens < self.max_num_batched_tokens
+                (
+                    num_cached_tokens >= anchor
+                    and not self._prefill_is_in_pipeline(producer)
+                )
+                or anchor - cached_tokens < min_gain
                 or anchor >= seq.num_prompt_tokens
                 or producer.multimodal_data is not None
                 or producer.cache_seed != seq.cache_seed
             ):
                 continue
-            keepers = bm.checkpointers_at(
-                producer,
-                anchor,
-                # A fork needs room both to preserve the producer's state and
-                # to restore it in the consumer's first forward.
-                min(producer.num_prompt_tokens - anchor, seq.num_tokens - anchor),
-            )
-            if not keepers or any(
-                cache.applies(seq) and cache not in keepers for cache in bm.state_caches
-            ):
-                continue
+            if is_stateful:
+                keepers = bm.checkpointers_at(
+                    producer,
+                    anchor,
+                    # A fork needs room both to preserve the producer's state and
+                    # to restore it in the consumer's first forward.
+                    min(producer.num_prompt_tokens - anchor, seq.num_tokens - anchor),
+                )
+                if not keepers or any(
+                    cache.applies(seq) and cache not in keepers
+                    for cache in bm.state_caches
+                ):
+                    continue
             # Reject divergent heads cheaply; equal long buffers stay in NumPy.
             head = min(anchor, 64)
             if (
@@ -1651,6 +1691,12 @@ class Scheduler:
             ):
                 return True
         return False
+
+    def _prefill_is_in_pipeline(self, seq: Sequence) -> bool:
+        """Whether chunks of `seq`'s first prefill are still in the pipeline (PP).
+        There `num_cached_tokens` counts a chunk when it is scheduled, but its
+        blocks and its checkpoint are filed only when it retires."""
+        return self.advance_on_schedule and seq.num_tokens == seq.num_prompt_tokens
 
     def _finish_rejected_waiting_requests(self) -> None:
         """Finish, at the start of a tick and before anything probes the
@@ -2151,7 +2197,7 @@ class Scheduler:
                 else self._wait_for_inflight_prefix
             )
             if (
-                self._local_prefill_coalescing
+                self._has_inflight_prefix_wait
                 and (not needs_remote_load or self._connector_flag("is_offload"))
                 and waits_for_prefix(
                     seq, max(resume, seq.offload_joint.kv_prefix_tokens)
@@ -4163,6 +4209,7 @@ class Scheduler:
                 ):
                     self.block_manager.checkpoint_when_scheduled(seq, planned_end)
 
+        self._num_prefill_steps += num_seqs_prefill > 0
         total_tokens_num_prefill = sum(num_scheduled_tokens)
         if self._tick_cost_limit < math.inf:
             self._log_prefill_balance(total_tokens_num_prefill)
@@ -5901,7 +5948,7 @@ class Scheduler:
                 state.skip(seq.id, "unaligned_hbm")
                 state.settled.add(seq.id)
                 continue
-            if self._local_prefill_coalescing and self._wait_for_inflight_prefix(
+            if self._has_inflight_prefix_wait and self._wait_for_inflight_prefix(
                 seq,
                 max(
                     hbm_probe.num_cached_blocks * hbs,

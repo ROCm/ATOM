@@ -2,21 +2,28 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Which partial prefill takes its chunk first (ATOM_PREFILL_TAIL_FIRST,
-`prefill_order.TailFirstOrder`)."""
+`prefill_order.TailFirstOrder`), and a waiting request that waits for the
+running prefill of the prompt it starts with (ATOM_PREFILL_FOLLOW,
+`Scheduler._waits_for_inflight_prefix` without the local coalescer)."""
 
+import random
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 from conftest import MockConfig
 from test_prefill_short_first import _Delayer
+from test_scheduler_early_load import _Connector
 from test_state_checkpoint import DEFAULT_STATE_RUNTIME
 
 from atom.model_engine.prefill_order import (
+    ARRIVAL_ORDER,
+    ArrivalOrder,
     ShortestFirstAdmission,
     TailFirstOrder,
 )
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
-from atom.model_engine.sequence import Sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
 
 BLOCK = 4
@@ -26,8 +33,9 @@ class _Engine:
     """A scheduler and the engine loop around it: `depth` batches in flight (a
     pipeline's), each retired `depth - 1` steps after it was scheduled."""
 
-    def __init__(self, monkeypatch, *, tail=0, stateful=False, **config):
+    def __init__(self, monkeypatch, *, tail=0, follow=0, stateful=False, **config):
         monkeypatch.setenv("ATOM_PREFILL_TAIL_FIRST", str(tail))
+        monkeypatch.setenv("ATOM_PREFILL_FOLLOW", str(follow))
         config = {
             "max_num_seqs": 8,
             "num_kvcache_blocks": 2000,
@@ -213,3 +221,266 @@ def test_tail_first_is_refused_where_it_would_not_apply(monkeypatch):
     monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "8")
     with pytest.raises(ValueError, match="ATOM_PREFILL_SHORT_FIRST_ROWS"):
         _Engine(monkeypatch, tail=64)
+
+
+# ── ATOM_PREFILL_FOLLOW ─────────────────────────────────────────────────────
+
+LEADER = range(1000, 1600)
+stateful = pytest.mark.parametrize("stateful", [False, True])
+
+
+def _leader_and_follower(engine, longer=8):
+    leader = engine.add(LEADER)
+    engine.step()
+    assert leader.is_partial_prefill
+    return leader, engine.add([*LEADER, *range(longer)])
+
+
+@stateful
+@pytest.mark.parametrize("pp", [1, 2, 4])
+@pytest.mark.parametrize("longer", [0, 8])
+def test_a_follower_resumes_at_the_prompt_end(monkeypatch, stateful, pp, longer):
+    """It computes what it adds and at most the last block of the shared part.
+    `pp`: the blocks and the checkpoint are filed only when a chunk retires."""
+    engine = _Engine(
+        monkeypatch, follow=64, stateful=stateful, pipeline_parallel_size=pp
+    )
+    _, follower = _leader_and_follower(engine, longer)
+    engine.drain()
+    assert engine.computed[follower.id] <= longer + 3 * BLOCK
+
+
+@pytest.mark.parametrize("follow, waits", [(0, False), (596, True), (600, False)])
+def test_it_waits_only_for_enough_tokens(monkeypatch, follow, waits):
+    engine = _Engine(monkeypatch, follow=follow, max_num_batched_tokens=2048)
+    leader = engine.add(LEADER)
+    follower = engine.add([*LEADER, 1, 2, 3])
+    other = engine.add(range(5000, 5008))
+    taken = dict(engine.step())
+    assert leader.id in taken
+    assert (follower.id in taken) is not waits
+    # It keeps its place and lets the one behind it pass.
+    assert other.id in taken
+    assert engine.sched._inflight_prefix_wait.keys() == (
+        {follower.id} if waits else set()
+    )
+    engine.drain()
+    assert not engine.sched._inflight_prefix_wait
+
+
+@stateful
+@pytest.mark.parametrize("end", ["aborted", "preempted"])
+def test_the_wait_ends_with_the_leader(monkeypatch, stateful, end):
+    engine = _Engine(monkeypatch, follow=64, stateful=stateful)
+    leader, follower = _leader_and_follower(engine)
+    assert follower.id not in dict(engine.step())
+    if end == "aborted":
+        engine.sched.abort_request(leader.id)
+        assert not engine.sched._waits_for_inflight_prefix(follower, 0)
+        engine.drain()
+        assert engine.computed[leader.id] < 600
+    else:  # back at the head of the queue: it goes first again, once
+        engine.preempt(leader)
+        engine.drain()
+        assert engine.computed[follower.id] <= 8 + 3 * BLOCK
+
+
+@pytest.mark.parametrize("pp", [1, 2])
+@pytest.mark.parametrize("max_tokens", [1, 50])
+def test_a_prompt_end_that_is_gone_is_computed(monkeypatch, pp, max_tokens):
+    """The leader leaves nothing to resume from, and has finished or decodes:
+    there is nothing to wait for."""
+    engine = _Engine(monkeypatch, follow=64, pipeline_parallel_size=pp)
+    leader = engine.add(LEADER, max_tokens=max_tokens)
+    while leader.num_completion_tokens == 0:
+        engine.step()
+    engine.sched.block_manager.clear_cache()
+    follower = engine.add([*LEADER, *range(8)])
+    engine.step()
+    assert follower in engine.sched.running
+    engine.drain()
+    assert engine.computed[follower.id] == 608
+
+
+@pytest.mark.parametrize("interval, waits", [(-1, True), (0, False)])
+def test_no_wait_for_a_prompt_end_without_a_checkpoint(monkeypatch, interval, waits):
+    """With per-request state there is nothing to resume from."""
+    engine = _Engine(
+        monkeypatch,
+        follow=64,
+        stateful=True,
+        state_checkpoint_interval_tokens=interval,
+    )
+    _, follower = _leader_and_follower(engine)
+    assert engine.sched._waits_for_inflight_prefix(follower, 0) is waits
+    engine.drain()
+
+
+@stateful
+def test_requests_that_start_with_each_other_all_finish(monkeypatch, stateful):
+    """Two equal prompts and a chain: only a running request is waited for, so
+    no two wait for each other."""
+    engine = _Engine(monkeypatch, follow=64, stateful=stateful)
+    chain = [[*LEADER, *range(n)] for n in (0, 0, 200, 200, 400)]
+    seqs = [engine.add(tokens) for tokens in reversed(chain)]
+    seqs += [engine.add(tokens) for tokens in chain]
+    engine.drain()
+    assert engine.computed.keys() == {seq.id for seq in seqs}
+
+
+def test_the_wait_is_bounded(monkeypatch):
+    """By ATOM_PREFILL_DELAYER_TTFT_MAX_TICKS steps that ran prefill. Steps that
+    ran none, as a pipeline head polls them, do not count."""
+    monkeypatch.setenv("ATOM_PREFILL_DELAYER_TTFT_MAX_TICKS", "3")
+    engine = _Engine(monkeypatch, follow=64, pipeline_parallel_size=2)
+    sched = engine.sched
+    sched.set_prefill_delayer(delayer := _Delayer())
+    _, follower = _leader_and_follower(engine)
+    sched.long_prefill_token_threshold = 64  # leaves room beside the leader
+    engine.step()
+    delayer.allow = False
+    for _ in range(20):
+        assert not sched.schedule()[0].req_ids
+    delayer.allow = True
+    steps = [follower.id in dict(engine.step()) for _ in range(3)]
+    assert steps == [False, False, True]
+
+
+def test_the_prefill_probes_do_not_count_a_follower(monkeypatch):
+    """A DP rank votes with the same answer admission gives, so no group step
+    is spent on a request that then waits."""
+    engine = _Engine(monkeypatch, follow=64, max_num_batched_tokens=640)
+    sched = engine.sched
+    sched.add(leader := Sequence(list(LEADER), BLOCK))
+    engine.add([*LEADER, 1, 2, 3])
+    walk = sched._admission_walk(640, 0)
+    assert [seq.id for seq, _, _ in walk.admitted] == [leader.id]
+    assert not sched._inflight_prefix_wait  # asking starts no deadline
+    assert [q for q, _ in engine.step()] == [leader.id]
+
+
+def test_the_partial_reserve_keeps_nothing_for_a_follower(monkeypatch):
+    """Its 104 tokens would fit the reserve and cut the leader's last chunk of
+    100 short, but it waits."""
+    monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "120")
+    engine = _Engine(monkeypatch, follow=64, max_num_batched_tokens=192)
+    leader = engine.add(LEADER[:484])
+    engine.step()
+    engine.step()
+    engine.add([*LEADER[:484], *range(4)])
+    assert engine.step() == [(leader.id, 100)]
+    engine.drain()
+
+
+def test_a_pd_receive_does_not_wait(monkeypatch):
+    """Its KV comes from the prefill server: it computes nothing twice."""
+    engine = _Engine(monkeypatch, follow=64, long_prefill_token_threshold=64)
+    sched = engine.sched
+    _, follower = _leader_and_follower(engine)
+    for name in ("_query_connector_prefill_match", "_confirm_remote_load_after_alloc"):
+        monkeypatch.setattr(sched, name, lambda seq, *_, **__: seq is follower)
+    sched.schedule()
+    assert follower.status is SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert not sched._inflight_prefix_wait
+
+
+@stateful
+def test_a_follower_on_a_pd_producer(monkeypatch, stateful):
+    """A handoff request ends at its first token; its prompt end stays."""
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    with mock.patch("atom.utils.forward_context.get_kvconnector", return_value=None):
+        engine = _Engine(
+            monkeypatch, follow=64, stateful=stateful, kv_transfer_config=producer
+        )
+    assert engine.sched.caps_handoff_output
+    _, follower = _leader_and_follower(engine)
+    engine.drain()
+    assert engine.computed[follower.id] <= 8 + 3 * BLOCK
+
+
+class _Tier(_Connector):
+    """An offload tier that loads early and holds the first `hit` tokens."""
+
+    def __init__(self, hit):
+        super().__init__()
+        self.match = (hit, True)
+
+    def should_park_partial_prefill_for_load(self, seq):
+        return False
+
+
+@pytest.mark.parametrize("hit, loads", [(32, False), (596, True)])
+def test_a_tier_load_waits_unless_it_brings_the_prompt_end(monkeypatch, hit, loads):
+    """The early load starts it on any step, ahead of admission: it asks too."""
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    engine = _Engine(monkeypatch, follow=64)
+    _, follower = _leader_and_follower(engine)
+    engine.sched.kv_connector = _Tier(hit)
+    engine.sched.schedule()
+    assert (follower.status is SequenceStatus.WAITING_FOR_REMOTE_KVS) is loads
+    assert (follower.id in engine.sched._inflight_prefix_wait) is not loads
+
+
+# ── Both ────────────────────────────────────────────────────────────────────
+
+
+def _random_load(engine, seed):
+    """Prompts that share prefixes, extend or repeat each other, arriving at
+    random, with aborts and preemptions; the schedule, step by step."""
+    rng = random.Random(seed)
+    prompts, seqs, steps = [], [], []
+    for _ in range(120):
+        for _ in range(rng.choice([0, 0, 1, 2])):
+            base = rng.choice([[], [], *prompts[-6:]])
+            cut = rng.choice([len(base), len(base), rng.randrange(len(base) + 1)])
+            fresh = rng.choice([0, 3, 20, 90, 700]) or 1
+            tokens = base[:cut] + [rng.randrange(9999) for _ in range(fresh)]
+            if base and rng.random() < 0.3:
+                tokens = base
+            prompts.append(tokens[:3000])
+            seqs.append(engine.add(prompts[-1]))
+        steps.append(engine.step())
+        partial = [seq for seq in engine.sched.running if seq.is_partial_prefill]
+        if partial and not engine.in_flight and rng.random() < 0.05:
+            engine.preempt(rng.choice(partial))
+        if seqs and rng.random() < 0.05:
+            engine.sched.abort_request(rng.choice(seqs).id)
+    first = seqs[0].id
+    while engine.sched.waiting or engine.sched.running or engine.in_flight:
+        steps.append(engine.step())
+        assert len(steps) < 3000, "a request is still there"
+    return [[(q - first, n) for q, n in step] for step in steps]
+
+
+CONFIGS = [
+    pytest.param({}, id="kv"),
+    pytest.param({"stateful": True}, id="state"),
+    pytest.param({"long_prefill_token_threshold": 64}, id="capped"),
+    pytest.param({"pipeline_parallel_size": 4}, id="pp"),
+    pytest.param({"num_kvcache_blocks": 800}, id="small-pool"),
+]
+
+
+@pytest.mark.parametrize("config", CONFIGS)
+def test_a_random_load_finishes_with_both_on(monkeypatch, config):
+    for seed in range(6):
+        engine = _Engine(monkeypatch, tail=10**9, follow=64, **config)
+        for step in _random_load(engine, seed):
+            assert sum(n for _, n in step) <= 128
+        assert not engine.sched._inflight_prefix_wait
+        assert engine.sched._partial_prefill_count == 0
+
+
+@pytest.mark.parametrize("config", CONFIGS)
+def test_off_schedules_as_before(monkeypatch, config):
+    """Unset or 0: arrival order, and the wait the local coalescer has always
+    had and nobody else."""
+    for seed in range(6):
+        engine = _Engine(monkeypatch, **config)
+        assert engine.sched.prefill_order is ARRIVAL_ORDER
+        steps = _random_load(engine, seed)
+        reference = _Engine(monkeypatch, **config)
+        with monkeypatch.context() as patch:
+            patch.setattr(ArrivalOrder, "partials", lambda self, sched: sched.running)
+            patch.setattr(Scheduler, "_has_inflight_prefix_wait", False)
+            assert _random_load(reference, seed) == steps
