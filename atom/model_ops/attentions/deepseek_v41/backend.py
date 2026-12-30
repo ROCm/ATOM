@@ -174,7 +174,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # the scheduler's slot index directly.
         return pool_slots
 
-    def __init__(self, model_runner):
+    def __init__(self, model_runner, *, side_stream_collective: bool | None = None):
         self.block_size = model_runner.block_size
         super().__init__(model_runner)
         model_runner.forward_vars.update(
@@ -316,6 +316,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # the single-launch decode step's one verdict: the Engram staging below
         # and the step's install (``install_single_step``) both read it
         self.single_step_planned = _single_step_planned(model_runner)
+        if side_stream_collective is False and self.single_step_planned:
+            raise RuntimeError("Compact TP4 cannot run the single-launch step")
         self.cache = self.copies = self.engram = None
         self.dummy_weights = bool(model_runner.config.load_dummy)
         if not self.dummy_weights and self.config.engram_layer_ids:
@@ -327,7 +329,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 # a persistent single-launch decode step (gfx1250 mono) cannot
                 # share the GPU with a side-stream collective: decided here,
                 # before the staging's storage and IPC registration
-                side_stream_collective=not self.single_step_planned,
+                side_stream_collective=(
+                    not self.single_step_planned
+                    if side_stream_collective is None
+                    else side_stream_collective
+                ),
             )
 
     step_planners = ()

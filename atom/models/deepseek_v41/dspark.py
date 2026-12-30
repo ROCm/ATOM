@@ -282,6 +282,8 @@ def _markov_pick_block(
 
 
 class DeepseekV41DSpark(DSparkDraftModel):
+    draft_block_cls = DraftBlock
+
     # Same checkpoint and the same layer types as the backbone, so its rules are
     # referenced rather than restated and the two cannot drift apart. The rule
     # on top is the draft's alone: this checkpoint names the Markov tables after
@@ -345,7 +347,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
             # The stage index, not the topology's layer id: this prefix names
             # the module's own parameters, and `nn.ModuleList` numbers them
             # from zero -- which is also how the checkpoint numbers them.
-            DraftBlock(
+            self.draft_block_cls(
                 draft,
                 spec,
                 i,
@@ -530,6 +532,25 @@ class DeepseekV41DSpark(DSparkDraftModel):
             out = out_for(state.residual.shape[:-2].numel())
         return state.stream_mean(out=out).reshape(-1, hidden)
 
+    def _project_context_kv(
+        self,
+        taps,
+        weight,
+        weight_scale,
+        native_a8_group_rows,
+        num_layers: int,
+        output_size_per_linear: int,
+    ):
+        # main_norm lands in bf16 and the GEMM quantizes that, as the original
+        # model rounds.
+        return native_quant_linear(
+            self.project_context(taps),
+            weight,
+            weight_scale,
+            weight_group_rows=native_a8_group_rows,
+            weight_preshuffled=weight.is_shuffled,
+        ).unflatten(-1, (num_layers, output_size_per_linear))
+
     def project_context(self, taps):
         """`main_norm(main_proj(concat(taps)))` as `[1, N, hidden]`."""
         return self.mtp[0].main_norm(self._project_taps(taps))
@@ -587,15 +608,14 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 cache.write_window(attention.spec.layer_id, keys, step)
             return
         weight, weight_scale, native_a8_group_rows, output_size_per_linear = fused
-        # main_norm lands in bf16 and the GEMM quantizes that, as the original
-        # model rounds.
-        kv = native_quant_linear(
-            self.project_context(taps),
+        kv = self._project_context_kv(
+            taps,
             weight,
             weight_scale,
-            weight_group_rows=native_a8_group_rows,
-            weight_preshuffled=weight.is_shuffled,
-        ).unflatten(-1, (len(layers), output_size_per_linear))
+            native_a8_group_rows,
+            len(layers),
+            output_size_per_linear,
+        )
         tail = self._draft_kv_tail_fusion()
         if tail is None:
             # Concatenating the per-stage norms puts the stage axis in front,

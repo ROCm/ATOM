@@ -43,6 +43,7 @@ from .moe import MoE
 
 class Block(nn.Module):
     attention_cls = Attention
+    moe_cls = MoE
 
     def __init__(
         self,
@@ -63,7 +64,7 @@ class Block(nn.Module):
         )
         # FusedMoE names its parameters from this prefix, so it has to match the
         # module layout used by the shared loader: `layers.N` / `mtp.N`.
-        self.ffn = MoE(
+        self.ffn = self.moe_cls(
             config,
             spec.layer_id,
             prefix=f"{prefix}.ffn",

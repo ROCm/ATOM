@@ -28,9 +28,9 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"_project_out", "_project_quantized_out"}
+        and node.name in {"_project_out", "_project_wo_b", "_project_quantized_out"}
     ]
-    assert len(methods) == 2
+    assert len(methods) == 3
     rows = torch.Size(leading_shape).numel()
     groups, rank, head_dim = 2, 64, 32
     x = torch.empty(rows, groups, 8 * head_dim, dtype=torch.float8_e4m3fn)
@@ -66,6 +66,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         wo_b=Mock(return_value=object()),
     )
     project = scope["_project_quantized_out"]
+    model._project_wo_b = scope["_project_wo_b"].__get__(model)
     model._project_quantized_out = project.__get__(model)
     if fused_attention:
         result = model._project_quantized_out(x, scale, leading_shape, torch.bfloat16)

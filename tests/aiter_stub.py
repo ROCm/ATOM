@@ -330,6 +330,7 @@ def _external_module_attributes(name: str) -> dict[str, object]:
             == "gfx1250",
         },
         "aiter.jit.utils.asm_guard": {"is_gfx1250_asm_supported": lambda: True},
+        "aiter.ops.flydsl.dep4": {"dsv41_flash_profile": lambda: None},
         "aiter.ops.flydsl.moe_common": {"GateMode": GateMode},
         "triton": {
             "jit": _triton_jit,

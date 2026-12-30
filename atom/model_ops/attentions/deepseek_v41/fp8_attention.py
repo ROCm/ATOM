@@ -156,6 +156,54 @@ def sparse_attn_v41_paged_2src(
     )
 
 
+def fused_h16_sparse_attn_v41_paged_2src(
+    query,
+    pool,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
+    softmax_scale,
+    *,
+    positions,
+    cos_cache,
+    sin_cache,
+    out_fp8,
+    out_scale,
+    num_kv_splits=None,
+) -> None:
+    """Fused H16 NVFP4-prefix attention + inverse RoPE + MXFP8 group quant."""
+    from aiter.ops.mla_sparse_prefill import try_mla_v41_h16_inv_rope
+
+    values, scales = query
+    dim = values.shape[-1]
+    if positions.dtype != torch.int64 or not positions.is_contiguous():
+        positions = positions.to(dtype=torch.int64).contiguous()
+    if not try_mla_v41_h16_inv_rope(
+        values,
+        scales,
+        *_split(pool, dim, torch.float8_e4m3fn),
+        kv_indices_prefix,
+        kv_indptr_prefix,
+        *_split(kv, dim),
+        kv_indices_extend,
+        kv_indptr_extend,
+        attn_sink,
+        softmax_scale,
+        positions=positions,
+        cos_cache=cos_cache,
+        sin_cache=sin_cache,
+        x_fp8=out_fp8,
+        x_scale=out_scale,
+        num_kv_splits=num_kv_splits,
+    ):
+        raise RuntimeError(
+            "try_mla_v41_h16_inv_rope declined an admitted TP4 C16 attention call"
+        )
+
+
 @triton.jit(do_not_specialize=["N", "ROWS"])
 def _mark_named(indices, used, marks, N, ROWS, BLOCK: tl.constexpr):
     # Only the CSR's `used` entries are written; the plane past them is

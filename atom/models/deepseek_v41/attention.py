@@ -488,7 +488,7 @@ class Attention(nn.Module):
                 rows, self.groups, self.o_rank, dtype=output.dtype, device=output.device
             )
             torch.bmm(x.transpose(0, 1), w.transpose(1, 2), out=y.transpose(0, 1))
-            return self.wo_b(y.view(*output.shape[:-2], -1))
+            return self._project_wo_b(y, output.shape[:-2])
         x_fp8, x_scale = inverse_rope_group_quant(
             output.reshape(rows, self.heads, self.head_dim),
             positions.flatten(),
@@ -501,6 +501,15 @@ class Attention(nn.Module):
             x_fp8, x_scale, output.shape[:-2], output.dtype
         )
 
+    def _project_wo_b(self, y, leading_shape, scale=None):
+        x = y.view(*leading_shape, -1)
+        if scale is None:
+            return self.wo_b(x)
+        return self.wo_b(x, x_scale=scale.view(*leading_shape, -1))
+
+    def _attend_h16(self, query, cache, step, queries, prepared, rope):
+        return None
+
     def _project_quantized_out(self, x_fp8, x_scale, leading_shape, dtype):
         wo_a_w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
         wo_a_ws = self.wo_a.weight_scale.view(self.groups, self.o_rank // 32, -1)
@@ -510,10 +519,7 @@ class Attention(nn.Module):
             y8, y_scale = batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
                 x_fp8, wo_a_w, x_scale, wo_a_ws
             )
-            return self.wo_b(
-                y8.view(*leading_shape, -1),
-                x_scale=y_scale.view(*leading_shape, -1),
-            )
+            return self._project_wo_b(y8, leading_shape, y_scale)
         y = batched_gemm_a8w8_mxscale_bpreshuffle(
             x_fp8,
             wo_a_w,
@@ -521,7 +527,7 @@ class Attention(nn.Module):
             wo_a_ws,
             dtype=dtype,
         )
-        return self.wo_b(y.view(*leading_shape, -1))
+        return self._project_wo_b(y, leading_shape)
 
     def _use_fused_attention(self, activation, cache, rope):
         """Whether this forward attends through `fused_sparse_attn_v41_paged_2src`:
@@ -703,6 +709,9 @@ class Attention(nn.Module):
             return self._project_quantized_out(
                 x_fp8, x_scale, query.shape[:-2], query.dtype
             )
+        h16_out = self._attend_h16(query, cache, step, queries, prepared, rope)
+        if h16_out is not None:
+            return self._project_quantized_out(*h16_out, query.shape[:-2], query.dtype)
         output = self._attend(query, cache, step, queries, prepared)
         return self._project_out(
             output.view_as(query),
