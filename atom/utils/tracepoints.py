@@ -15,9 +15,10 @@ hands (kind, a, b), three int64s, to the sink and never raises: a sink that
 raises is logged and disarmed. A site runs per request or per batch, never per
 block or token, never in compiled or captured-graph code.
 
-Ids. `seq.id` is unique within one server launch only, so a note passes it as
-is and a reader qualifies it by the noting process (host, pid and start time,
-which the profiler's hook records). An id that crosses processes or nodes is a
+Ids. `seq.id` starts over with each server launch, and with several front-end
+workers or a gRPC port also after 2^24 requests of one. A note passes it as is; a
+reader qualifies it by the noting process (host, pid and start time, which the
+profiler's hook records) and pairs equal ids by the notes nearest in time. An id that crosses processes or nodes is a
 `key`: a P->D transfer's, the transfer key below, is key(producer IP, producer
 handshake port, transfer_id). P's handoff params carry transfer_id to D and D
 echoes it in each write request (the port tells apart producers sharing a host).
@@ -67,7 +68,7 @@ The Mooncake connector alone notes the PD_* kinds and D_RECV, and the base
 `Scheduler` alone REQ_ADMIT and D_FIRST (not in-process P/D's `DecodeScheduler`).
 The batch seq is the number an armed PP head sends with each batch that has
 requests (`PPStageTransport.batch_seq`, from 1); 0 while the head is not armed. It
-is unique within one server launch only, like a `seq.id`.
+is unique within one server launch only.
 """
 
 from __future__ import annotations
