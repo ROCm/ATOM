@@ -34,7 +34,7 @@ BOTH = "mxfp8=1,pair_by=1,p_bf16=1"
 @pytest.fixture
 def options(monkeypatch):
     """Sets the reuse kernel's options and the switch; what was parsed of them is cached."""
-    asked_once = nvfp4._prefill_reuse_impl, nvfp4._free_p_limit, mha._log_once
+    asked_once = nvfp4._prefill_reuse_impl, nvfp4.free_p_limit, mha._log_once
     monkeypatch.setitem(sys.modules, KERNEL, SimpleNamespace(SCORE_BOUND=LIMIT))
     monkeypatch.setitem(sys.modules, OP, SimpleNamespace(V3_MIN_CTAS=MIN_CTAS))
     for module in (mha, nvfp4, host):  # what the code imports as it runs
@@ -73,15 +73,14 @@ def gain(impl, rows=32768, prefill=True):
 
 
 def kernel_options(impl):
-    bounded = nvfp4.free_p_bounded(impl.score_bound)
-    return nvfp4._prefill_reuse_impl(bounded)
+    return nvfp4._prefill_reuse_impl(impl._free_p)
 
 
 def test_off_by_default(options):
     options("mxfp8=1")
     impl = attention()
     impl.note_score_bound()
-    assert impl.score_bound == math.inf and gain(impl) == 1.0
+    assert not impl._free_p and gain(impl) == 1.0
     assert kernel_options(impl) == {"impl": "v3", "v3": {"mxfp8": 1}}
 
 
@@ -134,10 +133,10 @@ def test_each_without_the_other(options):
     assert kernel_options(impl)["v3"]["p_bf16"] == 1 and gain(impl) == 1.0
     options("mxfp8=1")  # a scaled query without p_bf16 would save nothing
     impl.note_score_bound()
-    assert gain(impl) == 1.0
+    assert not impl._free_p and gain(impl) == 1.0
     options("", impl="v2")
     impl.note_score_bound()
-    assert gain(impl) == 1.0 and not nvfp4.wants_free_p()
+    assert gain(impl) == 1.0 and "p_bf16" not in str(kernel_options(impl))
 
 
 @pytest.mark.parametrize("gains", [(3.0, 3.0), (float("nan"), 1.0), (1.0, 40.0)])
@@ -155,7 +154,8 @@ def test_an_aiter_without_the_option(options, monkeypatch, caplog):
     monkeypatch.setitem(sys.modules, KERNEL, SimpleNamespace())
     impl = attention()
     with caplog.at_level(logging.INFO, logger="atom"):
-        impl.note_score_bound()
+        for _ in range(2):  # layers
+            impl.note_score_bound()
         assert "p_bf16" not in kernel_options(impl)["v3"] and gain(impl) == 1.0
     assert caplog.text.count("p_bf16 declined") == 1
 

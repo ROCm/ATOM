@@ -1554,9 +1554,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     # decode call then parks ``(codes, scales, rows)`` in ``oproj_input_result``.
     writes_oproj_input = False
     oproj_input_result = None
-    # How far from 0 this layer's scores can lie (`note_score_bound`): infinite, and so
-    # nothing that needs a bound, until the loaded weights say otherwise.
-    score_bound = math.inf
+    # Decided once the weights are final (`note_score_bound`): whether this layer's
+    # scores stay near enough to 0 for P = 2**score, and whether its query then gets
+    # the softmax scale.
+    _free_p = False
+    _scales_query = False
     # What rope_cache's q heads were multiplied by (`_query_gain`), for the attention of
     # the same forward, as `_index_q`; and whether that forward is `forward_rows`'.
     _q_gain = 1.0
@@ -2031,29 +2033,33 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
 
     def note_score_bound(self) -> None:
-        """Bound this layer's scores from its q and k norms (`score_bound`), once the
-        weights are final: outside any forward, it waits for the device."""
-        self.score_bound = math.inf
+        """Decide what rests on how far from 0 this layer's scores can lie, by its q and k
+        norms (`score_bound`): ``p_bf16``, and the softmax scale in the query
+        (ATOM_MINIMAX_M3_QKV_SCALED_QUERY). Once the weights are final and outside any
+        forward: it waits for the device."""
+        self._free_p = self._scales_query = False
         if self.kv_format != "nvfp4" or self.q_norm is None or self.k_norm is None:
             return
         from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-            free_p_bounded,
+            free_p_limit,
             score_bound,
-            wants_free_p,
         )
 
-        if not wants_free_p():
+        limit = free_p_limit()
+        if limit is None:
             return
         gains = (1.0 + n.weight.data.float() for n in (self.q_norm, self.k_norm))
-        self.score_bound = score_bound(*gains, self.scale)
-        if free_p_bounded(self.score_bound):
+        bound = score_bound(*gains, self.scale)
+        self._free_p = bound <= limit  # False for a NaN
+        if self._free_p:
+            self._scales_query = envs.ATOM_MINIMAX_M3_QKV_SCALED_QUERY
             _log_once("sparse prefill p_bf16 armed: the layers' scores are bounded")
         else:
             logger.warning(
                 "layer %d: attention scores up to 2**%.0f by its q and k norms: p_bf16 "
                 "stays off here",
                 self.layer_num,
-                self.score_bound,
+                bound,
             )
 
     def _query_gain(self, rows: int, fwd_ctx) -> float:
@@ -2062,19 +2068,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else 1. The attention divides its softmax_scale by the same number
         (`_nvfp4_attention`), so whichever kernel runs computes the same function."""
         if not (
-            envs.ATOM_MINIMAX_M3_QKV_SCALED_QUERY
-            and fwd_ctx.context.is_prefill
-            and not self._few_rows
+            self._scales_query and fwd_ctx.context.is_prefill and not self._few_rows
         ):
             return 1.0
-        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-            free_p_bounded,
-            prefill_free_p,
-        )
+        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import runs_v3
 
-        if not (
-            free_p_bounded(self.score_bound) and prefill_free_p(rows, self.num_kv_heads)
-        ):
+        if not runs_v3(rows, self.num_kv_heads):
             return 1.0
         _log_once(
             "ATOM_MINIMAX_M3_QKV_SCALED_QUERY armed: softmax_scale goes into the query"
@@ -2303,7 +2302,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         unchanged (already inserted into the cache); the sparse backends read the
         cache, not these tensors.
         """
-        self._q_gain = 1.0
+        if self._q_gain != 1.0:  # the last step's
+            self._q_gain = 1.0
         if self.qkv_chain_codes:
             codes = self.qkv_chain_codes.pop(tbo_current_ubatch_id(), None)
             if codes is not None:
@@ -2516,7 +2516,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 num_index_heads=self.num_idx_heads,
                 gemm=gemm,
             ):
-                self._q_gain = getattr(gemm, "q_gain", 1.0)
+                if gemm is not None:
+                    self._q_gain = gemm.q_gain
                 self._stash_index_q(index_q, num_tokens, index_q_dtype, qkv.device)
                 q = q_out.view(-1, self.num_heads, self.head_dim)
                 return q, k, v, k_cache, v_cache, k_scale, v_scale
@@ -2712,7 +2713,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     ):
         from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
             check_nvfp4_sparse_attention,
-            free_p_bounded,
             nvfp4_sparse_attention,
         )
 
@@ -2740,7 +2740,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             output_scale=output_scale,
             quantized_direct=quantized_direct,
             rows_per_request=rows_per_request,
-            bounded=free_p_bounded(self.score_bound),
+            bounded=self._free_p,
         )
 
     def _nvfp4_emit_kwargs(self) -> dict:

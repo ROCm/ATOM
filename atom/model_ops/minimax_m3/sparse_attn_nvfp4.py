@@ -256,16 +256,14 @@ def score_bound(q_gain: torch.Tensor, k_gain: torch.Tensor, sm_scale: float) -> 
     return float(longest) * bits * _ROUNDING_GROWTH
 
 
-def wants_free_p() -> bool:
-    """Whether the options ask for P = 2**score (v3's ``p_bf16``)."""
-    v3 = _prefill_reuse_impl(True).get("v3")
-    return bool(v3 and v3.get("p_bf16"))
-
-
 @functools.cache
-def _free_p_limit() -> float | None:
-    """How far from 0 aiter's kernel lets a score lie with ``p_bf16``; None where it has
-    no such option. Asked once."""
+def free_p_limit() -> float | None:
+    """How far from 0 a score may lie, in log2 units, for v3's ``p_bf16``, P = 2**score;
+    None where the options do not ask for it or aiter's kernel does not have it. Asked
+    once."""
+    v3 = _prefill_reuse_impl(True).get("v3")
+    if not (v3 and v3.get("p_bf16")):
+        return None
     try:
         kernel = ext_kernels.aiter("ops.flydsl.kernels.pa_sparse_prefill_nvfp4_v3")
         return kernel.SCORE_BOUND
@@ -274,21 +272,12 @@ def _free_p_limit() -> float | None:
         return None
 
 
-def free_p_bounded(bound: float) -> bool:
-    """Whether a layer whose scores lie within ``bound`` of 0 takes ``p_bf16``."""
-    if not wants_free_p():
-        return False
-    limit = _free_p_limit()
-    return limit is not None and bound <= limit  # False for a NaN
-
-
-def prefill_free_p(rows: int, num_kv_heads: int) -> bool:
-    """Whether a prefill of ``rows`` tokens is one that v3 itself runs (aiter gives the
-    smaller grids to v2)."""
+def runs_v3(rows: int, num_kv_heads: int) -> bool:
+    """Whether a prefill of ``rows`` tokens is one that v3 itself runs, where the options
+    name it: aiter gives the smaller grids to v2."""
     default = ext_kernels.aiter("ops.flydsl.pa_sparse_prefill").V3_MIN_CTAS
-    v3 = _prefill_reuse_impl(True).get("v3") or {}
     ctas = -(-rows // prefill_tile_rows()) * num_kv_heads
-    return wants_free_p() and ctas >= v3.get("min_ctas", default)
+    return ctas >= _prefill_reuse_impl(True)["v3"].get("min_ctas", default)
 
 
 # The most rows of an XCD that ATOM_M3_PA_EVEN_XCDS was measured with
@@ -622,7 +611,7 @@ def nvfp4_sparse_attention(
     ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale`` /
     ``quantized_direct`` (gfx1250): see ``_flydsl_attention``; the returned BF16
     output is then unspecified. ``bounded``: the layer's scores are
-    (`free_p_bounded`), so the reuse kernel may take its ``p_bf16`` option.
+    (`free_p_limit`), so the reuse kernel may take its ``p_bf16`` option.
     """
     if _gluon_kernel():
         if quantized_output is not None:

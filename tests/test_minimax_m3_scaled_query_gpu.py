@@ -13,12 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 import test_minimax_m3_last_layer_rows_gpu as layer_gpu
+import test_minimax_m3_qkv_head_norm_gpu as front_gpu
 import torch
-from test_minimax_m3_qkv_head_norm_gpu import (  # noqa: F401  (fixtures)
-    _on,
-    activation,
-    layer,
-)
 
 from atom.model_ops.minimax_m3 import sparse_attn_nvfp4 as nvfp4
 
@@ -28,20 +24,25 @@ D, PAGE, NQ, NKV = 128, 128, 64, 4
 # (tokens cached by an earlier step, tokens of this one): 9000 rows, which aiter's v3 kernel runs itself
 REQUESTS = ((3000, 8200), (2100, 30), (384, 641), (5000, 129))
 ROWS = sum(new for _, new in REQUESTS)
+# its fixtures: the switches of a server with ATOM_MINIMAX_M3_QKV_HEAD_NORM, a projection and its norms
+_on, layer = front_gpu._on, front_gpu.layer
 
 
 @pytest.fixture
 def arm(monkeypatch):
     """Sets the switches of one run; what was parsed of them is cached."""
+    asked_once = nvfp4._prefill_reuse_impl, nvfp4.free_p_limit
 
     def set_run(on):
         opts = "mxfp8=1,pair_by=1,p_bf16=1" if on else "mxfp8=1"
         monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_OPTS", opts)
         monkeypatch.setenv("ATOM_MINIMAX_M3_QKV_SCALED_QUERY", str(int(on)))
-        nvfp4._prefill_reuse_impl.cache_clear()
+        for choice in asked_once:
+            choice.cache_clear()
 
     yield set_run
-    nvfp4._prefill_reuse_impl.cache_clear()
+    for choice in asked_once:
+        choice.cache_clear()
 
 
 def dequantized(plane, scale):
@@ -74,10 +75,10 @@ def exact(cache, q, table, context, rows):
 
 
 @torch.inference_mode()
-def test_only_the_query_and_the_attention_change(monkeypatch, arm, layer):  # noqa: F811
+def test_only_the_query_and_the_attention_change(monkeypatch, arm, layer):
     batch, max_len = len(REQUESTS), 1 << 16
     *rigs, table, _ = layer_gpu.rigs(monkeypatch, REQUESTS, batch, max_len)
-    codes, scales = activation(layer, ROWS, False)
+    codes, scales = front_gpu.activation(layer, ROWS, False)
     sized = layer_gpu.split(
         torch.empty(ROWS, layer_gpu.WIDTH, dtype=torch.bfloat16, device="cuda")
     )  # q, k and v only say how many rows there are
@@ -86,7 +87,7 @@ def test_only_the_query_and_the_attention_change(monkeypatch, arm, layer):  # no
         arm(on)
         rig.impl.fused_qkv_linear = (layer.linear,)
         rig.impl.note_score_bound()
-        assert nvfp4.free_p_bounded(rig.impl.score_bound) is on
+        assert rig.impl._free_p is on
         seen = {}
 
         def attention(q, *args, seen=seen, **kw):
