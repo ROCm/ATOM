@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from atom.distributed.pcp_utils import PcpBalGroup
     from atom.model_ops.dcp_ops import DcpSparsePrefillKV
     from atom.model_ops.indexer import IndexRows
+    from atom.spec_decode.draft_window_state import ReadRows
 
 
 class AttnState(Enum):
@@ -770,6 +771,10 @@ class AttentionMetaData:
     # A decode micro-batch's own scheduled tokens on the device (`[1]`
     # int32); None on a step's metadata and a prefill micro-batch's.
     scheduled_tokens_gpu: torch.Tensor | None = None
+    # The rows of a prefill read behind the target's last layer, where a draft
+    # that keeps its window as rings tells them (`DraftWindowStateBuilder.
+    # read_rows`); None: that layer computes every row.
+    read_rows: "ReadRows | None" = None
 
     def __init__(
         self,

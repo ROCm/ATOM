@@ -1571,6 +1571,7 @@ def _launch_select(
     n_valid_column_per_row=None,
     pages_per_block=PAGES_PER_SPARSE_BLOCK,
     later_ties=False,
+    step_rows=None,
 ):
     """The one selection pass, launched the same way by both phases.
 
@@ -1581,6 +1582,7 @@ def _launch_select(
 
     ``later_ties``: the scorer and the one-wave selector stand in for aiter's fused
     op, which takes the later of two blocks that score the same.
+    ``step_rows``: see :func:`minimax_m3_index_topk`.
     """
     device_index = (
         score.device.index
@@ -1593,7 +1595,7 @@ def _launch_select(
         score.shape[2],
         emit,
         arch=arch,
-        selector_rows=score.shape[0] * score.shape[1],
+        selector_rows=score.shape[0] * (step_rows or score.shape[1]),
         compute_units=compute_units,
         num_idx_heads=score.shape[0],
         decode_max_q=decode_max_q,
@@ -2518,6 +2520,7 @@ def _flydsl_prefill_topk(
     topk,
     max_block,
     emit,
+    step_rows=None,
 ):
     """(aiter's fused prefill scorer + top-16, its chunk) unless
     ``ATOM_M3_INDEX_TOPK_FLYDSL_PREFILL`` is off, when it serves the call
@@ -2544,7 +2547,9 @@ def _flydsl_prefill_topk(
     )
 
     # aiter decides both: what the op serves, and where it beats the scorer +
-    # selector (short contexts and few rows go to those).
+    # selector (short contexts and few rows go to those). The second by the shape alone,
+    # which is the whole step's where these are some of its rows.
+    step_q = idx_q if step_rows is None else idx_q[:1].expand(step_rows, -1, -1)
     if not index_topk_prefill_nvfp4_supported(
         idx_q,
         index_kv_cache,
@@ -2556,7 +2561,7 @@ def _flydsl_prefill_topk(
         sm_scale,
         topk,
         max_block,
-    ) or not index_topk_prefill_nvfp4_preferred(idx_q, max_block):
+    ) or not index_topk_prefill_nvfp4_preferred(step_q, max_block):
         return None
     fly = _fly_block_topk(topk)
     if (
@@ -2675,6 +2680,7 @@ def minimax_m3_index_topk(
     index_kv_scale: torch.Tensor | None = None,
     score_reserve: tuple[int, int] | None = None,
     score_block_table: torch.Tensor | None = None,
+    step_rows: int | None = None,
 ):
     """Index block-score + top-k selection. block_size_q == 1 (per-token).
 
@@ -2723,6 +2729,9 @@ def minimax_m3_index_topk(
     same bound in registers.
     ``score_reserve``: (rows, blocks) to size the Triton scorer's buffer at
     once, see :func:`prefill_score_buffer`.
+    ``step_rows``: ``idx_q`` holds some rows of a step of this many (`last_rows`). They
+    choose the blocks they would among all of them: the launches are picked for the
+    whole step, as each settles a tie of two blocks its own way.
     """
     total_q, num_idx_heads, _ = idx_q.shape
     assert (
@@ -2762,6 +2771,7 @@ def minimax_m3_index_topk(
             topk,
             max_block,
             emit_sparse_block_table,
+            step_rows,
         )
     )
     if fused is not None and fused[0] is not None:
@@ -2855,6 +2865,7 @@ def minimax_m3_index_topk(
         n_valid_column_per_row=n_valid_column_per_row,
         pages_per_block=pages_per_block,
         later_ties=fused is not None,
+        step_rows=step_rows,
     )
     return (topk_idx, *emit_out) if emit_out else topk_idx
 

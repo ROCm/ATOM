@@ -93,6 +93,64 @@ def _norm(width):
     return norm
 
 
+def state_builder():
+    """The draft's builder over a step's buffers."""
+
+    def buffer(*shape, dtype=torch.int64):
+        return CpuGpuBuffer(*shape, dtype=dtype, device="cuda")
+
+    def publish(group):
+        for held, count in group.counts.values():
+            held.gpu[:count].copy_(held.cpu[:count])
+        group.counts = {}
+
+    group = SimpleNamespace(counts={})
+    group.set_count = lambda b, count: group.counts.update({id(b): (b, count)})
+    group.publish = lambda: publish(group)
+    forward_vars = {
+        "block_tables": buffer(MAX_BS, 4, dtype=torch.int32),
+        "slot_mapping": buffer(TOKENS),
+        "positions": buffer(TOKENS),
+        "batch_id_per_q_token": buffer(TOKENS, dtype=torch.int32),
+        "cu_seqlens_q": buffer(MAX_BS + 1, dtype=torch.int32),
+    }
+    config = SimpleNamespace(
+        decode_context_parallel_size=1, max_num_seqs=MAX_BS, max_model_len=1 << 17
+    )
+    runner = SimpleNamespace(
+        config=config,
+        device=torch.device("cuda"),
+        block_size=WINDOW.block_size,
+        forward_vars=forward_vars,
+        h2d_groups={dws.DRAFT_STATE_GROUP: group},
+    )
+    builder = dws.DraftWindowStateBuilder(runner, lambda **_: None, WINDOW)
+    builder.declare_step_buffers(forward_vars)
+    return builder
+
+
+def stage(builder, chunks, pad):
+    """The builder's staging of a prefill of ``chunks``, (request, first token, one past the last) each, and ``pad``
+    rows more; the row count."""
+    var = builder.model_runner.forward_vars
+    lengths = np.array([end - start for _, start, end in chunks], dtype=np.int32)
+    real, rows = int(lengths.sum()), int(lengths.sum()) + pad
+    build_query_layout(
+        lengths,
+        len(chunks),
+        rows,
+        cu_seqlens_q=var["cu_seqlens_q"].np,
+        batch_ids=var["batch_id_per_q_token"].np,
+    )
+    at = np.concatenate([np.arange(start, end) for _, start, end in chunks])
+    var["positions"].np[:real], var["positions"].np[real:rows] = at, 0
+    batch = SimpleNamespace(
+        state_rows=range(len(chunks)), state_slots_committed=[r for r, *_ in chunks]
+    )
+    builder.stage_step(batch, len(chunks), rows)
+    return rows
+
+
 class Rig:
     """The draft's context write over its own rings."""
 
@@ -129,37 +187,7 @@ class Rig:
         ]
 
     def _builder(self, bindings):
-        def buffer(*shape, dtype=torch.int64):
-            return CpuGpuBuffer(*shape, dtype=dtype, device="cuda")
-
-        def publish(group):
-            for held, count in group.counts.values():
-                held.gpu[:count].copy_(held.cpu[:count])
-            group.counts = {}
-
-        group = SimpleNamespace(counts={})
-        group.set_count = lambda b, count: group.counts.update({id(b): (b, count)})
-        group.publish = lambda: publish(group)
-        self.var = {
-            "block_tables": buffer(MAX_BS, 4, dtype=torch.int32),
-            "slot_mapping": buffer(TOKENS),
-            "positions": buffer(TOKENS),
-            "batch_id_per_q_token": buffer(TOKENS, dtype=torch.int32),
-            "cu_seqlens_q": buffer(MAX_BS + 1, dtype=torch.int32),
-        }
-        runner = SimpleNamespace(
-            config=SimpleNamespace(
-                decode_context_parallel_size=1,
-                max_num_seqs=MAX_BS,
-                max_model_len=1 << 17,
-            ),
-            device=torch.device("cuda"),
-            block_size=WINDOW.block_size,
-            forward_vars=self.var,
-            h2d_groups={dws.DRAFT_STATE_GROUP: group},
-        )
-        builder = dws.DraftWindowStateBuilder(runner, lambda **_: None, WINDOW)
-        builder.declare_step_buffers(self.var)
+        builder = state_builder()
         self.pool = builder._kv_pool = MhaKvPool(
             layers=LAYERS,
             block_size=WINDOW.block_size,
@@ -175,26 +203,15 @@ class Rig:
 
     def step(self, chunks, pad, ring):
         """One prefill's context write, as `DSparkProposer._write_window_state_context` makes it; its rows."""
-        lengths = np.array([end - start for _, start, end in chunks], dtype=np.int32)
-        real, rows = int(lengths.sum()), int(lengths.sum()) + pad
-        build_query_layout(
-            lengths,
-            len(chunks),
-            rows,
-            cu_seqlens_q=self.var["cu_seqlens_q"].np,
-            batch_ids=self.var["batch_id_per_q_token"].np,
+        rows, var = (
+            stage(self.builder, chunks, pad),
+            self.builder.model_runner.forward_vars,
         )
-        at = np.concatenate([np.arange(start, end) for _, start, end in chunks])
-        self.var["positions"].np[:real], self.var["positions"].np[real:rows] = at, 0
-        batch = SimpleNamespace(
-            state_rows=range(len(chunks)), state_slots_committed=[r for r, *_ in chunks]
-        )
-        self.builder.stage_step(batch, len(chunks), rows)
         kept = self.builder.ring_rows(rows) if ring else None
         self.model.write_context_kv(
             [t[:rows] for t in self.taps],
-            self.var["positions"].copy_to_gpu(rows),
-            self.var["draft_ring_slots"].gpu[:rows],
+            var["positions"].copy_to_gpu(rows),
+            var["draft_ring_slots"].gpu[:rows],
             ring_rows=kept,
         )
         return rows if kept is None else kept.index.shape[0]

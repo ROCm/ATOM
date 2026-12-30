@@ -68,7 +68,7 @@ class _Group:
         self.published, self.counts = self.counts, {}
 
 
-def _builder():
+def _builder(window=WINDOW):
     def buffer(*shape, dtype=torch.int64):
         return CpuGpuBuffer(*shape, dtype=dtype, device="cpu", pin_memory=False)
 
@@ -82,11 +82,11 @@ def _builder():
     runner = SimpleNamespace(
         config=SimpleNamespace(decode_context_parallel_size=1, max_num_seqs=MAX_BS),
         device=torch.device("cpu"),
-        block_size=WINDOW.block_size,
+        block_size=window.block_size,
         forward_vars=forward_vars,
         h2d_groups={dws.DRAFT_STATE_GROUP: _Group()},
     )
-    builder = dws.DraftWindowStateBuilder(runner, lambda **_: None, WINDOW)
+    builder = dws.DraftWindowStateBuilder(runner, lambda **_: None, window)
     builder.declare_step_buffers(forward_vars)
     return builder
 

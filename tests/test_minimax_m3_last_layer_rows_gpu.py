@@ -240,14 +240,16 @@ def values(codes, scales, rows):
     return codes * scales.repeat_interleave(32, dim=1)
 
 
-@pytest.mark.parametrize("max_len", [1 << 16, 1 << 20])
-@pytest.mark.parametrize("running_bs, pad", [(5, 0), (8, 249)])
-@torch.inference_mode()
-def test_the_logit_rows_attend_as_among_every_row(
-    monkeypatch, flags, running_bs, pad, max_len
-):
+def split(qkv):
+    """The QKV projection's q, k and v."""
+    return qkv.split([NQ * D, NKV * D, NKV * D, NKV * D, D], dim=-1)[:3]
+
+
+def rigs(monkeypatch, requests, running_bs, max_len):
+    """Two rigs whose pools hold the cached tokens of ``requests`` (cached, new) from an earlier step; their block
+    table, and a source of QKV rows."""
     g = torch.Generator(device="cuda").manual_seed(3)
-    lengths = [cached + new for cached, new in REQUESTS]
+    lengths = [cached + new for cached, new in requests]
     blocks = [-(-n // PAGE) for n in lengths]
     ids = torch.randperm(sum(blocks), generator=g, device="cuda").int().split(blocks)
     table = torch.zeros(running_bs, max_len // PAGE, dtype=torch.int32, device="cuda")
@@ -267,35 +269,45 @@ def test_the_logit_rows_attend_as_among_every_row(
         ] *= 16  # V: outputs far above the tolerance
         return x.bfloat16()
 
-    def split(x):
-        return x.split([NQ * D, NKV * D, NKV * D, NKV * D, D], dim=-1)[:3]
-
     every, last = Rig(sum(blocks)), Rig(sum(blocks))
-    # an earlier step leaves the cached tokens in both rigs' pools
-    earlier = [(0, cached) for cached, _ in REQUESTS if cached]
-    held = table[[i for i, (cached, _) in enumerate(REQUESTS) if cached]]
+    earlier = [(0, cached) for cached, _ in requests if cached]
+    held = table[[i for i, (cached, _) in enumerate(requests) if cached]]
     x = qkv(sum(n for _, n in earlier))
-    for rig in (every, last):
+    for rig in (every, last) if earlier else ():
         _, positions = make_step(monkeypatch, rig.cache, earlier, held, len(earlier))
         rig.impl.forward_impl(*split(x), position=positions, qkv=x.clone())
         rig.selected.clear()
+    return every, last, table, qkv
 
+
+def attend(rig, positions, x, mxfp8):
+    """Every row through ``rig``: the BF16 output, or o_proj's MXFP8 input (codes, scales)."""
+    out = {}
+    if mxfp8:
+        kw = {"device": "cuda"}
+        out["quantized_output"] = torch.empty(
+            len(x), NQ * D, dtype=torch.float8_e4m3fn, **kw
+        )
+        out["output_scale"] = torch.empty(
+            len(x), NQ * 4, dtype=torch.float8_e8m0fnu, **kw
+        )
+    got = rig.impl.forward_impl(*split(x), position=positions, qkv=x.clone(), **out)
+    return tuple(out.values()) or got
+
+
+@pytest.mark.parametrize("max_len", [1 << 16, 1 << 20])
+@pytest.mark.parametrize("running_bs, pad", [(5, 0), (8, 249)])
+@torch.inference_mode()
+def test_the_logit_rows_attend_as_among_every_row(
+    monkeypatch, flags, running_bs, pad, max_len
+):
+    every, last, table, qkv = rigs(monkeypatch, REQUESTS, running_bs, max_len)
     x = qkv(sum(new for _, new in REQUESTS) + pad)
     for mxfp8 in (False, True):
-        ctx, positions = make_step(
+        _, positions = make_step(
             monkeypatch, every.cache, REQUESTS, table, running_bs, pad
         )
-        out = {}
-        if mxfp8:
-            out["quantized_output"] = x.new_empty(
-                (len(x), NQ * D), dtype=torch.float8_e4m3fn
-            )
-            out["output_scale"] = x.new_empty(
-                (len(x), NQ * 4), dtype=torch.float8_e8m0fnu
-            )
-        want = every.impl.forward_impl(
-            *split(x), position=positions, qkv=x.clone(), **out
-        )
+        want = attend(every, positions, x, mxfp8)
 
         ctx, positions = make_step(
             monkeypatch, last.cache, REQUESTS, table, running_bs, pad
@@ -308,7 +320,7 @@ def test_the_logit_rows_attend_as_among_every_row(
 
         for a, b in zip(last.pools, every.pools):
             assert torch.equal(a, b)
-        n, head = rows.requests, rows.index[: rows.requests]
+        n, head = rows.count, rows.index[: rows.count]
         assert head.tolist() == [3999, 4029, 4229, 4357, 4358]
         (all_ids, all_lens), (some_ids, some_lens) = (
             every.selected.pop(),
@@ -327,7 +339,7 @@ def test_the_logit_rows_attend_as_among_every_row(
         assert same.float().mean() > 0.5
         if mxfp8:
             assert got[0].shape == (running_bs, NQ * D)
-            a, b = values(*got, slice(n)), values(want, out["output_scale"], head)
+            a, b = values(*got, slice(n)), values(*want, head)
             close = {"atol": 5e-2, "rtol": 1e-1}
         else:
             assert want[head].isfinite().all() and want[head].abs().max() > 1
@@ -374,7 +386,8 @@ def toy(monkeypatch):
         self_attn=_Attention(),
         feed_forward=lambda h, residual: (h * 5 + residual, residual),
     )
-    last = last_rows.LastLayer(layer, lambda h, residual: h - residual * 0.5, 1 << 16)
+    norm = lambda h, residual: (h - residual * 0.5, h + residual)
+    last = last_rows.LastLayer(layer, norm, 1 << 16)
     static = SimpleNamespace(static_forward_context={NAME: last})
     config = SimpleNamespace(compilation_config=static)
     monkeypatch.setattr(last_rows, "get_current_atom_config", lambda: config)

@@ -213,7 +213,8 @@ def fused_reduce_split(seqs: int, device) -> tuple[int, int | None, int, int]:
 PREFILL_REUSE_TILE_ROWS = {"v1": 4, "v2": 2, "v3": 8}
 
 
-def _prefill_reuse_tile_rows() -> int:
+def prefill_tile_rows() -> int:
+    """The consecutive rows a CTA of the reuse kernel takes."""
     return envs.ATOM_M3_SPARSE_PREFILL_REUSE_TQ or PREFILL_REUSE_TILE_ROWS.get(
         envs.ATOM_M3_SPARSE_PREFILL_REUSE_IMPL, 4
     )
@@ -421,7 +422,7 @@ def _flydsl_attention(
                 ctx,
                 sm_scale,
                 kv_heads=num_kv_heads,
-                tile_rows=_prefill_reuse_tile_rows(),
+                tile_rows=prefill_tile_rows(),
                 **mx_args,
                 **_prefill_reuse_impl(),
             )

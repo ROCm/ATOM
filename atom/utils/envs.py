@@ -1327,8 +1327,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MINIMAX_M3_PA_MXFP8_OUT": lambda: _flag_env("ATOM_MINIMAX_M3_PA_MXFP8_OUT"),
     # Prefill token graphs: an eager region that takes its result tensor from
     # `region_graph.region_output` (MiniMax-M3's MXFP8 attention and its last layer on
-    # the logit rows) writes it into the next segment's buffer, in place of a new tensor
-    # and a copy. Same bytes.
+    # the rows that are read) writes it into the next segment's buffer, in place of a new
+    # tensor and a copy. Same bytes.
     "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT": lambda: _flag_env(
         "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT"
     ),
@@ -1659,6 +1659,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # read (`last_rows.conditions`). Opt-in for A/B.
     "ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS": lambda: _flag_env(
         "ATOM_MINIMAX_M3_LAST_LAYER_LOGIT_ROWS"
+    ),
+    # The same for a deployment whose DSpark draft taps the last layer and keeps its
+    # window as per-request rings (`draft_window_state`): the rows a prefill reads
+    # behind the caches are those that go to a ring, each request's last ones, and the
+    # LM head's. They take the prefill kernels, in the attention's own row tiles, and
+    # the final norm's residual output is the tap. Every row where another reader is
+    # there or the draft keeps no ring (`last_rows.conditions`). Opt-in for A/B.
+    "ATOM_MINIMAX_M3_LAST_LAYER_RING_ROWS": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_LAST_LAYER_RING_ROWS"
     ),
     # MiniMax-M3 at TP 1 on gfx1250, with ATOM_M3_TP1_NORM_MXFP8, the fused router
     # (ATOM_MINIMAX_M3_MOE_FRONT_FUSION), ATOM_MINIMAX_M3_MOE_ROUTED_FIRST, the glue

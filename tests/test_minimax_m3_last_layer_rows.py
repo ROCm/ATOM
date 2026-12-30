@@ -117,7 +117,8 @@ def _impl():
     def attention(self, q, k, ks, v, vs, ids, table, req, seq, page_table, **kwargs):
         out = _attend(q, k, v, ids, table, *page_table)
         if kwargs["quantized_output"] is not None:
-            kwargs["quantized_output"].copy_(out)
+            # the rows past the attended ones pad the pass
+            kwargs["quantized_output"].zero_()[: len(out)] = out
             kwargs["output_scale"].fill_(1)
         return out
 
@@ -158,7 +159,12 @@ def _last_layer(seed=0, mxfp8_out=False):
 
     attn.attn = MagicMock(side_effect=every_row, impl=impl)
     attn.o_proj = lambda x, scale=None: x.float() @ w_o / 20
-    return lr.LastLayer(_FeedForward(attn), lambda x, res: x.cos() + res, MAX_LEN)
+    return lr.LastLayer(_FeedForward(attn), _final_norm, MAX_LEN)
+
+
+def _final_norm(x, residual):
+    """The normed rows and the residual stream."""
+    return x.cos() + residual, x * 0.5 - residual
 
 
 @pytest.fixture(autouse=True)
@@ -270,7 +276,7 @@ def test_the_rows_are_each_requests_last_one(monkeypatch):
         rows.index.tolist() == [199, 319, 459, 459, 459, 459]
         and rows.index.dtype == torch.int64
     )
-    assert rows.requests == 3
+    assert rows.count == 3
     decode = rows.metadata.decode
     assert rows.metadata.prefill is None and not rows.metadata.qkv_chain
     assert decode.max_query_len == 1 and rows.metadata.max_seq_len == MAX_LEN
@@ -582,9 +588,10 @@ def _bound(config=None, layer=None, switch=True, monkeypatch=None):
         layers=[_decoder_layer(), layer or _decoder_layer()],
         start_layer=0,
         end_layer=2,
-        _final_norm=lambda x, res: x,
+        _final_norm=lambda x, res: (x, res),
     )
-    model.compute_every_row = MethodType(mm.MiniMaxM3Model.compute_every_row, model)
+    for method in ("compute_every_row", "_last_rows_op"):
+        setattr(model, method, MethodType(getattr(mm.MiniMaxM3Model, method), model))
     monkeypatch.setattr(mm, "get_current_atom_config", lambda: config)
     mm.MiniMaxM3Model._bind_last_rows(model, config, "model.layers.1")
     static = config.compilation_config.static_forward_context
@@ -722,7 +729,7 @@ def test_the_model_leaves_its_final_norm_to_the_op(monkeypatch, bound):
         sp_ar=False,
         aux_hidden_state_layers=(),
         get_input_embeddings=lambda ids: "embedded",
-        _final_norm=lambda x, res: norms.append((x, res)) or "normed",
+        _final_norm=lambda x, res: norms.append((x, res)) or ("normed", "stream"),
     )
     got = mm.MiniMaxM3Model.forward(model, "ids", "positions")
     layers[1].assert_called_once_with("positions", "h0", "r0")

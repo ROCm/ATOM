@@ -1749,10 +1749,11 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             built = self.prepare_decode(
                 batch, running_bs, running_tokens, max_seqlen_q, ubatch_slices
             )
+        attn_metadata = built[0]
         if owner is not self:
             # Its step addressing reads the positions and rows staged above.
             owner.stage_step(batch, running_bs, running_tokens)
-        attn_metadata = built[0]
+            attn_metadata.read_rows = getattr(owner, "read_rows", None)
         if attn_metadata.batch_id_per_q_token is None:
             # Published with the query prefix (`prepare_query_metadata`).
             attn_metadata.batch_id_per_q_token = self.model_runner.forward_vars[
