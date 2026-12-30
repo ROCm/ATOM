@@ -786,7 +786,7 @@ It puts A5 at risk:
 
 ## Measurements
 
-All were taken on g15 with M3.1, at the recipe's launch flags.
+All were taken on g15 with M3.1, at the single-node launch flags of the time (FP8 KV and index cache, online PTPC FP8, fused shared expert), not those of the current single-node recipe.
 
 | What | Result |
 |---|---|
