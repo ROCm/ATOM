@@ -22,8 +22,10 @@ def mha():
         yield load("atom.model_ops.attention_mha")
 
 
-def _write(mha, monkeypatch, fly, partials=None, **changes):
-    """One `rope_cache` of an NVFP4 K/V + FP4 index layer; returns the kernels that ran, the q and the layer."""
+def _write(mha, monkeypatch, fly, partials=None, front=None, **changes):
+    """One `rope_cache` of an NVFP4 K/V + FP4 index layer; returns the kernels that ran, the q and the layer.
+    ``front``: the layer gets its QKV GEMM's MXFP8 input (ATOM_MINIMAX_M3_QKV_HEAD_NORM); whether the GEMM with the
+    insert takes it."""
     ran = []
 
     def runs(name, result=None):
@@ -40,8 +42,14 @@ def _write(mha, monkeypatch, fly, partials=None, **changes):
     )
     monkeypatch.setattr(mha, "claim_qkv_splitk_partials", lambda qkv: partials)
     monkeypatch.setattr(mha, "aiter_qknorm_takes_partials", lambda *args: True)
-    kernel = None if fly is None else runs("fly", fly)
-    monkeypatch.setattr(mha, "_fly_qk_norm_insert", lambda: kernel)
+
+    def kernel(*args, gemm, **kw):
+        ran.append("fly" if gemm is None else "fly, the GEMM in it")
+        return fly
+
+    monkeypatch.setattr(
+        mha, "_fly_qk_norm_insert", lambda: None if fly is None else kernel
+    )
     impl = object.__new__(mha.SparseMHAPagedAttentionImpl)
     torch.nn.Module.__init__(impl)
     norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
@@ -78,6 +86,10 @@ def _write(mha, monkeypatch, fly, partials=None, **changes):
         kv_cache_data={"layer_0": layer},
     )
     qkv = torch.zeros(ROWS, (HEADS + 4) * D, dtype=torch.bfloat16)
+    if front is not None:
+        impl._fused_x_scale = torch.zeros(ROWS, 1)
+        impl.fused_qkv_linear = (lambda codes, x_scale: ran.append("gemm") or qkv,)
+        impl._qkv_head_norm = lambda *args: SimpleNamespace(qkv=qkv) if front else None
     q, *_ = impl.rope_cache(None, None, None, qkv, torch.arange(ROWS), ctx)
     return ran, q, impl
 
@@ -101,6 +113,39 @@ def test_other_writes_run_aiters(mha, monkeypatch, case, want):
     ran, _, impl = _write(mha, monkeypatch, **case)
     assert ran == want
     assert impl._index_q.shape == (ROWS, 1, D)
+
+
+@pytest.mark.parametrize(
+    "fly, front, want",
+    [
+        (True, True, ["fly, the GEMM in it"]),
+        (True, False, ["gemm", "fly"]),  # a short step
+        # declined, with nothing launched: as from the plain GEMM's projection
+        (False, True, ["fly, the GEMM in it", "gemm", "fly", "aiter"]),
+        (None, False, ["gemm", "aiter"]),
+    ],
+)
+def test_the_gemm_with_the_insert_runs_from_its_host_side(
+    mha, monkeypatch, fly, front, want
+):
+    ran, q, _ = _write(mha, monkeypatch, fly=fly, front=front)
+    assert ran == want
+    assert q.shape == (ROWS, HEADS, D)
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_aiters_chain_is_asked_only_by_its_own_switch(mha, monkeypatch, on):
+    """ATOM_M3_FUSED_QKV_CHAIN: first, and where it declines the GEMM with the insert has its turn."""
+    monkeypatch.setenv("ATOM_M3_FUSED_QKV_CHAIN", str(int(on)))
+    asked = []
+    ran, *_ = _write(
+        mha,
+        monkeypatch,
+        fly=True,
+        front=True,
+        _fused_qkv_chain=lambda *args: asked.append(args),
+    )
+    assert ran == ["fly, the GEMM in it"] and len(asked) == on
 
 
 @pytest.mark.parametrize("on", [False, True])

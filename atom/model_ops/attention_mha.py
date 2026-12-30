@@ -74,6 +74,18 @@ def _fly_qk_norm_insert():
     return qk_norm_insert
 
 
+@cache
+def qkv_gemm_with_insert():
+    """MiniMax-M3's QKV GEMM that does that norm, RoPE and insert in its epilogue
+    (`qkv_head_norm`), where ATOM_MINIMAX_M3_QKV_HEAD_NORM is on and this host and its
+    aiter have it, else None. Asked once."""
+    if not envs.ATOM_MINIMAX_M3_QKV_HEAD_NORM:
+        return None
+    from atom.models.minimax_m3.mono.gfx1250 import qkv_head_norm as host
+
+    return host.qkv_head_norm if host.armed() else None
+
+
 def aiter_qknorm_takes_partials(qkv: torch.Tensor, partials: torch.Tensor) -> bool:
     """Whether fused_qknorm_idxrqknorm reduces these split-K partials itself
     (it aborts on any it refuses)."""
@@ -1712,16 +1724,16 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # for this forward (`MiniMaxM3SparseAttention.qkv_front`), consumed by the
         # next rope_cache; one slot per TBO micro-batch (two threads run the layer).
         self.qkv_chain_codes: dict[int, QkvChainCodes] = {}
-        # ATOM_M3_FUSED_QKV_CHAIN: the layer's QKV linear (a 1-tuple, set by the
-        # model), and the MXFP8 activation's scales between forward_impl and
-        # rope_cache of one call.
+        # ATOM_M3_FUSED_QKV_CHAIN, ATOM_MINIMAX_M3_QKV_HEAD_NORM: the layer's QKV
+        # linear (a 1-tuple, set by the model), and the MXFP8 activation's scales
+        # between forward_impl and rope_cache of one call.
         self.fused_qkv_linear: tuple | None = None
         # ATOM_M3_L0_AQ: this layer's chain sums its QKV in the plain GEMM's K order (8 splits)
         self.aq_split8 = False
         self._fused_x_scale: torch.Tensor | None = None
 
     def forward_impl(self, q, k, v, position=None, q_scale=None, qkv=None, **kwargs):
-        # An e4m3 `qkv` is the QKV GEMM's MXFP8 input (ATOM_M3_FUSED_QKV_CHAIN) and
+        # An e4m3 `qkv` is the QKV GEMM's MXFP8 input (`fused_qkv_linear`) and
         # `q_scale` its E8M0 scales, for rope_cache; the attention takes no q scale.
         # Set on every call: a dummy run returns before rope_cache consumes it.
         fused = (
@@ -1998,6 +2010,26 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             sparse_ctx=torch.empty((num_tokens,), dtype=torch.int32, device=device),
         )
 
+    def _qkv_head_norm(self, codes, x_scale, position, sparse_metadata):
+        """The QKV GEMM with this layer's norms, RoPE and inserts in its epilogue
+        (`qkv_gemm_with_insert`), which the insert's host side runs in place of its
+        own kernel; None: the plain GEMM."""
+        launch = qkv_gemm_with_insert()
+        if launch is None or not self.kv_nvfp4 or self.index_scale is None:
+            return None
+        from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
+
+        return launch(
+            codes,
+            x_scale,
+            self.fused_qkv_linear[0],
+            _minimax_m3_cos_sin_cache(self.rotary_emb, self.q_norm.weight),
+            position,
+            num_heads=self.num_heads,
+            step=sparse_metadata,
+            layer=self.layer_num,
+        )
+
     def _fused_qkv_chain(self, x, x_scale, q, position, k_cache, v_cache, k_scale,
                          v_scale, slot_mapping, index_slot_mapping):  # fmt: skip
         """The QKV GEMM + norm / RoPE + NVFP4 K/V and index inserts in one aiter
@@ -2250,18 +2282,25 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # rank owns, at their own slots; else the K/V slots.
         index_slots = index_write_slots(sparse_metadata)
         x_scale, self._fused_x_scale = self._fused_x_scale, None
+        gemm = None  # the QKV GEMM with the insert in it, not run yet
         if x_scale is not None:
-            # ATOM_M3_FUSED_QKV_CHAIN: `qkv` is the QKV GEMM's MXFP8 input.
-            fused = self._fused_qkv_chain(
+            # ATOM_M3_FUSED_QKV_CHAIN, ATOM_MINIMAX_M3_QKV_HEAD_NORM: `qkv` is the
+            # QKV GEMM's MXFP8 input.
+            codes = qkv
+            fused = envs.ATOM_M3_FUSED_QKV_CHAIN and self._fused_qkv_chain(
                 qkv, x_scale, q, position, k_cache, v_cache, k_scale, v_scale,
                 slot_mapping, index_slots,
             )  # fmt: skip
-            if fused is not None:
+            if fused:
                 q_out, index_q = fused
                 self._stash_index_q(index_q, x_scale.shape[0], index_q.dtype, q.device)
                 q = q_out.view(-1, self.num_heads, self.head_dim)
                 return q, k, v, k_cache, v_cache, k_scale, v_scale
-            qkv = self.fused_qkv_linear[0](qkv, x_scale=x_scale)
+            gemm = self._qkv_head_norm(codes, x_scale, position, sparse_metadata)
+            if gemm is None:
+                qkv = self.fused_qkv_linear[0](codes, x_scale=x_scale)
+            else:
+                qkv = gemm.qkv
 
         # A deferred split-K QKV is contiguous; claim its partials before any copy.
         qkv_partials = claim_qkv_splitk_partials(qkv)
@@ -2401,10 +2440,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 num_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
                 num_index_heads=self.num_idx_heads,
+                gemm=gemm,
             ):
                 self._stash_index_q(index_q, num_tokens, index_q_dtype, qkv.device)
                 q = q_out.view(-1, self.num_heads, self.head_dim)
                 return q, k, v, k_cache, v_cache, k_scale, v_scale
+        if gemm is not None:
+            # declined, so nothing ran yet: the plain GEMM, and then its reader
+            qkv = self.fused_qkv_linear[0](codes, x_scale=x_scale)
+            return self.rope_cache(q, k, v, qkv, position, fwd_ctx)
         ext_kernels.aiter("ops.fused_qknorm_idxrqknorm").fused_qknorm_idxrqknorm(
             qkv,
             self.q_norm.weight,

@@ -1261,7 +1261,7 @@ def unified_attention_mxfp8(
     """`unified_attention_fp8` with E8M0 ``scale`` [tokens, heads * head_dim //
     32] (o_proj's MXFP8 input, the gfx1250 NVFP4 attention's epilogue:
     ATOM_MINIMAX_M3_PA_MXFP8_OUT), and ``q_scale`` passed through (an MXFP8
-    ``qkv`` input's scales under ATOM_M3_FUSED_QKV_CHAIN)."""
+    ``qkv`` input's scales, where `rope_cache` runs the QKV GEMM)."""
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
