@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Where a sampling's units hand each other their work outside one launch.
+"""Peer buffer layout and publication protocol for Markov sampling.
 
 Over TP ranks (`markov_sample_across_ranks`), one uncached peer buffer a rank
 (`atom.mono.runtime.peer_memory.PeerBuffer`) and the launch count that tags
@@ -35,8 +35,11 @@ it (``launch_counts``). A token t is its owner rank's, ``t % tp_size``, the
   rank pushes its candidates of every token into every rank's buffer, half
   ``launch parity`` of them.
 
-Plain words, read once their pair carries the launch's tag. One copy of
-each: a rank starts its next launch past its last one's every q row, each
+Read plain words once their pair carries the launch tag. Stores and
+loads use system scope (`atom.mono.device.hand_off.ACROSS_RANKS`) because
+a row can share a cache line with the next row, which a reader may
+access before the first row arrives. One copy of each suffices.
+A rank starts its next launch past its last one's every q row, each
 pushed by the one CTA that ran the token's sampling past its reads of the
 candidates (an owner CTA that lost the task reads none), so every owner is
 past its reads of the candidates the next launch overwrites, and an owner
@@ -52,24 +55,17 @@ sampling, which waits on every rank's launch L + 1 candidates, each pushed
 past that rank's launch L. Its regions are apart from the owner launch's, so
 a batch that changes form between launches overwrites nothing still read.
 
-``launch_counts`` (``[2]`` int32, ordinary device memory): the launch count,
-then the arrival count of the launch's CTAs; the last CTA to arrive moves
-the count on (`markov_sample_across_ranks`). Every rank runs the same
-launches, so every rank's count is the same: the launch's tag
-(`Mailbox.of_launch`). Zero at allocation, as is the buffer, so no pair
-or claim left there carries a launch's tag.
-
-On one rank, none: nothing there hands off across ranks
-(`open_sample_peers`)."""
+Each Markov workspace has its own launch and arrival counters. All ranks
+run the same sequence. The launch tag advances after every CTA has read it
+(``peer_buffer.begin_peer_launch``, ``finish_peer_launch``). Zeroed records
+carry no valid tag. Standalone Race uses the same protocol with separate
+storage and counters."""
 
 import functools
 import logging
 from typing import NamedTuple
 
-import torch
-
 from atom.model_ops.spec_sampling.draft.unit_plan import THREADS
-from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -245,37 +241,3 @@ def sample_peer_layout(
         replicated_rows_offset,
         nbytes,
     )
-
-
-class SamplePeers(NamedTuple):
-    """A rank's sample buffer as a launch takes it: its own bytes
-    (``bytes``, uint8), every rank's base (``peer_bases``, int64, by TP
-    rank) and the launch count words (``launch_counts``)."""
-
-    bytes: torch.Tensor
-    peer_bases: torch.Tensor
-    launch_counts: torch.Tensor
-
-
-def open_sample_peers(
-    owner, nbytes: int, group, tp_rank: int, tp_size: int, device
-) -> SamplePeers:
-    """``owner``'s sample buffer of ``nbytes`` over the ``tp_size`` ranks of
-    ``group`` (its CPU group; None at one rank), collective over it: every
-    rank must reach it. Zeroed once, every rank past its zeroing before any
-    rank can launch (device sync, then a group barrier: a peer's first push
-    is never wiped by a zeroing still queued here). Its mappings close when
-    ``owner`` is dropped. On one rank no launch reads it: no bytes, its one
-    base the group's one rank."""
-    launch_counts = torch.zeros(2, dtype=torch.int32, device=device)
-    if tp_size == 1:
-        local_bytes = torch.zeros(0, dtype=torch.uint8, device=device)
-        local_base = torch.tensor(
-            [local_bytes.data_ptr()], dtype=torch.int64, device=device
-        )
-        return SamplePeers(local_bytes, local_base, launch_counts)
-    buffer, _ = owned_peer_buffer(owner, nbytes, group, tp_rank, tp_size, device)
-    buffer.bytes.zero_()
-    torch.cuda.synchronize(device)
-    torch.distributed.barrier(group=group)
-    return SamplePeers(buffer.bytes, buffer.addresses, launch_counts)

@@ -2282,6 +2282,7 @@ def test_eplb_runtime_init_groups_monitor_and_singleton(monkeypatch):
             rebalance_min_balancedness=2.0,
             rebalance_balancedness_agg="min",
             placement_policy="naive",
+            slot_order="none",
             include_draft_layers=False,
             rebalance_layers_per_chunk=64,
             p2p_batch_chunk_size=17,

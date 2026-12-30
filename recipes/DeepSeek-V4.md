@@ -24,8 +24,9 @@ python -m atom.entrypoints.openai_server \
 Tips on server configuration:
 - **MoE backend**: V4-Pro routes 6 experts out of 384 with hash-based selection. The default fused MoE path with `AITER_BF16_FP8_MOE_BOUND=0` + `ATOM_MOE_GU_ITLV=1` handles the FP4 e2m1 microscaling weights correctly — measured GSM8K (1319 samples, 3-shot flexible-extract) = 0.9522 on MI355X/gfx950.
 - Use `--kv_cache_dtype fp8` for memory efficiency. On native single-node V4,
-  the CSA indexer's compressed K cache defaults to FP4 except on gfx942, where
-  it remains FP8. Plugin paths retain FP8. Native Mooncake PD supports explicit
+  the CSA indexer's compressed K cache defaults to FP4 except on gfx942 and
+  MI450 A0 (`gfx1250-strict`), where it remains FP8. Plugin paths retain FP8.
+  Native Mooncake PD supports explicit
   FP4 index selection, including the separate e8m0 scale pool. Use
   `--index-cache-dtype fp8` to force the legacy path, or explicitly select
   `fp4` on a supported native path.

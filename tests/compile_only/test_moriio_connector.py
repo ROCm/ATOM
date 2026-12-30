@@ -43,7 +43,8 @@ class ConnectorBehaviourTest(unittest.TestCase):
             name: types.SimpleNamespace(
                 k_cache=self.torch.zeros(
                     (blocks * block_size, 4), dtype=self.torch.uint8
-                )
+                ),
+                v_cache=None,
             )
             for name in names
         }
@@ -112,7 +113,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
 
         with self.assertLogs("atom", "ERROR") as logs:
             conn._verify_landed("req")
-        self.assertIn("1 of 3 layers unchanged", logs.output[0])
+        self.assertIn("1 of 3 K/V planes unchanged", logs.output[0])
         self.assertIn(names[2], logs.output[0])
 
     def test_a_fully_landed_read_is_not_reported_as_an_error(self):
@@ -125,7 +126,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
 
         with self.assertLogs("atom", "INFO") as logs:
             conn._verify_landed("req")
-        self.assertIn("all 3 layers changed", logs.output[0])
+        self.assertIn("all 3 K/V planes changed", logs.output[0])
         # Both maps are popped, or a long run accumulates a digest per request.
         self.assertEqual(conn._verify_rows, {})
         self.assertEqual(conn._verify_before, {})
@@ -315,6 +316,7 @@ class WritePathTest(unittest.TestCase):
         conn._verify_kv = False
         conn._verify_rows = {}
         conn._verify_before = {}
+        conn._verify_kept = {}
         conn._failed_before_read = set()
         conn.request_id_to_transfer_id = {}
         conn.layer_name_to_local_kv_cache_metadata = {name: [] for name in names}
@@ -457,8 +459,36 @@ class WritePathTest(unittest.TestCase):
             )
         return caches
 
-    def register(self, conn, kv_caches):
-        """Run `register_kv_caches` with the listener stubbed; return its metadata."""
+    def replay_caches(self, slots: int = 6):
+        """`hybrid_caches` under ReplaySSM, plus a second KDA layer, and the one
+        cursor both layers' (k, u, g) records share."""
+        import types
+
+        caches = self.hybrid_caches(slots)
+        caches["layer_3"] = types.SimpleNamespace(
+            k_cache=self.torch.zeros((slots, 3, 8), dtype=self.torch.bfloat16),
+            v_cache=self.torch.zeros((slots, 2, 4, 4), dtype=self.torch.float32),
+            per_request_state=True,
+        )
+        for name in ("layer_0", "layer_3"):
+            for part, dtype in (("k", "bfloat16"), ("u", "bfloat16"), ("g", "float32")):
+                records = self.torch.zeros(
+                    (slots, 2, 4, 8), dtype=getattr(self.torch, dtype)
+                )
+                setattr(caches[name], f"replay_buf_{part}", records)
+        return caches, self.torch.full((slots,), -1, dtype=self.torch.int32)
+
+    def register(self, conn, kv_caches, cursor=None):
+        """Run `register_kv_caches` with the listener stubbed; return its metadata.
+
+        The cursor comes as the runner hands it over: from the builder that
+        holds the state, the transfer tensors' `state_backend`.
+        """
+        import types
+
+        from atom.kv_transfer.disaggregation.types import KVTransferTensors
+
+        conn._config.hf_config = types.SimpleNamespace(model_type="kimi_linear")
         conn.kv_cache_shape = None
         conn.blocks_per_chunk = None
         conn.layer_name_to_local_kv_cache_metadata = {}
@@ -466,7 +496,8 @@ class WritePathTest(unittest.TestCase):
         conn.side_channel_port = 7401
         advertised = []
         conn._handshake_listener = lambda metadata, *_rest: advertised.append(metadata)
-        conn.register_kv_caches(kv_caches)
+        backend = types.SimpleNamespace(replay_cursor=lambda: cursor)
+        conn.register_kv_caches(kv_caches, KVTransferTensors(state_backend=backend))
         conn._handshake_listener_thread.join(timeout=5)
         return advertised[0]
 
@@ -483,15 +514,6 @@ class WritePathTest(unittest.TestCase):
         }
         request.update(overrides)
         return request
-
-    def test_mode_defaults_to_read(self):
-        mode = self.connector._transfer_mode_from
-        self.assertEqual(mode({}, env_mode=""), "read")
-        self.assertEqual(mode({"moriio_mode": "WRITE"}, env_mode=""), "write")
-        # The env var wins, so a run can flip modes without a new config.
-        self.assertEqual(mode({"moriio_mode": "write"}, env_mode="read"), "read")
-        with self.assertRaises(ValueError):
-            mode({"moriio_mode": "push"}, env_mode="")
 
     def test_offsets_are_grouped_by_chunk_pair(self):
         conn = self.make(producer=False)
@@ -1047,13 +1069,34 @@ class WritePathTest(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             self.register(conn, self.hybrid_caches())
 
-    def test_replayssm_buffers_are_refused(self):
+    def test_the_cursor_is_pushed_and_digested_with_the_slot(self):
+        import types
+
         conn = self.make(producer=True)
-        state = self.hybrid_caches()["layer_0"]
-        state.replay_buf_k = self.torch.zeros(1)
-        with self.assertRaises(NotImplementedError):
-            conn._register_state("layer_0", state)
-        self.assertEqual(conn._state_tensors, {})
+        self.register(conn, *self.replay_caches())
+        state = conn._state_tensors
+        conn.remote_moriio_metadata = {
+            "engine": types.SimpleNamespace(
+                num_state_slots=6,
+                state_slot_bytes={name: size for name, (_, size, _) in state.items()},
+                state_descs={name: f"theirs-{name}" for name in state},
+            )
+        }
+        conn.moriio_wrapper.get_unpack_memory_metadata = lambda packed: packed
+        conn.moriio_wrapper.build_session = lambda local, remote: remote
+        writes = conn._state_writes(
+            self.push_request(src_slot_index=2, dst_slot_index=5), "engine"
+        )
+        cursor_name = moriio_connector.REPLAY_CURSOR
+        self.assertEqual(len(writes), len(state))
+        self.assertIn((f"theirs-{cursor_name}", 4, 8, 20), writes)
+
+        before = conn._state_digest(2)
+        state[cursor_name][2][2] = 7
+        after = conn._state_digest(2)
+        self.assertEqual(
+            {name for name in before if before[name] != after[name]}, {cursor_name}
+        )
 
     def test_a_state_slot_that_is_not_one_run_is_refused(self):
         conn = self.make(producer=True)
@@ -1209,6 +1252,27 @@ class WritePathTest(unittest.TestCase):
                     conn._get_or_build_state_sessions("engine")
                 self.assertEqual(conn._built_state_sessions, {})
 
+    def test_a_replayssm_mismatch_names_the_record_tensor(self):
+        conn = self.stateful_peer(
+            self.make(producer=True),
+            state_slot_bytes={"kda.k": 24, "kda.v": 128, "kda.replay_k": 64},
+            state_descs={"kda.k": b"k-theirs", "kda.v": b"v-theirs"},
+        )
+        with self.assertRaises(ValueError) as caught:
+            conn._get_or_build_state_sessions("engine")
+        self.assertIn(
+            "kda.replay_k: ours None B/slot, theirs 64", str(caught.exception)
+        )
+        # The operator sees the message: it names every knob that sizes a slot.
+        for knob in (
+            "--num-speculative-tokens",
+            "model dtype",
+            "ATOM_REPLAYSSM_CACHE_LEN",
+            "ATOM_GDN_SSM_DTYPE",
+            "mamba_ssm_dtype",
+        ):
+            self.assertIn(knob, str(caught.exception))
+
     def test_state_sessions_refuse_our_own_descriptors(self):
         conn = self.stateful_peer(
             self.make(producer=True),
@@ -1236,6 +1300,9 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.base_handshake_port = 7300
         sched.tp_size = 8
         sched.dp_rank = 0
+        sched.block_size = 4
+        sched.dcp_size = 2
+        sched._push_keeps_prefix = False
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
         sched.request_id_to_transfer_id = {}

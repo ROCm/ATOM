@@ -797,6 +797,21 @@ def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
 # Tool-call grammars that failed to compile, so a repeated tool list does not
 # rerun the all-rank preparation RPC to fail again.
 _uncompilable_tool_grammars: OrderedDict = OrderedDict()
+# Why the deployment or the kind of request left tool calls free, each logged
+# once: the backend missing, or an execution option the grammar cannot run
+# with. Their messages name no client data, so the set stays small.
+_unconstrained_reasons: set = set()
+
+
+def _left_unconstrained(reason):
+    if reason in _unconstrained_reasons:
+        return
+    _unconstrained_reasons.add(reason)
+    logger.warning(
+        "ATOM_TOOL_CALL_GRAMMAR: tool calls left unconstrained: %s "
+        "(logged once per reason)",
+        reason,
+    )
 
 
 async def configure_tool_call_grammar(
@@ -823,15 +838,17 @@ async def configure_tool_call_grammar(
     output stays unconstrained. A grammar error during decoding fails the
     request like any structured-output error.
     """
-    if not tools or parser_cls is None or not structured_output.available():
+    if not tools or parser_cls is None:
         return False
     from atom.utils import envs
 
     if not envs.ATOM_TOOL_CALL_GRAMMAR:
         return False
+    if not structured_output.available():
+        _left_unconstrained(structured_output.UNAVAILABLE)
+        return False
     required_channel = sampling_params.required_channel
     reasoning_end = sampling_params.structured_reasoning_end
-    fmt = None
     try:
         # Off the event loop: the client's schemas are walked and copied.
         fmt = await asyncio.to_thread(
@@ -841,17 +858,27 @@ async def configure_tool_call_grammar(
             tool_choice,
             channel.starts_open,
         )
-        if fmt is None or fmt in _uncompilable_tool_grammars:
-            return False
+    except ValueError as exc:  # this request's schemas or tool_choice
+        logger.debug("Tool calls left unconstrained: %s", exc)
+        return False
+    if fmt is None or fmt in _uncompilable_tool_grammars:
+        return False
+    if multimodal:  # its refusal is worded for P/D, which this need not be
+        _left_unconstrained("image input")
+        return False
+    try:
         validate_execution_options(
             config,
             sampling_params,
             kv_transfer=kv_transfer,
-            multimodal=multimodal,
             relaxed_mtp=relaxed_mtp,
             synthetic=synthetic,
             custom_stops=custom_stops,
         )
+    except ValueError as exc:
+        _left_unconstrained(str(exc))
+        return False
+    try:
         sampling_params.json_schema = TOOL_CALL_GRAMMAR_SCHEMA
         sampling_params.structured_tool_format = fmt
         sampling_params.structured_reasoning_end = ""
@@ -860,15 +887,14 @@ async def configure_tool_call_grammar(
         await asyncio.to_thread(
             engine.prepare_structured_request, sampling_params, kv_transfer, multimodal
         )
-    # ValueError: an unsafe schema or a worker refusing the grammar;
-    # TimeoutError: preparation past its deadline; RuntimeError: a worker RPC.
+    # ValueError: a worker refusing the grammar; TimeoutError: preparation
+    # past its deadline; RuntimeError: a worker RPC.
     except (ValueError, TimeoutError, RuntimeError) as exc:
-        if sampling_params.json_schema == TOOL_CALL_GRAMMAR_SCHEMA:
-            logger.warning("Tool calls left unconstrained: %s", exc)
-            if isinstance(exc, ValueError):
-                _uncompilable_tool_grammars[fmt] = None
-                if len(_uncompilable_tool_grammars) > 128:
-                    _uncompilable_tool_grammars.popitem(last=False)
+        logger.warning("Tool calls left unconstrained: %s", exc)
+        if isinstance(exc, ValueError):
+            _uncompilable_tool_grammars[fmt] = None
+            if len(_uncompilable_tool_grammars) > 128:
+                _uncompilable_tool_grammars.popitem(last=False)
         sampling_params.json_schema = None
         sampling_params.structured_tool_format = None
         sampling_params.structured_reasoning_end = reasoning_end

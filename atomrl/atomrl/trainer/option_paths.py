@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, AtomRLConfig
+from atomrl.core.types import GenerationBackend
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,15 @@ OPTIONS: dict[str, Option] = {
         "policy.training_backend='megatron_native', whose training forward "
         "gives the old log-probs",
     ),
+    "rollout_correction.rollout_is": Option(
+        lambda cfg: bool(cfg.quantization.rollout_correction.rollout_is),
+        _rollout_log_probs,
+        "the rollout log-probs, which only the Ray rollout with "
+        "transport=ray_http returns, and only with "
+        "policy.generation.vllm_cfg.calculate_log_probs; without them the "
+        "loss would run uncorrected. And GRPO or DAPO, the losses that weight "
+        "a token by them",
+    ),
     "rollout_correction.rollout_is_batch_normalize with "
     "algorithm.force_on_policy_ratio": Option(
         _with_force_on_policy_ratio(
@@ -233,6 +243,28 @@ def check_setup(cfg: AtomRLConfig, path: TrainerPath) -> None:
     KL to its loss (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot
     form."""
     refuse_unhonoured(cfg, path)
+    is_atom_rl = (
+        path.trainer == "rl"
+        and cfg.policy.generation_backend.lower() == GenerationBackend.ATOM.value
+    )
+    # The one check: RLTrainer.setup runs this before any weight sync.
+    if (
+        is_atom_rl
+        and cfg.weight_sync.enabled
+        and cfg.weight_sync.resolve_fp8_quantize()
+    ):
+        raise ValueError(
+            "ATOM weight sync does not support trainer-side FP8 quantization. "
+            "Use inference-side quantization or a supported vLLM FP8 rollout."
+        )
+    if is_atom_rl and path.rollout == "ray_http" and not cfg.weight_sync.enabled:
+        sleep = cfg.policy.generation.vllm_cfg
+        if sleep.enable_sleep_mode and int(sleep.sleep_level) >= 2:
+            raise ValueError(
+                "Ray ATOM cannot discard weights with weight_sync.enabled=false. "
+                "Use policy.generation.vllm_cfg.sleep_level=1 for KV-only sleep "
+                "or disable sleep mode."
+            )
     if cfg.algorithm.reference_kl_coeff > 0.0:
         from atomrl.algorithms.loss_functions import reference_kl_kind
 

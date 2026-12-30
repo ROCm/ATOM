@@ -32,7 +32,7 @@ past the request CTAs, a request CTA taking the requests the request CTAs
 apart where the requests outnumber them (`layout.chain_grid`), then the
 floor units with the helpers, reading the renorm's arguments under its own
 names (`renorm.kernel_args`, the chain's outputs of the renorm under
-theirs, `_RENORM_NAMES`). No CTA waits for a finish
+theirs, `RENORM_NAMES`). No CTA waits for a finish
 (`pending_floor_queue`): a request CTA reads its slots' done words with
 their outputs and, where one was pending, adds its pending slots to its
 request's count, and each CTA that finishes one of them takes it off; the
@@ -44,6 +44,13 @@ of the launch writes before its add (`_request_loads`).
 
 The stages share the fp64 mass arithmetic of `residual_mass`; a request's
 outputs depend on its own inputs alone.
+
+A request chain no slot of which is left pending is a stage a kernel calls
+with its token logits' reader (`chain_request`, its LDS `chain_smem`): this
+launch's unfiltered build with `logits.step_token_logits`, and the mono LM
+head's ratio build (`lm_head.ratio`), whose slot CTAs finish their pending
+slots themselves and whose chain waits in the launch for its slots'
+renorms.
 
 Uniforms come from a Philox stream a request (`philox_uniform`):
 Philox4x32-10 keyed by (the step, the purpose) and counted by (the position
@@ -63,7 +70,7 @@ they are walked by loops over the positions and the slot batches, so no lane
 mask is held from one position to the next.
 
 The file runs past the 800-line soft ceiling: the token rule, the block rule
-and the per-position lane values (`slot_lanes`) have the chain kernel as
+and the per-position lane values (`slot_lanes`) have the request's chain as
 their one reader, so they stay beside it rather than in modules of their own.
 """
 
@@ -111,6 +118,7 @@ from atom.model_ops.spec_sampling.verify.logits import (
     LogitLayout,
     LogitsArgs,
     LogitShards,
+    step_token_logits,
     token_logits_base,
     verify_token_index,
     vocab_shard_stride_arg,
@@ -133,6 +141,7 @@ from atom.model_ops.spec_sampling.verify.renorm.pending_floor_helper_ctas import
     run_floor_units,
 )
 from atom.model_ops.spec_sampling.verify.renorm.top_k_top_p_renorm_from_tile_stats import (
+    RATIO_VERIFY_LAUNCHES,
     RenormBuild,
     RenormBuildParams,
     RenormedProbs,
@@ -154,18 +163,19 @@ from atom.model_ops.spec_sampling.verify.residual_mass import (
     round_down_to_residual_grid,
 )
 from atom.mono.device.kernargs import arg_fields, read_stage_args
-from atom.mono.device.lane_max import lane_max, lane_min
+from atom.mono.device.lane_max import intrinsic_lane_max, lane_min
 from atom.mono.device.ops import (
     ballot,
+    dpp_pin_tid,
     launcher,
     ld_f32,
     ld_i32,
-    pin_tid,
     popcount,
     readlane,
     rsrc,
     traced,
     uniform,
+    uniform_below,
     uniform_f32,
     wave_of,
 )
@@ -178,8 +188,9 @@ from atom.sampling_params import SAMPLER_EPS
 _CURRENT_STREAM = fx.Stream(None)
 #: The renorm's outputs the chain reads, by the renorm's names (its floor
 #: units', `kernel_args`) -> the chain's own; every other renorm name a
-#: floor unit reads is the chain's too.
-_RENORM_NAMES = {
+#: floor unit reads is the chain's too. The mono LM head's ratio build
+#: names its request chain's arguments by them too (`lm_head.ratio`).
+RENORM_NAMES = {
     "row_max_out": "row_max_ptr",
     "inv_z_f_out": "inv_z_f_ptr",
     "floor_key_out": "floor_key_ptr",
@@ -192,10 +203,9 @@ _RENORM_NAMES = {
     "survivor_mass_on_q_candidates_out": "survivor_mass_on_q_candidates_ptr",
     "p_at_q_candidates_out": "p_at_q_candidates_ptr",
 }
-#: A filtered build's request's arguments (`_request_loads`,
-#: `_request_chain`), read at each chain's start (`kernargs.stage_args`):
-#: none held from the kernel's entry, nor across a CTA's floor units.
-CHAIN_ARGS = (
+#: A request's chain's arguments (`chain_request`'s ``args``, `_request_loads`,
+#: `_request_chain`), read at the chain's start (`kernargs.stage_args`).
+REQUEST_CHAIN_ARGS = (
     "output_token_ids",
     "verify_outcome",
     "cu_num_draft_tokens",
@@ -221,9 +231,12 @@ CHAIN_ARGS = (
     "vocab_shard_stride",
     "step",
     "batch_size",
-    "done",
-    "num_unfinished_slots",
 )
+#: A filtered build's request's arguments, read at each chain's start: the
+#: chain's and its slots' done words and unfinished counts
+#: (`_request_chain`'s ``pending``), none held from the kernel's entry, nor
+#: across a CTA's floor units.
+CHAIN_ARGS = (*REQUEST_CHAIN_ARGS, "done", "num_unfinished_slots")
 #: A filtered launch's wave priorities (``s_setprio``), its floor units'
 #: and its chains': a SIMD issues a unit's wave ahead of a chain's, so a
 #: chain takes the issue cycles the units beside it leave, not those of a
@@ -232,8 +245,8 @@ UNIT_PRIORITY = 1
 CHAIN_PRIORITY = 0
 #: Philox key words of the two uniforms a step: (the step, the purpose);
 #: the draft's noise is purpose 0, and the race verify's accept coins and
-#: residual race are purposes 3 and 4 (`race_verify.ACCEPT_PURPOSE`,
-#: `race_verify.RESIDUAL_PURPOSE`), so no two consumers share a key.
+#: residual race are purposes 3 and 4 (`race_plan.ACCEPT_PURPOSE`,
+#: `race_plan.RESIDUAL_PURPOSE`), so no two consumers share a key.
 ACCEPT_TEST_PURPOSE = 1
 RESIDUAL_SAMPLE_PURPOSE = 2
 
@@ -320,7 +333,7 @@ def slot_min(values):
 def slot_max(values):
     """The maximum of an Int32 per-position value over every position,
     uniform."""
-    return lane_max(fold_groups(fx.max, values))
+    return intrinsic_lane_max(fold_groups(fx.max, values))
 
 
 def first_greedy_mismatch(draft, x, argmax, positions, num_draft_tokens):
@@ -742,9 +755,10 @@ def mask_q_candidates_past_count(
     there +inf, ``relu(w p - inf)`` 0 whatever ``w p``, so the count is
     taken here and no lane mask lives on to the sums)."""
     slot_ids, slot_q, slot_p_at = q_candidate_row
+    entries_in_count = count - tid * q_entries_per_thread
     ids, q = [], []
     for e in range_constexpr(q_entries_per_thread):
-        in_count = tid * q_entries_per_thread + e < count
+        in_count = entries_in_count > e
         ids.append(in_count.select(slot_ids[e], Int32(NO_ID)))
         q.append(
             in_count.select(q_or_zero_if_invalid(slot_q[e]), Float32(float("inf")))
@@ -761,15 +775,26 @@ def _load_tile_survivor_masses(src, first, slot_tiles: int, tid):
     """The request's ``slot_tiles`` (position, tile) entries of the
     survivors' and the stored mass from ``first``, a thread entry ``tid``
     and every `THREADS` on: ``[(survivors', stored)]``
-    (`_stage_tile_masses_in_lds` puts them in LDS)."""
-    survivor_mass_ptr, survivor_mass_on_q_candidates_ptr = src
+    (`_stage_tile_masses_in_lds` puts them in LDS). Entry ``first + min(tid
+    + i THREADS, slot_tiles - 1)``: its request's part the load's scalar
+    offset, the thread's (``tid``, clamped on the last of them) the vector
+    one."""
     masses = []
     for i in range_constexpr(_tile_mass_entries_per_thread(slot_tiles)):
-        at = first + fx.min(tid + i * THREADS, slot_tiles - 1)
+        lane_entry = fx.min(tid, slot_tiles - 1 - i * THREADS)
+        entry_bytes = (first + i * THREADS) * 4
         masses.append(
-            (
-                ld_f32(survivor_mass_ptr, at),
-                ld_f32(survivor_mass_on_q_candidates_ptr, at),
+            tuple(
+                fx.Float32(
+                    bo.buffer_load(
+                        rsrc(ptr),
+                        lane_entry,
+                        vec_width=1,
+                        dtype=T.f32,
+                        soffset_bytes=entry_bytes,
+                    )
+                )
+                for ptr in src
             )
         )
     return masses
@@ -837,11 +862,11 @@ def _tile_masses_at_sample_position(
     return survivor_mass, survivor_mass_on_q_candidates
 
 
-class _ChainBuild(NamedTuple):
-    """A chain build's constants (`_build`'s); ``finish`` the renorm's
-    under which its floor units finish the pending slots, None unfiltered;
-    ``synthetic_rates`` forced acceptance's conditional rates, None without
-    it (`first_forced_rejection`)."""
+class ChainBuild(NamedTuple):
+    """A chain build's constants (`_build`'s, `chain_request`'s); ``finish``
+    the renorm's under which its floor units finish the pending slots, None
+    unfiltered. Under forced acceptance ``synthetic_rates`` supplies the
+    conditional rates for `first_forced_rejection`."""
 
     slots_per_req: int
     geometry: LogitShards
@@ -852,7 +877,7 @@ class _ChainBuild(NamedTuple):
     synthetic_rates: tuple[float, ...] | None = None
 
 
-def _request_args(params, build: _ChainBuild) -> dict:
+def _request_args(params, build: ChainBuild) -> dict:
     """The arguments each request of a filtered build reads
     (`_request_loads`', `_request_chain`'s): the kernel's ``params`` by
     name, those the build never reads fixed, so no request reads them."""
@@ -871,12 +896,13 @@ def _staged_slot_tiles(slots_per_req: int, num_tiles: int) -> int:
     return slots_per_req * num_tiles if slots_per_req <= wave_of(None) else 0
 
 
-#: A position's scalars the renorm launch alone stores, (load, argument):
+#: Renorm publishes these scalars before the standalone chain starts or
+#: before the head signals RENORMED. A pending finish leaves them unchanged.
 #: ``(x, argmax)``.
 _SLOT_INPUTS = ((ld_i32, "draft_token_ptr"), (ld_i32, "argmax_ptr"))
-#: A position's scalars a pending slot's finish stores in the chain launch
-#: itself (`finish_pending_slot`), (load, argument): ``(p_f(x), q(x), p_f on
-#: the stored ids, 1 / Z_f, max, floor)``.
+#: Outputs of finish_pending_slot in the standalone chain or head slot CTA.
+#: Each (load, argument) pair reads one of p_f(x), q(x), p_f on stored ids,
+#: 1 / Z_f, max and floor.
 _SLOT_OUTPUTS = (
     (ld_f32, "px_ptr"),
     (ld_f32, "qx_ptr"),
@@ -928,7 +954,7 @@ class _RequestLoads(NamedTuple):
     """A request's loads ahead of its add, issued and none yet used
     (`_request_loads`), and the thread that issued them."""
 
-    #: The thread's index, `ops.pin_tid`'s where filtered.
+    #: The thread's index, `ops.dpp_pin_tid`'s where filtered.
     tid: object
     #: Its span words (`request_span_words`).
     span_words: tuple
@@ -946,6 +972,67 @@ class _RequestLoads(NamedTuple):
     #: Filtered, each slot's done word; None unfiltered. A finisher reads
     #: none of them, nor the outputs and masses: zeros.
     done: object
+    #: `_verdict_inputs`' where made ahead of the request's renorms' wait;
+    #: None where `_chain` makes them.
+    verdict_inputs: object
+
+
+class _VerdictInputs(NamedTuple):
+    """What a sampled request's verdict reads that no CTA of the launch
+    writes (`_verdict_inputs`), each a list over the groups of a wave's
+    lanes (`slot_lanes`)."""
+
+    #: Each position's accept-test and residual-sample uniforms
+    #: (`philox_uniform`).
+    accept_uniform: list
+    residual_uniform: list
+    #: Each draft position's stored q's entries; 0 elsewhere, and where the
+    #: request stores none.
+    q_candidate_count: list
+
+
+def _position_uniforms(args, purpose, position, noise_stream_id):
+    """One independent draw per request position for this purpose and step."""
+    return [
+        philox_uniform(args["step"], purpose, rs, noise_stream_id) for rs in position
+    ]
+
+
+def _candidate_counts(args, base, position, num_drafts, live, capacity):
+    """Read a safe row even for the bonus lanes, masking all inactive counts."""
+    slots = [base + fx.min(rs, fx.max(num_drafts - 1, 0)) for rs in position]
+    counts = [ld_i32(args["q_meta"], 2 * slot) for slot in slots]
+    return [
+        active.select(fx.min(fx.max(n, 0), capacity), Int32(0))
+        for active, n in zip(live, counts)
+    ]
+
+
+def _verdict_inputs(args, build: ChainBuild, request, loads) -> _VerdictInputs:
+    """`_VerdictInputs` of request ``request`` from its loads (``loads``:
+    `_request_loads`' span words, positions and scalars), its q's counts
+    issued here: `_chain` makes the same where it samples, this ahead of a
+    wait for its renorms (`_request_loads`)."""
+    span_words, position, scalars = loads
+    num_draft_tokens = request_span_from_words(span_words, request)[1]
+    _, q_base, id_low, id_high = scalars
+    q_base = uniform(q_base)
+    noise_stream_id = (uniform(id_low), uniform(id_high))
+    has_q = q_base >= 0
+    live = [(rs < num_draft_tokens) & has_q for rs in position]
+    q_candidate_count = _candidate_counts(
+        args,
+        has_q.select(q_base, Int32(0)),
+        position,
+        num_draft_tokens,
+        live,
+        build.num_q_candidates,
+    )
+    return _VerdictInputs(
+        _position_uniforms(args, ACCEPT_TEST_PURPOSE, position, noise_stream_id),
+        _position_uniforms(args, RESIDUAL_SAMPLE_PURPOSE, position, noise_stream_id),
+        q_candidate_count,
+    )
 
 
 class _RequestReads(NamedTuple):
@@ -968,6 +1055,8 @@ class _RequestReads(NamedTuple):
     q_base: object
     #: Its noise stream id's (low, high) words (`philox_uniform`).
     noise_stream_id: tuple
+    #: `_RequestLoads.verdict_inputs`.
+    verdict_inputs: object
 
 
 def slot_count(flags):
@@ -980,21 +1069,19 @@ def slot_count(flags):
 
 
 @traced
-def _request_loads(args, build: _ChainBuild, request, has_finished_slot=None):
+def _request_loads(
+    args, build: ChainBuild, request, has_finished_slot=None, await_renorms=None
+):
     """Request ``request``'s loads ahead of its add (`_RequestLoads`),
     ``args`` the kernel's arguments by name: filtered, `CHAIN_ARGS` read at
     the chain's start (`_run_filtered_cta`); else its parameters alone, read
     once at the kernel's entry.
 
-    Every load goes out before any is used (a use between two loads holds
-    the second until the first returns; vmcnt retires in issue order).
-    First what no CTA of the launch writes: the request's span words and own
-    scalars, and each position's draft and argmax, a position a lane
-    (`slot_lanes`: each value a list over the groups of a wave's lanes);
-    then each position's outputs and, staged, its tile masses. Filtered,
-    those and each position's done word only where ``has_finished_slot`` is
-    zero: a finisher reads what a finish writes past its add's acquire
-    (`_request_chain`)."""
+    The span, temperature, q base and noise stream are request inputs.
+    The head can prepare its verdict inputs from them before waiting for
+    RENORMED. Draft, argmax and per-position outputs load after the wait.
+    The standalone chain starts after renorm. For queued floors the finisher
+    reads published values after its acquire in `_request_chain`."""
     slots_per_req = build.slots_per_req
     num_tiles = build.geometry.num_tiles
     slot_tiles = _staged_slot_tiles(slots_per_req, num_tiles)
@@ -1003,7 +1090,7 @@ def _request_loads(args, build: _ChainBuild, request, has_finished_slot=None):
         # The chain shares a loop with the floor units (`_run_filtered_cta`):
         # its lane math built here, not hoisted out of the loop and held
         # across the units.
-        tid = pin_tid(tid, THREADS)
+        tid = dpp_pin_tid(tid, THREADS)
     lane = tid % wave_of(None)
     span_words = request_span_words(args["cu_num_draft_tokens"], request)
     position = slot_lanes(lane, slots_per_req)
@@ -1013,6 +1100,12 @@ def _request_loads(args, build: _ChainBuild, request, has_finished_slot=None):
         ld_i32(args["q_row_base"], request),
         *_noise_stream_id_words(args["noise_stream_ids"], request),
     )
+    verdict_inputs = None
+    if const_expr(await_renorms is not None):
+        verdict_inputs = _verdict_inputs(
+            args, build, request, (span_words, position, scalars)
+        )
+        await_renorms()
     slot_inputs = _slot_loads(args, slot, _SLOT_INPUTS)
     survivor_mass_ptrs = (
         args["survivor_mass_ptr"],
@@ -1048,15 +1141,25 @@ def _request_loads(args, build: _ChainBuild, request, has_finished_slot=None):
         slot_outputs,
         masses,
         done,
+        verdict_inputs,
     )
 
 
 @traced
 def _request_chain(
-    lds, args, build: _ChainBuild, request, loads: _RequestLoads, pending=None
+    lds,
+    args,
+    build: ChainBuild,
+    request,
+    loads: _RequestLoads,
+    token_logits_of,
+    pending=None,
+    stamp=None,
 ):
     """Request ``request``'s chain (`_chain`) from its loads (``loads``:
-    `_request_loads`' of the same ``args``).
+    `_request_loads`' of the same ``args``), its token logits read through
+    ``token_logits_of`` (`chain_request`'s), a timeline's points through
+    ``stamp`` (`chain_request`'s, where ``build.finish`` is None).
 
     Filtered, ``pending`` is ``(has_finished_slot, flag)``. Where
     ``has_finished_slot`` (nonzero) this CTA finished one of the request's
@@ -1076,6 +1179,8 @@ def _request_chain(
             request,
             tid,
             _request_reads(request, loads, loads.slot_outputs, None),
+            token_logits_of,
+            stamp,
         )
     else:
         has_finished_slot, flag = pending
@@ -1132,6 +1237,7 @@ def _request_chain(
                 request,
                 tid,
                 _request_reads(request, loads, slot_outputs, is_restaged),
+                token_logits_of,
             )
 
 
@@ -1161,15 +1267,26 @@ def _request_reads(
         exp2_scale(temperature),
         uniform(q_base),
         (uniform(id_low), uniform(id_high)),
+        loads.verdict_inputs,
     )
 
 
 @traced
-def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
+def _chain(
+    lds,
+    args,
+    build: ChainBuild,
+    request,
+    tid,
+    reads: _RequestReads,
+    token_logits_of,
+    stamp=None,
+):
     """Request ``request``'s chain (module doc) from what it reads of the
     request (``reads``: `_request_reads`'), ``tid`` the thread index
     `_request_loads` took: the verdict, the sample at the position it stops
-    at, and the outputs."""
+    at (its token logits read through ``token_logits_of``, `chain_request`'s),
+    and the outputs; ``stamp``: `chain_request`'s."""
     slots_per_req = build.slots_per_req
     num_q_candidates = build.num_q_candidates
     q_entries_per_thread = q_entries_per_thread_for(num_q_candidates)
@@ -1178,7 +1295,7 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
     num_bitmap_words = TILE // 32
     slot_tiles = _staged_slot_tiles(slots_per_req, num_tiles)
     lane = tid % wave_of(None)
-    wave = tid // wave_of(None)
+    wave = uniform_below(tid // wave_of(None), cta_waves(wave_of(None)))
     first_draft_token, num_draft_tokens = reads.span
     position = reads.position
     is_draft_position = reads.is_draft_position
@@ -1190,6 +1307,7 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
     temperature = reads.temperature
     scale = reads.scale
     q_base = reads.q_base
+    verdict_inputs = reads.verdict_inputs
     survivor_mass_ptrs = (
         args["survivor_mass_ptr"],
         args["survivor_mass_on_q_candidates_ptr"],
@@ -1207,10 +1325,12 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
         # rest of the verify runs as it would.
         # (Its own name: the sampled branch below assigns ``accept_uniform``
         # under a dynamic if, which a value from here could not feed.)
-        forced_uniform = [
-            philox_uniform(args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id)
-            for rs in position
-        ]
+        if const_expr(verdict_inputs is None):
+            forced_uniform = _position_uniforms(
+                args, ACCEPT_TEST_PURPOSE, position, reads.noise_stream_id
+            )
+        else:
+            forced_uniform = verdict_inputs.accept_uniform
         sample_position = first_forced_rejection(
             is_draft_position,
             forced_uniform,
@@ -1227,27 +1347,30 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
         # A request without a live q reads q as 0: its first draft is
         # rejected and the residual is p_f itself.
         has_q = q_base >= 0
-        q_candidate_count = [Int32(0) for _ in position]
-        if has_q:
-            q_slot = [
-                q_base + fx.min(rs, fx.max(num_draft_tokens - 1, 0)) for rs in position
-            ]
-            stored_counts = [ld_i32(args["q_meta"], 2 * qs) for qs in q_slot]
-            q_candidate_count = [
-                d.select(fx.min(fx.max(n, 0), num_q_candidates), Int32(0))
-                for d, n in zip(is_draft_position, stored_counts)
-            ]
-        accept_uniform = [
-            philox_uniform(args["step"], ACCEPT_TEST_PURPOSE, rs, reads.noise_stream_id)
-            for rs in position
-        ]
-        # Each position's residual uniform, read at the sample position.
-        residual_uniform = [
-            philox_uniform(
-                args["step"], RESIDUAL_SAMPLE_PURPOSE, rs, reads.noise_stream_id
+        if const_expr(verdict_inputs is None):
+            q_candidate_count = [Int32(0) for _ in position]
+            if has_q:
+                q_candidate_count = _candidate_counts(
+                    args,
+                    q_base,
+                    position,
+                    num_draft_tokens,
+                    is_draft_position,
+                    num_q_candidates,
+                )
+            if const_expr(is_forced):
+                accept_uniform = forced_uniform
+            else:
+                accept_uniform = _position_uniforms(
+                    args, ACCEPT_TEST_PURPOSE, position, reads.noise_stream_id
+                )
+            residual_uniform = _position_uniforms(
+                args, RESIDUAL_SAMPLE_PURPOSE, position, reads.noise_stream_id
             )
-            for rs in position
-        ]
+        else:
+            accept_uniform = verdict_inputs.accept_uniform
+            residual_uniform = verdict_inputs.residual_uniform
+            q_candidate_count = verdict_inputs.q_candidate_count
         if const_expr(not is_forced):
             sample_position = first_rejected_draft(
                 is_draft_position, px, qx, accept_uniform, position, num_draft_tokens
@@ -1310,6 +1433,8 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
                     lds, masses, slot_tiles, num_bitmap_words, tid
                 )
         gpu.barrier()
+        if const_expr(stamp is not None):
+            stamp()
         # The sample at the position it stops at, where that position is
         # sound.
         sample_inv_z_f = uniform_f32(slot_readlane(inv_z_f, sample_position))
@@ -1350,7 +1475,7 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
                     survivor_mass,
                     survivor_mass_on_q_candidates,
                     (*q_candidates, count),
-                    (base, args["vocab_shard_stride"]),
+                    token_logits_of(base, args),
                 ),
                 sample_uniform,
                 (tid, lane, wave, q_entries_per_thread, geometry, build.fmt),
@@ -1380,12 +1505,37 @@ def _chain(lds, args, build: _ChainBuild, request, tid, reads: _RequestReads):
         )
 
 
+def chain_request(
+    lds,
+    args,
+    build: ChainBuild,
+    request,
+    token_logits_of,
+    await_renorms=None,
+    stamp=None,
+):
+    """Request ``request``'s chain (module doc) where no slot is left
+    pending (``build.finish`` None), ``args`` the arguments by name
+    (`REQUEST_CHAIN_ARGS`), ``lds`` a `chain_smem` allocated, its token
+    logits read through ``token_logits_of(base, args)`` (a reader of
+    `logits.StepTokenLogits`' methods, ``base`` the sample position's
+    `logits.token_logits_base`). Its slots' renorm outputs are read with
+    plain loads: past the launch boundary here; where the renorms run in the
+    same launch (the mono LM head's), past ``await_renorms()``, the wait for
+    them and an acquire that invalidates this CU's cache, which runs past
+    the request's own reads (``_request_loads``). Optional ``stamp()`` runs
+    between deciding a sampled request's verdict and drawing its token."""
+    assert build.finish is None, build
+    loads = _request_loads(args, build, request, None, await_renorms)
+    _request_chain(lds, args, build, request, loads, token_logits_of, None, stamp)
+
+
 @traced
 def _run_filtered_cta(
     split,
     num_request_ctas,
     read_chain_args,
-    build: _ChainBuild,
+    build: ChainBuild,
     read_args,
     finish,
     helper_build: HelperBuild,
@@ -1412,7 +1562,7 @@ def _run_filtered_cta(
     rocdl.s_setprio(UNIT_PRIORITY)
     cta = fx.block_idx.x
     request_side = split.request.peek()
-    lds = helper_lds(split.helper.helper.peek())
+    lds = helper_lds(split.helper.helper)
     request = (cta < num_request_ctas).select(cta, Int32(-1))
     has_finished_slot = Int32(0)
     queued_counts = Int32(0)
@@ -1432,6 +1582,7 @@ def _run_filtered_cta(
                 build,
                 request,
                 loads,
+                step_token_logits,
                 (has_finished_slot, request_side.flag.ptr),
             )
             following = request + num_request_ctas
@@ -1460,6 +1611,36 @@ def _run_filtered_cta(
 
 
 @functools.cache
+def chain_smem(
+    slots_per_req: int, num_tiles: int, num_q_candidates: int, wave_size: int
+):
+    """A request's chain's LDS (`chain_request`'s ``lds``) over
+    ``num_tiles`` tiles, on a target of ``wave_size`` lanes."""
+    q_entries_per_thread = q_entries_per_thread_for(num_q_candidates)
+    # The sampled tile's stored-id bitmap, an id a bit
+    # (`residual_inverse_cdf_sampling`).
+    num_bitmap_words = TILE // 32
+    num_staged_mass_words = max(_staged_slot_tiles(slots_per_req, num_tiles), 1)
+    num_waves = cta_waves(wave_size)
+
+    @fx.struct
+    class Smem:
+        block_residual_sums: fx.Array[
+            Int64,
+            num_block_residual_sum_words(slots_per_req, q_entries_per_thread),
+            16,
+        ]
+        wave_totals: fx.Array[Float64, num_waves, 16]
+        wave_residual_sums: fx.Array[Int64, num_waves, 16]
+        first_last: fx.Array[Int32, 2 * num_waves, 16]
+        candidate_bitmap: fx.Array[Int32, num_bitmap_words, 16]
+        survivor_mass: fx.Array[Float32, num_staged_mass_words, 16]
+        survivor_mass_on_q_candidates: fx.Array[Float32, num_staged_mass_words, 16]
+
+    return Smem
+
+
+@functools.cache
 def _build(
     slots_per_req: int,
     geometry: LogitShards,
@@ -1478,17 +1659,8 @@ def _build(
     past its requests, counts the pending slots' floors and finishes them
     under the renorm build of ``filtered`` .. ``num_index_entry_words``
     (`renorm_build_params`), running the chain of each request whose last
-    pending slot it finished (`_run_filtered_cta`); under forced acceptance
-    each request's accepted count by ``synthetic_rates``
-    (`first_forced_rejection`)."""
-    q_entries_per_thread = q_entries_per_thread_for(num_q_candidates)
-    # The sampled tile's stored-id bitmap, an id a bit
-    # (`residual_inverse_cdf_sampling`).
-    num_bitmap_words = TILE // 32
-    num_staged_mass_words = max(
-        _staged_slot_tiles(slots_per_req, geometry.num_tiles), 1
-    )
-    num_waves = cta_waves(wave_of(None))
+    pending slot it finished (`_run_filtered_cta`). Under forced acceptance
+    ``synthetic_rates`` determines each request's accepted count."""
     finish = None
     if filtered:
         finish = renorm_build_params(
@@ -1501,7 +1673,7 @@ def _build(
             num_index_entry_words,
             fmt,
         )
-    build = _ChainBuild(
+    build = ChainBuild(
         slots_per_req,
         geometry,
         num_q_candidates,
@@ -1510,20 +1682,9 @@ def _build(
         finish,
         synthetic_rates,
     )
-
-    @fx.struct
-    class Smem:
-        block_residual_sums: fx.Array[
-            Int64,
-            num_block_residual_sum_words(slots_per_req, q_entries_per_thread),
-            16,
-        ]
-        wave_totals: fx.Array[Float64, num_waves, 16]
-        wave_residual_sums: fx.Array[Int64, num_waves, 16]
-        first_last: fx.Array[Int32, 2 * num_waves, 16]
-        candidate_bitmap: fx.Array[Int32, num_bitmap_words, 16]
-        survivor_mass: fx.Array[Float32, num_staged_mass_words, 16]
-        survivor_mass_on_q_candidates: fx.Array[Float32, num_staged_mass_words, 16]
+    Smem = chain_smem(
+        slots_per_req, geometry.num_tiles, num_q_candidates, wave_of(None)
+    )
 
     @fx.struct
     class RequestSide:
@@ -1615,17 +1776,15 @@ def _build(
         alloc = fx.SharedAllocator()
         if const_expr(finish is None):
             lds = alloc.allocate(Smem).peek()
-            request = fx.block_idx.x
-            loads = _request_loads(params, build, request)
-            _request_chain(lds, params, build, request, loads)
+            chain_request(lds, params, build, fx.block_idx.x, step_token_logits)
         else:
             split = alloc.allocate(SplitSmem)
             renorm_lds = split.helper.renorm.peek()
             # The floor units' arguments by the renorm's names, each the
-            # chain's parameter of that name or of its `_RENORM_NAMES` one,
+            # chain's parameter of that name or of its `RENORM_NAMES` one,
             # and the chain's own (`FLOOR_UNIT_ARGS`).
             named = {
-                n: params[_RENORM_NAMES.get(n, n)]
+                n: params[RENORM_NAMES.get(n, n)]
                 for n in (*RENORM_FINISH_ARGS, *FLOOR_UNIT_ARGS)
             }
             kernel = renorm_context(fields, params, named, finish)
@@ -1640,7 +1799,9 @@ def _build(
                 lambda: read_stage_args(chain, CHAIN_ARGS),
                 build,
                 lambda names: read_stage_args(kernel, names),
-                lambda s: finish_pending_slot(renorm_lds, s, kernel, finish),
+                lambda s: finish_pending_slot(
+                    renorm_lds, s, kernel, finish, RATIO_VERIFY_LAUNCHES
+                ),
                 HelperBuild(
                     slots_per_req,
                     geometry,
@@ -1811,7 +1972,7 @@ def chain_speculative_sampling_from_renorm(
     assert geometry.tile_size == TILE, geometry
     if synthetic_rates is not None:
         synthetic_rates = tuple(float(rate) for rate in synthetic_rates)
-        assert len(synthetic_rates) >= slots_per_req - 1, (
+        assert len(synthetic_rates) == slots_per_req - 1, (
             synthetic_rates,
             slots_per_req,
         )

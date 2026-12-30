@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload.lookup_client import as_lookup_client
 from atom.plugin.vllm.kv_transfer.plugin_schedulers import PluginDenseScheduler
 from atom.plugin.vllm.kv_transfer.seq_view import SeqViewRegistry
 
@@ -45,16 +46,16 @@ def _adapter(monkeypatch, calls, *, min_load):
             kv_cache_block_size=16,
             decode_context_parallel_size=1,
             tensor_parallel_size=1,
+            offload_min_load_tokens=min_load,
         )
     )
-    scheduler._min_load_tokens = min_load
 
     def lookup(_tokens, lookup_id):
         calls.append(lookup_id)
         return HIT
 
-    scheduler._lookup_client = SimpleNamespace(
-        lookup=lookup, clear_lookup_status=lambda _sid: None
+    scheduler._lookup_client = as_lookup_client(
+        SimpleNamespace(lookup=lookup, clear_lookup_status=lambda _sid: None)
     )
     # Built without __init__: constructing it for real needs a VllmConfig and
     # would pull the whole offload stack in.
