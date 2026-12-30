@@ -362,6 +362,7 @@ def _prefill_metadata(rows):
         max_query_len=rows,
         max_seq_len=rows,
         qo_indptr=torch.arange(rows),
+        score_workspace=None,
     )
     return SimpleNamespace(prefill=prefill, n_valid_column_per_row=None)
 
