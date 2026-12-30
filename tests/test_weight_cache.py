@@ -38,6 +38,7 @@ from wait_helpers import WAIT_S, wait_until
 
 import atom.model_loader.weight_cache.__main__ as cli
 from atom.config import Config, ParallelConfig
+from atom.entrypoints.openai import api_server
 from atom.model_engine import engine_core_mgr
 from atom.model_engine.request import server_abort
 from atom.model_loader import weight_utils
@@ -4562,6 +4563,25 @@ def test_the_command_line_runs_a_daemon_with_what_a_launch_recorded(
     assert (engine.model, engine._get_engine_kwargs()) == ("m", {"tp": 2})
     # A parallel first start or not, as the launch recorded it.
     assert placeholders is asked
+
+
+def test_the_api_server_runs_a_daemon_started_by_hand_without_placeholders(
+    monkeypatch,
+):
+    ran = []
+    monkeypatch.setenv("ATOM_PRELOAD", "daemon")
+    monkeypatch.setattr(sys, "argv", ["api_server", "--model", "m"])
+    monkeypatch.setattr(api_server, "_setup_frontend", lambda args: ran.append("up"))
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        monkeypatch.setattr(
+            daemon,
+            "run_daemon",
+            lambda engine, placeholders: ran.append((engine.model, placeholders)),
+        )
+        api_server.main()
+    # No launch asked it for a parallel first start; and it serves no requests.
+    assert ran == [("m", False)]
 
 
 def test_what_a_launch_decided_reaches_its_ranks(launch):
