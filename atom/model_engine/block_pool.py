@@ -579,6 +579,50 @@ class BlockPool(KVBlockPool):
         self.blocks_allocated += 1
         return block
 
+    def take_fresh(self, count: int) -> tuple[list[int], list[int]] | None:
+        """`pop` and `allocate` of `count` blocks in one pass over the free
+        list. Plain LRU only: SLRU and queue-aware retention choose each block
+        they spend by more than its place in it."""
+        if type(self) is not BlockPool or self.cache_policy != "lru":
+            return None
+        blocks, free = self.blocks, self._free
+        taken: list[int] = []
+        vacant = self._vacant
+        while vacant and len(taken) < count:
+            block_id = heappop(vacant)
+            if block_id in free and blocks[block_id].hash == -1:
+                free.discard(block_id)
+                taken.append(block_id)
+        evicted: list[int] = []
+        index = self._hash_to_block_id
+        # Then the front of `_cached`, which links free blocks only, taken off
+        # as one piece.
+        cached = self._cached
+        nxt, prev, end = cached.next, cached.prev, cached.end
+        num_vacant = len(taken)
+        block_id = nxt[end]
+        while block_id != end and len(taken) < count:
+            prev[block_id] = -1
+            taken.append(block_id)
+            h = blocks[block_id].hash
+            if index.get(h) == block_id:
+                del index[h]
+                evicted.append(h)
+            block_id = nxt[block_id]
+        nxt[end] = block_id
+        prev[block_id] = end
+        cached.size -= len(taken) - num_vacant
+        free.difference_update(taken)
+        for block_id in taken:
+            block = blocks[block_id]
+            assert block.ref_count == 0
+            block.reset()
+        self._used.update(taken)
+        self.blocks_allocated += len(taken)
+        self.blocks_evicted += len(evicted)
+        self.index_version += len(evicted)
+        return taken, evicted
+
     def claim(self, block_id: int) -> Block:
         """Take a share of `block_id` for the content it already holds.
 

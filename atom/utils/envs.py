@@ -389,6 +389,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
         "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
     ),
+    # An admission takes its fresh KV blocks from the pool in one call, not
+    # one by one (`KVBlockPool.take_fresh`), and reports what they held as
+    # evicted in one: the same blocks, evictions and events for less of the
+    # scheduler thread. Off by default.
+    "ATOM_KV_BLOCK_RUNS": lambda: _flag_env("ATOM_KV_BLOCK_RUNS", "0"),
     # Queue-aware eviction (off by default): a free cached KV block or a PAGE
     # state checkpoint whose hash is in a waiting request's prompt chain is spent only
     # after every other evictable one, and then from the request furthest back

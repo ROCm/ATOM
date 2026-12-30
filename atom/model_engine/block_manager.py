@@ -349,6 +349,8 @@ class BlockManager:
         self._event_log: list[KVCacheEvent] | None = (
             [] if self._events_enabled else None
         )
+        # An admission takes its fresh blocks in one call (`_take_fresh_run`).
+        self._block_runs: bool = envs.ATOM_KV_BLOCK_RUNS
         # The compressed KV blocks. Same class the sliding window uses for its
         # own index space — hash eviction has to happen at the same moment in
         # both or a prefix hit could be honoured by one pool and not the other.
@@ -838,20 +840,48 @@ class BlockManager:
         self.total_evicted_blocks += 1
         self._note_index_change(h)
         if self._event_log is not None:
-            # Evictions in a row report as one event: a load evicts a block for
-            # each it brings in, a thousand at a time.
-            last = self._event_log[-1] if self._event_log else None
-            if (
-                type(last) is BlockRemoved
-                and last.medium == MEDIUM_GPU
-                and last.group_idx is None
-            ):
-                last.block_hashes.append(h)
-            else:
-                self._event_log.append(_make_block_removed([h]))
+            self._log_evicted([h])
         self._state_checkpoint_cache.unindex(h)
         if self.swa_checkpoints is not None:
             self.swa_checkpoints.unindex(h)
+
+    def _log_evicted(self, hashes: list[int]) -> None:
+        # Evictions in a row report as one event: a load evicts a block for
+        # each it brings in, a thousand at a time.
+        last = self._event_log[-1] if self._event_log else None
+        if (
+            type(last) is BlockRemoved
+            and last.medium == MEDIUM_GPU
+            and last.group_idx is None
+        ):
+            last.block_hashes.extend(hashes)
+        else:
+            self._event_log.append(_make_block_removed(hashes))
+
+    def _take_fresh_run(self, block_table, count: int) -> bool:
+        """`ATOM_KV_BLOCK_RUNS`: append to `block_table`, in one call to the
+        pool, the `count` blocks `_fresh_block` would take one by one, or as
+        many as the pool has. False, with nothing done, where they have to go
+        one by one: a checkpoint image may be spent before a block is, or go
+        with it (`_ensure_page_units`, `_record_evicted`), a block's window page
+        is dropped with its old content, or the pool takes no runs."""
+        paged = self.paged_state_checkpoints
+        if self.swa is not None or (paged is not None and not paged.names_no_image):
+            return False
+        run = self.kv.take_fresh(count)
+        if run is None:
+            return False
+        blocks, evicted = run
+        block_table.extend(blocks)
+        if evicted:
+            # `_record_evicted` of each, in order.
+            self.total_evicted_blocks += len(evicted)
+            self._index_changes += len(evicted)
+            self._recent_index_changes.extend(evicted)
+            if self._event_log is not None:
+                self._log_evicted(evicted)
+            self._state_checkpoint_cache.unindex_many(evicted)
+        return True
 
     def _fresh_block(self) -> int:
         """Take a block for content this step is about to compute.
@@ -2583,7 +2613,9 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
+        fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        if not (self._block_runs and self._take_fresh_run(seq.block_table, fresh)):
+            self.kv.prepare(fresh)
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
         seq.num_cached_tokens = num_cached_blocks * hbs

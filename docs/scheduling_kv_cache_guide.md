@@ -500,6 +500,7 @@ def allocate(self, seq: Sequence):
    - `kv.claim(block_id)`: `ref_count += 1` if live, otherwise take it off the free list with its contents intact. Deliberately not `kv.allocate`, whose reset would drop the hash and destroy the entry for everyone else.
    - A hash evicted since the probe stops the claim there and lowers the cached count to what was claimed.
 2. The rest of the block table is fresh blocks (`_fresh_block`: `kv.pop()` then `kv.allocate()`), and `seq.num_cached_tokens` is the cached blocks times the hash block size.
+   - With `ATOM_KV_BLOCK_RUNS` they come from one `kv.take_fresh(count)`, which hands out the same blocks in the same order and returns the hashes they lost (`_take_fresh_run`). Not where each block needs a decision of its own: while a PAGE checkpoint is held, with a hybrid sliding-window pool, or from a pool whose `take_fresh` returns None.
 3. Full blocks are registered after their forward by `hash_blocks` (`kv.publish(block_id, h, token_ids)`), which also revokes another hash the block was still indexed under: indexed content never changes.
 
 **Per-request cache allocation (if `seq.has_per_req_cache`):**

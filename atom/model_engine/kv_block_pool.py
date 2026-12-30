@@ -148,6 +148,14 @@ class KVBlockPool(ABC):
     def allocate(self, block_id: int) -> Block:
         """Take `block_id` (from `pop`) for fresh content, evicting what it held."""
 
+    def take_fresh(self, count: int) -> tuple[list[int], list[int]] | None:
+        """Up to `count` blocks for fresh content in one call: those `prepare`,
+        then `pop` and `allocate` of each would hand out, in that order, and
+        the hashes whose content went for them, in the order it went, for the
+        caller to report (`on_evict` is not called). None, with nothing taken:
+        this pool hands blocks out one by one only."""
+        return None
+
     @abstractmethod
     def claim(self, block_id: int) -> Block:
         """Take a share of `block_id` for the content it already holds."""
