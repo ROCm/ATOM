@@ -2026,7 +2026,7 @@ def test_the_write_window_follows_mooncakes_transfer_timeout(monkeypatch, raw, s
         monkeypatch.delenv("MC_TRANSFER_TIMEOUT", raising=False)
     else:
         monkeypatch.setenv("MC_TRANSFER_TIMEOUT", raw)
-    assert mc._mc_transfer_timeout_s() == seconds
+    assert mc.sync_transfer_timeout_s() == seconds
     assert mc._write_window_s() == (
         mc.PD_TRANSFER_DEADLINE_S + seconds + mc.PD_WRITE_WINDOW_SLACK_S
     )
@@ -2046,13 +2046,12 @@ def test_no_rdma_attempt_starts_past_the_transfer_deadline():
     assert engine.batch_transfer_sync_write.call_count == 1
 
 
-@pytest.mark.parametrize("timed_out", [True, False])
-def test_a_failed_rdma_write_is_not_retried(monkeypatch, caplog, timed_out):
-    """Mooncake returns from a timed-out sync write without cancelling it."""
+def test_a_failed_rdma_write_is_not_retried(caplog):
+    """Mooncake returns from a failed sync write without cancelling what it posted,
+    at its timeout or before it."""
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
-    monkeypatch.setattr(mc, "_mc_transfer_timeout_s", lambda: 0.0 if timed_out else 1e9)
     conn = object.__new__(mc.MooncakeConnector)
     engine = MagicMock()
     engine.batch_transfer_sync_write.side_effect = [-1, 0]
@@ -2063,7 +2062,40 @@ def test_a_failed_rdma_write_is_not_retried(monkeypatch, caplog, timed_out):
         )
     assert engine.batch_transfer_sync_write.call_count == 1
     (failed,) = [r for r in caplog.records if "[PRODUCER]" in r.getMessage()]
-    assert ("may still land" in failed.getMessage()) == timed_out
+    assert "may still land" in failed.getMessage()
+
+
+@pytest.mark.parametrize(
+    "slice_timeout, took_s, written",
+    [
+        ("5", 4.9, True),
+        ("5", 5.0, False),
+        # Mooncake allows 1 s per GB on top of its 30 s.
+        ("30", 31.0, False),
+        ("40", 31.0, True),
+        (None, 31.0, True),
+        ("0", 31.0, True),
+    ],
+)
+def test_a_write_slow_enough_for_a_second_try_counts_as_failed(
+    monkeypatch, slice_timeout, took_s, written
+):
+    """With MC_SLICE_TIMEOUT Mooncake gives up on a slow try, does not cancel it, and
+    tries again: the call succeeds with the first try still posted."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.delenv("MC_TRANSFER_TIMEOUT", raising=False)
+    monkeypatch.delenv("MC_SLICE_TIMEOUT", raising=False)
+    if slice_timeout is not None:
+        monkeypatch.setenv("MC_SLICE_TIMEOUT", slice_timeout)
+    clock = SimpleNamespace(seconds=lambda: took_s)
+    monkeypatch.setattr(mc, "CallClock", lambda: clock)
+    conn = object.__new__(mc.MooncakeConnector)
+    engine = MagicMock()
+    engine.batch_transfer_sync_write.return_value = 0
+    args = ("consumer:1", [1], [2], [3], "r", "block")
+    assert conn._rdma_write(*args, engine=engine) is written
 
 
 def test_a_failed_receive_is_reported_only_after_its_hold(monkeypatch):
