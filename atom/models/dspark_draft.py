@@ -657,8 +657,8 @@ class LosslessDraft:
     ``lossless_draft_unsupported`` and ``allocate_lossless_work``."""
 
     #: Does this draft sample from, and publish, a real q (`draft_sampling`)?
-    #: A class flag, not a probe: every DSpark flavor's head has
-    #: ``DSparkMarkovHead.sample_block``, also one that only drafts greedily.
+    #: A class flag, not a probe: a flavor with a ``DSparkMarkovHead`` has its
+    #: ``sample_block`` also where it only drafts greedily.
     #: The drafter binds sampling buffers only where it is set.
     supports_lossless_draft = False
 
