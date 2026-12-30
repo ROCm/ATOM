@@ -6,7 +6,7 @@ MiniMax-M3.1 TP4 shapes: `TPMegaMoE` (routing, MXFP8 shared expert, in-kernel
 all-reduce, pad rows) against an fp32 reference and the standard path at 1 to
 8192 rows (small-M, LB from 6144, big-M at 8192); equal outputs on every rank,
 no watchdog bit; no memory kept per row count; CUDA-graph replay against eager,
-graphs of several row counts interleaved with eager steps. With aiter's small-M
+graphs of several row counts interleaved with eager steps. aiter's small-M
 entries (`MegaMoeTP.small_weights` / `forward_small`, the decode-size chain a
 paired block runs): its TP-partial output, all-reduced as the next input norm
 does, against an fp32 reference at its precision (MXFP4 routed, MXFP8 shared
@@ -463,105 +463,111 @@ def _worker():
 
     # The decode-size chain (`MiniMaxM3MoE._tp_small_forward`): router GEMM
     # from the activations, TP-partial output the next input norm all-reduces.
-    if all(
-        hasattr(MegaMoeTP, n) for n in ("small_weights", "small_ok", "forward_small")
-    ):
-        gate = (
-            torch.randn((ROUTED, HIDDEN), dtype=torch.bfloat16, device=device)
-            * HIDDEN**-0.5
+    gate = (
+        torch.randn((ROUTED, HIDDEN), dtype=torch.bfloat16, device=device)
+        * HIDDEN**-0.5
+    )
+    dist.broadcast(gate, src=0)
+    # A bias that picks the same 4 experts on every row: the selection
+    # cannot flip on rounding, so a gross error stands out; the top-k
+    # weights still follow each row's logits. (aiter's kernel tests cover
+    # the router's selection.)
+    pick = torch.zeros(ROUTED, device=device)
+    pick[torch.tensor([3, 40, 77, 120], device=device)] = 2.0
+    small = MegaMoeTP.small_weights(w.sh1, w.sh1s, w.sh2, w.sh2s, gate, pick)
+
+    def chain(x, valid=None):
+        return MegaMoeTP.forward_small(
+            x,
+            layer.w13_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight,
+            layer.w2_weight_scale,
+            small,
+            SCALE,
+            num_valid_rows=valid,
         )
-        dist.broadcast(gate, src=0)
-        # A bias that picks the same 4 experts on every row: the selection
-        # cannot flip on rounding, so a gross error stands out; the top-k
-        # weights still follow each row's logits. (aiter's kernel tests cover
-        # the router's selection.)
-        pick = torch.zeros(ROUTED, device=device)
-        pick[torch.tensor([3, 40, 77, 120], device=device)] = 2.0
-        small = MegaMoeTP.small_weights(w.sh1, w.sh1s, w.sh2, w.sh2s, gate, pick)
 
-        def chain(x, valid=None):
-            return MegaMoeTP.forward_small(
-                x, layer.w13_weight, layer.w13_weight_scale, layer.w2_weight,
-                layer.w2_weight_scale, small, SCALE, num_valid_rows=valid,
-            )  # fmt: skip
-
-        for rows in SMALL_ROWS:
-            assert MegaMoeTP.small_ok(rows), rows
-            x = inputs(rows, torch.Generator(device=device).manual_seed(91 + rows))[0]
-            out = chain(x).float()
-            dist.all_reduce(out)
-            weights = torch.empty((rows, TOP_K), dtype=torch.float32, device=device)
-            ids = torch.empty((rows, TOP_K), dtype=torch.int32, device=device)
-            logits = (x.float() @ gate.float().t()).to(torch.bfloat16)
-            topk_gating(weights, ids, logits, pick, True, 1.0, score_func="sigmoid")
-            # The chain's precision (aiter's own logical reference): routed
-            # activations through MXFP4, the shared expert's through MXFP8.
-            truth = _truth(
-                w, inter, x, weights * SCALE, ids,
-                routed_rnd=_fp4_round_even, shared_rnd=_fp8_round,
-            )  # fmt: skip
-            dist.all_reduce(truth)
-            err = rel_l2(out, truth)
-            plain = _truth(w, inter, x, weights * SCALE, ids)  # (logged for scale)
-            dist.all_reduce(plain)
-            err_plain = rel_l2(out, plain)
-            # Pad rows past the step's real count: NaN in, exact zeros out, and
-            # the real rows unchanged.
-            valid = rows // 2
-            xp = x.clone()
-            xp[valid:] = float("nan")
-            n = torch.tensor([valid], dtype=torch.int32, device=device)
-            padded = chain(xp, n).float()
-            dist.all_reduce(padded)
-            pad_ok = bool((padded[valid:] == 0).all()) and bool(
-                torch.isfinite(padded[:valid]).all()
-            )
-            pad_err = rel_l2(padded[:valid], truth[:valid])
-            ok = err <= 0.02 and pad_ok and pad_err <= 0.02
-            if rank == 0:
-                print(
-                    f"small-M rows={rows:3d} chain-vs-truth={err:.4f} "
-                    f"chain-vs-fp32={err_plain:.4f} "
-                    f"pad rows zero={pad_ok} real-rows-vs-truth={pad_err:.4f} "
-                    f"bound=0.02 {'ok' if ok else 'FAIL'}",
-                    flush=True,
-                )
-            if not ok:
-                failures.append(f"small{rows}")
-
-        # Graph replay of the chain (with the pad mask) == eager.
-        rows = SMALL_ROWS[1]
-        gen = torch.Generator(device=device).manual_seed(13)
-        cases = [inputs(rows, gen)[0] for _ in range(2)]
-        static = cases[0].clone()
-        n = torch.tensor([rows - 3], dtype=torch.int32, device=device)
-        eager = [chain(c, n).clone() for c in cases]
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            chain(static, n)
-        torch.cuda.current_stream().wait_stream(s)
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            captured = chain(static, n)
-        replay = 0.0
-        for k in (1, 0, 1):
-            static.copy_(cases[k])
-            graph.replay()
-            replay = max(replay, rel_l2(captured, eager[k]))
-        torch.cuda.synchronize()
-        ok = replay <= GRAPH_REPLAY_BOUND
+    for rows in SMALL_ROWS:
+        assert MegaMoeTP.small_ok(rows), rows
+        x = inputs(rows, torch.Generator(device=device).manual_seed(91 + rows))[0]
+        out = chain(x).float()
+        dist.all_reduce(out)
+        weights = torch.empty((rows, TOP_K), dtype=torch.float32, device=device)
+        ids = torch.empty((rows, TOP_K), dtype=torch.int32, device=device)
+        logits = (x.float() @ gate.float().t()).to(torch.bfloat16)
+        topk_gating(weights, ids, logits, pick, True, 1.0, score_func="sigmoid")
+        # The chain's precision (aiter's own logical reference): routed
+        # activations through MXFP4, the shared expert's through MXFP8.
+        truth = _truth(
+            w,
+            inter,
+            x,
+            weights * SCALE,
+            ids,
+            routed_rnd=_fp4_round_even,
+            shared_rnd=_fp8_round,
+        )
+        dist.all_reduce(truth)
+        err = rel_l2(out, truth)
+        plain = _truth(w, inter, x, weights * SCALE, ids)  # (logged for scale)
+        dist.all_reduce(plain)
+        err_plain = rel_l2(out, plain)
+        # Pad rows past the step's real count: NaN in, exact zeros out, and
+        # the real rows unchanged.
+        valid = rows // 2
+        xp = x.clone()
+        xp[valid:] = float("nan")
+        n = torch.tensor([valid], dtype=torch.int32, device=device)
+        padded = chain(xp, n).float()
+        dist.all_reduce(padded)
+        pad_ok = bool((padded[valid:] == 0).all()) and bool(
+            torch.isfinite(padded[:valid]).all()
+        )
+        pad_err = rel_l2(padded[:valid], truth[:valid])
+        ok = err <= 0.02 and pad_ok and pad_err <= 0.02
         if rank == 0:
             print(
-                f"small-M graph replay-vs-eager {replay:.2e} "
-                f"(bound {GRAPH_REPLAY_BOUND:.0e}) {'ok' if ok else 'FAIL'}",
+                f"small-M rows={rows:3d} chain-vs-truth={err:.4f} "
+                f"chain-vs-fp32={err_plain:.4f} "
+                f"pad rows zero={pad_ok} real-rows-vs-truth={pad_err:.4f} "
+                f"bound=0.02 {'ok' if ok else 'FAIL'}",
                 flush=True,
             )
         if not ok:
-            failures.append("small-graph")
-    elif rank == 0:
-        print("small-M: aiter without MegaMoeTP's small-M entries, skipped", flush=True)
+            failures.append(f"small{rows}")
+
+    # Graph replay of the chain (with the pad mask) == eager.
+    rows = SMALL_ROWS[1]
+    gen = torch.Generator(device=device).manual_seed(13)
+    cases = [inputs(rows, gen)[0] for _ in range(2)]
+    static = cases[0].clone()
+    n = torch.tensor([rows - 3], dtype=torch.int32, device=device)
+    eager = [chain(c, n).clone() for c in cases]
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        chain(static, n)
+    torch.cuda.current_stream().wait_stream(s)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = chain(static, n)
+    replay = 0.0
+    for k in (1, 0, 1):
+        static.copy_(cases[k])
+        graph.replay()
+        replay = max(replay, rel_l2(captured, eager[k]))
+    torch.cuda.synchronize()
+    ok = replay <= GRAPH_REPLAY_BOUND
+    if rank == 0:
+        print(
+            f"small-M graph replay-vs-eager {replay:.2e} "
+            f"(bound {GRAPH_REPLAY_BOUND:.0e}) {'ok' if ok else 'FAIL'}",
+            flush=True,
+        )
+    if not ok:
+        failures.append("small-graph")
 
     fail = torch.tensor([len(failures)], device=device)
     dist.all_reduce(fail, op=dist.ReduceOp.MAX)

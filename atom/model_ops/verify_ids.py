@@ -10,6 +10,7 @@ out (``verify_kernels._verify_by_ids``), at fixed addresses a decode graph
 records. A head's ids are greedy picks or, for a sampled token, samples
 (``HeadTemperatureSampling``): exact match on them is the sampler's sample-and-match."""
 
+from copy import copy
 from typing import NamedTuple
 
 import torch
@@ -103,23 +104,28 @@ class IdVerifier:
         self.out = torch.zeros(batch_size, num_tokens_per_req, **i32)
         self.spec_status = torch.zeros(3, batch_size, **i32)
         self.cu = torch.arange(1, batch_size + 1, **i32) * num_spec_steps
-        self.target = torch.tensor(
-            [
-                req_idx * num_tokens_per_req + j
-                for req_idx in range(batch_size)
-                for j in range(num_spec_steps)
-            ],
-            dtype=torch.long,
-            device=device,
+        indices = torch.arange(batch_size * num_tokens_per_req, device=device).view(
+            batch_size, num_tokens_per_req
         )
-        self.bonus = torch.tensor(
-            [
-                req_idx * num_tokens_per_req + num_spec_steps
-                for req_idx in range(batch_size)
-            ],
-            dtype=torch.long,
-            device=device,
+        self.target = indices[:, :-1].contiguous().view(-1)
+        self.bonus = indices[:, -1].contiguous()
+
+    def prefix(self, batch_size: int) -> "IdVerifier":
+        """Contiguous views over the widest prepared verifier. Index prefixes
+        agree because every request has the same slot count. Mutable output
+        and status storage overlaps across widths. Its consumers must finish
+        reading before the next verify writes it."""
+        assert 0 < batch_size <= self.batch_size
+        view = copy(self)
+        view.batch_size = batch_size
+        view.out = self.out[:batch_size]
+        view.spec_status = self.spec_status.view(-1)[: 3 * batch_size].view(
+            3, batch_size
         )
+        view.cu = self.cu[:batch_size]
+        view.target = self.target[: batch_size * (self.num_tokens_per_req - 1)]
+        view.bonus = self.bonus[:batch_size]
+        return view
 
     def launch(self, head_ids: torch.Tensor, input_ids: torch.Tensor) -> VerifyOutput:
         synthetic = self.cond_rates is not None
@@ -175,6 +181,18 @@ class IdVerifiers:
 
     def serves(self, num_tokens: int) -> bool:
         return num_tokens % self.num_tokens_per_req == 0
+
+    def prepare(self, max_num_tokens: int) -> None:
+        """Bind missing full-request widths as prefix views before capture.
+        Existing verifiers keep their captured addresses."""
+        stride = self.num_tokens_per_req
+        requests = max_num_tokens // stride
+        if requests:
+            full = self.of(requests * stride)
+            for batch_size in range(1, requests):
+                width = batch_size * stride
+                if width not in self.verifiers_by_num_tokens:
+                    self.verifiers_by_num_tokens[width] = full.prefix(batch_size)
 
     def of(self, num_tokens: int) -> IdVerifier:
         """The verifier of a step of ``num_tokens`` tokens (``serves``), made

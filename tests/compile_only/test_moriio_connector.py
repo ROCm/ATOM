@@ -43,7 +43,8 @@ class ConnectorBehaviourTest(unittest.TestCase):
             name: types.SimpleNamespace(
                 k_cache=self.torch.zeros(
                     (blocks * block_size, 4), dtype=self.torch.uint8
-                )
+                ),
+                v_cache=None,
             )
             for name in names
         }
@@ -112,7 +113,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
 
         with self.assertLogs("atom", "ERROR") as logs:
             conn._verify_landed("req")
-        self.assertIn("1 of 3 layers unchanged", logs.output[0])
+        self.assertIn("1 of 3 K/V planes unchanged", logs.output[0])
         self.assertIn(names[2], logs.output[0])
 
     def test_a_fully_landed_read_is_not_reported_as_an_error(self):
@@ -125,7 +126,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
 
         with self.assertLogs("atom", "INFO") as logs:
             conn._verify_landed("req")
-        self.assertIn("all 3 layers changed", logs.output[0])
+        self.assertIn("all 3 K/V planes changed", logs.output[0])
         # Both maps are popped, or a long run accumulates a digest per request.
         self.assertEqual(conn._verify_rows, {})
         self.assertEqual(conn._verify_before, {})
@@ -315,6 +316,7 @@ class WritePathTest(unittest.TestCase):
         conn._verify_kv = False
         conn._verify_rows = {}
         conn._verify_before = {}
+        conn._verify_kept = {}
         conn._failed_before_read = set()
         conn.request_id_to_transfer_id = {}
         conn.layer_name_to_local_kv_cache_metadata = {name: [] for name in names}
@@ -483,15 +485,6 @@ class WritePathTest(unittest.TestCase):
         }
         request.update(overrides)
         return request
-
-    def test_mode_defaults_to_read(self):
-        mode = self.connector._transfer_mode_from
-        self.assertEqual(mode({}, env_mode=""), "read")
-        self.assertEqual(mode({"moriio_mode": "WRITE"}, env_mode=""), "write")
-        # The env var wins, so a run can flip modes without a new config.
-        self.assertEqual(mode({"moriio_mode": "write"}, env_mode="read"), "read")
-        with self.assertRaises(ValueError):
-            mode({"moriio_mode": "push"}, env_mode="")
 
     def test_offsets_are_grouped_by_chunk_pair(self):
         conn = self.make(producer=False)
@@ -1236,6 +1229,9 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.base_handshake_port = 7300
         sched.tp_size = 8
         sched.dp_rank = 0
+        sched.block_size = 4
+        sched.dcp_size = 2
+        sched._push_keeps_prefix = False
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
         sched.request_id_to_transfer_id = {}

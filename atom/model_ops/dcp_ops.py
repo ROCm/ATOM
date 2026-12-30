@@ -34,6 +34,7 @@ from atom.distributed.dcp_layout import (  # noqa: F401
     dcp_global_pos,
     dcp_local_index,
     dcp_owner_rank,
+    dcp_padded_local_lens,
     get_dcp_local_seq_lens,
 )
 from atom.distributed.dcp_utils import get_dcp_group, get_dcp_world_size
@@ -2035,18 +2036,9 @@ class DcpSparsePrefillKV:
     rows_pad: int
 
 
-def dcp_padded_local_lens(
-    context_lens, dcp_world_size: int, block_size: int
-) -> np.ndarray:
-    """Each request's length on one DCP rank padded to whole local blocks: the
-    same on every rank, since every rank holds ceil(len / (block_size * dcp))
-    blocks of it."""
-    context_lens = np.asarray(context_lens, dtype=np.int64)
-    return -(-context_lens // (block_size * dcp_world_size)) * block_size
-
-
 def dcp_sparse_prefill_kv_rows(context_lens, dcp_world_size: int, block_size: int):
     """Rows one rank contributes to a "kv" step."""
+    context_lens = np.asarray(context_lens, dtype=np.int64)
     return int(dcp_padded_local_lens(context_lens, dcp_world_size, block_size).sum())
 
 
