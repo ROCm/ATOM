@@ -4,7 +4,6 @@
 """Offline tests for the paired evaluation CLI and scoring contracts."""
 
 import asyncio
-import gc
 import json
 import subprocess
 import sys
@@ -199,26 +198,30 @@ def test_explicit_group_and_implicit_task_do_not_collide(tmp_path, api):
     assert metric["ci95_pp"] == [-100, 100]
 
 
-def test_failed_requests_release_media_between_attempts(tmp_path, monkeypatch):
-    class Request:
+def test_failed_requests_release_media_between_attempts(tmp_path):
+    class ImageURL(str):
         pass
 
-    live, peaks = weakref.WeakSet(), []
+    images, peaks = [], []
 
-    def fail(url, body, timeout, pending):
-        body["marker"] = Request()
-        live.add(body["marker"])
-        if len(live) > 2:
-            gc.collect()
-        peaks.append(len(live))
+    # Measure what the runner retains between trials, independently of when
+    # the HTTP thread pool releases its last work item.
+    async def fail(self, messages):
+        image = messages[-1]["content"][0]["image_url"]
+        image["url"] = ImageURL(image["url"])
+        images.append(weakref.ref(image["url"]))
+        await asyncio.sleep(0)
+        peaks.append(sum(ref() is not None for ref in images))
         raise ConnectionError("offline")
 
-    monkeypatch.setattr("atom.benchmarks.paired.client.post", fail)
     (tmp_path / "frame.png").write_bytes(b"x" * 65536)
     case = dict(exact("a"), content=[{"image": "frame.png"}])
     out = tmp_path / "run"
     args = [*media_args(tmp_path, [case]), *run_args(out), "--repeats", "12"]
-    with pytest.raises(ConnectionError, match="offline"):
+    with (
+        patch.object(Chat, "__call__", fail),
+        pytest.raises(ConnectionError, match="offline"),
+    ):
         main(args)
     assert len(peaks) == 12 and max(peaks) <= 2
     assert not read(out, complete=False)["rows"]
