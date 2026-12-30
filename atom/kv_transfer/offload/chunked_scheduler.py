@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
 import time
 
@@ -56,9 +55,6 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     is_offload = True
     # Only transports that publish source-safe completion groups may opt in.
     _supports_early_block_release = False
-    # Whether a request may have several saves in flight, each over chunks no
-    # earlier one covers; only a store keyed per chunk takes them in any order.
-    _overlapping_saves = False
     _request_meta_type = LMCacheReqMeta
     _step_meta_type = LMCacheOffloadMetadata
 
@@ -134,13 +130,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         # sid -> exact save generation.  Exact matching prevents a delayed TP
         # notification for an older request lifecycle from releasing the
         # current request's deferred blocks. The oldest one, where a request
-        # may have several in flight (`_overlapping_saves`).
+        # may have several in flight (`_may_overlap_save`).
         self._save_inflight: dict[str, SaveCompletionId] = {}
-        # sid -> the request's later saves in flight, in emission order.
-        self._save_followers: dict[str, list[SaveOperationId]] = {}
-        # sid -> where its newest save in flight ends: one from below it (a
-        # retry, a reopened range) waits until none is in flight.
-        self._save_emitted_end: dict[str, int] = {}
         # Early block-release bookkeeping. Operation maps retain the exact
         # token-index -> block-id relationship frozen at save emission; the
         # per-request lease set exists only after request teardown transfers a
@@ -1172,8 +1163,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             seq, saved = entry
             if sid in self._reqs_need_recv or sid in loading_sids:
                 continue  # loading this step; defer its save
-            if sid in self._save_inflight and not self._may_overlap_save(sid, saved):
-                continue  # one save in flight, or none below the newest's end
+            if sid in self._save_inflight and not self._may_overlap_save(seq, saved):
+                continue
             blocked = self._save_retry_blocked.get(sid)
             if blocked is not None and self._save_previous_owner.get(blocked) is seq:
                 continue  # failed source may still be in use on another rank
@@ -1230,11 +1221,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             entry[1] = aligned
             self._save_previous_frontier[save_operation] = saved
             self._save_previous_owner[save_operation] = seq
-            if sid in self._save_inflight:
-                self._save_followers.setdefault(sid, []).append(save_operation)
-            else:
-                self._save_inflight[sid] = save_operation
-            self._save_emitted_end[sid] = aligned
+            self._add_save_in_flight(sid, save_operation)
             self._note_save_dispatch(sid, seq, aligned)
             # Every dispatch, a retry too: the workers count a save's source
             # read deadline from its own dispatch, so the reclaim may not
@@ -1280,58 +1267,33 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._do_save = do_save
 
     # -- saves in flight --------------------------------------------------
-    def _may_overlap_save(self, sid: str, saved: int) -> bool:
-        """Whether ``sid``, with a save in flight, may emit one from ``saved``."""
-        end = self._save_emitted_end.get(sid)
-        return self._overlapping_saves and end is not None and saved >= end
+    # One per request here. A scheduler whose store takes a request's saves in
+    # any order overrides these four (`KVStoreOffloadScheduler`).
+    def _may_overlap_save(self, seq, saved: int) -> bool:
+        """Whether ``seq`` may emit a save from ``saved`` beside one in flight."""
+        return False
 
     def _saves_in_flight(self, sid: str) -> list:
         """``sid``'s saves in flight, oldest first."""
-        oldest = self._save_inflight.get(sid)
-        if oldest is None:
-            return []
-        return [oldest, *self._save_followers.get(sid, ())]
+        operation = self._save_inflight.get(sid)
+        return [] if operation is None else [operation]
 
-    def _saves_in_flight_count(self) -> int:
-        return len(self._save_inflight) + sum(map(len, self._save_followers.values()))
+    def _add_save_in_flight(self, sid: str, operation: SaveOperationId) -> None:
+        self._save_inflight[sid] = operation
+
+    def _retire_save_in_flight(self, sid: str, operation) -> bool:
+        """Drop one save from those in flight; whether it was one of them."""
+        if self._save_inflight.get(sid) != operation:
+            return False
+        del self._save_inflight[sid]
+        return True
 
     def _all_saves_in_flight(self) -> list:
         return [
-            *self._save_inflight.values(),
-            *itertools.chain.from_iterable(self._save_followers.values()),
+            operation
+            for sid in self._save_inflight
+            for operation in self._saves_in_flight(sid)
         ]
-
-    def _save_is_in_flight(self, operation: SaveOperationId) -> bool:
-        sid = str(operation.req_id)
-        return self._save_inflight.get(sid) == operation or operation in (
-            self._save_followers.get(sid, ())
-        )
-
-    def _retire_save_in_flight(self, operation: SaveOperationId) -> bool:
-        """Drop one save from those in flight; whether it was one of them."""
-        sid = str(operation.req_id)
-        followers = self._save_followers.get(sid, [])
-        if self._save_inflight.get(sid) == operation:
-            if followers:
-                self._save_inflight[sid] = followers.pop(0)
-            else:
-                del self._save_inflight[sid]
-                self._save_emitted_end.pop(sid, None)
-        elif operation in followers:
-            followers.remove(operation)
-        else:
-            return False
-        if not followers:
-            self._save_followers.pop(sid, None)
-        return True
-
-    def _drop_saves_in_flight(self, sid: str) -> list:
-        """Drop every save of ``sid`` in flight; returns them, oldest first."""
-        operations = self._saves_in_flight(sid)
-        self._save_inflight.pop(sid, None)
-        self._save_followers.pop(sid, None)
-        self._save_emitted_end.pop(sid, None)
-        return operations
 
     def should_defer_free(self, seq) -> bool:
         if self._has_active_load(seq):
@@ -1349,8 +1311,6 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             )
             for operation, owner in operation_owner.items()
         )
-        # `_save_inflight` holds a request's oldest save in flight while it has
-        # any (`_retire_save_in_flight` promotes the next): held until the last.
         return (
             sid in self._save_inflight
             or self._has_pending_save(seq)
@@ -1443,15 +1403,18 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._save_lease_at.pop(lease_key, None)
             blocks = self._save_lease_blocks.pop(lease_key, None)
             owner = self._save_lease_owner.pop(lease_key, None)
+            # Both maps: a failure another one's retry covers is in the second
+            # only (`_block_retry`).
+            owners = self._save_previous_owner | self._save_operation_owner
             owned_operations = [
                 op
-                for op, operation_owner in self._save_previous_owner.items()
+                for op, operation_owner in owners.items()
                 if id(operation_owner) == lease_key
             ]
             sid = str(owner.id) if owner is not None else None
             for operation in self._saves_in_flight(sid) if sid is not None else ():
                 if operation in owned_operations:
-                    self._retire_save_in_flight(operation)
+                    self._retire_save_in_flight(sid, operation)
                     self._cancel_save_statistics(operation)
             for candidate in owned_operations:
                 self._save_operation_blocks.pop(candidate, None)
@@ -1511,7 +1474,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def save_finished(self, req_id) -> None:
         sid = str(req_id.req_id if isinstance(req_id, SaveOperationId) else req_id)
         if isinstance(req_id, SaveOperationId):
-            if not self._retire_save_in_flight(req_id):
+            if not self._retire_save_in_flight(sid, req_id):
                 return
         elif isinstance(self._save_inflight.get(sid), SaveOperationId):
             # Once this lifecycle has an exact identity, a raw request ID
@@ -1520,7 +1483,6 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             return
         else:
             self._save_inflight.pop(sid, None)
-            self._save_emitted_end.pop(sid, None)
         if getattr(self, "_early_release", False):
             # Store success/failure and lease release travel on the dedicated
             # connector channel. This terminal only clears the in-flight save.
@@ -1628,7 +1590,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             # so a store failure that arrives now (or already arrived) may
             # retry without waiting for a separate quiescent report.
             self._save_quiescent.add(operation)
-        if self._save_is_in_flight(operation):
+        if operation in self._saves_in_flight(sid):
             self._source_safe_waiting_for_store.setdefault(operation, set()).update(
                 newly_safe
             )
@@ -1641,15 +1603,12 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
 
     def _store_finished(self, operation: SaveOperationId, *, succeeded: bool) -> None:
         sid = str(operation.req_id)
-        in_flight = self._save_is_in_flight(operation)
         if (
-            not in_flight
+            not self._retire_save_in_flight(sid, operation)
             and operation not in self._save_operation_blocks
             and operation not in self._save_inflight_tokens
         ):
             return
-        if in_flight:
-            self._retire_save_in_flight(operation)
         self._source_safe_waiting_for_store.pop(operation, None)
         if succeeded:
             self._save_stored(sid, self._save_previous_owner.get(operation))
@@ -1673,19 +1632,21 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def _block_retry(self, sid: str, operation: SaveOperationId) -> None:
         """Hold ``sid``'s saves until ``operation`` is quiescent everywhere.
 
-        Of two such failures the one starting lower is kept: its retry covers
-        both, and the other's own frontier is dropped.
+        Of two such failures one is held. Of one request's, the one starting
+        lower: its retry covers both. An earlier request's of a reused ID gives
+        way: that request is tracked no more, so its save has no retry.
         """
-        held = self._save_retry_blocked.get(sid)
-        frontier = self._save_previous_frontier
-        if held is not None and held != operation:
-            if frontier.get(held, 0) <= frontier.get(operation, 0):
-                frontier.pop(operation, None)
-                self._save_previous_owner.pop(operation, None)
-                return
-            frontier.pop(held, None)
-            self._save_previous_owner.pop(held, None)
-        self._save_retry_blocked[sid] = operation
+        held = self._save_retry_blocked.setdefault(sid, operation)
+        if held == operation:
+            return
+        frontier, owner = self._save_previous_frontier, self._save_previous_owner
+        if owner.get(held) is not owner.get(operation) or (
+            frontier.get(operation, 0) < frontier.get(held, 0)
+        ):
+            self._save_retry_blocked[sid] = operation
+            operation = held
+        frontier.pop(operation, None)
+        owner.pop(operation, None)
 
     def _source_quiescent(self, operation: SaveOperationId) -> None:
         sid = str(operation.req_id)
@@ -1708,7 +1669,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         """Retry a failed save that every rank stopped reading, or retire it.
 
         Returns whether a retry was set up: False when its request has
-        finished, its ID was reused, or nothing of it is tracked any more.
+        finished, its ID was reused, nothing of it is tracked any more, or a
+        retry already set up covers it.
         """
         sid = str(operation.req_id)
         if self._save_retry_blocked.get(sid) == operation:
@@ -1740,7 +1702,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             # first and set up a retry that has not gone out yet; it goes out
             # from the lower of the two starts, so one retry covers both.
             entry[1] = min(int(entry[1]), previous)
-            return True
+            return False
         retries[1] += 1
         expired = self._save_retries_expired(sid, seq)
         if retries[1] > self._max_failed_save_retries or expired:
@@ -1813,9 +1775,9 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def _note_save_dispatch(self, sid: str, seq, frontier: int) -> None:
         """Record a dispatched save; a range past every earlier one is progress.
 
-        A retry set up for ``seq`` goes out with its next dispatch: one from
-        below the newest save in flight waits until none is in flight
-        (`_may_overlap_save`), so no other save of it goes out first.
+        A retry set up for ``seq`` goes out with its next dispatch: it starts
+        below what was sent, so it waits until none of the request's saves is
+        in flight (`_may_overlap_save`), and none goes out before it.
         """
         self._ensure_save_retry_state()
         retries = self._failed_save_retries.get(sid)
@@ -1912,7 +1874,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self._failed_save_retries.pop(sid, None)
         self._save_progress.pop(sid, None)
         lease_key = None
-        for operation in self._drop_saves_in_flight(sid):
+        for operation in self._saves_in_flight(sid):
+            self._retire_save_in_flight(sid, operation)
             self._cancel_save_statistics(operation)
             owner = self._save_operation_owner.pop(operation, None)
             if owner is not None:

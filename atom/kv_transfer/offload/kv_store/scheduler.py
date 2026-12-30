@@ -258,8 +258,10 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             lookup_client=lookup_client,
         )
         # One object per chunk and rank, so a request's saves may land in any
-        # order, several in flight.
+        # order, several in flight. `_save_inflight` holds the oldest while there
+        # is one, this the later ones: sid -> operations in emission order.
         self._overlapping_saves = envs.ATOM_STORE_UNCAPPED_SAVES
+        self._save_followers: dict[str, list[SaveOperationId]] = {}
         # Unbounded unless asked for, in the connector config or through
         # OFFLOAD_MAX_PENDING_SAVES. A bound counts saves in flight.
         self._max_pending_saves = (
@@ -329,7 +331,37 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         if time.monotonic() < self._saves_paused_until:
             return False
         cap = self._max_pending_saves
-        return cap is None or self._saves_in_flight_count() < cap
+        return cap is None or len(self._all_saves_in_flight()) < cap
+
+    def _may_overlap_save(self, seq: Any, saved: int) -> bool:
+        """Only from where the request's saves so far end: one from below (a
+        retry, a range a failed load reopened) could overlap one in flight, and
+        waits until none is. So does a request whose ID was reused, for the
+        earlier request's saves."""
+        owner, sent_to, *_ = self._save_progress.get(str(seq.id), (None, 0))
+        return self._overlapping_saves and owner is seq and saved >= sent_to
+
+    def _saves_in_flight(self, sid: str) -> list:
+        return [*super()._saves_in_flight(sid), *self._save_followers.get(sid, ())]
+
+    def _add_save_in_flight(self, sid: str, operation: SaveOperationId) -> None:
+        if sid in self._save_inflight:
+            self._save_followers.setdefault(sid, []).append(operation)
+        else:
+            super()._add_save_in_flight(sid, operation)
+
+    def _retire_save_in_flight(self, sid: str, operation: Any) -> bool:
+        followers = self._save_followers.get(sid, [])
+        if super()._retire_save_in_flight(sid, operation):
+            if followers:
+                super()._add_save_in_flight(sid, followers.pop(0))
+        elif operation in followers:
+            followers.remove(operation)
+        else:
+            return False
+        if not followers:
+            self._save_followers.pop(sid, None)
+        return True
 
     def _store_finished(self, operation: SaveOperationId, *, succeeded: bool) -> None:
         if succeeded:
@@ -343,7 +375,9 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         """Pace the retry the base sets up; see `_SAVE_RETRY_BASE_S`.
 
         A save the base retires instead (its request finished, or its ID was
-        reused) has nothing to pace, and pauses no other request's saves.
+        reused) has nothing to pace, and pauses no other request's saves. One
+        that a retry already set up covers is not one more failure in a row:
+        the pause set with that retry stands.
         """
         if not super()._retry_or_retire_failed_save(operation):
             return False

@@ -17,11 +17,16 @@ import random
 import pytest
 import test_mooncake_store_offload as offload
 import test_mooncake_store_state_tier as state_tier
+import test_offload_early_block_release as lmcache
 
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
-from atom.kv_transfer.offload.dense.connector import DenseOffloadScheduler
-from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadScheduler
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
+from atom.kv_transfer.offload.kv_store.scheduler import (
+    _SAVE_RETRY_BASE_S,
+    _SAVE_RETRY_MAX_S,
+)
+from atom.kv_transfer.offload.mooncake_store import client as store_client
+from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
 )
@@ -31,6 +36,8 @@ from atom.kv_transfer.offload.mooncake_store.state_tier import (
 
 aiter_arch = offload.aiter_arch
 cluster = offload.cluster
+make_worker = offload.make_worker
+scheduler_clock = offload.scheduler_clock
 CHUNK = offload.CHUNK
 
 
@@ -52,6 +59,24 @@ def store_scheduler(cluster):
     yield build
     for scheduler in built:
         scheduler.close()
+
+
+@pytest.fixture
+def store_with_worker(store_scheduler, make_worker):
+    """A producer's scheduler, a worker of it over the fake Store, and the
+    worker's GPU connector."""
+    config = offload._config("kv_producer")
+    worker, gpu = make_worker(
+        config=config, namespace=keys.store_namespace(config, CHUNK)
+    )
+    return store_scheduler(config), worker, gpu
+
+
+def _run_saves(scheduler, worker, saves):
+    """The worker runs ``saves``; the scheduler takes its reports at once."""
+    for request in saves:
+        worker._guard("save", worker._do_save_req, request)
+    scheduler.process_completions(worker.get_finished())
 
 
 def _save_each_batch(scheduler, seq, ends):
@@ -136,12 +161,12 @@ def test_a_state_tier_store_holds_the_request_until_its_last_save(
     scheduler = store_scheduler(
         state_tier._k3_config("kv_producer", pp=8), MooncakeStoreStateScheduler
     )
-    assert not scheduler._early_release and scheduler._overlapping_saves
+    assert not scheduler._early_release
     seq = offload._seq(97, 32)
     scheduler.update_state_after_alloc(seq)
     saves = _save_each_batch(scheduler, seq, (8, 16, 24, 32))
     ops = [request.save_operation for (request,) in saves]
-    assert len(ops) == 4 and scheduler._saves_in_flight_count() == 4
+    assert len(ops) == 4 and len(scheduler._all_saves_in_flight()) == 4
     # The stall clock ages every save in flight, not only each request's oldest.
     scheduler._refresh_save_stall()
     assert set(scheduler._save_inflight_since) == set(ops)
@@ -151,7 +176,7 @@ def test_a_state_tier_store_holds_the_request_until_its_last_save(
         assert scheduler.should_defer_free(seq)
     scheduler.process_completions(KVConnectorOutput(finished_saving={ops[1]}))
     assert not scheduler.should_defer_free(seq)
-    assert scheduler._saves_in_flight_count() == 0
+    assert len(scheduler._all_saves_in_flight()) == 0
 
 
 def test_an_abandoned_request_drops_every_save_in_flight(store_scheduler):
@@ -161,27 +186,22 @@ def test_an_abandoned_request_drops_every_save_in_flight(store_scheduler):
     saves = _save_each_batch(scheduler, seq, (8, 16, 24))
     assert len([r for batch in saves for r in batch]) == 3
     scheduler.abandon_save(seq.id)
-    assert scheduler._saves_in_flight_count() == 0
+    assert len(scheduler._all_saves_in_flight()) == 0
     assert scheduler.get_statistics()["saves_pending"] == 0
     assert not scheduler.should_defer_free(seq)
 
 
-@pytest.mark.parametrize("uncapped", [False, True])
-def test_only_a_store_keyed_per_chunk_overlaps_a_requests_saves(
-    store_scheduler, monkeypatch, uncapped
-):
-    """LMCache's chunked transports keep one save of a request in flight; the
-    Store's overlap them only under ATOM_STORE_UNCAPPED_SAVES."""
-    if not uncapped:
-        monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES")
-    kv_store = store_scheduler(offload._config("kv_producer"))
-    tier = store_scheduler(
-        state_tier._k3_config("kv_producer", pp=2), MooncakeStoreStateScheduler
-    )
-    assert kv_store._overlapping_saves is uncapped
-    assert tier._overlapping_saves is uncapped
-    assert not DenseOffloadScheduler._overlapping_saves
-    assert not KimiK3OffloadScheduler._overlapping_saves
+def test_an_lmcache_transport_keeps_one_save_of_a_request_in_flight(monkeypatch):
+    """The switch is the KV store's: nothing says LMCache's transports may take
+    a request's saves in any order."""
+    scheduler = lmcache._early_release_scheduler(monkeypatch)
+    seq = lmcache._seq(95, 24, 6)
+    scheduler.update_state_after_alloc(seq)
+    first, second, third = _save_each_batch(scheduler, seq, (8, 16, 24))
+    assert len(first) == 1 and second == third == []
+    _stored(scheduler, first[0].save_operation)
+    [rest] = scheduler.build_connector_meta().requests
+    assert rest.save_spec.skip_leading_tokens == 8
 
 
 def test_off_a_request_keeps_one_save_in_flight(store_scheduler, monkeypatch):
@@ -193,7 +213,6 @@ def test_off_a_request_keeps_one_save_in_flight(store_scheduler, monkeypatch):
     first, second, third = _save_each_batch(scheduler, seq, (16, 32, 48))
     assert len(first) == 1 and second == third == []
     assert scheduler._saves_in_flight(str(seq.id)) == [first[0].save_operation]
-    assert not scheduler._save_followers
     _stored(scheduler, first[0].save_operation)
     [rest] = scheduler.build_connector_meta().requests
     assert rest.save_spec.skip_leading_tokens == 16
@@ -265,7 +284,7 @@ def test_on_an_operators_cap_counts_saves_so_four_is_stricter_than_off(
 
 
 def test_failures_one_retry_covers_count_once_against_the_retry_budget(
-    store_scheduler, monkeypatch
+    store_scheduler, scheduler_clock, monkeypatch
 ):
     """`OFFLOAD_MAX_FAILED_SAVE_RETRIES` counts retries set up. Saves of one
     request in flight together that fail before its retry goes out are
@@ -284,7 +303,7 @@ def test_failures_one_retry_covers_count_once_against_the_retry_budget(
         assert sid in scheduler._save_tracker, "dropped within its budget"
     assert scheduler._failed_save_retries[sid][1] == 1
     assert scheduler._save_tracker[sid][1] == 0
-    scheduler._saves_paused_until = 0.0  # the Store's pause is its own test's
+    scheduler_clock.now += _SAVE_RETRY_BASE_S
     [retry] = scheduler.build_connector_meta().requests
     assert retry.save_spec.skip_leading_tokens == 0
     assert len(retry.chunk_hashes) == 4 * DIGEST_BYTES
@@ -296,8 +315,33 @@ def test_failures_one_retry_covers_count_once_against_the_retry_budget(
     assert not scheduler.has_pending_work()
 
 
+def test_saves_failing_together_pause_saves_as_one_failure(
+    store_with_worker, cluster, scheduler_clock
+):
+    """A Store that refuses six saves of one prompt at once has failed once:
+    one retry covers them. The failure of that retry doubles the pause."""
+    scheduler, worker, _ = store_with_worker
+    seq = offload._seq(105, 48)
+    scheduler.update_state_after_alloc(seq)
+    saves = _save_each_batch(scheduler, seq, range(8, 56, 8))
+    cluster.put_code = store_client.NO_AVAILABLE_HANDLE
+    _run_saves(scheduler, worker, [request for (request,) in saves])
+    assert scheduler.build_connector_meta().requests == []
+    scheduler_clock.now += _SAVE_RETRY_BASE_S
+    [retry] = scheduler.build_connector_meta().requests
+    assert retry.save_spec.skip_leading_tokens == 0
+    _run_saves(scheduler, worker, [retry])
+    scheduler_clock.now += _SAVE_RETRY_BASE_S
+    assert scheduler.build_connector_meta().requests == []
+    scheduler_clock.now += _SAVE_RETRY_BASE_S
+    cluster.put_code = None
+    [retry] = scheduler.build_connector_meta().requests
+    _run_saves(scheduler, worker, [retry])
+    assert scheduler.get_statistics()["saved_tokens"] == 48
+
+
 def test_of_two_failures_held_for_quiescence_the_lower_retries_both(
-    store_scheduler,
+    store_scheduler, scheduler_clock
 ):
     """`_block_retry`: the lower failure's retry covers the higher one, whose
     own quiescence (its source-safe groups, or its report) then retries
@@ -326,7 +370,7 @@ def test_of_two_failures_held_for_quiescence_the_lower_retries_both(
     _quiesced(scheduler, ops[1])
     assert sid not in scheduler._save_retry_blocked
     assert not scheduler._save_quiescent
-    scheduler._saves_paused_until = 0.0  # the Store's pause is its own test's
+    scheduler_clock.now += _SAVE_RETRY_BASE_S
     [retry] = scheduler.build_connector_meta().requests
     assert retry.save_spec.skip_leading_tokens == 8
     assert len(retry.chunk_hashes) == 3 * DIGEST_BYTES
@@ -378,17 +422,63 @@ def test_a_stale_lease_reclaim_retires_every_save_it_owned(store_scheduler):
     seq = offload._seq(103, 24)
     scheduler.update_state_after_alloc(seq)
     _save_each_batch(scheduler, seq, (8, 16, 24))
-    assert scheduler._saves_in_flight_count() == 3
+    assert len(scheduler._all_saves_in_flight()) == 3
     protected = scheduler.protected_block_ids(seq)
     assert protected
     scheduler.activate_block_leases(seq, protected)
     scheduler.request_finished(seq)
     [released] = scheduler.reclaim_stale_leases(1e-9)
     assert released == protected
-    assert scheduler._saves_in_flight_count() == 0
+    assert len(scheduler._all_saves_in_flight()) == 0
     assert scheduler.get_statistics()["saves_pending"] == 0
     assert not scheduler.should_defer_free(seq)
     assert not scheduler.has_pending_work()
+
+
+def test_a_stale_lease_reclaim_drops_every_failed_save_it_owned(store_with_worker):
+    """A GPU copy that raises fails its save and never calls the source idle:
+    only the reclaim of the finished request's lease ends it. Of two such saves
+    one is held for the retry of both, and neither may outlive the lease."""
+    scheduler, worker, gpu = store_with_worker
+    seq = offload._seq(107, 24)
+    scheduler.update_state_after_alloc(seq)
+    saves = [request for (request,) in _save_each_batch(scheduler, seq, (8, 16, 24))]
+    lmcache._finish_and_lease(scheduler, seq)
+    _run_saves(scheduler, worker, saves[2:])
+    gpu.fail_from = True
+    _run_saves(scheduler, worker, saves[:2])
+    assert scheduler.should_defer_free(seq)
+    assert scheduler.reclaim_stale_leases(1e-9) == [frozenset({0, 1, 2, 3})]
+    assert not scheduler.should_defer_free(seq)
+    assert not scheduler.has_pending_work()
+    for table in (
+        scheduler._save_operation_owner,
+        scheduler._save_operation_blocks,
+        scheduler._save_operation_safe,
+        scheduler._save_previous_owner,
+        scheduler._save_previous_frontier,
+        scheduler._save_retry_blocked,
+    ):
+        assert not table, table
+
+
+def test_a_reused_ids_save_waits_for_the_earlier_requests(store_scheduler):
+    """The earlier request finished, one of its saves failed, so its record is
+    gone, and another is still in flight under the ID."""
+    scheduler = store_scheduler(offload._config("kv_producer"))
+    old, new = offload._seq(108, 16), offload._seq(108, 16, offset=100)
+    scheduler.update_state_after_alloc(old)
+    failed, slow = (
+        request.save_operation
+        for (request,) in _save_each_batch(scheduler, old, (8, 16))
+    )
+    lmcache._finish_and_lease(scheduler, old)
+    _stored(scheduler, failed, ok=False)
+    scheduler.update_state_after_alloc(new)
+    assert _save_each_batch(scheduler, new, (8, 16)) == [[], []]
+    _stored(scheduler, slow)
+    [request] = scheduler.build_connector_meta().requests
+    assert request.save_spec.skip_leading_tokens == 0
 
 
 def test_the_pin_budget_counts_every_save_in_flight(store_scheduler):
@@ -396,7 +486,7 @@ def test_the_pin_budget_counts_every_save_in_flight(store_scheduler):
     seq = offload._seq(104, 24)
     scheduler.update_state_after_alloc(seq)
     _save_each_batch(scheduler, seq, (8, 16, 24))
-    assert scheduler._saves_in_flight_count() == 3
+    assert len(scheduler._all_saves_in_flight()) == 3
     assert scheduler.pinned_save_blocks() == 24 // offload.BLOCK
 
 
@@ -422,19 +512,17 @@ def _check_in_flight(scheduler, seqs, pending):
             assert end <= start, ("overlapping saves", sid, ranges)
         assert set(scheduler._saves_in_flight(sid)) == {op for *_, op in ranges}
         assert scheduler.should_defer_free(seqs[sid])
-        assert sid in scheduler._save_emitted_end
     for sid, followers in scheduler._save_followers.items():
         assert followers and sid in scheduler._save_inflight
-    assert set(scheduler._save_emitted_end) <= set(scheduler._save_inflight)
-    assert scheduler._saves_in_flight_count() == sum(map(len, by_sid.values()))
+    assert len(scheduler._all_saves_in_flight()) == sum(map(len, by_sid.values()))
     if not scheduler._overlapping_saves:
         assert not scheduler._save_followers
         assert all(len(ranges) == 1 for ranges in by_sid.values())
     cap = scheduler._max_pending_saves
-    assert cap is None or scheduler._saves_in_flight_count() <= cap
+    assert cap is None or len(scheduler._all_saves_in_flight()) <= cap
 
 
-def _replay(scheduler, rng, events, *, early_release=True):
+def _replay(scheduler, rng, events, clock, *, early_release=True):
     """Random batches, request ends (an abort mid-prompt too), abandons and
     store reports (stored; failed and quiescent; failed with its quiescence
     later), checked after each scheduler pass; then the store recovers. Every
@@ -451,7 +539,7 @@ def _replay(scheduler, rng, events, *, early_release=True):
     finished, released, abandoned = set(), set(), set()
 
     def build():
-        scheduler._saves_paused_until = 0.0  # the Store's pause: its own tests'
+        clock.now += _SAVE_RETRY_MAX_S  # past any pause: they have their own tests
         for request in scheduler.build_connector_meta().requests:
             start = request.save_spec.skip_leading_tokens // CHUNK
             end = len(request.chunk_hashes) // DIGEST_BYTES
@@ -562,13 +650,14 @@ def _replay(scheduler, rng, events, *, early_release=True):
     for table in (
         scheduler._save_inflight,
         scheduler._save_followers,
-        scheduler._save_emitted_end,
         scheduler._save_tracker,
         scheduler._save_previous_frontier,
         scheduler._save_previous_owner,
         scheduler._save_quiescent,
         scheduler._save_retry_blocked,
         scheduler._save_operation_blocks,
+        scheduler._save_operation_safe,
+        scheduler._save_operation_owner,
         scheduler._failed_save_retries,
         scheduler._save_progress,
     ):
@@ -581,7 +670,7 @@ def _replay(scheduler, rng, events, *, early_release=True):
 @pytest.mark.parametrize("tier", ["kv_store", "state_tier"])
 @pytest.mark.parametrize("uncapped", [True, False])
 def test_random_interleavings_store_every_chunk_and_leave_nothing(
-    store_scheduler, monkeypatch, seed, tier, uncapped
+    store_scheduler, scheduler_clock, monkeypatch, seed, tier, uncapped
 ):
     monkeypatch.setenv("OFFLOAD_MAX_FAILED_SAVE_RETRIES", "1000")
     monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
@@ -597,5 +686,6 @@ def test_random_interleavings_store_every_chunk_and_leave_nothing(
         scheduler,
         random.Random(seed),
         events=300,
+        clock=scheduler_clock,
         early_release=scheduler._early_release,
     )

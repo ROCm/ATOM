@@ -91,6 +91,25 @@ def _finish_and_lease(scheduler, seq):
     return protected
 
 
+def _reuse_the_id_of_a_failed_save(monkeypatch):
+    """A finished request's failed save, its source perhaps still read, and the
+    first save of a new request that took its ID."""
+    scheduler = _early_release_scheduler(monkeypatch, chunk_size=8)
+    old = _seq(403, num_prompt_tokens=16, num_blocks=4)
+    scheduler.update_state_after_alloc(old)
+    old.num_cached_tokens = 8
+    old_operation = scheduler.build_connector_meta().requests[0].save_operation
+    _finish_and_lease(scheduler, old)
+    scheduler.connector_completion(_store_terminal(old_operation, succeeded=False))
+
+    new = _seq(403, num_prompt_tokens=16, num_blocks=4)
+    new.block_table = [10, 11, 12, 13]
+    scheduler.update_state_after_alloc(new)
+    new.num_cached_tokens = 8
+    new_operation = scheduler.build_connector_meta().requests[0].save_operation
+    return scheduler, old_operation, new, new_operation
+
+
 def _resident_sequence(scheduler, req_id, num_prompt_tokens, num_blocks):
     """Build a real hashed prefix so late-save admission can reacquire it."""
     bm = BlockManager(
@@ -806,19 +825,9 @@ class TestNoDoubleFree:
     def test_request_id_reuse_cannot_attach_an_old_lease_to_new_blocks(
         self, monkeypatch
     ):
-        scheduler = _early_release_scheduler(monkeypatch, chunk_size=8)
-        old = _seq(403, num_prompt_tokens=16, num_blocks=4)
-        scheduler.update_state_after_alloc(old)
-        old.num_cached_tokens = 8
-        old_operation = scheduler.build_connector_meta().requests[0].save_operation
-        _finish_and_lease(scheduler, old)
-        scheduler.connector_completion(_store_terminal(old_operation, succeeded=False))
-
-        new = _seq(403, num_prompt_tokens=16, num_blocks=4)
-        new.block_table = [10, 11, 12, 13]
-        scheduler.update_state_after_alloc(new)
-        new.num_cached_tokens = 8
-        new_operation = scheduler.build_connector_meta().requests[0].save_operation
+        scheduler, old_operation, new, new_operation = _reuse_the_id_of_a_failed_save(
+            monkeypatch
+        )
 
         assert scheduler.protected_block_ids(new) == frozenset({10, 11})
         assert scheduler.take_source_safe_releases() == []
@@ -826,6 +835,26 @@ class TestNoDoubleFree:
         assert scheduler._save_inflight[str(new.id)] == new_operation
         assert scheduler._save_tracker[str(new.id)][0] is new
         assert scheduler.take_source_safe_releases() == [frozenset({0, 1})]
+
+    def test_a_reused_ids_failed_save_is_retried_beside_the_old_requests(
+        self, monkeypatch
+    ):
+        scheduler, old_operation, new, new_operation = _reuse_the_id_of_a_failed_save(
+            monkeypatch
+        )
+        scheduler.connector_completion(_store_terminal(new_operation, succeeded=False))
+        assert scheduler.build_connector_meta().requests == []
+        scheduler.connector_completion(_source_quiescent(new_operation))
+        [retry] = scheduler.build_connector_meta().requests
+        assert retry.save_spec.skip_leading_tokens == 0
+        assert retry.block_ids == new.block_table
+
+        # The old request's save only gives its blocks back, and is forgotten.
+        scheduler.connector_completion(_source_quiescent(old_operation))
+        assert scheduler.take_source_safe_releases() == [frozenset({0, 1})]
+        assert set(scheduler._save_previous_owner) == {retry.save_operation}
+        assert set(scheduler._save_previous_frontier) == {retry.save_operation}
+        assert not scheduler._save_quiescent
 
 
 class TestEarlyReleaseDefaultsOn:

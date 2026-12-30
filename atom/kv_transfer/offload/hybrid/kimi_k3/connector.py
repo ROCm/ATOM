@@ -830,7 +830,7 @@ class KimiK3StateScheduling(StateOffloadFace):
         cap = self._max_pending_saves
         return (
             not self._save_stalled
-            and (cap is None or self._saves_in_flight_count() < cap)
+            and (cap is None or len(self._all_saves_in_flight()) < cap)
             and super()._may_emit_save()
         )
 
@@ -886,7 +886,7 @@ class KimiK3StateScheduling(StateOffloadFace):
                 "flight); releasing the blocks of requests whose save was never "
                 "sent.",
                 now - oldest,
-                self._saves_in_flight_count(),
+                len(inflight),
             )
 
     def abandon_save(self, req_id) -> None:
