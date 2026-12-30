@@ -287,6 +287,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
             kv_connector=sched,
             _publish_state_loads=lambda: None,
             _publish_state_stores=lambda: None,
+            admission_closed=False,
         )
         core.runner_mgr = SimpleNamespace(
             call_func=lambda name, meta: worker.start_load_kv(meta)

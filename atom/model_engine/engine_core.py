@@ -1114,8 +1114,11 @@ class EngineCore:
         # parked on its lease renewal).
         if dispatch_new:
             publish_idle_state_work(self.scheduler)
+        if dispatch_new and not self.scheduler.admission_closed:
             meta = connector.build_connector_meta()
         else:
+            # Admission closed: this rank may have answered `drained` already, and
+            # `POST /recapture` writes to KV blocks once every rank has.
             meta = connector.build_drain_meta()
         if not connector_metadata_has_work(meta):
             return

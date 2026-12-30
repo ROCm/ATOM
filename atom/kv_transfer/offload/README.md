@@ -588,11 +588,10 @@ reverse).
   so a hit is the run of chunks the Store holds from where HBM's ends. A failed
   save pauses them all for 1 s, doubling to 30 s. `[OFFLOAD-LAZY]` counts these
   saves (`in_flight`), the `save_inflight` of `[KV-OCC]` does not. An engine that
-  stops, sleeps or pauses waits for the saves in flight and starts none: the rest
-  of HBM is not stored. A drain that only closes admission (`POST /recapture`)
-  may start more, and ends when none is in flight. Refused with pipeline
-  parallelism; the other limits and refusals are in
-  `docs/environment_variables.md`.
+  stops, sleeps or pauses, or has nothing left to run with admission closed
+  (`POST /recapture`), waits for the saves in flight and starts none: the rest of
+  HBM is not stored. Refused with pipeline parallelism; the other limits and
+  refusals are in `docs/environment_variables.md`.
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
   and only the lease keeps it from eviction; ATOM itself removes objects only
   with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)

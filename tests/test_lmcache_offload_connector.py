@@ -2551,6 +2551,7 @@ def test_engine_core_dispatches_idle_lookup_unpin_metadata():
         kv_connector=_Connector(),
         _publish_state_loads=lambda: None,
         _publish_state_stores=lambda: None,
+        admission_closed=False,
     )
     core.runner_mgr = SimpleNamespace(
         call_func=lambda name, value: dispatched.append((name, value))
@@ -5971,6 +5972,7 @@ def _idle_engine(meta: LMCacheOffloadMetadata):
             kv_connector=connector,
             _publish_state_loads=lambda: None,
             _publish_state_stores=lambda: None,
+            admission_closed=False,
         ),
         runner_mgr=_RecordingRunnerMgr(),
         pp_transport=_RecordingPPTransport(),
