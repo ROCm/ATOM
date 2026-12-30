@@ -73,6 +73,8 @@ class PluginConfig:
     sglang_port_args: Any = None
     sglang_enable_nsa_prefill_cp: bool = False
     sglang_nsa_prefill_cp_mode: str = "round-robin-split"
+    # SGLang's own setting: ``speculative_config`` is None for most algorithms.
+    sglang_speculative_algorithm: str | None = None
 
     # rtp-llm specific
     rtpllm_model_config: Any = None
@@ -303,6 +305,13 @@ def _build_atom_speculative_config_from_vllm(vllm_spec_config: Any):
     )
 
 
+def _sglang_speculative_algorithm(server_args: Any) -> str | None:
+    """The name of SGLang's speculative algorithm, None with speculation off."""
+    algo = getattr(server_args, "speculative_algorithm", None)
+    name = str(getattr(algo, "name", algo)).strip().upper()
+    return None if name in {"", "NONE", "NULL", "FALSE"} else name
+
+
 def _build_atom_speculative_config_from_sglang(server_args: Any, hf_config: Any):
     """SGLang speculative decoding → ATOM ``SpeculativeConfig``.
 
@@ -316,9 +325,8 @@ def _build_atom_speculative_config_from_sglang(server_args: Any, hf_config: Any)
     horizon (``speculative_num_steps``, not SGLang's ``steps+1`` draft-token
     count). Every other model: None.
     """
-    algo = getattr(server_args, "speculative_algorithm", None)
-    name = str(getattr(algo, "name", algo)).strip().upper()
-    if name in {"", "NONE", "NULL", "FALSE"}:
+    name = _sglang_speculative_algorithm(server_args)
+    if name is None:
         return None
 
     from atom.plugin.sglang.deepseek_v41_bridge import (
@@ -821,6 +829,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_disable_cuda_graph=server_args.disable_cuda_graph,
         sglang_enable_dp_attention=server_args.enable_dp_attention,
         sglang_enable_nsa_prefill_cp=enable_prefill_cp,
+        sglang_speculative_algorithm=_sglang_speculative_algorithm(server_args),
         sglang_nsa_prefill_cp_mode=prefill_cp_mode,
         sglang_aiter_rank_id=sglang_aiter_rank_id,
         sglang_dist_init_addr=sglang_dist_init_addr,

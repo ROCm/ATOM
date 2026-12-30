@@ -84,12 +84,17 @@ def test_config_flag_defaults_off():
     assert field.default is False
 
 
-def _host(is_vllm=True, is_sglang=False, v2=True):
+def _host(is_vllm=True, is_sglang=False, v2=True, speculative=None):
     return SimpleNamespace(
         is_plugin_mode=True,
         is_vllm=is_vllm,
         is_sglang=is_sglang,
-        vllm_config=SimpleNamespace(use_v2_model_runner=v2) if is_vllm else None,
+        vllm_config=(
+            SimpleNamespace(use_v2_model_runner=v2, speculative_config=speculative)
+            if is_vllm
+            else None
+        ),
+        sglang_speculative_algorithm=speculative if is_sglang else None,
     )
 
 
@@ -128,6 +133,11 @@ def _r3_config(**overrides):
         ({"plugin_config": _host(is_vllm=False)}, "requires vLLM or SGLang"),
         ({"plugin_config": _host(v2=False)}, "Model Runner V2"),
         ({"plugin_config": _host(), "enable_tbo": True}, "two-batch overlap"),
+        ({"plugin_config": _host(speculative="mtp")}, "speculative decoding"),
+        (
+            {"plugin_config": _host(False, is_sglang=True, speculative="NGRAM")},
+            "speculative decoding",
+        ),
         ({"plugin_config": _host(), "pipeline_parallel_size": 2}, "pipeline_parallel"),
     ],
 )
@@ -152,6 +162,8 @@ def test_servers_refuse_the_flag():
 
 def test_supported_topologies_pass():
     check_return_routed_experts(_r3_config())
+    # ATOM's own engine returns a speculative request's routes.
+    check_return_routed_experts(_r3_config(speculative_config=SimpleNamespace()))
     check_return_routed_experts(_r3_config(plugin_config=_host()))
     check_return_routed_experts(
         _r3_config(plugin_config=_host(is_vllm=False, is_sglang=True))

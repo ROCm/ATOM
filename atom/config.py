@@ -2645,6 +2645,19 @@ def _check_host_routed_experts(config: "Config") -> None:
             "plugin mode: the host's buffer is indexed by batch row, and both "
             "micro-batches would write its first rows"
         )
+    # The host's own setting: ATOM's `speculative_config` leaves out most of
+    # SGLang's algorithms, NGRAM among them, whose worker drops the routes.
+    if (
+        getattr(plugin.vllm_config, "speculative_config", None) is not None
+        if plugin.is_vllm
+        else plugin.sglang_speculative_algorithm is not None
+    ):
+        raise ValueError(
+            "enable_return_routed_experts does not support speculative decoding "
+            "in plugin mode: collecting the accepted tokens' routes is up to each "
+            "of the host's speculative workers, and none is validated with ATOM. "
+            "Turn speculative decoding off"
+        )
 
 
 def check_return_routed_experts(config: "Config") -> None:

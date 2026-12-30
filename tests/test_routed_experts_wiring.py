@@ -8,7 +8,6 @@ Each constructor is the real one, stopped right after the line under test. What
 the hooks do once reached is `test_routed_experts_{runner,scheduler}.py` and
 `test_plugin_routed_experts.py`."""
 
-import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -265,29 +264,6 @@ def test_every_output_with_token_ids_passes_the_hook(monkeypatch, load):
 
     assert [output.req_ids for output in seen] == [[5], [4]]
     assert seen[0] is stepped and seen[1] is flushed
-
-
-@ENABLED
-@pytest.mark.parametrize("server", ["openai", "atomesh"])
-def test_a_server_refuses_to_start_with_routes(monkeypatch, capsys, server, enabled):
-    flags = ["--model", "m"] + ["--enable-return-routed-experts"] * enabled
-    if server == "openai":
-        api_server = pytest.importorskip("atom.entrypoints.openai.api_server")
-        # The first call after the arguments are checked.
-        monkeypatch.setattr(api_server, "_setup_frontend", _stop)
-        monkeypatch.setattr(sys, "argv", ["atom", *flags])
-        start = api_server.main
-    else:
-        from atom.entrypoints.atomesh.server import parse_standalone_args
-
-        def start():
-            parse_standalone_args(flags)
-            _stop()
-
-    with pytest.raises(SystemExit if enabled else _Stop):
-        start()
-
-    assert ("offline-only" in capsys.readouterr().err) is enabled
 
 
 @pytest.mark.parametrize("routed", [False, True])

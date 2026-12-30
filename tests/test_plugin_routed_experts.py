@@ -208,9 +208,11 @@ def test_an_sglang_without_the_hook_point_is_refused(sglang):
         host.install_sglang_routed_experts()
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_sglangs_flag_reaches_atoms_config(monkeypatch, enabled):
-    """The translation itself, with SGLang and ATOM's `Config` stood in."""
+@pytest.mark.parametrize("enabled, algorithm", [(True, "NGRAM"), (False, None)])
+def test_sglangs_settings_reach_atoms_config(monkeypatch, enabled, algorithm):
+    """The translation itself, with SGLang and ATOM's `Config` stood in: the flag,
+    and the speculative algorithm it is refused with. ATOM has no speculative
+    config of its own for NGRAM."""
     from atom import config as config_module
     from atom.plugin import config as plugin_config
 
@@ -231,6 +233,7 @@ def test_sglangs_flag_reaches_atoms_config(monkeypatch, enabled):
     bridge.is_deepseek_v41_config.return_value = False
     server_args = MagicMock(
         enable_return_routed_experts=enabled,
+        speculative_algorithm=algorithm,
         model_loader_extra_config=None,
         json_model_override_args=None,
         max_prefill_tokens=0,
@@ -253,7 +256,10 @@ def test_sglangs_flag_reaches_atoms_config(monkeypatch, enabled):
 
     plugin_config._generate_atom_config_from_sglang_config(None)
 
-    assert atom_config.call_args.kwargs["enable_return_routed_experts"] is enabled
+    given = atom_config.call_args.kwargs
+    assert given["enable_return_routed_experts"] is enabled
+    assert given["speculative_config"] is None
+    assert given["plugin_config"].sglang_speculative_algorithm == algorithm
 
 
 @pytest.mark.parametrize("server", ["openai", "atomesh"])
