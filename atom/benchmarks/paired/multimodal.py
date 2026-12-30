@@ -108,8 +108,10 @@ def choice_label(text, labels):
         match = re.fullmatch(r"\(?([a-zA-Z])\)?[.。]?", line)
         if not match:
             match = re.match(r"^\(?([A-Z])(?:[).、:]|\s*-|\s+is correct\b)", line)
-        if match and match.group(1).upper() in labels:
-            return match.group(1).upper()
+        if match:
+            # An out-of-range final choice still overrides an earlier option.
+            label = match.group(1).upper()
+            return label if label in labels else ""
     return ""
 
 

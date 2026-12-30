@@ -49,6 +49,10 @@ It does not write them to the paired evaluation rows.
 Use one writer per output directory. Repeating a command skips completed
 scores, including zeroes. An interrupted or failed attempt is recorded and
 can be retried by resuming. Comparison rejects incomplete pairs.
+
+`--workers` limits concurrent trials. Each run reserves HTTP thread capacity
+for one request per active trial, capped by the number of unfinished trials.
+Server capacity and time spent executing tools can reduce actual concurrency.
 `--timeout` sets a deadline for each chat request (default 300 seconds).
 Streaming progress and heartbeats do not extend it. On expiry the client
 interrupts the connection and waits for the HTTP worker to finish before

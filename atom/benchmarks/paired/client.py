@@ -9,10 +9,28 @@ import http.client
 import json
 import socket
 import threading
-from contextlib import closing, suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from time import monotonic
 from urllib.parse import urlsplit
+
+# Pier builds its own Chat from serializable options inside the trial.
+# Share the run's pool with those tasks without changing the loop default.
+_http_pool = ContextVar("paired_http_pool", default=None)
+
+
+@contextmanager
+def http_workers(count):
+    with ThreadPoolExecutor(
+        max_workers=count, thread_name_prefix="paired-http"
+    ) as pool:
+        token = _http_pool.set(pool)
+        try:
+            yield
+        finally:
+            _http_pool.reset(token)
 
 
 def digest(value):
@@ -151,10 +169,13 @@ class Chat:
         if self.first_request is None:
             self.first_request = identity["request"]
         pending = _PendingRequest(self.timeout)
-        worker = asyncio.create_task(
-            asyncio.to_thread(
-                post, self.url, dict(body, model=self.model), self.timeout, pending
-            )
+        worker = asyncio.get_running_loop().run_in_executor(
+            _http_pool.get(),
+            post,
+            self.url,
+            dict(body, model=self.model),
+            self.timeout,
+            pending,
         )
         try:
             # A socket timeout alone resets on every read, including SSE
@@ -169,7 +190,7 @@ class Chat:
             await asyncio.gather(worker, return_exceptions=True)
             raise
         finally:
-            # On failure the task owns a traceback back to this frame.
+            # On failure the future owns a traceback back to this frame.
             del worker
         (choice,) = result["choices"]
         usage = result["usage"]

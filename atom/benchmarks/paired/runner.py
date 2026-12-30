@@ -12,7 +12,7 @@ from itertools import islice
 from pathlib import Path
 
 from . import automation, deepswe, multimodal
-from .client import Chat, digest
+from .client import Chat, digest, http_workers
 from .report import diagnostics, pairs, validate
 
 
@@ -191,7 +191,9 @@ async def run(args):
             del error
 
     count = min(args.workers, len(plan["tasks"]) - len(done))
-    await asyncio.gather(*(worker() for _ in range(count)))
+    if count:
+        with http_workers(count):
+            await asyncio.gather(*(worker() for _ in range(count)))
     if first_error is not None:
         raise first_error
     rows = read(out)["rows"]

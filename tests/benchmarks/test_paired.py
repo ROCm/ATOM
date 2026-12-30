@@ -4,16 +4,19 @@
 """Offline tests for the paired evaluation CLI and scoring contracts."""
 
 import asyncio
+import base64
 import gc
 import http.client
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -21,7 +24,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from atom.benchmarks.paired import automation, deepswe, multimodal
+from atom.benchmarks.paired import automation, deepswe, multimodal, runner
 from atom.benchmarks.paired.__main__ import main
 from atom.benchmarks.paired.agent import interact
 from atom.benchmarks.paired.client import Chat, Reply, _stream, digest, post
@@ -30,14 +33,22 @@ from atom.benchmarks.paired.runner import read
 
 
 @pytest.fixture
-def api():
+def api(request):
     requests = []
+    overlap = getattr(request, "param", None)
+    barrier = threading.Barrier(overlap, timeout=5) if overlap else None
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             assert self.path == "/v1/chat/completions"
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body)
+            if barrier:
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    self.send_error(503, "requests did not overlap")
+                    return
             question = body["messages"][-1]["content"][0]["text"]
             capped = question == body["model"] and body["max_tokens"] == 8
             result = {
@@ -51,8 +62,11 @@ def api():
                     }
                 ],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 8},
-                "prompt_token_ids": [4, 9] if body["model"] == "other-ids" else [4, 8],
             }
+            if body.get("return_token_ids"):
+                result["prompt_token_ids"] = (
+                    [4, 9] if body["model"] == "other-ids" else [4, 8]
+                )
             self.send_response(200)
             self.end_headers()
             if body.get("stream"):
@@ -89,11 +103,18 @@ def exact(name, **kwargs):
 
 
 def test_compare_refuses_different_prompt_ids_of_same_length(tmp_path, api):
-    url, _ = api
-    args = media_args(tmp_path, [exact("same")])
+    url, requests = api
+    args = media_args(tmp_path, [exact("same", system="Answer briefly.")])
     a, b = tmp_path / "a", tmp_path / "b"
     for folder, model in [(a, "test"), (b, "other-ids")]:
         assert main([*args, *run_args(folder, model, url), "--token-ids"]) == 0
+    assert len(requests) == 2
+    for body in requests:
+        assert body["return_token_ids"] is True
+        assert body["messages"] == [
+            {"role": "system", "content": "Answer briefly."},
+            {"role": "user", "content": [{"type": "text", "text": "same"}]},
+        ]
     x, y = [next(iter(read(path)["rows"].values()))["first"] for path in (a, b)]
     assert x["request"] == y["request"]
     assert x["prompt_tokens"] == y["prompt_tokens"] == 2
@@ -171,6 +192,28 @@ def test_heartbeats_cannot_extend_request_deadline(scenario):
             thread.join()
 
 
+@pytest.mark.parametrize("api", [2], indirect=True)
+def test_http_workers_overlap_with_one_default_thread(tmp_path, api):
+    # The server releases either response only after both requests arrive.
+    async def constrained_run(args):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        return await runner.run(args)
+
+    url, requests = api
+    out = tmp_path / "parallel"
+    args = [
+        *media_args(tmp_path, [exact("a"), exact("b")]),
+        *run_args(out, url=url),
+        "--workers",
+        "2",
+    ]
+    with patch("atom.benchmarks.paired.__main__.run", constrained_run):
+        assert main(args) == 0
+        assert main(args) == 0  # A complete run has no workers to start.
+    assert len(requests) == len(read(out)["rows"]) == 2
+
+
 def test_streaming_protocol_and_sampling(tmp_path, api):
     url, requests = api
     out = tmp_path / "streamed"
@@ -193,6 +236,7 @@ def test_streaming_protocol_and_sampling(tmp_path, api):
             "include_usage": True
         }
         assert body["temperature"] == 0.3
+        assert "return_token_ids" not in body
     run = read(out)
     assert run["plan"]["workers"] == 2
     assert all(row["scores"]["accuracy"] == [1, 1] for row in run["rows"].values())
@@ -687,6 +731,7 @@ def test_token_echo_required(monkeypatch):
     "text,expected",
     [
         ("B - first\nA", "A"),
+        ("B. first\nexplanation", "B"),
         ("**B.** result", "B"),
         ("the answer is A man", ""),
         ("答案是 B", "B"),
@@ -702,17 +747,29 @@ def test_labels(text, expected):
 
 
 @pytest.mark.parametrize(
-    "answer",
-    ["Final answer is: B", "Answer is: B", "Answer is ： (B)", "Final answer is B"],
+    "answer,reference,valid",
+    [
+        ("Final answer is: B", "B", True),
+        ("Answer is: B", "B", True),
+        ("Answer is ： (B)", "B", True),
+        ("Final answer is B", "B", True),
+        ("Final answer: C", "A", False),
+        ("Answer is: (c)", "A", False),
+        (r"\boxed{C}", "A", False),
+    ],
 )
-def test_explicit_final_choice_overrides_listed_options(tmp_path, answer):
-    case = dict(exact("q"), metric="choice", labels="AB", answers=["B"])
+def test_explicit_final_choice_overrides_listed_options(
+    tmp_path, answer, reference, valid
+):
+    case = dict(exact("q"), metric="choice", labels="AB", answers=[reference])
     media_args(tmp_path, [case])
     _, _, payload = next(multimodal.cases(tmp_path / "cases.jsonl"))
     text = f"A. square\nB. circle\n{answer}"
     chat = AsyncMock(return_value=Reply({"content": text}, "stop", 5, 10, {}))
     row = asyncio.run(multimodal.evaluate(chat, payload))
-    assert row["smoke_ok"] and row["scores"]["accuracy"] == [1, 1]
+    assert row["smoke_ok"] is valid
+    assert row["counts"]["unparsed"] == int(not valid)
+    assert row["scores"]["accuracy"] == [int(valid), 1]
 
 
 @pytest.mark.parametrize(
@@ -791,6 +848,7 @@ def test_media_order_and_partial_wer(tmp_path):
         (tmp_path / name).write_bytes(name.encode())
     case = {
         "content": [{"image": "a.png"}, "then", {"image": "b.jpg"}, {"audio": "c.wav"}],
+        "system": "Transcribe the recording.",
         "metric": "wer",
         "answers": ["It's a dog!"],
         "id": "test",
@@ -801,13 +859,24 @@ def test_media_order_and_partial_wer(tmp_path):
     chat = AsyncMock(return_value=Reply({"content": "IT'S a"}, "length", 9, 2, {}))
     row = asyncio.run(multimodal.evaluate(chat, payload))
     assert not row["smoke_ok"] and row["scores"] == {"wer": [1, 3]}
-    content = chat.await_args.args[0][0]["content"]
+    system, user = chat.await_args.args[0]
+    assert system == {"role": "system", "content": "Transcribe the recording."}
+    assert user["role"] == "user"
+    content = user["content"]
     assert [part["type"] for part in content] == [
         "image_url",
         "text",
         "image_url",
         "input_audio",
     ]
+    for index, mime, data in [(0, "png", b"a.png"), (2, "jpeg", b"b.jpg")]:
+        header, encoded = content[index]["image_url"]["url"].split(",", 1)
+        assert header == f"data:image/{mime};base64"
+        assert base64.b64decode(encoded, validate=True) == data
+    assert content[1]["text"] == "then"
+    audio = content[3]["input_audio"]
+    assert audio["format"] == "wav"
+    assert base64.b64decode(audio["data"], validate=True) == b"c.wav"
     with pytest.raises(ValueError, match="outside"):
         multimodal.messages(tmp_path, {"content": [{"image": "../other.png"}]})
 
@@ -1066,7 +1135,10 @@ def test_automation_tracks_runtime_schemas(tmp_path):
 
 
 @pytest.mark.parametrize("credit,passed", [(0.75, 0), (1.0, 1)])
-def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
+@pytest.mark.parametrize("reasoning_field", ["reasoning", "reasoning_content"])
+def test_automation_keeps_tool_turns_and_grades_the_same_state(
+    credit, passed, reasoning_field
+):
     prompt = [{"role": "user", "content": "look up two items"}]
     schema = {
         "name": "lookup",
@@ -1095,7 +1167,7 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
         ),
     )
     first = action(calls[:1])
-    first.message.update(content="checking", reasoning_content="turn context")
+    first.message.update({"content": "checking", reasoning_field: "turn context"})
     chat = AsyncMock(
         side_effect=[
             first,
@@ -1117,7 +1189,7 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
         {
             "role": "assistant",
             "content": "checking",
-            "reasoning_content": "turn context",
+            reasoning_field: "turn context",
             "tool_calls": calls[:1],
         },
         results[0],
@@ -1147,7 +1219,30 @@ def test_automation_keeps_tool_turns_and_grades_the_same_state(credit, passed):
     assert all(c.args[1] is state for c in env.env_response.await_args_list)
     assert grade.call_args.args[0] is state
     assert row["scores"] == {"reward": [credit, 1], "pass": [passed, 1]}
-    assert "turn context" not in json.dumps(row)
+    assert "turn context" not in json.dumps(row) and "reasoning" not in json.dumps(row)
+
+
+@pytest.mark.parametrize(
+    "has_call,content,stop,ok",
+    [
+        (False, "done", "finished", False),
+        (True, " \n", "empty", False),
+        (True, "done", "finished", True),
+    ],
+)
+def test_agent_smoke_requires_tool_exchange_and_nonempty_reply(
+    has_call, content, stop, ok
+):
+    replies = [action([CALL])] if has_call else []
+    replies.append(Reply({"content": content}, "stop", 10, 1, {}))
+    chat = AsyncMock(side_effect=replies)
+    execute = AsyncMock(
+        return_value=[{"role": "tool", "tool_call_id": CALL["id"], "content": "ok"}]
+    )
+    row = asyncio.run(interact(chat, [], TOOLS, execute, 2))
+    assert execute.await_count == row["counts"].get("calls", 0) == int(has_call)
+    assert row["stop"] == stop
+    assert row["smoke_ok"] is ok
 
 
 @pytest.mark.parametrize(
@@ -1295,6 +1390,50 @@ def test_pier_rejects_task_directory_alias(pier_task):
     with pytest.raises(ValueError, match="symlink"):
         main(["run", "deepswe", "--input", str(folder.parent), "--dry-run"])
     create.assert_not_awaited()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Docker task directory")
+def test_pier_rejects_symlink_inside_task(pier_task, tmp_path):
+    folder, create = pier_task
+    outside = tmp_path / "outside"
+    outside.write_text("external file")
+    link = folder / "nested" / "alias"
+    link.parent.mkdir()
+    link.symlink_to(outside)
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="symlink"):
+        main(["run", "deepswe", "--input", str(folder.parent), *run_args(out)])
+    create.assert_not_awaited()
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "seed,expected", [(0, ["example", "alpha"]), (7, ["gamma", "beta"])]
+)
+def test_pier_shuffles_before_limit(pier_task, tmp_path, seed, expected):
+    folder, create = pier_task
+    for name in ("gamma", "alpha", "beta"):
+        shutil.copytree(folder, folder.parent / name)
+    out = tmp_path / "run"
+    args = [
+        "run",
+        "deepswe",
+        "--input",
+        str(folder.parent),
+        *run_args(out),
+        "--seed",
+        str(seed),
+        "--limit",
+        "2",
+    ]
+    with patch.object(
+        deepswe, "collect", side_effect=lambda *_: runs()[0]["rows"]["t.0"]
+    ):
+        assert main(args) == 0
+    assert [call.args[0].task.path.name for call in create.await_args_list] == expected
+    plan = read(out)["plan"]
+    assert list(plan["tasks"]) == [digest(name) + ".0" for name in expected]
+    assert plan["options"]["seed"] == seed
 
 
 def test_pier_plan_and_controller_options(pier_task, tmp_path, pier_agent, monkeypatch):
