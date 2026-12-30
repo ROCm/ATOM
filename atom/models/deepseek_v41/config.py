@@ -434,7 +434,10 @@ def validate_runtime_config(config):
             # restores PAGE bytes and rebuilds the state by replay. MoRI-IO over
             # RDMA and in-process offload read SLOT codecs this runtime does not
             # publish.
-            # P/D with CPU offload composes one Mooncake leg and one offload tier.
+            # P/D with CPU offload composes one `V41_PD_CONNECTORS` leg with
+            # `lmcache_mp` or `mooncake_store`; `validate_multi_config` enforces
+            # the general `multi` constraints (at most one offload tier, no P/D
+            # consumer with an offload tier, and no solo tier beside P/D).
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
             # like the Store; it provides the pool, so it stands alone. The UMBP
             # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
@@ -443,8 +446,9 @@ def validate_runtime_config(config):
             # STATE slot in one batch, like Mooncake; it also provides the pool.
             (
                 "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
-                "umbp_pool or moriio with moriio_backend fabric (multi: "
-                "mooncake plus one offload tier)"
+                "umbp_pool or moriio with moriio_backend fabric (multi: one "
+                "of mooncake or moriio with moriio_backend fabric plus "
+                "lmcache_mp or mooncake_store)"
             ),
             names is None
             or any(
@@ -455,9 +459,25 @@ def validate_runtime_config(config):
             )
             or (
                 is_multi
-                and names
-                not in (["lmcache_mp", "mooncake"], ["mooncake", "mooncake_store"])
+                and (
+                    len(names) > 2
+                    or V41_PD_CONNECTORS.isdisjoint(names)
+                    or {"lmcache_mp", "mooncake_store"}.isdisjoint(names)
+                )
             ),
+        ),
+        (
+            # `MoRIIOFabricConnector` allocates the paged KV pool via
+            # `mori.io.fabric_alloc` (`FabricPoolMemory`, VMM outside torch's
+            # caching allocator), while `lmcache_mp` exports registered PAGE
+            # views over CUDA IPC (`CudaIPCWrapper`: `storage._share_cuda_()`),
+            # which requires caching-allocator storage. The Mooncake Store
+            # copies PAGE bytes into its own staging buffers instead.
+            (
+                "moriio with moriio_backend fabric alongside lmcache_mp "
+                "(FabricPoolMemory cannot be exported over CUDA IPC)"
+            ),
+            "moriio_fabric" in (names or ()) and "lmcache_mp" in (names or ()),
         ),
         (
             # Mooncake and MoRIIO default a missing role to producer, but
