@@ -1,404 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798638084210,
+  "lastUpdate": 1798644758349,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "ZhangLirong",
-            "username": "ZhangLirong-amd",
-            "email": "lirzhang@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "03a8c50c75388ac3b29c722990bd14d76a8f91ca",
-          "message": "fix(pd): restore the pre-#4289 producer defer default (DSv4.1 P/D c2048 -17% y); #4289 rule behind ATOM_PD_PRODUCER_DEFER_OUTPUT (#4352)\n\n## Why\n\n#4289 changed `defers_output()` so that every P/D producer with PP=1\ndefers output, including a producer whose attention keeps recurrent\nstate (DeepSeek-V4.1 CSA2, Kimi-K3, the GDN hybrids). Before #4289 such\na producer did not defer. This change had no flag.\n\nOn DeepSeek-V4.1-Flash P/D with a Mooncake Store, the new default is a\nlarge regression. Setup: MI355X (PITT), AgentX c2048, 900 s per arm, the\nsame nodes for both arms (P 2x DEP4, D DEP8), and a fresh 1 TiB Mooncake\nStore for each arm. Arm F is the pre-merge #4289 tree with its opt-in\nflag set, which is the same rule main now applies by default:\n\n| | defer off (pre-#4289 rule) | defer on (#4289 rule) | change |\n|---|---|---|---|\n| Throughput y_SA (tok/s) | 557.5K | 464.6K | -16.7% |\n| TTFT p50 | 2.46 s | 11.0 s | +347% |\n| P Store loads per step | 2.56 | 1.27 | -50% |\n| P fresh recomputes per step | 0.68 | 1.82 | +168% |\n| New (non-cached) tokens per request | | | +11% |\n\nThe P step period and fill did not get worse. An earlier 3600 s run with\nthe same rule also lost about 9% of y. The loss comes from fewer Store\nhits on P, so more of each prompt is prefilled again.\n\n## What changed\n\n- `defers_output(config, family=None)` uses the pre-#4289 rule again by\ndefault. PP > 1 does not defer. A non-producer defers. A producer defers\nunless its `attn_family` has recurrent state. The `family` argument is\nback as well: the runner passes `attn_family`, and the scheduler reads\nit from `hf_config`.\n- A new flag, `ATOM_PD_PRODUCER_DEFER_OUTPUT` (`atom/utils/envs.py`,\ndefault `0`), brings back #4289's rule: every PP=1 producer defers. With\nthe flag set, the behavior is exactly what main has today. Nothing else\nfrom #4289 changes: the in-flight hold, the owed-output flush, the\nproducer watchdog and the side-stream state copy all stay as they are.\nThey are keyed on `is_deferred_pd_producer()`, which now takes `family`\ntoo. The `max_tokens=1` handoff cap applies to every PP=1 producer,\ndeferred or not (c06a24aee), so an undeferred recurrent-state producer\nstill finishes a handoff request on T0.\n- Paged producers (MLA/MHA/V4) and PP behave as on main.\n- Docstrings and `docs/scheduling_kv_cache_guide.md` are updated to\ndescribe the default and the flag.\n\n## Tests\n\nCPU only, `tests/` in a CPU torch venv:\n\n- `test_pd_producer_defer_output.py`:\n- A DeepSeek-V4.1-Flash-like producer config (Mooncake P/D plus a\nMooncake Store `multi` connector, PP=1, CSA2 resolved from the HF\narchitecture) does not defer by default and defers with the flag.\n- A table-driven check compares the default decision with a copy of the\npre-#4289 function. It covers producer, consumer, `kv_both`, `multi` and\nno-PD configs, every `Family`, and PP 1/2/4. The family is either passed\nin or resolved from the config.\n  - Unset, `0`, empty, `off` and `false` all keep the default.\n  - With the flag set, every family defers and PP>1 still does not.\n  - The rest of the module (#4289's machinery) runs with the flag set.\n- `test_spec_deferred_status_queue.py`: the scheduler/runner agreement\ntest is back on `KIMI_MLA` (undeferred by default, deferred with the\nflag), and there is a test for each family for the runner's\n`tokenIDProcessor` under both settings.\n- Every test file #4289 touched, plus `test_attn_family.py` and\n`test_output_transfer_runner.py`: 898 passed. The new default/flag\ntests: 168 passed. `ruff` and `black --check` are clean.\n- Every test file that mentions a producer or `defers_output` (52\nfiles): 3820 passed. The only failures are 3 in\n`test_pd_chunked_transfer.py::test_handoff_cache_hits_reach_final_chat_response`,\nand main at f8b83d080 fails the same 3. (`test_pd_early_handoff.py`\ncannot be imported in the CPU venv, on main as well.)\n\nAn end-to-end A/B of this branch with default flags (DeepSeek-V4.1-Flash\nP/D c2048, against the pre-#4289 arm) is running. The results will be\nposted here.\n\n## Follow-up (not in this PR)\n\nThe defer path itself still needs a fix before it can be the default for\nStore-backed producers. Why deferring cuts P's Store hits is still under\ninvestigation. One signal from the P worker's `[OFFLOAD-STORE-STATS]` at\nthe end of the run (rank 0): `save_held_chunks` was 84,953 with defer\noff and 246,743 with defer on (2.9x), and `puts` was 18,067 vs 13,291.\nThe cause is not confirmed yet. Once it is fixed on the defer/offload\npath, the default here can be flipped back.\n\nRefs #4289",
-          "timestamp": "2026-12-09T14:51:59Z",
-          "url": "https://github.com/ROCm/ATOM/commit/03a8c50c75388ac3b29c722990bd14d76a8f91ca"
-        },
-        "date": 1796833890382,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=16 throughput (tok/s)",
-            "value": 741.55,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=16 Total Tput (tok/s)",
-            "value": 1491,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=16 TTFT (ms)",
-            "value": 205.15,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=16 TPOT (ms)",
-            "value": 20.95,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=16 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=16 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=32 throughput (tok/s)",
-            "value": 1086.28,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=32 Total Tput (tok/s)",
-            "value": 2169.12,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=32 TTFT (ms)",
-            "value": 282.68,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=32 TPOT (ms)",
-            "value": 28.54,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=32 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=32 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=4 throughput (tok/s)",
-            "value": 284.66,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=4 Total Tput (tok/s)",
-            "value": 572.11,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=4 TTFT (ms)",
-            "value": 158.31,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=4 TPOT (ms)",
-            "value": 13.46,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=4 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=4 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=64 throughput (tok/s)",
-            "value": 1487.57,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=64 Total Tput (tok/s)",
-            "value": 2975.81,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=64 TTFT (ms)",
-            "value": 387.32,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=64 TPOT (ms)",
-            "value": 41.71,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=64 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=64 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=8 throughput (tok/s)",
-            "value": 499.01,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=8 Total Tput (tok/s)",
-            "value": 994.34,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=8 TTFT (ms)",
-            "value": 172.98,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=8 TPOT (ms)",
-            "value": 15.52,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=8 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 1024/1024 c=8 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 61440/600 c=64 throughput (tok/s)",
-            "value": 149.18,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 61440/600 c=64 Total Tput (tok/s)",
-            "value": 15425.5,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 61440/600 c=64 TTFT (ms)",
-            "value": 220868.44,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 61440/600 c=64 TPOT (ms)",
-            "value": 42.12,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 61440/600 c=64 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 61440/600 c=64 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=16 throughput (tok/s)",
-            "value": 600.08,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=16 Total Tput (tok/s)",
-            "value": 5415.58,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=16 TTFT (ms)",
-            "value": 841.63,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=16 TPOT (ms)",
-            "value": 25.06,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=16 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=16 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=32 throughput (tok/s)",
-            "value": 838.25,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=32 Total Tput (tok/s)",
-            "value": 7495.93,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=32 TTFT (ms)",
-            "value": 1189.85,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=32 TPOT (ms)",
-            "value": 36.08,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=32 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=32 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=4 throughput (tok/s)",
-            "value": 262.87,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=4 Total Tput (tok/s)",
-            "value": 2363,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=4 TTFT (ms)",
-            "value": 543.01,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=4 TPOT (ms)",
-            "value": 14.28,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=4 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=4 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=64 throughput (tok/s)",
-            "value": 1036.83,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=64 Total Tput (tok/s)",
-            "value": 9345.72,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=64 TTFT (ms)",
-            "value": 1779.76,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=64 TPOT (ms)",
-            "value": 58.9,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=64 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=64 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=8 throughput (tok/s)",
-            "value": 430.09,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=8 Total Tput (tok/s)",
-            "value": 3825.82,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=8 TTFT (ms)",
-            "value": 647.52,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=8 TPOT (ms)",
-            "value": 17.6,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48331259635 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261208@sha256:aee32c69be28cfab5901af99ff6fc78310902ffb353b0ae5c881658dae3f7ea6"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=8 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP8-tp4 8192/1024 c=8 _tp",
-            "value": 4,
-            "unit": ""
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -214124,6 +213728,209 @@ window.BENCHMARK_DATA = {
             "value": 0.8893,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52740988455 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612291659 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.138 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "yajizhan@amd.com",
+            "name": "ZhangYajie",
+            "username": "Jasen2201"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3a857ee748daec45ddea6cb5911360668c413407",
+          "message": "[P/D] pd_admission on a MoRIIO decode (#4955)\n\n### What\n`pd_admission` bounds how much of a decode's KV pool pending receives\nmay hold, and can keep room free for the running requests to grow. It\nrefused every consumer but Mooncake. A MoRIIO decode reserves its\ndestination blocks before the transfer in the same way, so it can fill\nits pool with pending receives too.\n\nA MoRIIO consumer now declares `supports_pd_admission`. Everything else\nthe controller asks for was already there: `pd_receive_block_offset`\nnames the first block a receive writes (0 unless a `write` keeps the\nprefix the decode holds), and the terminal reports go through the\nscheduler's common path. Credits do not decide when blocks are freed. An\naborted receive keeps its blocks and its credit until its worker\nreports, as before.\n\nA request that waits for a credit and is then aborted never tells its\nprefill to release the source blocks. Any receive that ends on `main`\nbefore it was allocated has the same gap (it waits for blocks or for a\nseat, or is aborted before its first admission pass). This change does\nnot close it, and no open PR does yet.\n\n### Switch\n`pd_admission.enabled` in the consumer's `--kv-transfer-config`, off by\ndefault. A MoRIIO decode that set it was refused at startup until now.\n\n### Tests\n`tests/test_pd_admission_moriio.py` runs the real scheduler, block\nmanager and MoRIIO scheduler connector: a receive past the budget waits\nfor the first forward of the one ahead; an aborted receive holds its\nblocks and credit until a success or failure report; a cached prefix is\ncharged when the receive rewrites it (`read`) and not when a push skips\nit (`write`); a producer is refused. The workers' reports are the\ntest's.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2026-12-30T22:25:25+08:00",
+          "tree_id": "bf8b6d6a6cf69df1c1c351e7ce37e5d2b433f493",
+          "url": "https://github.com/ROCm/ATOM/commit/3a857ee748daec45ddea6cb5911360668c413407"
+        },
+        "date": 1798644757514,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM::DeepSeek-R1-0528 MTP accuracy (GSM8K)",
+            "value": 0.9469,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9401 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528 MTP MTP acceptance (%)",
+            "value": 67.22,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9401 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528 MTP avg toks/fwd (tok/fwd)",
+            "value": 3.02,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 accuracy (GSM8K)",
+            "value": 0.9424,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9424 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP accuracy (GSM8K)",
+            "value": 0.9484,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9447 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP MTP acceptance (%)",
+            "value": 64.81,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9447 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
+          },
+          {
+            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP avg toks/fwd (tok/fwd)",
+            "value": 2.94,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::DeepSeek-V4.1-Flash DSpark accuracy (GSM8K)",
+            "value": 0.9249,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/gpu/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9249 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
+          },
+          {
+            "name": "ATOM::DeepSeek-V4.1-Flash DSpark MTP acceptance (%)",
+            "value": 49.53,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/gpu/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9249 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
+          },
+          {
+            "name": "ATOM::DeepSeek-V4.1-Flash DSpark avg toks/fwd (tok/fwd)",
+            "value": 3.48,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::GLM-5.3-Flash-kpool-16shot accuracy (GSM8K)",
+            "value": 0.9689,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.94 | Baseline: 0.9682 | BaselineModel: zai-org/GLM-5.3-Flash | BaselineNote: Guards the POOLED (kpool) indexer path. 16-shot prompts run 1939-3591 tokens (mean 2728), so all but one of the 1319 questions exceed index_topk=2048 and pooled scoring plus pooled top-k decide what the model attends to. The GLM-5.3-Flash entry above does NOT cover this: at or below index_topk the indexer selects every token, attention_mla runs dense, and the pooled selection is computed but never used -- a short-context score only shows the pooled writes did no harm. KV is fp8: aiter's bf16 MLA decode misreads KV past 4 GiB inside a layer (ROCm/ATOM#3120), which a long-running server reaches and a GSM8K run does not. fp8 measured 2026-11-10 with this exact command: flexible-extract 0.9682 and 0.9697 over two runs. bf16, measured 2026-08-28: flexible-extract=0.9659, strict-match=0.9666, matching the 0.9682/0.9689 of the dense 3-shot entry within run-to-run spread (two runs of identical code disagree on ~28 of 1319 questions in each direction). Needs --max-model-len 8192, not 4096: lm_eval samples its shots at random, the longest prompt is 3591 tokens, and 3591 + max_gen_toks 512 overflows a 4096 cap -- 4 requests then 400 and lm_eval aborts the whole eval after its retries. The short-context GLM-5.3-Flash entry (max-model-len 2048, 3-shot) was removed in favour of this one: below index_topk the indexer selects every token and attention_mla runs dense, so that entry exercised a strict subset of this path while costing a second 8-GPU nightly. Threshold stays at 0.94. This entry is test_level pr, so every unrelated PR runs it on 8 GPUs; repeat bf16 runs of IDENTICAL code have landed at 0.9613/0.9629/0.9644/0.9659, so a 0.96 threshold is cleared by 0.0013 in the worst case and would fail roughly one PR in four on unchanged code -- a gate that flaky trains people to re-run until green and stops carrying information. Baseline is 0.9682, the lower of the two fp8 runs. | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9697 | fewshot: 16 | Model: /models/zai-org/GLM-5.3-Flash"
+          },
+          {
+            "name": "ATOM::Kimi-K3 DSpark PP2 accuracy (GSM8K)",
+            "value": 0.9606,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9606 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
+          },
+          {
+            "name": "ATOM::Kimi-K3 DSpark PP2 MTP acceptance (%)",
+            "value": 51.5,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9606 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
+          },
+          {
+            "name": "ATOM::Kimi-K3 DSpark PP2 avg toks/fwd (tok/fwd)",
+            "value": 4.61,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro accuracy (GSM8K)",
+            "value": 0.9742,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro | BaselineNote: Kimi-K3.1-Pro, TP8 DCP8, BF16 MLA KV, FP8 index cache, mono decode on, at the server's default compilation level and graph mode. Measured GSM8K 5-shot flexible-extract 0.9765 / 0.9757 on MI355X with the recipes/Kimi-K3.1.md launch (which also pins level 0, FULL graphs, 2048 batched tokens, 0.85 memory and AITER_CUSTOM_AR_MAX_SIZE); CI runs 3-shot at the defaults, so baseline 0.97 and threshold 0.96 until the first CI run reports its own value. | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9735 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro DSpark accuracy (GSM8K)",
+            "value": 0.9704,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9704 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro DSpark MTP acceptance (%)",
+            "value": 45.58,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9704 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
+          },
+          {
+            "name": "ATOM::Kimi-K3.1-Pro DSpark avg toks/fwd (tok/fwd)",
+            "value": 4.19,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::Llama-3.3-70B-Instruct-MXFP4-Preview accuracy (GSM8K)",
+            "value": 0.9014,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.88 | Baseline: 0.9 | BaselineModel: meta-llama/Llama-3.3-70B-Instruct | BaselineNote: HF page inaccessible; needs CI measurement of baseline | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.6141 | fewshot: 3 | Model: /models/amd/Llama-3.3-70B-Instruct-MXFP4-Preview"
+          },
+          {
+            "name": "ATOM::MiniMax-M3-MXFP4 accuracy (GSM8K)",
+            "value": 0.9393,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.93 | Baseline: 0.9363 | BaselineModel: amd/MiniMax-M3-MXFP4 | BaselineNote: FP4 M3 tp8. GSM8K 5-shot chat (apply_chat_template + fewshot_as_multiturn, num_concurrent=32, max_gen_toks=16384) | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9401 | fewshot: 5 | Model: /models/amd/MiniMax-M3-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3-235B-A22B-Instruct-2507-FP8 accuracy (GSM8K)",
+            "value": 0.9083,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.87 | Baseline: 0.909 | BaselineModel: Qwen/Qwen3-235B-A22B-Instruct-2507 | BaselineNote: HF: amd/Qwen3-235B-A22B-Instruct-2507-MXFP4 card shows baseline=0.909 | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8832 | fewshot: 3 | Model: /models/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+          },
+          {
+            "name": "ATOM::Qwen3-Next-80B-A3B-Thinking accuracy (GSM8K)",
+            "value": 0.6816,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.65 | Baseline: 0.69 | BaselineModel: Qwen/Qwen3-Next-80B-A3B-Thinking | BaselineNote: No public GSM8K baseline; HF card has no GSM8K | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.793 | fewshot: 3 | Model: /models/Qwen/Qwen3-Next-80B-A3B-Thinking"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP accuracy (GSM8K)",
+            "value": 0.8688,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8522 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP MTP acceptance (%)",
+            "value": 85.18,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8522 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP avg toks/fwd (tok/fwd)",
+            "value": 3.56,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 accuracy (GSM8K)",
+            "value": 0.8605,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8453 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP accuracy (GSM8K)",
+            "value": 0.8605,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8469 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP MTP acceptance (%)",
+            "value": 85.11,
+            "unit": "%",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.8469 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
+          },
+          {
+            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP avg toks/fwd (tok/fwd)",
+            "value": 3.55,
+            "unit": "tok/fwd"
+          },
+          {
+            "name": "ATOM::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1691 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOM::gpt-oss-120b (2 GPUs) accuracy (GSM8K)",
+            "value": 0.8931,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52769600932 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1531 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
