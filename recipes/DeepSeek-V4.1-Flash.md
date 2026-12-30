@@ -217,7 +217,8 @@ HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 ATOM_DISABLE_MMAP=true \
 AITER_REUSE_IDENTICAL_COMM_GROUPS=1 HF_HUB_OFFLINE=1 \
 MORI_GPU_ARCHS=gfx1250 FLYDSL_GPU_ARCH=gfx1250 \
 ATOM_MORI_V2=1 MEGA_DISPATCH_WIRE=fp4 ATOM_MEGA_COMBINE_WIRE=fp4 \
-ATOM_MOE_GU_ITLV=1 ATOM_DP_LM_HEAD_MODE=allgather MORI_SHMEM_HEAP_SIZE=16G \
+ATOM_MOE_GU_ITLV=1 ATOM_DP_LM_HEAD_MODE=default ATOM_ENGRAM_OVERLAP=0 \
+MORI_SHMEM_HEAP_SIZE=16G \
 python3 -m atom.entrypoints.openai_server \
   --model /models/deepseek-ai/DeepSeek-V4.1-Flash --trust-remote-code \
   --server-port 8000 -tp 4 --enable-expert-parallel --enable-dp-attention \
@@ -227,6 +228,49 @@ python3 -m atom.entrypoints.openai_server \
   --block-size 16 --level 0 --max-num-seqs 512 \
   --cudagraph-capture-sizes '[1,2,4,8,16,32,48,64,96,128,192,256,320,384,448,512]'
 ```
+
+High-concurrency DEP4 with DSpark, FP4 KV/index cache, and EPLB (run
+`source <aiter>/scripts/mega_moe_gfx1250/enable.sh` before starting the server
+when using the EP4 E128 MegaMoE profile):
+
+```bash
+source <aiter>/scripts/mega_moe_gfx1250/enable.sh
+
+HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 ATOM_DISABLE_MMAP=true \
+AITER_REUSE_IDENTICAL_COMM_GROUPS=1 HF_HUB_OFFLINE=1 \
+MORI_GPU_ARCHS=gfx1250 FLYDSL_GPU_ARCH=gfx1250 \
+ATOM_MORI_V2=1 MEGA_DISPATCH_WIRE=fp4 ATOM_MORI_COMBINE_QUANT=none \
+AITER_MEGA_QUANT_FUSE=128 MORI_SHMEM_HEAP_SIZE=16G \
+ATOM_DP_LM_HEAD_MODE=default ATOM_DP_SESSION_AFFINITY=1 \
+ATOM_ENGRAM_UVA=1 ATOM_ENGRAM_OVERLAP=0 \
+ATOM_PREFILL_DECODE_INTERVAL=8 ATOM_PREFILL_INITIAL_RAMP=1 \
+ATOM_EPLB_DECODER_LAYERS=1 ATOM_EPLB_DECODE_STATS=1 ATOM_EPLB_MAX_REBALANCES=3 \
+ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD=0 ATOM_SPEC_LOSSLESS_SAMPLING=1 \
+ATOM_DECODER_GRAPH_SIZES=1,2,3,4,8,16 \
+ATOM_TOKEN_GRAPH_SIZES=256,512,1024,2048,3072,4096,5120,6144 \
+python3 -m atom.entrypoints.openai_server \
+  --model /models/deepseek-ai/DeepSeek-V4.1-Flash --trust-remote-code \
+  --server-port 8000 -tp 4 --enable-expert-parallel --enable-dp-attention \
+  --all2all-backend high-throughput \
+  --kv_cache_dtype fp4 --index-cache-dtype fp4 \
+  --gpu-memory-utilization 0.9 \
+  --max-num-batched-tokens 16384 --attn-prefill-chunk-size 16384 \
+  --block-size 16 --level 0 --max-num-seqs 1024 \
+  --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64,80,96,112,128,160,192,200,208,216,224,232,240,248,256,384,512,640,768,896,1024]' \
+  --method dspark --num-speculative-tokens 5 \
+  --disable-uvicorn-access-log --api-server-count 8 \
+  --enable-eplb --eplb-config '{"num_redundant_experts":128,"placement_policy":"biased"}'
+```
+
+- `ATOM_DP_LM_HEAD_MODE=default` keeps the LM head local per DP rank instead of
+  running cross-rank all-gather on each decode step.
+- `ATOM_ENGRAM_OVERLAP=0` keeps Engram UVA lookups on the main stream so a
+  concurrent side-stream lookup does not contend for CUs with clustered prefill
+  GEMMs.
+- `ATOM_PREFILL_DECODE_INTERVAL=8` with `ATOM_PREFILL_INITIAL_RAMP=1` balances
+  prefill admission and decode protection at high concurrency.
+- `ATOM_EPLB_MAX_REBALANCES=3` bounds full-layer EPLB rebalances during long
+  runs.
 
 `--max-num-seqs` counts per DP rank. If the image's mori loads only
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
