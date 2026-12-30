@@ -126,8 +126,10 @@ def indexer_context_scores(
 ):
     """Return [heads,tokens,ceil(blocks/world)] with round-robin logical blocks.
 
-    Index cache remains replicated. Caller supplies valid live lengths no greater
-    than max_seq_len and in-bounds physical pages; no host reads of live metadata.
+    ``block_table`` names rows of the ``index_cache`` passed in: the whole
+    cache's pages, or on a split decode this rank's own (``block_table // TP``).
+    Caller supplies valid live lengths no greater than max_seq_len and in-bounds
+    rows; no host reads of live metadata.
     Only each row's live shard prefix is initialized; selection masks the tail
     from ``seq_lens`` rather than reading replay leftovers.
     """

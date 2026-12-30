@@ -671,6 +671,100 @@ def test_attention_takes_the_built_split_slots():
     assert index_slots(split, warmup).tolist() == [1 * 128 + 3, 2 * 128, -1, -1]
 
 
+@pytest.mark.parametrize("scorer", ["fp4", "bf16"])
+@pytest.mark.parametrize("splits", [1, P])
+def test_decode_scores_its_rows_and_selects_kv_blocks(monkeypatch, splits, scorer):
+    # through `_sparse_decode`: the scorer reads the index cache by the split
+    # table (`block_table // P`), and the selection emits the KV block table's
+    with atom_without_aiter() as load:  # its lazy imports too
+        _check_split_scoring(load, monkeypatch, splits, scorer)
+
+
+def _check_split_scoring(load, monkeypatch, splits, scorer):
+    attention_mha = load("atom.model_ops.attention_mha")
+    exchange = load("atom.model_ops.minimax_m3.indexer_candidate_exchange")
+    context = load("atom.model_ops.minimax_m3.indexer_context_parallel")
+    cp = load("atom.distributed.indexer_cp")
+    seen = {}
+
+    class Selected(Exception):
+        """The attention kernel past the selection is not this test's."""
+
+    def score(index_q, cache, rows, *args):
+        seen["scored"] = rows
+        return torch.zeros(P, 1, 2)
+
+    def select(scores, seq_lens, table, *args, **kwargs):
+        seen["selected"] = table
+        raise Selected
+
+    name = "indexer_context_scores" + ("_fp4" if scorer == "fp4" else "")
+    monkeypatch.setattr(context, name, score)
+    monkeypatch.setattr(exchange, "select_exchanged_candidates", select)
+    monkeypatch.setattr(
+        cp, "candidate_mailbox", lambda: SimpleNamespace(fits=lambda *a: True)
+    )
+    layer = object.__new__(attention_mha.SparseMHAPagedAttentionImpl)
+    torch.nn.Module.__init__(layer)
+    for field, value in {
+        "index_cache_splits": splits,
+        "indexer_cp_group": object(),
+        "indexer_cp_rank": 1,
+        "indexer_cp_world": P,
+        "kv_cache_dtype": "nvfp4",
+        "index_cache_dtype": scorer,
+        "index_cache": None,
+        "skip_index_topk": False,
+        "index_topk_cache_state": {},
+        "topk": 2,
+        "init_blocks": 1,
+        "local_blocks": 0,
+        "num_kv_heads": 1,
+        "num_heads": 1,
+        "scale": 1.0,
+        "layer_num": 0,
+        "sparse_layer_ordinal": 0,
+        "_select_page_kwargs": {},
+        "_index_q_cache_key_info": None,
+        "_index_scorer": lambda md: object() if scorer == "fp4" else None,
+        "_fused_index_select": lambda rows, md: False,
+    }.items():
+        setattr(layer, field, value)
+    table = torch.tensor([[5, 9]], dtype=torch.int32)
+    decode = SimpleNamespace(
+        seq_lens=torch.tensor([200], dtype=torch.int32),
+        block_table=table,
+        index_block_table=table // P if splits > 1 else None,
+        max_query_len=1,
+    )
+    md = SimpleNamespace(decode=decode, max_seq_len=200)
+    ctx = SimpleNamespace(attn_metadata=SimpleNamespace(sparse_attention_metadata=md))
+
+    def decode_step():
+        layer._index_q = torch.zeros(1, P, 8)
+        q = torch.zeros(1, 1, 8)
+        layer._sparse_decode(q, None, q, None, None, None, None, ctx)
+
+    with pytest.raises(Selected):
+        decode_step()
+    assert seen["scored"].tolist() == ([[1, 2]] if splits > 1 else [[5, 9]])
+    assert seen["selected"] is table
+    if splits > 1:  # nor the whole cache's rows when the split table is missing
+        decode.index_block_table = None
+        with pytest.raises(RuntimeError, match="without its decode block table"):
+            decode_step()
+
+
+def test_prefill_is_refused_on_a_split_cache():
+    with atom_without_aiter() as load:
+        attention_mha = load("atom.model_ops.attention_mha")
+        layer = SimpleNamespace(index_cache_splits=P)
+        with pytest.raises(RuntimeError, match="ATOM_M3_INDEX_CACHE_SPLIT"):
+            attention_mha.SparseMHAPagedAttentionImpl._sparse_prefill(
+                layer, *[None] * 8
+            )
+
+
 def test_decode_metadata_builds_the_split_once(monkeypatch):
     # the builder's persistent buffers get the step's split slots and
     # `block_table // P`; every layer then reads them (`index_slot_mapping`)

@@ -323,6 +323,24 @@ def test_a_wider_decode_tp_takes_its_heads_of_every_page():
     assert target.slot_region_tp_segments == tensors.slot_region_tp_segments
 
 
+def test_no_image_goes_to_a_region_that_holds_part_of_the_units():
+    # a split index region holds this rank's pages at `p // splits`
+    from atom.kv_transfer.disaggregation.types import KVTransferRegion
+
+    builder = _builder()
+    kv, index = (
+        KVTransferRegion(
+            base_addr=base, total_bytes=1024, unit_bytes=128, unit_split=split
+        )
+        for base, split in ((1000, None), (90000, (4, 1)))
+    )
+    pages = [SimpleNamespace(region=region) for region in (kv, index)]
+    builder.model_runner.attn_metadata_builder = SimpleNamespace(
+        get_kv_transfer_tensors=lambda: SimpleNamespace(pages=pages)
+    )
+    assert builder._target_regions() == [kv]
+
+
 def test_an_image_is_read_from_the_targets_units_in_copy_order():
     from atom.kv_transfer.disaggregation.types import KVTransferRegion
 

@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -730,6 +731,42 @@ def test_consumer_posts_each_receive_before_taking_the_next_staging_row(
         conn.close()
         if conn._write_thread is not None:
             conn._write_thread.join(5)
+
+
+@pytest.mark.parametrize("slots", [False, True])
+def test_a_consumers_request_says_which_regions_it_holds_part_of(monkeypatch, slots):
+    """Registering a region with `unit_split` is all it takes: every write
+    request of that rank, with state slots or without, names the split, so the
+    producer writes the index at `b // splits` rather than at `b`."""
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+    from atom.kv_transfer.disaggregation.types import (
+        KVTransferRegion,
+        KVTransferTensors,
+        PageRegion,
+    )
+
+    conn = _one_row_staging_consumer(monkeypatch, lambda conn, addr: None)
+    sent = []
+    conn._enqueue_write_requests = lambda requests, fence=None: (
+        sent.extend(mc.msgpack.loads(parts[1]) for _, parts in requests),
+        slots and conn._staging_slots.release(0),
+    )
+    region = KVTransferRegion(base_addr=4096, total_bytes=1024, unit_bytes=128)
+    split = replace(region, base_addr=1 << 20, unit_split=(4, 3))
+    conn.transfer_engine.batch_register_memory.return_value = 0
+    try:
+        conn.register_kv_caches(
+            {}, KVTransferTensors(pages=[PageRegion(region), PageRegion(split)]), 8
+        )
+        conn._has_slot_regions = slots
+        outcome = _receive_two(conn)
+        assert outcome["returned"] and "error" not in outcome
+        assert len(sent) == 2
+        for request in sent:
+            assert ("has_slot_regions" in request) is slots
+            assert request["consumer_region_splits"] == [None, [4, 3]]
+    finally:
+        conn.close()
 
 
 def _fence_events(monkeypatch, conn, log, stream):
