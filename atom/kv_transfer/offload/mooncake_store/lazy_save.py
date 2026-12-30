@@ -398,16 +398,17 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
     def _answer_from_tier_hit(self, seq, sid: str, hit: int):
         """`hit` counts from chunk 0, the usable one from where HBM's ends."""
         usable = self._hit_past_hbm(seq, sid)
-        if usable == 0:
-            # A load an earlier, longer answer armed is no longer there.
-            self._load_specs.pop(sid, None)
         answer = super()._answer_from_tier_hit(
             seq, sid, hit if usable is None else usable
         )
-        if answer[1] and sid not in self._lookup_results:
+        if not answer[1]:
+            # `seq` may be admitted to compute now: a load an earlier look armed
+            # would write the same blocks.
+            self._load_specs.pop(sid, None)
+        elif sid not in self._lookup_results:
             # Nothing was armed while HBM held the prefix, so a metadata build
             # dropped the answer. An armed load keeps one: past the memo, a look
-            # without it would admit `seq` to compute the blocks the load writes.
+            # would find none and not get here.
             self._lookup_results[sid] = (seq, hit)
             self._lookup_in_step.append(sid)
         return answer

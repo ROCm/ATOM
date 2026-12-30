@@ -239,6 +239,7 @@ class _StoreLookup(StoreLookupBase):
                 all(merged[r * chunks + i] == 1 for r in range(self._world))
                 for i in range(chunks)
             )
+            self.presence.move_to_end(lookup_id)
             while len(self.presence) > _FOUND_IMAGES_CAP:
                 self.presence.popitem(last=False)
         decided = self._hit_chunks(merged, chunks, lookup_id)

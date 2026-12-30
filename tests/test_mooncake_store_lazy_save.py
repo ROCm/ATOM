@@ -201,9 +201,9 @@ def test_what_is_remembered_of_the_store_is_bounded(lazy, monkeypatch):
     _report(scheduler, request)
     kept = [request.chunk_hashes[i : i + 16] for i in (16, 32)]
     assert list(scheduler._stored_at) == kept  # the last two of three
-    for lookup_id in "abc":
+    for lookup_id in "abac":  # "a" was asked about again after "b"
         scheduler._lookup_client.backend.lookup(first, lookup_id=lookup_id)
-    assert list(scheduler._presence) == ["b", "c"]
+    assert list(scheduler._presence) == ["a", "c"]
 
 
 def test_two_copies_of_a_chunk_are_stored_once(lazy):
@@ -372,6 +372,10 @@ def test_a_hit_starts_where_hbms_ends(lazy):
     assert sid in scheduler._load_specs
     assert answer([1, 1, 0, 1]) == 0  # nothing past what HBM holds
     assert sid not in scheduler._load_specs  # nor the load it armed
+    assert answer([0, 0, 1, 1]) == 4 * CHUNK
+    del scheduler._presence[sid]  # the row went to the cap
+    assert scheduler._answer_from_tier_hit(later, sid, 0) == (0, False)
+    assert sid not in scheduler._load_specs
 
 
 def _waiting(lazy):
