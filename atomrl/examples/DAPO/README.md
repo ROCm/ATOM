@@ -175,3 +175,29 @@ controller.ray.actor.num_workers=7 policy.train_global_batch_size=448` to each a
 | `dapo_qwen3moe_a3b_ray_megatron_smoke.yaml` | Qwen3-30B-A3B on Megatron with MORI dispatch |
 | `dapo_qwen3moe_a3b_ray_atom_bf16_{4k_smoke,longrun}.yaml` | 9, two-node fully async (ATOM) |
 | `dapo_qwen3moe_a3b_ray_vllm_verlref_fully_async_longrun.yaml` | fully async (one and two nodes, vLLM) |
+
+## Optional GRESO prompt prefilter
+
+Set `algorithm.dapo.prefilter.enabled=true` with DAPO, a dataset, at least
+two generations per prompt and `algorithm.dapo.filter_groups.enable=true`
+with `metric=acc`. This changes the sampling distribution. It is off by default.
+Use RLTrainer's synchronous collector or its Ray one-step or fully async
+pipeline. On Ray use `transport=ray_http`. FIFO and the separate
+`async_training.enabled=true` trainer do not support GRESO.
+
+A streak of n all-correct or all-wrong groups gives the prompt a keep
+probability of p raised to n. Mixed groups clear the streak. Under
+`algorithm.dapo.prefilter`, `p_e_init` (0.5), `p_e_min` (0.05) and
+`p_e_step` (0.01) control exploration. `target_zero_var_ratio` (0.25)
+sets the target fraction of uniform groups. `separate_easy_hard` (true)
+splits the budget equally between the two classes. After scanning 16 times
+the requested group count, remaining slots are filled unconditionally.
+
+Under `prefilter/`, `scanned_prompts`, `skipped_prompts` and `fallback_count`
+count candidates, skips and forced selections. `zero_var_ratio` measures the
+observed uniform-group fraction. `skip_ratio_easy` and `skip_ratio_hard`
+give per-class skip rates. `p_e_easy` and `p_e_hard` are the next exploration
+probabilities. Fully async metrics follow the observation window and may
+include groups still waiting for training. Resume does not replay in-flight
+requests. Preserve dataset row order when moving files, since history uses
+row indices and a changed path or fingerprint only triggers a warning.
