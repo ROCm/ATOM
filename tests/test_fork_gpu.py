@@ -558,6 +558,96 @@ docker() {
                     result.returncode, int(bool(gpu or compile_only)), result.stderr
                 )
 
+    def test_fork_staging_and_install(self):
+        steps = self.job["steps"]
+
+        def find(name):
+            return next(i for i, s in enumerate(steps) if s.get("name") == name)
+
+        stage = find("Stage trusted sources without mounting the host")
+        deps = find("Install ATOM and the test dependencies")
+        disconnect = find("Remove trusted install and disconnect the fork container")
+        verify = find("Recheck approval after queueing and dependency setup")
+        install = find("Install the approved candidate offline")
+        suites = find("Run GPU and compile-only unit tests")
+        order = [stage, deps, disconnect, verify, install, suites]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(steps[stage]["if"], "env.FORK_MERGE != ''")
+        stub = r"""
+cat() { if [[ "$1" == /proc/sys/kernel/random/uuid ]]; then echo marker; else command cat "$@"; fi; }
+docker() {
+  case "$*" in
+    "cp - test:/workspace") tar -xf - -C workspace ;;
+    "cp .github/scripts test:/trusted-scripts") cp -r .github/scripts trusted-scripts ;;
+    "exec test bash -ec "*"pip install --no-index --no-deps --no-build-isolation"*)
+      grep -qx candidate workspace/source
+      test ! -e workspace/untracked
+      echo installed > ready ;;
+    "exec "*" test bash -lc cd /workspace && bash /trusted-scripts/"*)
+      test -f ready
+      local command="${!#}"
+      grep -qx trusted ".${command##* }" ;;
+    *) echo "Unexpected Docker command: $*" >&2; exit 98 ;;
+  esac
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            env = {
+                "PATH": os.environ["PATH"],
+                "HOME": d,
+                "CONTAINER_NAME": "test",
+                "GITHUB_RUN_ID": "1",
+                "GITHUB_RUN_ATTEMPT": "2",
+            }
+
+            def run(index):
+                subprocess.run(
+                    ["bash", "-eo", "pipefail", "-c", stub + steps[index]["run"]],
+                    cwd=d,
+                    env=env,
+                    check=True,
+                )
+
+            (root / "workspace").mkdir()
+            candidate = root / "candidate-1-2"
+            for tree, value in ((root, "trusted"), (candidate, "candidate")):
+                scripts = tree / ".github/scripts"
+                scripts.mkdir(parents=True)
+                for name in ("run_gpu_unit_tests.sh", "run_compile_only_unit_tests.sh"):
+                    (scripts / name).write_text(value)
+                (tree / "source").write_text(value)
+                subprocess.run(["git", "init", "-q"], cwd=tree, env=env, check=True)
+                subprocess.run(
+                    ["git", "add", "source", ".github"], cwd=tree, env=env, check=True
+                )
+                (tree / "untracked").touch()
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                ],
+                cwd=candidate,
+                env=env,
+                check=True,
+            )
+            env["FORK_MERGE"] = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=candidate, env=env, text=True
+            ).strip()
+            run(stage)
+            self.assertEqual((root / "workspace/source").read_text(), "trusted")
+            self.assertFalse((root / "workspace/untracked").exists())
+            self.assertFalse((root / "workspace/.git").exists())
+            run(install)
+            self.assertTrue((root / "ready").exists())
+            run(suites)
+
     def test_serialized_status_writers(self):
         workflow = yaml.safe_load(
             Path(".github/workflows/atom-gpu-unit-test.yaml").read_text()
