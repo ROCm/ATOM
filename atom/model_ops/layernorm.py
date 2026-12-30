@@ -15,8 +15,6 @@ from aiter import (
 )
 from aiter.dist.communication_op import (
     tensor_model_parallel_sp_allreduce_add_residual,
-    tensor_model_parallel_sp_fused_allreduce_rmsnorm,
-    tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant,
 )
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
 from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -35,6 +33,8 @@ from atom.config import QuantizationConfig
 from atom.model_ops.communication_op import (
     tensor_model_parallel_fused_allreduce_rmsnorm,
     tensor_model_parallel_fused_allreduce_rmsnorm_quant,
+    tensor_model_parallel_sp_fused_allreduce_rmsnorm,
+    tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant,
 )
 from atom.model_ops.utils import atom_parameter
 from atom.quant_spec import LayerQuantConfig, should_skip_online_quant
