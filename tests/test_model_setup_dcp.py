@@ -35,15 +35,17 @@ def _source_function(relative, name, namespace):
     return namespace[name]
 
 
-def _initialize(pp, dcp, pp_rank=0, managed_environ=None):
+def _initialize(pp, dcp, pp_rank=0, managed_environ=None, order=None):
     """``managed_environ``: the process environment of a managed-store launch
-    (None: not one); what AITER's setter is asked to write is recorded."""
+    (None: not one); what AITER's setter is asked to write is recorded.
+    ``order``: takes the names of the steps that use the device."""
     calls = []
+    order = [] if order is None else order
     logger = SimpleNamespace(info=lambda *a, **k: None, debug=lambda *a, **k: None)
     pp_namespace = {
         "logger": logger,
         "set_custom_all_reduce": lambda enabled: None,
-        "init_distributed_environment": lambda **kwargs: None,
+        "init_distributed_environment": lambda **kwargs: order.append("groups"),
         "ensure_model_parallel_initialized": lambda *args, **kwargs: calls.append(
             (
                 "pp" if args[1] > 1 else "non_pp",
@@ -64,11 +66,13 @@ def _initialize(pp, dcp, pp_rank=0, managed_environ=None):
         "torch": SimpleNamespace(
             device=lambda name: name,
             cuda=SimpleNamespace(
-                device_count=lambda: 8, set_device=lambda device: None
+                device_count=lambda: 8,
+                set_device=lambda device: order.append("set_device"),
             ),
+            zeros=lambda *size, device: order.append("default stream"),
             distributed=SimpleNamespace(
                 is_initialized=lambda: False,
-                init_process_group=lambda **kwargs: None,
+                init_process_group=lambda **kwargs: order.append("groups"),
             ),
         ),
         "update_environment_variables": lambda values: calls.append(
@@ -129,3 +133,12 @@ def test_a_managed_store_sets_the_device_list_through_aiter_when_unset():
     assert unset[0] == ("aiter_env", {"HIP_VISIBLE_DEVICES": "0,1,2,3"})
     already = _initialize(1, 1, managed_environ={"HIP_VISIBLE_DEVICES": "4,5,6,7"})
     assert all(call[0] != "aiter_env" for call in already)
+
+
+@pytest.mark.parametrize("managed_environ", [None, {}])
+def test_the_default_stream_launches_before_the_groups_are_made(managed_environ):
+    """HIP keeps other streams off the default stream's hardware queue only where
+    it made that queue for it (`init_model_env`)."""
+    order = []
+    _initialize(1, 1, managed_environ=managed_environ, order=order)
+    assert order[:3] == ["set_device", "default stream", "groups"]

@@ -79,6 +79,11 @@ def init_model_env(
     )
 
     torch.cuda.set_device(device)
+    # The default stream launches first. HIP has four hardware queues for all
+    # streams and with DEBUG_HIP_DYNAMIC_QUEUES=2 keeps the others off the default
+    # stream's -- if it made that queue for it. The streams of the groups' setup
+    # take all four, so behind it the default stream would share one of theirs.
+    torch.zeros(1, device=device)
     distributed_init_method = get_distributed_init_method(
         config.parallel_config.data_parallel_master_ip,
         config.parallel_config.data_parallel_base_port,
