@@ -288,6 +288,9 @@ class OffloadLoadWait:
 
     # -- hooks ---------------------------------------------------------------
 
+    def on_scheduled(self, batch) -> None:
+        pass
+
     def on_forward_done(self, seconds: float) -> None:
         self.state.tick_s = seconds
 
