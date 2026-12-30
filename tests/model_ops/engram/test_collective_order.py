@@ -144,14 +144,52 @@ GATHERED = [
 ORDER = [("compute", "reduce"), ("compute", "all_gather")] + [("compute", "reduce")] * 2
 
 
-@pytest.mark.parametrize("tbo", [False, True])
-def test_a_prefill_forks_the_lookup_and_gathers_at_the_first_layer(run, tbo):
-    run.rows.stage(tbo=tbo)
+def test_a_prefill_forks_the_lookup_and_gathers_at_the_first_layer(run):
+    run.rows.stage()
     layers(run, run.rows.get)
     run.rows.join()
     assert run.log == FORK + GATHERED + [("compute", "join", "side")]
     assert collectives(run.log) == ORDER
     assert not run.staging._gather_pending
+
+
+def tbo_ubatches(run):
+    """Two TBO micro-batches sharing the step's rows: each reads the first
+    Engram layer, then issues its TP all-reduce on the comm stream
+    (ATOM_TBO_TP_AR_MODE=overlap), micro-batch 1's read while 0's reduce
+    may still run; the two threads interleave differently on every rank."""
+    comm = Stream("comm", run.log)
+    for _ in range(2):
+        run.rows.get(LAYERS[0])
+        previous, run.log.current = run.log.current, comm
+        reduce(run)
+        run.log.current = previous
+
+
+def test_tbo_issues_nothing_on_the_private_gather(run):
+    # The micro-batches would issue the all-gather on the compute stream while
+    # the partner's reduce is on the comm stream: no cross-rank order.
+    # Unreachable (V4.1 TBO needs DP attention, whose TP group is one rank and
+    # builds no collective), so the TBO stage refuses it before any work.
+    with pytest.raises(RuntimeError, match="does not support TBO"):
+        run.rows.stage(tbo=True)
+    assert run.log == []
+    assert not run.staging._gather_pending
+
+
+def test_tbo_without_the_private_gather_keeps_every_collective_off_the_step(run):
+    # what V4.1 TBO runs: DP attention, a one-rank TP group, no collective
+    run.staging.collective = None
+    run.staging.host._tp_group = None
+    run.staging.host.buffers = {
+        layer: SimpleNamespace(gpu=torch.zeros(4, run.staging.local_width))
+        for layer in LAYERS
+    }
+    run.rows.stage(tbo=True)
+    tbo_ubatches(run)
+    run.rows.join()
+    assert [e for e in run.log if e[-1] == "all_gather"] == []
+    assert collectives(run.log) == [("comm", "reduce")] * 2
 
 
 @pytest.mark.parametrize("mode", ["record", "replay"])

@@ -408,6 +408,17 @@ class EngramStagedRows(dict):
         self._fallback_ready = set()
 
     def stage(self, *, tbo=False):
+        if tbo and self.staging.collective is not None:
+            # The private all-gather is the first `consume`'s, inside a
+            # micro-batch; a TBO micro-batch's TP all-reduce runs on the comm
+            # stream (ATOM_TBO_TP_AR_MODE=overlap), so the two would have no
+            # order across ranks. Unreachable: V4.1 TBO needs DP attention
+            # (`validate_tbo_parallelism`), which makes every TP rank a DP rank
+            # of its own (`layout_engines`: tp 1), and a one-rank TP group
+            # builds no collective (`_init_collective`).
+            raise RuntimeError(
+                "Engram's private TP all-gather does not support TBO micro-batches"
+            )
         self._fallback_ready.clear()
         self.staging.start(self.width)
         # Only TBO must serialize shared-communicator gathers before workers
