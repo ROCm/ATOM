@@ -379,8 +379,9 @@ class ShortestFirstAdmission(ArrivalOrder):
         as the reserve counts it, or the whole prompt when the probe refuses
         --, then requests parked for a remote/tier load, behind as Phase 2
         left them. Requests waiting for a load lane, which admission passes, go
-        ahead of all and keep their order. Only the first `depth` other entries
-        are ordered. Admission rules are unchanged.
+        ahead of all and keep their order; once a lane is free they are ordered
+        like the rest. Only the first `depth` entries are ordered, those set
+        aside for a lane not counted. Admission rules are unchanged.
         """
         age = self.age_s
         if age <= 0 or len(sched.waiting) < 2:
@@ -393,9 +394,10 @@ class ShortestFirstAdmission(ArrivalOrder):
                 head.append(seq)
                 passed.append(seq)
                 continue
-            if num_left == 0:
-                break
-            num_left -= 1
+            if not sched._set_aside_for_load_lane(seq):
+                if num_left == 0:
+                    break
+                num_left -= 1
             head.append(seq)
             if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
                 loading.append(seq)

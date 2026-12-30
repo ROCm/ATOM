@@ -1992,6 +1992,22 @@ class TestPagedCopyCheckpoint:
             decision.kv_tokens,
         )
 
+    def test_the_preview_without_prefix_caching_has_no_joint(self):
+        """`record_allocation` commits none then."""
+        chunk = 16
+        bm = self._joint_bm(chunk=chunk)
+        self._unaligned_hit_below_a_tier_rung(bm, chunk)
+        second = stateful_seq(PROMPT)
+        second.offload_joint.kv_prefix_tokens = len(PROMPT)
+        probe = AdmissionProbe()
+        assert bm.can_allocate(second, record=False, probe=probe) == 5
+        assert bm.preview_allocation(second, probe)[1].boundary_tokens > 0
+
+        bm.enable_prefix_caching = False
+        assert bm.preview_allocation(second, probe)[1].boundary_tokens == 0
+        assert bm.record_allocation(second, probe)
+        assert second.offload_joint.boundary_tokens == 0
+
     def _occupy_vacant_until(self, bm, free_target: int) -> None:
         """Pin vacant blocks until `num_free` is `free_target`.
 

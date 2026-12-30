@@ -49,6 +49,11 @@ class LoadLanes:
         last lane, which is the queue head's, nor past a request set aside."""
         return not self._set_aside and not self.is_full(num_spare=1)
 
+    def has_set_aside(self, seq: Sequence) -> bool:
+        """Whether `seq` was set aside, a lane free or not: until it is admitted
+        it takes no place in a look at a bounded head of `waiting`."""
+        return seq.id in self._set_aside
+
     def still_waits(self, seq: Sequence) -> bool:
         """Whether `seq` was set aside and every lane is still held."""
         return seq.id in self._set_aside and self.is_full()

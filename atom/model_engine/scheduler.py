@@ -2596,12 +2596,11 @@ class Scheduler:
         (ATOM_MAX_PARKED_LOADS) and every lane is still held."""
         return self._load_lanes is not None and self._load_lanes.still_waits(seq)
 
-    def _waiting_past_load_lanes(self) -> Iterable[Sequence]:
-        """`waiting` as admission goes through it: past the requests that wait
-        for a load lane. For whatever looks at a bounded head of the queue."""
-        if self._load_lanes is None:
-            return self.waiting
-        return (seq for seq in self.waiting if not self._waits_for_load_lane(seq))
+    def _set_aside_for_load_lane(self, seq: Sequence) -> bool:
+        """Whether admission set `seq` aside for a load lane, one free by now or
+        not. Whatever looks at a bounded head of `waiting` does not count it:
+        one lane that frees up is for one of them, not for all."""
+        return self._load_lanes is not None and self._load_lanes.has_set_aside(seq)
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
@@ -3620,7 +3619,7 @@ class Scheduler:
         if self.waiting_retention is not None:
             self.waiting_retention.refresh(
                 self.waiting,
-                self._waits_for_load_lane if self._load_lanes is not None else None,
+                self._set_aside_for_load_lane if self._load_lanes is not None else None,
             )
         # Start tier loads for waiting requests whose lookup answered, on this
         # tick whatever the delayer decides. Before the delayer so a request
@@ -5981,9 +5980,11 @@ class Scheduler:
             prefetch(self._lookup_window())
 
     def _lookup_window(self) -> Iterable[Sequence]:
-        """The head of `waiting` whose tier lookups are asked ahead of admission."""
+        """The head of `waiting` whose tier lookups are asked ahead of admission.
+        A request set aside for a load lane has its answer."""
         return itertools.islice(
-            self._waiting_past_load_lanes(), envs.OFFLOAD_ASYNC_LOOKUP_DEPTH
+            (seq for seq in self.waiting if not self._set_aside_for_load_lane(seq)),
+            envs.OFFLOAD_ASYNC_LOOKUP_DEPTH,
         )
 
     def _early_load_admit(

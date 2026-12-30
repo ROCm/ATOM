@@ -78,8 +78,8 @@ class WaitingRetention:
         passed_over: Callable[[Sequence], bool] | None = None,
     ) -> None:
         """Point the pool's eviction order at the current waiting queue. A request
-        admission passes over (`passed_over`) keeps its claims and takes none of
-        the `_RETAIN_WAITING_DEPTH` places.
+        set aside (`passed_over`) takes none of the `_RETAIN_WAITING_DEPTH` places
+        and keeps its claims while it is ahead of the first request past them.
 
         Updated only when the head `_RETAIN_WAITING_DEPTH` requests in WAITING
         change (an arrival, an admission, a preemption, a reorder); an update

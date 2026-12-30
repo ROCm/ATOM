@@ -340,10 +340,10 @@ def test_the_lookup_window_passes_the_requests_waiting_for_a_lane(monkeypatch):
         ask()
         assert asked == [loading, *behind[:2]]
 
-    tier.held.clear()  # a free lane: they are asked for again
+    tier.held.clear()  # a free lane: they have their answers and take no place
     asked.clear()
     sched._prefetch_waiting_lookups()
-    assert asked == set_aside
+    assert asked == [loading, *behind[:2]]
 
 
 def _queue_behind_a_wave(monkeypatch, sizes):
@@ -368,10 +368,20 @@ def test_shortest_first_looks_past_the_requests_waiting_for_a_lane(monkeypatch):
     shortest.arrange_waiting(sched)
     assert list(sched.waiting) == [*aside, short, long, beyond]
 
+    # A free lane: they are ordered like the rest (16 tokens each) and still
+    # take no place, so `beyond` stays where it is.
+    sched.kv_connector.held.clear()
+    shortest.arrange_waiting(sched)
+    assert list(sched.waiting) == [short, *aside, long, beyond]
 
-def test_a_request_set_aside_keeps_its_prefix_and_takes_no_place(monkeypatch):
+
+@pytest.mark.parametrize("lane_is_free", [False, True])
+def test_a_request_set_aside_keeps_its_prefix_and_takes_no_place(
+    monkeypatch, lane_is_free
+):
     """It loads from the end of its cached prefix once a lane is free. The places
-    of the retention window are for the requests admission comes to next."""
+    of the retention window are for the requests admission comes to next: one
+    lane that frees up does not cost the last of them their claims."""
     monkeypatch.setenv("ATOM_SCHED_RETAIN_WAITING_PREFIX", "1")
     monkeypatch.setattr(
         "atom.model_engine.queue_retention._RETAIN_WAITING_DEPTH", 2, raising=True
@@ -384,6 +394,8 @@ def test_a_request_set_aside_keeps_its_prefix_and_takes_no_place(monkeypatch):
         "refresh",
         lambda *args: (refresh(*args), refreshed.append(True)),
     )
+    if lane_is_free:
+        sched.kv_connector.held.clear()
     sched.max_num_seqs = 0  # nothing is admitted in this pass
     sched.schedule()
     assert refreshed
@@ -564,6 +576,12 @@ def test_will_load_answers_as_the_decision_after_allocation(dense, hbm, loads):
     seq.num_cached_tokens = hbm
     parks = connector.should_park_for_load_after_alloc(seq)
     assert (parks or connector.num_requests_loading() == 1) is loads
+
+
+def test_a_request_the_tier_has_no_answer_for_will_not_load(dense):
+    """Under a MultiConnector the load may be another connector's."""
+    connector, _ = dense
+    assert connector.will_load(_prompt((1000, 64)), 0, NO_JOINT) is False
 
 
 @pytest.mark.parametrize(
