@@ -223,7 +223,7 @@ the run's result is posted.
 | Item | Requirement | Run | Result |
 |---|---|---|---|
 | A1 | M3.1 single: MMStar through ATOMesh within 2 x stderr of direct ATOM, 0 failed requests | `m31 single mmstar` | #3407 |
-| A2 | M3.1 single: MMMU-Pro standard / vision within 2 x stderr of direct ATOM's 0.791 / 0.682 | `m31 single mmmu-pro` | #3407 |
+| A2 | M3.1 single: `mmmu-pro` standard / vision within 2 x stderr of direct ATOM's 0.791 / 0.682 | `m31 single mmmu-pro` | #3407 |
 | A3 | Both models, prefix cache and `cache_aware` on: red and blue answers name their own color, and the router log shows two routing keys | `m31 single distinct`, `k31 single distinct` | m31 on #3407; k31 not yet run on `main` |
 | A4 | M3.1 1P1D: MMStar within 2 x stderr of A1, 0 failed requests | `m31 pd mmstar` | #3410, #3407 |
 | A5 | M3.1 E/P/D: MMStar within 2 x stderr of A4, 0 failed requests; at 4 images x 32 concurrent, median TTFT <= PD's | `m31 epd mmstar`, `m31 epd ttft` | MMStar on #3412 (0.7197, PD 0.7140); TTFT on #3417, stack head of 2026-12-01: mean and 90th percentile below PD's, median 3.7% above, inside run-to-run noise |
