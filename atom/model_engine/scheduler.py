@@ -166,8 +166,8 @@ _PARK_COUNTED = AdmissionDecision(AdmissionAction.PARK_COUNTED)
 class AdmissionPass:
     """One pass of admission over `waiting`: Phase 2's, or the walk the
     prefill probes read (`is_walk`, which asks each question that has an
-    effect without it, but for the admission gate and a shared prefix copy:
-    see `Scheduler._admission_decision`). What
+    effect without it, but for the admission gate, a shared prefix copy and
+    the stage memory gate: see `Scheduler._admission_decision`). What
     `Scheduler._admission_decision` reads and updates."""
 
     budget: int
@@ -1843,7 +1843,7 @@ class Scheduler:
         order, as `(seq, start, chunk)`, after `num_batched_tokens` of `budget`
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
         own (`AdmissionPass.is_walk`: each question that has an effect is
-        asked without it, but for the two `_admission_decision` names). The
+        asked without it, but for the three `_admission_decision` names). The
         one walk the prefill probes and the DP cost estimate read. What an
         admission ahead takes is taken (`BlockManager.admission_walk`: blocks,
         a shared prefix once, state slots), and it is a running request whose
@@ -1983,11 +1983,13 @@ class Scheduler:
         (`_admission_walk`) counts it. The walk asks each question that has an
         effect without it (resolving a receive, a pending tier lookup, the
         connector's match, the HBM probe, an in-flight prefix wait, and the
-        blocked head's `walk_past`, whose window it does not start). Two keep
+        blocked head's `walk_past`, whose window it does not start). Three keep
         their effect in the walk too: the connector's admission gate
         (`admission_ready` can expire a chunked admission, which Phase 2 then
-        rejects) and `shared_prefix_pending` (it starts the copy, as main's
-        prefix walk does). Charges the lookup bypass bound
+        rejects), `shared_prefix_pending` (it starts the copy, as main's
+        prefix walk does) and `_stage_memory_stops` (it reads the stage
+        reports, can start or clear the gate's drain clock, log or raise; it
+        counts `running`, not the requests the walk has taken). Charges the lookup bypass bound
         (`_spends_bypass`) and records an uncertain answer on `admission`."""
         charged_at_head = admission.has_bypass_charge and self._spends_bypass(seq)
         if charged_at_head:

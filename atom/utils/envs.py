@@ -857,8 +857,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1: size the KV pool from a measured memory plan (`memory_plan.MemoryPlan`)
     # instead of the fixed 2% safety formula, check at startup's end that the worst
     # step keeps the plan's margin free, and on a PP head gate admission on every
-    # stage's live bytes (`stage_memory`). 0 (default): the formula, no gate; off
-    # until a GPU run and a block-count A/B against the formula back it.
+    # stage's live bytes (`stage_memory`). 0 (default): the formula, no gate.
+    # Off by default: the GPU runs so far (PP2 eager, TP1 graph mode) cover
+    # neither TP > 1 nor PP > 2.
     "ATOM_KV_MEMORY_PLAN": lambda: _flag_env("ATOM_KV_MEMORY_PLAN", "0"),
     # GiB a stage's memory plan keeps above its idle next-step peak once startup
     # is over (`ModelRunner._settle_memory_plan`), so live bytes that move a
