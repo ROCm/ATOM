@@ -18,6 +18,22 @@ def side_channel_port_offset(
     return pp_rank * (dp_size * tp_size) + dp_rank * tp_size + tp_rank
 
 
+def paired_prefill_ranks(
+    decode_rank: int, prefill_tp: int, decode_tp: int
+) -> tuple[int, range]:
+    """The prefill TP rank that serves decode TP rank ``decode_rank``, and those
+    that a decode narrower than the prefill leaves with no decode rank: this one
+    releases them too, or nobody would."""
+    unserved = range(decode_rank + decode_tp, prefill_tp, decode_tp)
+    return decode_rank % prefill_tp, unserved
+
+
+def decode_ranks_served(prefill_rank: int, prefill_tp: int, decode_tp: int) -> int:
+    """How many decode TP ranks prefill TP rank ``prefill_rank`` serves, the inverse
+    of `paired_prefill_ranks`; 1, the rank that releases it, for an unserved one."""
+    return max(1, len(range(prefill_rank, decode_tp, prefill_tp)))
+
+
 def consumer_region_indices(
     num_local_regions: int,
     num_local_layers: int,

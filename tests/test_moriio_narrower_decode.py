@@ -212,6 +212,15 @@ def test_a_decode_rank_past_the_prefills_tells_no_other_dp_rank(pair):
     assert pd.told == {0: 1} and not pd.held
 
 
+def test_an_answer_without_a_tp_size_counts_as_one_of_the_decodes(pair):
+    pd = pair("read", 2, 2)
+    pd.receive(tp_size=None)
+    for transfer in pd.transfers:
+        transfer.ended = True
+    pd.settle()
+    assert pd.told == {0: 1, 1: 1} and not pd.held
+
+
 @pytest.mark.parametrize("mode", ["read", "write"])
 @pytest.mark.parametrize("how", ["refused", "failed", "unanswered"])
 def test_a_receive_that_fails_frees_its_source_too(pair, mode, how):

@@ -21,6 +21,7 @@ import re
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, astuple, dataclass, field
 from typing import Any
@@ -72,6 +73,8 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 )
 from atom.kv_transfer.disaggregation.port_offset import (
     consumer_region_indices,
+    decode_ranks_served,
+    paired_prefill_ranks,
 )
 from atom.kv_transfer.disaggregation.port_offset import (
     side_channel_port_offset as _port_offset,
@@ -1537,12 +1540,6 @@ class _SendTransfer(threading.local):
     posted = True
 
 
-def _decode_ranks_served(rank: int, prefill_tp: int, decode_tp: int) -> int:
-    """How many decode TP ranks ask prefill TP rank ``rank`` for KV
-    (``tp_rank % prefill_tp``); 1 for one that a narrower decode leaves out."""
-    return max(1, len(range(rank, decode_tp, prefill_tp)))
-
-
 class MooncakeConnector(KVConnectorBase):
     """Worker-side KV cache connector using Mooncake push-mode RDMA.
 
@@ -2983,10 +2980,9 @@ class MooncakeConnector(KVConnectorBase):
                 with self._completion_lock:
                     self.failed_recving.add(req_id)
                 continue
-            if remote_tp_size != self.tp_size:
-                remote_tp_rank = self.tp_rank % remote_tp_size
-            else:
-                remote_tp_rank = self.tp_rank
+            remote_tp_rank, unserved_ranks = paired_prefill_ranks(
+                self.tp_rank, remote_tp_size, self.tp_size
+            )
 
             # Under PP-prefill the producer is one stage process per pipeline
             # rank, each owning a contiguous slice of layers on its own port.
@@ -3179,8 +3175,11 @@ class MooncakeConnector(KVConnectorBase):
                 # page table until all stages finished writing (see
                 # _record_release / _record_write_done). Without PP the rank
                 # that writes to this one is done with its last write.
-                releases = self._releases(meta)[remote_pp_size == 1 :]
-                if releases:
+                release_ranks = unserved_ranks
+                if remote_pp_size > 1:
+                    release_ranks = (remote_tp_rank, *unserved_ranks)
+                if release_ranks:
+                    releases = self._releases(meta, release_ranks)
                     with self._completion_lock:
                         self._release_targets[req_id] = releases
             for stage, remote_addr in stage_addrs.items():
@@ -3209,13 +3208,14 @@ class MooncakeConnector(KVConnectorBase):
             # row -- is all assigned by now, so its fence is recorded here.
             self._enqueue_write_requests(write_requests, self._record_write_fence())
 
-    def _releases(self, meta: ReqMeta) -> list[tuple[str, bytes]]:
-        """This rank's releases of a prefill's source, as (address, message): to
-        the stage-0 rank that serves it, and to those a narrower decode leaves
-        with no decode rank. Each says how many decode ranks release to that
-        stage-0 rank."""
+    def _releases(
+        self, meta: ReqMeta, prefill_ranks: Iterable[int]
+    ) -> list[tuple[str, bytes]]:
+        """This rank's releases of a prefill's source to these stage-0 TP ranks
+        (`paired_prefill_ranks`), as (address, message). Each says how many decode
+        ranks release to that stage-0 rank."""
         releases = []
-        for rank in range(self.tp_rank % meta.tp_size, meta.tp_size, self.tp_size):
+        for rank in prefill_ranks:
             port = meta.remote_handshake_port + _port_offset(
                 meta.remote_dp_rank,
                 rank,
@@ -3226,7 +3226,8 @@ class MooncakeConnector(KVConnectorBase):
             )
             release = {
                 "transfer_id": meta.transfer_id,
-                "consumer_tp_size": _decode_ranks_served(
+                # The key of older versions, which named the whole decode TP.
+                "consumer_tp_size": decode_ranks_served(
                     rank, meta.tp_size, self.tp_size
                 ),
             }
@@ -3238,10 +3239,11 @@ class MooncakeConnector(KVConnectorBase):
             )
         return releases
 
-    def _on_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
-        """A decode rank's release reached this prefill rank."""
+    def _on_release(self, transfer_id: TransferId, num_releases: int) -> None:
+        """A decode rank's release reached this prefill rank, which gets
+        ``num_releases`` of them."""
         if self.pp_size > 1:
-            self._record_release(transfer_id, consumer_tp_size)
+            self._record_release(transfer_id, num_releases)
         else:
             self._send_executor.submit(self._release_unserved, transfer_id)
 
@@ -3719,16 +3721,16 @@ class MooncakeConnector(KVConnectorBase):
                 request_data["request_id"],
             )
 
-    def _record_release(self, transfer_id: TransferId, consumer_tp_size: int) -> None:
+    def _record_release(self, transfer_id: TransferId, num_releases: int) -> None:
         """Count a consumer-rank release; free the shared page after all ranks.
 
-        ``consumer_tp_size`` is how many decode ranks release to this rank
+        ``num_releases`` is how many decode ranks release to this rank
         (``_releases``). At a prefill TP above 1 what follows holds for this
         rank's share of them, and the scheduler frees the page once every
         stage-0 rank has reported.
 
         PP-prefill only. Each decode rank sends one release once it has received
-        the KV from every stage, so ``consumer_tp_size`` releases mean all
+        the KV from every stage, so ``num_releases`` releases mean all
         stage×rank writes for this request are done and stage-0 may reuse the
         page table. Marks the request in ``done_sending`` for the scheduler and
         tells the later stages to stop holding it. A release counts only for a
@@ -3741,7 +3743,7 @@ class MooncakeConnector(KVConnectorBase):
             if transfer_id not in state.held and transfer_id not in state.retiring:
                 return
             count = self._release_count.get(transfer_id, 0) + 1
-            if count < consumer_tp_size:
+            if count < num_releases:
                 self._release_count[transfer_id] = count
                 return
             req_id = self._free_pp_source(transfer_id)
@@ -3749,7 +3751,7 @@ class MooncakeConnector(KVConnectorBase):
         self._ask_stages_to_retire(transfer_id, range(1, self.pp_size), answer=False)
         logger.debug(
             "[PRODUCER] all %d releases to this rank are in for transfer_id=%s",
-            consumer_tp_size,
+            num_releases,
             transfer_id,
         )
 
@@ -3798,7 +3800,7 @@ class MooncakeConnector(KVConnectorBase):
             consumer_rpc_port = request_data["consumer_rpc_port"]
             dst_block_ids = request_data["dst_block_ids"]
             consumer_tp_size = request_data.get("consumer_tp_size", self.tp_size)
-            consumers_per_rank = _decode_ranks_served(
+            consumers_per_rank = decode_ranks_served(
                 self.tp_rank, self.tp_size, consumer_tp_size
             )
             consumer_dcp_size = max(1, request_data.get("consumer_dcp_size", 1))
@@ -4042,8 +4044,10 @@ class MooncakeConnector(KVConnectorBase):
         )
         # With TP fan-out, each producer rank serves this many consumer ranks,
         # each with an independent cursor over the same source block table.
-        num_consumers_per_producer_rank = max(
-            1, request_data.get("consumer_tp_size", self.tp_size) // self.tp_size
+        num_consumers_per_producer_rank = decode_ranks_served(
+            self.tp_rank,
+            self.tp_size,
+            request_data.get("consumer_tp_size", self.tp_size),
         )
         return state.acquire(
             consumer_identity=consumer_identity,

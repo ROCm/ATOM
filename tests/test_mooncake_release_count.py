@@ -147,6 +147,7 @@ def test_a_pp_prefill_frees_a_source_with_the_last_decode_ranks_release(p_tp, d_
             assert not d_rank.sent
             d_rank._record_write_done(d_seq.id, stage, rank % p_tp, nonce)
         deliver(d_rank.sent, ranks)
+        assert not d_rank._release_targets
         done = aggregator.aggregate([conn.get_finished() for conn in head])
         prefill._update_from_kv_xfer_finished(done)
     assert not p_seq.block_table and not prefill.deferred_free_blocks
@@ -176,6 +177,7 @@ def test_a_prefill_without_pp_frees_a_source_with_its_last_write(p_tp, d_tp):
         assert not d_rank.sent
         d_rank._record_write_done(d_seq.id, 0, rank % p_tp, nonce)
         deliver(d_rank.sent, ranks)
+        assert not d_rank._release_targets
         done = aggregator.aggregate([conn.get_finished() for conn in ranks])
         prefill._update_from_kv_xfer_finished(done)
     assert not p_seq.block_table and not prefill.deferred_free_blocks

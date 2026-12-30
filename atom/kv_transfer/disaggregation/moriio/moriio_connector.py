@@ -44,6 +44,7 @@ from atom.kv_transfer.disaggregation.moriio.settings import (
     resolve_moriio_mode,
 )
 from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
+from atom.kv_transfer.disaggregation.port_offset import paired_prefill_ranks
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
     EngineId,
@@ -854,8 +855,9 @@ class MoRIIOConnector(KVConnectorBase):
                 int(meta.remote_handshake_port),
                 meta.remote_dp_rank,
                 int(meta.tp_size or 0),
+                pushed,
             )
-            for port in ports[1:] if pushed else ports:
+            for port in ports:
                 self.moriio_wrapper.send_notify(
                     self.request_id_to_transfer_id.get(req_id, meta.transfer_id),
                     meta.remote_host,
@@ -869,13 +871,25 @@ class MoRIIOConnector(KVConnectorBase):
             )
 
     def _notify_ports(
-        self, handshake_port: int, dp_rank: int, producer_tp: int
+        self,
+        handshake_port: int,
+        dp_rank: int,
+        producer_tp: int,
+        pushed: bool = False,
     ) -> list[int]:
         """The ports of the producer ranks this rank tells that a request is done:
-        the one its KV comes from, then those a narrower consumer takes no KV from.
-        The producer frees a source once all its ranks have heard or pushed."""
+        the one its KV comes from, unless that ``pushed`` it, then those a narrower
+        consumer takes no KV from. The producer frees a source once all its ranks
+        have heard or pushed."""
         producer_tp = producer_tp or self.tp_size
-        ranks = range(self.tp_rank, producer_tp, self.tp_size)
+        serving_rank, unserved_ranks = paired_prefill_ranks(
+            self.tp_rank, producer_tp, self.tp_size
+        )
+        if serving_rank != self.tp_rank:
+            # Past the producer's TP. A producer rank does not count its notices, so
+            # ours would free a source that its own reader still reads.
+            return []
+        ranks = unserved_ranks if pushed else (serving_rank, *unserved_ranks)
         return [
             handshake_port + get_port_offset(dp_rank, rank, producer_tp)
             for rank in ranks
