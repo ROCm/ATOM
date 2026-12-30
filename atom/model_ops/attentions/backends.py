@@ -174,10 +174,12 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
 
     def query_lengths(
         self, batch: ScheduledBatch, is_prefill: bool, running_tokens: int
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         """The query lengths a step's query layout lays out
-        (`prepare_query_metadata`): its scheduled requests'."""
-        return np.asarray(batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32)
+        (`prepare_query_metadata`), and whether they are padding alone: its
+        scheduled requests', no padding."""
+        lengths = batch.num_scheduled_tokens[: batch.total_seqs_num]
+        return np.asarray(lengths, np.int32), False
 
     def commit_speculative_state(self, metadata, last_token_indices):
         """Commit accepted target rows before draft reads and state checkpoints.
@@ -1589,10 +1591,11 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
 
     def query_lengths(
         self, batch: ScheduledBatch, is_prefill: bool, running_tokens: int
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         # A prefill with no request lays out its padding request.
         if is_prefill and not batch.total_seqs_num:
-            return self.prefill_batch(batch, running_tokens).seqlens_q
+            padding = self.prefill_batch(batch, running_tokens)
+            return padding.seqlens_q, padding.is_padding
         return super().query_lengths(batch, is_prefill, running_tokens)
 
     def prefill_batch(self, batch: ScheduledBatch, running_tokens: int) -> PrefillBatch:

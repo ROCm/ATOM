@@ -2748,13 +2748,6 @@ class DeepseekV4Attention(nn.Module):
                 k_packed_full, k_rope_full = qkn.k_packed, qkn.k_rope
                 kv_full = qkn.kv
                 positions_full = positions
-            # Row for row with `positions_full`. -1 is a padding token, all an
-            # idle DP rank has: the window write masks it in the kernel, not by
-            # a branch here, which a recorded prefill would fix. The plugins'
-            # bridges set only `batch_id_per_q_token`.
-            batch_ids_full = (
-                attn_md.swa_batch_ids if pcp_on else attn_md.batch_id_per_q_token
-            )
 
             if ratio == 0:
                 kv_indices_prefix = attn_md.kv_indices_prefix_swa
@@ -2830,7 +2823,7 @@ class DeepseekV4Attention(nn.Module):
                 # K source is the PCP all-gathered full extend K (k_*_full); off
                 # PCP it falls back to qkn.k_packed/k_rope (single-rank identical).
                 min(self.window_size, attn_md.max_seqlen_q),
-                batch_id_per_q_token=batch_ids_full,
+                batch_id_per_q_token=attn_md.swa_batch_ids,
                 k_packed=k_packed_full,
                 k_rope=k_rope_full,
                 pool_rope=self.swa_plane_rope,

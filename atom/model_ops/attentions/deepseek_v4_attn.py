@@ -2680,6 +2680,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             running_bs, self.window_size
         )
         attn_metadata.batch_id_per_q_token = batch_id_per_q_token
+        attn_metadata.swa_batch_ids = batch_id_per_q_token
 
         # fp8 asm decode per-token index tensors. MTP draft step is 1-token-per-
         # seq → the asm kernel sees N = bs. Its prefix is an immutable arange;

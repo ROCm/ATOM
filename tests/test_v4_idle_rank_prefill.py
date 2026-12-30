@@ -12,15 +12,18 @@ a decode's does. The writes run here through `swa_write`'s pure-PyTorch
 reference, on planes laid out by the real geometry, so no device is needed; the
 kernel against that reference is in tests/gpu/test_swa_write_ring.py."""
 
+import ast
 import sys
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+from aiter_stub import atom_without_aiter, stubbed_external_modules
 
+import atom
 from atom.model_ops.attentions.pool_layout.v4_pool_geometry import UnifiedPoolGeometry
 from atom.utils.forward_context import AttnState
 
@@ -174,6 +177,14 @@ def test_the_step_numbers_padding_tokens_minus_one(monkeypatch, load, scheduled_
         assert batch_ids.tolist() == [-1] * (NUM_TOKENS + 1)
 
 
+def test_v41_lays_out_no_padding(load):
+    """Its padding stays zero long, so the step is not told it is padding."""
+    backend = load("atom.model_ops.attentions.deepseek_v41.backend")
+    builder = object.__new__(backend.DeepseekV41MetadataBuilder)
+    lengths, is_padding = builder.query_lengths(_batch(0), True, NUM_TOKENS)
+    assert lengths.tolist() == [] and is_padding is False
+
+
 @idle_or_scheduled
 def test_each_micro_batch_numbers_padding_tokens_minus_one(load, scheduled_bs):
     builder_class = load("atom.model_ops.attentions.backends").CommonAttentionBuilder
@@ -246,6 +257,47 @@ def test_pcp_keeps_the_whole_map_for_the_window_write(
     assert metadata.batch_id_per_q_token.tolist() == whole[rank::2]
 
 
+def _count_sets(function, field):
+    """How often ``function`` assigns ``<metadata>.<field>``."""
+    return sum(
+        isinstance(target, ast.Attribute) and target.attr == field
+        for node in ast.walk(function)
+        if isinstance(node, ast.Assign)
+        for target in node.targets
+    )
+
+
+def test_whoever_sets_the_batch_ids_sets_the_window_write_s():
+    """The window writes read `swa_batch_ids` alone, None until it is set: each
+    function of V4's, its plugin bridges' too, that gives a step's metadata
+    `batch_id_per_q_token` gives it both, on each of its branches."""
+    setters, missing = [], []
+    for path in sorted(Path(atom.__file__).parent.rglob("*.py")):
+        name = path.as_posix()
+        if "deepseek_v4" not in name or "deepseek_v41" in name:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            count = _count_sets(node, "batch_id_per_q_token")
+            if not count:
+                continue
+            setters.append(node.name)
+            if _count_sets(node, "swa_batch_ids") < count:
+                missing.append(f"{path.name}:{node.name}")
+    assert setters and not missing, missing
+
+
+def test_a_sglang_capture_bucket_narrows_the_window_write_s_map(load):
+    with stubbed_external_modules(("sglang",)):
+        module = load("atom.plugin.sglang.runtime.forward_context")
+    batch_ids = torch.arange(4, dtype=torch.int32)
+    metadata = SimpleNamespace(batch_id_per_q_token=batch_ids, swa_batch_ids=batch_ids)
+    narrowed = module._slice_v4_graph_metadata_for_capture(metadata, num_tokens=2, bs=2)
+    assert narrowed.batch_id_per_q_token.tolist() == [0, 1]
+    assert narrowed.swa_batch_ids.tolist() == [0, 1]
+
+
 # ---- the writes, at their call sites
 
 
@@ -261,11 +313,11 @@ def _reference_swa_write(load):
         window,
         write_per_batch,
         *,
+        batch_id_per_q_token,
         k_packed=None,
         k_rope=None,
         pool_rope=None,
         prefix="",
-        **mask,
     ):
         planes = [(kv, pool)]
         if pool_rope is not None:
@@ -280,7 +332,7 @@ def _reference_swa_write(load):
                 plane,
                 window,
                 write_per_batch,
-                **mask,
+                batch_id_per_q_token=batch_id_per_q_token,
             )
 
     return swa_write
@@ -439,6 +491,23 @@ def test_target_attention(monkeypatch, load, geometry, layer, kv_fp8, scheduled_
         monkeypatch, load, geometry, step, layer, kv_fp8, _reference_swa_write(load)
     )
     assert _written_rows(planes) == _expected_rows(geometry, layer, scheduled_bs)
+
+
+@kv_dtypes
+def test_a_map_past_the_rows_changes_nothing(monkeypatch, load, geometry, kv_fp8):
+    """SGLang's V4 attention runs a padded step's real rows and leaves the map at
+    the padded length."""
+    model = load("atom.models.deepseek_v4")
+    monkeypatch.setattr(model, "_pcp_active", lambda: False)
+    step = _step(monkeypatch, load, geometry, 1)
+    metadata = step[0].attn_metadata
+    metadata.swa_batch_ids = torch.nn.functional.pad(
+        metadata.swa_batch_ids, (0, 3), value=-1
+    )
+    planes = _run_target_attention(
+        monkeypatch, load, geometry, step, 0, kv_fp8, _reference_swa_write(load)
+    )
+    assert _written_rows(planes) == _expected_rows(geometry, 0, 1)
 
 
 @idle_or_scheduled
