@@ -672,25 +672,52 @@ def test_refuse_unsafe_bases_and_non_successful_status():
         connection.return_value.close.assert_called_once()
 
 
-@pytest.mark.parametrize("indices", [[1], [0, 0]])
-def test_unexpected_streamed_choice_rejected_before_scoring(tmp_path, indices):
-    # Each frame is otherwise a complete, scoreable response.
-    frames = []
-    for index in indices:
-        choice = {"index": index, "delta": {"content": "yes"}, "finish_reason": "stop"}
-        frame = {
-            "choices": [choice],
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("indices", [[1], [-1], [False], [0.0], [None], ["0"], [0, 0]])
+def test_invalid_choices_rejected_before_scoring(tmp_path, stream, indices):
+    # Combining both entries in one event would fabricate the exact match "yes".
+    parts = ["yes"] if len(indices) == 1 else ["y", "es"]
+    choices = [
+        {
+            "index": index,
+            "delta" if stream else "message": {"content": part},
+            "finish_reason": None if part == "y" else "stop",
+        }
+        for index, part in zip(indices, parts)
+    ]
+    frame = json.dumps(
+        {
+            "choices": choices,
             "usage": {"prompt_tokens": 2, "completion_tokens": 1},
         }
-        frames.append(b"data: " + json.dumps(frame).encode())
-    out = tmp_path / "stream"
+    ).encode()
+    out = tmp_path / "invalid"
+    args = [*media_args(tmp_path, [exact("q")]), *run_args(out)]
     with patch("atom.benchmarks.paired.client.http.client.HTTPConnection") as conn:
         response = conn.return_value.getresponse.return_value
         response.status = 200
-        response.__iter__.return_value = iter([*frames, b"data: [DONE]"])
-        with pytest.raises(ValueError, match="unexpected streamed choice"):
-            main([*media_args(tmp_path, [exact("q")]), *run_args(out), "--stream"])
+        if stream:
+            args.append("--stream")
+            response.__iter__.return_value = iter([b"data: " + frame, b"data: [DONE]"])
+        else:
+            response.read.return_value = frame
+        with pytest.raises(ValueError, match="unexpected .*choice"):
+            main(args)
     assert not list((out / "rows").iterdir())
+
+
+def test_stream_accepts_separate_deltas_until_finish():
+    def event(content, finish):
+        choice = {"index": 0, "delta": {"content": content}, "finish_reason": finish}
+        return b"data: " + json.dumps({"choices": [choice]}).encode()
+
+    frames = [event("y", None), event("es", "stop")]
+    usage = b'data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}'
+    done = b"data: [DONE]"
+    result = _stream([*frames, usage, done], Mock())
+    assert result["choices"][0]["message"]["content"] == "yes"
+    with pytest.raises(ValueError, match="unexpected streamed choice"):
+        _stream([*frames, frames[-1], usage, done], Mock())
 
 
 def test_stream_error_closes_response_before_exception_is_released():
@@ -793,6 +820,17 @@ def test_token_echo_required(tmp_path, monkeypatch, ids):
         ("B. a circle", "B"),
         ("B. a square and a circle", "B"),
         ("(B) a circle", "B"),
+        ("A. square\nB. circle\nB", "B"),
+        ("A - square\nB - circle\nFinal answer: B", "B"),
+        ("Final answer: (B)\nThanks", "B"),
+        ("Final answer:\nB", "B"),
+        ("A. square\nFinal answer: B\nThanks", "B"),
+        ("A. square\nFinal answer: unsure\nThanks", ""),
+        ("A. square\nFinal answer: C\nThanks", "C"),
+        ("(A) or\n(B)", ""),
+        ("(A)\nor\n(B)", ""),
+        ("A - square\nor B - circle", ""),
+        ("A - square B - circle", ""),
         ("<think>A", ""),
         ("a", "A"),
     ],
@@ -848,6 +886,35 @@ def test_explicit_final_choice_overrides_listed_options(
     assert row["smoke_ok"] is valid
     assert row["counts"]["unparsed"] == int(not valid)
     assert row["scores"]["accuracy"] == [int(valid), 1]
+
+
+@pytest.mark.parametrize(
+    "text,reference,parsed,score",
+    [
+        ("Final answer: (A) or\n(B)", "B", False, 0),
+        ("Final answer: (A)\nor (B)", "A", False, 0),
+        ("Final answer: (A)\nor\n(B)", "B", False, 0),
+        ("Final answer: (A)\n/ (B)", "A", False, 0),
+        ("(A)\nor (B)", "A", False, 0),
+        ("A - square B - circle", "A", False, 0),
+        ("A - square B is correct", "A", False, 0),
+        ("A - square\nB - circle\nA", "A", True, 1),
+        ("A. square\nFinal answer: B\nThanks", "A", True, 0),
+        ("A. square\nFinal answer: B\nThanks", "B", True, 1),
+        ("A. square\nFinal answer: unsure\nThanks", "A", False, 0),
+        ("A. square\nFinal answer: C\nThanks", "A", False, 0),
+        ("A. square\nFinal answer:\n(B)\nThanks", "B", True, 1),
+    ],
+)
+def test_choice_boundaries(tmp_path, text, reference, parsed, score):
+    case = dict(exact("q"), metric="choice", labels="AB", answers=[reference])
+    media_args(tmp_path, [case])
+    _, _, payload = next(multimodal.cases(tmp_path / "cases.jsonl"))
+    chat = AsyncMock(return_value=Reply({"content": text}, "stop", 5, 10, {}))
+    row = asyncio.run(multimodal.evaluate(chat, payload))
+    assert row["smoke_ok"] is parsed
+    assert row["counts"]["unparsed"] == int(not parsed)
+    assert row["scores"]["accuracy"] == [score, 1]
 
 
 @pytest.mark.parametrize(
@@ -1136,7 +1203,8 @@ def test_reject_invalid_manifest_before_chat(tmp_path, fields, error):
     assert not output.exists()
 
 
-def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path):
+@pytest.fixture
+def simulator(tmp_path):
     package = tmp_path / "simulator"
     package.mkdir()
     schema = package / "tools.jsonc"
@@ -1163,40 +1231,79 @@ def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path):
         "automationbench.runner": SimpleNamespace(AutomationBenchEnv=env),
         "automationbench.tools.api": SimpleNamespace(search=search),
     }
-    out = tmp_path / "run"
-    args = ["run", "automation", *run_args(out), "--limit", "1"]
-    row = runs()[0]["rows"]["t.0"]
     with (
         patch.dict("sys.modules", modules),
         patch("atom.benchmarks.paired.runner.version", return_value="0.2.1"),
-        patch.object(automation, "evaluate", return_value=row) as evaluate,
+        patch.object(
+            automation, "evaluate", side_effect=lambda *_: runs()[0]["rows"]["t.0"]
+        ) as evaluate,
     ):
-        assert main(args) == 0
-        dataset.assert_called_once_with(["public"])
-        env.assert_called_once_with(
-            dataset=rows, rubric="rubric", toolset="api", max_turns=30
-        )
-        assert evaluate.await_args.args[1:] == ((env.return_value, rows[0]), 30)
-        plan = read(out)["plan"]
-        assert list(plan["tasks"]) == [digest("first") + ".0"]
-        assert plan["verifiers"] == "0.2.1"
-        assert not index.exists()
-        index.write_text("tools\tfirst\ntools\tsecond\n")
-        assert main(args) == 0
-        index.write_text("tools\tsecond\ntools\tfirst\n")
-        with pytest.raises(ValueError, match="resume"):
-            main(args)
-        other = tmp_path / "other"
-        assert main([*args, "--output", str(other)]) == 0
+        yield package, rows, dataset, env, evaluate
+
+
+@pytest.mark.parametrize("changed", ["simulator", "client"])
+def test_python_source_drift_blocks_resume_and_pairing(tmp_path, simulator, changed):
+    package, _, _, _, evaluate = simulator
+    client = tmp_path / "client"
+    client.mkdir()
+    sources = {"simulator": package / "simulator.py", "client": client / "report.py"}
+    for path in sources.values():
+        path.write_text("version = 1")
+    original, cached, modified = (
+        tmp_path / name for name in ("original", "cached", "modified")
+    )
+
+    def run(out):
+        assert main(["run", "automation", *run_args(out), "--limit", "1"]) == 0
+
+    with patch.object(runner, "__file__", str(client / "runner.py")):
+        run(original)
+        source = sources[changed]
+        source.with_suffix(".pyc").write_bytes(b"cache")
+        run(original)
+        evaluate.assert_awaited_once()
+        run(cached)
+        assert compare(read(original), read(cached))["smoke_ok"]
+        source.write_text("version = 2")
+        with pytest.raises(ValueError, match="resume requires"):
+            run(original)
+        run(modified)
         with pytest.raises(ValueError, match="different inputs"):
-            compare(read(out), read(other))
-        # A stale cache is ignored by the simulator, even if still on disk.
-        os.utime(index, (1, 1))
-        assert main(args) == 0
-        schema.write_text('{"required":["id"]}')
-        with pytest.raises(ValueError, match="resume"):
-            main(args)
-        assert evaluate.await_count == 2
+            compare(read(original), read(modified))
+        assert evaluate.await_count == 3
+
+
+def test_automation_plans_public_tasks_and_detects_schema_drift(tmp_path, simulator):
+    package, rows, dataset, env, evaluate = simulator
+    schema, index = package / "tools.jsonc", package / "index.txt"
+    out = tmp_path / "run"
+    args = ["run", "automation", *run_args(out), "--limit", "1"]
+    assert main(args) == 0
+    dataset.assert_called_once_with(["public"])
+    env.assert_called_once_with(
+        dataset=rows, rubric="rubric", toolset="api", max_turns=30
+    )
+    assert evaluate.await_args.args[1:] == ((env.return_value, rows[0]), 30)
+    plan = read(out)["plan"]
+    assert list(plan["tasks"]) == [digest("first") + ".0"]
+    assert plan["verifiers"] == "0.2.1"
+    assert not index.exists()
+    index.write_text("tools\tfirst\ntools\tsecond\n")
+    assert main(args) == 0
+    index.write_text("tools\tsecond\ntools\tfirst\n")
+    with pytest.raises(ValueError, match="resume"):
+        main(args)
+    other = tmp_path / "other"
+    assert main([*args, "--output", str(other)]) == 0
+    with pytest.raises(ValueError, match="different inputs"):
+        compare(read(out), read(other))
+    # A stale cache is ignored by the simulator, even if still on disk.
+    os.utime(index, (1, 1))
+    assert main(args) == 0
+    schema.write_text('{"required":["id"]}')
+    with pytest.raises(ValueError, match="resume"):
+        main(args)
+    assert evaluate.await_count == 2
 
 
 def test_automation_tracks_runtime_schemas(tmp_path):
@@ -1403,6 +1510,32 @@ def test_compaction_never_executes_summary(message, finish, accepted):
     execute.assert_awaited_once()
 
 
+def test_compare_takes_maximum_prompt_but_sums_turn_counts():
+    rows = {}
+    for key, last_prompt in [("a.0", 41), ("b.0", 12)]:
+        chat = AsyncMock(
+            side_effect=[
+                action([CALL]),
+                Reply({"content": "done"}, "stop", last_prompt, 2, {}),
+            ]
+        )
+        execute = AsyncMock(
+            return_value=[{"role": "tool", "tool_call_id": "one", "content": "ok"}]
+        )
+        row = asyncio.run(interact(chat, [], TOOLS, execute, 2))
+        rows[key] = dict(row, scores={"pass": [1, 1]})
+    assert rows["a.0"]["counts"]["peak_prompt"] == 41
+    assert rows["b.0"]["counts"]["peak_prompt"] == 20
+    left = {"plan": {"options": {}, "tasks": dict.fromkeys(rows, "v")}, "rows": rows}
+    result = compare(left, deepcopy(left), draws=2)
+    for side in ("left", "right"):
+        counts = result[side]["counts"]
+        assert counts["peak_prompt"] == 41
+        assert counts["input_tokens"] == 20 + 41 + 20 + 12
+        assert counts["output_tokens"] == 10
+        assert counts["turns"] == 4 and counts["calls"] == 2
+
+
 @pytest.fixture
 def pier_task(tmp_path):
     pytest.importorskip("tomllib")
@@ -1592,19 +1725,23 @@ def test_pier_plan_and_controller_options(pier_task, tmp_path, pier_agent, monke
 
 
 @pytest.mark.parametrize("during", [False, True])
-@pytest.mark.parametrize("change", ["contents", "mode"])
+@pytest.mark.parametrize("change", ["contents", "mode", "read", "empty_dir"])
 def test_pier_rechecks_grading_inputs(pier_task, tmp_path, during, change):
     folder, create = pier_task
     script = folder / "test.sh"
-    if change == "mode":
+    if change == "empty_dir":
+        (folder / "empty").mkdir()
+    if change in ("mode", "read"):
         if sys.platform != "linux":
             pytest.skip("Linux task file permissions")
-        script.chmod(0o755)
+        script.chmod(0o755 if change == "mode" else 0o644)
     _, _, payload = next(deepswe.cases(folder.parent, 0))
 
     def edit():
-        if change == "mode":
-            script.chmod(0o644)
+        if change == "empty_dir":
+            (folder / "empty").rmdir()
+        elif change in ("mode", "read"):
+            script.chmod(0o644 if change == "mode" else 0o600)
         else:
             script.write_text("exit 1")
 
@@ -1632,13 +1769,44 @@ def test_pier_resume_refuses_changed_executable_bits(pier_task, tmp_path):
     with patch.object(deepswe, "collect", return_value=runs()[0]["rows"]["t.0"]):
         assert main(args) == 0
         assert main(args) == 0
-        for mode in (0o754, 0o655, 0o644):
+        for mode in (0o754, 0o745, 0o655, 0o644):
             script.chmod(mode)
             with pytest.raises(ValueError, match="resume requires"):
                 main(args)
         script.chmod(0o755)
         assert main(args) == 0
     create.assert_awaited_once()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux task file permissions")
+@pytest.mark.parametrize("change", ["read", "directory_mode", "empty_dir"])
+def test_pier_task_permissions_and_empty_dirs_affect_pairing(
+    pier_task, tmp_path, change
+):
+    folder, create = pier_task
+    script = folder / "test.sh"
+    script.chmod(0o644)
+    empty = folder / "fixture" / "empty"
+    empty.mkdir(parents=True)
+    empty.chmod(0o755)
+    left, right = tmp_path / "a", tmp_path / "b"
+    args = ["run", "deepswe", "--input", str(folder.parent)]
+    with patch.object(
+        deepswe, "collect", side_effect=lambda *_: runs()[0]["rows"]["t.0"]
+    ):
+        assert main([*args, *run_args(left)]) == 0
+        if change == "read":
+            script.chmod(0o600)
+        elif change == "directory_mode":
+            empty.chmod(0o700)
+        else:
+            empty.rmdir()
+        with pytest.raises(ValueError, match="resume requires"):
+            main([*args, *run_args(left)])
+        assert main([*args, *run_args(right)]) == 0
+    with pytest.raises(ValueError, match="different inputs"):
+        compare(read(left), read(right))
+    assert create.await_count == 2
 
 
 @pytest.fixture
@@ -2090,6 +2258,15 @@ def test_verifier_and_collection(tmp_path):
     }
     expected = {"reward": [0, 1], "partial": [0.75, 1], "f2p": [0.5, 1], "p2p": [1, 1]}
     assert deepswe.scores(rewards) == expected
+    assert deepswe.scores({k: float(v) for k, v in rewards.items()}) == expected
+    for field, value in [
+        ("f2p_passed", 1.5),
+        ("f2p_total", 2.5),
+        ("p2p_passed", 1.5),
+        ("p2p_total", 2.5),
+    ]:
+        with pytest.raises(ValueError, match="invalid test counts"):
+            deepswe.scores({**rewards, field: value})
     with pytest.raises(ValueError, match="no fail-to-pass"):
         deepswe.scores(dict(rewards, f2p_total=0, f2p_passed=0))
     solved = dict(rewards, f2p_passed=2, reward=1)

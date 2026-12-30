@@ -79,11 +79,12 @@ manifest could contain the following synthetic entries.
   as ordered images. Only the optional `system` string and `content` go into
   the chat messages. Use a separate manifest for each split you want scored.
 - For direct answers or reasoning prompts, ask for the final answer on its
-  own line. Choice scoring accepts a label or a leading labeled option,
-  preferring the final line. Use a single label such as `B` or `(B)` for
-  reliable scoring. A list of options without a selection, competing labels
-  such as `Final answer: (A) or (B)`, and out-of-range choices score zero and
-  fail smoke. An unparseable explicit answer prevents first-line fallback.
+  own line. Use a single label such as `B` or `(B)` for reliable scoring.
+  The last explicit declaration (for example, `Final answer: B`) takes
+  precedence even if followed by a sign-off. Without a declaration, a
+  standalone label can follow a list of options. Competing choices such as
+  `(A) or (B)`, including across a line break, and out-of-range labels score
+  zero and fail smoke.
   Exact match compares the last nonempty line
   with each listed answer after case folding and whitespace trimming. It
   preserves punctuation, markup and prefixes such as `Answer:`. Both
@@ -91,6 +92,8 @@ manifest could contain the following synthetic entries.
   These are generic scorers. Use the benchmark's own evaluator for official
   results. Use `--stream` for SSE without `--token-ids`. Include final token
   usage on the finishing choice or in a later frame before `[DONE]`.
+  Send a single choice, with at most one delta per frame. Any supplied
+  choice index must be the integer zero.
 - Word error rate (WER) is total edits divided by total reference words,
   including partial transcripts. Normalization uses Unicode NFKC, case folding
   and word extraction. Periods split decimals and abbreviations, so
@@ -168,8 +171,9 @@ paired compare "$RUNS/compact/left" "$RUNS/history/left" --policy
 ```
 
 `TASKS` contains one self-contained subdirectory per task without symlinks.
-Keep task files unchanged throughout a run. The fingerprint includes each
-file's relative path, contents and executable bits. The runner checks it on
+Keep task inputs unchanged throughout a run. The fingerprint includes
+relative paths, file contents and permission bits for regular files and
+directories, including empty directories. The runner checks it on
 resume, before trial creation and before accepting the grade. A seeded shuffle precedes
 `--limit`. By default the agent retains full history. With `--compact-at`,
 the same endpoint summarizes after a tool turn whose reported input plus

@@ -23,22 +23,27 @@ _SHELL = Path(__file__).with_name("shell_runner.py").read_text(encoding="utf-8")
 def task_inputs(folder):
     if folder.is_symlink():
         raise ValueError("expected a task directory without symlinks")
-    files = {}
+    # Docker build inputs include permissions and directories, even empty ones.
+    entries = {".": ("directory", stat.S_IMODE(folder.stat().st_mode))}
     config = None
     for path in folder.rglob("*"):
         mode = path.lstat().st_mode
         if stat.S_ISLNK(mode):
             raise ValueError("expected a self-contained task without symlinks")
-        if stat.S_ISREG(mode):
-            name = path.relative_to(folder).as_posix()
+        name = path.relative_to(folder).as_posix()
+        permissions = stat.S_IMODE(mode)
+        if stat.S_ISDIR(mode):
+            entries[name] = ("directory", permissions)
+        elif stat.S_ISREG(mode):
             data = path.read_bytes()
-            # Docker COPY preserves executable bits, including for verifier scripts.
-            files[name] = (hashlib.sha256(data).hexdigest(), mode & 0o111)
+            entries[name] = ("file", permissions, hashlib.sha256(data).hexdigest())
             if name == "task.toml":
                 config = data
+        else:
+            raise ValueError("expected regular files and directories in task")
     if config is None:
         raise ValueError("missing task.toml")
-    return digest(files), config
+    return digest(entries), config
 
 
 def cases(root, seed):

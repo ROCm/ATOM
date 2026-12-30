@@ -100,10 +100,12 @@ def _choice_answer(line):
 
 
 _LABEL = re.compile(r"(?:[a-zA-Z]|\([a-zA-Z]\))[.。]?")
-_OPTION = re.compile(r"^(?:\([a-zA-Z]\)|[A-Z](?:[.、:：]|\s*-|\s+is correct\b))")
+# Use the same grammar for the leading option and any following options.
+_OPTION = re.compile(r"\([a-zA-Z]\)|(?<!\w)[A-Z](?:[.、:：]|\s*[-–—]|\s+is correct\b)")
+_JOIN = r"(?i:\bor\b|\band\b)|或|和|[,，、/;&+|]"
+_CONTINUED = re.compile(rf"(?:{_JOIN})$")
 _ALTERNATIVE = re.compile(
-    r"\([a-zA-Z]\)|(?<!\w)[A-Z](?:[.、:：)]|$)"
-    r"|(?:(?i:\bor\b|\band\b)|或|和|[,，、/;&+])\s*(?:[A-Z](?![a-zA-Z])|[a-z][.。]?$)"
+    rf"(?<!\w)[A-Z](?:\)|$)|(?:{_JOIN})\s*(?:[A-Z](?![a-zA-Z])|[a-z][.。]?$)"
 )
 
 
@@ -117,38 +119,48 @@ def _ambiguous_option(tail):
             depth -= 1
             if depth < 0:
                 return True
-    return depth != 0 or bool(_ALTERNATIVE.search(tail))
+    return depth != 0 or bool(_OPTION.search(tail) or _ALTERNATIVE.search(tail))
 
 
 def choice_label(text, labels):
-    lines = text.strip().splitlines()
+    # The last explicit declaration supersedes earlier reasoning or a list
+    # of options. Keep the following lines for wrapped choices and sign-offs.
+    lines = []
+    declared = False
+    for raw in text.splitlines():
+        line, explicit = _choice_answer(raw)
+        if explicit:
+            declared = True
+            lines.clear()
+        if line:
+            lines.append(line)
     if not lines:
         return ""
-    for index in (-1, 0):
-        line, explicit = _choice_answer(lines[index])
-        standalone = _LABEL.fullmatch(line)
-        option = _OPTION.match(line)
-        if standalone or option:
-            if not standalone and _ambiguous_option(line[option.end() :]):
-                return ""
-            # A final standalone label can follow the listed options. Several
-            # standalone labels, or several options alone, are not a selection.
-            competing = _LABEL.fullmatch if standalone else _OPTION.match
-            if not explicit and any(
-                competing(_choice_answer(other)[0])
-                for other in (lines[:-1] if index == -1 else lines[1:])
-            ):
-                return ""
-            label = line.lstrip("(")[0].upper()
-            return label if label in labels else ""
-        if (
-            explicit
-            or re.match(r"^\([a-zA-Z]\b|^[a-zA-Z]\)", line)
-            or (re.match(r"^[a-zA-Z]\b", line) and _ALTERNATIVE.search(line[1:]))
-        ):
-            # Never substitute a listed option for an unparseable final answer.
+
+    # A standalone answer can follow an option list, but not another
+    # standalone answer or a dangling connector such as "(A) or".
+    if (
+        not declared
+        and len(lines) > 1
+        and (_LABEL.fullmatch(lines[-1]) or _OPTION.match(lines[-1]))
+    ):
+        if _CONTINUED.search(lines[-2]) or any(_LABEL.fullmatch(s) for s in lines[:-1]):
             return ""
-    return ""
+        if not _LABEL.fullmatch(lines[-1]) and any(
+            _OPTION.match(s) for s in lines[:-1]
+        ):
+            return ""
+        lines = lines[-1:]
+
+    first = lines[0]
+    match = _LABEL.fullmatch(first) or _OPTION.match(first)
+    if not match:
+        return ""
+    tail = " ".join([first[match.end() :], *lines[1:]])
+    if _ambiguous_option(tail) or any(_LABEL.fullmatch(s) for s in lines[1:]):
+        return ""
+    label = first.lstrip("(")[0].upper()
+    return label if label in labels else ""
 
 
 async def evaluate(chat, payload, *, inline_thinking=False):

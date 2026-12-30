@@ -38,6 +38,20 @@ def digest(value):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
+def _single_choice(choices, *, stream=False):
+    # Usage and heartbeat frames may have no choice. A second entry in
+    # one frame is never a continuation of the first, even at the same index.
+    if stream and choices == []:
+        return None
+    if isinstance(choices, list) and len(choices) == 1 and isinstance(choices[0], dict):
+        index = choices[0].get("index", 0)
+        if type(index) is int and index == 0:
+            return choices[0]
+    raise ValueError(
+        "unexpected streamed choice" if stream else "unexpected chat choice"
+    )
+
+
 def _stream(response, pending):
     """Collect visible text only. Ignore separate reasoning deltas."""
     text, finish, usage = [], None, None
@@ -60,8 +74,9 @@ def _stream(response, pending):
         chunk = json.loads(data)
         if "error" in chunk:
             raise ValueError("stream error")
-        for choice in chunk.get("choices", []):
-            if choice.get("index", 0) or finish:
+        choice = _single_choice(chunk.get("choices", []), stream=True)
+        if choice is not None:
+            if finish:
                 raise ValueError("unexpected streamed choice")
             delta = choice["delta"]
             if delta.get("tool_calls"):
@@ -192,7 +207,7 @@ class Chat:
         finally:
             # On failure the future owns a traceback back to this frame.
             del worker
-        (choice,) = result["choices"]
+        choice = _single_choice(result.get("choices"))
         usage = result["usage"]
         prompt, completion = usage["prompt_tokens"], usage["completion_tokens"]
         if (
