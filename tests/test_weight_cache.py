@@ -977,6 +977,86 @@ def test_a_load_that_changes_the_environment_is_not_shared(monkeypatch):
     assert rec.export["unshippable"] == [reason]
 
 
+_READS = ["__iter__", "__len__", "__getitem__", "__contains__"]
+
+
+def _recording(base, calls):
+    """A ``base`` subclass whose read methods record a call and change state
+    (as atom.plugin.register's lazy model table imports models from items())."""
+    names = _READS + (["items", "values", "keys", "get"] if base is dict else [])
+
+    def method(name):
+        def call(self, *args):
+            calls.append(f"{base.__name__}.{name}")
+            return getattr(base, name)(self, *args)
+
+        return call
+
+    return type(f"Lazy{base.__name__}", (base,), {n: method(n) for n in names})
+
+
+def test_a_snapshot_reads_container_subclasses_without_their_overrides(monkeypatch):
+    """A snapshot reads a dict/list/tuple/set subclass through the built-in
+    type, never through its overrides: atom.plugin.register's lazy model table
+    imports every model from items(), so a snapshot that called it would
+    change state itself and the next snapshot would see the change."""
+    calls = []
+    lazy = {b: _recording(b, calls) for b in (dict, list, tuple, frozenset)}
+
+    def func():
+        return 0
+
+    mod = types.ModuleType("atom._wc_test_lazy_table")
+    # Plain contents (_is_plain, _norm) and not plain ones (_fp's containers).
+    mod.MODELS = lazy[dict]({"A": "pkg.a:A", "B": "pkg.b:B"})
+    mod.NESTED = {"models": lazy[dict]({"C": "pkg.c:C"})}
+    mod.ROWS = lazy[list]([1, (2, 3)])
+    mod.PAIR = lazy[tuple](("x", 1))
+    mod.NAMES = lazy[frozenset]({"y"})
+    mod.CLASSES = lazy[dict]({"Linear": nn.Linear})  # after a lookup stored a class
+    mod.HOOKS = lazy[list]([func, nn.Linear])
+    mod.PAIRS = lazy[tuple]((func, 1))
+    mod.BY_OBJECT = lazy[dict]({object(): 1})  # a key that is not plain
+    mod.CALLS = calls
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    before = export.process_snapshot()
+    after = export.process_snapshot()
+    assert calls == []
+    ours = [k for k in before["state"] if k[1] == mod.__name__]
+    assert len(ours) == 10
+    assert all(before["state"][k] == after["state"][k] for k in ours)
+    for name, kind in (
+        ("CLASSES", "D"),
+        ("HOOKS", "C"),
+        ("PAIRS", "C"),
+        ("BY_OBJECT", "O"),
+    ):
+        assert after["state"][("global", mod.__name__, name)][0] == kind, name
+    key = ("global", mod.__name__, "MODELS")
+    dict.__setitem__(mod.MODELS, "D", "pkg.d:D")  # its contents still count
+    assert export.process_snapshot()["state"][key] != after["state"][key]
+    assert calls == []
+
+
+def test_a_snapshot_does_not_import_the_lazy_model_table():
+    """The CI flake behind test_a_load_that_changes_the_environment_is_not_shared:
+    with atom.plugin.register imported, reading its model table imported
+    every model, whose mono kernels registered into
+    atom.mono.runtime.kernels._BINDINGS, so a load looked unshippable."""
+    with atom_without_aiter() as load_module:
+        kernels = load_module("atom.mono.runtime.kernels")
+        register = load_module("atom.plugin.register")
+        table = register._ATOM_SUPPORTED_MODELS
+        stored = dict(dict.items(table))
+        bindings = dict(kernels._BINDINGS)
+        before = export.process_snapshot()
+        after = export.process_snapshot()
+        assert dict(dict.items(table)) == stored
+        assert kernels._BINDINGS == bindings
+        exp = export.process_export([before, after])
+    assert not [u for u in exp["unshippable"] if "_BINDINGS" in u]
+
+
 def test_config_written_during_load_is_refused():
     config = SimpleNamespace(hf_config=SimpleNamespace(rope_theta=1.0), block_size=16)
     before = export.process_snapshot(config)
@@ -2610,7 +2690,11 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         def supported(w1, w2):
             asked.extend([w1, w2])
 
-        monkeypatch.setattr(lossless, "sampled_weights_unsupported", supported)
+        monkeypatch.setattr(
+            load("atom.model_ops.spec_sampling.draft.dspark_markov_sample"),
+            "sampled_weights_unsupported",
+            supported,
+        )
         monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
         monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
         monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
@@ -2632,7 +2716,11 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
             draft_tokens_per_seq=5,
             mtp_k=5,
             device=torch.device("cpu"),
-            model=SimpleNamespace(markov_head=head),
+            model=SimpleNamespace(markov_head=head, draft_block_has_anchor=False),
+        )
+        base = load("atom.models.dspark_draft").DSparkDraftModel
+        drafter.model.lossless_draft_unsupported = types.MethodType(
+            base.lossless_draft_unsupported, drafter.model
         )
         assert lossless.lossless_unsupported_reason(drafter) is None
         # A server builds its drafter on meta and maps the weights onto its

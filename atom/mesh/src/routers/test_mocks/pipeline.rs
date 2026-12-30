@@ -1,15 +1,35 @@
 use std::sync::Arc;
 
 use crate::core::placement::traits::PdPlanner;
-use crate::core::worker::WorkerType;
+use crate::core::worker::{Worker, WorkerType};
 use crate::observability::metrics::metrics_labels;
 use crate::routers::grpc::engine::Dispatcher;
 use crate::routers::grpc::pipeline::Pipeline;
+use crate::routers::grpc::router::GrpcRouter;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::test_support::synthetic_single_stream;
 use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk, Usage, WorkerMeta};
+use crate::tokenizer::TokenizerRegistry;
 
 use super::{dispatcher::MockDispatcher, planner::MockPdPlanner, workers::mock_grpc_worker};
+
+/// The gRPC router over `workers`, which `dp_sticky` places for model "m", the mock
+/// tokenizer loaded for it.
+pub(crate) async fn sticky_grpc_router(workers: &[Arc<dyn Worker>]) -> GrpcRouter {
+    let context = super::app_context::app_context_with_router_config(Default::default());
+    let id = TokenizerRegistry::generate_id();
+    let tokenizer = || async { Ok(super::tokenizer()) };
+    let loaded = context.tokenizer_registry.load(&id, "m", "mock", tokenizer);
+    loaded.await.unwrap();
+    for worker in workers {
+        context.worker_registry.register(worker.clone());
+    }
+    let policy = context
+        .policy_registry
+        .on_worker_added("m", Some("dp_sticky"));
+    assert_eq!(policy.name(), "dp_sticky");
+    GrpcRouter::new(&context).await.unwrap()
+}
 
 pub(crate) fn pipeline_with(
     planner: Arc<dyn PdPlanner>,

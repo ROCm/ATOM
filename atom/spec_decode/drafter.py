@@ -268,7 +268,9 @@ support_draft_model_arch_dict = {
     "K3DSparkModel": "atom.models.kimi_k3_dspark.KimiK3DSpark",
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
+    "DFlash2DraftModel": "atom.models.muse_spark.dflash2.MuseSparkDFlash2",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
+    "Qwen3DSparkModel": "atom.models.qwen3_dspark.Qwen3DSpark",
 }
 
 
@@ -504,6 +506,7 @@ class Drafter(abc.ABC):
                     running_tokens_are_unified=True,
                     scheduled_tokens_gpu=runner.forward_vars["batch_info"].gpu[2:3],
                 )
+                runner.capture_vote()  # the warmup runs the model's collectives
                 pass_.warmup(bs)
                 if end_trace is not None:
                     step = pass_.name.rsplit(".", 1)[-1].lstrip("_")
@@ -671,6 +674,14 @@ class Drafter(abc.ABC):
             lambda lid: self._aux_buffers[spec.layer_ids.index(lid)],
         )
         self._captures_aux = True
+        # A target that runs some layers on a subset of rows moves those
+        # layers' captures to their forward rows itself. The hooks above bind
+        # these buffers now, so the target gets the same tensors.
+        rows_hook = _descend_wrappers(
+            target_model, lambda m: getattr(m, "set_aux_hidden_state_rows", None)
+        )
+        if rows_hook is not None:
+            rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
         logger.info(
             f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
         )
@@ -758,7 +769,9 @@ class Drafter(abc.ABC):
             setattr(owner, attr, source)
 
     def load_model(self, target_model: nn.Module) -> None:
-        self.attach_to_target(target_model, self.load_weights())
+        loaded = self.load_weights()
+        self.loaded_weight_names = None if self.config.load_dummy else frozenset(loaded)
+        self.attach_to_target(target_model, loaded)
 
     def load_weights(self) -> set[str]:
         """Load the draft's own weights into ``self.model``; what it loaded."""

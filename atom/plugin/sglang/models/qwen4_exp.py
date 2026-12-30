@@ -20,6 +20,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig as SGLangQuantizationConfig,
@@ -28,12 +29,20 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
 from atom.model_loader.loader import WeightsMapper
 from atom.model_ops.qwen4_exp.sp_sdma import get_sdma_collectives
+from atom.models.qwen4_exp import (
+    Qwen4ExpForConditionalGeneration as _NativeQwen4Exp,
+)
 from atom.plugin.sglang.attention_backend.attention_gdn import SGLangGDNForwardContext
+from atom.plugin.sglang.models.base_model_wrapper import (
+    LogitsHeadAdapter,
+    sglang_calls_adapters,
+)
 from atom.plugin.sglang.qwen4_exp_bridge import (
     qwen4_exp_metadata_from_forward_batch,
 )
@@ -43,27 +52,6 @@ from atom.plugin.sglang.runtime import (
     plugin_runtime_scope,
 )
 from atom.utils import envs
-
-try:
-    from atom.models.qwen4_exp import (
-        Qwen4ExpForConditionalGeneration as _NativeQwen4Exp,
-    )
-except ImportError as exc:  # pragma: no cover - until Native #2048 is on the tree
-    _NativeQwen4Exp = None
-    _NATIVE_IMPORT_ERROR = exc
-else:
-    _NATIVE_IMPORT_ERROR = None
-
-
-def _require_native() -> type[nn.Module]:
-    if _NativeQwen4Exp is None:
-        raise ImportError(
-            "Qwen4Exp SGLang plugin needs Native "
-            "atom.models.qwen4_exp from ATOM PR #2048 "
-            f"(import failed: {_NATIVE_IMPORT_ERROR})"
-        ) from _NATIVE_IMPORT_ERROR
-    return _NativeQwen4Exp
-
 
 _QWEN4_EXP_HF_MAPPER = WeightsMapper(
     orig_to_new_prefix={
@@ -120,7 +108,6 @@ def install_routed_stacked_expert_loader() -> None:
 def apply_prepare_qwen4_exp_adaptations(atom_config: Any, model_arch: str) -> None:
     del model_arch
     install_routed_stacked_expert_loader()
-    native = _require_native()
     quant_config = getattr(atom_config, "quant_config", None)
     if quant_config is None:
         return
@@ -134,15 +121,12 @@ def apply_prepare_qwen4_exp_adaptations(atom_config: Any, model_arch: str) -> No
     from atom.models.qwen4_exp import qwen4_exp_packed_modules_mapping
 
     packed = qwen4_exp_packed_modules_mapping(
-        dict(getattr(native, "packed_modules_mapping", {})), ngram_parts
+        dict(_NativeQwen4Exp.packed_modules_mapping), ngram_parts
     )
     quant_config.remap_layer_name(
         atom_config.hf_config,
         packed_modules_mapping=packed,
         weights_mapper=_QWEN4_EXP_HF_MAPPER,
-        quant_exclude_name_mapping=dict(
-            getattr(native, "quant_exclude_name_mapping", {})
-        ),
     )
 
 
@@ -188,16 +172,6 @@ def _lm_positions_for_runtime(runtime: SGLangPluginRuntime) -> torch.Tensor:
     return mrope[:, :n]
 
 
-def _skip_visual_prefixes(prefixes: list[str], has_visual: bool) -> list[str]:
-    """Skip ``visual.*`` after the plugin mapper when Native built no tower."""
-    out = list(prefixes)
-    if not has_visual:
-        for skip in ("model.visual.", "visual."):
-            if skip not in out:
-                out.append(skip)
-    return out
-
-
 def _cat_mm_field(items: list[Any], names: tuple[str, ...]) -> torch.Tensor:
     tensors: list[torch.Tensor] = []
     for item in items:
@@ -229,12 +203,62 @@ def _should_embed_mm(forward_batch: ForwardBatch) -> bool:
     return bool(mm_inputs) and any(item is not None for item in mm_inputs)
 
 
+class _LocalLogitsHead(LogitsHeadAdapter):
+    """ATOM's ``lm_head``, which SGLang calls for ``ParallelLMHead.local_logits``.
+
+    SGLang's own ``torch.matmul`` never reaches AITER's tuned GEMM dispatch. The logits
+    are this rank's vocab shard, as before, so SGLang still all-gathers them over TP.
+    Every other attribute is the wrapped head's.
+    """
+
+    def __init__(self, lm_head: nn.Module) -> None:
+        self._lm_head = lm_head
+
+    def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        head = self._lm_head
+        return head.local_logits(hidden_states.to(head.weight.dtype))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._lm_head, name)
+
+
+def qwen4_exp_logits_head(
+    lm_head: nn.Module, logits_processor: LogitsProcessor, forward_batch: ForwardBatch
+) -> Any:
+    """The head to pass to ``logits_processor`` for the target's or the draft's.
+
+    ``_LocalLogitsHead`` on 80-CU gfx942 (MI308X) while SGLang warms up and records the
+    CUDA graph of a decode, verify or draft step. SGLang keeps its own
+    ``hidden @ weight.T``
+
+    - for an eager step, such as a prefill: ``tgemm``'s dispatch takes more host time
+      than ``torch.matmul``;
+    - on other GPUs: only MI308X has been measured;
+    - for FP32 logits, an RL on-policy target and a head with a bias, which it leaves
+      out;
+    - if its source no longer has the rule that calls an adapter.
+    """
+    if (
+        not get_is_capture_mode()
+        # Not is_extend(), which is also true for a verify. A breakable prefill graph
+        # projects eagerly, and is in capture mode when it is replayed.
+        or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        or logits_processor.use_fp32_lm_head
+        or logits_processor.use_fp32_lm_head_output
+        or logits_processor.rl_on_policy_target is not None
+        or lm_head.bias is not None
+        or get_gfx_runtime() != "gfx942"
+        or get_cu_num() != 80
+        or not sglang_calls_adapters(type(logits_processor))
+    ):
+        return lm_head
+    return _LocalLogitsHead(lm_head)
+
+
 class Qwen4ExpForConditionalGeneration(nn.Module):
     """SGLang-facing name matches checkpoint `architectures`."""
 
     sglang_skip_quant_config = True
-    packed_modules_mapping = getattr(_NativeQwen4Exp, "packed_modules_mapping", {})
-    hf_to_sglang_mapper = _QWEN4_EXP_HF_MAPPER
 
     def __init__(
         self,
@@ -246,11 +270,10 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         super().__init__()
         from atom.plugin.sglang.prepare import prepare_model
 
-        native_cls = _require_native()
         atom_lm = prepare_model(config=config)
         if atom_lm is None:
             raise ValueError("ATOM failed to build Qwen4Exp")
-        if not isinstance(atom_lm, native_cls):
+        if not isinstance(atom_lm, _NativeQwen4Exp):
             logger_name = type(atom_lm).__name__
             raise TypeError(
                 "Qwen4Exp plugin expected Native Qwen4ExpForConditionalGeneration, "
@@ -276,31 +299,11 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
                 get_tp_group().cpu_group,
             )
         self.make_empty_intermediate_tensors = atom_lm.make_empty_intermediate_tensors
-        self.skip_weight_prefixes = _skip_visual_prefixes(
-            list(getattr(atom_lm, "skip_weight_prefixes", ["mtp."])),
-            self.visual is not None,
-        )
-        # Loader reads this flag on the SGLang wrapper, not Native atom_lm.
-        # Flash keeps shared_expert as a standalone module: routed experts
-        # arrive as one stacked tensor with no extra slot to fuse into.
-        # Without this, plugin load defaults to False and rewrites
-        # shared_expert.* onto experts.{n_routed_experts}.* — a missing param.
-        self.disable_fused_shared_loading = bool(
-            getattr(atom_lm, "disable_fused_shared_loading", True)
-        )
         self.logits_processor = LogitsProcessor(
             self.config,
             skip_all_gather=bool(self.atom_config.enable_dp_attention),
         )
         self.__dict__["_atom_lm"] = atom_lm
-        # Native __init__ merges GDN in_proj packing and n-gram shards onto the
-        # instance mapping. The class-level dict only has QSA qkv / MoE gate_up,
-        # so copying native_cls here leaves in_proj_qkvzba and PLE ngram at init.
-        self.packed_modules_mapping = dict(
-            getattr(
-                atom_lm, "packed_modules_mapping", native_cls.packed_modules_mapping
-            )
-        )
 
     def get_input_embeddings(self, input_ids: torch.Tensor | None = None):
         if input_ids is None:
@@ -309,9 +312,6 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
-
-    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
-        return self._atom_lm.get_expert_mapping()
 
     def pad_input_ids(self, input_ids: list[int], mm_inputs: Any) -> list[int]:
         from sglang.srt.managers.mm_utils import (
@@ -383,11 +383,10 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         return embeds
 
     def _mirror_atom_lm(self, atom_lm: nn.Module) -> None:
-        # Register Native submodules (including vision so ``visual.*``
-        # parameters exist after ``model.visual.`` → ``visual.`` remapping).
+        # Keep the submodules used by SGLang's forward and multimodal frontend.
         self.model = atom_lm.model
         self.lm_head = atom_lm.lm_head
-        self.visual = getattr(atom_lm, "visual", None)
+        self.visual = atom_lm.visual
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
@@ -396,15 +395,13 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
         orig_lm = self._atom_lm
         loaded, _ = load_and_install_model_in_plugin_mode(
-            self,
+            orig_lm,
             self.atom_config,
-            install_target=orig_lm,
             allow_replace=False,
             install_context=lambda: plugin_runtime_scope(
                 framework="sglang", atom_config=self.atom_config
             ),
             prefix="",
-            weights_mapper=self.hf_to_sglang_mapper,
         )
         if extensions.loaded_extensions():
             self._mirror_atom_lm(orig_lm)
@@ -467,20 +464,23 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return hidden
+        lm_head = qwen4_exp_logits_head(
+            self.lm_head, self.logits_processor, forward_batch
+        )
         # Speculative target exports flattened HC into EAGLE via
         # hidden_states_before_norm. Logits still mix first (same as Native
-        # compute_logits), so the existing ParallelLMHead path is unchanged.
+        # compute_logits).
         if torch.is_tensor(hidden) and hidden.ndim == 3:
             flat = flatten_qwen4_exp_hc(hidden)
             mixed, _ = self.model.hyper_connection_mixer.mix(flat)
             return self.logits_processor(
                 input_ids,
                 mixed,
-                self.lm_head,
+                lm_head,
                 forward_batch,
                 hidden_states_before_norm=flat,
             )
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        return self.logits_processor(input_ids, hidden, lm_head, forward_batch)
 
 
 # SGLang discovers this module's EntryClass. Checkpoint architectures field

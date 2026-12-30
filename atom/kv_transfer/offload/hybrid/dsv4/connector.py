@@ -20,6 +20,9 @@ Design:
   then publish it without reading the live SLOT again. Saves serialize per request
   while different requests can use the configured worker pool in parallel;
   completions are polled in ``get_finished``.
+* **Producer fence for loads** — the load thread waits for the forwards enqueued
+  before its dispatch (``producer_fence``) before it writes PAGE or SLOT: the
+  previous owner of either may still have one running.
 * **Cross-process hit lookup** — scheduler (EngineCore process) queries worker hits
   via LMCache's ZMQ ``LookupClient``/``LookupServer`` (no homegrown mirror).
 """
@@ -63,6 +66,7 @@ from atom.kv_transfer.offload._offload_common import (
     tier_lookup_kwargs,
     tokens_to_tensor,
     validated_kv_role,
+    wait_producer_fence,
 )
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     HEADER_BYTES,
@@ -353,7 +357,13 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         # ZMQ lookup server so the scheduler process can query our hit counts.
         try:
-            from lmcache.v1.lookup_client.factory import LookupClientFactory
+            from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+            LookupClientFactory = import_inprocess(
+                "lmcache.v1.lookup_client.factory",
+                "lmcache.inprocess.v1.lookup_client.factory",
+                "LookupClientFactory",
+            )
 
             self._lookup_server = LookupClientFactory.create_lookup_server(
                 self._engine, meta
@@ -608,6 +618,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def start_load_kv(self, metadata) -> None:
         if not isinstance(metadata, LMCacheOffloadMetadata):
             return
+        self.producer_fence.reset()
         load_requests = [
             req
             for req in metadata.requests
@@ -674,6 +685,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     self._do_load_req,
                     req,
                     reservation,
+                    self.producer_fence.record(),
                 )
             except Exception:
                 logger.exception(
@@ -682,7 +694,6 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 )
                 self._finish_rejected_load(req, reservation)
 
-        save_ready_event = None
         for req in metadata.requests:
             if (
                 getattr(req, "save_spec", None) is not None
@@ -718,26 +729,12 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     producer_event is None
                     and getattr(req, "save_spec", None) is not None
                 ):
-                    if save_ready_event is None:
-                        # PAGE-only and SLOT-admission-failure saves still need
-                        # the forward producer fence before asynchronous store.
-                        try:
-                            candidate_event = torch.cuda.Event()
-                            candidate_event.record(torch.cuda.current_stream())
-                            save_ready_event = candidate_event
-                        except Exception:
-                            logger.exception(
-                                "LMCache offload: PAGE save fence creation failed "
-                                "req=%s",
-                                req.req_id,
-                            )
-                            self._finish_rejected_save(
-                                req,
-                                None,
-                                slot_snapshot,
-                            )
-                            continue
-                    producer_event = save_ready_event
+                    # PAGE-only and SLOT-admission-failure saves still need the
+                    # forward producer fence before asynchronous store.
+                    producer_event = self.producer_fence.record()
+                    if producer_event is None:
+                        self._finish_rejected_save(req, None, slot_snapshot)
+                        continue
                 try:
                     self._save_executor.submit(
                         self._run_save_req,
@@ -1375,7 +1372,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def _do_load_req(
         self,
         req: LMCacheReqMeta,
-        slot_reservation: _SlotLoadBatchReservation | None = None,
+        slot_reservation: _SlotLoadBatchReservation | None,
+        producer_event,
     ) -> None:
         loaded = False
         staging_reusable = True
@@ -1387,6 +1385,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 load_failure_reason = "staging_unavailable"
                 loaded = False
             else:
+                # One wait covers both writes: the PAGE blocks and the SLOT.
+                wait_producer_fence(producer_event, "load")
                 loaded = self._load_page(req)
                 if loaded:
                     loaded = self._load_slot(req, slot_reservation)
@@ -1905,6 +1905,10 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         )
         self._sidecar_save_inflight: dict[str, tuple[SaveOperationId, int, int]] = {}
         self._failed_sidecar_saves: dict[str, set[tuple[int, int]]] = {}
+        # Prompts that end on a SLOT boundary: the requests whose live row
+        # already holds tokens past that end, and those this step takes past it.
+        self._reqs_past_prompt_end: set[str] = set()
+        self._reqs_leaving_prompt_end: list[object] = []
         self._pending_slot_loads: dict[str, tuple[int, int]] = {}
         self._active_slot_loads: dict[str, tuple[int, int]] = {}
         # sid -> (concrete Sequence object, chained hashes, boundary records).
@@ -1923,7 +1927,13 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         world = offcfg.lmcache_replica_world_size(config)
         meta = offcfg.build_lmcache_metadata(config, cfg, world, 0)
         try:
-            from lmcache.v1.lookup_client.factory import LookupClientFactory
+            from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+            LookupClientFactory = import_inprocess(
+                "lmcache.v1.lookup_client.factory",
+                "lmcache.inprocess.v1.lookup_client.factory",
+                "LookupClientFactory",
+            )
 
             self._lookup_client = LookupClientFactory.create_lookup_client(cfg, meta)
             logger.info(
@@ -2096,6 +2106,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         # the lookup hit. Only suffix chunks computed by this request should be
         # stored.
         if self._do_save:
+            self._reqs_past_prompt_end.discard(sid)  # its prefill fills the row anew
             entry = self._save_tracker.get(sid)
             if entry is None or entry[0] is not seq:
                 self._save_tracker[sid] = [seq, initial_saved]
@@ -2158,6 +2169,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
             or not isinstance(source_group, int)
             or source_group < 0
             or sid in self._sidecar_save_inflight
+            or sid in self._reqs_past_prompt_end
         ):
             return None
         for boundary, boundary_hash in self._sidecar_boundary_records(seq):
@@ -2491,7 +2503,45 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
             sid for sid in self._lookup_in_step if sid not in dispatched
         ]
         self._reqs_need_recv.clear()
+        for seq in self._reqs_leaving_prompt_end:
+            self._stop_sidecar_saves(seq)
+        self._reqs_leaving_prompt_end = []
         return meta
+
+    def note_scheduled_tokens(self, scheduled_seqs, num_scheduled_tokens) -> None:
+        """Find the requests whose row this step's forward takes past a prompt
+        that ends on a SLOT boundary. The metadata built next may still copy the
+        row, which happens before the forward; later metadata may not."""
+        interval = self.sidecar_interval
+        if not interval or not self._do_save:
+            return
+        self._reqs_leaving_prompt_end = [
+            seq
+            for seq, count in zip(scheduled_seqs.values(), num_scheduled_tokens)
+            if seq.num_prompt_tokens % interval == 0
+            and seq.num_cached_tokens + count > seq.num_prompt_tokens
+        ]
+
+    def _stop_sidecar_saves(self, seq) -> None:
+        """Save no SLOT of ``seq`` from here on, and say so if one is lost."""
+        sid = str(seq.id)
+        if sid in self._reqs_past_prompt_end:
+            return
+        self._reqs_past_prompt_end.add(sid)
+        end = int(seq.num_prompt_tokens)
+        inflight = self._sidecar_save_inflight.get(sid)
+        if (
+            inflight is not None
+            and inflight[1] < end
+            and self._sidecar_hash_data(seq)[0].get(end)
+            not in self._committed_sidecar_hashes
+        ):
+            logger.warning(
+                "LMCache offload: SLOT sidecar save skipped req=%s boundary=%d "
+                "reason=earlier_save_in_flight",
+                sid,
+                end,
+            )
 
     def _has_pending_sidecar_save(self, seq) -> bool:
         sid = str(seq.id)
@@ -2647,6 +2697,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
             self._cancel_save_statistics(sidecar[0])
         self._save_tracker.pop(sid, None)
         self._finished_save_progress_at.pop(sid, None)
+        self._reqs_past_prompt_end.discard(sid)
         # The tracker entry is gone, so there is no longer a watermark to take
         # back; keeping the records would only leak.
         self._save_watermark_rollback.pop(sid, None)
@@ -2774,6 +2825,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         self._save_tracker.pop(sid, None)
         self._finished_save_progress_at.pop(sid, None)
         self._failed_sidecar_saves.pop(sid, None)
+        self._reqs_past_prompt_end.discard(sid)
         self._save_watermark_rollback.pop(sid, None)
 
     def request_finished(self, seq) -> None:

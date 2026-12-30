@@ -338,9 +338,16 @@ def test_the_mtp_drafter_builds_its_hyper_connections_as_the_drafters(
         vocab_size=16,
         ple_layer_ids=[],
     )
-    mtp.Qwen4ExpMultiTokenPredictor(
-        SimpleNamespace(hf_config=hf, model="", quant_config=None)
+    atom_config = SimpleNamespace(
+        hf_config=hf,
+        model="",
+        quant_config=None,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        tensor_parallel_size=1,
+        sequence_parallel_size=1,
+        prefill_context_parallel_size=1,
     )
+    mtp.Qwen4ExpMultiTokenPredictor(atom_config)
     assert built == [("layer", True), ("mixer", True)]
 
     layer_hcs = []
@@ -355,7 +362,5 @@ def test_the_mtp_drafter_builds_its_hyper_connections_as_the_drafters(
     monkeypatch.setattr(qwen4_exp, "records_token_graphs", lambda atom_config: False)
     # stops right after the hyper-connections, at the layer type
     with pytest.raises(ValueError, match="Invalid layer_type"):
-        qwen4_exp.Qwen4ExpDecoderLayer(
-            SimpleNamespace(hf_config=hf), "no_such_layer", drafter=True
-        )
+        qwen4_exp.Qwen4ExpDecoderLayer(atom_config, "no_such_layer", drafter=True)
     assert layer_hcs == [True, True]

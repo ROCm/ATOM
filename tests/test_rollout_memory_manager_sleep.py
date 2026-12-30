@@ -26,16 +26,21 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 from conftest import atom_config_double
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 
+from atom.process_env import ALLOC_CONF_ENVS
 from atom.rollout import memory_manager
 from atom.rollout.memory_manager import (
     MemoryManagerMixin,
     sleep_keeps_memory_resident,
 )
+from atom.rollout.weight_updater import WeightUpdaterMixin
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.utils.graph_holders import register_graph_holder
+from atom.utils.h2d import PublicationOwner
 
 
 class _Buckets:
@@ -53,14 +58,15 @@ class _Buckets:
         return dropped
 
 
-class _Runner(MemoryManagerMixin):
-    """The surface `MemoryManagerMixin` documents, and nothing else."""
+class _Runner(MemoryManagerMixin, WeightUpdaterMixin):
 
     def __init__(
         self, *, enforce_eager, keep_resident, with_graphs=True, available_blocks=7
     ):
         self._init_memory_manager()
+        self._init_weight_updater()
         self.device = torch.device("cpu")
+        self.h2d_owner = PublicationOwner(self.device)
         self.label = "test"
         self.enforce_eager = enforce_eager
         self.config = atom_config_double(
@@ -69,10 +75,17 @@ class _Runner(MemoryManagerMixin):
             sleep_keeps_memory_resident=keep_resident,
         )
         self.model = nn.Linear(4, 4, bias=False)
+        self.attn_metadata_builder = SimpleNamespace(
+            has_private_kv_pools=False,
+            kv_release_refusal=None,
+            release_kv_pools=lambda: None,
+            reset_cache_after_capture=lambda: None,
+        )
         self.kv_cache = torch.zeros(8)
         self.req_graph = _Buckets(1, 2) if with_graphs else _Buckets()
         self.tokenID_processor = SimpleNamespace(clean=lambda: None)
         self.allocated_blocks = []
+        self.barriers = []
         self.captures = 0
         # What a fresh sizing would come back with, and how often one is asked
         # for. Default equals the startup count so a re-derivation is invisible;
@@ -89,8 +102,9 @@ class _Runner(MemoryManagerMixin):
         self.sizings += 1
         return {"num_kvcache_blocks": self._available_blocks}
 
-    def allocate_kv_cache(self, num_blocks):
+    def allocate_kv_cache(self, num_blocks, barrier=True):
         self.allocated_blocks.append(num_blocks)
+        self.barriers.append(barrier)
         self.kv_cache = torch.zeros(8)
 
     def capture_cudagraph(self):
@@ -138,7 +152,7 @@ def test_resident_sleep_moves_no_weight_and_frees_no_pool():
     assert _weight_addresses(runner) == addresses
     assert runner.kv_cache is pool
     # Not recorded, because nothing has to be re-allocated on wake.
-    assert not hasattr(runner, "_kv_cache_num_blocks")
+    assert runner._kv_cache_num_blocks is None
     assert runner.req_graph.keys() == {1, 2}
     assert not hasattr(runner, "_graphs_backup_keys")
 
@@ -174,6 +188,254 @@ def test_clear_kv_cache_still_zeroes_the_resident_pool():
     assert torch.count_nonzero(pool) == 0
 
 
+def test_clear_kv_cache_without_a_paged_pool_is_a_no_op():
+    """The last sync bucket may arrive before the KV wake."""
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    runner.kv_cache = None
+
+    assert runner.clear_kv_cache() is True
+
+
+@pytest.mark.parametrize("tags", [None, ["kv_cache"]])
+@pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("owner", ["connector", "builder"])
+def test_kv_refusal_precedes_any_release(tags, eager, owner):
+    runner = _Runner(enforce_eager=eager, keep_resident=eager)
+    if owner == "connector":
+        runner.config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
+        reason = "a KV connector holds registrations for the pool"
+    else:
+        reason = "the builder retains its arena"
+        runner.attn_metadata_builder.kv_release_refusal = reason
+    pool = runner.kv_cache.fill_(9)
+    weights = _weight_addresses(runner)
+    with pytest.raises(RuntimeError, match=f"cannot release KV memory: {reason}"):
+        runner.release_memory(tags)
+    assert runner.kv_cache is pool and (pool == 9).all()
+    assert runner.req_graph.keys() == {1, 2}
+    assert _weight_addresses(runner) == weights
+    assert runner._kv_cache_num_blocks is None
+
+
+def test_connector_can_keep_its_registration_across_resident_sleep():
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    runner.config.kv_transfer_config = {"kv_connector": "mooncake"}
+    pool = runner.kv_cache.fill_(9)
+    runner.release_memory()
+    runner.resume_memory()
+    assert runner.kv_cache is pool and not pool.any()
+    assert runner.allocated_blocks == []
+
+
+@pytest.mark.parametrize(
+    "kv_dtype,indexer_fp4,resident",
+    [("fp8", True, False), ("fp8", True, True), ("bf16", False, False)],
+)
+def test_v4_sleep_releases_or_resets_bound_views(
+    kv_dtype, indexer_fp4, resident, monkeypatch
+):
+    from test_deepseek_v4_transfer_regions import _cpu_pool_builder
+
+    with atom_without_aiter() as load:
+        v4 = load("atom.models.deepseek_v4")
+        v4_attn = load("atom.model_ops.attentions.deepseek_v4_attn")
+        model_runner = load("atom.model_engine.model_runner")
+
+        def layer(cls, **attrs):
+            module = cls.__new__(cls)
+            nn.Module.__init__(module)
+            for name, value in attrs.items():
+                setattr(module, name, value)
+            return module
+
+        attention = layer(v4.DeepseekV4Attention, layer_id=2)
+        compressor = attention.compressor = layer(
+            v4.Compressor, prefix="layers.2.attn.compressor", compress_ratio=4
+        )
+        indexer = attention.indexer = layer(v4.Indexer, prefix="layers.2.attn.indexer")
+        inner = indexer.compressor = layer(
+            v4.Compressor, prefix="layers.2.attn.indexer.compressor", compress_ratio=4
+        )
+        indexer.register_buffer("kv_cache", None, persistent=False)
+        for module in (compressor, inner):
+            module.register_buffer("kv_state", None, persistent=False)
+            module.register_buffer("score_state", None, persistent=False)
+
+        if not indexer_fp4:
+            monkeypatch.setattr(v4_attn.dtypes, "fp8", torch.float8_e4m3fnuz)
+        builder = _cpu_pool_builder(
+            v4_attn.DeepseekV4AttentionMetadataBuilder,
+            kv_dtype=kv_dtype,
+            indexer_fp4=indexer_fp4,
+        )
+        runner = _Runner(enforce_eager=not resident, keep_resident=resident)
+        runner.config = builder.model_runner.config
+        runner.config.num_kvcache_blocks = builder.num_blocks
+        runner.config.sleep_keeps_memory_resident = resident
+        runner.pool_plan = builder.model_runner.pool_plan
+        runner.state_runtime = builder.model_runner.state_runtime
+        runner.model = attention
+        runner.kv_cache = None
+        runner.draft_shares_kv_pool = lambda: False
+        runner.attn_metadata_builder = builder
+        builder.model_runner = runner
+        # A second builder leaves its published state for the runner to drop.
+        runner.state_builder = SimpleNamespace(
+            allocate_per_req_cache=lambda _: {"extra_state": torch.ones(1)},
+            warmup_per_req_cache=lambda: None,
+        )
+        runner._carve_paged_pool = lambda blocks, buf: (
+            torch.empty(0),
+            [None],
+            [builder],
+        )
+
+        def allocate(blocks, barrier=True):
+            model_runner.ModelRunner._back_paged_pools(runner, blocks)
+            model_runner.ModelRunner._allocate_per_req_state(runner)
+            for module in attention.modules():
+                builder.build_kv_cache_tensor(module)
+
+        def check_bound():
+            assert (
+                attention.unified_kv is attention.swa_plane is runner.v4_unified_kv[2]
+            )
+            if kv_dtype == "fp8":
+                assert attention.unified_kv_rope is runner.v4_unified_kv_rope[2]
+            else:
+                assert attention.unified_kv_rope is None
+            assert compressor.kv_state.is_set_to(runner.v4_csa_main_kv_state[1])
+            assert inner.score_state.is_set_to(runner.v4_csa_idx_score_state[1])
+            assert indexer.kv_cache.is_set_to(runner.v4_csa_idx_kv[1])
+            if indexer_fp4:
+                assert indexer.kv_scale.is_set_to(runner.v4_csa_idx_kv_scale[1])
+                assert inner.cache_scale.is_set_to(indexer.kv_scale)
+            else:
+                assert not hasattr(runner, "v4_csa_idx_kv_scale")
+
+        def pool_refs():
+            return [
+                StorageWeakRef(tensor.untyped_storage())
+                for tensor in (
+                    attention.unified_kv,
+                    attention.unified_kv_rope,
+                    indexer.kv_cache,
+                    getattr(indexer, "kv_scale", None),
+                    runner.extra_state,
+                )
+                if tensor is not None
+            ]
+
+        runner.allocate_kv_cache = allocate
+        allocate(builder.num_blocks)
+        check_bound()
+        old = pool_refs()
+        if resident:
+            indexer.kv_cache.fill_(3)
+            runner.release_memory(["kv_cache"])
+            assert indexer.kv_cache.count_nonzero() == 0
+            assert pool_refs() == old
+            return
+
+        runner.release_memory(["kv_cache"])
+        assert all(ref.expired() for ref in old)
+        assert not hasattr(runner, "extra_state")
+        assert not builder.has_private_kv_pools
+
+        # Interrupt publication before the next assignment. The indexer
+        # can lack its scale, and the state arena can lack its planes.
+        def interrupt(host, name, value):
+            setattr(host, name, value)
+            if host is runner and name == stop_after:
+                raise error("partial publication")
+
+        for stop_after, error in (
+            ("v4_csa_idx_kv", torch.OutOfMemoryError),
+            ("v4_state_arena", KeyboardInterrupt),
+            ("extra_state", KeyboardInterrupt),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(model_runner, "setattr", interrupt, raising=False)
+                with pytest.raises(error, match="partial publication"):
+                    runner.resume_memory(["kv_cache"])
+            assert not any(name.startswith("v4_") for name in vars(runner))
+            assert not hasattr(runner, "extra_state")
+            assert runner._kv_cache_num_blocks == builder.num_blocks
+
+        partial = []
+
+        def fail_after_publishing(blocks, barrier=True):
+            allocate(blocks, barrier)
+            partial.extend(pool_refs())
+            raise torch.cuda.OutOfMemoryError("descriptor")
+
+        runner.allocate_kv_cache = fail_after_publishing
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="descriptor"):
+            runner.resume_memory(["kv_cache"])
+        assert all(ref.expired() for ref in partial)
+        assert runner._kv_cache_num_blocks == builder.num_blocks
+
+        runner.allocate_kv_cache = allocate
+        runner.resume_memory(["kv_cache"])
+        check_bound()
+
+
+def test_private_pools_sleep_and_rebind_without_a_shared_buffer():
+    import weakref
+
+    class Layer(nn.Module):
+        @property
+        def index_cache(self):
+            return self.kv_cache.view(-1)
+
+        def release_kv_pool_refs(self):
+            self.state = None
+
+    class Builder:
+        kv_release_refusal = None
+
+        @property
+        def has_private_kv_pools(self):
+            return hasattr(runner, "pool")
+
+        def clear_private_kv_pools(self):
+            runner.pool.fill_(-1)
+
+        def release_kv_pools(self):
+            del runner.pool
+
+    def allocate(blocks, barrier=True):
+        runner.pool = torch.ones(blocks)
+        runner.model.kv_cache = runner.pool[:3]
+        runner.model.state = runner.pool[3:]
+
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.kv_cache = None
+    runner.model = Layer()
+    runner.attn_metadata_builder = Builder()
+    runner.allocate_kv_cache = allocate
+    allocate(7)
+    old = weakref.ref(runner.pool)
+    runner.clear_kv_cache()
+    assert (runner.model.state == -1).all()
+    runner.release_memory(tags=["kv_cache"])
+    assert old() is None
+    assert runner._graphs_released_for_sleep
+    runner.clear_kv_cache()
+    runner.model.parameters = lambda: [SimpleNamespace(is_cuda=True)]
+    captured = []
+    runner.capture_cudagraph = lambda: captured.append(
+        runner.model.index_cache.data_ptr()
+    )
+    runner._recapture_cudagraphs_if_needed()
+    assert not captured
+    runner.resume_memory(tags=["kv_cache"])
+    assert runner.pool.numel() == 7
+    assert runner.model.index_cache.data_ptr() == runner.pool.data_ptr()
+    assert runner.model.state.numel() == 4
+    assert captured == [runner.pool.data_ptr()]
+
+
 def _as_if_released(runner, keys=(1,)):
     """The state a release leaves, for a test that cannot get there by calling
     one -- `sleep_keeps_memory_resident` declines to release at all.
@@ -197,10 +459,16 @@ def _report_weights_on_device(runner):
 
 def test_default_wake_recaptures_the_graphs_it_released():
     runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.model.input_scale = nn.Parameter(torch.tensor([0.5]), requires_grad=False)
+    runner.model.offsets = nn.Parameter(torch.tensor([17]), requires_grad=False)
 
+    runner.release_memory()
     runner.release_memory()
     runner.resume_memory()
 
+    assert runner.model.weight.shape == (4, 4)
+    assert runner.model.input_scale.item() == 0.5
+    assert runner.model.offsets.item() == 17
     assert runner.allocated_blocks == [7]
     # Deferred: the weights are still CPU tensors on this runner.
     assert runner.captures == 0
@@ -275,22 +543,241 @@ def test_a_wake_that_cannot_allocate_keeps_the_size_for_the_next_one():
 
     `_kv_cache_num_blocks` is the only record of how big the pool was, so
     clearing it before the allocation loses that record on the way out. The next
-    wake then takes the "No KV cache num_blocks to resume from" guard, returns,
-    and `resume_memory` reports success for an engine that has no pool at all --
+    wake then skips allocation and reports success for an engine with no pool --
     which faults on the first forward instead of at the point of failure.
     """
     runner = _Runner(enforce_eager=False, keep_resident=False)
     runner.release_memory(tags=["kv_cache"])
 
-    def _oom(num_blocks):
+    def _oom(num_blocks, barrier=True):
         raise torch.cuda.OutOfMemoryError("out of memory")
 
     runner.allocate_kv_cache = _oom
     with pytest.raises(torch.cuda.OutOfMemoryError):
-        runner._resume_kv_cache()
+        runner.resume_memory(tags=["kv_cache"])
 
     assert runner._kv_cache_num_blocks == 7
     assert runner.kv_cache is None
+
+
+def test_a_wake_that_fails_after_publishing_frees_what_it_built():
+    """A descriptor allocated after the pools were published can OOM too. What
+    was published must go, or the retry needs room for two pools."""
+    import weakref
+
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    released = []
+    runner.attn_metadata_builder.release_kv_pools = lambda: released.append(True)
+    runner.release_memory(tags=["kv_cache"])
+    built = []
+
+    with atom_without_aiter() as load:
+        model_runner = load("atom.model_engine.model_runner").ModelRunner
+    builder = runner.attn_metadata_builder
+
+    def bind(*, blocks, buf):
+        assert runner.kv_cache is buf
+        built.append(weakref.ref(buf))
+        raise torch.cuda.OutOfMemoryError("descriptor")
+
+    def carve(blocks, buf):
+        pool = torch.zeros(blocks)
+        return pool, [pool], [builder]
+
+    builder.allocate_kv_cache_tensors = bind
+    runner._carve_paged_pool = carve
+    runner.allocate_kv_cache = lambda blocks, barrier: model_runner._back_paged_pools(
+        runner, blocks
+    )
+    with pytest.raises(torch.cuda.OutOfMemoryError, match="descriptor"):
+        runner.resume_memory(tags=["kv_cache"])
+
+    assert built[0]() is None and runner.kv_cache is None
+    assert released == [True, True]
+    assert runner._kv_cache_num_blocks == 7
+
+
+def test_kv_retry_waits_for_failed_weight_hook_before_capture(monkeypatch):
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory()
+    model = runner.model
+
+    def fail():
+        raise RuntimeError("module storage")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "resume_weight_memory", fail, raising=False)
+        with pytest.raises(RuntimeError, match="module storage"):
+            runner.resume_memory()
+    restored = model.weight.data_ptr()
+    _report_weights_on_device(runner)
+    runner.resume_memory(["kv_cache"])
+    assert runner.captures == 0
+    runner.model = model
+    runner.resume_memory(["weights"])
+    assert not runner._weights_discarded and model.weight.data_ptr() == restored
+
+
+def test_joint_wake_votes_even_if_weight_allocation_fails(monkeypatch):
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory()
+    votes = []
+    monkeypatch.setattr(
+        memory_manager,
+        "group_max_each",
+        lambda flags, group: votes.append(flags) or flags,
+    )
+
+    def fail_weights(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("weight placeholder")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", fail_weights)
+        with pytest.raises(torch.cuda.OutOfMemoryError, match="weight placeholder"):
+            runner.resume_memory()
+
+    assert votes == [(True, True, True)]
+    assert runner.allocated_blocks == [] and runner.captures == 0
+    runner.resume_memory()
+    assert votes == [(True, True, True), (False, False, True)]
+    assert runner.model.weight.shape == (4, 4)
+    assert runner.allocated_blocks == [7]
+
+
+@pytest.mark.parametrize(
+    ("tags", "released"), [(None, True), (["kv_cache"], True), (["kv_cache"], False)]
+)
+def test_peer_wake_failure_rolls_back_only_rebuilt_pools(monkeypatch, tags, released):
+    """A rank that never slept keeps its pool but must join graph recapture."""
+    import sys
+
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    if released:
+        runner.release_memory(tags=tags)
+    pool = runner.kv_cache
+    outcomes = iter(
+        [
+            (True, False, True),
+            (False, True, True),
+            (False, False, True),
+        ]
+    )
+
+    world = SimpleNamespace(cpu_group=object())
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.dist.parallel_state",
+        SimpleNamespace(get_world_group=lambda: world),
+    )
+
+    votes = []
+
+    def vote(flags, group):
+        votes.append((flags, group))
+        return next(outcomes)
+
+    monkeypatch.setattr(memory_manager, "group_max_each", vote)
+    with pytest.raises(RuntimeError, match="another rank"):
+        runner.resume_memory(tags=tags)
+    assert runner.kv_cache is pool and runner.captures == 0
+    assert runner._kv_cache_num_blocks == (7 if released else None)
+    assert bool(runner.req_graph.keys()) != released
+
+    # A peer still needs KV after a weights-only wake, even if we kept ours.
+    runner.resume_memory(tags=["weights"])
+    assert runner.captures == 0 and bool(runner.req_graph.keys()) != released
+    _report_weights_on_device(runner)
+
+    runner.resume_memory(tags=["kv_cache"])
+    assert runner._kv_cache_num_blocks is None and runner.captures == 1
+    assert votes == [
+        ((False, False, released), world.cpu_group),
+        ((False, released, released), world.cpu_group),
+        ((False, False, released), world.cpu_group),
+    ]
+    assert not runner.req_graph.keys()
+    if released:
+        assert runner.barriers == [False, False] and runner.kv_cache is not None
+    else:
+        assert runner.kv_cache is pool and not runner.allocated_blocks
+
+
+@pytest.mark.parametrize("failure", ["vote", "capture", "replace"])
+def test_distributed_wake_exits_if_peers_can_be_stuck(monkeypatch, failure):
+    replace_live_graphs = failure == "replace"
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    if not replace_live_graphs:
+        runner.release_memory(tags=["kv_cache"])
+    _report_weights_on_device(runner)
+    group = object()
+    monkeypatch.setattr(memory_manager, "_world_cpu_group", lambda: group)
+    calls = []
+
+    def vote(flags, actual_group):
+        calls.append((flags, actual_group))
+        if failure == "vote":
+            raise RuntimeError("world vote timed out")
+        return False, False, True
+
+    def fail_before_warmup(*_):
+        if replace_live_graphs:
+            raise KeyboardInterrupt("while dropping live graphs")
+        raise torch.cuda.OutOfMemoryError("before a warmup collective")
+
+    def exit_worker(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(memory_manager, "group_max_each", vote)
+    if replace_live_graphs:
+        monkeypatch.setattr(memory_manager, "release_cudagraphs", fail_before_warmup)
+    elif failure == "capture":
+        monkeypatch.setattr(runner, "capture_cudagraph", fail_before_warmup)
+    monkeypatch.setattr(memory_manager, "os", SimpleNamespace(_exit=exit_worker))
+    with pytest.raises(SystemExit, match="1"):
+        runner.resume_memory(tags=["kv_cache"])
+    assert calls == [((False, False, not replace_live_graphs), group)]
+    assert not runner.enforce_eager
+
+
+@pytest.mark.parametrize("barrier", [True, False])
+@pytest.mark.parametrize("rapid_serve", [False, True])
+def test_allocate_kv_cache_takes_its_barrier_only_when_asked(
+    monkeypatch, barrier, rapid_serve
+):
+    with atom_without_aiter() as import_module:
+        model_runner = import_module("atom.model_engine.model_runner")
+    cls = (
+        model_runner.RapidServeModelRunner if rapid_serve else model_runner.ModelRunner
+    )
+    runner = cls.__new__(cls)
+    pool_memory = SimpleNamespace(shares_blocks=False, counted_by_torch=False)
+    vars(runner).update(
+        config=SimpleNamespace(num_kvcache_blocks=0, disagg_is_decode=False),
+        _get_num_kv_heads=lambda: 1,
+        _back_paged_pools=lambda blocks: torch.empty(0),
+        _allocate_per_req_state=lambda: None,
+        attn_metadata_builder=SimpleNamespace(
+            get_kv_transfer_tensors=lambda: None, owned_pool_layout=lambda: None
+        ),
+        _kv_pool_memory=lambda: pool_memory,
+        pool_plan=SimpleNamespace(total_reserved_bytes=0),
+        state_runtime=model_runner.StateRuntime(),
+    )
+    barriers = []
+    monkeypatch.setattr(model_runner, "kv_cache_bindings", lambda runner: [])
+    monkeypatch.setattr(model_runner, "set_kv_cache_data", lambda *a, **k: None)
+    monkeypatch.setattr(
+        torch.cuda, "memory_stats", lambda: {"allocated_bytes.all.current": 0}
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: barriers.append(1))
+
+    assert runner.allocate_kv_cache(7, barrier=barrier) is True
+    assert runner.config.num_kvcache_blocks == 7
+    assert barriers == ([1] if barrier else [])
 
 
 def test_a_wake_does_not_size_the_pool_at_all():
@@ -346,6 +833,29 @@ def test_resident_sleep_keeps_the_graphs_on_a_kv_only_release():
     assert runner.captures == 0
 
 
+def test_a_runner_without_a_paged_pool_recaptures_after_the_weights_move():
+    """A weights-only release leaves no KV reallocation pending."""
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.kv_cache = None
+    runner.release_memory(tags=["weights"])
+    _report_weights_on_device(runner)
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.captures == 1
+
+
+def test_a_wake_with_the_kv_still_released_defers_the_recapture():
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory()
+    _report_weights_on_device(runner)
+
+    runner._recapture_cudagraphs_if_needed()
+
+    assert runner.captures == 0
+    assert runner._graphs_released_for_sleep is True
+
+
 def test_resident_wake_has_nothing_to_recapture():
     """Even with the weights on device: the graphs were never released."""
     runner = _Runner(enforce_eager=False, keep_resident=True)
@@ -370,22 +880,10 @@ def test_option_is_inert_under_enforce_eager():
 
 
 def test_a_host_without_enforce_eager_releases():
-    """`enforce_eager` defaults to True, i.e. to releasing.
-
-    `tests/test_rollout_memory_manager.py` calls `_release_kv_cache` on a
-    `SimpleNamespace` that has no such attribute, and a bare `self.enforce_eager`
-    fails all three of its cases with `AttributeError` -- with no textual
-    conflict for a rebase to report.
-    """
-    runner = SimpleNamespace(
-        kv_cache=torch.zeros(8),
-        config=SimpleNamespace(num_kvcache_blocks=7),
-        model=nn.Linear(4, 4, bias=False),
-        label="test",
-    )
-    runner._get_models_with_kv = lambda: [runner.model]
-
-    MemoryManagerMixin._release_kv_cache(runner)
+    """Without an eager flag, even a resident config defaults to release."""
+    runner = _Runner(enforce_eager=True, keep_resident=True)
+    del runner.enforce_eager
+    runner._release_kv_cache()
 
     assert runner.kv_cache is None
     assert runner._kv_cache_num_blocks == 7
@@ -537,9 +1035,7 @@ def test_a_drafter_with_no_recordings_releases_nothing():
 
 
 def test_releasing_under_expandable_segments_names_the_way_out(monkeypatch, caplog):
-    """Recapture on wake is what faults under expandable segments, and the
-    handler that knows it only speaks after the fact -- by which point it has
-    pinned the runner to eager. The release site knows both facts."""
+    """Warn at release while the operator can still avoid recapture."""
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     runner = _Runner(enforce_eager=False, keep_resident=False)
 
@@ -550,8 +1046,30 @@ def test_releasing_under_expandable_segments_names_the_way_out(monkeypatch, capl
     assert "expandable_segments" in caplog.text
 
 
+@pytest.mark.parametrize("name", ALLOC_CONF_ENVS)
+def test_the_warning_reads_every_allocator_config_name(monkeypatch, caplog, name):
+    """torch reads the allocator settings under three names, the first one
+    set. Each turns expandable segments on, and an explicit False does not."""
+    for other in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(other, raising=False)
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+
+    monkeypatch.setenv(name, "expandable_segments:True")
+    with caplog.at_level("WARNING", logger="atom"):
+        runner.release_memory(tags=["kv_cache"])
+    assert "expandable_segments" in caplog.text
+
+    caplog.clear()
+    monkeypatch.setenv(name, "expandable_segments:False")
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    with caplog.at_level("WARNING", logger="atom"):
+        runner.release_memory(tags=["kv_cache"])
+    assert "expandable_segments" not in caplog.text
+
+
 def test_no_warning_when_the_allocator_is_not_configured_that_way(monkeypatch, caplog):
-    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    for name in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(name, raising=False)
     runner = _Runner(enforce_eager=False, keep_resident=False)
 
     with caplog.at_level("WARNING", logger="atom"):
@@ -593,17 +1111,78 @@ def test_a_failed_recapture_says_the_option_is_now_inert(caplog):
     assert "now inert" in caplog.text
 
 
-def test_a_failed_recapture_is_quiet_about_an_option_nobody_set(caplog):
+def test_single_rank_recapture_propagates_an_interrupt(monkeypatch):
     runner = _Runner(enforce_eager=False, keep_resident=False)
-    _as_if_released(runner)
+    runner.release_memory(tags=["kv_cache"])
     _report_weights_on_device(runner)
-    runner.capture_cudagraph = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    monkeypatch.setattr(memory_manager, "_world_cpu_group", lambda: None)
 
+    def interrupt():
+        raise KeyboardInterrupt("during recapture")
+
+    runner.capture_cudagraph = interrupt
+    with pytest.raises(KeyboardInterrupt, match="during recapture"):
+        runner.resume_memory(tags=["kv_cache"])
+    assert not runner.enforce_eager
+
+
+@pytest.mark.parametrize("left", ["failed", "active"])
+def test_unfinished_capture_publication_cannot_serve_even_in_eager_mode(left):
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory(["kv_cache"])
+    _report_weights_on_device(runner)
+
+    def fail_capture():
+        runner.h2d_owner.begin()
+        if left == "failed":
+            # A failed capture seals its window; this one could not.
+            runner.h2d_owner.fail()
+        raise RuntimeError("metadata build failed")
+
+    runner.capture_cudagraph = fail_capture
+    with pytest.raises(RuntimeError, match="Restart the engine") as failure:
+        runner.resume_memory(["kv_cache"])
+    assert runner.h2d_owner._state == left
+    assert str(failure.value.__cause__) == "metadata build failed"
+    assert not runner.enforce_eager and runner._graphs_released_for_sleep
+
+
+def test_eager_fallback_drops_partial_graphs_and_resets_kv(
+    caplog, req_graph_recordings, monkeypatch
+):
+    from atom.config import KVCacheTensor
+    from atom.utils import forward_context
+
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.release_memory(["kv_cache"])
+    runner.model.parameters = lambda: [SimpleNamespace(is_cuda=True)]
+    monkeypatch.setattr(
+        forward_context, "_forward_context", forward_context.ForwardContext()
+    )
+    runner.attn_metadata_builder.reset_cache_after_capture = (
+        lambda: runner.kv_cache.zero_()
+    )
+
+    def fail_after_warmup():
+        runner.kv_cache.fill_(3)
+        forward_context.get_forward_context().kv_cache_data = {
+            0: KVCacheTensor(0, k_cache=runner.kv_cache[:4])
+        }
+        _with_draft_graphs(runner, req_graph_recordings, batches=(1,))
+        raise RuntimeError("second draft warmup")
+
+    runner.capture_cudagraph = fail_after_warmup
     with caplog.at_level("WARNING", logger="atom"):
-        runner._recapture_cudagraphs_if_needed()
+        runner.resume_memory(["kv_cache"])
 
-    assert runner.enforce_eager is True
+    assert runner.enforce_eager and not runner.drafter.draft_graphs[0].is_captured(1)
+    assert not runner.kv_cache.any()
     # Cleared even though it failed: there is nothing left to recapture, and a
     # wake that kept asking would try again on every cycle.
     assert runner._graphs_released_for_sleep is False
     assert "now inert" not in caplog.text
+
+    # No intervening forward has replaced the failed warmup's context.
+    pool = StorageWeakRef(runner.kv_cache.untyped_storage())
+    runner.release_memory(["kv_cache"])
+    assert pool.expired()

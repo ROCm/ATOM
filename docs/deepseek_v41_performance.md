@@ -60,13 +60,14 @@ and buffer addresses remain fixed across steps. Padding tokens carry V4's
 
 The main pool accepts `kv_cache_dtype="fp8"` (the deployed configuration),
 `"bf16"` or `"fp4"`. The index plane is independent: `index_cache_dtype="fp8"`
-(default) or `"fp4"`.
+(default; E4M3 with a per-key power-of-two scale) or `"fp4"` (values and
+scales in two planes, `index_plane.py`).
 
 | Region | FP8 main-pool configuration | BF16 main-pool configuration | FP4 main-pool configuration |
 |---|---|---|---|
 | Main KV, 512 dimensions | MXFP8: separate E4M3 data and E8M0 scale planes, group 32 (512 + 16 B per logical row) | BF16 | Separate E2M1 FP4 data and E4M3 scale planes, group 16 (256 + 32 B per logical row) |
 | SWA, 512 dimensions | Same MXFP8 planes | BF16 | Separate E4M3 data and E8M0 scale planes, group 32 |
-| Index keys, 128 dimensions | Per `index_cache_dtype` | E4M3 FP8 with a per-key power-of-two scale | Same FP8 index format |
+| Index keys, 128 dimensions | Per `index_cache_dtype` | Per `index_cache_dtype` | Per `index_cache_dtype` |
 
 Each quantized CSA source and each layer's SWA source exposes contiguous
 data and scale planes. The 528 B MXFP8 cost is a logical row's total across

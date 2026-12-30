@@ -45,10 +45,11 @@ def modules():
 
 @pytest.fixture(autouse=True)
 def _gfx950(monkeypatch):
-    """The only arch DWDP is validated on; CPU CI has no GPU to ask."""
+    """The only arch DWDP is validated on, and a ROCm torch: CPU CI has neither."""
     import atom.config as cfg
 
     monkeypatch.setattr(cfg, "_dwdp_gfx", lambda: "gfx950")
+    monkeypatch.setattr("torch.version.hip", "7.18.26481")
 
 
 def _pc(dp=4, local=None):
@@ -333,6 +334,7 @@ def test_expandable_segments_are_refused(monkeypatch, name):
     "conf,expandable",
     [
         ("expandable_segments:True", True),
+        # ATOM's own leniency: torch takes the spaces but fails on "true".
         ("max_split_size_mb:512, expandable_segments : true", True),
         ("expandable_segments:False", False),
         ("max_split_size_mb:512", False),
@@ -349,6 +351,65 @@ def test_the_allocator_setting_is_read_as_torch_parses_it(
     for name in ALLOC_CONF_ENVS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PYTORCH_ALLOC_CONF", conf)
+    assert expandable_segments() is expandable
+
+
+@pytest.mark.parametrize(
+    "env,expandable",
+    [
+        # torch parses only the first name set: CUDA, then HIP, then the
+        # generic one, on ROCm too.
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:512",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
+        (
+            {
+                "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:False",
+            },
+            True,
+        ),
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False",
+                "PYTORCH_HIP_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
+        # A name set to nothing is still the first one set.
+        (
+            {
+                "PYTORCH_CUDA_ALLOC_CONF": "",
+                "PYTORCH_ALLOC_CONF": "expandable_segments:True",
+            },
+            False,
+        ),
+        # In it, the last option wins.
+        (
+            {
+                "PYTORCH_ALLOC_CONF": "expandable_segments:True,expandable_segments:False"
+            },
+            False,
+        ),
+        (
+            {
+                "PYTORCH_ALLOC_CONF": "expandable_segments:False,expandable_segments:True"
+            },
+            True,
+        ),
+    ],
+)
+def test_only_the_setting_torch_parses_counts(monkeypatch, env, expandable):
+    from atom.process_env import ALLOC_CONF_ENVS, expandable_segments
+
+    for name in ALLOC_CONF_ENVS:
+        monkeypatch.delenv(name, raising=False)
+    for name, conf in env.items():
+        monkeypatch.setenv(name, conf)
     assert expandable_segments() is expandable
 
 
@@ -377,23 +438,69 @@ def test_a_dp_sharded_argmax_head_is_refused(monkeypatch):
         Config._init_dwdp(_dwdp())
 
 
-@pytest.mark.parametrize("preset,value", [(None, "0"), ("1", "1")])
-def test_peer_pulls_use_rocr_engine_round_robin(monkeypatch, caplog, preset, value):
-    """The workers start with it; an explicit setting wins, with a warning.
-    Neither validation nor the worker env writes this process's environment."""
-    from atom.process_env import gpu_worker_env
+@pytest.mark.parametrize(
+    "hip,default",
+    [("7.18.26481", "1"), ("7.14.60850", "1"), ("7.2.53211", "0")],
+)
+@pytest.mark.parametrize("preset", [None, "0", "1"])
+def test_peer_pulls_keep_off_one_sdma_engine(monkeypatch, caplog, hip, default, preset):
+    """The workers' default goes by the HIP version; an explicit setting wins, with
+    a warning if it is not that default. Neither validation nor the worker env
+    writes this process's environment."""
+    from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
 
     var = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+    monkeypatch.setattr("torch.version.hip", hip)
     # setenv first so the variable is restored after the test either way
     monkeypatch.setenv(var, preset or "")
     if preset is None:
         monkeypatch.delenv(var)
     with caplog.at_level("WARNING", logger="atom"):
         Config._init_dwdp(_dwdp())
-    assert (var in caplog.text) is (preset is not None)
-    assert gpu_worker_env(dwdp=True)[var] == value
-    assert var not in gpu_worker_env()
+    assert (var in caplog.text) is (preset not in (None, default))
+    assert dwdp_worker_env(4)[var] == (preset or default)
     assert os.environ.get(var) == preset
+
+
+@pytest.mark.parametrize(
+    "dp,queues,warns",
+    [
+        (4, None, False),
+        (4, "4", True),
+        (4, "5", False),
+        (4, " 5 ", False),
+        (8, "5", True),
+        (8, "9", False),
+        (2, "3", False),
+        (2, "", True),
+        (2, "many", True),
+    ],
+)
+def test_too_few_hardware_queues_for_the_pulls_are_reported(
+    monkeypatch, caplog, dp, queues, warns
+):
+    """The launcher's value reaches the workers unchanged, so say what it costs.
+    HIP reads one that is no number as 0; it must not stop the start."""
+    from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
+
+    var = "GPU_MAX_HW_QUEUES"
+    monkeypatch.setenv(var, queues or "")
+    if queues is None:
+        monkeypatch.delenv(var)
+    with caplog.at_level("WARNING", logger="atom"):
+        Config._init_dwdp(_dwdp(parallel_config=_pc(dp)))
+    assert (var in caplog.text) is warns
+    if queues is not None:
+        assert dwdp_worker_env(dp)[var] == queues
+
+
+@pytest.mark.parametrize("dp,queues", [(2, "4"), (4, "5"), (8, "9")])
+def test_a_model_runner_has_a_hardware_queue_per_stream(monkeypatch, dp, queues):
+    """The forward's, one per peer and one more; HIP's own four at least."""
+    from atom.model_ops.fused_moe.dwdp import dwdp_worker_env
+
+    monkeypatch.delenv("GPU_MAX_HW_QUEUES", raising=False)
+    assert dwdp_worker_env(dp)["GPU_MAX_HW_QUEUES"] == queues
 
 
 @pytest.mark.parametrize("dwdp,deferred", [(False, True), (True, False)])

@@ -111,7 +111,7 @@ def test_a_reader_failure_reaches_every_waiting_group_and_later_submits() -> Non
 
 
 def _server(engine: FakeEngine) -> ATOMRayServer:
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, 0)
     server.engine = engine
     server._pump = None
     server._preemptions_seen = 0

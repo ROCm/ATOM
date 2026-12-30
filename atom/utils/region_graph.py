@@ -44,9 +44,11 @@ import torch
 
 from atom.distributed.nccl_watchdog import drain_nccl_works
 from atom.utils import forward_context, weak_ref_tensor, weak_ref_tensors
+from atom.utils.gc_utils import gc_paused
 from atom.utils.graph_holders import register_graph_holder
 
 __all__ = [
+    "FixedGraph",
     "ReqGraph",
     "TokenGraph",
     "eager_region",
@@ -252,6 +254,7 @@ class _Recorder:
         return _Segments(self._steps, weak)
 
 
+@gc_paused()
 def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
     """Run ``fn(*args, **kwargs)`` once under capture and return its segments
     and the output of that run. Call on a capture stream (not the default
@@ -465,6 +468,7 @@ def release_eager_cache() -> None:
         torch.cuda.empty_cache()
 
 
+@gc_paused()
 def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
     """`_record_segments` with no break: every region is recorded inline, as a
     whole-forward capture records it."""
@@ -560,8 +564,8 @@ class TokenGraph:
         # which of its output's tensors that was (`allocated`)
         self._recorded_in: dict[tuple, Any] = {}
         self._allocated: dict[tuple, Any] = {}
-        # The pools this records into, each retired when this goes.
-        self._pools: set = set()
+        # The pools this records into, each retired when released or GC'd.
+        self._pools: dict[Any, weakref.finalize] = {}
         type(self)._live.add(self)
         weakref.finalize(self, TokenGraph._sizes.clear)
         register_graph_holder(self)
@@ -615,6 +619,9 @@ class TokenGraph:
         TokenGraph._sizes.clear()
         TokenGraph._pool = None
         self._buffers.clear()
+        for fin in list(self._pools.values()):
+            fin()
+        self._pools.clear()
         return dropped
 
     def allocated(self, key, value, phase: str | None = None):
@@ -658,8 +665,7 @@ class TokenGraph:
         kw = {k: self._input(k, v) for k, v in kwargs.items()}
         pool = graph_pool()
         if pool not in self._pools:
-            self._pools.add(pool)
-            weakref.finalize(self, _retire_pool, pool)
+            self._pools[pool] = weakref.finalize(self, _retire_pool, pool)
         drain_nccl_works()
         segments, output = self._record(forward, *inputs, pool=pool, **kw)
         self._buckets[(phase, key)] = (segments, inputs, kw)
@@ -716,6 +722,49 @@ class ReqGraph(TokenGraph):
     _record = staticmethod(_record_whole)
     # Its own set, so request buckets stay out of `captured_sizes`.
     _live: ClassVar["weakref.WeakSet[ReqGraph]"] = weakref.WeakSet()
+
+
+class FixedGraph:
+    """Zero-argument CUDA graph per key, replaying fixed buffer addresses.
+
+    Unlike ``ReqGraph`` no input is staged or copied per replay: the recorded
+    callable reads buffers the step already writes in place (``forward_vars``
+    slices, the drafter's aux capture buffers), and a returned value is held
+    by the caller's persistent storage (for example ``IdVerifier``'s output
+    rows). Used for side-effecting passes such as the draft context-KV write
+    and for the verify head's pick/verify launch.
+    """
+
+    def __init__(self):
+        self._graphs: dict = {}
+        self._outputs: dict = {}
+        register_graph_holder(self)
+
+    def __contains__(self, key) -> bool:
+        return key in self._graphs
+
+    def keys(self):
+        return list(self._graphs)
+
+    @gc_paused()
+    def record(self, forward: Callable[[], Any], key):
+        graph = torch.cuda.CUDAGraph()
+        drain_nccl_works()
+        with _capture_whole(graph, graph_pool()):
+            output = forward()
+        self._graphs[key] = graph
+        self._outputs[key] = output
+        return output
+
+    def replay(self, key):
+        self._graphs[key].replay()
+        return self._outputs.get(key)
+
+    def release_graphs(self) -> int:
+        dropped = len(self._graphs)
+        self._graphs.clear()
+        self._outputs.clear()
+        return dropped
 
 
 def token_graph(cls: type | None = None, *, per_phase: bool = False):
