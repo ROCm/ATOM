@@ -1340,14 +1340,19 @@ class Scheduler:
             # The block backbone writes the anchor as well as K predictions.
             self.draft_lookahead += 1
         self.block_manager.draft_lookahead = self.draft_lookahead
-        # What a step reaches past the last token a request may emit: it is
-        # scheduled at most one token short of that (two where the in-flight
-        # hold applies), with a verify's `mtp_k + 1` tokens in flight (deferred
-        # output), `mtp_k` drafts to verify and the draft round. -1 without
-        # drafts: the last token is emitted, never fed.
-        self._step_reach = (
-            2 * self.mtp_k + self.draft_lookahead - int(self.holds_inflight_budget)
-        )
+        self.is_deferred_out = defers_output(config)
+        # What a step reaches past the last token a request may emit; it is
+        # scheduled at least one token short of that. Undeferred: the `mtp_k + 1`
+        # slots its verify fills, then the draft round. Deferred: a verify's
+        # `mtp_k + 1` tokens in flight, `mtp_k` drafts to verify, the round, less
+        # the token the in-flight hold keeps it from. -1 without drafts in both:
+        # the last token is emitted, never fed.
+        if self.is_deferred_out:
+            self._step_reach = (
+                2 * self.mtp_k + self.draft_lookahead - int(self.holds_inflight_budget)
+            )
+        else:
+            self._step_reach = self.mtp_k + self.draft_lookahead if self.mtp_k else -1
         # What it reaches past its prompt at the least, with `max_tokens` 1: the
         # prefill's own draft round. A P/D receive always decodes once: T0,
         # `mtp_k` slots to verify, a round.
@@ -1362,7 +1367,6 @@ class Scheduler:
         self._block_table_tokens = (
             columns * config.kv_cache_block_size * config.decode_context_parallel_size
         )
-        self.is_deferred_out = defers_output(config)
         # A P/D producer hands each request off after its first token (`add`
         # caps `max_tokens` at 1), deferred or not: undeferred (a recurrent
         # state producer by default) the request finishes on T0, and a decode

@@ -2141,7 +2141,8 @@ class DecodeEngineCore(EngineCore):
             )
 
     def _send_block_assignment(self, seq: Sequence):
-        """Send BlockAssignment to prefill for a newly allocated sequence."""
+        """Send BlockAssignment to prefill for a newly allocated sequence, or for a
+        refused one, without blocks: prefill drops its copy of that."""
         assignment = BlockAssignment(
             seq_id=seq.id,
             block_table=list(seq.block_table),
@@ -2149,6 +2150,11 @@ class DecodeEngineCore(EngineCore):
             context_len=seq.num_tokens,
         )
         self._d2p_sock.send(pickle.dumps((DisaggMsgType.BLOCK_ASSIGNMENT, assignment)))
+        if not assignment.block_table:
+            logger.info(
+                f"DecodeEngineCore: seq {seq.id} refused; prefill drops its copy"
+            )
+            return
         logger.info(
             f"DecodeEngineCore: seq {seq.id} blocks assigned "
             f"({len(assignment.block_table)} blocks), waiting for prefill"
@@ -2173,7 +2179,6 @@ class DecodeEngineCore(EngineCore):
             self._release_request_resources(rejected)
             self.output_queue.put_nowait(rejected)
             for seq in rejected:
-                # Without blocks: the prefill process drops its copy.
                 self._send_block_assignment(seq)
         return False
 

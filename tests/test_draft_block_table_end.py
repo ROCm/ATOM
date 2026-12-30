@@ -34,7 +34,7 @@ from atom.utils.block_tables import BlockTableState
 BLOCK = 16
 LIMIT = 6 * BLOCK
 # (draft tokens, block drafter's architecture, positions a step reaches past the
-# last token; without drafts that token is never fed)
+# last token under deferred output; without drafts that token is never fed)
 DRAFTERS = [
     (0, None, -1),
     (1, None, 1),
@@ -53,11 +53,11 @@ ROUNDS = [
     (7, "DFlash2DraftModel", 8),
 ]
 
-# (scheduler, deferred output); RapidServe always defers
+# (scheduler, deferred output: off under pipeline parallelism); RapidServe defers
 SCHEDULERS = [(Scheduler, True), (Scheduler, False), (DecodeScheduler, True)]
 
 
-def make(cls, k, block_arch, limit, deferred=True, columns=None):
+def make(cls, k, block_arch, limit, deferred=True, columns=None, dcp=1):
     spec = SimpleNamespace(
         num_speculative_tokens=k,
         use_dspark=lambda: block_arch is not None,
@@ -71,9 +71,11 @@ def make(cls, k, block_arch, limit, deferred=True, columns=None):
             max_model_len=limit,
             max_num_batched_tokens=4 * limit,
             block_table_cols=columns,
+            pipeline_parallel_size=1 if deferred else 2,
+            decode_context_parallel_size=dcp,
         )
     )
-    sched.is_deferred_out = deferred
+    assert sched.is_deferred_out is deferred
     return sched
 
 
@@ -132,10 +134,13 @@ def serve(sched, seq, k, accept, admit="extend"):
     raise AssertionError("the request never ended")
 
 
-def ends(cls, k, reach):
+def ends(cls, k, block_arch, reach, deferred=True):
     """`(reach past the last token, longest prompt)` of a scheduler over a table of
-    LIMIT; RapidServe's has no in-flight hold, and its prefill's token does not
-    end a request."""
+    LIMIT. Undeferred, a step reaches its verify's width and the draft round past
+    it. RapidServe has no in-flight hold, and its prefill's token does not end a
+    request."""
+    if not deferred and k:
+        reach = k + {(k, arch): room for k, arch, room in ROUNDS}[k, block_arch]
     if cls is DecodeScheduler:
         return reach + 1, LIMIT - (reach + 3)
     return reach, LIMIT - 1
@@ -150,7 +155,7 @@ def test_a_request_for_the_whole_context_ends_inside_the_table(
 ):
     """Every phase of the last blocks, fully accepted, rejected and mixed. The
     request gives up at most the reach of a step, and nothing without drafts."""
-    reach, longest = ends(cls, k, reach)
+    reach, longest = ends(cls, k, block_arch, reach, deferred)
     for accept in (lambda i: k + 1, lambda i: 1, lambda i: 1 + i % (k + 1)):
         for prompt_len in range(limit - 2 * reach - 6, min(limit - reach, longest + 1)):
             if prompt_len >= limit:
@@ -190,7 +195,7 @@ def test_an_uneven_context_of_small_pages_ends_inside_its_shorter_table(
         hf_config = SimpleNamespace(model_type="llama", architectures=[])
         columns = backends.block_table_columns(LIMIT + 5, 1, BLOCK, hf_config)
     assert columns * BLOCK == LIMIT
-    reach, _ = ends(cls, k, reach)
+    reach, _ = ends(cls, k, block_arch, reach, deferred)
     longest = make(cls, k, block_arch, LIMIT + 5, columns=columns).max_prompt_tokens
     for prompt_len in range(LIMIT - 2 * reach - 6, longest + 1):
         sched = make(cls, k, block_arch, LIMIT + 5, deferred, columns)
@@ -199,6 +204,30 @@ def test_an_uneven_context_of_small_pages_ends_inside_its_shorter_table(
         assert seq.num_completion_tokens == max(1, LIMIT - reach - prompt_len)
     refused = sched._unschedulable_reason(request(longest + 1, 1, k))
     assert refused and "leave the block table" in refused
+
+
+@pytest.mark.parametrize("k, block_arch, reach", DRAFTERS)
+def test_a_table_wider_than_the_context_changes_no_limit(k, block_arch, reach):
+    """A scorer may pad the builder's table; positions past the context are no
+    room for a step."""
+    own = make(Scheduler, k, block_arch, LIMIT)
+    wide = make(Scheduler, k, block_arch, LIMIT, columns=LIMIT // BLOCK + 4)
+    assert wide.max_prompt_tokens == own.max_prompt_tokens
+    seq = request(LIMIT - 40, 40, k)
+    wide.extend([seq])
+    assert seq.max_tokens == min(40, 40 - reach)
+
+
+@pytest.mark.parametrize("k, block_arch, reach", DRAFTERS)
+def test_a_context_parallel_rank_holds_its_share_of_a_whole_context(
+    k, block_arch, reach
+):
+    """A column is a block of every rank's: the table is wide enough for all."""
+    sched = make(Scheduler, k, block_arch, LIMIT, dcp=2)
+    seq = request(LIMIT - 40, 40, k)
+    sched.extend([seq])
+    assert seq.max_tokens == 40
+    assert sched._unschedulable_reason(request(LIMIT, 1, k)) is None
 
 
 def test_a_rapidserve_decode_runner_reports_the_table_width():
@@ -269,7 +298,7 @@ def test_rapidserve_refuses_the_first_prompt_its_two_decodes_do_not_fit(
     """A request of one token decodes twice there. The longest prompt it reports
     stays in the table; one more is finished without blocks, and the requests
     behind it go on."""
-    _, limit = ends(DecodeScheduler, k, reach)
+    _, limit = ends(DecodeScheduler, k, block_arch, reach)
     sched = make(DecodeScheduler, k, block_arch, LIMIT)
     assert sched.max_prompt_tokens == limit
     serve(sched, request(limit, 1, k), k, lambda i: k + 1)
@@ -282,7 +311,10 @@ def test_rapidserve_refuses_the_first_prompt_its_two_decodes_do_not_fit(
     assert not sched.deferred_free_blocks
 
 
-def test_rapidserve_answers_a_refused_request_and_drops_the_prefills_copy():
+def test_rapidserve_answers_a_refused_request_and_drops_the_prefills_copy(
+    caplog, monkeypatch
+):
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
     with atom_without_aiter() as load:
         engine_core = load("atom.model_engine.engine_core")
         types = load("atom.model_engine.disagg_types")
@@ -294,7 +326,10 @@ def test_rapidserve_answers_a_refused_request_and_drops_the_prefills_copy():
         decode._d2p_sock = SimpleNamespace(send=lambda raw: sent.append(raw))
         refused, taken = request(LIMIT, 1, 0), request(9, 1, 0)
         decode.input_queue.put([refused, taken])
-        assert decode.pull_and_process_input_queue() is False
+        with caplog.at_level(logging.INFO, logger="atom"):
+            assert decode.pull_and_process_input_queue() is False
+        assert f"seq {refused.id} refused" in caplog.text
+        assert caplog.text.count("waiting for prefill") == 1
         assert decode.output_queue.get_nowait() == [refused]
 
         prefill = object.__new__(engine_core.PrefillEngineCore)
