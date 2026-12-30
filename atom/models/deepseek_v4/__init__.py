@@ -2513,8 +2513,7 @@ class DeepseekV4Attention(nn.Module):
 
         Split out of the attention body so it can run one graph piece earlier, in
         the compiled dense piece, via the opaque `v4_qk_norm_rope` op -- its grid is
-        `q.shape[0]`, `swa_batch_ids` (a mixed step's `batch_id_per_q_token`)
-        covers its rows and only gates the store, and
+        `q.shape[0]`, `batch_id_per_q_token` is `[T]` and only gates the store, and
         `swa_dest_rows` is a whole buffer, so a num_tokens-keyed piece holds it.
 
         Running AHEAD of the compressor is safe: nothing here reads what the
@@ -2536,8 +2535,6 @@ class DeepseekV4Attention(nn.Module):
             if (is_decode and attn_md.swa_dest_rows is not None)
             else None
         )
-        # A mixed step's prefill rows are masked in `batch_id_per_q_token` alone.
-        write_ids = attn_md.batch_id_per_q_token if mixed else attn_md.swa_batch_ids
         # Single kernel fuses per-head Q RMSNorm (weightless) + KV RMSNorm
         # (weighted) + GPT-J interleaved RoPE on the tail rd dims. Dispatches
         # to flydsl when the shape matches (V4-Pro is always V4-Pro shape →
@@ -2575,7 +2572,7 @@ class DeepseekV4Attention(nn.Module):
             quant_q=False,
             quant_k=False,
             fp8_2buff=self.kv_fp8,
-            batch_id_per_q_token=write_ids if is_decode else None,
+            batch_id_per_q_token=attn_md.batch_id_per_q_token if is_decode else None,
             # Where each token's own KV row goes, built once per forward for
             # this layer's compress class. The fused write takes the row rather
             # than the slot because a window row is no longer `slot * cs +
@@ -2751,6 +2748,13 @@ class DeepseekV4Attention(nn.Module):
                 k_packed_full, k_rope_full = qkn.k_packed, qkn.k_rope
                 kv_full = qkn.kv
                 positions_full = positions
+            # Row for row with `positions_full`. -1 is a padding token, all an
+            # idle DP rank has: the window write masks it in the kernel, not by
+            # a branch here, which a recorded prefill would fix. The plugins'
+            # bridges set only `batch_id_per_q_token`.
+            batch_ids_full = (
+                attn_md.swa_batch_ids if pcp_on else attn_md.batch_id_per_q_token
+            )
 
             if ratio == 0:
                 kv_indices_prefix = attn_md.kv_indices_prefix_swa
@@ -2826,10 +2830,7 @@ class DeepseekV4Attention(nn.Module):
                 # K source is the PCP all-gathered full extend K (k_*_full); off
                 # PCP it falls back to qkn.k_packed/k_rope (single-rank identical).
                 min(self.window_size, attn_md.max_seqlen_q),
-                # Row for row with `positions_full`. -1 is a padding token, all
-                # an idle DP rank has: the write masks it in the kernel, not by
-                # a branch here, which a recorded prefill would fix.
-                batch_id_per_q_token=attn_md.swa_batch_ids,
+                batch_id_per_q_token=batch_ids_full,
                 k_packed=k_packed_full,
                 k_rope=k_rope_full,
                 pool_rope=self.swa_plane_rope,

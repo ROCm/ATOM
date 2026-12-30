@@ -138,7 +138,7 @@ def _draft_extend_fused_swa_kwargs(attn, attn_md) -> dict | None:
     extra = {
         "fp8_2buff": kv_fp8,
         "swa_dest_rows": dest,
-        "batch_id_per_q_token": attn_md.swa_batch_ids,
+        "batch_id_per_q_token": getattr(attn_md, "batch_id_per_q_token", None),
     }
     if kv_fp8:
         extra["swa_nope_scale_buff"] = getattr(attn, "swa_kv", None)
@@ -295,7 +295,6 @@ def patch_deepseek_v4_attention_for_sglang(attn: nn.Module) -> None:
 
                 for name in (
                     "batch_id_per_q_token",
-                    "swa_batch_ids",
                     "skip_prefix_len_csa",
                 ):
                     slice_attr(name, num_real)

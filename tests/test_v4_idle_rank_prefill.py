@@ -12,10 +12,8 @@ a decode's does. The writes run here through `swa_write`'s pure-PyTorch
 reference, on planes laid out by the real geometry, so no device is needed; the
 kernel against that reference is in tests/gpu/test_swa_write_ring.py."""
 
-import ast
 import sys
 from functools import partial
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,7 +21,6 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-import atom
 from atom.model_ops.attentions.pool_layout.v4_pool_geometry import UnifiedPoolGeometry
 from atom.utils.forward_context import AttnState
 
@@ -247,37 +244,6 @@ def test_pcp_keeps_the_whole_map_for_the_window_write(
     whole = [0] * scheduled + [-1] * (running + 1 - scheduled)
     assert metadata.swa_batch_ids.tolist() == whole
     assert metadata.batch_id_per_q_token.tolist() == whole[rank::2]
-
-
-def _sets(function, field):
-    """How often ``function`` assigns ``<metadata>.<field>``."""
-    return sum(
-        isinstance(target, ast.Attribute) and target.attr == field
-        for node in ast.walk(function)
-        if isinstance(node, ast.Assign)
-        for target in node.targets
-    )
-
-
-def test_every_v4_producer_of_batch_ids_sets_the_window_write_s():
-    """The window writes read `swa_batch_ids` alone, and it is None until set. So a
-    function of V4's or its plugins' that sets a step's `batch_id_per_q_token`
-    sets both, on each of its branches."""
-    producers, missing = [], []
-    for path in sorted(Path(atom.__file__).parent.rglob("*.py")):
-        name = path.as_posix()
-        if "deepseek_v4" not in name or "deepseek_v41" in name:
-            continue
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if not isinstance(node, ast.FunctionDef):
-                continue
-            branches = _sets(node, "batch_id_per_q_token")
-            if not branches:
-                continue
-            producers.append(node.name)
-            if _sets(node, "swa_batch_ids") < branches:
-                missing.append(f"{path.name}:{node.name}")
-    assert producers and not missing, missing
 
 
 # ---- the writes, at their call sites
