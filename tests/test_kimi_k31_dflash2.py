@@ -356,7 +356,7 @@ def test_kimi_decoder_layer_differs_from_dflash2_only_in_its_attention(
             )
     assert type(gqa.self_attn) is _GQA
     assert gqa.self_attn.args == (draft, 3, "quant")
-    assert gqa.self_attn.kwargs == {"prefix": "layers.3.self_attn", "block_size": 8}
+    assert gqa.self_attn.kwargs == {"prefix": "layers.3.self_attn"}
     # MLA is unquantized and takes no block width.
     assert type(mla.self_attn) is _MLA
     assert mla.self_attn.args == (draft, 3)

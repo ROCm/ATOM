@@ -247,6 +247,9 @@ def test_dflash2_block_head_stages_draw_counters_from_the_anchors(monkeypatch):
         draw_counter_positions=torch.zeros(batch, length, dtype=torch.int64),
     )
     model = SimpleNamespace(block_size=length + 1, dflash2_sampling=binding)
+    model._check_num_draft = lambda num_draft: (
+        model_module.DFlash2Model._check_num_draft(model, num_draft)
+    )
     model.stage_dflash2_draw_counter_positions = lambda positions, num_draft: model_module.DFlash2Model.stage_dflash2_draw_counter_positions(
         model, positions, num_draft
     )

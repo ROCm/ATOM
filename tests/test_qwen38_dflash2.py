@@ -848,7 +848,6 @@ def test_attention_writes_every_row_of_the_current_query_block(monkeypatch):
     the step's slots past the block's rows left alone; a row count that is not
     the slot count is refused before the launch."""
     mod = _attention()
-    forward_context = _LOAD("atom.utils.forward_context")
     attention, writes = _kv_writing_attention(mod, monkeypatch)
     rows = 16
     qkv = torch.arange(rows * 8, dtype=torch.float32).view(rows, 8)
@@ -866,7 +865,7 @@ def test_attention_writes_every_row_of_the_current_query_block(monkeypatch):
         max_seqlen_k=40,
     )
     monkeypatch.setattr(
-        forward_context,
+        mod,
         "get_forward_context",
         lambda: types.SimpleNamespace(attn_metadata=metadata),
     )
