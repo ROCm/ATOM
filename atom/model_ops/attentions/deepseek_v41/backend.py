@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.model_hooks import DecodeRound
+from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_loader.weight_utils import local_model_dir
 from atom.model_ops.attentions.backends import (
@@ -24,6 +24,7 @@ from atom.model_ops.attentions.backends import (
 from atom.model_ops.attentions.deepseek_v4_attn import (
     DeepseekV4AttentionMetadataBuilder,
 )
+from atom.model_ops.attentions.deepseek_v41.prefill_tile import _prefill_query_tile
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_pool, state_pool
 from atom.model_ops.deepseek_v41.score_workspace import ScoreWorkspace
 from atom.model_ops.engram.device.hashing import (
@@ -37,7 +38,7 @@ from atom.model_ops.engram.device.staging import (
     EngramStep,
     engram_staging,
 )
-from atom.model_ops.v4_kernels import make_compress_plans
+from atom.model_ops.v4_kernels import make_compress_plans, move_compress_plans
 from atom.models.deepseek_v41.bounded_replay import (
     ReplayPlan,
     decoder_replay_unsupported,
@@ -68,6 +69,18 @@ from .score_planner import ScorePlanner
 
 logger = logging.getLogger("atom")
 
+
+def _single_step_planned(model_runner) -> bool:
+    """Whether the gfx1250 single-launch decode step will wrap this runner's
+    model (``mono.gfx1250``). Taken once, here: its install, right after this
+    builder is made, reads the builder's copy."""
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    return gfx1250.single_step_planned(
+        model_runner.config, getattr(model_runner, "drafter", None)
+    )
+
+
 # the forward_vars buffer of Engram's live count and dead flags (``EngramStep``)
 ENGRAM_ROWS = "v41_engram_rows"
 # the prefix of the step buffers a bounded replay's decoder rows publish into
@@ -95,7 +108,6 @@ class _Unsettled:
     metadata: object
     final_heads: Callable
     planners: tuple
-    compress_plans: Callable | None
     group: object
     state_owed: bool = False
 
@@ -132,13 +144,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     _populate_state_slot_mappings = (
         DeepseekV4AttentionMetadataBuilder._populate_state_slot_mappings
     )
-    # Borrowed the same way, and for the same reason: it reads
-    # `_unique_compress_ratios_overlap` and the `v4_*_plan_{ratio}` buffers,
-    # which the property and `__init__` below supply under V4's names.
-    _build_compress_plans = DeepseekV4AttentionMetadataBuilder._build_compress_plans
-    # An index key is rotated at its compression group's first token, not at
-    # its own, so the plan has to publish those positions.
-    _publishes_key_rope = True
 
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
         # Plans, state slots and step rows: one group for a prefill's and a
@@ -308,6 +313,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if score_planner is not None:
             score_planner.workspace = self.score_workspace
+        # the single-launch decode step's one verdict: the Engram staging below
+        # and the step's install (``install_single_step``) both read it
+        self.single_step_planned = _single_step_planned(model_runner)
         self.cache = self.copies = self.engram = None
         self.dummy_weights = bool(model_runner.config.load_dummy)
         if not self.dummy_weights and self.config.engram_layer_ids:
@@ -316,6 +324,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.config,
                 self.max_num_batched_tokens,
                 self.device,
+                # a persistent single-launch decode step (gfx1250 mono) cannot
+                # share the GPU with a side-stream collective: decided here,
+                # before the staging's storage and IPC registration
+                side_stream_collective=not self.single_step_planned,
             )
 
     step_planners = ()
@@ -344,14 +356,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         self.model_runner.forward_vars.update(planner.buffers(self.device, "v41_step"))
         self.step_planners = (*self.step_planners, planner)
 
-    # V4's plan builder asks for the ratio set under this name.
-    _unique_compress_ratios_overlap = property(
-        lambda self: self.geometry.compress_ratios
-    )
-
     @staticmethod
     def _compress_plan_buffers(geometry, max_num_batched_tokens, max_bs, device):
-        """Fixed-address plan buffers under V4's names, sized for prefill.
+        """Fixed-address plan buffers, sized for prefill.
 
         A forward writes into these and slices the grid down; the pointers
         never move, which is what lets a captured graph replay another step's
@@ -412,6 +419,44 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             key_rope.copy_to_gpu()
             buffers[names["key_rope"]] = key_rope
         return buffers
+
+    def _plan_buffers(self, buffers):
+        """`make_compress_plans`'s ``plan_buffers`` among ``buffers``, by ratio
+        and role."""
+        return {
+            ratio: {
+                role: buffers[name]
+                for role, name in _compress_plan_buffer_names(ratio).items()
+            }
+            for ratio, _ in self.geometry.compress_ratios
+        }
+
+    def _compress_plans(
+        self,
+        spans,
+        buffers,
+        *,
+        group,
+        extra_write,
+        write_from,
+        running_bs=None,
+        max_q_len=None,
+    ):
+        """``spans``' compression plans (`make_compress_plans`), staged into
+        ``buffers``' plan buffers and counted into ``group``. ``running_bs`` /
+        ``max_q_len``: the fixed grid of a step a graph records; neither for a
+        prefill's tight one."""
+        return make_compress_plans(
+            np.asarray([span.length for span in spans], dtype=np.int32),
+            np.asarray([span.end for span in spans], dtype=np.int32),
+            self.geometry.compress_ratios,
+            plan_buffers=self._plan_buffers(buffers),
+            group=group,
+            running_bs=running_bs,
+            max_q_len=max_q_len,
+            extra_write=extra_write,
+            write_from=write_from,
+        )
 
     @staticmethod
     def _engram_rows_buffer(max_num_batched_tokens, device):
@@ -623,14 +668,17 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # The STATE slot travels as one slot-indexed region the connector
         # writes straight across (`src_slot * unit` to `dst_slot * unit`). The
         # consumer posts the write only once its device ran the in-flight step
-        # of the slot's previous tenant (`MooncakeConnector._post_write_requests`).
+        # of the slot's previous tenant
+        # (`MooncakeConnector._post_queued_write_requests`,
+        # `MoRIIOFabricConnector._start_gated_recvs`).
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+        from atom.models.deepseek_v41.config import V41_PD_CONNECTORS
 
         states = self.cache.state_regions
-        p_d = any(
-            name == "mooncake"
-            for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
-        )
+        # MoRIIO is admitted only with `moriio_backend` fabric (`moriio_fabric`),
+        # which moves these in the PAGE batch.
+        leaves = KVConnectorFactory.leaf_connectors(runner.config) or ()
+        p_d = not V41_PD_CONNECTORS.isdisjoint(name for name, _ in leaves)
         return KVTransferTensors(
             pages=pages,
             # `lmcache_mp` moves STATE through `execute_paged_state_copies`.
@@ -846,22 +894,20 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # so without the slack the plan drops what a rejection re-exposes.
         # A lean step (`RoundService.LEAN`) has none: nothing it runs reads them.
         lean = service >= RoundService.LEAN
-
-        def compress_plans(spans):
-            if lean:
-                return None
-            return self._build_compress_plans(
-                np.asarray([span.length for span in spans], dtype=np.int32),
-                np.asarray([span.end for span in spans], dtype=np.int32),
+        plans = (
+            None
+            if lean
+            else self._compress_plans(
+                spans,
+                self.model_runner.forward_vars,
+                group=group,
+                # Idle ranks replay the same write grid as verifying peers.
+                extra_write=self.geometry.speculative_tokens if tentative else 0,
                 write_from=resumes,
                 running_bs=None if max_q_len is None else running_bs,
                 max_q_len=max_q_len,
-                # Idle ranks replay the same write grid as verifying peers.
-                extra_write=self.geometry.speculative_tokens if tentative else 0,
-                group=group,
             )
-
-        plans = compress_plans(spans)
+        )
         live = offset if engram_live and not batch.is_dummy_run else 0
         self._stage(
             ENGRAM_ROWS,
@@ -894,6 +940,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
+        if not step.decode:
+            step.query_tile = _prefill_query_tile(running_bs)
         ubatch_slices = ubatch_slices or ()
         ubatch_groups = tuple(
             f"ub{i}_prefill_metadata" for i in range(len(ubatch_slices))
@@ -929,15 +977,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         if decode_round is not None:
             decode_round.laid_out(metadata)
         # every step's: none left over from one that never reached the take
+        planners = () if lean else self.step_planners
         self._unsettled = (
             None
             if final_heads is None
-            else _Unsettled(
-                batch, spans, metadata, final_heads,
-                () if lean else self.step_planners,
-                None if lean else compress_plans, group,
-            )
-        )  # fmt: skip
+            else _Unsettled(batch, spans, metadata, final_heads, planners, group)
+        )
         return metadata, step.positions
 
     def take_spec_status(self, processor) -> None:
@@ -950,14 +995,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
     def _settle(self, u: "_Unsettled") -> None:
         """An unsettled step at its final heads: the requests moved there
-        (`_settle_heads`) and their compress plans rebuilt, the step published,
-        then the state that reads where they start prepared (``state_owed``:
-        `prepare_model_inputs` left it)."""
+        (`_settle_heads`), the step published, then the state that reads where
+        they start prepared (``state_owed``: `prepare_model_inputs` left it)."""
         metadata = u.metadata
         step = metadata.step
-        moved = self._settle_heads(u.batch, u.spans, step, u.final_heads(), u.planners)
-        if moved and u.compress_plans is not None:
-            step.plans = u.compress_plans(u.spans)
+        self._settle_heads(u.batch, u.spans, step, u.final_heads(), u.planners)
         metadata.max_seqlen_k = max((span.end for span in step.requests), default=0)
         if u.group is not None:
             u.group.publish()
@@ -966,19 +1008,20 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
     def _settle_heads(self, batch, spans, step, heads, planners):
         """Move ``spans`` (in place) and their staged ``step`` to ``heads``,
-        before the step is published: the positions and what the planners lay
-        out over them are restaged (`stage_positions`). True when a request
-        moved, its compress plans then the caller's to rebuild. Nothing else
-        a step stages depends on where its requests start."""
+        before the step is published, restaging what a position decides: the
+        positions, visible counts and the planners' tables over them
+        (`stage_positions`), and the compress plans' positions and boundaries
+        (`move_compress_plans`). Nothing else a step stages depends on where
+        its requests start."""
         if batch.is_dummy_run:  # fabricated requests have no verdict to move them
-            return False
+            return
         moved = False
         for i, (span, head) in enumerate(zip(spans, heads.tolist())):
             if span.position != head:
                 spans[i] = replace(span, position=head)
                 moved = True
         if not moved:
-            return False
+            return
         buffers = self.model_runner.forward_vars
         step.request_positions, _, step.planned_host = stage_positions(
             spans,
@@ -989,8 +1032,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             tuple(ratio for ratio, _ in self.geometry.compress_ratios),
             planners,
         )
+        if step.plans:
+            step.plans = move_compress_plans(
+                step.plans,
+                self._plan_buffers(buffers),
+                buffers["positions"].np[: step.scheduled_tokens],
+                step.request_resumes,
+            )
         step.requests = tuple(spans)
-        return True
 
     def _publish_decoder(self, step, rows, cache, running_bs):
         """The `ReplayPlan` of the rows a replaying prefill's decoder runs on:
@@ -1048,6 +1097,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             group.publish()
         tail.request_floors = tail.request_positions.astype(np.int32)
         tail.request_cached_until = np.zeros(len(spans), np.int32)
+        # The tile the whole step took: the tail's last layer queries one row a
+        # request of ``running_bs``, not of the finishing requests alone.
+        tail.query_tile = step.query_tile
         # This tail runs prefill attention, but bypasses cache.begin_step().
         # Bind the same reserved source before eager execution or graph capture.
         cache._reserve_prefill_window(tail)
@@ -1313,21 +1365,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if cache.workspace is not None:
             step.tile_workspace = cache.workspace.tile_slice(ts)
+        step.query_tile = parent.query_tile
         step.prefill_window_staging = self._ubatch_prefill_window_staging[ubatch_idx]
-        step.plans = make_compress_plans(
-            np.asarray([span.length for span in spans], dtype=np.int32),
-            np.asarray([span.end for span in spans], dtype=np.int32),
-            self.geometry.compress_ratios,
-            plan_buffers={
-                ratio: {
-                    role: buffers[name]
-                    for role, name in _compress_plan_buffer_names(ratio).items()
-                }
-                for ratio, _ in self.geometry.compress_ratios
-            },
-            group=group,
-            extra_write=0,
-            write_from=resumes,
+        step.plans = self._compress_plans(
+            spans, buffers, group=group, extra_write=0, write_from=resumes
         )
         step.request_floors = parent.request_floors[rs].copy()
         step.request_cached_until = parent.request_cached_until[rs].copy()
@@ -1579,7 +1620,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         geometry = self.cache.geometry
         start = geometry.window_size
         pages = -(-(start + max_q_len) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(bs)),
             num_scheduled_tokens=(max_q_len,) * bs,
@@ -1670,7 +1711,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             raise RuntimeError("Allocate the serving cache before graph capture")
         count, tokens = len(lengths), sum(lengths)
         pages = -(-max(lengths) // self.block_size)
-        batch = SimpleNamespace(
+        batch = CaptureBatch(
             is_dummy_run=False,
             req_ids=tuple(range(count)),
             num_scheduled_tokens=lengths,

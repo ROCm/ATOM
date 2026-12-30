@@ -91,9 +91,9 @@ def test_explicit_mask_graph_replay_observes_new_mask_and_logits():
         )
 
     run()
-    from aiter.jit.utils.chip_info import get_gfx
+    from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    stride = 64 if get_gfx().startswith("gfx9") else 1
+    stride = 64 if get_gfx_runtime().startswith("gfx9") else 1
     torch.testing.assert_close(
         ids,
         (torch.arange(6, dtype=torch.int32, device="cuda") * stride).expand(rows, 6),

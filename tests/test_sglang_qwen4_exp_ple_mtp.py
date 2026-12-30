@@ -1010,6 +1010,13 @@ def test_decode_radix_tracking_copies_ple_once_at_last_gdn_layer_in_both_branche
     stub_chunk.pop_last_intermediate_states = lambda *a, **kw: None
     monkeypatch.setitem(sys.modules, "atom.model_ops.fla_ops.chunk", stub_chunk)
 
+    stub_front = ModuleType("atom.model_ops.fla_ops.gdn_prefill_front")
+    stub_front.FrontSchedule = object
+    stub_front.try_prefill_front = lambda *a, **kw: None
+    monkeypatch.setitem(
+        sys.modules, "atom.model_ops.fla_ops.gdn_prefill_front", stub_front
+    )
+
     sys.modules["atom.model_ops.fla_ops.replayssm"].replayssm_gated_delta_rule = (
         lambda *a, **kw: None
     )

@@ -24,13 +24,22 @@ from atom.kv_transfer.offload._offload_common import (
 from atom.kv_transfer.offload.chunked_scheduler import (
     ChunkedOffloadSchedulerBase,
 )
+from atom.kv_transfer.offload.mp.chunk_hashes import (
+    HashedPrompt,
+    chunk_hashes_enabled,
+    hashed_prompt,
+)
 from atom.kv_transfer.offload.mp.deployment import (
     _extra_config,
     _make_scheduler_adapter,
     _mp_session_id,
     _validate_mp_config,
 )
-from atom.kv_transfer.offload.mp.lookup import _DEFAULT_READ_TTL_S, _MPLookupClient
+from atom.kv_transfer.offload.mp.lookup import (
+    _DEFAULT_READ_TTL_S,
+    PromptTokens,
+    _MPLookupClient,
+)
 from atom.kv_transfer.offload.mp.lookup_driver import _LockedAdapter
 from atom.kv_transfer.offload.mp.metadata import MPOffloadMetadata, MPReqMeta
 from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, TokenShipper
@@ -77,6 +86,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         adapter = _make_scheduler_adapter(
             config, checkpoint_spec=checkpoint_spec, images=images
         )
+        raw_adapter = adapter
         lock = None
         driver_window = None
         if envs.OFFLOAD_MP_LOOKUP_THREAD:
@@ -86,6 +96,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             driver_window = envs.OFFLOAD_MP_LOOKUP_WINDOW
         try:
             extra = _extra_config(config)
+            self._use_chunk_hashes = chunk_hashes_enabled(extra, raw_adapter)
             timeout = float(extra.get("lmcache.mp.lookup_timeout", 30.0))
             poll_interval = float(extra.get("lmcache.mp.lookup_poll_interval", 0.01))
             read_ttl_s = float(
@@ -168,7 +179,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
                 **tier_lookup_kwargs(seq),
             )
 
-    def _offered_tokens(self, seq: Any) -> list[int] | None:
+    def _offered_tokens(self, seq: Any) -> PromptTokens | None:
         """The prompt to look up, or None once `seq` stopped waiting for one.
 
         Runs on the driver thread; reads only the request's own fields.
@@ -357,7 +368,17 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         seq.offload_load_start_tokens = int(seq.num_cached_tokens)
         return operation
 
-    def _transfer_tokens(self, seq: Any, end: int) -> ShippedTokens:
+    def _lookup_token_ids(self, seq: Any) -> PromptTokens:
+        end = self._lookup_len(seq)
+        if getattr(self, "_use_chunk_hashes", False):
+            return hashed_prompt(seq, self.chunk_size, end)
+        # The slice is already a copy. An `array` stays one: LMCache packs it into
+        # its key without an int object per token.
+        return seq.token_ids[:end]
+
+    def _transfer_tokens(self, seq: Any, end: int) -> ShippedTokens | HashedPrompt:
+        if getattr(self, "_use_chunk_hashes", False):
+            return hashed_prompt(seq, self.chunk_size, end)
         return self._token_shipper.ship(seq, end)
 
     def build_connector_meta(self) -> MPOffloadMetadata:

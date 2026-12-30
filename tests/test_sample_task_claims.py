@@ -8,7 +8,11 @@ explored (a finished CTA's place taken by one not yet started, in any order).
 * ``split`` (`q_select_and_sample`), at every residency (the CTAs a GPU
   runs at once): a token's units, each a CTA's, claimed with a constant tag,
   a unit no CTA holds claimed and run by a CTA whose pass-0 wait would be on
-  it; the counter's units staged and CTAs finished.
+  it; each unit's entries staged with the token's staging tag (none from a
+  unit that selects none), polled by unit 0's holder, which samples --
+  unit 0's entries, where its own CTA holds it and takes no rescue, kept in
+  that CTA's threads; the counter's CTAs finished, the last of them
+  zeroing the words and moving the tag on.
 * over TP ranks (`markov_sample_across_ranks`), two launches in a row, one
   CTA of a rank resident at a time: a rank's tasks claimed with the launch's
   tag, a token's candidates and an owned token's sampling each run only
@@ -16,7 +20,8 @@ explored (a finished CTA's place taken by one not yet started, in any order).
 
 Every interleaving finishes (no reachable state but the final one leaves
 every CTA blocked, and no state returns to itself through others); each
-unit is staged and each owned token sampled exactly once; no candidates are
+unit's entries are handed to the sampler (staged, or kept in its threads)
+and each owned token sampled exactly once; no candidates are
 read past their overwrite; the words are left as the next launch takes
 them."""
 
@@ -77,15 +82,38 @@ class SplitCta(NamedTuple):
     mask: tuple
     rescue_index: int
     is_last_to_finish: bool
+    #: the staging tag read at its start (`_staging_tag`)
+    tag: int
 
 
 class Split(NamedTuple):
     claims: tuple
     arrived: tuple  # (pass 0, pass 1), a flag a unit
-    counter: tuple  # (units staged, CTAs finished)
-    staged: tuple
+    counter: int  # CTAs finished
+    #: the staging tag word (`STAGING_TAG_WORD`)
+    tag_word: int
+    #: the times each unit's entries were handed to the sampler
+    num_hand_offs: tuple
+    #: the tag of each unit's staged entries (0: none staged)
+    entries: tuple
+    #: whether each unit's entries are kept in the sampler's threads, none
+    #: staged (`q_select_and_sample`'s ``hand_off_own_unit``)
+    is_kept_in_threads: tuple
     num_samples: int
     ctas: tuple  # None not started, "done", else a SplitCta
+
+
+class SplitShape(NamedTuple):
+    num_units: int
+    num_resident_ctas: int
+    #: the units that select no entry, so stage none
+    empty_units: tuple = ()
+    #: False: every wave spins on its unit whether or not a CTA holds it
+    #: (a positive control's wait)
+    checks_claims: bool = True
+    #: True: the sampler zeroes the arrival words past its sampling (a
+    #: positive control's broken protocol), not the last CTA to finish
+    is_arrival_cleared_by_sampler: bool = False
 
 
 def put(state: Split, pass_index: int, unit: int) -> Split:
@@ -135,31 +163,70 @@ def split_rescue(state: Split, cta: SplitCta):
     return [(state._replace(claims=claims), following)]
 
 
-def split_finish(state: Split, cta: SplitCta):
-    """`_finish`, then the sampler's words and the last CTA to finish's."""
+def split_stage(state: Split, cta: SplitCta, shape: SplitShape):
+    """Past the pass-1 wait: the held units' entries handed off -- unit 0's,
+    where it is the CTA's own (its first held) and the CTA takes no rescue,
+    kept in its threads; any other's staged (entries of the CTA's tag where
+    the unit selects any) -- then unit 0's holder polls the staged."""
+    num_hand_offs, entries, is_kept_in_threads = (
+        state.num_hand_offs,
+        state.entries,
+        state.is_kept_in_threads,
+    )
+    keeps_unit_0 = cta.held[:1] == (0,) and not cta.mask
+    for unit in cta.held:
+        num_hand_offs = replace_at(num_hand_offs, unit, num_hand_offs[unit] + 1)
+        if unit == 0 and keeps_unit_0:
+            is_kept_in_threads = replace_at(is_kept_in_threads, unit, True)
+        elif unit not in shape.empty_units:
+            entries = replace_at(entries, unit, cta.tag)
+    pc = "poll" if 0 in cta.held else "finish"
+    handed = state._replace(
+        num_hand_offs=num_hand_offs,
+        entries=entries,
+        is_kept_in_threads=is_kept_in_threads,
+    )
+    return [(handed, cta._replace(pc=pc))]
+
+
+def split_finish(state: Split, cta: SplitCta, shape: SplitShape):
+    """The sampler's poll, its add and its sampling; any other CTA's
+    `_finish`; then the last CTA to finish's words."""
     num_units = len(state.claims)
-    if cta.pc == "finish":
-        units_staged, finished = state.counter
-        num_units_held = len(cta.held)
-        is_sampler = num_units_held > 0 and units_staged + num_units_held == num_units
-        is_last_to_finish = finished + 1 == num_units
-        pc = "sample" if is_sampler else "clear" if is_last_to_finish else None
-        following = (
-            cta._replace(pc=pc, is_last_to_finish=is_last_to_finish) if pc else "done"
-        )
-        counter = (units_staged + num_units_held, finished + 1)
-        return [(state._replace(counter=counter), following)]
+    cleared = ((False,) * num_units,) * 2
+    if cta.pc == "poll":
+        staged_units = [
+            unit
+            for unit in range(num_units)
+            if unit not in shape.empty_units and not state.is_kept_in_threads[unit]
+        ]
+        if any(state.entries[unit] != cta.tag for unit in staged_units):
+            return []
+        return [(state, cta._replace(pc="add"))]
+    if cta.pc in ("add", "finish"):
+        is_last_to_finish = state.counter + 1 == num_units
+        following = cta._replace(is_last_to_finish=is_last_to_finish)
+        if cta.pc == "add":
+            following = following._replace(pc="sample")
+        elif is_last_to_finish:
+            following = following._replace(pc="clear")
+        else:
+            following = "done"
+        return [(state._replace(counter=state.counter + 1), following)]
     if cta.pc == "sample":
-        assert state.staged == (1,) * num_units, state
-        cleared = ((False,) * num_units,) * 2
+        sampled = state._replace(num_samples=state.num_samples + 1)
+        if shape.is_arrival_cleared_by_sampler:
+            sampled = sampled._replace(arrived=cleared)
         following = cta._replace(pc="clear") if cta.is_last_to_finish else "done"
-        sampled = state._replace(num_samples=state.num_samples + 1, arrived=cleared)
         return [(sampled, following)]
     assert cta.pc == "clear", cta
-    return [(state._replace(counter=(0, 0), claims=(0,) * num_units), "done")]
+    words = state._replace(counter=0, claims=(0,) * num_units, tag_word=cta.tag)
+    if not shape.is_arrival_cleared_by_sampler:
+        words = words._replace(arrived=cleared)
+    return [(words, "done")]
 
 
-def split_steps(state: Split, cta_idx: int, cta: SplitCta, checks_claims: bool):
+def split_steps(state: Split, cta_idx: int, cta: SplitCta, shape: SplitShape):
     """CTA ``cta_idx``'s next steps (its unit ``cta_idx``): [(the state past
     it, the CTA past it)]."""
     if cta.pc == "claim":
@@ -171,7 +238,7 @@ def split_steps(state: Split, cta_idx: int, cta: SplitCta, checks_claims: bool):
     if cta.pc == "put0":
         return [(put(state, 0, cta_idx), cta._replace(pc="check"))]
     if cta.pc == "check":
-        return split_check(state, cta, checks_claims)
+        return split_check(state, cta, shape.checks_claims)
     if cta.pc in ("rescue", "rescue_put"):
         return split_rescue(state, cta)
     if cta.pc == "rescued":
@@ -186,63 +253,75 @@ def split_steps(state: Split, cta_idx: int, cta: SplitCta, checks_claims: bool):
     if cta.pc == "wait1":
         if not all(state.arrived[1]):
             return []
-        staged = state.staged
-        for unit in cta.held:
-            staged = replace_at(staged, unit, staged[unit] + 1)
-        return [(state._replace(staged=staged), cta._replace(pc="finish"))]
-    return split_finish(state, cta)
+        return split_stage(state, cta, shape)
+    return split_finish(state, cta, shape)
 
 
-def split_successors(state: Split, resident: int, checks_claims: bool):
+def split_successors(state: Split, shape: SplitShape):
     num_units = len(state.claims)
     running = sum(cta not in (None, "done") for cta in state.ctas)
     out = []
     for cta_idx, cta in enumerate(state.ctas):
-        if cta is None and running < resident:
-            started = SplitCta("claim", (), (BINS,) * num_units, (), 0, False)
+        if cta is None and running < shape.num_resident_ctas:
+            started = SplitCta(
+                "claim", (), (BINS,) * num_units, (), 0, False, state.tag_word + 1
+            )
             out.append(state._replace(ctas=replace_at(state.ctas, cta_idx, started)))
         if cta in (None, "done"):
             continue
         out += [
             following._replace(ctas=replace_at(following.ctas, cta_idx, after))
-            for following, after in split_steps(state, cta_idx, cta, checks_claims)
+            for following, after in split_steps(state, cta_idx, cta, shape)
         ]
     return out
 
 
-def split_final(state: Split) -> bool:
+def split_final(state: Split, shape: SplitShape) -> bool:
     if not all(cta == "done" for cta in state.ctas):
         return False
     num_units = len(state.claims)
     assert state.num_samples == 1, state
-    assert state.staged == (1,) * num_units, state
+    assert state.num_hand_offs == (1,) * num_units, state
+    assert not any(state.is_kept_in_threads[1:]), state
+    assert state.entries == tuple(
+        0 if unit in shape.empty_units or state.is_kept_in_threads[unit] else 1
+        for unit in range(num_units)
+    ), state
     assert state.claims == (0,) * num_units, state
-    assert state.counter == (0, 0), state
+    assert state.counter == 0, state
+    assert state.tag_word == 1, state
     assert state.arrived == ((False,) * num_units,) * 2, state
     return True
 
 
-def explore_split(num_units: int, resident: int, checks_claims: bool = True) -> int:
+def explore_split(shape: SplitShape) -> int:
+    num_units = shape.num_units
     initial = Split(
         claims=(0,) * num_units,
         arrived=((False,) * num_units,) * 2,
-        counter=(0, 0),
-        staged=(0,) * num_units,
+        counter=0,
+        tag_word=0,
+        num_hand_offs=(0,) * num_units,
+        entries=(0,) * num_units,
+        is_kept_in_threads=(False,) * num_units,
         num_samples=0,
         ctas=(None,) * num_units,
     )
     return explore(
         initial,
-        lambda state: split_successors(state, resident, checks_claims),
-        split_final,
+        lambda state: split_successors(state, shape),
+        lambda state: split_final(state, shape),
     )
 
 
 @pytest.mark.parametrize(
-    "num_units, resident", [(2, 1), (2, 2), (3, 1), (3, 2), (3, 3)]
+    "num_units, num_resident_ctas", [(2, 1), (2, 2), (3, 1), (3, 2), (3, 3)]
 )
-def test_a_split_token_finishes_at_any_residency(num_units, resident):
-    assert explore_split(num_units, resident) > 1
+@pytest.mark.parametrize("empty", ["none", "unit 0", "the last unit"])
+def test_a_split_token_finishes_at_any_residency(num_units, num_resident_ctas, empty):
+    empty_units = {"none": (), "unit 0": (0,), "the last unit": (num_units - 1,)}
+    shape = SplitShape(num_units, num_resident_ctas, empty_units[empty])
+    assert explore_split(shape) > 1
 
 
 def test_split_waves_spinning_on_every_unit_block_below_full_residency():
@@ -250,7 +329,17 @@ def test_split_waves_spinning_on_every_unit_block_below_full_residency():
     running CTA or not, blocks where the token's units are not all
     resident."""
     with pytest.raises(AssertionError, match="blocked"):
-        explore_split(3, 2, checks_claims=False)
+        explore_split(SplitShape(3, 2, checks_claims=False))
+
+
+def test_a_sampler_zeroing_the_arrival_words_can_block_a_unit_with_no_entry():
+    """The positive control: the sampler zeroing the arrival words past its
+    sampling blocks a CTA whose unit stages no entry, still in its pass-1
+    wait as the sampler polls the other units' entries."""
+    with pytest.raises(AssertionError, match="blocked"):
+        explore_split(
+            SplitShape(2, 2, empty_units=(1,), is_arrival_cleared_by_sampler=True)
+        )
 
 
 # -- over TP ranks: two launches in a row --------------------------------------
@@ -260,7 +349,7 @@ class Shape(NamedTuple):
     tp_size: int
     num_tokens: int
     grid: int
-    resident: int
+    num_resident_ctas: int
     #: the task positions of a wait's segment, a wave's lanes
     #: (`_spin_or_claim`)
     wave_size: int = 2
@@ -473,7 +562,7 @@ def across_successors(world: Across, shape: Shape):
         ctas = world.ctas[rank]
         running = sum(cta not in (None, "done") for cta in ctas)
         for cta_idx, cta in enumerate(ctas):
-            if cta is None and running < shape.resident:
+            if cta is None and running < shape.num_resident_ctas:
                 out.append(set_cta(world, rank, cta_idx, (0, 0, ())))
             if cta in (None, "done"):
                 continue
@@ -519,13 +608,13 @@ def explore_across(shape: Shape) -> int:
 
 
 @pytest.mark.parametrize(
-    "num_tokens, grid, resident",
+    "num_tokens, grid, num_resident_ctas",
     [(2, 1, 1), (2, 2, 1), (3, 2, 1), (3, 3, 1)],
 )
 def test_launches_over_ranks_finish_with_one_cta_resident_a_rank(
-    num_tokens, grid, resident
+    num_tokens, grid, num_resident_ctas
 ):
-    assert explore_across(Shape(2, num_tokens, grid, resident)) > 1
+    assert explore_across(Shape(2, num_tokens, grid, num_resident_ctas)) > 1
 
 
 def test_an_owner_running_whatever_its_verdict_can_hang_the_next_launch():

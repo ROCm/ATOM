@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import xml.etree.ElementTree as ET
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +29,7 @@ from examples.harness.manifest import (
     MetricCheck,
     load,
 )
-from examples.harness.runner import Options, Outcome, Runner
+from examples.harness.runner import Options, Outcome, Runner, Skip
 from examples.harness.site import Host, Rdma, Result, Site, _split_rc, load_site
 
 CATALOG = load()
@@ -326,6 +328,235 @@ def test_a_single_host_example_that_names_the_sites_rdma_needs_it() -> None:
         )
         if "{rdma." in text:
             assert "rdma" in ex.needs, ex.id
+
+
+def test_missing_release_distinguishes_local_build() -> None:
+    runner = Runner(CATALOG, _site(), Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    image = runner.image("release")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, image, CATALOG.get("1"))
+    message = str(exc.value)
+    assert f"docker pull {image.ref}" in message
+    assert "--image release=atomrl:release" in message
+    assert "or build it" not in message
+
+
+def test_missing_release_markdown_keeps_recovery_commands(tmp_path: Path) -> None:
+    runner = Runner(CATALOG, _site(), Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    ex = CATALOG.get("1")
+    image = runner.image("release")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, image, ex)
+    outcome = Outcome(example=ex, status="SKIP", reason=str(exc.value))
+    report.write(tmp_path, {}, [outcome])
+    summary = (tmp_path / "summary.md").read_text()
+    assert f"docker pull {image.ref}" in summary
+    assert "ATOM repository root on the GPU host" in summary
+    assert image.build in summary
+    assert "--image release=atomrl:release" in summary
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"], ids=["lf", "cr", "crlf"])
+def test_multiline_skip_keeps_site_commands_verbatim(
+    tmp_path: Path, newline: str
+) -> None:
+    site = _site()
+    build = f"docker build -t team:stage .{newline}docker tag team:stage team:local"
+    site.images = {
+        "release": {"ref": "team:remote", "build_ref": "team:local", "build": build}
+    }
+    runner = Runner(CATALOG, site, Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    ex = CATALOG.get("1")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), ex)
+    reason = str(exc.value)
+    other = "command | with pipes\n~~~\n```\n<literal> & text"
+    report.write(
+        tmp_path,
+        {},
+        [
+            Outcome(example=ex, status="SKIP", reason=reason),
+            Outcome(example=CATALOG.get("2"), status="SKIP", reason=other),
+        ],
+    )
+    # Reading in text mode would hide CR and CRLF conversion.
+    summary = (tmp_path / "summary.md").read_bytes().decode()
+    assert build in summary and "--image release=team:local" in summary
+    assert "#skip-details-1" in summary and "#skip-details-2" in summary
+    assert f"\n~~~\n{reason}\n~~~\n" in summary
+    assert f"\n~~~~\n{other}\n~~~~\n" in summary
+    skips = ET.parse(tmp_path / "junit.xml").findall("testcase/skipped")
+    assert [item.get("message") for item in skips] == [reason, other]
+
+
+@pytest.mark.parametrize(
+    "newline", ["", "\n", "\r", "\r\n"], ids=["single", "lf", "cr", "crlf"]
+)
+def test_markdown_truncates_error_but_preserves_skip(
+    tmp_path: Path, newline: str
+) -> None:
+    reason = "a" * 299 + "bc" + "d" * 200
+    raw = f"worker{newline}{reason}"
+    flattened = "worker" + (" " if newline else "") + reason
+    report.write(
+        tmp_path,
+        {},
+        [
+            Outcome(example=CATALOG.get("1"), status="ERROR", reason=raw),
+            Outcome(example=CATALOG.get("2"), status="SKIP", reason=reason),
+        ],
+    )
+    summary = (tmp_path / "summary.md").read_text()
+    assert "Skip details" not in summary
+    error, skip = [row for row in summary.splitlines() if row.startswith("| `")]
+    assert error.endswith(f"| {flattened[:300]} |")
+    assert skip.endswith(f"| {reason} |")
+    error_node = ET.parse(tmp_path / "junit.xml").find("testcase/error")
+    assert error_node.get("message") == raw[:500]
+    # XML parsers normalize literal CR and CRLF in element text.
+    assert error_node.text == raw.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def test_missing_local_release_offers_its_own_build() -> None:
+    opts = Options(images={"release": "atomrl:release"})
+    runner = Runner(CATALOG, _site(), opts, None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
+    assert "build_image.sh" in str(exc.value)
+    assert "ATOM repository root on the GPU host" in str(exc.value)
+    assert "--image" not in str(exc.value)
+
+
+def test_custom_release_build_does_not_inherit_catalog_tag() -> None:
+    site = _site()
+    site.images = {"release": {"ref": "team:rl", "build": "docker build -t team:rl ."}}
+    runner = Runner(CATALOG, site, Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
+    assert "docker build -t team:rl" in str(exc.value)
+    assert "atomrl:release" not in str(exc.value)
+
+
+def test_missing_site_image_keeps_full_junit_hint(tmp_path: Path) -> None:
+    site = _site()
+    build = "docker build -t team:local --label note='" + "a&b<>" * 110 + "' ."
+    site.images = {
+        "release": {"ref": "team:remote", "build_ref": "team:local", "build": build}
+    }
+    runner = Runner(CATALOG, site, Options(), None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    ex = CATALOG.get("1")
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), ex)
+    report.write(
+        tmp_path, {}, [Outcome(example=ex, status="SKIP", reason=str(exc.value))]
+    )
+    message = ET.parse(tmp_path / "junit.xml").find("testcase/skipped").get("message")
+    assert message == str(exc.value)
+    assert build in message
+    assert "--image release=team:local" in message
+    assert "ATOM repository root" not in message
+
+
+@pytest.mark.parametrize(
+    "build_ref, cli_ref",
+    [(None, "team:other"), ("team:local", "team:other"), (None, "team:rl")],
+)
+def test_site_build_with_cli_ref(build_ref, cli_ref) -> None:
+    site = _site()
+    build = f"docker build -t {build_ref or 'team:rl'} ."
+    site.images = {"release": {"ref": "team:rl", "build": build}}
+    if build_ref:
+        site.images["release"]["build_ref"] = build_ref
+    opts = Options(images={"release": cli_ref})
+    runner = Runner(CATALOG, site, opts, None)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, runner.image("release"), CATALOG.get("1"))
+    message = str(exc.value)
+    assert f"docker pull {cli_ref}" in message
+    assert "ATOM repository root" not in message
+    if cli_ref == "team:rl":
+        assert build in message
+        assert "--image" not in message
+    elif build_ref:
+        assert build in message
+        assert "--image release=team:local" in message
+    else:
+        assert build not in message
+
+
+@pytest.mark.parametrize("source", ["cli", "site"])
+@pytest.mark.parametrize(
+    "key, alias",
+    [
+        ("dsv4-trainer", "release"),
+        ("release", "dsv4-trainer"),
+        ("release", "verl-plugin"),
+    ],
+)
+def test_missing_image_preserves_alias(source, key, alias) -> None:
+    site, opts = _site(), Options()
+    if source == "cli":
+        opts.images[key] = f"@{alias}"
+    else:
+        site.images = {key: f"@{alias}"}
+    runner = Runner(CATALOG, site, opts, None)
+    expected = CATALOG.images[alias]
+    image = runner.image(key)
+    assert image == replace(expected, key=key)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, image, CATALOG.get("1"))
+    message = str(exc.value)
+    assert f"docker pull {expected.ref}" in message
+    if alias == "release" and source == "cli":
+        # A plain ref on the CLI would lose the alias's mounts and environment.
+        assert "--image" not in message and expected.build not in message
+        return
+    assert expected.build in message
+    assert "ATOM repository root on the GPU host" in message
+    if alias == "release":
+        assert f"--image {key}=atomrl:release" in message
+        opts.images[key] = "atomrl:release"
+        assert runner.image(key) == replace(image, ref="atomrl:release")
+    else:
+        assert "--image" not in message
+
+
+@pytest.mark.parametrize("key", ["verl-plugin", "dsv4-trainer"])
+@pytest.mark.parametrize("override", ["plain", "mapping", "replacement", "disabled"])
+def test_cli_restores_exact_build_only_if_still_defined(key, override):
+    site = _site()
+    original = CATALOG.images[key]
+    assert original.build and not original.build_ref
+    site.images = {key: "team:mirror"}
+    if override != "plain":
+        site.images[key] = {"ref": "team:mirror"}
+        if override == "replacement":
+            site.images[key]["build"] = "docker build -t team:mirror ."
+        if override == "disabled":
+            site.images[key]["build"] = None
+    opts = Options(images={key: original.ref})
+    runner = Runner(CATALOG, site, opts, None)
+    selected = runner.image(key)
+    host = SimpleNamespace(name="h0", run=lambda *args, **kwargs: Result(1, ""))
+    with pytest.raises(Skip) as exc:
+        runner.prepare_host(host, selected, CATALOG.get("1"))
+    message = str(exc.value)
+    assert f"docker pull {original.ref}" in message
+    assert "team:mirror" not in message
+    if override in ("plain", "mapping"):
+        assert selected == original
+        assert original.build in message
+    else:
+        assert selected.build is None
+        assert original.build not in message
 
 
 def test_only_a_running_container_of_the_image_blocks_a_run() -> None:

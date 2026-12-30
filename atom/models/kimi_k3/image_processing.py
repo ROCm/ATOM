@@ -56,7 +56,8 @@ def build_kimi_k3_inputs(
     ``multimodal_runtime``); without spans a prompt longer than
     ``--max-num-batched-tokens`` could never be scheduled.
 
-    Images reach the processor in their decoded mode, so its own
+    Images reach the processor in their decoded mode, or as RGBA, RGB, L or
+    I where scaling converted them (``images._decode``), so its own
     ``media_proc_cfg.transparent_bg_config`` fill applies to transparent ones.
     """
     multimodal_config = getattr(atom_config, "multimodal_config", None)

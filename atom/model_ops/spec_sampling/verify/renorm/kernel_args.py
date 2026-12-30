@@ -42,10 +42,14 @@ FLOOR_BIN_ARGS = (
 #: A pending slot's finish (`finish_pending_slot`): its record, its max and
 #: its floor counts, read in one batch.
 PENDING_FINISH_ARGS = ("pending_record", "row_max_out", *FLOOR_BIN_ARGS, "counts_ptr")
-#: A pending slot's hand-off (`_queue_pending_slot`).
+#: The slot's own CTA reads its max and record from
+#: `pending_floor_queue.store_pending_slot` when it finishes the slot
+#: itself in the mono LM head.
+PENDING_RECORD_ARGS = ("row_max_out", "pending_record")
+#: For a queued slot, the same max and record plus the coarse counts
+#: that the floor units update.
 PENDING_QUEUE_ARGS = (
-    "row_max_out",
-    "pending_record",
+    *PENDING_RECORD_ARGS,
     "coarse_count",
     "coarse_mass",
     "coarse_done",

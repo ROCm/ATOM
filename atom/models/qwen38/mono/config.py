@@ -13,15 +13,18 @@ is written; a refused deployment runs Native for the whole model.
 
 The GDN programs run the MTP verify ATOM picks: ReplaySSM (its default under MTP: one checkpoint a request plus
 ``(k, u, g)`` records) or the classic verify (``ATOM_ENABLE_REPLAYSSM=0``: the state snapshotted per verify row). The
-kernels assume an fp32 GDN state, FP8 K / V rows with fp32 scales on 64-token pages, BF16 index caches and BF16 draft
-caches.
+kernels assume an fp32 or BF16 GDN state (fp32 math), FP8 K / V rows with fp32 scales on 64-token pages, BF16 index
+caches and BF16 draft caches.
 """
 
 import fnmatch
 
 import torch
 
-from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
+from atom.model_ops.qwen4_exp.qsa_cache_rules import (
+    GDN_STATE_DTYPES,
+    normalize_qsa_cache_formats,
+)
 from atom.models.qwen4_exp_quant import Qwen4ExpQuantizationConfig
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels.geometry import REPLAY_MAX
@@ -119,7 +122,10 @@ def _shape_checks(hf) -> list[tuple[bool, str]]:
         (getattr(hf, "ngram_size", None) == 3, "PLE ngram size"),
         (getattr(hf, "rms_norm_eps", None) == 1e-6, "RMS epsilon"),
         (getattr(hf, "hidden_act", None) == "silu", "hidden activation"),
-        (getattr(hf, "mamba_ssm_dtype", None) == "float32", "GDN state dtype"),
+        (
+            getattr(hf, "mamba_ssm_dtype", None) in GDN_STATE_DTYPES,
+            "GDN state dtype",
+        ),
         (getattr(hf, "norm_topk_prob", True) is True, "router renormalization"),
         (getattr(hf, "output_gate_type", None) == "sigmoid", "QSA output gate"),
     ]
@@ -334,10 +340,6 @@ def _switch_checks() -> list[tuple[bool, str]]:
             envs.ATOM_ENABLE_REPLAYSSM is False
             or envs.ATOM_REPLAYSSM_CACHE_LEN <= REPLAY_MAX,
             f"ATOM_REPLAYSSM_CACHE_LEN={envs.ATOM_REPLAYSSM_CACHE_LEN} (Mono replays up to {REPLAY_MAX} records)",
-        ),
-        (
-            envs.ATOM_GDN_SSM_DTYPE == "fp32",
-            f"ATOM_GDN_SSM_DTYPE={envs.ATOM_GDN_SSM_DTYPE} (Mono keeps an fp32 GDN state)",
         ),
         (
             envs.ATOM_QSA_DRAFT_KV_BF16,

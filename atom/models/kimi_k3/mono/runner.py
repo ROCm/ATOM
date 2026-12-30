@@ -45,6 +45,7 @@ from aiter.dist.parallel_state import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
+from atom.models.kimi_k3.mono import runner_aot
 from atom.models.kimi_k3.mono.build_plan import K3Plan, k1_constants, k2_constants
 from atom.models.kimi_k3.mono.config import (
     MAX_QLEN,
@@ -141,8 +142,14 @@ class K3MonoDecodeRunner(MlaFolds):
         self.mailboxes = StepMailboxes(
             self.peers, self.scratch, self.queue, debug=self.debug
         )
+        # every decode graph's kernels built in the background from here
+        # (``runner_aot``), each step's taken at its prepare
         self.kernels = StepKernels(
-            self.plan.kernels, group, "Kimi-K3 mono", COMPILED_CODE
+            self.plan.kernels,
+            group,
+            "Kimi-K3 mono",
+            COMPILED_CODE,
+            runner_aot.start(self.plan, self.max_rows),
         )
         # the DSA indexers hooked last, once every rank holds a whole runner
         # (K3's layers run eagerly here: no trace before the hook)
