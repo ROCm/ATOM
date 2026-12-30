@@ -398,6 +398,20 @@ class _MambaLayerViews:
 _LAYER_VIEWS: _MambaLayerViews | None = None
 
 
+# Resolved once: every GDN layer of every Python forward used to re-import this.
+_STATE_PART: Any | None = None
+
+
+def _hicache_state_part() -> Any:
+    """SGLang 1.0.0 HiCache part token for recurrent state (import once)."""
+    global _STATE_PART
+    if _STATE_PART is None:
+        from sglang.srt.mem_cache.kv.decl import STATE_PART
+
+        _STATE_PART = STATE_PART
+    return _STATE_PART
+
+
 def _wait_hicache_mamba_layer(
     pool: Any, layer_id: int, *, token_to_kv_pool: Any = None
 ) -> None:
@@ -405,24 +419,18 @@ def _wait_hicache_mamba_layer(
 
     0.5.x waited inside ``HybridReqToTokenPool.mamba2_layer_index``. 1.0.0
     waits in ``token_to_kv_pool.layer_router.read(layer_id, STATE_PART)``.
-    When the router is absent, mirror the old counter wait if the hybrid
-    pool still exposes ``layer_transfer_counter`` (CPU stand-ins).
+    Callers that still expose ``mamba2_layer_index`` keep the wait there; the
+    1.0.0 path requires a ``layer_router`` on the KV pool.
     """
     kv = token_to_kv_pool
     if kv is None:
         kv = getattr(pool, "token_to_kv_pool", None)
-    router = getattr(kv, "layer_router", None) if kv is not None else None
-    if router is not None and hasattr(router, "read"):
-        try:
-            from sglang.srt.mem_cache.kv.decl import STATE_PART
-        except ImportError:
-            pass
-        else:
-            router.read(layer_id, STATE_PART)
-            return
-    counter = getattr(pool, "layer_transfer_counter", None)
-    if counter is not None:
-        counter.wait_until(layer_id - getattr(pool, "start_layer", 0))
+    if kv is None:
+        return
+    router = getattr(kv, "layer_router", None)
+    if router is None or not hasattr(router, "read"):
+        return
+    router.read(layer_id, _hicache_state_part())
 
 
 def _mamba2_layer_cache(
@@ -449,8 +457,8 @@ def _mamba2_layer_index(
     """Dense mamba-layer index for ``layer_id``.
 
     0.5.x: ``mamba2_layer_index`` also held the layer's HiCache transfer wait.
-    1.0.0 dropped that helper; wait via ``layer_router`` / counter, then
-    index through ``mamba_map``.
+    1.0.0 dropped that helper; wait via ``layer_router``, then index through
+    ``mamba_map``.
     """
     index_fn = getattr(pool, "mamba2_layer_index", None)
     if index_fn is not None:

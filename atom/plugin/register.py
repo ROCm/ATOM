@@ -1032,10 +1032,12 @@ def _patch_sglang_dsv4_spec_cuda_graph() -> None:
                     )
                 ):
                     self.cuda_graph_runner_for_draft_extend = None
+                from atom.plugin.config import _sglang_disable_cuda_graph
+
                 if (
                     getattr(self, "cuda_graph_runner_for_draft_extend", None) is None
                     and supports_plugin_graph
-                    and not self.server_args.disable_cuda_graph
+                    and not _sglang_disable_cuda_graph(self.server_args)
                     and _draft_extend_graph_enabled(getattr(self, "draft_runner", None))
                     and self.draft_extend_attn_backend is not None
                 ):

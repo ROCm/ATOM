@@ -72,6 +72,40 @@ def _sglang_attn_dp_width(server_args: Any) -> int:
     return max(1, int(getattr(server_args, "dp_size", 1) or 1))
 
 
+def _sglang_disable_cuda_graph(server_args: Any) -> bool:
+    """True when decode CUDA graphs are off.
+
+    SGLang 1.0.0 removed ``--disable-cuda-graph``; ``--disable-decode-cuda-graph``
+    (and the resolved ``cuda_graph_config.decode.backend``) leave the legacy
+    ``disable_cuda_graph`` field False. Match SGLang's own draft capture gate
+    (`check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)`), then fall
+    back to the per-phase flag / published config / legacy field.
+    """
+    try:
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+
+        if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+            return True
+    except (ImportError, AttributeError, TypeError, ValueError):
+        pass
+    if bool(getattr(server_args, "disable_decode_cuda_graph", False)):
+        return True
+    cfg = getattr(server_args, "cuda_graph_config", None)
+    if cfg is not None:
+        decode = getattr(cfg, "decode", None)
+        backend = getattr(decode, "backend", None) if decode is not None else None
+        if backend is None and isinstance(cfg, dict):
+            phase = cfg.get("decode") or {}
+            backend = phase.get("backend") if isinstance(phase, dict) else None
+        if backend == "disabled":
+            return True
+    return bool(getattr(server_args, "disable_cuda_graph", False))
+
+
 def _get_sglang_tbo_flags(enable_two_batch_overlap: bool) -> tuple[bool, bool]:
     """Translate SGLang's TBO switch and ATOM mode into ATOM config flags."""
     if not enable_two_batch_overlap:
@@ -853,7 +887,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_model_opt_config=sgl_model_opt_config,
         sglang_load_config=sgl_load_config,
         sglang_enable_torch_compile=server_args.enable_torch_compile,
-        sglang_disable_cuda_graph=server_args.disable_cuda_graph,
+        sglang_disable_cuda_graph=_sglang_disable_cuda_graph(server_args),
         sglang_enable_dp_attention=sglang_enable_dp_attention,
         sglang_enable_nsa_prefill_cp=enable_prefill_cp,
         sglang_nsa_prefill_cp_mode=prefill_cp_mode,

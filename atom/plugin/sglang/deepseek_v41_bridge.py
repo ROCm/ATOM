@@ -990,6 +990,8 @@ def _make_proxy_pool_cls():
         _unified_kv = False
         needs_paged_swa_allocator = False
         request_window = None
+        # 1.0.0 reset_request_rows reads request_window_memory before the view.
+        request_window_memory = None
         full_kv_pool = None
         swa_kv_pool = None
         c4_kv_pool = None

@@ -30,8 +30,10 @@ def _stub_module(name: str, **attrs) -> types.ModuleType:
 
 def _torch_usable() -> bool:
     try:
-        import torch  # noqa: F401
-    except Exception:  # noqa: BLE001 - missing CUDA runtime libs (CPU host)
+        import importlib
+
+        importlib.import_module("torch")
+    except (ImportError, OSError):
         return False
     return True
 

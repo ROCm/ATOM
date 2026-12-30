@@ -1550,8 +1550,8 @@ class TestPrefillTokenGraphPatch:
             ("record", scheduler.tp_worker.model_runner),
             ("warm", scheduler.tp_worker.model_runner),
         ]
-        # Graphs off (--disable-cuda-graph): no recording, and a log line
-        # says so; the warm-up still runs.
+        # Graphs off (--disable-decode-cuda-graph): no recording, and a log
+        # line says so; the warm-up still runs.
         logs = []
         monkeypatch.setattr(patch.logger, "info", lambda msg, *args: logs.append(msg))
         calls.clear()
@@ -1759,6 +1759,7 @@ class TestProxyPool:
         assert pool.needs_paged_swa_allocator is False
         assert pool._unified_kv is False
         assert pool.request_window is None
+        assert pool.request_window_memory is None
         assert (pool.size, pool.full_size, pool.swa_size) == (4 * PAGE, 4 * PAGE, PAGE)
         assert pool.store_dtype == torch.uint8
         assert pool.dtype == torch.bfloat16
