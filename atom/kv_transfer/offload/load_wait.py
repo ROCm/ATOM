@@ -444,7 +444,7 @@ class OffloadLoadWait:
     def _wait_for_loads(self, loading, deadline: float) -> int:
         """Block until every request of `loading` stopped loading or `deadline`;
         returns how many still load. Woken by events only: the KV doorbell (a
-        load job ended on a worker, or a lease renewal here finished or reached
+        load ended on a worker, or a lease renewal here finished or reached
         its timeout unfinished) and the arrival of a completion answer."""
         engine = self._engine
         scheduler = engine.scheduler
@@ -488,7 +488,7 @@ def load_wait_hook(engine, config) -> OffloadLoadWait | None:
     KV progress doorbell (`progress_doorbell.enabled`: the wait is off,
     `ATOM_OFFLOAD_LOAD_EVENT_WAIT=0`, or no offload tier loads early -- no
     connector, a P/D-only connector, dense or DSV4 offload): the same decision
-    the engine's channel and its workers' load pools take."""
+    the engine's channel and its workers take."""
     if not progress_doorbell.enabled(config):
         if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD:
             logger.warning(

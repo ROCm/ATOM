@@ -56,6 +56,7 @@ from kv_store_test_support import stored as _store
 from wait_helpers import WAIT_S, wait_until
 
 from atom.distributed.pp_transport import PPStageTransport
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
@@ -3959,6 +3960,71 @@ def test_start_load_kv_stamps_saves_and_shares_one_fence(
 
 
 # --- worker: load ------------------------------------------------------------
+
+
+@pytest.fixture
+def rings_of():
+    """What a worker answers the engine at each ring of its doorbell, in order."""
+
+    def install(worker):
+        answers = []
+        progress_doorbell.install(lambda: answers.append(worker.get_finished()))
+        return answers
+
+    yield install
+    progress_doorbell.install(None)
+
+
+def _start_load(worker, load):
+    metadata = LMCacheOffloadMetadata()
+    metadata.add_request(load)
+    worker.start_load_kv(metadata)
+    worker._load_executor.shutdown(wait=True)  # its job has ended
+
+
+def test_a_load_rings_the_doorbell_once_it_has_reported(cluster, make_worker, rings_of):
+    worker, _ = make_worker()
+    worker._do_save_req(_save_req(31, 16))
+    worker.get_finished()
+    load = _load_req(31, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
+    answers = rings_of(worker)
+    _start_load(worker, load)
+    assert [answer.finished_loading for answer in answers] == [{load.load_operation}]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_an_unpack_ahead_load_rings_when_the_gpu_is_done_not_when_its_job_is(
+    cluster, pinned_worker, rings_of, monkeypatch, fails
+):
+    """Over TCP the slot reaper reports a load, after its job. A ring at the job's
+    end wakes the engine for nothing, and nothing wakes it for the load."""
+    worker, _ = pinned_worker(8)
+    load = _load_req(32, hbm=0, lmc=CHUNK, block_ids=[8, 9])
+    cluster.objects.setdefault(MASTER, {})[_key(load.chunk_hashes, 0)] = bytes(SLOT)
+    unpacked = threading.Event()
+
+    def synchronize():
+        assert unpacked.wait(WAIT_S)
+        if fails:
+            raise RuntimeError("the unpack did not fence")
+
+    monkeypatch.setattr(worker, "_host_prepared", lambda *_: (None, 0))
+    monkeypatch.setattr(
+        worker,
+        "_enqueue_host_unpack",
+        lambda *_: SimpleNamespace(synchronize=synchronize),
+    )
+    worker._load_reaper = store_worker_mod._LoadSlotReaper("test", torch.device("cpu"))
+    answers = rings_of(worker)
+    _start_load(worker, load)
+    rung_by_the_job = len(answers)
+    unpacked.set()
+    worker._load_reaper.close()
+
+    assert rung_by_the_job == 0
+    [answer] = answers
+    ended = answer.failed_loading if fails else answer.finished_loading
+    assert ended == {load.load_operation}
 
 
 def test_load_round_trips_into_other_blocks(cluster, make_worker):

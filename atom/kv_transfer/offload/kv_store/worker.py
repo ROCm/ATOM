@@ -68,6 +68,7 @@ from atom.distributed.pp_transport import (
     PPKVStatusPusher,
     stages_push_load_terminals,
 )
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     SaveOperationId,
@@ -1123,7 +1124,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     def _report_load_terminal(self, req: LMCacheReqMeta, ok: bool) -> None:
         """A load's one terminal: pushed to the PP head when a pusher is open and
-        takes it, else kept for this stage's next KV poll (`get_finished`)."""
+        takes it, else kept for this stage's next KV poll (`get_finished`), and
+        the engine rung for it. Here, not where the load job ends: the reaper
+        reports an unpack-ahead load after its job."""
         completion = self._load_completion_id(req)
         self._l1_note_load_terminal(req)
         with self._lock:
@@ -1141,6 +1144,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             ):
                 return
             (self._done_load if ok else self._failed_load).add(completion)
+        progress_doorbell.ring()
 
     def _pushes_load_terminal(self, completion) -> bool:
         """Whether this load's terminal may skip this stage's poll."""

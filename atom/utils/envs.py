@@ -2075,7 +2075,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default on (0 turns it off). Offload load wait, the doorbell part
     # (`atom/kv_transfer/offload/load_wait.py`): each step of the
     # single-engine and DP loops runs the early tier load ahead of schedule()
-    # and ships its loads, workers ring a doorbell when a load job ends, and
+    # and ships its loads, workers ring a doorbell when a load has ended, and
     # after a ring the engine fetches one completion answer before schedule()
     # so a landed load is admitted one forward earlier. Installed only when
     # the KV connector's offload tier loads early (`supports_early_load`:

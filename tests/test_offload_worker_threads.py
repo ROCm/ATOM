@@ -12,8 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from atom.kv_transfer import progress_doorbell
-from atom.kv_transfer.offload._offload_common import LoadExecutor, OffloadWorkerMixin
+from atom.kv_transfer.offload._offload_common import OffloadWorkerMixin
 
 # Past ATen's grain size, so the sum below is a parallel region wherever the
 # thread has a team.
@@ -26,44 +25,20 @@ def _sum_a_prompt_mask_then_report() -> int:
     return torch.get_num_threads()
 
 
-class _NoPush:
-    """Stands in for the worker's push to its engine's doorbell channel."""
-
-    def __init__(self, addr):
-        self.addr = addr
-
-    def send_bytes(self, data):
-        pass
-
-
-@pytest.fixture(autouse=True)
-def _no_doorbell():
-    progress_doorbell.install(None)
-    yield
-    progress_doorbell.install(None)
-
-
-# The load pool is `LoadExecutor` where the worker's engine serves a doorbell
-# and an `OffloadExecutor` otherwise: both.
-@pytest.mark.parametrize("doorbell_addr", [None, "ipc://engine-doorbell"])
-def test_offload_save_and_load_threads_run_one_omp_thread(monkeypatch, doorbell_addr):
+def test_offload_save_and_load_threads_run_one_omp_thread():
     default = torch.get_num_threads()
     if default < 2:
         pytest.skip("one intra-op thread already: nothing to tell apart")
-    monkeypatch.setattr(progress_doorbell, "PushSender", _NoPush)
     worker = OffloadWorkerMixin()
     worker._init_worker_common(
         SimpleNamespace(
             kv_transfer_config={"kv_role": "offload"},
-            kv_progress_doorbell_addr=doorbell_addr,
+            kv_progress_doorbell_addr=None,
         ),
         save_workers=1,
         load_workers=2,
     )
     try:
-        assert isinstance(worker._load_executor, LoadExecutor) is (
-            doorbell_addr is not None
-        )
         loads = [
             worker._load_executor.submit(_sum_a_prompt_mask_then_report)
             for _ in range(4)

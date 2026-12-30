@@ -16,10 +16,10 @@ from collections import OrderedDict
 from time import monotonic
 from typing import Any
 
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.offload._offload_common import (
     OffloadExecutor,
     SaveLifecycle,
-    _ring_kv_progress,
     wait_producer_fence,
 )
 
@@ -177,9 +177,6 @@ class StateOffloadTier:
                 self._loads_unreported.discard(req_id)
             raise
         self._register(future)
-        # As a KV load job does (`LoadExecutor`): a joint load is over when its
-        # last leg lands, so an engine that holds its step for it wakes here too.
-        future.add_done_callback(_ring_kv_progress)
 
     def _lane_clock(self) -> float:
         """Monotonic time that stands still while the load thread waits on a
@@ -352,6 +349,9 @@ class StateOffloadTier:
                 self._done.add(req_id)
             else:
                 self._failed.add(req_id)
+        # A joint load is over when its last leg lands, so an engine that holds
+        # its step for it wakes for this one too.
+        progress_doorbell.ring()
 
 
 # Expired parks whose late reports `_JointPark` still recognises.
