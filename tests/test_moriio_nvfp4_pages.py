@@ -4,16 +4,24 @@
 
 """MiniMax-M3's NVFP4 KV and index pages through a MoRIIO push, byte by byte.
 
-The pools are the attention backend's own (declared, bound and published by it),
-the consumer's ``WRITE_REQ`` and the producer's push are the connectors' own, over
-RDMA and over the fabric; only MoRI is replaced, by a copy between host buffers.
+The pools are the attention backend's own (declared, bound and published by it), and
+the ``WRITE_REQ``, both ends of the handshake and the push are the connectors' own,
+over RDMA and over the fabric. Replaced are:
+
+- the MoRI wrapper: descriptors name host buffers and a session copies between them;
+  the ``WRITE_REQ`` it would send is handed to the prefill by the test, and the
+  ``WRITE_DONE`` is read there;
+- TCP under the handshake's sockets, which are joined in this process;
+- the GPU that the pools name as their device.
 """
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import struct
 import unittest
+from concurrent.futures import wait
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -21,6 +29,7 @@ from unittest import mock
 import msgpack
 import pytest
 import torch
+import zmq
 from aiter_stub import atom_without_aiter
 from test_moriio_fabric import (
     MoRIIOConnector,
@@ -28,7 +37,7 @@ from test_moriio_fabric import (
     MoRIIOFabricConnector,
     build_worker,
     make_config,
-    msgspec_roundtrip,
+    moriio_connector,
     packed_desc,
 )
 
@@ -48,6 +57,8 @@ LAYERS, BLOCK, HEAD_DIM, KV_HEADS = 2, 128, 128, 4
 DTYPES = {"nvfp4": torch.uint8, "fp8": torch.float8_e4m3fn}
 HOST = "10.0.0.2"  # `build_worker`'s
 CONNECTORS = {"rdma": MoRIIOConnector, "fabric": MoRIIOFabricConnector}
+# Where a prefill compares the regions: at the push, or already in the handshake.
+REFUSED_AT = {"rdma": "could not push KV", "fabric": "Handshake with consumer"}
 STATUS_OK = SimpleNamespace(Succeeded=lambda: True, Failed=lambda: False)
 
 
@@ -90,6 +101,10 @@ class Rank:
             struct.unpack_from("<QQ", mem.fabric_handle) for mem in (local, remote)
         )
         self.wrapper.write_remote_data_status.side_effect = self.copy
+        if role == "kv_consumer":
+            # The connector's own listener, which `build_worker` stubs out: it answers
+            # the prefill's handshake. In write mode nobody shakes hands with a prefill.
+            del self.conn._start_handshake_listener
         self.sent = []
         self.wrapper.send_message.side_effect = lambda frames, host, port: (
             self.sent.append((frames[0], msgpack.loads(frames[1])))
@@ -170,19 +185,14 @@ def request_push(decode, *, tp, blocks, source):
     return request
 
 
-def push(prefill, decode, request):
-    """The prefill, past its handshake with the decode, serves the request; returns
-    whether it reported the KV as arrived."""
-    engine = prefill.conn._write_engine_id(request)
-    prefill.conn._remote_agents[engine] = {"decode"}
-    prefill.conn.remote_moriio_metadata[engine] = msgspec_roundtrip(
-        decode.conn.started_meta
-    )
-    prefill.conn.layer_name_to_remote_kv_cache_metadata[engine] = (
-        decode.conn.layer_name_to_local_kv_cache_metadata
-    )
+def push(prefill, request):
+    """The prefill serves the request: it shakes hands with the decode that sent it,
+    then pushes. Returns whether it reported the KV as arrived."""
     prefill.conn._write_requests.put(request)
     with mock.patch("torch.cuda.device"):
+        prefill.conn._service_write_requests()
+        # The handshake runs on a thread of its own; the next step finds it done.
+        wait(prefill.conn._write_handshakes.values())
         prefill.conn._service_write_requests()
     ((kind, report),) = prefill.sent
     assert kind == MoRIIOConstants.WRITE_DONE and report["decode_req_id"] == "req"
@@ -190,10 +200,24 @@ def push(prefill, decode, request):
 
 
 @pytest.fixture
-def case():
+def case(monkeypatch):
+    """The connectors' owner; their handshake sockets are joined in this process."""
+    context = zmq.Context()
+
+    @contextlib.contextmanager
+    def inproc(kind, path):
+        path = path.replace("tcp://*", f"tcp://{HOST}").replace("tcp", "inproc")
+        # A listener serves until its context ends.
+        with contextlib.suppress(zmq.ContextTerminated), context.socket(kind) as sock:
+            sock.linger = 0
+            (sock.bind if kind == zmq.ROUTER else sock.connect)(path)
+            yield sock
+
+    monkeypatch.setattr(moriio_connector, "_zmq_ctx", inproc)
     case = unittest.TestCase()
     yield case
     case.doCleanups()
+    context.term()
 
 
 @pytest.mark.parametrize("backend", CONNECTORS)
@@ -204,7 +228,7 @@ def test_a_push_moves_every_byte_of_the_kv_and_index_pages(case, backend, tp):
     prefill.memory.random_(1, 256)
     blocks, source = [7, 2, 3], [1, 4, 5]
     request = request_push(decode, tp=tp, blocks=blocks, source=source)
-    assert push(prefill, decode, request)
+    assert push(prefill, request)
     page_bytes = kv_page_bytes(KV_HEADS // tp) + INDEX_PAGE_BYTES
     landed = decode.reads(blocks)
     assert sum(t.numel() for t in landed) == LAYERS * len(blocks) * page_bytes
@@ -226,7 +250,8 @@ def test_a_decode_of_another_kv_dtype_is_refused(
     )
     prefill.memory.random_(1, 256)
     request = request_push(decode, tp=1, blocks=[2], source=[1])
-    assert not push(prefill, decode, request)
+    assert not push(prefill, request)
+    assert REFUSED_AT[backend] in caplog.text
     assert "transfer regions differ" in caplog.text
     assert not decode.memory.any()
 
@@ -244,5 +269,6 @@ def test_a_page_is_not_cut_for_another_tp_size(
     prefill = Rank(case, backend, "kv_producer", tp=prefill_tp)
     prefill.memory.random_(1, 256)
     request = request_push(decode, tp=decode_tp, blocks=[2], source=[1])
-    assert not push(prefill, decode, request)
+    assert not push(prefill, request)
+    assert REFUSED_AT[backend] in caplog.text
     assert not decode.memory.any()
