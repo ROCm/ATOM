@@ -133,7 +133,7 @@ SHARDED = tuple(
     LogitShards(num_vocab_shards, -(-VOCAB_SIZES[0] // num_vocab_shards), TILE)
     for num_vocab_shards in (1, 2, 4, 8)
 )
-Q_CANDIDATE_COUNTS = (256, 512, 1024)
+Q_CANDIDATE_COUNTS = (16, 256, 512, 1024)
 #: A renorm key's ranges, in `RenormBuildParams`' field order.
 RENORM_RANGES = (
     SLOTS_PER_REQ,
