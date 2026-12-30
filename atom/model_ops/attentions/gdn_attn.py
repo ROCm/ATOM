@@ -770,9 +770,9 @@ class GDNStateMixin(PoolRowsMixin):
         than by how much reuse the traffic has — which is why a *lower*
         max_num_seqs measures a *worse* hit rate on prefix-reusing traffic
         unless `--max-num-state-seqs` holds the slots. Decoupling the two is
-        what the PAGE path does, by keeping the image in KV blocks instead of a slot; a flat cushion
-        here would buy the same thing for `fork` at the cost of a knob nobody
-        can size without measuring, so it is not offered for that.
+        what the PAGE path does, by keeping the image in KV blocks instead of
+        a slot. No cushion is added here by default: how much of one a load
+        needs has to be measured.
         """
         shape_k, shape_v = self._state_shape_for_runner()
         dt_k, dt_v = self._state_dtypes()
