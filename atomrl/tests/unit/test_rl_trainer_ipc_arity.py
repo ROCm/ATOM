@@ -27,9 +27,19 @@ def _atom_signature():
 
 
 def test_atom_server_still_takes_only_use_shm_and_version():
-    """If ATOM ever gains the parameter, this test should be revisited, not deleted."""
-    params = [p for p in _atom_signature().parameters if p != "self"]
-    assert params == ["use_shm", "version"], params
+    """If ATOM ever gains the parameter, this test should be revisited, not deleted.
+
+    Only the positional surface is pinned: the keyword-only ``scope`` (the
+    draft half of a joint version) cannot take a stray positional argument.
+    """
+    parameters = _atom_signature().parameters
+    positional = [
+        name
+        for name, p in parameters.items()
+        if name != "self" and p.kind is not inspect.Parameter.KEYWORD_ONLY
+    ]
+    assert positional == ["use_shm", "version"], positional
+    assert "prequantized_fp8" not in parameters
 
 
 def test_the_trainer_call_site_does_not_pass_fp8_positionally():

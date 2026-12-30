@@ -273,13 +273,20 @@ release cost while replacing a previous result.
 | `model_engine/model_runner.py` | Provide contiguous status counts and consume outputs at the existing scheduling boundaries |
 | `model_engine/scheduler.py` | Enforce the output object's storage-ownership contract |
 
-Each D2H slot has fixed capacity based on the server's `max_num_seqs`, with a
-floor of two requests for the existing block-drafter warmup. Draft capacity is
-that request limit times `num_speculative_tokens`; status capacity is twice
-the request limit. Slots are allocated on first use, and their number is bounded
-by peak outstanding outputs. Only the active batch region is copied. Changing
-batch size reuses the same allocation; exceeding capacity is an error. A dtype
-change replaces a free slot. No additional GPU staging buffer is allocated.
+Bounded queues (`capacity=int`, used for sampled token IDs, PP last-stage
+outputs, draft IDs, and speculative status) size each D2H slot from the
+server's `max_num_seqs` (`_output_request_capacity`, floored at two requests
+for block-drafter warmup): sampled-token capacity is that request limit times
+`num_speculative_tokens + 1` (shared by deferred last-stage PP outputs), draft
+capacity is that request limit times `num_speculative_tokens`, status capacity
+is twice the request limit, and exceeding capacity raises `ValueError`.
+Unbounded queues (`capacity=None`, used for `logprobs_cpu`) grow a slot's
+pinned buffer on demand to the largest shape seen. Slots are allocated on first
+use, and their number is bounded by peak outstanding outputs. Only the active
+batch region is copied. Changing batch size within capacity reuses the same
+allocation, and a dtype change reallocates the slot's pinned buffer in place
+while reusing its completion event. No additional GPU staging buffer is
+allocated.
 
 The queue keeps each pending slot until receiving it has waited for D2H and
 copied its active NumPy output. The slot and its completed event can then be
@@ -298,7 +305,13 @@ copy it a second time.
 
 Draft IDs use a separate queue. Their transfer waits on the producer stream;
 the next draft graph replay still follows a target forward, preserving the
-existing overlap. Ordinary sampled-token and logprob transfers are unchanged.
+existing overlap. Deferred sampled-token and PP last-stage transfers use the
+bounded `token_ids_cpu` queue (bypassing `_D2HSlot` allocation via
+`_MirroredSlot` for host-mirrored outputs), while paired logprob
+transfers use the unbounded `logprobs_cpu` queue (`D2HQueue(None, ...)`,
+aligned via `None` placeholders on non-logprob steps); when paired, both sends
+wait on the same producer `ready` event while each queue records and
+synchronizes its own `copy_done` completion event.
 
 `token_ids` contains accepted-token rows, not the runner's intermediate mapping:
 the runner extracts the deferred-output sentinel before constructing this object.
@@ -575,6 +588,15 @@ when the shipped chain is adopted (`register_received_prefix` and
 gates, the bounded replay, the checkpoint demand/end, the count of hit blocks
 already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
+
+A P/D receive skips the state gate: its producer writes the per-request state
+whole (`supplies_state`). Admission then lowers its hit to the prefix the receive
+keeps (`pd_receive_block_offset`), and it gets private blocks for the rest. A
+Mooncake receive keeps the whole hit when the producer's paging allows it. So
+does a MoRIIO push over RDMA of an MLA model (dense, or Kimi-K3's hybrid) or of
+MiniMax-M3 to a decode without DCP, from a producer with the same `block_size` and
+`dcp_size`.
+Any other MoRIIO receive keeps none.
 
 The probes that run every tick (the delayer's head check and probe, the DP
 chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill

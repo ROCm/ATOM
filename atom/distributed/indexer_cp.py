@@ -45,11 +45,11 @@ def indexer_cp_enabled() -> bool:
 
     Plugin mode is excluded here rather than documented as a convention, because
     getting it wrong is silent. CP widens ``index_q`` to every index head, and
-    both bridges reshape it with a ``view`` on the width they assume
-    (``plugin/vllm/attention/minimax_m3_attnetion.py:220``,
-    ``plugin/sglang/attention_backend/minimax_m3_sparse.py:869``) -- a 4-head
-    tensor viewed as 1 head yields 4x the rows and no error at all. The bridges
-    keep the TP path, so the flag must not be able to reach them.
+    the plugin helpers reshape it with a ``view`` using the local head count
+    (vLLM's ``_decode_topk`` and ``_prefill_topk``, and SGLang's
+    ``minimax_m3_sparse_attention_for_sglang``). A 4-head tensor viewed as 1 head
+    yields 4x the rows and no error at all. The bridges keep the TP path, so
+    the flag must not be able to reach them.
     """
     if is_plugin_mode():
         return False

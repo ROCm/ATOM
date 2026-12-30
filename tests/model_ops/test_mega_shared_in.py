@@ -88,7 +88,7 @@ def env(modules, monkeypatch):
     monkeypatch.setattr("atom.distributed.ulysses_sp.sp_is_enabled", lambda: state.sp)
     # Imported, not reached by attribute: a stub package answers any attribute.
     chip_info = importlib.import_module("aiter.jit.utils.chip_info")
-    monkeypatch.setattr(chip_info, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx950")
     monkeypatch.delenv("ATOM_GROUP32_WEIGHT_PRESHUFFLE", raising=False)
     modules.mega._warn_shared_expert_layout.cache_clear()
     yield state
@@ -139,6 +139,7 @@ def _layer(modules, **overrides):
         "moe_parallel_config": SimpleNamespace(pcp_merge=False, dp_logical_ratio=1),
         "hidden_size": 64,
         "intermediate_size_per_partition": 32,
+        "activation": modules.moe.ActivationType.Silu,
         "swiglu_limit": 7.0,
     }
     values.update(overrides)
@@ -424,12 +425,11 @@ def test_post_load_check_controls_v4_shared_expert(
     monkeypatch.setattr(modules.mega, "build_mega_weights", lambda layer: None)
     method = layer.quant_method
     method.static_input_scales = False
-    method.hidden_size = layer.hidden_size
-    method.intermediate_size = layer.intermediate_size_per_partition
+    method.pad_align = 64
     env.limits.clear()
     env.weight_violation = violation
     method.process_weights_after_loading(layer)
-    assert [call.dims for call in env.limits] == [(64, 32), (64, 32)]
+    assert [call.dims for call in env.limits] == [(64, 64), (64, 64)]
     assert [call.route for call in env.limits] == routes
     assert layer._shared_in_expert is (expert if violation is None else None)
 
