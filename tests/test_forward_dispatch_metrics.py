@@ -15,7 +15,7 @@ from prometheus_client import CollectorRegistry
 
 from atom.metrics.dispatch import ForwardDispatchMetrics
 from atom.utils.forward_context import ForwardMode
-from atom.utils.region_graph import TokenGraph
+from atom.utils.region_graph import ReqGraph, TokenGraph
 
 LADDER = np.asarray([1, 2, 4, 8, 16, 32, 64], dtype=np.int32)
 VERIFY_ROWS = 4
@@ -178,8 +178,9 @@ def test_a_draft_replays_only_where_every_declared_pass_was_recorded(Drafter):
 
 
 def test_a_hybrid_decode_whose_token_bucket_was_skipped_counts_as_eager():
-    """Under TR_HYBRID no request graph is recorded: a ladder decode replays
-    only its token bucket, and one whose bucket capture skipped runs eagerly."""
+    """Under TR_HYBRID a decode replays no request graph: a ladder decode
+    replays only its token bucket, and one whose bucket capture skipped runs
+    eagerly."""
     mode = _decode(2)
     assert mode.use_cudagraph and not mode.token_graph
     assert not mode.replays_graph(tr_hybrid=True)
@@ -199,6 +200,7 @@ def _run_model(
     scheduled_bs=2,
     served=False,
     ran_eagerly=False,
+    req_graph=None,
 ):
     """Drive the real `ModelRunner.run_model` on the CPU; returns the recorder."""
     fc = modules.forward_context
@@ -244,6 +246,8 @@ def _run_model(
     runner.req_graph.replay.side_effect = lambda **kw: setattr(
         runner.req_graph, "ran_eagerly", ran_eagerly
     )
+    if req_graph is not None:
+        runner.req_graph = req_graph
     runner._padded_inputs = lambda mode: (
         torch.arange(scheduled_bs),
         torch.arange(scheduled_bs),
@@ -284,6 +288,22 @@ def test_run_model_counts_one_real_target_forward_as_it_ran(
         ran_eagerly=ran_eagerly,
     )
     runner.dispatch_metrics.record.assert_called_once_with("target", False, replayed)
+
+
+def test_a_plain_request_graph_replay_counts_as_a_replay(modules, monkeypatch):
+    """A `ReqGraph` that never falls back leaves `ran_eagerly` at its class
+    default, so its replay counts as one."""
+    graph = ReqGraph.__new__(ReqGraph)
+    graph.replay = lambda **kw: None  # the recording itself needs a GPU
+    runner = _run_model(
+        modules,
+        monkeypatch,
+        tr_hybrid=False,
+        use_cudagraph=True,
+        token_graph=False,
+        req_graph=graph,
+    )
+    runner.dispatch_metrics.record.assert_called_once_with("target", False, True)
 
 
 @pytest.mark.parametrize(
