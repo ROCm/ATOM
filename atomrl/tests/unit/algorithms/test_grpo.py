@@ -212,3 +212,41 @@ def test_gspo_token_weighted_metrics():
             metric_sums=sums,
         )
     assert sums == {"gspo_clip_sum": 3, "gspo_clip_tok": 4}
+
+
+def test_gspo_zero_clip_bounds_and_weight_dtype():
+    from atomrl.algorithms.loss_functions import gspo_loss
+
+    lp = torch.tensor([[0.5], [2.0]]).log()
+    for low, high, expected in [(0.0, None, -0.1), (None, 0.0, -0.1), (0.0, 0.0, 0.0)]:
+        loss, _ = gspo_loss(
+            lp,
+            torch.zeros_like(lp),
+            torch.tensor([[-1.0], [1.0]]),
+            0.2,
+            clip_low=low,
+            clip_high=high,
+            rollout_is_weights=torch.ones_like(lp, dtype=torch.float64),
+        )
+        torch.testing.assert_close(loss, lp.new_tensor(expected))
+
+
+def test_gspo_reference_kl_weights_responses_equally():
+    cfg = AtomRLConfig()
+    cfg.algorithm.loss_mode = "gspo"
+    cfg.algorithm.grpo.kl_coeff = 0.5
+    cfg.algorithm.loss_agg_mode = "token-mean"
+    lp = torch.zeros(2, 3)
+    batch = DataProto(
+        tensors={
+            "log_probs": lp,
+            "old_log_probs": lp,
+            "ref_log_probs": torch.tensor([[-2.0, -9.0, -9.0], [0.0, 0.0, 0.0]]),
+            "advantages": torch.zeros(2),
+            "response_mask": torch.tensor([[1, 0, 0], [1, 1, 1]]),
+        },
+        meta={"global_batch_size": 2, "batch_num_tokens": 4},
+    )
+    loss, metrics = GRPOAlgorithm(cfg).compute_loss(batch)
+    assert metrics["kl"] == 1.0
+    torch.testing.assert_close(loss, torch.tensor(0.5))
