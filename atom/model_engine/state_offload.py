@@ -129,8 +129,8 @@ class StateOffloadIndex:
         self.verify_holds_expired = 0
         # A tier's own retention policy (a `StateRetention`), told of landed
         # loads, landed stores, HBM restores, released requests, forgotten
-        # hashes and offered loads, and asked for its counters (`stats`); None
-        # for a tier without one.
+        # hashes, offered loads and touches that found their image, and asked
+        # for its counters (`stats`); None for a tier without one.
         self.retention: StateRetention | None = None
 
     # ------------------------------- stores -------------------------------- #

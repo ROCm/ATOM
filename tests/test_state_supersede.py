@@ -881,25 +881,27 @@ def test_the_policys_reorders_reach_the_codec_before_the_steps_loads(monkeypatch
     )
     from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 
-    # 12 was demoted and sent, then restored again; 11 is demoted now.
-    ix = _index()
-    _turns(ix, 12, 13, 14)
-    assert ix.retention.take_reorders(ix) == ([12], [])
-    ix.on_restore(12)
-    _turns(ix, 11, 15, 16)
-
     monkeypatch.setattr(
         DenseOffloadScheduler,
         "build_connector_meta",
         lambda self: LMCacheOffloadMetadata(),
     )
     k3 = KimiK3OffloadScheduler.__new__(KimiK3OffloadScheduler)
+    k3._block_manager = None
     k3._pending_state_loads = []
     k3._pending_state_stores = []
     k3._pending_state_touches = []
-    k3._superseded = ix.retention
-    k3._state_index = ix
     k3._refresh_save_stall = lambda: None
+    # Installed as the engine installs it, so the metadata reads its index.
+    ix = StateOffloadIndex(max_cpu_entries=1016)
+    k3.bind_block_manager(SimpleNamespace(state_offload=ix))
+    assert ix.retention is k3._superseded
+
+    # 12 was demoted and sent, then restored again; 11 is demoted now.
+    _turns(ix, 12, 13, 14)
+    assert k3.build_connector_meta().state_demotes == [12]
+    ix.on_restore(12)
+    _turns(ix, 11, 15, 16)
     meta = k3.build_connector_meta()
     assert (meta.state_demotes, meta.state_rewarms) == ([11], [12])
     after = k3.build_connector_meta()
