@@ -14,7 +14,7 @@ import torch
 
 #: The longest context, in blocks, the scorer + this selector take from aiter's fused scorer + top-16, whose scores
 #: never reach memory: 1M tokens, the model's longest, 4 GiB of scores for 32768 queries x 4 heads. The fused op stays
-#: 2 to 8 % ahead where contexts past 512K tokens fill a step of 32768 queries (near 1M: of 16384) by themselves.
+#: 1 to 6 % ahead where contexts past 512K tokens fill a step of 32768 queries (near 1M: of 16384) by themselves.
 MAX_BLOCKS = 8192
 #: The fewest rows (queries x index heads) of a prefill that runs here: below, the rows do not fill the GPU.
 MIN_ROWS = 8192
@@ -91,6 +91,8 @@ def block_topk(
     column; the first ``init_blocks`` and then the last ``local_blocks`` live columns before any other. With a
     ``table`` (one `writes_table` takes) its rows too; the rows are then head-major, ``head * queries + query``.
     ``by_chunk``: where equal scores meet at the 16th place, those aiter's ``topk_per_row_small_k`` takes.
+    The launch reads ``scores`` twice: whatever writes them next has to come behind it on its stream, or wait for that
+    stream as `index_topk.prefill_score_buffer` does.
     False: nothing launched (a layout or a count of forced columns it was not written for).
     """
     from .kernels.block_topk import TOPK, make_block_topk, window_strips

@@ -5,10 +5,13 @@
 aiter's ``topk_per_row_small_k`` gives a wave32 row a workgroup of 256 to 512 lanes, which meet at barriers. A
 row of a few hundred to a few thousand scores fits one wave:
 
-* it is read in windows of ``strips`` x 128 columns, lane l holding columns 128 s + 4 l to 128 s + 4 l + 3;
+* it is read in windows of ``strips`` x 128 columns, lane l holding columns 128 s + 4 l to 128 s + 4 l + 3. The launch's
+  longest row says how wide they are; a row that ends before some of the strips does nothing for them, ``_GROUP`` of
+  them at a time;
 * a window's candidates are the keys at or above both a lower bound of its 16th largest lane maximum (16 lanes
-  hold such a key, so the row's 16 best are among them) and the 16th key of the windows before it. They are
-  compacted into LDS, 20 to 30 of them for usual scores, and each lane ranks two against all;
+  hold such a key, so the row's 16 best are among them) and the 16th key of the windows before it, 20 to 30 of them
+  for usual scores. A lane marks its own in two words of bits and reads these few again to line them up in LDS (a store
+  of every key, kept or not, takes a fifth longer). Each lane then ranks two against all;
 * more candidates than ``CAP`` (a sorted or a heavily tied row) are cut exactly: a bit search for the window's 16th
   key, then for the column from which the keys tied with it are taken.
 
@@ -44,13 +47,15 @@ BLOCK_TOKENS = 128
 MAX_REQUESTS = 32  # requests ``emit`` looks a row up among: one compare a lane
 WAVE = 32
 CAP = 2 * WAVE  # candidates a window ranks: two a lane
-_RANK = 8  # candidates read at once while ranking
+_RANK = 8  # candidates compared at once while ranking
+_GROUP = 4  # strips a row works on or leaves out together
+_AGAIN = 4  # marked keys a lane reads again at once
 _INT_MIN = -(1 << 31)
 # Keys of the forced columns: the two largest finite floats, above any score.
 _KEY_INIT, _KEY_LOCAL = 0x7F7FFFFF, 0x7F7FFFFE
 _BOUND_BITS = 16  # leading bits of the 16th lane maximum that bound the candidates
 _COL_BITS = 16  # column ids the exact cut searches
-#: Window sizes (x 128 columns): the narrowest that holds the row, else windows of the widest.
+#: Window sizes (x 128 columns): the narrowest that holds the launch's longest row, else windows of the widest.
 WINDOW_STRIPS = (2, 4, 6, 8, 10, 12)
 
 
@@ -88,7 +93,7 @@ def _broadcast(v, mask):
 
 def _here(v):
     """``v`` through an empty instruction: what is made of it is made behind this point. The column ids, made ahead
-    of a window's keys, would hold a register a key all along."""
+    of the loop that compares them, would hold a register a key."""
     return fx.Int32(
         _llvm_ops.inline_asm(T.i32, [v.ir_value()], "", "=v,0", has_side_effects=True)
     )
@@ -104,10 +109,8 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
     in, ``emit`` the block-table row. Returns a ``flyc.jit`` ``run``, one workgroup (= wave) a row.
     """
     ncols = strips * 4  # columns a lane holds of a window
-    count_bits = ncols.bit_length()
-    trash = (
-        CAP + _RANK
-    )  # a discard slot a lane follows the candidates and the ranking's pad
+    groups = [(s, min(_GROUP, strips - s)) for s in range(0, strips, _GROUP)]
+    low = min(ncols, 32)  # keys the first word of marks holds: those of two groups
     kname = f"block_topk_k{TOPK}_w{strips * 128}{'_init' if has_init else ''}{'_emit' if emit else ''}"
 
     @flyc.kernel(name=kname, known_block_size=[WAVE, 1, 1])
@@ -141,7 +144,7 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
                 address_space=fx.AddressSpace.Shared,
                 alignment=4,
             ),
-            fx.SharedAllocator(static=True).allocate(2 * (trash + WAVE) * 4)._ptr,
+            fx.SharedAllocator(static=True).allocate(2 * CAP * 4)._ptr,
         )
 
         def put(i, col, key):
@@ -152,18 +155,23 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
             col = fx.Int32(lds[i * fx.Int32(2)])
             return col, fx.Int32(lds[i * fx.Int32(2) + fx.Int32(1)])
 
-        def order(col, key):
-            """(key, column) as one int64, compared signed."""
-            low = fx.Int64(col) & fx.Int64(0xFFFFFFFF)
-            return (fx.Int64(key) << fx.Int64(32)) | low
+        def held(a, b, i):
+            """What candidate ``i`` has in ``a`` (the first 32, one a lane) or ``b``, to the wave."""
+            v = a if i < WAVE else b
+            return fx.Int32(fx.rocdl.readlane(T.i32, v, fx.Int32(i % WAVE)))
 
         def wave_sum(c):
-            """The wave's sum of a count of at most ``ncols`` a lane."""
+            """The wave's sum of a count below 64 a lane."""
             s = fx.Int32(0)
-            for b in range_constexpr(count_bits):
+            for b in range_constexpr(6):
                 bit = (c & fx.Int32(1 << b)) != fx.Int32(0)
                 s = s + (_popcount(_ballot(bit)) << fx.Int32(b))
             return s
+
+        def as_key(bits):
+            """A score's bits as the int32 that orders like it."""
+            sign = bits >> fx.Int32(31)  # 0 or -1; the key is +- the magnitude
+            return ((bits & fx.Int32(0x7FFFFFFF)) ^ sign) - sign
 
         rs_len = create_buffer_resource_from_addr(
             addr_len + row * fx.Int64(4), num_records_bytes=4
@@ -185,6 +193,51 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
         rs_out = create_buffer_resource_from_addr(
             addr_out + row * out_bytes, num_records_bytes=TOPK * 4
         )
+
+        def keys_of(first, count, packs, col0, left):
+            """The lane's keys in ``count`` strips from ``first`` on, INT_MIN for a dead column, and the largest."""
+            keys = []
+            for s in range_constexpr(first, first + count):
+                for j in range_constexpr(4):
+                    at = fx.Int32(128 * s + j)
+                    live = at < left
+                    if const_expr(has_init):
+                        live = live & (col0 + at >= init)
+                    key = as_key(fx.Int32(packs[s][j]))
+                    keys.append(live.select(key, fx.Int32(_INT_MIN)))
+            top = keys[0]
+            for i in range_constexpr(1, 4 * count):
+                top = (keys[i] > top).select(keys[i], top)
+            return Vec.from_elements(keys, dtype=fx.Int32), top
+
+        def group_keys(first, count, packs, col0, left, ahead):
+            """`keys_of`, or no work at all where the row ends before these strips."""
+            if const_expr(first == 0):
+                return keys_of(first, count, packs, col0, left)
+            keys = Vec.filled(4 * count, _INT_MIN, fx.Int32)
+            top = fx.Int32(_INT_MIN)
+            if ahead > fx.Int32(128 * first):
+                keys, top = keys_of(first, count, packs, col0, left)
+            return keys, top
+
+        def group_marks(first, count, keys, cut, ahead):
+            """A bit for each of the group's keys at or above ``cut``, the last one's lowest."""
+            marks = fx.Int32(0)
+            if ahead > fx.Int32(128 * first):
+                for i in range_constexpr(4 * count):
+                    marks = marks + marks + _one(keys[i] >= cut)
+            return marks
+
+        def take(marks, more, col0):
+            """The last key a lane has marked: whether there is one, its column, and the marks without it."""
+            in_more = more != fx.Int32(0)
+            word = in_more.select(more, marks)
+            bit = fx.Int32(fx.math.cttz(word)) & fx.Int32(31)
+            i = in_more.select(fx.Int32(ncols - 1), fx.Int32(low - 1)) - bit
+            col = col0 + ((i >> fx.Int32(2)) << fx.Int32(7)) + (i & fx.Int32(3))
+            rest = word & (word - fx.Int32(1))
+            marks = in_more.select(marks, rest)
+            return word != fx.Int32(0), col, marks, in_more.select(rest, more)
 
         # the forced columns are the first candidates
         nrun = local + init
@@ -217,35 +270,30 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
         passes = fx.Int32(0)
         key16 = fx.Int32(0)
         while last == fx.Int32(0):
+            col0 = base + lane * fx.Int32(4)
+            ahead = nlive - base  # columns of the row from here on
+            left = (gone == fx.Int32(0)).select(end - col0, fx.Int32(0))
+            # read all at once, to wait once; past the row's end no lane reads
             packs = []
             for s in range_constexpr(strips):
-                strip = base + fx.Int32(128 * s)
+                strip = fx.Int32(128 * s)
                 packs.append(
                     Vec(
                         buffer_load(
                             rs_score,
-                            strip + lane * fx.Int32(4),
+                            col0 + strip,
                             vec_width=4,
                             dtype=T.i32,
-                            mask=strip < nlive,
+                            mask=strip < ahead,
                         )
                     )
                 )
-            col0 = base + lane * fx.Int32(4)
-            left = (gone == fx.Int32(0)).select(end - col0, fx.Int32(0))
             keys = []
-            for s in range_constexpr(strips):
-                for j in range_constexpr(4):
-                    bits = fx.Int32(packs[s][j])
-                    sign = bits >> fx.Int32(31)  # 0 or -1; the key is +- the magnitude
-                    key = ((bits & fx.Int32(0x7FFFFFFF)) ^ sign) - sign
-                    live = fx.Int32(128 * s + j) < left
-                    if const_expr(has_init):
-                        live = live & (col0 + fx.Int32(128 * s + j) >= init)
-                    keys.append(live.select(key, fx.Int32(_INT_MIN)))
-            top = keys[0]
-            for i in range_constexpr(1, ncols):
-                top = (keys[i] > top).select(keys[i], top)
+            top = fx.Int32(_INT_MIN)
+            for first, count in groups:
+                some, t = group_keys(first, count, packs, col0, left, ahead)
+                keys.append(some)
+                top = (t > top).select(t, top)
             best = (top > best).select(top, best)
 
             # the leading bits of the 16th largest lane maximum, as an unsigned pattern
@@ -256,77 +304,110 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
                 bound = (n >= fx.Int32(TOPK)).select(t, bound)
             cut = bound ^ fx.Int32(_INT_MIN)
             cut = (cut > prev16).select(cut, prev16)
-            cut_col = fx.Int32(0)
-            kept = fx.Int32(0)
-            for i in range_constexpr(ncols):
-                kept = kept + _one(keys[i] >= cut)
-            total = nrun + wave_sum(kept)
+            # the lane's keys that reach it: a bit each in two words, the last key's lowest
+            marks = fx.Int32(0)
+            more = fx.Int32(0)
+            for (first, count), some in zip(groups, keys):
+                m = group_marks(first, count, some, cut, ahead)
+                if const_expr(4 * first < low):
+                    marks = (marks << fx.Int32(4 * count)) | m
+                else:
+                    more = m
+            total = nrun + wave_sum(_popcount(marks) + _popcount(more))
             if total > fx.Int32(CAP):
                 # the window's exact 16th key ...
-                at0 = _here(col0)
+                each = [some[i] for some in keys for i in range(some.shape[0])]
                 pattern = fx.Int32(0)
                 b = fx.Int32(31)
                 while b >= fx.Int32(0):
                     t = pattern | (fx.Int32(1) << b)
                     c = fx.Int32(0)
                     for i in range_constexpr(ncols):
-                        c = c + _one(keys[i] >= (t ^ fx.Int32(_INT_MIN)))
+                        c = c + _one(each[i] >= (t ^ fx.Int32(_INT_MIN)))
                     pattern = (wave_sum(c) >= fx.Int32(TOPK)).select(t, pattern)
                     b = b - fx.Int32(1)
                 cut = pattern ^ fx.Int32(_INT_MIN)
                 c = fx.Int32(0)
                 for i in range_constexpr(ncols):
-                    c = c + _one(keys[i] > cut)
+                    c = c + _one(each[i] > cut)
                 # ... and the first column taken among the keys equal to it
                 need = fx.Int32(TOPK) - wave_sum(c)
+                cut_col = fx.Int32(0)
                 b = fx.Int32(_COL_BITS - 1)
                 while b >= fx.Int32(0):
                     t = cut_col | (fx.Int32(1) << b)
                     c = fx.Int32(0)
+                    at0 = _here(col0)
                     for i in range_constexpr(ncols):
                         col = at0 + fx.Int32(128 * (i // 4) + i % 4)
-                        c = c + _one((keys[i] == cut) & (col >= t))
+                        c = c + _one((each[i] == cut) & (col >= t))
                     cut_col = (wave_sum(c) >= need).select(t, cut_col)
                     b = b - fx.Int32(1)
-                kept = fx.Int32(0)
+                marks = fx.Int32(0)
+                more = fx.Int32(0)
+                at0 = _here(col0)
                 for i in range_constexpr(ncols):
                     col = at0 + fx.Int32(128 * (i // 4) + i % 4)
-                    kept = kept + _one(
-                        (keys[i] > cut) | ((keys[i] == cut) & (col >= cut_col))
-                    )
-                total = nrun + wave_sum(kept)
+                    bit = _one((each[i] > cut) | ((each[i] == cut) & (col >= cut_col)))
+                    if const_expr(i < low):
+                        marks = marks + marks + bit
+                    else:
+                        more = more + more + bit
+                total = nrun + fx.Int32(TOPK)
 
-            # compaction: a lane's kept keys follow those of the lanes below it
+            # the marked keys, read again, go to LDS behind the ones there: a few of every lane at a time
             pos = nrun
-            for b in range_constexpr(count_bits):
-                bit = (kept & fx.Int32(1 << b)) != fx.Int32(0)
-                pos = pos + (_below(_ballot(bit)) << fx.Int32(b))
-            at0 = _here(col0)
-            for i in range_constexpr(ncols):
-                col = at0 + fx.Int32(128 * (i // 4) + i % 4)
-                keep = (keys[i] > cut) | ((keys[i] == cut) & (col >= cut_col))
-                put(keep.select(pos, fx.Int32(trash) + lane), col, keys[i])
-                pos = pos + _one(keep)
-            if lane < fx.Int32(_RANK):
-                put(total + lane, fx.Int32(0), fx.Int32(_INT_MIN))
+            todo = _ballot((marks | more) != fx.Int32(0))
+            while todo != fx.Int32(0):
+                found = []
+                for r in range_constexpr(_AGAIN):
+                    has, col, marks, more = take(marks, more, col0)
+                    bits = buffer_load(
+                        rs_score, col, vec_width=1, dtype=T.i32, mask=has
+                    )
+                    found.append((has, col, fx.Int32(bits)))
+                for r in range_constexpr(_AGAIN):
+                    has, col, bits = found[r]
+                    lanes = _ballot(has)
+                    if has:
+                        put(pos + _below(lanes), col, as_key(bits))
+                    pos = pos + _popcount(lanes)
+                todo = _ballot((marks | more) != fx.Int32(0))
             fx.gpu.barrier()  # one wave: orders its LDS accesses, waits for nobody
 
             col_a, key_a = get(lane)
             col_b, key_b = get(lane + fx.Int32(WAVE))
-            mine_a, mine_b = order(col_a, key_a), order(col_b, key_b)
+            in_a, in_b = lane < total, lane + fx.Int32(WAVE) < total
+            key_a = in_a.select(key_a, fx.Int32(_INT_MIN))
+            key_b = in_b.select(key_b, fx.Int32(_INT_MIN))
+            two = total > fx.Int32(WAVE)  # else no lane has a second one
+            # a candidate's rank: the number of larger keys ...
             rank_a = fx.Int32(0)
             rank_b = fx.Int32(0)
             for g in range_constexpr(CAP // _RANK):
                 if total > fx.Int32(_RANK * g):
                     others = []
                     for i in range_constexpr(_RANK):
-                        others.append(get(fx.Int32(_RANK * g + i)))
+                        others.append(held(key_a, key_b, _RANK * g + i))
                     for i in range_constexpr(_RANK):
-                        o = order(others[i][0], others[i][1])
-                        rank_a = rank_a + _one(o > mine_a)
-                        rank_b = rank_b + _one(o > mine_b)
-            wins_a = (lane < total) & (rank_a < fx.Int32(TOPK))
-            wins_b = (lane + fx.Int32(WAVE) < total) & (rank_b < fx.Int32(TOPK))
+                        rank_a = rank_a + _one(others[i] > key_a)
+                    if two:
+                        for i in range_constexpr(_RANK):
+                            rank_b = rank_b + _one(others[i] > key_b)
+            ranks = wave_sum(in_a.select(rank_a, fx.Int32(0)))
+            if two:
+                ranks = ranks + wave_sum(in_b.select(rank_b, fx.Int32(0)))
+            # ... and of equal ones in larger columns: there are some where the ranks do not add up to 0 + 1 + 2 ..
+            if ranks * fx.Int32(2) != total * (total - fx.Int32(1)):
+                for g in range_constexpr(CAP // _RANK):
+                    if total > fx.Int32(_RANK * g):
+                        for i in range_constexpr(_RANK):
+                            key = held(key_a, key_b, _RANK * g + i)
+                            col = held(col_a, col_b, _RANK * g + i)
+                            rank_a = rank_a + _one((key == key_a) & (col > col_a))
+                            rank_b = rank_b + _one((key == key_b) & (col > col_b))
+            wins_a = in_a & (rank_a < fx.Int32(TOPK))
+            wins_b = in_b & (rank_b < fx.Int32(TOPK))
             base = base + fx.Int32(strips * 128)
             again = fx.Int32(0)
             if (base >= nlive) & (passes < by_chunk):
@@ -356,7 +437,8 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
                     put_forced()
             elif base >= nlive:
                 buffer_store(col_a, rs_out, rank_a, mask=wins_a)
-                buffer_store(col_b, rs_out, rank_b, mask=wins_b)
+                if two:
+                    buffer_store(col_b, rs_out, rank_b, mask=wins_b)
                 pad = (lane >= total) & (lane < fx.Int32(TOPK))
                 buffer_store(fx.Int32(-1), rs_out, lane, mask=pad)
                 if const_expr(emit):
@@ -404,11 +486,6 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
                                 rs_table, col_a, vec_width=1, dtype=T.i32, mask=wins_a
                             )
                         )
-                        page_b = fx.Int32(
-                            buffer_load(
-                                rs_table, col_b, vec_width=1, dtype=T.i32, mask=wins_b
-                            )
-                        )
                         out_row = query * n_heads + head
                         rs_pages = create_buffer_resource_from_addr(
                             addr_pages + fx.Int64(out_row) * pages_bytes,
@@ -417,9 +494,19 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
                         buffer_store(
                             page_a * page_mul + head, rs_pages, slot_a, mask=wins_a
                         )
-                        buffer_store(
-                            page_b * page_mul + head, rs_pages, slot_b, mask=wins_b
-                        )
+                        if two:
+                            page_b = fx.Int32(
+                                buffer_load(
+                                    rs_table,
+                                    col_b,
+                                    vec_width=1,
+                                    dtype=T.i32,
+                                    mask=wins_b,
+                                )
+                            )
+                            buffer_store(
+                                page_b * page_mul + head, rs_pages, slot_b, mask=wins_b
+                            )
                         rest = (lane >= chosen) & (lane < fx.Int32(TOPK))
                         buffer_store(fx.Int32(0), rs_pages, lane, mask=rest)
                         tokens = chosen * fx.Int32(BLOCK_TOKENS)
@@ -496,4 +583,7 @@ def make_block_topk(*, strips: int, has_init: bool, emit: bool):
             addr_ctx,
         ).launch(grid=(n_rows, 1, 1), block=[WAVE, 1, 1], stream=stream)
 
+    if strips < WINDOW_STRIPS[-1]:
+        # In 64 registers, so that a SIMD holds all the waves it can; the widest window would have to spill for it.
+        run.compile_hints["waves_per_eu"] = 16
     return run
