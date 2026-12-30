@@ -1352,7 +1352,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With ATOM_MINIMAX_M3_FLY_QK_NORM, from 2048 rows a step on: the QKV GEMM does
     # the norms, RoPE and inserts in its epilogue (mono/gfx1250/qkv_head_norm.py), one
     # launch for both. Needs the MXFP8 rows the input norms write for a native MXFP8
-    # QKV, and an aiter with that GEMM (else the two launches stay). Same bytes.
+    # QKV, and an aiter, or an extension, with that GEMM (else the two launches
+    # stay). Same bytes.
     # Where it is unset, the name it had in earlier builds is read.
     "ATOM_MINIMAX_M3_QKV_HEAD_NORM": lambda: _flag_env(
         "ATOM_MINIMAX_M3_QKV_HEAD_NORM", os.getenv("M3F_QKV_HEAD_NORM", "0")

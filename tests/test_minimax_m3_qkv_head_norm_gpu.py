@@ -5,7 +5,7 @@
 """MiniMax-M3's QKV GEMM with the q / k / index norm and the inserts in its epilogue (gfx1250,
 ATOM_MINIMAX_M3_QKV_HEAD_NORM) against the plain GEMM and the insert kernel: the same bytes of q, index q, the K / V
 pool and the index pool, and of the attention behind them, of every row and of the rows a last layer computes. Needs an
-aiter with that GEMM.
+aiter, or an extension, with that GEMM.
 """
 
 from types import SimpleNamespace
@@ -14,12 +14,16 @@ import pytest
 import test_minimax_m3_last_layer_ring_rows_gpu as ring_gpu
 import test_minimax_m3_last_layer_rows_gpu as layer_gpu
 import torch
-from aiter.ops.flydsl import mxfp8_bpreshuffle_gemm_gfx1250 as gemm
 
+from atom.extensions import load_extensions
 from atom.model_ops import attention_mha as mha
+from atom.model_ops import ext_kernels
 from atom.model_ops.minimax_m3 import index_topk, last_rows, sparse_attn_nvfp4
 from atom.models.minimax_m3.mono.gfx1250 import qkv_head_norm as front
 from atom.models.minimax_m3.mono.gfx1250.qk_norm_insert import qk_norm_insert
+
+load_extensions()  # ATOM_EXTENSIONS names the extension, if one provides the GEMM
+gemm = ext_kernels.aiter("ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250")
 
 pytestmark = pytest.mark.arch("gfx1250")
 

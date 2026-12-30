@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import torch
 
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 
 from .qk_norm_insert import _arch_served
@@ -33,20 +34,17 @@ def _aiter():
         why = "the GEMM is gfx1250's"
     else:
         try:
-            from aiter.ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250 import (
-                head_norm_rope_rows,
-                mxfp8_32_head_norm_supported,
-                run_gemm_a8w8_mxfp8_32_qkv_insert_gfx1250,
+            gemm = ext_kernels.aiter("ops.flydsl.mxfp8_bpreshuffle_gemm_gfx1250")
+            entries = SimpleNamespace(
+                launch=gemm.run_gemm_a8w8_mxfp8_32_qkv_insert_gfx1250,
+                rope_rows=gemm.head_norm_rope_rows,
+                takes=gemm.mxfp8_32_head_norm_supported,
             )
-        except ImportError:
+        except (ImportError, AttributeError):
             why = "this aiter has no QKV GEMM with the insert"
         else:
             logger.info(f"{name} armed: the QKV GEMM's epilogue norms and inserts")
-            return SimpleNamespace(
-                launch=run_gemm_a8w8_mxfp8_32_qkv_insert_gfx1250,
-                rope_rows=head_norm_rope_rows,
-                takes=mxfp8_32_head_norm_supported,
-            )
+            return entries
     logger.info(
         f"{name} declined: the QKV GEMM and the insert stay two launches, {why}"
     )

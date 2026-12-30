@@ -113,6 +113,18 @@ def test_two_launches_stay_and_the_log_says_why(aiter_op, monkeypatch, log, case
     assert why.get(case, "this aiter has no QKV GEMM with the insert") in line
 
 
+def test_an_extensions_gemm_serves_an_aiter_without_it(aiter_op, monkeypatch, log):
+    for state in ("_MODULES", "_AITER", "_INSTALLED", "_AITER_SOURCE"):
+        monkeypatch.setattr(host.ext_kernels, state, {})
+    monkeypatch.setitem(sys.modules, "ext_gemm", aiter_op)
+    monkeypatch.setitem(sys.modules, AITER_OP, SimpleNamespace())
+    host.ext_kernels.register(AITER_OP, "ext_gemm")
+    assert mm._qkv_gemm_inserts(attention()) is True
+    assert host._aiter().rope_rows is aiter_op.head_norm_rope_rows
+    (line,) = log()
+    assert line.startswith(f"{SWITCH} armed")
+
+
 @pytest.mark.parametrize("change", ["reuses blocks", "Ulysses", "plugin", "FP8 out"])
 def test_a_layer_that_keeps_its_projection(aiter_op, monkeypatch, change):
     layer = attention()
