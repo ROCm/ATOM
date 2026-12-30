@@ -89,14 +89,17 @@ def test_request_graphs_follow_native_builder_configuration(
     keys = builder.prefill_req_graph_sizes
     assert keys == expected
     builder.bind_request_graphs(SimpleNamespace(decoder_peer_graph_sizes=lambda: keys))
-    sync = SimpleNamespace(
-        backend_rows_per_dp_rank=np.array([65, 0]),
-        scheduled_tokens_per_dp_rank=np.array([65, 1]),
-        final_requests_per_dp_rank=np.array([2, 1]),
-    )
-    assert builder.select_request_graph(2, sync) == (
-        (2, 192) if (2, 192) in expected else None
-    )
+    # Keys arrive in descending capture order. At the boundary both fit.
+    for live, width in ((64, 64), (65, 192)):
+        sync = SimpleNamespace(
+            backend_rows_per_dp_rank=np.array([live, 0]),
+            scheduled_tokens_per_dp_rank=np.array([live, 1]),
+            final_requests_per_dp_rank=np.array([2, 1]),
+        )
+        key = (2, width)
+        assert builder.select_request_graph(2, sync) == (
+            key if key in expected else None
+        )
 
 
 def test_mixed_capture_excludes_single_requests_and_wide_tails(builder, monkeypatch):
@@ -943,7 +946,7 @@ def test_choose_mixed_decoder_width(tails, scheduled, finals, expected):
     )
     with atom_without_aiter() as load:
         selector = load("atom.models.deepseek_v41.bounded_replay").DecoderGraphSelector
-    pick = selector([(64, w) for w in (64, 192, 512)])
+    pick = selector([(64, w) for w in (512, 64, 192)])
     assert pick(64, sync) == ((64, expected) if expected else None)
 
 
