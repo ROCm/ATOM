@@ -199,9 +199,9 @@ def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
 
 @pytest.mark.arch("gfx950")
 def test_sglang_ring_resolves_mm_and_matches_serial(monkeypatch, launches):
-    # The SGLang plugin's path, with ATOM_REPLAYSSM_ROUTE=mm (its `auto` does not
-    # take mm yet): the layer-major ring resolves the route when it is allocated,
-    # and the verify runs on that ring's views with that route.
+    # The SGLang plugin's path, with ATOM_REPLAYSSM_ROUTE=mm (its `auto` does
+    # not take mm on gfx950 yet): the layer-major ring resolves the route when
+    # it is allocated, and the verify runs on that ring's views with that route.
     from atom.plugin.sglang.attention_backend import gdn_replayssm as plugin
 
     monkeypatch.setattr(plugin, "install_sglang_replayssm_commit", lambda: None)
@@ -318,12 +318,10 @@ def test_mi308x_mm_matches_serial_with_varlen_pad_and_mixed_flush(
 
     assert torch.equal(mm["ckpt"], ref["ckpt"])
     assert torch.equal(mm["buf_g"], ref["buf_g"])
-    torch.testing.assert_close(o_mm, o_ref, atol=1.5e-2, rtol=1.5e-2)
-    torch.testing.assert_close(
-        mm["buf_k"].float(), ref["buf_k"].float(), atol=1e-2, rtol=1e-2
-    )
-    torch.testing.assert_close(
-        mm["buf_u"].float(), ref["buf_u"].float(), atol=1.5e-2, rtol=1.5e-2
-    )
+    k_ref, k_mm = ref["buf_k"].float(), mm["buf_k"].float()
+    assert ((k_mm - k_ref).abs() <= k_ref.abs() * 2.0**-7).all()
+    assert (o_mm - o_ref).abs().max() <= 1e-2 * o_ref.abs().max()
+    u_ref, u_mm = ref["buf_u"].float(), mm["buf_u"].float()
+    assert (u_mm - u_ref).abs().max() <= 1e-2 * u_ref.abs().max()
     bos, eos = inputs["cu_seqlens"][2].item(), inputs["cu_seqlens"][3].item()
     assert bool((o_mm[:, bos:eos] == 0).all())
