@@ -1889,7 +1889,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # queue depth, or every running request decoded far enough); then admission
     # runs up to --max-num-seqs. ATOM_MNS_SOFT2 / ATOM_MNS_ESCAPE2_WAIT_MS add a
     # second tier the first escape stops at. The 800 ms / depth 3 defaults are
-    # provisional: no serving load has measured them yet.
+    # provisional, not tuned; the one serving A/B (one GPU, TP1) showed no
+    # gain at low load and a TPOT gain at a TTFT cost at moderate load.
     "ATOM_MNS_SOFT": lambda: int(os.getenv("ATOM_MNS_SOFT", "0")),
     "ATOM_MNS_ESCAPE_WAIT_MS": lambda: float(
         os.getenv("ATOM_MNS_ESCAPE_WAIT_MS", "800")
