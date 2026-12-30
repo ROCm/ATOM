@@ -34,6 +34,10 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
     prompt_chunk_hashes,
 )
 from atom.kv_transfer.offload.metadata import LMCacheReqMeta, SaveSpec
+from atom.kv_transfer.offload.mooncake_store.layouts import (
+    DENSE_CODEC_ID,
+    mooncake_codec_id,
+)
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
 )
@@ -102,6 +106,13 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             return "does not run with ATOM_STORE_COEVICT_ORPHANS"
         if envs.ATOM_SCHED_RETAIN_WAITING_PREFIX:
             return "does not run with ATOM_SCHED_RETAIN_WAITING_PREFIX"
+        if (
+            self._store_cfg.protocol == "tcp"
+            and mooncake_codec_id(config) == DENSE_CODEC_ID
+        ):
+            # A dense save packs four windows ahead there and waits for the slots of
+            # the fifth, which only it can free. A lazy save is that long.
+            return "does not run with dense KV over mooncake_store.protocol tcp"
         routing = config.dp_load_balance
         ranks = config.parallel_config.data_parallel_size
         if self._store_cfg.session_migrate_margin is not None:
