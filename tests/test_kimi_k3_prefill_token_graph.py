@@ -1429,6 +1429,36 @@ def test_only_a_pipeline_stages_recording_breaks_at_the_k31_kernel(monkeypatch):
     assert [n for n, _ in calls] == ["conv", "kda"]
 
 
+def test_the_k31_recordings_dummy_step_touches_no_state(monkeypatch):
+    """The K3.1 break (`_kda_k31_recurrence`) on the recording's dummy step:
+    zeros into o_proj, no kernel call, no state written."""
+    model = _kimi_model()
+    calls = []
+    layer = _on_k31_kernel(_kda_layer(model, calls), model, monkeypatch, calls)
+    cache = _kda_step(monkeypatch, model, layer, None, calls, rows=8, dummy=True)
+    before = (cache.k_cache.clone(), cache.v_cache.clone())
+    o_proj, seen = layer.o_proj, []
+    layer.o_proj = lambda x: seen.append(x) or o_proj(x)
+    split = layer._forward_prefill_split(torch.randn(8, HIDDEN), None)
+    assert split.shape == (8, HIDDEN)
+    assert seen[0].shape[0] == 8 and torch.count_nonzero(seen[0]) == 0
+    assert not calls
+    assert torch.equal(cache.k_cache, before[0])
+    assert torch.equal(cache.v_cache, before[1])
+
+
+def test_a_live_k31_replay_without_metadata_fails_loudly(monkeypatch):
+    """At the K3.1 break too, only the recording's dummy step may skip the
+    kernel; a live step with no KDA metadata must not hand back zeros."""
+    model = _kimi_model()
+    calls = []
+    layer = _on_k31_kernel(_kda_layer(model, calls), model, monkeypatch, calls)
+    _kda_step(monkeypatch, model, layer, None, calls)
+    with pytest.raises(AssertionError, match="no KDA metadata"):
+        layer._forward_prefill_split(torch.randn(8, HIDDEN), None)
+    assert not calls
+
+
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):
     model = _kimi_model()
     calls = []
