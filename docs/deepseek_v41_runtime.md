@@ -231,7 +231,10 @@ this rank's heads and reads their rows (`engram_snapshot`'s `gather`), and
 staging publishes them on the compute stream (`EngramStaging.start`). A forked
 lookup (a prefill overlapping the early layers, and the vLLM plugin's every
 step) hashes the row ids in the snapshot and reads them with the UVA gather on
-the side stream. A step the decode round serves only advances the cursor.
+the side stream. Under TP the side stream ends in an all-gather, which every
+rank runs before the first TP reduce after the fork
+(`engram.ordering.wait_side_gather`, in layer 0's attention): unordered,
+the two deadlock. A step the decode round serves only advances the cursor.
 
 ## Verify steps
 

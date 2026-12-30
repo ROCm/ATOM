@@ -28,9 +28,9 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         node
         for node in cls.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"_project_out", "_project_quantized_out"}
+        and node.name in {"_project_out", "_project_quantized_out", "_combine"}
     ]
-    assert len(methods) == 2
+    assert len(methods) == 3
     rows = torch.Size(leading_shape).numel()
     groups, rank, head_dim = 2, 64, 32
     x = torch.empty(rows, groups, 8 * head_dim, dtype=torch.float8_e4m3fn)
@@ -43,7 +43,9 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
     inverse = Mock(return_value=(x, scale))
     plain = Mock(return_value=y)
     fused = Mock(return_value=(y8, y_scale))
+    wait = Mock()
     scope = {
+        "wait_side_gather": wait,
         "inverse_rope_group_quant": inverse,
         "batched_gemm_a8w8_mxscale_bpreshuffle": plain,
         "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant": fused,
@@ -53,6 +55,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         scope,
     )
     model = SimpleNamespace(
+        spec=SimpleNamespace(layer_id=0),
         heads=16,
         head_dim=head_dim,
         groups=groups,
@@ -67,6 +70,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
     )
     project = scope["_project_quantized_out"]
     model._project_quantized_out = project.__get__(model)
+    model._combine = scope["_combine"].__get__(model)
     if fused_attention:
         result = model._project_quantized_out(x, scale, leading_shape, torch.bfloat16)
         inverse.assert_not_called()
@@ -90,6 +94,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
     assert args[3].shape == (groups, rank // 32, 8 * head_dim // 32)
     assert args[3].data_ptr() == model.wo_a.weight_scale.data_ptr()
     assert kwargs == ({} if fused_woa else {"dtype": torch.bfloat16})
+    wait.assert_called_once_with()  # layer 0: ahead of wo_b's TP reduce
     model.wo_b.assert_called_once()
     args, kwargs = model.wo_b.call_args
     expected = y8 if fused_woa else y

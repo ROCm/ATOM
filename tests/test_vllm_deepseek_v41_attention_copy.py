@@ -642,8 +642,11 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
             ("start", "consume", "join"),
             # core's prefill fork passes the UVA side-grid cap (#4402); not
             # ported on purpose: the plugin forks on decode too and stays
-            # uncapped
-            "f692fe9450c1a360",
+            # uncapped.
+            # core orders its all-gather before the forward's first TP reduce
+            # (`_order_gather`, dropped in `join`); the plugin's `_prefetch`
+            # waits at the fork instead, ahead of the embedding's reduce
+            "8e3f0914cc22aeec",
         ),
     ],
 )

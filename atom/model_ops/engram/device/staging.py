@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import torch
 
+from atom.model_ops.engram import ordering
 from atom.model_ops.engram.device.hashing import (
     EngramBatch,
     engram_cursor_rows,
@@ -336,6 +337,22 @@ class EngramStaging:
         with torch.cuda.stream(self.stream):
             # a prefill's lookup overlapping the early layers: capped
             self._lookup(width, max_programs=self.side_programs)
+        self._order_gather(compute)
+
+    def _order_gather(self, compute):
+        """Put the side stream's all-gather before the forward's TP reduces on
+        every rank: unordered, the two deadlock the group. The model waits
+        ahead of its first one (`ordering.wait_side_gather`)."""
+        if self.collective is None:
+            return
+        from atom.utils.forward_context import get_forward_context
+
+        done = self.done[self.host.layer_ids[-1]]
+        if get_forward_context().tr_graph is not None:
+            # a token graph replays its reduces without Python: order them all
+            compute.wait_event(done)
+        else:
+            ordering.order_reduces_after(done)
 
     def consume(self, layer, width):
         host = self.host
@@ -349,6 +366,8 @@ class EngramStaging:
     def join(self):
         if self._served or self._inline:
             return
+        # joined before any TP reduce: the join itself orders them
+        ordering.order_reduces_after(None)
         # Close the fork even if a partial forward did not consume every layer.
         torch.cuda.current_stream(self.host.device).wait_stream(self.stream)
 
@@ -374,6 +393,8 @@ class EngramStagedRows(dict):
         # Only TBO must serialize shared-communicator gathers before workers
         # start. Ordinary TP consumes each layer just before it is needed.
         if tbo:
+            # the workers' reduces too, whichever thread runs one first
+            ordering.wait_side_gather()
             for layer in self.staging.fallback_done:
                 self.get(layer)
 

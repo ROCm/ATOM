@@ -298,6 +298,8 @@ def exercise_replay(group=None, verify=False):
 
     from aiter.dist.parallel_state import graph_capture
 
+    from atom.model_ops.engram.ordering import wait_side_gather
+
     mapping = build(tiny_config())
     staging, _ = make_staging(mapping, group)
     tables = staging.uva.hash_tables
@@ -322,6 +324,9 @@ def exercise_replay(group=None, verify=False):
         for _ in range(rank + 1):
             torch.mm(x, x, out=y)
         if group is not None:
+            # as layer 0 does: on another order across ranks the reduce and
+            # the side stream's all-gather deadlock
+            wait_side_gather()
             reduced.copy_(group.all_reduce(y))
         for layer in mapping.config.layer_ids:
             output[layer][: rows.width].copy_(rows.get(layer)[0])
