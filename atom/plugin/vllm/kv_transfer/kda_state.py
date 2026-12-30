@@ -71,13 +71,15 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 
-from atom.kv_transfer.offload._offload_common import wait_producer_fence
+from atom.kv_transfer.offload._offload_common import (
+    OffloadExecutor,
+    wait_producer_fence,
+)
 from atom.model_engine.state_offload import StateOffloadIndex
 from atom.plugin.vllm.kv_transfer.boundary_planner import (
     NULL_BLOCK_ID,
@@ -365,10 +367,10 @@ class KdaStateTier:
 
     def __init__(self, codec, *, thread_name_prefix: str = "atom-kda") -> None:
         self._codec = codec
-        self._store_executor = ThreadPoolExecutor(
+        self._store_executor = OffloadExecutor(
             max_workers=1, thread_name_prefix=f"{thread_name_prefix}-store"
         )
-        self._load_executor = ThreadPoolExecutor(
+        self._load_executor = OffloadExecutor(
             max_workers=1, thread_name_prefix=f"{thread_name_prefix}-load"
         )
         self._lock = threading.Lock()

@@ -814,6 +814,10 @@ class GDNStateMixin(PoolRowsMixin):
             + self.state_transfer_slots(),
         )
 
+    def replay_cursor(self) -> torch.Tensor | None:
+        """The runner's ReplaySSM cursor, `[num_slots]` int32; None without it."""
+        return self.model_runner.replayssm_write_pos if self.replayssm else None
+
     def _checkpoint_interval(self) -> int:
         cfg = self.model_runner.config
         return snapped_checkpoint_interval(
@@ -2336,13 +2340,14 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
         result["flydsl_work_plan"] = self.refresh_flydsl_plan(
             var["context_lens"].gpu[:running_bs]
         )
-        # Where the draft token this step writes goes. Returned, because a
-        # builder that returns no `slot_mapping` sends `EagleProposer` down its
-        # MLA branch, `kv_indices[kv_indptr[1:] - 1]`: a token slot at page
-        # size 1, but here a PAGE id, which the draft's KV write then treats as
-        # a token slot. That lands the MTP layer's K/V in block `id //
+        # Where the draft token this step writes goes: the slot of each row's
+        # newest token, -1 on a pad row. `EagleProposer` writes the draft's KV
+        # at exactly the `slot_mapping` a builder returns and has no fallback,
+        # so a builder returning none would leave the verify step's slots
+        # there. (The fallback it once had, `kv_indices[kv_indptr[1:] - 1]`, is
+        # a PAGE id here and put the MTP layer's K/V in block `id //
         # block_size` -- some other request's KV, or the units of a PAGE state
-        # checkpoint, whose image then restores corrupted.
+        # checkpoint, whose image then restores corrupted.)
         # A warmup's fabricated context_lens can point past block_tables, and
         # an idle rank's draft writes nowhere anyway: every row is padding.
         dummy = get_forward_context().context.is_dummy_run

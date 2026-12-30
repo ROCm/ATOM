@@ -306,6 +306,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D producer (non-chunked): seconds a finished request's
+    # source may sit with no write of it running -- never pulled by decode, or
+    # its last write failed -- before the producer retires the send and frees
+    # the blocks and state slot. A write request arriving later is refused, so
+    # decode fails that receive rather than read reused pages. As vLLM's NIXL
+    # abort timeout. 0 = no idle timeout: only decode's write or an abort ends it.
+    "ATOM_PD_SEND_TIMEOUT_S": lambda: float(os.getenv("ATOM_PD_SEND_TIMEOUT_S", "480")),
     # Mooncake P/D consumer: order each receive's write request after the GPU
     # work pending on its destination memory (pages and staging row) with one
     # event on the compute stream per receive, recorded once that memory is
@@ -355,10 +362,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
-    # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
-    # moriio_backend fabric (set on both prefill and decode): compare a digest
-    # of every PAGE region's blocks and every SLOT region's slot between the
-    # producer's source and the consumer's destination.
+    # MoRIIO P/D: log the K/V planes a receive left unchanged, and a kept prefix
+    # it wrote into (debugging). With moriio_backend fabric (set on both prefill
+    # and decode): compare a digest of every PAGE region's blocks and every SLOT
+    # region's slot between the producer's source and the consumer's destination.
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
     # MoRIIO P/D with moriio_backend fabric: one INFO line per request push on
     # the prefill with its size and timings.
@@ -1271,6 +1278,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_METRICS_DEVICE_TIMER": lambda: (
         os.getenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0") == "1"
     ),
+    # One log line per target forward, from the device timer's events, so it needs
+    # ATOM_ENABLE_METRICS_DEVICE_TIMER=1. Off by default: a line per step.
+    "ATOM_FORWARD_LAUNCH_LOG": lambda: _flag_env("ATOM_FORWARD_LAUNCH_LOG"),
     # Unset reads as None, and so does empty: `ATOM_TORCH_PROFILER_DIR=` is
     # how a launcher clears the variable inline, and Config would otherwise
     # abort startup on os.makedirs("") for the empty path.

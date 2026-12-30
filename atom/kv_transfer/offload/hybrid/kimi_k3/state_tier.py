@@ -13,11 +13,14 @@ aggregator's quorum -- without it a partial store pins the hash forever.
 import logging
 import threading
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_producer_fence
+from atom.kv_transfer.offload._offload_common import (
+    OffloadExecutor,
+    SaveLifecycle,
+    wait_producer_fence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +49,10 @@ class StateOffloadTier:
         # later-step load queued behind every store in front of it, and one
         # store stuck in gather/D2H blocked every later load. Submit order
         # cannot overtake work already queued.
-        self._load_executor = ThreadPoolExecutor(
+        self._load_executor = OffloadExecutor(
             max_workers=1, thread_name_prefix="state-load"
         )
-        self._store_executor = ThreadPoolExecutor(
+        self._store_executor = OffloadExecutor(
             max_workers=1, thread_name_prefix="state-store"
         )
         # `staging_lanes` gates *concurrency* between the load and store lanes,
@@ -133,11 +136,15 @@ class StateOffloadTier:
         """
         with self._lock:
             self._store_submitted_at[op] = monotonic()
-        self._register(
-            self._store_executor.submit(
+        try:
+            future = self._store_executor.submit(
                 self._do_store, op, unit_ids, producer_event, deadline
             )
-        )
+        except BaseException:
+            with self._lock:
+                self._store_submitted_at.pop(op, None)
+            raise
+        self._register(future)
 
     def submit_load(
         self, req_id: str, h: int, slot: int, producer_event, deadline=None

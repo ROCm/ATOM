@@ -3141,11 +3141,10 @@ class Config:
     def capture_sizes(self) -> list[int]:
         """The declared CUDAGraph capture ladder, in batch sizes.
 
-        Declared, not schedulable -- `ModelRunner` drops what its own token
-        budget can never produce, a bound needing the drafter's resolved
-        `mtp_k` that config cannot see. Returns a copy: the runner sorts and
-        filters in place. Under decode TBO a bucket past 2 is even, as
-        `max_num_seqs` is (`decode_bucket_splits`).
+        Declared, not schedulable -- `mixed_budget.captured_decode_sizes`
+        drops what the scheduler's bounds can never produce at a request's
+        tokens on the rank (`num_tokens_per_req`). Under decode TBO a bucket
+        past 2 is even, as `max_num_seqs` is (`decode_bucket_splits`).
         """
         declared = self.compilation_config.cudagraph_capture_sizes
         if declared:

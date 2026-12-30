@@ -83,9 +83,11 @@
 //     only carried along for the record.
 //   * disaggregated prefill/decode on one GPU: the client sends each request
 //     to both Cores, the prefill one with `max_tokens` = 1.
-//   * aborting: `Abort` names seq_ids; aborting a finished id is a no-op. An
-//     Abort the Core handles before the Submit it follows (the two ride
-//     different sockets) is held for a while and applied on admission.
+//   * aborting: `Abort` names seq_ids; aborting a finished id is a no-op, except
+//     for a P/D prefill decode has not pulled, whose KV it retires where the
+//     connector can (Mooncake without chunked transfer). An Abort the
+//     Core handles before the Submit it follows (the two ride different
+//     sockets) is held for a while and applied on admission.
 //   * structured output: a request whose `SamplingParams.json_schema` is set
 //     must have had its grammar prepared on every rank first (the
 //     `prepare_structured_output` utility); a client that cannot prepare it

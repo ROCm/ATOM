@@ -135,7 +135,8 @@ def _connector(conn_mod, caches, block_size):
     conn.kv_cache_block_size = block_size
     conn.layer_name_to_local_kv_cache_metadata = {name: {} for name in caches}
     conn.kv_caches = {
-        name: types.SimpleNamespace(k_cache=cache) for name, cache in caches.items()
+        name: types.SimpleNamespace(k_cache=cache, v_cache=None)
+        for name, cache in caches.items()
     }
     return conn
 

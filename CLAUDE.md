@@ -151,10 +151,12 @@ Key entry points:
   anything but `MonoUnsupported` raises on every rank; a step taken instead
   from an `aot_preload.AotPreloader` where one holds its keys. CPU child
   processes populate aiter's FlyDSL AOT cache from an `AotKernels` description
-  of sources, entry key, builder and ABI. The V4.1 indexer starts
-  its preloader at install. The LM head starts its preloader with an `AotFamily`
-  selecting picks or ratio by key at bind (`MonoLmHead.prepare`) and gates
-  the results on every TP rank. The runtime also provides the routing wrapper's
+  of sources, entry key, builder and ABI. The V4.1 indexer and runners start
+  their preloaders at install; Kimi-K3's, MiniMax-M3's and the DSA indexer's
+  runners start theirs at bind (`aot_keys`). The LM head starts its preloader
+  with an `AotFamily` selecting picks or ratio by key at bind
+  (`MonoLmHead.prepare`) and gates the results on every TP rank. The runtime
+  also provides the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
   deployment checks (`deployment`), including fallback for resident kernels
@@ -409,6 +411,7 @@ Key entry points:
 | Dynamic chunked pipeline parallel | `docs/dynamic_chunking_guide.md` |
 | Metrics & observability | `docs/metrics_guide.md` |
 | Weight cache (`ATOM_PRELOAD`, `/model_weight/*`) | `docs/weight_cache.md` |
+| Weight cache rules for model code | `docs/weight_cache_rules.md` |
 | ATOMesh multimodal images and E/P/D (design) | `docs/atomesh_multimodal_epd.md` |
 | CI/PR workflow | `/ci-pr-guide` |
 | Performance benchmark | `/benchmark-guide` |
