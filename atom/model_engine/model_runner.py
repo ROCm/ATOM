@@ -1529,7 +1529,7 @@ class ModelRunner:
                 for rows in (table, head.dp_head_losses)
             )
             if bound == ladder[-1]:
-                verdict = f"sharded never lost up to the ladder max, bound {bound}"
+                verdict = f"sharded wins up to the ladder max, bound {bound}"
             elif bound:
                 verdict = f"bound {bound}"
             else:
