@@ -518,7 +518,7 @@ class ShortestFirstAdmission(TailFirstOrder):
         num_batched_tokens: int,
         budget: int,
     ) -> tuple[int, int]:
-        """As in arrival order, on the `budget` less the reserve."""
+        """In the order of `partials`, on the `budget` less the reserve."""
         if sched._partial_prefill_count > 0:
             budget -= self.reserve(sched, budget)
         return super().resume(

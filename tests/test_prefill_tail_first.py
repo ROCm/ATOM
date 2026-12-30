@@ -10,6 +10,7 @@ from unittest import mock
 import pytest
 from conftest import MockConfig
 from test_prefill_short_first import _Delayer
+from test_scheduler import _ConnectorNamespace
 from test_scheduler_early_load import _Connector
 from test_state_checkpoint import DEFAULT_STATE_RUNTIME
 
@@ -165,16 +166,23 @@ def test_a_tail_goes_first_with_batches_in_flight(monkeypatch):
 
 
 def test_a_tail_goes_first_on_a_pd_prefill_server(monkeypatch):
-    """Beside a KV connector: a request ends here at its first token and its
-    blocks wait for the decode, which changes nothing in who goes first."""
+    """A request ends there at its first token and its blocks wait for the decode
+    to take them, which changes nothing in who goes first."""
     producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
     with mock.patch("atom.utils.forward_context.get_kvconnector", return_value=None):
         engine = _Engine(monkeypatch, tail=20, kv_transfer_config=producer)
     assert engine.sched.caps_handoff_output
+    unsent = set()
+    engine.sched.kv_connector = _ConnectorNamespace(
+        is_producer=True,
+        request_finished=lambda seq: unsent.add(seq.id),
+        should_defer_free=lambda seq: seq.id in unsent,
+    )
     long, short = _long_and_tail(engine)
     assert engine.step() == [(short.id, 20), (long.id, 64)]
     engine.drain()
     assert engine.computed == {long.id: 600, short.id: 84}
+    assert list(engine.sched.deferred_free_blocks) == [short.id, long.id]
 
 
 class _Tier(_Connector):
