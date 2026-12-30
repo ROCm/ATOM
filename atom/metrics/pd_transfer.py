@@ -48,7 +48,8 @@ SEND_PHASES = ("queue", "lookup", "write", "notify")
 _SEND_PHASE_HELP = (
     "One P/D producer write request by phase. queue: listener receipt to a send "
     "worker taking it. lookup: until the worker starts the transfer, including the "
-    "wait for the saved prefill and the KV-ready wait in a send process. write: "
+    "wait for the saved prefill (at PP: for the stage to hold the source) and the "
+    "KV-ready wait in a send process. write: "
     "the whole transfer: planning, every RDMA write and, for a staged send, the "
     "gathers, the slot and credit waits and, in process, the KV-ready wait. "
     "notify: the synchronous write-done. total: receipt to the last phase that "

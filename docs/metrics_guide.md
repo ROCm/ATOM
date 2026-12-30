@@ -184,8 +184,11 @@ The phases run back to back, so an `ok` send's four phases sum to its `total`.
 `write` is more than RDMA time: the worker also plans the request's descriptors
 in it. What else `lookup` and `write` hold depends on the send:
 
-- **Every send**: `lookup` includes the wait for the scheduler's saved prefill of
-  the request (at most `PREFILL_LOOKUP_TIMEOUT`, 60 s).
+- **At TP-TP** (producer PP=1), `lookup` includes the wait for the scheduler's
+  saved prefill of the request (at most `PREFILL_LOOKUP_TIMEOUT`, 60 s).
+- **At a PP producer**, `lookup` includes the wait until this stage holds the
+  source, which the step that saves it tells the stage (also at most 60 s). The
+  source blocks come with the write request.
 - **In a send process** (`ATOM_PD_SEND_PROCESS=1`), `lookup` includes the wait
   for the stage to report the request's forward complete (also at most 60 s).
 - **A staged send** gathers KV into a staging slot and writes from there, so
