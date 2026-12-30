@@ -139,9 +139,13 @@ class _Linear:
 class _Impl:
     def __init__(self):
         self.parked = []
+        self.bounds_noted = 0
 
     def park_qkv_chain_codes(self, codes):
         self.parked.append(codes)
+
+    def note_score_bound(self):
+        self.bounds_noted += 1
 
 
 def _layer(m, chain=True):
@@ -269,6 +273,7 @@ def test_post_load_prepares_and_warms_only_a_preshuffled_eligible_layer(
     monkeypatch.setattr(m.qkv_chain, "chain_weight_scale", lambda s: "chain-scale")
     monkeypatch.setattr(m.qkv_chain, "warm", lambda w, s: warmed.append((w, s)))
     layer.post_load()
+    assert layer.attn.impl.bounds_noted == 1  # every layer, now its weights are final
     assert layer.qkv_chain is want
     assert warmed == ([(layer.qkv_proj.weight, "chain-scale")] if want else [])
     # the route each layer's forward calls: qkv_front only where the chain is on

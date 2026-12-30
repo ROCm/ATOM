@@ -1349,6 +1349,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # FlyDSL kernel (mono/gfx1250/qk_norm_insert.py) instead of aiter's
     # fused_qknorm_idxrqknorm. Same bytes.
     "ATOM_MINIMAX_M3_FLY_QK_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_FLY_QK_NORM"),
+    # With ATOM_MINIMAX_M3_FLY_QK_NORM, from 2048 rows a step on: the QKV GEMM does
+    # the norms, RoPE and inserts in its epilogue (mono/gfx1250/qkv_head_norm.py), one
+    # launch for both. Needs the MXFP8 rows the input norms write for a native MXFP8
+    # QKV, and an aiter, or an extension, with that GEMM (else the two launches
+    # stay). Same bytes.
+    # Where it is unset, the name it had in earlier builds is read.
+    "ATOM_MINIMAX_M3_QKV_HEAD_NORM": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_QKV_HEAD_NORM", os.getenv("M3F_QKV_HEAD_NORM", "0")
+    ),
+    # With ATOM_MINIMAX_M3_QKV_HEAD_NORM and p_bf16=1 in
+    # ATOM_M3_SPARSE_PREFILL_REUSE_OPTS: that epilogue multiplies the q heads by
+    # softmax_scale * log2(e), before q's only rounding, on the prefill steps whose
+    # attention then takes P = 2**score, and the attention multiplies no score. The
+    # index query, K, V and the index keys are the same bytes. Changes q's last bits.
+    # Needs an aiter, or an extension, whose GEMM has the factor.
+    # Where it is unset, the name it had in earlier builds is read.
+    "ATOM_MINIMAX_M3_QKV_SCALED_QUERY": lambda: _flag_env(
+        "ATOM_MINIMAX_M3_QKV_SCALED_QUERY", os.getenv("M3F_QKV_SCALED_QUERY", "0")
+    ),
     # MiniMax-M3 gfx1250 decode graphs under indexer CP, NVFP4 K/V and
     # ATOM_M3_PA_FUSED_REDUCE: one launch of an extension runs the candidate
     # exchange and the sparse attention behind it (minimax_m3/indexer_cp_attention.py;
@@ -1489,7 +1508,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # grids); ATOM_M3_SPARSE_PREFILL_REUSE_OPTS "key=int,..." passes that
     # implementation's options (v2: rebase_log2, waves_per_eu, all_rows,
     # v_hoist, fence, v_wide, ...; v3: mxfp8=1 lets v3 write o_proj's MXFP8
-    # input itself instead of running v2 for it).
+    # input itself instead of running v2 for it; pair_by=1 gives a wave two rows
+    # that select the same pages; p_bf16=1 computes P = 2**score in BF16 without a
+    # softmax reference, on the layers whose q and k norms bound their scores
+    # (`sparse_attn_nvfp4.score_bound`); both change last bits).
     "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL": lambda: os.getenv(
         "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", "v2"
     ),

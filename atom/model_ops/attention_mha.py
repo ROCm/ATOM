@@ -2,6 +2,8 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import inspect
+import logging
+import math
 from dataclasses import replace
 from functools import cache
 from typing import TYPE_CHECKING
@@ -53,6 +55,8 @@ ext_kernels.take_aiter(
     "splitk_partials",
 )
 
+logger = logging.getLogger("atom")
+
 
 def claim_qkv_splitk_partials(qkv: torch.Tensor | None) -> torch.Tensor | None:
     """The fp32 split-K partials a QKV GEMM left unreduced for its consumer
@@ -64,6 +68,11 @@ def claim_qkv_splitk_partials(qkv: torch.Tensor | None) -> torch.Tensor | None:
 
 
 @cache
+def _log_once(message: str) -> None:
+    logger.info(message)
+
+
+@cache
 def _fly_qk_norm_insert():
     """MiniMax-M3's q / k / index norm + RoPE + NVFP4 insert on its own kernel where
     ATOM_MINIMAX_M3_FLY_QK_NORM is on, else None. Asked once."""
@@ -72,6 +81,18 @@ def _fly_qk_norm_insert():
     from atom.models.minimax_m3.mono.gfx1250.qk_norm_insert import qk_norm_insert
 
     return qk_norm_insert
+
+
+@cache
+def qkv_gemm_with_insert():
+    """MiniMax-M3's QKV GEMM that does that norm, RoPE and insert in its epilogue
+    (`qkv_head_norm`), where ATOM_MINIMAX_M3_QKV_HEAD_NORM is on and this host and its
+    aiter have it, else None. Asked once."""
+    if not envs.ATOM_MINIMAX_M3_QKV_HEAD_NORM:
+        return None
+    from atom.models.minimax_m3.mono.gfx1250 import qkv_head_norm as host
+
+    return host.qkv_head_norm if host.armed() else None
 
 
 def aiter_qknorm_takes_partials(qkv: torch.Tensor, partials: torch.Tensor) -> bool:
@@ -1533,6 +1554,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     # decode call then parks ``(codes, scales, rows)`` in ``oproj_input_result``.
     writes_oproj_input = False
     oproj_input_result = None
+    # Decided once the weights are final (`note_score_bound`): whether this layer's
+    # scores stay near enough to 0 for P = 2**score, and whether its query then gets
+    # the softmax scale.
+    _free_p = False
+    _scales_query = False
+    # What rope_cache's q heads were multiplied by (`_query_gain`), for the attention of
+    # the same forward, as `_index_q`; and whether that forward is `forward_rows`'.
+    _q_gain = 1.0
+    _few_rows = False
 
     @staticmethod
     def qkv_fields(
@@ -1712,16 +1742,16 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # for this forward (`MiniMaxM3SparseAttention.qkv_front`), consumed by the
         # next rope_cache; one slot per TBO micro-batch (two threads run the layer).
         self.qkv_chain_codes: dict[int, QkvChainCodes] = {}
-        # ATOM_M3_FUSED_QKV_CHAIN: the layer's QKV linear (a 1-tuple, set by the
-        # model), and the MXFP8 activation's scales between forward_impl and
-        # rope_cache of one call.
+        # ATOM_M3_FUSED_QKV_CHAIN, ATOM_MINIMAX_M3_QKV_HEAD_NORM: the layer's QKV
+        # linear (a 1-tuple, set by the model), and the MXFP8 activation's scales
+        # between forward_impl and rope_cache of one call.
         self.fused_qkv_linear: tuple | None = None
         # ATOM_M3_L0_AQ: this layer's chain sums its QKV in the plain GEMM's K order (8 splits)
         self.aq_split8 = False
         self._fused_x_scale: torch.Tensor | None = None
 
     def forward_impl(self, q, k, v, position=None, q_scale=None, qkv=None, **kwargs):
-        # An e4m3 `qkv` is the QKV GEMM's MXFP8 input (ATOM_M3_FUSED_QKV_CHAIN) and
+        # An e4m3 `qkv` is the QKV GEMM's MXFP8 input (`fused_qkv_linear`) and
         # `q_scale` its E8M0 scales, for rope_cache; the attention takes no q scale.
         # Set on every call: a dummy run returns before rope_cache consumes it.
         fused = (
@@ -1749,14 +1779,18 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         with an MXFP8 ``qkv`` only."""
         fwd_ctx = get_forward_context()
         self._fused_x_scale = q_scale
-        q, k, v, *caches = self.rope_cache(
-            q.view(-1, self.num_heads, self.head_dim),
-            k.view(-1, self.num_kv_heads, self.head_dim),
-            v.view(-1, self.num_kv_heads, self.head_dim),
-            qkv,
-            position,
-            fwd_ctx,
-        )
+        self._few_rows = True
+        try:
+            q, k, v, *caches = self.rope_cache(
+                q.view(-1, self.num_heads, self.head_dim),
+                k.view(-1, self.num_kv_heads, self.head_dim),
+                v.view(-1, self.num_kv_heads, self.head_dim),
+                qkv,
+                position,
+                fwd_ctx,
+            )
+        finally:
+            self._few_rows = False
         index_q = self._index_q
         self._index_q = self._index_q_cache_key_info = None
         if rows is None:
@@ -1998,6 +2032,75 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             sparse_ctx=torch.empty((num_tokens,), dtype=torch.int32, device=device),
         )
 
+    def note_score_bound(self) -> None:
+        """Decide what rests on how far from 0 this layer's scores can lie, by its q and k
+        norms (`score_bound`): ``p_bf16``, and the softmax scale in the query
+        (ATOM_MINIMAX_M3_QKV_SCALED_QUERY). Once the weights are final and outside any
+        forward: it waits for the device."""
+        self._free_p = self._scales_query = False
+        if self.kv_format != "nvfp4" or self.q_norm is None or self.k_norm is None:
+            return
+        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+            free_p_limit,
+            score_bound,
+        )
+
+        limit = free_p_limit()
+        if limit is None:
+            return
+        gains = (1.0 + n.weight.data.float() for n in (self.q_norm, self.k_norm))
+        bound = score_bound(*gains, self.scale)
+        self._free_p = bound <= limit  # False for a NaN
+        if self._free_p:
+            self._scales_query = envs.ATOM_MINIMAX_M3_QKV_SCALED_QUERY
+            _log_once("sparse prefill p_bf16 armed: the layers' scores are bounded")
+        else:
+            logger.warning(
+                "layer %d: attention scores up to 2**%.0f by its q and k norms: p_bf16 "
+                "stays off here",
+                self.layer_num,
+                bound,
+            )
+
+    def _query_gain(self, rows: int, fwd_ctx) -> float:
+        """What the QKV GEMM multiplies this step's q heads by (ATOM_MINIMAX_M3_QKV_SCALED_QUERY):
+        softmax_scale * log2(e) on a prefill whose attention then takes P = 2**score,
+        else 1. The attention divides its softmax_scale by the same number
+        (`_nvfp4_attention`), so whichever kernel runs computes the same function."""
+        if not (
+            self._scales_query and fwd_ctx.context.is_prefill and not self._few_rows
+        ):
+            return 1.0
+        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import runs_v3
+
+        if not runs_v3(rows, self.num_kv_heads):
+            return 1.0
+        _log_once(
+            "ATOM_MINIMAX_M3_QKV_SCALED_QUERY armed: softmax_scale goes into the query"
+        )
+        return self.scale * math.log2(math.e)
+
+    def _qkv_head_norm(self, codes, x_scale, position, sparse_metadata, q_gain=1.0):
+        """The QKV GEMM with this layer's norms, RoPE and inserts in its epilogue
+        (`qkv_gemm_with_insert`), which the insert's host side runs in place of its
+        own kernel; None: the plain GEMM. ``q_gain``: `_query_gain`."""
+        launch = qkv_gemm_with_insert()
+        if launch is None or not self.kv_nvfp4 or self.index_scale is None:
+            return None
+        from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
+
+        return launch(
+            codes,
+            x_scale,
+            self.fused_qkv_linear[0],
+            _minimax_m3_cos_sin_cache(self.rotary_emb, self.q_norm.weight),
+            position,
+            num_heads=self.num_heads,
+            step=sparse_metadata,
+            layer=self.layer_num,
+            **({} if q_gain == 1.0 else {"q_gain": q_gain}),
+        )
+
     def _fused_qkv_chain(self, x, x_scale, q, position, k_cache, v_cache, k_scale,
                          v_scale, slot_mapping, index_slot_mapping):  # fmt: skip
         """The QKV GEMM + norm / RoPE + NVFP4 K/V and index inserts in one aiter
@@ -2199,6 +2302,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         unchanged (already inserted into the cache); the sparse backends read the
         cache, not these tensors.
         """
+        if self._q_gain != 1.0:  # the last step's
+            self._q_gain = 1.0
         if self.qkv_chain_codes:
             codes = self.qkv_chain_codes.pop(tbo_current_ubatch_id(), None)
             if codes is not None:
@@ -2250,18 +2355,26 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # rank owns, at their own slots; else the K/V slots.
         index_slots = index_write_slots(sparse_metadata)
         x_scale, self._fused_x_scale = self._fused_x_scale, None
+        gemm = None  # the QKV GEMM with the insert in it, not run yet
         if x_scale is not None:
-            # ATOM_M3_FUSED_QKV_CHAIN: `qkv` is the QKV GEMM's MXFP8 input.
-            fused = self._fused_qkv_chain(
+            # ATOM_M3_FUSED_QKV_CHAIN, ATOM_MINIMAX_M3_QKV_HEAD_NORM: `qkv` is the
+            # QKV GEMM's MXFP8 input.
+            codes = qkv
+            fused = envs.ATOM_M3_FUSED_QKV_CHAIN and self._fused_qkv_chain(
                 qkv, x_scale, q, position, k_cache, v_cache, k_scale, v_scale,
                 slot_mapping, index_slots,
             )  # fmt: skip
-            if fused is not None:
+            if fused:
                 q_out, index_q = fused
                 self._stash_index_q(index_q, x_scale.shape[0], index_q.dtype, q.device)
                 q = q_out.view(-1, self.num_heads, self.head_dim)
                 return q, k, v, k_cache, v_cache, k_scale, v_scale
-            qkv = self.fused_qkv_linear[0](qkv, x_scale=x_scale)
+            gain = self._query_gain(codes.shape[0], fwd_ctx)
+            gemm = self._qkv_head_norm(codes, x_scale, position, sparse_metadata, gain)
+            if gemm is None:
+                qkv = self.fused_qkv_linear[0](codes, x_scale=x_scale)
+            else:
+                qkv = gemm.qkv
 
         # A deferred split-K QKV is contiguous; claim its partials before any copy.
         qkv_partials = claim_qkv_splitk_partials(qkv)
@@ -2401,10 +2514,17 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 num_heads=self.num_heads,
                 num_kv_heads=self.num_kv_heads,
                 num_index_heads=self.num_idx_heads,
+                gemm=gemm,
             ):
+                if gemm is not None:
+                    self._q_gain = gemm.q_gain
                 self._stash_index_q(index_q, num_tokens, index_q_dtype, qkv.device)
                 q = q_out.view(-1, self.num_heads, self.head_dim)
                 return q, k, v, k_cache, v_cache, k_scale, v_scale
+        if gemm is not None:
+            # declined, so nothing ran yet: the plain GEMM, and then its reader
+            qkv = self.fused_qkv_linear[0](codes, x_scale=x_scale)
+            return self.rope_cache(q, k, v, qkv, position, fwd_ctx)
         ext_kernels.aiter("ops.fused_qknorm_idxrqknorm").fused_qknorm_idxrqknorm(
             qkv,
             self.q_norm.weight,
@@ -2611,7 +2731,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             block_table,
             row_req,
             row_seq,
-            self.scale,
+            # A query with a factor in it (`_query_gain`): the rest of the scale.
+            self.scale if self._q_gain == 1.0 else self.scale / self._q_gain,
             page_table=page_table,
             plan_step_owner=plan_step_owner,
             plan_cache_owner=plan_cache_owner,
@@ -2619,6 +2740,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             output_scale=output_scale,
             quantized_direct=quantized_direct,
             rows_per_request=rows_per_request,
+            bounded=self._free_p,
         )
 
     def _nvfp4_emit_kwargs(self) -> dict:
