@@ -413,6 +413,19 @@ class TestPartialReserveCount:
         sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
         assert _reserve(sched, BUDGET) == 0
 
+    def test_parked_loads_take_no_soft_seat(self, seq_factory, monkeypatch):
+        # Admission checks parked loads against --max-num-seqs, not the soft
+        # cap: as many parked loads as free soft seats leave the head its own.
+        monkeypatch.setenv("ATOM_MNS_SOFT", "4")
+        monkeypatch.setenv("ATOM_MNS_ESCAPE_WAIT_MS", "0")
+        monkeypatch.setenv("ATOM_MNS_ESCAPE_DEPTH", "0")
+        sched = _sched(BUDGET, reserve=200, blocks=800, max_len=2048, max_num_seqs=16)
+        _partial_running(sched, seq_factory, 64)
+        sched._num_parked_remote_kv = 3
+        assert _reserve(sched, BUDGET) == 64
+        sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
+        assert _reserve(sched, BUDGET) == 0
+
     def test_a_small_mixed_budget_keeps_its_aligned_unit(self, seq_factory):
         sched = _reserve_sched(200)
         _partial_running(sched, seq_factory, 64)

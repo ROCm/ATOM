@@ -12,6 +12,7 @@ import pytest
 from conftest import MockConfig, _MockHFConfig
 
 from atom.kv_transfer.offload.load_wait import load_wait_tradeoff
+from atom.model_engine import soft_seat_cap as soft_seat_cap_module
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -316,6 +317,34 @@ def test_second_tier_wait_zero_never_opens_past_soft2(monkeypatch):
     got = admit(sched, *old)
     assert old[0].id in got and old[1].id not in got
     assert old[1].id not in admit(sched)  # still held: 0 = never past tier 2
+
+
+def test_held_seconds_add_up_and_reach_the_minute_line(monkeypatch, caplog):
+    _soft(monkeypatch, soft=1)
+    clock = [1000.0]
+    monkeypatch.setattr(
+        soft_seat_cap_module, "time", SimpleNamespace(time=lambda: clock[0])
+    )
+    cap = soft_seat_cap_module.SoftSeatCap(4, 1)
+
+    def at(t, held):
+        clock[0] = t
+        cap.note_pass(held, 1, None, 1, 1)
+
+    at(1000.0, True)  # the hold opens
+    at(1007.0, True)
+    at(1012.0, False)  # and closes: 12 s
+    at(1020.0, False)  # an unheld pass adds nothing
+    assert cap.stats["held_s"] == 12.0 and cap.stats["since"] is None
+    with caplog.at_level("INFO", logger="atom"):
+        at(1061.0, False)  # a minute on: the line, hold closed
+    assert "held 12.0 s, stops 2" in caplog.text
+    caplog.clear()
+    at(1100.0, True)
+    with caplog.at_level("INFO", logger="atom"):
+        at(1125.0, True)  # a minute on again, hold still open since 1100
+    assert "held 37.0 s, stops 4" in caplog.text
+    assert cap.stats["held_s"] == 12.0
 
 
 def test_startup_line_says_never_past_tier2_at_wait_zero(monkeypatch, caplog):

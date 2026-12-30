@@ -455,12 +455,13 @@ class ShortestFirstAdmission(ArrivalOrder):
         one with a tier load coming or a pending lookup or shared prefix
         (P/D, whose admission gate Phase 2 also walks past, is refused at
         startup). The count stops where
-        admission's probe stops (an allocation refusal, the remote-KV slots,
-        an in-flight prefix wait). 0 when off, when no slot is free, or when
+        admission's probe stops (the seat cap, an allocation refusal, the
+        remote-KV slots of --max-num-seqs, an in-flight prefix wait). 0 when off, when no slot is free, or when
         the partials would be left less than one aligned chunk unit. Probes
         without recording."""
         cap = self.reserve_tokens
-        slots = sched._admission_seat_cap()[0] - len(sched.running)
+        seat_cap = sched._admission_seat_cap()[0]
+        slots = seat_cap - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
         need = 0
@@ -482,7 +483,10 @@ class ShortestFirstAdmission(ArrivalOrder):
                         break
                     continue
                 cached_blocks = bm.can_allocate_memoized(seq)
-                if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
+                # Admission's remote-KV check reads --max-num-seqs, not the
+                # soft seat cap.
+                free = slots + sched.max_num_seqs - seat_cap
+                if cached_blocks < 0 or free <= sched._num_parked_remote_kv:
                     break
                 resume = cached_blocks * bm.hash_block_size
                 if seq.offload_joint.kv_prefix_tokens > resume:
