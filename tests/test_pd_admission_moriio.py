@@ -112,8 +112,8 @@ def test_an_aborted_receive_keeps_blocks_and_credit_until_its_report(build, repo
     assert _received(batch) == {second.id}
 
 
-@pytest.mark.parametrize("mode, charged", [("read", 3), ("write", 1)])
-def test_a_cached_prefix_is_charged_if_the_receive_rewrites_it(build, mode, charged):
+@pytest.mark.parametrize("mode, kept", [("read", (0, 0)), ("write", (1, 2))])
+def test_a_cached_prefix_is_charged_if_the_receive_rewrites_it(build, mode, kept):
     """A read writes it again, and a push skips it."""
     sched, receive = build(enable_prefix_caching=True, budget_blocks=5, mode=mode)
     cached = receive(12)
@@ -126,11 +126,11 @@ def test_a_cached_prefix_is_charged_if_the_receive_rewrites_it(build, mode, char
     ahead, again = receive(8), receive(12)
     sched.extend([ahead, again])
     batch, _ = sched.schedule()
-    # Two blocks for `ahead`, and `charged` of the prompt whose first two D holds.
+    # Of 2 and 3 blocks, the first 1 and 2 are D's own already.
     assert _received(batch) == {ahead.id, again.id}
-    assert sched.pd_admission.pending_bytes == (2 + charged) * BLOCK_BYTES
-    kept = set(again.block_table) & set(cached.block_table)
-    assert len(kept) == 3 - charged
+    held = [set(seq.block_table) & set(cached.block_table) for seq in (ahead, again)]
+    assert tuple(map(len, held)) == kept
+    assert sched.pd_admission.pending_bytes == (5 - sum(kept)) * BLOCK_BYTES
 
 
 def test_a_producer_has_no_receives_to_admit(build):
