@@ -6,6 +6,8 @@ scheduler, the P/D connector and the PP transport emit once armed. CPU only."""
 
 import logging
 import os
+import select
+import signal
 import tempfile
 import threading
 import warnings
@@ -100,15 +102,16 @@ def test_a_raising_sink_leaves_the_one_armed_meanwhile(notes):
     assert notes == [(tp.REQ_ADMIT, 2, 6)]
 
 
-def test_the_sink_and_its_switch_change_together(notes):
+@pytest.mark.parametrize("change, sink", [(tp.arm, print), (tp.disarm, None)])
+def test_the_sink_and_its_switch_change_together(notes, change, sink):
     """One that is armed while another is being disarmed stays armed."""
-    armed = threading.Thread(target=tp.arm, args=(print,))
+    changed = threading.Thread(target=change, args=(print,) if sink else ())
     with tp._lock:
-        armed.start()
-        armed.join(timeout=0.1)
-        assert armed.is_alive() and tp._sink is not print
-    armed.join(timeout=10)
-    assert tp._sink is print and tp.ON is True
+        changed.start()
+        changed.join(timeout=0.1)
+        assert changed.is_alive() and tp._sink not in (print, None)
+    changed.join(timeout=10)
+    assert tp._sink is sink and tp.ON is (sink is not None)
 
 
 def test_kinds_and_names_are_the_wire_numbers():
@@ -169,16 +172,19 @@ def test_disarm_stops_notes(notes):
 
 
 def test_a_forked_child_starts_disarmed(notes):
+    """Also when another thread held the lock at the fork."""
     read, write = os.pipe()
-    with warnings.catch_warnings():
+    with tp._lock, warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
         pid = os.fork()
-    if pid == 0:
-        os.close(read)
-        tp.note(tp.D_FIRST, 3)  # the parent's sink must not see it
-        os.write(write, b"%d" % tp.ON)
-        os._exit(0)
+        if pid == 0:
+            os.close(read)
+            tp.note(tp.D_FIRST, 3)  # the parent's sink must not see it
+            os.write(write, b"%d" % tp.ON)
+            os._exit(0)
     os.close(write)
+    if not select.select([read], [], [], 30)[0]:  # it waits for the lock
+        os.kill(pid, signal.SIGKILL)
     with os.fdopen(read) as fh:
         on = fh.read()
     os.waitpid(pid, 0)
