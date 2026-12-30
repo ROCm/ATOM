@@ -2032,6 +2032,7 @@ class AtomActorWorker(BaseWorker):
         max_to_keep: int,
         discard_step: int | None = None,
         committed_step: int | None = None,
+        drop_newer: bool = True,
     ) -> list[str]:
         """Prune actor shards on the node-local filesystem that owns them.
 
@@ -2047,7 +2048,9 @@ class AtomActorWorker(BaseWorker):
         interval a leftover can sit at a step other than the one about to be
         saved, and would otherwise take a keep slot and push out a real
         checkpoint. The committed directory still counts toward
-        ``max_to_keep``; the oldest others go first.
+        ``max_to_keep``; the oldest others go first. ``drop_newer=False`` keeps
+        the protection but not the removal, for a prune after a commit, where a
+        newer directory may be a real commit of a rewound run.
         """
         if int(self.rank) != 0:
             return []
@@ -2066,7 +2069,7 @@ class AtomActorWorker(BaseWorker):
                     logger.info("Dropped stale actor-node checkpoint: %s", child)
                     continue
                 step = int(match.group(1))
-                if committed_step is not None and step > committed_step:
+                if drop_newer and committed_step is not None and step > committed_step:
                     shutil.rmtree(child, ignore_errors=True)
                     removed.append(str(child))
                     logger.info("Dropped uncommitted actor-node checkpoint: %s", child)

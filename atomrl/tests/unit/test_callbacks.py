@@ -368,6 +368,19 @@ def test_actor_prune_keeps_the_committed_step_and_drops_newer_ones(tmp_path) -> 
     assert _ray_steps(tmp_path) == [3]
 
 
+def test_actor_prune_after_a_commit_only_enforces_the_keep_limit(tmp_path) -> None:
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    for step in (3, 4, 5):
+        _committed_ray_checkpoint(tmp_path, step)
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+
+    worker.prune_checkpoints(str(tmp_path), 2, committed_step=4, drop_newer=False)
+
+    assert _ray_steps(tmp_path) == [4, 5]
+
+
 @pytest.mark.parametrize("bad_tracker", ["not-a-step", ""])
 def test_ray_checkpoint_unreadable_tracker_skips_the_pre_save_prune(
     tmp_path, bad_tracker
@@ -398,6 +411,27 @@ def test_ray_checkpoint_unreadable_tracker_skips_the_pre_save_prune(
     assert on_disk_at_save["steps"] == [2, 3, 4]
     # Only the post-commit prune ran; the pre-save one was skipped.
     assert pruned == ["prune_checkpoints"]
+
+
+def test_ray_checkpoint_resaving_an_older_step_keeps_the_newer_committed_one(
+    tmp_path,
+) -> None:
+    # The tracker names step 5 and a run re-saves step 4 (a rewound resume).
+    # Once step 4 commits, step 5 is newer than the tracker but it was a real
+    # commit, not a crashed leftover: the post-commit prune must only enforce
+    # the keep limit, never drop by "newer than the tracker".
+    for step in (3, 5):
+        _committed_ray_checkpoint(tmp_path, step)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("5")
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.return_value = [True]
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(str(tmp_path), save_interval=1, save_total_limit=3).save_now(
+        trainer, 4, {}
+    )
+
+    assert _ray_steps(tmp_path) == [3, 4, 5]
 
 
 def test_ray_checkpoint_reads_the_tracker_once_before_the_save(

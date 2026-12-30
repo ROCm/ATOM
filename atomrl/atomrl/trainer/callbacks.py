@@ -265,12 +265,17 @@ class CheckpointCallback(Callback):
         logger.info(
             "Saved Ray checkpoint to %s (global_step=%d)", step_dir, global_step
         )
-        self._prune_old_ray_checkpoints(ckpt_root, committed_step=global_step)
+        # Only the keep limit now: a directory newer than this step may be a
+        # real commit of a rewound run, not a crashed leftover, so none is dropped.
+        self._prune_old_ray_checkpoints(
+            ckpt_root, committed_step=global_step, drop_newer=False
+        )
         trainer._actor_wg.execute_all_sync(
             "prune_checkpoints",
             str(ckpt_root),
             self.save_total_limit,
             committed_step=global_step,
+            drop_newer=False,
         )
 
     @staticmethod
@@ -367,6 +372,7 @@ class CheckpointCallback(Callback):
         keep: int | None = None,
         exclude: Path | None = None,
         committed_step: int | None = None,
+        drop_newer: bool = True,
     ) -> None:
         keep = self.save_total_limit if keep is None else max(0, keep)
         pattern = re.compile(r"global_step_(\d+)$")
@@ -378,7 +384,7 @@ class CheckpointCallback(Callback):
             if m:
                 ckpts.append((int(m.group(1)), p))
         ckpts.sort(key=lambda x: x[0])
-        if committed_step is not None:
+        if committed_step is not None and drop_newer:
             # The tracker only moves once a save commits, so a newer directory
             # is the leftover of a crashed save: drop it rather than let it
             # take up a keep slot and push out a real checkpoint later.
