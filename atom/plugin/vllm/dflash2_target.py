@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from atom.plugin.vllm.target_interface import register_target_interface
+from atom.spec_decode.dflash2_contract import is_native_dflash2_draft
 
 if TYPE_CHECKING:
     import torch
@@ -26,8 +27,6 @@ def is_dflash2_speculative_config(speculative_config) -> bool:
     # (suffix decoding): such a config is not a DFlash2 draft.
     if speculative_config is None or speculative_config.draft_model_config is None:
         return False
-    from atom.spec_decode.dflash2_contract import is_native_dflash2_draft
-
     return is_native_dflash2_draft(
         speculative_config.method,
         speculative_config.draft_model_config.hf_config.architectures,
@@ -35,7 +34,7 @@ def is_dflash2_speculative_config(speculative_config) -> bool:
 
 
 def register_dflash2_target_interface() -> None:
-    """Register DFlash2's installer without importing model or contract code."""
+    """Register DFlash2's installer without importing model code."""
     register_target_interface(
         method="dflash",
         matcher=("atom.plugin.vllm.dflash2_target:is_dflash2_speculative_config"),

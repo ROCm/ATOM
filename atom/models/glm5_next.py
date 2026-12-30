@@ -1120,14 +1120,9 @@ class Glm5NextModel(nn.Module):
         """Select one-based output-layer IDs for speculative target taps.
 
         A tap is a layer's mHC residual: its shape and device are fixed by the
-        layer's construction, and its dtype is the model dtype, which every
-        layer's norm weight carries. So the dtype is checked here, once, and
-        the per-step tap is the bare contraction."""
-        dtype = self.layers[self.start_layer].input_layernorm.weight.dtype
-        if dtype is not torch.bfloat16:
-            raise TypeError(
-                f"GLM-5.3-Flash target mHC residual must be bfloat16, got {dtype}"
-            )
+        layer's construction, and its dtype is the model dtype, which the
+        DFlash2 profile pins (`DFlash2Profile.target_dtype`, checked at
+        admission). So the per-step tap is the bare contraction."""
         self.aux_hidden_state_layers = validate_aux_hidden_state_layers(
             layers, len(self.layers)
         )

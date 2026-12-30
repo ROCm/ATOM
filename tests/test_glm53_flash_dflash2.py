@@ -294,25 +294,19 @@ def test_glm53_forward_accepts_non_indexable_layer_iterable(monkeypatch):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-def test_glm53_arming_taps_refuses_a_non_bf16_residual(dtype):
-    with atom_under_stubs() as load:
-        glm = load("atom.models.glm5_next")
-
-    model = glm.Glm5NextModel.__new__(glm.Glm5NextModel)
-    nn.Module.__init__(model)
-    model.start_layer = 2
-    model.layers = nn.ModuleList(
-        _NormOnlyLayer(torch.bfloat16 if index != 2 else dtype) for index in range(45)
+def test_glm53_deployment_refuses_a_non_bf16_host_target(dtype):
+    """The vLLM plugin's draft passes the host's resolved target dtype, and the
+    profile's `target_dtype` refuses a GLM-5.3-Flash target that is not bf16."""
+    from atom.spec_decode.dflash2_contract import (
+        DFLASH2_PROFILES,
+        validate_dflash2_deployment,
     )
-    model.aux_hidden_state_layers = ()
 
-    with pytest.raises(TypeError, match="must be bfloat16"):
-        model.set_aux_hidden_state_layers((6, 15))
-    assert model.aux_hidden_state_layers == ()
-
-    model.layers[2].input_layernorm.weight.data = torch.ones(1, dtype=torch.bfloat16)
-    model.set_aux_hidden_state_layers((6, 15))
-    assert model.aux_hidden_state_layers == (6, 15)
+    (profile,) = (p for p in DFLASH2_PROFILES if p.profile_id == "glm53_flash")
+    with pytest.raises(ValueError, match="requires a torch.bfloat16 target"):
+        validate_dflash2_deployment(
+            profile, 7, tensor_parallel_size=4, target_dtype=dtype
+        )
 
 
 @pytest.mark.parametrize("proposals", [1, 3, 7])

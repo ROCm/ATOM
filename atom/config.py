@@ -51,7 +51,9 @@ from atom.spec_decode.block_drafter import (
 )
 from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.spec_decode.dflash2_contract import (
+    MLA_GEOMETRY_FIELDS,
     DFlash2Profile,
+    dflash2_max_proposals,
     draft_modality_flags,
     is_native_dflash2_draft,
     validate_dflash2_admission,
@@ -1632,8 +1634,6 @@ def _expose_dflash2_mla_latent_pool(hf_config: PretrainedConfig) -> None:
     moves under ``dflash2_mla``. Without ``kv_lora_rank`` the family is MHA,
     which is what owns a draft pool.
     """
-    from atom.spec_decode.dflash2_contract import MLA_GEOMETRY_FIELDS
-
     missing = [f for f in MLA_GEOMETRY_FIELDS if getattr(hf_config, f, None) is None]
     if missing:
         raise ValueError(f"DFlash2 MLA draft config is missing {missing[0]!r}.")
@@ -1832,7 +1832,9 @@ class SpeculativeConfig:
         return self.use_dspark_with_draft() or spec_uses_dflash2(self)
 
     def standalone_checkpoint(self) -> bool:
-        """Whether the draft's weights live in a checkpoint of their own."""
+        """Whether the draft's weights are a checkpoint of their own (an Eagle3
+        head, a DSpark or DFlash2 draft given with --draft-model), not inside
+        the target's."""
         return self.method == "eagle3" or self.use_block_drafter_with_draft()
 
     def synthetic_forces_greedy(self) -> bool:
@@ -4005,8 +4007,6 @@ class Config:
                 # no per-model constants.
                 train_block = getattr(draft_cfg, "dspark_block_size", None)
                 if dflash2_profile is not None:
-                    from atom.spec_decode.dflash2_contract import dflash2_max_proposals
-
                     max_spec = dflash2_max_proposals(dflash2_profile)
                 elif self.speculative_config.use_block_drafter_with_draft():
                     # Standalone draft: attends a paged sibling KV holding the
@@ -4588,7 +4588,7 @@ class Config:
             enable_tbo=self.enable_tbo or self.enable_tbo_decode,
             kv_transfer_config=self.kv_transfer_config,
             # A plugin host runs the target in its own resolved dtype, not
-            # the checkpoint's; the target checks its taps where it arms them.
+            # the checkpoint's; the plugin's draft checks that one.
             target_dtype=None if is_plugin_mode() else self.torch_dtype,
             **draft_modality_flags(
                 spec.draft_model_hf_config, is_multimodal=spec.draft_is_multimodal
@@ -4623,9 +4623,6 @@ class Config:
         # A producer never speculates; it loads the drafter only to write the
         # draft layer's KV.
         if self.speculative_config is None or role == "kv_producer":
-            return
-        if spec_uses_dflash2(self.speculative_config):
-            # The shared DFlash2 admission contract below owns this refusal.
             return
         from atom.models.registry import pp_speculative_method, serves_pp_speculation
 

@@ -12,7 +12,7 @@ from typing import Any
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-from atom.config import Config
+from atom.config import Config, resolve_block_drafter_profile
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
@@ -23,6 +23,7 @@ from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
 from atom.sampling_params import RequiredChannel, SamplingParams, is_greedy
+from atom.spec_decode.dflash2_contract import validate_text_only_request
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     WorkerGrammarPreflight,
@@ -935,18 +936,14 @@ class InputOutputProcessor:
           the scalar ``stream_callback`` for every sibling.
         * ``seq_ids``, when given, are the siblings' ids, one each.
         """
-        # A decode leg whose remote prefill kept media carries no multimodal
-        # payload itself, but it is still a multimodal request.
+        # A decode leg whose prefill kept the media (`Sequence`'s own test).
         media_on_prefill = (
             kv_transfer_params is not None
             and multimodal_data is None
             and leaves_media_on_prefill(kv_transfer_params)
         )
-        spec = self.config.speculative_config
-        block_profile = None if spec is None else spec.block_drafter_profile
+        block_profile = resolve_block_drafter_profile(self.config.speculative_config)
         if block_profile is not None and block_profile.text_only:
-            from atom.spec_decode.dflash2_contract import validate_text_only_request
-
             validate_text_only_request(
                 multimodal_data,
                 media_on_prefill=media_on_prefill,

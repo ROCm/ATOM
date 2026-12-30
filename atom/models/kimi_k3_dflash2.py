@@ -33,6 +33,7 @@ from typing import ClassVar
 import torch
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
 from aiter.rotary_embedding import get_rope
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.model_loader.weight_names import WeightsMapper
@@ -53,6 +54,7 @@ from atom.models.dspark_draft import (
 )
 from atom.models.kimi_k3_dspark_gqa import successor_aux_extract
 from atom.models.utils import is_neox_rope_style
+from atom.utils.forward_context import get_forward_context
 
 
 class KimiDFlash2MLAAttention(nn.Module):
@@ -225,14 +227,10 @@ class KimiDFlash2MLAAttention(nn.Module):
         )
 
     def write_context_kv(self, ctx_hidden, positions, slot_mapping) -> None:
-        from aiter.tuned_gemm import tgemm
-
         kv_a = tgemm.mm(ctx_hidden, self.context_kv_weight(), None)
         self.write_context_rows(kv_a, 1, positions, slot_mapping)
 
     def forward(self, positions, hidden_states):
-        from atom.utils.forward_context import get_forward_context
-
         rows = hidden_states.shape[0]
         qkv_a = linear_out(self.fused_qkv_a_proj(hidden_states))
         q_c, kv_a = qkv_a.split([self.q_lora_rank, self.head_dim], dim=-1)
@@ -271,11 +269,11 @@ class KimiDFlash2DecoderLayer(DFlash2DecoderLayer):
 
     @classmethod
     def build_attention(
-        cls, config, layer_num: int, quant_config, *, prefix: str, block_size
+        cls, config, layer_num: int, quant_config, *, prefix: str
     ) -> nn.Module:
         """`KimiDFlash2MLAAttention`: unquantized, and the block width is the
         reader's alone."""
-        del quant_config, block_size
+        del quant_config
         return KimiDFlash2MLAAttention(config, layer_num, prefix=prefix)
 
 

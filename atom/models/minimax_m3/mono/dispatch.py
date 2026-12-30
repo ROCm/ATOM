@@ -47,8 +47,10 @@ assert MONO_MAX_ROWS <= MAX_TOKENS
 
 
 def _uses_dspark(atom_config) -> bool:
-    spec = atom_config.speculative_config
-    return spec is not None and spec.use_dspark()
+    use_dspark = getattr(
+        getattr(atom_config, "speculative_config", None), "use_dspark", None
+    )
+    return bool(use_dspark is not None and use_dspark())
 
 
 def _dspark_mode_supported(atom_config) -> bool:

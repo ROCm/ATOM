@@ -591,9 +591,7 @@ class ParallelLMHead(VocabParallelEmbedding):
                 f"top_k {top_k} exceeds local vocabulary width {local_width}"
             )
         pairs = self.tp_size > 1
-        if pairs or (
-            local_logits.is_cuda and local_logits.numel() <= _VOCAB_TOPK_TP1_MAX
-        ):
+        if pairs or local_logits.numel() <= _VOCAB_TOPK_TP1_MAX:
             local = local_topk(
                 local_logits, top_k, self.vocab_start_idx, self.num_embeddings, pairs
             )

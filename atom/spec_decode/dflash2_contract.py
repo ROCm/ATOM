@@ -256,9 +256,6 @@ DFLASH2_PROFILES = (
     ),
 )
 
-TARGET_ARCHITECTURE = DFLASH2_PROFILES[0].target_architectures[0]
-TARGET_LAYER_IDS = DFLASH2_PROFILES[0].target_layer_ids
-
 
 def _only_architecture(config, field: str) -> str:
     architectures = tuple(getattr(config, "architectures", ()) or ())
@@ -481,9 +478,8 @@ def validate_dflash2_deployment(
     without resolving the profile again.
 
     `target_dtype` is the dtype the target model runs in. A caller that does
-    not know it (a plugin host, which resolves its own) passes None; the
-    target then refuses a wrong dtype where it arms its taps (GLM-5.3-Flash's
-    `Glm5NextModel.set_aux_hidden_state_layers`)."""
+    not know it passes None: `Config` admission in a plugin host, whose
+    resolved dtype the plugin's draft passes when it is built."""
     if (
         profile.target_dtype is not None
         and target_dtype is not None

@@ -89,7 +89,8 @@ class DFlash2DecoderLayer(DSparkGQADecoderLayer):
         layer_num: int,
         quant_config=None,
         prefix: str = "",
-        block_size=None,
+        *,
+        block_size: int,
     ) -> None:
         nn.Module.__init__(self)
         self.self_attn = self.build_attention(
@@ -97,7 +98,6 @@ class DFlash2DecoderLayer(DSparkGQADecoderLayer):
             layer_num,
             quant_config,
             prefix=f"{prefix}.self_attn",
-            block_size=block_size,
         )
         self.mlp = Qwen3MLP(
             config.hidden_size,
@@ -115,7 +115,7 @@ class DFlash2DecoderLayer(DSparkGQADecoderLayer):
             "hidden_size": int(config.hidden_size),
             "taps": int(conv["conv_kernel_size"]),
             "group_size": int(conv["conv_group_size"]),
-            "block_size": int(block_size or conv["block_size"]),
+            "block_size": int(block_size),
             "quant_config": quant_config,
         }
         self.attention_conv = DFlash2GroupedConv(
@@ -125,17 +125,11 @@ class DFlash2DecoderLayer(DSparkGQADecoderLayer):
 
     @classmethod
     def build_attention(
-        cls, config, layer_num: int, quant_config, *, prefix: str, block_size
+        cls, config, layer_num: int, quant_config, *, prefix: str
     ) -> nn.Module:
         """The layer's attention, the one part a DFlash2 variant replaces
         (`KimiDFlash2DecoderLayer`'s MLA)."""
-        return DFlash2Attention(
-            config,
-            layer_num,
-            quant_config,
-            prefix=prefix,
-            block_size=block_size,
-        )
+        return DFlash2Attention(config, layer_num, quant_config, prefix=prefix)
 
     def forward(self, positions, hidden_states, residual=None):
         if residual is None:

@@ -11,6 +11,7 @@ from array import array
 import numpy as np
 import torch
 
+from atom.config import resolve_block_drafter_profile
 from atom.model_engine.block_manager import draft_kv_lookahead
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_budget import (
@@ -166,8 +167,6 @@ def mixed_profile_intermediate_shapes(token_budget, max_seqs, width, max_model_l
 
 
 def _profile_lookahead(runner):
-    from atom.config import resolve_block_drafter_profile
-
     spec = runner.config.speculative_config
     return draft_kv_lookahead(
         _profile_spec_tokens(runner),

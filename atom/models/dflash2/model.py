@@ -10,6 +10,7 @@ from collections.abc import Iterable, Sequence
 from typing import ClassVar
 
 import torch
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.model_loader.loading_core import unloaded_param_names
@@ -34,6 +35,7 @@ from atom.models.dspark_draft import (
 from atom.spec_decode import dflash2_contract
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
+from atom.utils.forward_context import get_forward_context
 
 
 def target_aux_hidden_state(output, layer: nn.Module) -> torch.Tensor:
@@ -56,24 +58,11 @@ def validate_dflash2_rope_bound(
 def validate_dflash2_positions(
     positions: torch.Tensor, rope_max_row: int
 ) -> torch.Tensor:
-    if positions.is_cuda:
-        torch._assert_async(
-            positions_in_range(positions, rope_max_row),
-            f"DFlash2 positions exceed RoPE cache maximum {rope_max_row}",
-        )
-        return positions
-    valid = torch.all((positions >= 0) & (positions <= rope_max_row))
-    if not bool(valid):
-        observed = int(positions.max()) if positions.numel() else -1
-        raise RuntimeError(
-            f"DFlash2 position {observed} exceeds RoPE cache maximum {rope_max_row}"
-        )
+    torch._assert_async(
+        positions_in_range(positions, rope_max_row),
+        f"DFlash2 positions exceed RoPE cache maximum {rope_max_row}",
+    )
     return positions
-
-
-def normalize_dflash2_text_positions(positions: torch.Tensor) -> torch.Tensor:
-    """Collapse text MRoPE planes after request admission validated the input."""
-    return positions if positions.ndim == 1 else positions[0]
 
 
 class CandidateSelector(nn.Module):
@@ -107,11 +96,6 @@ class CandidateSelector(nn.Module):
             hidden,
             anchor_token_ids,
         )
-
-
-def global_topk_candidates(lm_head, hidden_states, top_k: int):
-    """Top-k from the TP-global vocabulary with only O(TP*K) communication."""
-    return lm_head.global_topk_candidates(hidden_states, top_k)
 
 
 class DFlash2Model(DSparkDraftModel):
@@ -238,7 +222,7 @@ class DFlash2Model(DSparkDraftModel):
     def _target_aux_extract(self, target_layers, layer_ids):
         for layer_id in layer_ids:
             layer = target_layers[layer_id]
-            if not callable(layer.aux_hidden_state):
+            if not callable(getattr(layer, "aux_hidden_state", None)):
                 raise TypeError(
                     f"DFlash2 {self.profile.profile_id} target layer "
                     f"{layer_id} does not expose its aux_hidden_state contract"
@@ -307,8 +291,6 @@ class DFlash2Model(DSparkDraftModel):
     def write_context_kv(
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
-        from atom.utils.forward_context import get_forward_context
-
         positions = self.rope_positions(positions)
         plan = None
         if (
@@ -320,8 +302,6 @@ class DFlash2Model(DSparkDraftModel):
         if plan is None:
             super().write_context_kv(taps, positions, slot_mapping, pcp_num_tokens)
             return
-        from aiter.tuned_gemm import tgemm
-
         weight, norm_weight, cache_stride_l = plan
         kv = tgemm.mm(self.project_context(taps), weight, None)
         self.context_layers[0].self_attn.write_context_rows(
@@ -368,8 +348,9 @@ class DFlash2Model(DSparkDraftModel):
         return validate_dflash2_positions(positions, self._rope_max_row)
 
     def compute_candidates(self, hidden_states):
-        return global_topk_candidates(
-            self.lm_head, hidden_states, self.candidate_selector.top_k
+        """Top-k from the TP-global vocabulary with only O(TP*K) communication."""
+        return self.lm_head.global_topk_candidates(
+            hidden_states, self.candidate_selector.top_k
         )
 
     def lossless_num_q_candidates(self) -> int:
@@ -391,15 +372,18 @@ class DFlash2Model(DSparkDraftModel):
             )
         self.dflash2_sampling = binding
 
-    def stage_dflash2_draw_counter_positions(
-        self, anchor_positions: torch.Tensor, num_draft: int
-    ) -> None:
-        """Stage draw-counter positions as anchor + 1 through anchor + S."""
+    def _check_num_draft(self, num_draft: int) -> None:
         if num_draft != self.block_size - 1:
             raise ValueError(
                 f"DFlash2 active block expects {self.block_size - 1} proposals, "
                 f"got {num_draft}"
             )
+
+    def stage_dflash2_draw_counter_positions(
+        self, anchor_positions: torch.Tensor, num_draft: int
+    ) -> None:
+        """Stage draw-counter positions as anchor + 1 through anchor + S."""
+        self._check_num_draft(num_draft)
         binding = self.dflash2_sampling
         if binding is None:
             return
@@ -411,11 +395,7 @@ class DFlash2Model(DSparkDraftModel):
         )
 
     def block_backbone(self, input_ids, positions, num_draft):
-        if num_draft != self.block_size - 1:
-            raise ValueError(
-                f"DFlash2 active block expects {self.block_size - 1} proposals, "
-                f"got {num_draft}"
-            )
+        self._check_num_draft(num_draft)
         batch = input_ids.shape[0]
         block_positions = positions.view(batch, self.block_size).flatten()
         block_ids = input_ids.new_full((batch, self.block_size), self.noise_token_id)
@@ -432,11 +412,7 @@ class DFlash2Model(DSparkDraftModel):
     def head_and_sample(
         self, out, anchor_ids: torch.Tensor, num_draft: int, *, greedy: bool = False
     ):
-        if num_draft != self.block_size - 1:
-            raise ValueError(
-                f"DFlash2 active block expects {self.block_size - 1} proposals, "
-                f"got {num_draft}"
-            )
+        self._check_num_draft(num_draft)
         head_hidden, selector_hidden = out
         candidate_ids, unary_logits = self.compute_candidates(head_hidden)
         batch = anchor_ids.shape[0]

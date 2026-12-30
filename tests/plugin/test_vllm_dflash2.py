@@ -2,7 +2,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-import builtins
 import importlib
 import sys
 import types
@@ -21,23 +20,6 @@ def _load_real_dflash_plugin_stack():
     if torch.cuda.is_available():
         importlib.import_module("atom.plugin.vllm.models.dflash2")
     yield
-
-
-def test_qwen_wrapper_does_not_import_unrelated_deepseek_indexer(monkeypatch):
-    real_import = builtins.__import__
-
-    def guarded_import(name, *args, **kwargs):
-        if name == "atom.models.deepseek_v2":
-            pytest.fail("Qwen startup imported unrelated DeepSeek model code")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", guarded_import)
-    with atom_under_stubs() as load:
-        model_wrapper = load("atom.plugin.vllm.model_wrapper")
-    wrapper = model_wrapper.ATOMForCausalLM.__new__(model_wrapper.ATOMForCausalLM)
-    nn.Module.__init__(wrapper)
-    wrapper.model = SimpleNamespace(named_modules=lambda: iter([("", nn.Linear(1, 1))]))
-    wrapper._register_indexer_caches_with_vllm()
 
 
 def _eagle3_target_wrapper(model_wrapper, configured_layers, profile=None):

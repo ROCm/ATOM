@@ -1,5 +1,4 @@
 from collections.abc import Iterable
-from typing import ClassVar
 
 import torch
 from aiter.dist.parallel_state import get_tensor_model_parallel_rank
@@ -130,7 +129,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoeForCausalLMBase):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5ForConditionalGeneration_(vLLMQwen3_5):
-    packed_modules_mapping: ClassVar[dict[str, object]] = {
+    packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),
@@ -217,7 +216,7 @@ class Qwen3_5ForConditionalGeneration_(vLLMQwen3_5):
 
 
 class Qwen3_5MoeForConditionalGeneration_(vLLMQwen3_5Moe):
-    packed_modules_mapping: ClassVar[dict] = {
+    packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),
@@ -344,7 +343,7 @@ class Qwen3_5MoeForConditionalGeneration_(vLLMQwen3_5Moe):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5ForConditionalGeneration(ATOMForConditionalGeneration, IsHybrid):
-    packed_modules_mapping: ClassVar[dict[str, object]] = {
+    packed_modules_mapping = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),

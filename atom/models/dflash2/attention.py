@@ -11,12 +11,14 @@ from __future__ import annotations
 import torch
 from aiter.ops.unified_attention import unified_attention
 from aiter.rotary_embedding import get_rope
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.model_ops.dflash2_kv_write import dflash2_norm_rope_cache
 from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
 from atom.model_ops.linear import QKVParallelLinear, RowParallelLinear
 from atom.models.dspark_draft import KVCacheBinding, draft_rope_kwargs, linear_out
+from atom.utils.forward_context import get_forward_context
 
 
 def dflash2_paged_block_attention(
@@ -91,14 +93,11 @@ class DFlash2Attention(nn.Module):
     rotary_emb: nn.Module
     softmax_scale: float
 
-    def __init__(
-        self, config, layer_num: int, quant_config=None, prefix="", block_size=None
-    ):
+    def __init__(self, config, layer_num: int, quant_config=None, prefix=""):
         super().__init__()
         self.hidden_size = int(config.hidden_size)
         self.total_num_heads = int(config.num_attention_heads)
         self.total_num_kv_heads = int(config.num_key_value_heads)
-        self.block_size = int(block_size or config.dflash_config["block_size"])
         self.head_dim = int(config.head_dim)
         self.qkv_proj = QKVParallelLinear(
             self.hidden_size,
@@ -148,8 +147,6 @@ class DFlash2Attention(nn.Module):
         return qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
     def forward(self, positions, hidden_states):
-        from atom.utils.forward_context import get_forward_context
-
         q, k, v = self._qkv(hidden_states)
         if not self.kv.bound:
             q, k = self.qk_norm(q, k)
@@ -216,8 +213,6 @@ class DFlash2Attention(nn.Module):
         )
 
     def write_context_kv(self, ctx_hidden, positions, slot_mapping):
-        from aiter.tuned_gemm import tgemm
-
         kv = tgemm.mm(ctx_hidden, self.context_kv_weight(), None)
         self.write_context_rows(kv, 1, positions, slot_mapping)
 

@@ -1853,20 +1853,6 @@ class DFlash2Proposer(DSparkProposer):
             self.model.check_checkpoint_coverage(param_names, loaded)
         return loaded
 
-    def compute_draft_kv(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        next_token_ids: list[int] | None,
-    ) -> None:
-        from atom.models.dflash2.model import normalize_dflash2_text_positions
-
-        return super().compute_draft_kv(
-            normalize_dflash2_text_positions(positions),
-            hidden_states,
-            next_token_ids,
-        )
-
     def _arm_lossless_draft(self):
         from atom.spec_decode.dflash2_lossless import DFlash2Lossless
 

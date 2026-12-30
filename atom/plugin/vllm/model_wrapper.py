@@ -4,7 +4,6 @@
 import functools
 import importlib
 import logging
-import sys
 from collections.abc import Iterable
 
 import torch
@@ -42,6 +41,7 @@ from atom.plugin.config import (
 )
 from atom.plugin.prepare import _set_framework_backbone
 from atom.plugin.vllm.eagle3_aux_layers import resolve_eagle3_aux_hidden_state_layers
+from atom.plugin.vllm.target_interface import install_target_interface
 
 logger = logging.getLogger("atom")
 
@@ -667,8 +667,6 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         if self.is_mtp or self.is_eagle3:
             # Mirror nested attributes required by vLLM speculative decoding.
             self._expose_spec_decode_attrs()
-        from atom.plugin.vllm.target_interface import install_target_interface
-
         install_target_interface(
             self,
             vllm_config,
@@ -940,13 +938,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         the same prefix convention as other attention layers (the prefix
         parameter passed at construction, e.g. 'model.layers.0...k_cache').
         """
-        # A model holding an indexer cache imported its module building it, so
-        # where the module is not loaded there is no cache to register, and a
-        # target without one (Qwen, MiniMax) does not import DeepSeek's code.
-        deepseek_module = sys.modules.get("atom.models.deepseek_v2")
-        if deepseek_module is None:
-            return
-        DeepseekV32IndexerCache = deepseek_module.DeepseekV32IndexerCache
+        from atom.models.deepseek_v2 import DeepseekV32IndexerCache
 
         # Find indexer cache instances. module.prefix is the ATOM-internal
         # prefix set during __init__ (e.g. "model.layers.0.self_attn.indexer.k_cache").

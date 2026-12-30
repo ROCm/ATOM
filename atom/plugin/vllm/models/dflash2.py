@@ -117,6 +117,8 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             decode_context_parallel_size=parallel_config.decode_context_parallel_size,
             enable_tbo=parallel_config.enable_dbo,
             kv_transfer_config=vllm_config.kv_transfer_config,
+            # The host's resolved dtype, which the target runs in.
+            target_dtype=vllm_config.model_config.dtype,
             **draft_modality_flags(
                 draft_config,
                 is_multimodal=draft_model_config.multimodal_config is not None,

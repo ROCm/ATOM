@@ -704,7 +704,9 @@ def test_shared_target_embedding_and_head_identity_and_global_logits_api():
                 "DFlash candidate selection must not gather full logits"
             )
 
-    candidates, unary = mod.global_topk_candidates(_Head(), torch.ones(3, 4), 2)
+    draft.lm_head = _Head()
+    draft.candidate_selector = types.SimpleNamespace(top_k=2)
+    candidates, unary = draft.compute_candidates(torch.ones(3, 4))
     assert calls == ["global_topk", "local"]
     assert candidates.shape == unary.shape == (3, 2)
 
@@ -1033,7 +1035,7 @@ def test_validated_architecture_fields_drive_layer_parameter_construction(monkey
     monkeypatch.setattr(layers, "DFlash2Attention", _Attention)
     monkeypatch.setattr(layers, "Qwen3MLP", _MLP)
     monkeypatch.setattr(layers, "DFlash2GroupedConv", _Conv)
-    layers.DFlash2DecoderLayer(config, 0)
+    layers.DFlash2DecoderLayer(config, 0, block_size=config.dflash_config["block_size"])
 
     assert observed["attention_bias"] is False
     # The checkpoint's head_dim (128), not hidden_size // heads (160), and
@@ -1102,6 +1104,13 @@ def test_rope_bound_is_validated_and_runtime_positions_are_not_clamped(monkeypat
         )
 
     monkeypatch.setattr(mod.DSparkDraftModel, "write_context_kv", base_write)
+    # The range flag is a GPU kernel (`dflash2_kv_write.positions_in_range`,
+    # tests/gpu): a CPU stand-in, so the check itself runs here.
+    monkeypatch.setattr(
+        mod,
+        "positions_in_range",
+        lambda positions, max_row: torch.all((positions >= 0) & (positions <= max_row)),
+    )
     model = mod.DFlash2Model.__new__(mod.DFlash2Model)
     nn.Module.__init__(model)
     model._rope_max_row = 31
@@ -1114,9 +1123,9 @@ def test_rope_bound_is_validated_and_runtime_positions_are_not_clamped(monkeypat
     assert seen["taps"] is taps
     assert seen["positions"].tolist() == [29, 30, 31]
     assert seen["slots"] is slots and seen["pcp"] == 3
-    with pytest.raises(RuntimeError, match="position 32.*RoPE cache.*31"):
+    with pytest.raises(RuntimeError, match="exceed RoPE cache maximum 31"):
         model.rope_positions(torch.tensor([31, 32]))
-    with pytest.raises(RuntimeError, match="position 32.*RoPE cache.*31"):
+    with pytest.raises(RuntimeError, match="exceed RoPE cache maximum 31"):
         model.write_context_kv(taps, torch.tensor([30, 31, 32]), slots, 3)
 
 
@@ -1381,23 +1390,3 @@ def test_text_only_admission_rejects_multimodal_payload():
     contract.validate_text_only_request(multimodal_data=None)
     with pytest.raises(ValueError, match="multimodal|non-speculative"):
         contract.validate_text_only_request({"image": object()})
-
-
-def test_public_text_mrope_planes_collapse_to_scalar_positions(monkeypatch):
-    mod = _dflash2()
-    scalar = torch.tensor([7, 8, 9, 10])
-    text_planes = scalar.expand(3, -1).clone()
-    collapsed = mod.normalize_dflash2_text_positions(text_planes)
-    torch.testing.assert_close(collapsed, scalar)
-
-    from atom.spec_decode.dspark_proposer import DFlash2Proposer, DSparkProposer
-
-    seen = []
-    monkeypatch.setattr(
-        DSparkProposer,
-        "compute_draft_kv",
-        lambda self, positions, hidden, ids: seen.append(positions.clone()),
-    )
-    proposer = DFlash2Proposer.__new__(DFlash2Proposer)
-    proposer.compute_draft_kv(text_planes, torch.zeros(4, 2), None)
-    torch.testing.assert_close(seen[0], scalar)

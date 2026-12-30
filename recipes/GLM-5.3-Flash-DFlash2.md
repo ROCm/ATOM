@@ -171,8 +171,8 @@ accepted drafts to nearly zero.
 ```bash
 pytest -q tests/test_glm53_flash_dflash2.py
 pytest -q tests/test_dflash2_profiles.py
-pytest -q tests/test_gdn_num_accepted_tokens.py
-pytest -q tests/test_glm5_next_kpool_state.py
+pytest -q tests/gpu/test_gdn_num_accepted_tokens.py
+pytest -q tests/gpu/test_glm5_next_kpool_state.py
 pytest -q tests/model_ops/test_dflash2_unified_attention.py
 pytest -q tests/plugin/test_vllm_glm5_next.py
 pytest -q tests/plugin/test_vllm_dflash2.py
