@@ -3899,7 +3899,7 @@ class Scheduler:
             if action is AdmissionAction.PARK_COUNTED:
                 prefix_waiters.append(seq)
                 # Hundreds can be held at a P/D gate: each reason is noted once.
-                if decision.reason not in set_aside_reasons:
+                if decision.reason and decision.reason not in set_aside_reasons:
                     _note_if_waiting(set_aside_reasons, seq, decision.reason)
                 continue
             if action is AdmissionAction.REQUEUE:

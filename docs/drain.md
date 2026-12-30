@@ -62,8 +62,9 @@ in `DRAIN_EXCLUSIVE_UTILITY_CMDS` (`pause_generation(mode="keep")`, `weights_sto
   request that has produced no token stays in the scheduler's waiting queue, in order (`_held_back`), and Phase 2 steps
   over it with the existing `prefix_waiters` bookkeeping. `is_finished()` / `has_forward_work()` do not count it as
   work. Running requests, a chunked prefill under way and a preempted request that has produced tokens are scheduled as
-  before, so they finish; an aborted request is reclaimed as always. Aborts, metrics and the DP load
-  accounting see a held request as a waiting one; a shutdown does not wait for it. Under data parallelism the engines
+  before, so they finish; an aborted request is reclaimed as always. Aborts, the queue gauges and the DP load
+  accounting see a held request as a waiting one, the prefill admission counters
+  (`atom:prefill_admission_*`) do not; a shutdown does not wait for it. Under data parallelism the engines
   keep stepping together (an engine with nothing to run takes dummy forwards while a peer still finishes), so no
   group-wide state is needed. For the same reason "drained" means that no request runs, not that the runners are
   silent: a held request that is aborted while the body runs is reclaimed by a pass, which under data parallelism
