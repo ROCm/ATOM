@@ -214,7 +214,7 @@ def test_an_argument_the_controller_leaves_out_needs_a_default() -> None:
     actor = _conforming(
         capabilities=frozenset({"weight_sync:shared_folder"}),
         export_state_dict_safetensors=lambda self, sync_dir, publish_http: {},
-        prune_checkpoints=lambda self, root, max_to_keep, discard_step: [],
+        prune_checkpoints=lambda self, root, max_to_keep, discard_step, committed_step=None, drop_newer=True: [],
     )
     gaps = actor_contract_gaps(actor)
     assert [gap.split("(")[0] for gap in gaps] == [
@@ -231,7 +231,7 @@ def test_an_argument_the_controller_passes_has_to_be_taken() -> None:
     actor = _conforming(
         capabilities=frozenset({"weight_sync:shared_folder"}),
         export_state_dict_safetensors=lambda self, sync_dir: {},
-        prune_checkpoints=lambda self, root, max_to_keep: [],
+        prune_checkpoints=lambda self, root, max_to_keep, committed_step=None, drop_newer=True: [],
     )
     gaps = actor_contract_gaps(actor)
     assert [gap.split("(")[0] for gap in gaps] == [

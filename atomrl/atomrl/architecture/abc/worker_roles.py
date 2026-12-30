@@ -73,11 +73,13 @@ ACTOR_CALLS: dict[str, list[Call]] = {
     "save_checkpoint": [(("<step dir>/actor",), {"global_step": 1})],
     "get_checkpoint_commit": [(("<step dir>/actor",), {})],
     "load_checkpoint": [(("<step dir>/actor",), {})],
-    # Before a save with discard_step, a step whose save crashed, removed first
-    # and not counted; after it without.
+    # Before a save: discard_step, a step whose save crashed, removed first and
+    # not counted, and committed_step, the last committed step, which is kept
+    # while every newer directory is removed. After it: committed_step, kept,
+    # with drop_newer=False.
     "prune_checkpoints": [
-        (("<checkpoint root>", 1), {"discard_step": None}),
-        (("<checkpoint root>", 1), {}),
+        (("<checkpoint root>", 1), {"discard_step": None, "committed_step": None}),
+        (("<checkpoint root>", 1), {"committed_step": 1, "drop_newer": False}),
     ],
     # Insight.
     "get_process_info": [((None, None), {})],
@@ -279,7 +281,12 @@ class ActorWorkerABC(ABC):
 
     @abstractmethod
     def prune_checkpoints(
-        self, root: str, max_to_keep: int, discard_step: int | None = None
+        self,
+        root: str,
+        max_to_keep: int,
+        discard_step: int | None = None,
+        committed_step: int | None = None,
+        drop_newer: bool = True,
     ) -> list[str]: ...
 
     @abstractmethod
