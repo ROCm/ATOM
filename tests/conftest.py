@@ -240,18 +240,39 @@ def native(monkeypatch, aiter_shape):
 
 @pytest.fixture
 def refuse_next_thread(monkeypatch):
-    """Called, it makes the next `Thread.start` fail the way the OS refuses one.
-    `ThreadPoolExecutor.submit` then raises with its job already queued."""
+    """Called, it makes the next `Thread.start` fail the way the OS refuses one,
+    after `first` ran. `ThreadPoolExecutor.submit` then raises with its job
+    already queued."""
     real = threading.Thread.start
 
-    def refuse():
+    def refuse(first=lambda: None):
         def start(_thread):
             monkeypatch.setattr(threading.Thread, "start", real)
+            first()
             raise RuntimeError("can't start new thread")
 
         monkeypatch.setattr(threading.Thread, "start", start)
 
     return refuse
+
+
+@pytest.fixture
+def refuse_once_taken(refuse_next_thread):
+    """Called with a pool of two threads and the event its next job sets as it
+    starts: the busy one of the two comes free and takes that job, and only then
+    the second is refused."""
+
+    def arrange(pool, started):
+        free = threading.Event()
+        pool.submit(free.wait, 60)
+
+        def first():
+            free.set()
+            assert started.wait(60)
+
+        refuse_next_thread(first)
+
+    return arrange
 
 
 @pytest.fixture(autouse=True)

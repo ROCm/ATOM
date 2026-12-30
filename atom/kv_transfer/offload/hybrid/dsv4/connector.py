@@ -63,7 +63,6 @@ from atom.kv_transfer.offload._offload_common import (
     max_pending_saves,
     pp_aware_rank_and_world,
     salt_kwargs,
-    submit_job,
     tier_cache_salt,
     tier_lookup_kwargs,
     tokens_to_tensor,
@@ -670,8 +669,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         for req, reservation in reserved_loads:
             try:
-                submit_job(
-                    self._load_executor,
+                self._load_executor.submit(
                     self._guard,
                     "load",
                     self._do_load_req,
@@ -728,8 +726,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                         self._finish_rejected_save(req, None, slot_snapshot)
                         continue
                 try:
-                    submit_job(
-                        self._save_executor,
+                    self._save_executor.submit(
                         self._run_save_req,
                         req,
                         producer_event,
