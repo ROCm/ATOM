@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Sampled MTP drafts (`atom/models/sampled_mtp.py`, `EagleProposer`) without a
 GPU: the real arming, propose loop, draft passes and q staging, around a torch
 stand-in of the sampled op. `tests/gpu/test_sampled_mtp.py` runs the kernels."""
@@ -327,17 +328,27 @@ def test_arming_sizes_the_store_by_the_drafts_of_a_step(m, monkeypatch):
     assert p.lossless.staging.slots.rows_per_slot == 3
     assert p.draft_graphs[0] is p.step
     assert [s.variant for s in p.draft_graphs] == ["", "sampled1", "sampled2"]
+    assert all(s.epilogue.func == p._step_head for s in p.draft_graphs[1:])
+    # Only a block drafter is asked: a serial one would raise (`LosslessDraft`).
+    assert not hasattr(p.model, "draft_block_has_anchor")
     for s in p.draft_graphs:
         for role in s.inputs:
             assert s.buffer(role, 2).data_ptr() == p.step.buffer(role, 2).data_ptr()
 
 
-def test_a_refused_arming_keeps_greedy_drafts(m, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "pcp, head_input, why",
+    [(2, False, "not implemented under PCP"), (1, True, "returns the head's input")],
+)
+def test_a_refused_arming_keeps_greedy_drafts(
+    m, monkeypatch, caplog, pcp, head_input, why
+):
     draft = Draft(torch.randn(V + 1, V))
+    draft.draft_returns_head_input = head_input
     with caplog.at_level(logging.WARNING, "atom"):
-        p = make_proposer(m, monkeypatch, draft, 2, pcp=2)
+        p = make_proposer(m, monkeypatch, draft, 2, pcp=pcp)
     assert p.lossless is None and not list(draft.buffers())
-    assert "not implemented under PCP" in caplog.text
+    assert why in caplog.text
 
 
 @pytest.mark.parametrize("k", [1, 3])
@@ -427,4 +438,8 @@ def test_every_other_draft_keeps_its_greedy_path(m, monkeypatch, caplog):
                 p = make_proposer(m, monkeypatch, draft, 2, k=1)
             assert p.lossless is None and p.draft_graphs == ()
             assert f"{cls.__name__} has no sampled draft" in caplog.text
+            serial = caplog.messages
+            caplog.clear()
+            assert m.lossless.DSparkLossless.arm(p) is None
+            assert caplog.messages == serial  # the DSpark drafter's own words
     assert sampled == SpeculativeConfig._SAMPLED_MTP_ARCHS

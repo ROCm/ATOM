@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A serial MTP draft that samples (ATOM_SPEC_LOSSLESS_SAMPLING).
 
 `SampledMTPDraft` gives a draft model that `EagleProposer` runs what
@@ -11,31 +12,22 @@ need no Markov bias: both of the op's tables are one of zeros, and ``logits + 0 
 ``logits`` to the bit.
 """
 
-from typing import ClassVar
-
 import torch
 
-from atom.models.dspark_draft import DraftSampling, DSparkDraftModel
+from atom.models.dspark_draft import LosslessDraft
 
 #: Columns of the zero table, the fewest `tests/gpu/test_dspark_markov_sample.py`
 #: runs the op at.
 _ZERO_TABLE_RANK = 64
 
 
-class SampledMTPDraft:
+class SampledMTPDraft(LosslessDraft):
     """Mixin of a draft `nn.Module` with ``config.vocab_size`` and
     ``compute_logits(hidden_states)``, the logits ``compute_draft_ids`` takes
     the argmax of. It holds no tensor until `allocate_lossless_work`, which
     only an armed drafter calls."""
 
-    supports_lossless_draft: ClassVar[bool] = True
-    #: Each draft is accepted on its own ratio (`DSparkDraftModel`).
-    lossless_block_verify: ClassVar[bool] = False
-    draft_block_has_anchor: ClassVar[bool] = False
-    lossless_unpins_greedy_admission: ClassVar[bool] = False
-    lossless_num_q_candidates = DSparkDraftModel.lossless_num_q_candidates
-    #: Bound by `DSparkLossless.bind_target`.
-    draft_sampling: DraftSampling | None = None
+    supports_lossless_draft = True
 
     @property
     def vocab_size(self) -> int:
@@ -51,8 +43,12 @@ class SampledMTPDraft:
         self.register_buffer("zero_table", table, persistent=False)
         self.register_buffer("zero_ids", ids, persistent=False)
 
-    def lossless_draft_unsupported(self, device) -> None:
-        """None: the op runs a zero table on any GPU it has kernels for."""
+    def lossless_draft_unsupported(self, device) -> str | None:
+        """The step contract the sampled head does not serve, or None: the op
+        runs a zero table on any GPU it has kernels for."""
+        if getattr(self, "draft_returns_head_input", False):
+            return "its draft step returns the head's input, not hidden states"
+        return None
 
     def allocate_lossless_work(
         self, owner, max_bs, vocab_size, logits_dtype, device, shard
@@ -68,9 +64,6 @@ class SampledMTPDraft:
         return dspark_markov_sample_work(
             owner, max_bs, vocab_size, *tables, logits_dtype, device
         )
-
-    def lossless_sample_shard(self) -> None:
-        """None: every TP rank samples the gathered logits."""
 
     def sample_draft_ids(
         self, hidden_states: torch.Tensor, position: int, *, out: torch.Tensor

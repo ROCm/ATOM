@@ -126,6 +126,7 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
         speculative_config=spec,
         draft_tokens_per_seq=k,
         mtp_k=k,
+        is_block_drafter=True,
         model=model,
         uses_confidence_schedule=False,
         device=torch.device("cpu"),
@@ -190,19 +191,21 @@ def test_the_flag_alone_decides_arming_whatever_the_acceptance(
         assert armed is None
 
 
+@pytest.mark.parametrize("method", ["dspark", "mtp deepseek_v4"])
 @pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
 def test_a_draft_that_cannot_sample_refuses_forced_acceptance(
-    load, monkeypatch, forced
+    load, monkeypatch, forced, method
 ):
     """The flag set on a draft without a sampled draft: with a real AL it
     falls back to the greedy pair as before; under forced acceptance, whose
     requests the engine admitted with their own sampling for the sampled
-    draft, it refuses at startup rather than verify them by exact match."""
+    draft, it refuses at startup rather than verify them by exact match. An
+    MTP draft's requests it admitted greedy, so that one starts."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(_LosslessDraft, "supports_lossless_draft", False)
     k = 3
-    spec = speculative_config(k, GOLDEN_AL[k] if forced else None)
-    if forced:
+    spec = speculative_config(k, GOLDEN_AL[k] if forced else None, method)
+    if forced and method == "dspark":
         with pytest.raises(ValueError, match="needs the sampled draft"):
             arm(load, monkeypatch, spec, k)
     else:

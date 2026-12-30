@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A sampled MTP draft on the GPU (`atom/models/sampled_mtp.py`): the q each
 draft step stores is its logits', a greedy request's drafts are the greedy
 head's, and two chained drafts verified by the probability ratio emit the
