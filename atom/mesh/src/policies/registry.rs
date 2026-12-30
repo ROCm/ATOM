@@ -915,6 +915,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removed_workers_leave_cache_aware_trees() {
+        use crate::config::{SessionAffinityConfig, SessionAffinityPool};
+        let config = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        };
+        let wrapped = SessionAffinityConfig {
+            pools: vec![SessionAffinityPool::Regular],
+            ..Default::default()
+        };
+        for registry in [
+            PolicyRegistry::new(config.clone()),
+            PolicyRegistry::with_session_affinity(config.clone(), wrapped.settings()),
+        ] {
+            let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+                crate::core::BasicWorkerBuilder::new("http://w:8000").build(),
+            )];
+            let policy = registry.on_worker_added("m", None);
+            registry.init_cache_aware_policy("m", &workers);
+            let info = super::super::SelectWorkerInfo {
+                request_text: Some("a prompt the tree learns"),
+                ..Default::default()
+            };
+            let branch = || async { policy.select_with_decision(&workers, &info).await.1.branch };
+            assert_eq!(branch().await, "relocate");
+            assert_eq!(branch().await, "affinity");
+            registry.remove_worker_from_trees("m", "http://w:8000");
+            assert_eq!(branch().await, "relocate");
+        }
+    }
+
+    #[tokio::test]
     async fn removed_workers_leave_agentic_text_trees() {
         let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
         registry.set_prefill_policy(Arc::new(AgenticPolicy::default()));

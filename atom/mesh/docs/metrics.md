@@ -237,7 +237,8 @@ router logs a warning at startup when the session settings were changed.
   `--session-affinity-mode soft`, `cache_aware` in a pool
   `--session-affinity-pools` lists also rebinds a session whose worker is over
   `--balance-abs-threshold` and `--balance-rel-threshold` against the
-  least-loaded worker. Soft mode does nothing for any other policy, nor for a
+  least-loaded worker (a `cache_aware` a worker's policy label selects moves at
+  its default thresholds, 32 and 1.1). Soft mode does nothing for any other policy, nor for a
   `cache_aware` whose pool is not listed; the router warns at startup when no
   listed pool runs `cache_aware`, and when a listed pool is not one the routing
   mode starts;
