@@ -24,6 +24,7 @@ Currently registered:
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
   - torch.ops.aiter.tp_mega_moe_forward       — TP MegaMoE MoE block
   - torch.ops.aiter.tp_mega_next_norm         — the input norm after that block
+  - torch.ops.aiter.v4_shared_gate_up_silu_forward — V4 shared expert (gfx1250)
 
 and, taking no `layer_name`, the TBO-aware TP collectives that
 `communication_op` routes pure TP + TBO through:
@@ -327,6 +328,44 @@ tp_mega_next_norm_mxfp8_op = direct_register_custom_op(
         ),
         torch.empty_like(residual),
     ),
+)
+
+
+# ---------------------------------------------------------------------------
+# V4 shared expert on the fused gate_up + SwiGLU + MXFP8 quant GEMM (gfx1250)
+# ---------------------------------------------------------------------------
+#
+# Caller contract (the `Expert` looked up by `layer_name`):
+#   - `gate_up_silu_forward(x, x_fp8, x_scale) -> Tensor [m, dim]`, the
+#     expert's output; `x_fp8` / `x_scale` are x's MXFP8 pair where the caller
+#     holds it, else None
+#
+# The op body runs eagerly with the real row count, so the choice between the
+# fused gate_up and the expert's plain forward, and the GEMM tile, follow
+# every call's m; a compiled forward replayed for other row counts without
+# guard checks keeps both right. Functional (`mutates_args=()`): it returns a
+# fresh BF16 output, and the E8M0 scales between the fused GEMM and w2 stay
+# inside it.
+
+
+def v4_shared_gate_up_silu_forward(
+    x: torch.Tensor,
+    x_fp8: torch.Tensor | None,
+    x_scale: torch.Tensor | None,
+    layer_name: str,
+) -> torch.Tensor:
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return self.gate_up_silu_forward(x, x_fp8, x_scale)
+
+
+direct_register_custom_op(
+    op_name="v4_shared_gate_up_silu_forward",
+    op_func=v4_shared_gate_up_silu_forward,
+    mutates_args=(),
+    fake_impl=lambda x, x_fp8, x_scale, layer_name: torch.empty_like(x),
+    tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
 
