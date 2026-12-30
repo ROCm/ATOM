@@ -102,6 +102,26 @@ def test_the_grid_stays_and_the_log_says_why(
     assert [reason in line for line in log()] == ([True] if reason else [])
 
 
+@pytest.mark.parametrize("registered", [False, True])
+def test_plan_and_scorer_come_from_one_module(m, op, monkeypatch, registered):
+    """An extension's where it has one (`ext_kernels`), else aiter's: here an aiter that
+    makes no plans and whose scorer takes none."""
+    ext_kernels = m.score_plan.ext_kernels
+    for state in ("_MODULES", "_AITER", "_INSTALLED", "_AITER_SOURCE"):
+        monkeypatch.setattr(ext_kernels, state, {})
+    aiters = types.ModuleType(AITER_OP)
+    aiters.index_score_prefill_nvfp4_supported = lambda *a: True
+    aiters.index_score_prefill_nvfp4 = lambda *a: None
+    monkeypatch.setitem(sys.modules, AITER_OP, aiters)
+    monkeypatch.setitem(sys.modules, "ext_scorer", op)
+    if registered:
+        ext_kernels.register(AITER_OP, "ext_scorer")
+    plan = m.score_plan.score_planner("v4g_fp4", HEADS, "cuda")
+    assert (plan is not None) is registered
+    scorer = m.index_topk._flydsl_prefill_scorer(*[torch.zeros(1)] * 9, 4096)
+    assert scorer is (op if registered else aiters).index_score_prefill_nvfp4
+
+
 def _runner(index_cache):
     """What the builder's constructor reads of a runner, for a MiniMax-M3 on one rank."""
     hf_config = SimpleNamespace(

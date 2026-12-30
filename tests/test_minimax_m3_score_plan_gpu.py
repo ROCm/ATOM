@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""ATOM_MINIMAX_M3_SCORE_PLAN on gfx1250, with an aiter whose scorer takes a plan: launched
+"""ATOM_MINIMAX_M3_SCORE_PLAN on gfx1250, where aiter's scorer or an extension's takes a plan: launched
 by the step's plan the prefill index scorer leaves the bytes it leaves on its grid in the
 whole score buffer, those no request owns included, and the indexer behind it selects the
 same blocks in the same order and writes the same block table and token counts. On steps of
@@ -23,10 +23,13 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 if get_gfx_runtime() != "gfx1250":
     pytest.skip("the planned scorer is gfx1250's", allow_module_level=True)
 
-from aiter.ops.flydsl import index_score_prefill
-
+from atom.extensions import load_extensions
+from atom.model_ops import ext_kernels
 from atom.model_ops.minimax_m3 import index_topk
 from atom.model_ops.minimax_m3.score_plan import score_planner
+
+load_extensions()  # ATOM_EXTENSIONS names the extension, if one provides the scorer
+index_score_prefill = ext_kernels.aiter("ops.flydsl.index_score_prefill")
 
 pytestmark = pytest.mark.arch("gfx1250")
 

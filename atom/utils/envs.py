@@ -1509,8 +1509,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With that scorer: launch it by a plan of the step's own requests, made once a
     # step on the host (`minimax_m3/score_plan.py`), not on a grid as long as the
     # longest of them in rows and in context. The same scores bit for bit. Needs an
-    # aiter whose scorer takes a plan (`index_score_prefill_plan`); without one the
-    # grid stays, and the start log says so.
+    # aiter, or an extension, whose scorer takes a plan (`index_score_prefill_plan`);
+    # without one the grid stays, and the start log says so.
     "ATOM_MINIMAX_M3_SCORE_PLAN": lambda: _flag_env("ATOM_MINIMAX_M3_SCORE_PLAN"),
     # MiniMax-M3 prefill indexer over the NVFP4 index cache on gfx1250: aiter's
     # fused FlyDSL scorer + top-16 (`index_topk_prefill_nvfp4`) instead of a

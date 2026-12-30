@@ -17,6 +17,7 @@ it.
 import logging
 
 from atom.config import M3_V4G_INDEX_DTYPE
+from atom.model_ops import ext_kernels
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -37,8 +38,11 @@ def score_planner(index_cache_dtype: str | None, num_idx_heads: int, device):
         why = "ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL is off"
     else:
         try:
-            from aiter.ops.flydsl.index_score_prefill import index_score_prefill_plan
-        except ImportError:
+            # The scorer's own module (`_flydsl_prefill_scorer`): no other's takes the plan.
+            index_score_prefill_plan = ext_kernels.aiter(
+                "ops.flydsl.index_score_prefill"
+            ).index_score_prefill_plan
+        except (ImportError, AttributeError):
             why = "this aiter has no index_score_prefill_plan"
         else:
             min_rows = envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS
