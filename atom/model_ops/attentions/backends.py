@@ -1875,9 +1875,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         )
         return AttentionMetaData(max_seqlen_q=tokens, max_seqlen_k=tokens), context
 
-    # The `running_bs` a prefill's model records some of its layers at as
-    # `ReqGraph`s, each on `build_for_req_graph_capture`'s step
-    # (`ModelRunner._record_prefill_req_graphs`). Empty: none.
+    # Request graph keys in capture order. The backend builds a synthetic
+    # prefill for each key in `build_for_req_graph_capture`. An empty tuple
+    # disables request graph capture.
     prefill_req_graph_sizes: tuple[int | tuple[int, int], ...] = ()
 
     def build_mixed_prefill_banks(self) -> None:

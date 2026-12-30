@@ -5968,31 +5968,27 @@ class ModelRunner:
             )
 
     def _record_prefill_req_graphs(self) -> None:
-        """Record the layers a prefill's model runs per request bucket
-        (`prefill_req_graph_sizes`), on the builder's synthetic prompt of that
-        many finishing requests. One warmup forward, then one recording
-        forward ("record_req"), every rank at once. Empty tails use the same
-        recording with zero live rows so all peers join the same collectives."""
+        """Warm up and record one synthetic prefill per backend key.
+        All ranks record together. Empty tails replay with zero live rows
+        so every rank joins the same collectives."""
         builder = self.attn_metadata_builder
-        sizes = builder.prefill_req_graph_sizes
-        for running_bs in sizes:
+        keys = builder.prefill_req_graph_sizes
+        for key in keys:
             for mode in (None, "record_req"):
                 attn_metadata, context = self._build_capture(
-                    builder.build_for_req_graph_capture, running_bs
+                    builder.build_for_req_graph_capture, key
                 )
                 self.running_tokens_per_dp_rank.fill(context.scheduled_tokens)
                 self.capture_vote()
                 self._run_capture_prefill(attn_metadata, context, mode)
             torch.cuda.synchronize()
-        if sizes and self.rank == 0:
-            logger.info("Prefill request graphs recorded for running_bs %s", sizes)
+        if keys and self.rank == 0:
+            logger.info("Prefill request graph capture finished for keys %s", keys)
         # Let the backend bind actual recordings, clearing stale keys on wake.
         bind = getattr(builder, "bind_request_graphs", None)
         if bind is not None:
             bind(
-                self.model
-                if sizes and self.config.enable_mixed_prefill_decode
-                else None
+                self.model if keys and self.config.enable_mixed_prefill_decode else None
             )
 
     def _bucket_ubatches(self, bs: int, max_q_len: int):
