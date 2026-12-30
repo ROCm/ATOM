@@ -182,6 +182,8 @@ class AdmissionPass:
     stop_when_uncertain: bool = True
     # A request is parked that heads behind it spend the bypass bound on
     has_bypass_charge: bool = False
+    # Requests this pass set aside for a load lane (`LoadLanes.MAX_PER_PASS`)
+    num_set_aside: int = 0
     # The walk's: `(seq, start, chunk)` of each prefill admitted so far
     admitted: list[tuple[Sequence, int, int]] = dataclasses.field(default_factory=list)
     is_uncertain: bool = False
@@ -2130,6 +2132,9 @@ class Scheduler:
                 and needs_remote_load
                 and self._load_lanes.set_aside(seq, bm, hbm_probe)
             ):
+                admission.num_set_aside += 1
+                if admission.num_set_aside == self._load_lanes.MAX_PER_PASS:
+                    return AdmissionDecision(AdmissionAction.STOP)
                 return _PARK_COUNTED
             if seq.replay_kv_load and not needs_remote_load and seats_full:
                 # A replay that loads its KV first parks for that load like any

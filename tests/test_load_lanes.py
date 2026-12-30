@@ -212,6 +212,22 @@ def test_past_the_bound_a_load_waits_and_the_rest_is_admitted(monkeypatch):
     assert tier.queries == [hit.id]
 
 
+def test_a_pass_asks_the_tier_about_a_bounded_number_of_requests(monkeypatch):
+    """The next pass goes on behind those it set aside, without asking again."""
+    monkeypatch.setattr("atom.model_engine.load_lanes.LoadLanes.MAX_PER_PASS", 3)
+    tier = _Tier()
+    sched = _engine(monkeypatch, tier, 1)
+    loads = _add(sched, tier, 6)
+    (local,) = _add(sched, tier, 1, loads=False)
+    assert _pass(sched) == []
+    assert _waiting_for_a_lane(sched) == loads[1:4]
+    assert tier.queries == [seq.id for seq in loads[:4]]
+    tier.queries.clear()
+    assert _pass(sched) == [local.id]
+    assert _waiting_for_a_lane(sched) == loads[1:]
+    assert tier.queries == [loads[4].id, loads[5].id, local.id]
+
+
 def test_a_freed_lane_goes_to_the_first_request_set_aside(monkeypatch):
     tier = _Tier()
     sched = _engine(monkeypatch, tier, 2)
@@ -614,8 +630,8 @@ def test_a_tier_that_only_saves_has_no_lanes(monkeypatch, dense_tier):
 
 
 def test_lmcache_mp_and_deepseek_v4_count_no_loads():
-    """LMCache MP's server queues its own loads; DeepSeek-V4's tier keeps no
-    count of the loads it has out."""
+    """LMCache MP's server queues its own loads; DeepSeek-V4's tier does not
+    implement the count."""
     for cls in (mp_connector.LMCacheMPConnectorScheduler, DSV4OffloadScheduler):
         assert cls.__new__(cls).num_concurrent_loads() == 0
 
@@ -652,6 +668,27 @@ def test_a_request_the_tier_has_no_answer_for_will_not_load(dense):
     assert connector.will_load(_prompt((1000, 64)), 0, NO_JOINT) is False
 
 
+@pytest.fixture
+def hybrid(monkeypatch):
+    """The KDA hybrid tier's scheduler, whose tier holds 8192 tokens of the prompt."""
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "256")
+    monkeypatch.setattr(
+        offcfg, "build_lmcache_config", lambda _c=None: SimpleNamespace(chunk_size=256)
+    )
+    monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_a: object())
+    connector, lookup = _chunked_tier(KimiK3OffloadScheduler)
+    lookup.hits[1000] = 8192
+    return connector
+
+
+def test_a_request_without_state_loads_from_a_hybrid_tier_like_a_dense_one(hybrid):
+    seq = _prompt((1000, 9000))
+    hybrid.get_num_new_matched_tokens(seq)
+    assert hybrid.will_load(seq, 0, NO_JOINT) is True
+    decision = hybrid._decide_load_after_alloc(seq, hybrid._load_specs[str(seq.id)])
+    assert decision[:2] == (True, "aligned_large_hit")
+
+
 @pytest.mark.parametrize(
     "hbm, boundary, kv, claim, loads",
     [
@@ -664,15 +701,9 @@ def test_a_request_the_tier_has_no_answer_for_will_not_load(dense):
     ],
 )
 def test_a_hybrid_tier_decides_on_the_joint_boundary(
-    monkeypatch, hbm, boundary, kv, claim, loads
+    hybrid, hbm, boundary, kv, claim, loads
 ):
-    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "256")
-    monkeypatch.setattr(
-        offcfg, "build_lmcache_config", lambda _c=None: SimpleNamespace(chunk_size=256)
-    )
-    monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_a: object())
-    k3, lookup = _chunked_tier(KimiK3OffloadScheduler)
-    lookup.hits[1000] = 8192
+    k3 = hybrid
     seq = _prompt((1000, 9000))
     seq.has_per_req_cache = True
     k3.get_num_new_matched_tokens(seq)
