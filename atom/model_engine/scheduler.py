@@ -1356,10 +1356,14 @@ class Scheduler:
             else self._draft_reach + 1
         )
         self._received_prompt_reach = 1 + self.mtp_k + self.draft_lookahead
-        # Positions a row of the builders' block tables covers.
+        # Positions a row of the builders' block tables covers. The builder's
+        # width can be a block short of an uneven context (`block_table_columns`)
+        # and wider than any context (a scorer's padding).
+        columns = -(-self.max_model_len // config.kv_cache_block_size)
+        if config.block_table_cols is not None:
+            columns = min(columns, config.block_table_cols)
         self._block_table_tokens = (
-            -(-self.max_model_len // self.block_manager.block_size)
-            * self.block_manager._effective_block_size()
+            columns * config.kv_cache_block_size * config.decode_context_parallel_size
         )
         self.is_deferred_out = defers_output(config)
         # A P/D producer hands each request off after its first token (`add`

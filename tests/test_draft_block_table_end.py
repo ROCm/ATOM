@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from aiter_stub import atom_without_aiter
 from conftest import MockConfig
 
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
@@ -48,7 +49,7 @@ class NoHoldScheduler(Scheduler):
     holds_inflight_budget = False
 
 
-def make(cls, k, block_arch, limit, deferred=True):
+def make(cls, k, block_arch, limit, deferred=True, columns=None):
     spec = SimpleNamespace(
         num_speculative_tokens=k,
         use_dspark=lambda: block_arch is not None,
@@ -61,6 +62,7 @@ def make(cls, k, block_arch, limit, deferred=True):
             num_kvcache_blocks=64,
             max_model_len=limit,
             max_num_batched_tokens=4 * limit,
+            block_table_cols=columns,
         )
     )
     sched.is_deferred_out = deferred
@@ -73,7 +75,7 @@ def request(prompt_len, max_tokens, k):
 
 
 def block_table(sched):
-    columns = -(-sched.max_model_len // BLOCK)
+    columns = sched.config.block_table_cols or -(-sched.max_model_len // BLOCK)
     buffer = SimpleNamespace(
         np=np.zeros((1, columns), np.int32), gpu=None, acquire_write=lambda: None
     )
@@ -143,6 +145,36 @@ def test_a_request_that_leaves_a_steps_reach_is_not_shortened(k, block_arch, rea
     seq = request(LIMIT - reach - 9, 9, k)
     serve(sched, seq, k, lambda i: k + 1)
     assert seq.num_completion_tokens == 9
+
+
+@pytest.mark.parametrize("k, block_arch, reach", DRAFTERS[1:])
+def test_an_uneven_context_of_small_pages_ends_inside_its_shorter_table(
+    k, block_arch, reach
+):
+    """With backend pages smaller than a block, `block_table_columns` rounds an
+    uneven context down: the table the runner reports is a block short of it."""
+    with atom_without_aiter() as load:
+        backends = load("atom.model_ops.attentions.backends")
+        hf_config = SimpleNamespace(model_type="llama", architectures=[])
+        columns = backends.block_table_columns(LIMIT + 5, 1, BLOCK, hf_config)
+    assert columns * BLOCK == LIMIT
+    for prompt_len in range(LIMIT - 2 * reach - 6, LIMIT - reach):
+        sched = make(Scheduler, k, block_arch, LIMIT + 5, columns=columns)
+        seq = request(prompt_len, LIMIT + 5 - prompt_len, k)
+        serve(sched, seq, k, lambda i: k + 1)
+        assert seq.num_completion_tokens == LIMIT - reach - prompt_len
+    refused = sched._unschedulable_reason(request(LIMIT + 1, 1, k))
+    assert refused and "speculative steps" in refused
+
+
+def test_the_engine_takes_the_table_width_the_runner_reports():
+    with atom_without_aiter() as load:
+        engine_core = load("atom.model_engine.engine_core")
+        core = object.__new__(engine_core.EngineCore)
+        config = SimpleNamespace()
+        wire = engine_core.StateRuntime().to_wire()
+        core._take_block_info(config, {"block_table_cols": 6, "state_runtime": wire})
+    assert config.block_table_cols == 6
 
 
 @pytest.mark.parametrize("k, block_arch, room", ROUNDS)

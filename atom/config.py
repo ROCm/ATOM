@@ -2762,6 +2762,9 @@ class Config:
     num_kvcache_blocks: int = -1
     # A MoRIIO producer's state transfer slots, sized by the runner.
     state_transfer_slots: int = field(default=0, init=False)
+    # Columns of the attention builder's block tables, as the runner reports them
+    # (`block_table_columns`); None where no runner has.
+    block_table_cols: int | None = field(default=None, init=False)
     # The Mono mailbox retry spacing a model runner's entrypoint sets before
     # atom.mono.polling is imported (_resolve_mono_poll_sleep_units); None:
     # as the runner inherits it.

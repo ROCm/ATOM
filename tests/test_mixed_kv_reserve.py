@@ -1799,6 +1799,7 @@ def _budgeted_runner(
         [state_pool(STATE_SLOT_CLASS, 512, entries_per_req=1)] if paged_state else []
     )
     runner.attn_metadata_builder = SimpleNamespace(
+        block_table_cols=16,
         state_owner=None,
         state_transfer_slots=lambda: state_transfer_slots,
         state_transfer=lambda: (
@@ -1855,6 +1856,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
     # 180 GiB budget - 112 live - 2 non-torch - 1.6 graphs - 4 safety.
     assert result["num_kvcache_blocks"] == 60
     assert result["keeps_request_state"] is keeps_request_state
+    assert result["block_table_cols"] == 16
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
 
