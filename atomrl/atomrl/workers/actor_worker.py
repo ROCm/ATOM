@@ -2031,6 +2031,8 @@ class AtomActorWorker(BaseWorker):
         checkpoint_root: str,
         max_to_keep: int,
         discard_step: int | None = None,
+        committed_step: int | None = None,
+        drop_newer: bool = True,
     ) -> list[str]:
         """Prune actor shards on the node-local filesystem that owns them.
 
@@ -2038,6 +2040,17 @@ class AtomActorWorker(BaseWorker):
         uncommitted leftover of a crashed save that is about to be written
         again. It is removed first and not counted, so that step-ordered
         pruning cannot keep it and delete the last committed checkpoint.
+
+        ``committed_step`` names the last committed step: it is never removed,
+        and every newer directory is the leftover of a crashed save (the
+        tracker only moves once a save commits) and is removed too. That covers
+        what ``discard_step`` cannot: after a resume with a different save
+        interval a leftover can sit at a step other than the one about to be
+        saved, and would otherwise take a keep slot and push out a real
+        checkpoint. The committed directory still counts toward
+        ``max_to_keep``; the oldest others go first. ``drop_newer=False`` keeps
+        the protection but not the removal, for a prune after a commit, where a
+        newer directory may be a real commit of a rewound run.
         """
         if int(self.rank) != 0:
             return []
@@ -2055,10 +2068,26 @@ class AtomActorWorker(BaseWorker):
                     removed.append(str(child))
                     logger.info("Dropped stale actor-node checkpoint: %s", child)
                     continue
-                checkpoints.append((int(match.group(1)), child))
+                step = int(match.group(1))
+                if drop_newer and committed_step is not None and step > committed_step:
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(str(child))
+                    logger.info("Dropped uncommitted actor-node checkpoint: %s", child)
+                    continue
+                checkpoints.append((step, child))
         checkpoints.sort(key=lambda item: item[0])
         while len(checkpoints) > max(0, int(max_to_keep)):
-            _, old = checkpoints.pop(0)
+            index = next(
+                (
+                    i
+                    for i, (step, _) in enumerate(checkpoints)
+                    if step != committed_step
+                ),
+                None,
+            )
+            if index is None:
+                break
+            _, old = checkpoints.pop(index)
             shutil.rmtree(old)
             removed.append(str(old))
             logger.info("Pruned actor-node checkpoint: %s", old)
