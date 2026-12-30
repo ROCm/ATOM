@@ -192,9 +192,15 @@ def actor_contract_gaps(cls: type) -> list[str]:
             signature = inspect.signature(method)
         except (TypeError, ValueError):
             continue
+        # A plain function takes the instance first; a static method has none,
+        # and a class method comes bound to the class.
+        static = isinstance(
+            inspect.getattr_static(cls, name), (staticmethod, classmethod)
+        )
+        receiver = () if static else (None,)
         for args, kwargs in ways:
             try:
-                signature.bind(None, *args, **kwargs)
+                signature.bind(*receiver, *args, **kwargs)
             except TypeError as exc:
                 gaps.append(
                     f"{name}{signature}: the controller passes {args} {kwargs}: {exc}"

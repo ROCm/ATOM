@@ -242,6 +242,16 @@ def test_an_argument_the_controller_passes_has_to_be_taken() -> None:
     assert "publish_http" in gaps[1]
 
 
+def test_a_static_or_class_method_takes_the_controllers_call() -> None:
+    """Neither takes the instance that a plain method is bound with."""
+    actor = _conforming(
+        capabilities=frozenset(),
+        wall_time_ns=staticmethod(lambda: 0),
+        get_node_ip=classmethod(lambda cls: "127.0.0.1"),
+    )
+    assert actor_contract_gaps(actor) == []
+
+
 def test_free_cached_memory_takes_each_of_its_arguments_alone() -> None:
     actor = _conforming(
         capabilities=frozenset(),
