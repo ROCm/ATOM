@@ -288,7 +288,7 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
         d_seq.kv_transfer_params = dict(params)
         d_seq.block_table = new_block_table([7, 8])
         d.update_state_after_alloc(d_seq)
-        d.update_state_after_alloc(d_seq)  # re-admitted after preemption
+        d.update_state_after_alloc(d_seq)  # preempted: a local replay, no receive
         plain = seq_factory([6, 7, 8])  # served on D without P/D params
         plain.block_table = new_block_table([9])
         d.update_state_after_alloc(plain)
@@ -312,7 +312,6 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
     assert notes == [
         (tp.PD_HANDOFF, p_seq.id, transfer_key),
         (tp.D_RECV, transfer_key, d_seq.id),
-        (tp.D_RECV, transfer_key, d_seq.id),
         (tp.PD_HANDOFF, p_seq.id, tp.key("10.0.0.1", 7100, p2_transfer_id)),
     ]
     assert notes[-1][2] != transfer_key
@@ -322,6 +321,8 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
     sender.local_ip, sender.base_handshake_port = "10.0.0.1", 7000
     assert sender._transfer_key({"transfer_id": params["transfer_id"]}) == transfer_key
     assert {"local_ip", "base_handshake_port"} <= set(send_process.STATE_KEYS)
+    # An older decode names its request alone.
+    assert sender._transfer_key({"request_id": params["transfer_id"]}) == transfer_key
 
 
 @pytest.mark.parametrize("outcome", ["ok", "failed", "refused"])

@@ -54,8 +54,8 @@ Kinds (readers store the number: never renumber one). a, b:
                  cached prefix of its own that the receive's allocation kept)
   D_FIRST        EngineCore: seq.id (first token; on the P head: the prefill's)
   PD_HANDOFF     P head: seq.id, transfer key (prefill done, handoff params built)
-  D_RECV         D: transfer key, seq.id (blocks allocated for the receive; again
-                 on a re-admission after preemption)
+  D_RECV         D: transfer key, seq.id (blocks allocated for the receive; not
+                 again when a preempted request runs its prompt locally)
   STATE_LOAD_*   worker: seq.id, -1 (a state tier load's codec returned)
   LOAD_JOINT_*   worker: seq.id, load generation (the terminal of an offload load,
                  its KV and state legs together, leaves this rank)

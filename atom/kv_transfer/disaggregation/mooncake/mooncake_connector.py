@@ -824,13 +824,6 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         if not self.is_producer:
             transfer_id = params.get("transfer_id")
             if transfer_id is not None:
-                if tracepoints.ON:
-                    transfer_key = tracepoints.key(
-                        params.get("remote_host"),
-                        params.get("remote_handshake_port"),
-                        transfer_id,
-                    )
-                    tracepoints.note(tracepoints.D_RECV, transfer_key, seq.id)
                 self.transfer_id_to_request_id[transfer_id] = seq.id
                 self.request_id_to_transfer_id[seq.id] = transfer_id
 
@@ -848,6 +841,13 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             )
             self._reqs_need_recv[seq.id] = (seq, list(seq.block_table), slot_index)
             params["do_remote_prefill"] = False
+            if tracepoints.ON:
+                transfer_key = tracepoints.key(
+                    params.get("remote_host"),
+                    params.get("remote_handshake_port"),
+                    params.get("transfer_id"),
+                )
+                tracepoints.note(tracepoints.D_RECV, transfer_key, seq.id)
             params["local_slot_index"] = slot_index
             # PD incremental: skip leading blocks already in the decode node's
             # prefix cache. Per-request state moves whole, as a slot.
@@ -3987,9 +3987,8 @@ class MooncakeConnector(KVConnectorBase):
 
     def _transfer_key(self, request_data: dict) -> int:
         """The tracepoint key of a write request's P->D transfer."""
-        return tracepoints.key(
-            self.local_ip, self.base_handshake_port, request_data["transfer_id"]
-        )
+        transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
+        return tracepoints.key(self.local_ip, self.base_handshake_port, transfer_id)
 
     def _write_note(self, kind: int, request_data: dict, value: int) -> None:
         """A write request's note: its transfer key, consumer TP rank << 32 | value
