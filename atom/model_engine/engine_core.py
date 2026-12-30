@@ -148,11 +148,18 @@ class StreamSender:
         return True
 
     def put_nowait(self, stream_outputs) -> None:
+        self.put_step(
+            stream_outputs, any(output.finished for _, output in stream_outputs)
+        )
+
+    def put_step(self, stream_outputs, finished: bool) -> None:
+        """`postprocess`'s put: `finished` says whether it built a finished
+        output, so the batch is not scanned again on every step."""
         self.output_queue.put_nowait(("STREAM", stream_outputs))
         # Wait only on a step that produced a finished output: a handoff on
         # every decode step would cost tens of microseconds for nothing. An
         # abort-only step has no stream output, so its free is not waited on.
-        if any(output.finished for _, output in stream_outputs):
+        if finished:
             # One yield is a race: a sender not yet waiting for the GIL misses
             # it and then sits a switch interval behind the free.
             # FIFO, and the engine thread (blocked here) is the queue's producer:

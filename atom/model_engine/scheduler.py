@@ -6639,6 +6639,8 @@ class Scheduler:
 
         finished_seqs = []
         stream_outputs = []
+        # Whether a stream output is a finished one (`StreamSender.put_step`).
+        stream_finished = False
         num_new_generation_tokens = 0
         # Deferred: decoded seqs whose in-flight tokens reach their output
         # budget (`_inflight_token_block`), held once this step's landed
@@ -6670,6 +6672,7 @@ class Scheduler:
                 )
                 finished_seqs.append(seq)
                 if stream_output_queue is not None:
+                    stream_finished = True
                     stream_outputs.append(
                         (
                             seq.id,
@@ -6787,6 +6790,7 @@ class Scheduler:
                 )
                 finished_seqs.append(seq)
                 if stream_output_queue is not None:
+                    stream_finished = True
                     stream_outputs.append(
                         (
                             seq.id,
@@ -7062,6 +7066,7 @@ class Scheduler:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
+                stream_finished = stream_finished or request_output.finished
                 if debug:
                     logger.debug(
                         f"Scheduler: Created stream output for seq_id={seq.id}, "
@@ -7075,7 +7080,11 @@ class Scheduler:
                 finished_seqs.append(seq)
 
         if stream_output_queue is not None and stream_outputs:
-            stream_output_queue.put_nowait(stream_outputs)
+            put_step = getattr(stream_output_queue, "put_step", None)
+            if put_step is None:
+                stream_output_queue.put_nowait(stream_outputs)
+            else:
+                put_step(stream_outputs, stream_finished)
 
         if need_placeholder:
             # placeholder for the each decode step

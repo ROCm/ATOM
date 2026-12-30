@@ -231,7 +231,7 @@ def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     # premise goes, delete this line rather than reorder STREAM.
     assert output_queue.taken[-2:] == [[seq], None]
 
-    # Same tokens and the same pool as the default path.
+    # Same tokens and the same pool as with ATOM_STREAM_BEFORE_FREE=0.
     reference = _scheduler()
     parked = queue.Queue()
     _run_turn(
@@ -248,6 +248,40 @@ def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     assert _pool_state(sched.block_manager.kv) == _pool_state(
         reference.block_manager.kv
     )
+
+
+def test_postprocess_tells_the_sender_which_steps_finished_without_a_rescan(
+    monkeypatch,
+):
+    # `postprocess` already knows whether it built a finished output; the sender
+    # must not scan every streamed output again on each decode step.
+    class _Sender(StreamSender):
+        __slots__ = ("steps",)
+
+        def put_nowait(self, stream_outputs):
+            raise AssertionError("postprocess must pass `finished` (put_step)")
+
+        def put_step(self, stream_outputs, finished):
+            self.steps.append(finished)
+            super().put_step(stream_outputs, finished)
+
+    monkeypatch.setattr(engine_core, "yield_gil", lambda: None)
+    monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 0.0)
+    sched = _scheduler()
+    sender = _Sender(queue.Queue())
+    sender.steps = []
+    seq = Sequence(
+        list(range(10, 32)), 4, sampling_params=SamplingParams(max_tokens=16)
+    )
+    sched.add(seq)
+    for token in (40, 41, 2):  # 2 is EOS
+        batch, seqs = sched.schedule()
+        out = ScheduledBatchOutput([seq.id], [(token,)], None, None, None)
+        sched.postprocess(
+            list(seqs.values()), out, stream_output_queue=sender, batch=batch
+        )
+
+    assert sender.steps == [False, False, True]
 
 
 def test_engine_core_init_wires_the_switch(monkeypatch):
