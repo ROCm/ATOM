@@ -19,7 +19,7 @@ import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 
-from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput, read_transfer_id
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
@@ -166,8 +166,13 @@ def poll(sched, ranks):
 def test_an_old_request_gets_nobodys_kv_after_a_restart(pp):
     old = prefilled(*started("5f0c", pp), [1, 2, 3, 4])
     prefill, ranks = started("a91e", pp)
-    prefilled(prefill, ranks, [5, 6, 7, 8], req_id=old.id + 1)
     new = prefilled(prefill, ranks, [9, 10, 11, 12], req_id=old.id)
+    prefilled(prefill, ranks, [5, 6, 7, 8], req_id=old.id + 1)
+    ids = [
+        read_transfer_id(seq.kv_transfer_params_output["transfer_id"])[0]
+        for seq in (old, new)
+    ]
+    assert ids[0] == ids[1]
 
     d_rank = receive(old, ranks)
     assert not any(conn.written for conn in ranks)
