@@ -184,8 +184,9 @@ class KVConnectorSchedulerBase(ABC):
         return 0
 
     def num_requests_loading(self) -> int:
-        """Requests admitted with a tier load that is not done on every stage
-        yet: still to be dispatched, behind their hand-off prefill, or running."""
+        """Requests admitted with a KV load from the tier that is not done on every
+        stage yet: still to be dispatched, behind their hand-off prefill, or
+        running. A load of a state image alone does not count."""
         return 0
 
     def will_load(

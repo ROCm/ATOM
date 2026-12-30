@@ -194,7 +194,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | --- | --- | --- |
 | `atom:requests_running` / `atom:requests_waiting` | Gauge, requests | Requests running / waiting across DP ranks. |
 | `atom:requests_parked_kv_load` | Gauge, requests | Requests parked for an external KV load. |
-| `atom:load_lanes_held` / `atom:load_lanes_limit` | Gauge, requests | With `ATOM_MAX_PARKED_LOADS`: requests admitted with an offload tier load that is not done on every pipeline stage yet, and their bound, summed over DP ranks. 0 when it is off. |
+| `atom:load_lanes_held` / `atom:load_lanes_limit` | Gauge, requests | With `ATOM_MAX_PARKED_LOADS`: requests admitted with a KV load from an offload tier that is not done on every pipeline stage yet (a load of a state image alone is not counted), and their bound, summed over DP ranks. 0 when it is off. |
 | `atom:requests_waiting_load_lane` | Gauge, requests | With `ATOM_MAX_PARKED_LOADS`: waiting requests set aside because every load lane was held. They are counted in `atom:requests_waiting` too. |
 | `atom:requests_partial_prefill` | Gauge, requests | Requests currently in chunked prefill. |
 | `atom:kv_cache_blocks_used` / `_free` / `_total` / `_indexed` | Gauge, blocks | Aggregate KV block pool. `indexed` = blocks reachable by prefix hash; it spans both in-use and free blocks and is **not** an occupancy figure. |

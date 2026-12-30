@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""A bound on the requests admitted with an offload tier load still to land.
+"""A bound on the requests admitted with a KV load from an offload tier to land.
 
 A tier runs a fixed number of loads at once on each worker, its load threads.
 A load admitted past them waits in the workers' queue, and its request already
@@ -10,8 +10,9 @@ holds the destination blocks: they evict cached prefixes, and the load lands no
 sooner. With ATOM_MAX_PARKED_LOADS a request takes one of a bounded number of
 lanes when it is admitted with a load and gives it back when the load is done on
 every pipeline stage. One that needs a lane while all are held is set aside: it
-keeps its place in `waiting` and holds nothing, the requests behind it are still
-admitted, and the next lane goes to the first one set aside.
+keeps its place in `waiting` and holds no KV block and no seat (LMCache keeps its
+hit pinned), the requests behind it are still admitted, and the next lane goes to
+the first one set aside. A request that loads a state image alone takes no lane.
 """
 
 from __future__ import annotations
