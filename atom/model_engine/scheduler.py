@@ -1688,7 +1688,7 @@ class Scheduler:
             self._held_back(seq)
             or seq.status
             in (SequenceStatus.ABORTED, SequenceStatus.WAITING_FOR_REMOTE_KVS)
-            or self._waits_for_load_lane(seq)
+            or (self._load_lanes is not None and self._load_lanes.still_waits(seq))
         ):
             return False
         return self._unschedulable_reason(seq) is None
@@ -2588,13 +2588,8 @@ class Scheduler:
         a load lane while all are held."""
         return not (
             (seq.id in self._early_load.entries and self._still_loading(seq))
-            or self._waits_for_load_lane(seq)
+            or (self._load_lanes is not None and self._load_lanes.still_waits(seq))
         )
-
-    def _waits_for_load_lane(self, seq: Sequence) -> bool:
-        """Whether admission set `seq` aside for a load lane
-        (ATOM_MAX_PARKED_LOADS) and every lane is still held."""
-        return self._load_lanes is not None and self._load_lanes.still_waits(seq)
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
@@ -2896,7 +2891,7 @@ class Scheduler:
         - a P request held at the P/D admission gate until D reserved its
           pages (`admission_ready`, as Phase 2 checks it);
         - a request waiting for a load lane while all are held
-          (`_waits_for_load_lane`): the loads that hold them land without one;
+          (`LoadLanes.still_waits`): the loads that hold them land without one;
         - a waiting request Phase 2 would pass over for its in-flight tier
           lookup (`_head_waits_on_tier_lookup`), for at most
           `OFFLOAD_LOOKUP_DEFER_S` from when it was first seen here.
@@ -2952,7 +2947,7 @@ class Scheduler:
                 continue
             if loading:
                 return True  # landed or failed: a pass resumes or recomputes it
-            if self._waits_for_load_lane(seq):
+            if self._load_lanes is not None and self._load_lanes.still_waits(seq):
                 continue
             if self._head_waits_on_tier_lookup(seq):
                 first = blocked_since.get(seq.id)
@@ -7497,7 +7492,10 @@ class Scheduler:
                     for seq in self.waiting
                     if seq.status == SequenceStatus.WAITING
                     and not completed(seq)
-                    and not self._waits_for_load_lane(seq)
+                    and not (
+                        self._load_lanes is not None
+                        and self._load_lanes.still_waits(seq)
+                    )
                 ),
                 None,
             )
