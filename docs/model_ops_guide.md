@@ -238,7 +238,9 @@ selections and grouped query heads, and selects 8 automatic KV splits for
 `rows * kv_heads <= 512` and 4 above 512. Prefill, FP8 KV, smaller grids,
 narrower selections and other devices keep `.cg` K/V loads and the generic
 CU-occupancy heuristic; an explicit `kv_splits` still overrides automatic split
-selection. Host policy and public-entry launch gating are pinned in
+selection. Importing `qsa.py` requires an AITER build with
+`aiter.jit.utils.chip_info.is_mi308x` (`ROCm/aiter#9537`, commit `991ed8b6bca8`
+or later). Host policy and public-entry launch gating are pinned in
 `tests/model_ops/test_qsa_mi308x_decode.py`.
 
 ### Backend abstraction (`attentions/backends.py`)
