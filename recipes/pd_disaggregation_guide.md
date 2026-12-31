@@ -23,13 +23,13 @@ still apply. See [the implementation and CPU verification notes](../docs/pd_chun
 
 ## Decode admission
 
-Mooncake reserves D's destination KV blocks before P writes them, so a backlog
-of pending receives can hold most of D's KV pool while few requests decode.
+Mooncake and MoRIIO reserve D's destination KV blocks before the transfer, so a
+backlog of pending receives can hold most of D's KV pool while few requests decode.
 The opt-in `pd_admission` policy defers a new receive while the receive targets
 already pending would exceed a per-rank byte budget, and can keep room free for
 the admitted requests to keep decoding. Set it in the consumer's
 top-level `--kv-transfer-config`; with `multi`, put it next to `connectors` and
-list the Mooncake consumer first:
+list the P/D consumer first:
 
 ```json
 "pd_admission": {"enabled": true, "max_pending_kv_fraction": 0.15}
@@ -46,16 +46,18 @@ rejected.
 | `num_reserved_decode_tokens` | Decode tokens kept free for each admitted request to grow by, for example `512`. A new receive is deferred if, after it takes its blocks, the free pool could not grow every receiving, ready and running request and itself by that many tokens, each capped by what it may still generate but never below what a P/D receive's first decode takes. Reusable cached blocks count as free, and a local prefix hit on a block another request holds takes nothing. That first decode appends the first token and `num_speculative_tokens` verify slots, then needs room for one decode step past them: `2 × (num_speculative_tokens + 1)` tokens with speculative decoding, 2 without. Startup rejects a smaller value. |
 | `num_receives_ahead` | Receives D may start beyond `--max-num-seqs`, default none. Without it a receive starts only when a slot frees, and the slot stays empty while the KV arrives. With it, up to this many receives pull their KV while every slot is taken, and a freed slot goes to one that landed. The decode batch never exceeds `--max-num-seqs`. Requires `num_reserved_decode_tokens`, which bounds what these receives may take from the running requests' growth: one that outgrows the reserve while they wait can still be preempted. Each one also adds one request's slots to the per-request state pool. Changes scheduling only. |
 
-The byte budget charges the blocks Mooncake writes: a local prefix hit is
-charged only on a full transfer (offset 0). Whole-prompt and chunked receives
-share the budget. A request
+The byte budget charges the blocks the transfer writes: a local prefix hit is
+charged only on a full transfer (offset 0). With MoRIIO that is every receive
+that does not keep the local prefix: all in `read` mode or over `fabric`, and a
+`write` whose cache layout takes every block, such as separate K and V pools.
+Whole-prompt and chunked receives share the budget. A request
 holds its credit until its first local forward; preemption, a failed receive
 and a cancelled one (once its writes drain) return it. With nothing pending,
 one request may exceed the byte budget, so long prompts are not starved. The
 decode reserve covers every admitted request, including one past its first
 forward, so it holds while any request runs on D; only an idle D admits below
 it. Falling below it defers admission only and never preempts. Both limits
-apply to Mooncake P/D receives only: a request parked for a tier or replay KV
+apply to P/D receives only: a request parked for a tier or replay KV
 load through an offload connector is not checked, and holds its blocks outside
 the reserve until its load lands and it runs. D must have PP=1, DCP=1, PCP=1,
 SP=1 and a single paged KV pool. Metrics are listed under `atom:pd_admission_*`
@@ -292,24 +294,51 @@ V4-specific env vars:
 V4.1 hands each request's PAGE units (main KV + index planes) plus its whole
 STATE slot to the decode node: every layer's window ring (including the
 decoder's bounded-replay tail and the DSpark context layers), the compressor
-rings and the cursor, written straight into the consumer's slot. Only Mooncake
-is admitted (MoRI-IO is refused), and `kv_role` must be explicit on both sides.
-Prefill and decode must run the same model and spec config: a consumer
-refuses a producer whose slot size differs on first contact, before anything is
-written (DSpark widens the rings).
+rings and the cursor, written straight into the consumer's slot. Mooncake and
+standalone MoRIIO over the scale-up fabric (`"moriio_backend": "fabric"`, equal
+TP on prefill and decode, and `"moriio_mode": "write"` on the consumer; RDMA
+MoRIIO and `multi` with MoRIIO are refused) are admitted, and `kv_role` must be
+explicit on both sides. Prefill and decode must run the same model and spec
+config (DSpark widens the rings): on Mooncake, the consumer validates the
+peer's PAGE/SLOT layout on first contact; on MoRIIO fabric write mode, the
+producer (`MoRIIOFabricConnector._execute_handshake`) validates the peer's
+descriptor, vPOD, and PAGE/SLOT layout on first contact and caches an
+incompatible or RDMA peer for `ATOM_MORIIO_HANDSHAKE_TIMEOUT_S` (default 300 s)
+so consecutive requests refuse without re-handshaking before anything is
+written, while a peer restarted with a fixed config on the same host:port can
+recover once the window expires. An RDMA producer facing a fabric consumer
+still handshakes, fails the write with a `ValueError` on missing RDMA
+descriptors, forgets the peer, and retries on subsequent requests.
 
-A Mooncake consumer asks the producer to write only after its own device has
-finished everything already launched (all models): with deferred output the
-step after a request's last one is still running and writes the slot and
-blocks it just freed, and an RDMA into them is ordered against no stream.
-Measured on DeepSeek-V4-Flash 1P1D (gsm8k, each received slot compared with
-what the producer sent): 33 of 1231 transfers arrived partly overwritten
-without the wait, 0 of 1225 with it. The wait runs off the engine loop; one
-device synchronize covers every write request queued before it, so a burst of
-new requests adds about one decode step to TTFT.
+Both Mooncake and MoRIIO fabric consumers ask the producer to write only after
+their own device has finished everything already launched (all models): with
+deferred output the step after a request's last one is still running and writes
+the slot and blocks it just freed, and an RDMA or fabric copy into them is
+ordered against no stream. Measured on DeepSeek-V4-Flash 1P1D over Mooncake
+(gsm8k, each received slot compared with what the producer sent): 33 of 1231
+transfers arrived partly overwritten without the wait, 0 of 1225 with it.
+Mooncake polls per-request stream events off the engine loop
+(`_record_write_fence` / `_post_queued_write_requests`); MoRIIO fabric records
+one event per step on the runner's stream in `start_load_kv`
+(`record_stream_fence` / `MoRIIOFabricConnector._start_gated_recvs`, leaving
+RDMA MoRIIO consumers unchanged) and dispatches each queued batch of `WRITE_REQ`
+messages once it completes.
 
-Validated 1P1D: each side one TP2 instance on MI355X, DeepSeek-V4.1-Flash-1017,
-bf16 KV, fp4 index, decoder and encoder SWA bounded replay on, DSpark 5.
+Validated 1P1D setups:
+- **Mooncake (RDMA):** each side one TP2 instance on MI355X,
+  DeepSeek-V4.1-Flash-1017, bf16 KV, fp4 index, decoder and encoder SWA bounded
+  replay on, DSpark 5.
+- **MoRIIO fabric (UALoE):** two MI455X nodes, each side one DEP4 instance
+  (TP1 DP4 EP4, `-tp 4 --enable-dp-attention --enable-expert-parallel`),
+  DeepSeek-V4.1-Flash, fp4 KV, fp4 index, CUDA graphs (`--level 0` with
+  `--cudagraph-capture-sizes`), `ATOM_MORI_V2=1`, DSpark 5 (`--method dspark
+  --num-speculative-tokens 5`), `ATOM_ENGRAM_UVA=0` (uses host Engram gather to
+  skip memfd page-locking during accuracy validation; not required by MoRIIO
+  fabric), decoder and encoder SWA bounded replay on, GSM8K 3-shot 0.9227
+  strict / 0.9227 flexible (± 0.0074). Producer uses
+  `{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "handshake_port": 7301}`
+  and consumer uses
+  `{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "moriio_mode": "write", "handshake_port": 7301}`.
 
 ### Step 1: Start Producer (prefill node)
 

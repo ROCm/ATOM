@@ -2690,7 +2690,11 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         def supported(w1, w2):
             asked.extend([w1, w2])
 
-        monkeypatch.setattr(lossless, "sampled_weights_unsupported", supported)
+        monkeypatch.setattr(
+            load("atom.model_ops.spec_sampling.draft.dspark_markov_sample"),
+            "sampled_weights_unsupported",
+            supported,
+        )
         monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
         monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
         monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
@@ -2712,7 +2716,11 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
             draft_tokens_per_seq=5,
             mtp_k=5,
             device=torch.device("cpu"),
-            model=SimpleNamespace(markov_head=head),
+            model=SimpleNamespace(markov_head=head, draft_block_has_anchor=False),
+        )
+        base = load("atom.models.dspark_draft").DSparkDraftModel
+        drafter.model.lossless_draft_unsupported = types.MethodType(
+            base.lossless_draft_unsupported, drafter.model
         )
         assert lossless.lossless_unsupported_reason(drafter) is None
         # A server builds its drafter on meta and maps the weights onto its

@@ -326,6 +326,21 @@ fence and the prefix cache as they were when the sync began. Weights a sleep
 discards are not whole either: the engine stays fenced until a sync that
 rewrites every parameter.
 
+An IPC update sent with ``is_checkpoint_format=True`` carries the checkpoint's
+own tensors -- FP8 weights with their scales, under the checkpoint's names --
+and is written without requantizing (``atom.rollout.checkpoint_sync``). The
+runners report it as its own capability, ``checkpoint_format_weight_update``,
+which CoreManager and each engine check as they check a full-precision reload.
+A runner leaves the capability out of its report, and refuses such a sync
+before writing, under prefill context parallelism or pipeline parallelism, when
+a layer cannot restore its load-time layout after it, or when the checkpoint
+directory holds no safetensors. It also refuses one before writing when a
+checkpoint tensor routes to a parameter the model does not have, and an update
+in the other format than the sync it is writing, either way round. A
+checkpoint-format sync completes only once every checkpoint tensor the load
+read was resent; after a failed one, a new sync has to resend them all before
+the fence lifts.
+
 The runners also report which resources sleep can free. Before preemption,
 each engine rejects a release during a weight sync or one that would free KV
 storage held by a connector or a builder such as DeepSeek-V4.1. Level 2 checks

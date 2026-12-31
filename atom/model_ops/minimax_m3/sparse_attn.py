@@ -31,6 +31,7 @@ from atom.model_ops.minimax_m3.index_topk import (
     flydsl_ops,
 )
 from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_row_positions
+from atom.model_ops.minimax_m3.sparse_softmax import softmax_shift, sparse_softmax_step
 from atom.utils.forward_context import get_forward_context
 
 # Page-16 SHUFFLE layout for the AITER paged-attention path. The KV
@@ -533,10 +534,8 @@ def _gqa_sparse_fwd_kernel(
             qk = tl.reshape(qk, BLOCK_SIZE_QH, BLOCK_SIZE_K)
             qk += tl.dot(q, k) * sm_scale_log2e
             qk += tl.where(pos_mask[None, :], 0, float("-inf"))
-            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-            p = tl.exp2(qk - m_ij[:, None])
-            l_ij = tl.sum(p, axis=1)
-            acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
+            p, alpha, m_i, lse_i = sparse_softmax_step(qk, m_i, lse_i)
+            acc_o = acc_o * alpha[:, None]
             v = tl.load(
                 kv_cache_ptr
                 + page * stride_kv_blk
@@ -550,9 +549,7 @@ def _gqa_sparse_fwd_kernel(
             if FP8_KV_CACHE:
                 v = v.to(q.dtype)
             acc_o += tl.dot(p.to(v.dtype), v)
-            m_i = m_ij
-            lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
-        acc_o = acc_o * tl.exp2(m_i - lse_i)[:, None]
+        acc_o = acc_o * tl.exp2(m_i - softmax_shift(lse_i))[:, None]
         acc_o = tl.reshape(acc_o, BLOCK_SIZE_Q, BLOCK_SIZE_H, BLOCK_SIZE_D)
         _o_ptrs_0 = (pid_q_j * BLOCK_SIZE_Q) + tl.arange(0, BLOCK_SIZE_Q)
         _o_ptrs_1 = (0) + tl.arange(0, BLOCK_SIZE_H)
@@ -690,10 +687,8 @@ def _gqa_sparse_decode_kernel(
         qk = tl.zeros((BLOCK_SIZE_H, BLOCK_SIZE_K), dtype=tl.float32)
         qk += tl.where(pos_mask[None, :], 0, float("-inf"))
         qk += tl.dot(q, k) * sm_scale_log2e
-        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
-        p = tl.exp2(qk - m_ij[:, None])
-        l_ij = tl.sum(p, axis=1)
-        acc_o = acc_o * tl.exp2(m_i - m_ij)[:, None]
+        p, alpha, m_i, lse_i = sparse_softmax_step(qk, m_i, lse_i)
+        acc_o = acc_o * alpha[:, None]
         v = tl.load(
             kv_cache_ptr
             + page * stride_kv_blk
@@ -707,11 +702,8 @@ def _gqa_sparse_decode_kernel(
         if FP8_KV_CACHE:
             v = v.to(q.dtype)
         acc_o += tl.dot(p.to(v.dtype), v)
-        m_i = m_ij
-        lse_i = m_ij + tl.log2(tl.exp2(lse_i - m_ij) + l_ij)
-    # empty chunks (chunk_start >= real_topk) keep lse_i = -inf -> weight 0 in merge
-    scale = tl.where(lse_i > float("-inf"), tl.exp2(m_i - lse_i), tl.zeros_like(lse_i))
-    acc_o = acc_o * scale[:, None]
+    # Empty chunks keep lse_i = -inf and contribute zero in the merge.
+    acc_o = acc_o * tl.exp2(m_i - softmax_shift(lse_i))[:, None]
     _o_ptrs_0 = (0) + tl.arange(0, BLOCK_SIZE_H)
     _o_ptrs_1 = (0) + tl.arange(0, BLOCK_SIZE_D)
     tl.store(
@@ -777,8 +769,9 @@ def _merge_topk_attn_out_kernel(
     )
     lse = tl.load(lse_ptrs)  # empty chunks contribute -inf -> weight 0
     lse_max = tl.max(lse, axis=0)
-    weights = tl.exp2(lse - lse_max)
-    weights = weights / tl.sum(weights, axis=0)
+    weights = tl.exp2(lse - softmax_shift(lse_max))
+    # Only an all-empty row has no unit weight. Leave its weights at zero.
+    weights = weights / tl.maximum(tl.sum(weights, axis=0), 1.0)
     o_merged = tl.sum(o * weights[:, None], axis=0)
     out_ptrs = (
         out_ptr + pid_b * stride_out_n + pid_h * stride_out_h + off_d * stride_out_d

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 import ast
 import importlib.util
@@ -29,7 +31,9 @@ class _GfxProbe:
         return self.gfx
 
 
-def _install_chip_info_stub(monkeypatch, get_gfx) -> None:
+def _install_chip_info_stub(monkeypatch, get_gfx_runtime) -> None:
+    """``get_gfx_runtime`` answers the live GPU; the build target (`get_gfx`)
+    is not there to be asked (`test_runtime_arch_rule`)."""
     aiter = ModuleType("aiter")
     aiter.__path__ = []
     jit = ModuleType("aiter.jit")
@@ -37,8 +41,7 @@ def _install_chip_info_stub(monkeypatch, get_gfx) -> None:
     utils = ModuleType("aiter.jit.utils")
     utils.__path__ = []
     chip_info = ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = get_gfx
-    chip_info.get_gfx_runtime = get_gfx
+    chip_info.get_gfx_runtime = get_gfx_runtime
 
     aiter.jit = jit
     jit.utils = utils
@@ -175,8 +178,9 @@ def test_native_v4_defaults_indexer_to_fp4(monkeypatch, gfx):
     assert probe.calls == 2
 
 
-def test_native_v4_defaults_indexer_to_fp8_on_gfx942(monkeypatch):
-    config, probe = _make_config(monkeypatch, gfx="gfx942")
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx1250-strict"])
+def test_native_v4_defaults_indexer_to_fp8_without_an_fp4_index_path(monkeypatch, gfx):
+    config, probe = _make_config(monkeypatch, gfx=gfx)
 
     assert config.index_cache_dtype == "fp8"
     assert probe.calls == 1
@@ -264,7 +268,12 @@ def test_v4_layout_snapshot_keys_page_and_compile_caches(
 
 @pytest.mark.parametrize(
     ("gfx", "expected"),
-    [("gfx942", False), ("gfx950", True), ("gfx1250", True)],
+    [
+        ("gfx942", False),
+        ("gfx1250-strict", False),
+        ("gfx950", True),
+        ("gfx1250", True),
+    ],
 )
 def test_fp4_indexer_runtime_predicate(monkeypatch, caplog, gfx, expected):
     v4_kernels, probe = _load_v4_kernels(monkeypatch, gfx)

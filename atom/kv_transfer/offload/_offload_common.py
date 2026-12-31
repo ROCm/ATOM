@@ -20,7 +20,7 @@ import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -129,13 +129,12 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 # (`StateOffloadTier`) both copy device memory a forward wrote, from a thread of
 # their own. Both follow one contract:
 #
-# * Fence. The dispatching thread records one event per step on the current
-#   stream, after the writes the step's saves read are enqueued
-#   (`record_save_fence`), and hands that event to every save of the step. The
-#   save thread host-waits on it (`wait_save_fence`) before it reads the source;
-#   the KV save also passes it to LMCache's `store()`, whose pack stream waits on
-#   it. A fence that cannot be recorded fails the step's saves before anything
-#   reads; one that raises while waited on fails that save.
+# * Fence. Every save of a step is handed the step's one event (`ProducerFence`),
+#   behind the writes the step's saves read. The save thread host-waits on it
+#   (`wait_producer_fence`) before it reads the source; the KV save also passes it
+#   to LMCache's `store()`, whose pack stream waits on it. A fence that cannot be
+#   recorded fails the step's saves before anything reads; one that raises while
+#   waited on fails that save.
 # * Lifecycle. "Source safe to release" (the device has stopped reading the
 #   source) and "store succeeded" (the CPU tier holds the bytes) are separate
 #   facts. Each save releases its source at most once and reports exactly one
@@ -146,22 +145,73 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 #   without it (Kimi-K3) the terminal releases the source.
 
 
-def record_save_fence() -> torch.cuda.Event:
-    """Record a save fence on the current stream, behind the step's writes."""
-    event = torch.cuda.Event()
-    event.record(torch.cuda.current_stream())
-    return event
+# -- producer fence -----------------------------------------------------------
+#
+# A load off the forward's stream needs the same event: it writes KV blocks or a
+# state slot whose previous owner may still have a forward running that writes
+# them. With deferred output a request that ended on EOS is freed while one more
+# forward of it runs. Parking the new owner does not cover that one.
+#
+# Wait on the host wherever a forward kernel may need every CU co-resident: a
+# `wait_event` pending on a side stream can deadlock with it. The in-process
+# LMCache paths cannot rule such a kernel out, so they always wait on the host.
 
 
-def wait_save_fence(event) -> None:
-    """Block the save thread until the writes behind `event` have run.
+class ProducerFence:
+    """One connector step's event, behind every forward enqueued before it.
 
-    Fails closed on ``None``: a save without its fence must fail rather than read
-    a source nothing ordered.
+    `start_load_kv` resets it, and the step's first leg that needs it records it.
+    Every leg that needs it, loads and saves of KV and of state, is handed that
+    one event: no forward is enqueued between them.
     """
-    if event is None:
-        raise ValueError("a save was handed no producer fence")
-    event.synchronize()
+
+    __slots__ = ("_event", "_failure_logged", "_recorded")
+
+    def __init__(self) -> None:
+        self._recorded = False
+        self._event: torch.cuda.Event | None = None
+        # A sticky HIP error fails every step: logged once until a step records.
+        self._failure_logged = False
+
+    def reset(self) -> None:
+        """Start a step."""
+        self._recorded = False
+
+    def record(self) -> torch.cuda.Event | None:
+        """The step's event, recorded on the current stream by its first call.
+
+        None, for the whole step, on a HIP error: the saves that need it are
+        rejected and the loads that wait on it fail, so each reports a terminal.
+        """
+        if self._recorded:
+            return self._event
+        self._recorded = True
+        self._event = None
+        try:
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream())
+        except Exception:
+            if not self._failure_logged:
+                self._failure_logged = True
+                logger.exception(
+                    "offload: producer fence creation failed; the step's loads "
+                    "and saves that wait on it fail"
+                )
+            return None
+        self._failure_logged = False
+        self._event = event
+        return event
+
+
+def wait_producer_fence(producer_event, transfer: str) -> None:
+    """Block the thread of a `transfer` until the forwards ahead of its event ran.
+
+    Fails closed on ``None``: without its fence a save would read a source nothing
+    ordered, and a load write memory a forward may still write.
+    """
+    if producer_event is None:
+        raise ValueError(f"a {transfer} was handed no producer fence")
+    producer_event.synchronize()
 
 
 class SaveLifecycle:
@@ -249,10 +299,47 @@ def build_offload_engine(
     return engine, cfg, meta
 
 
-class LoadExecutor(ThreadPoolExecutor):
+class OffloadExecutor(ThreadPoolExecutor):
+    """An offload pool: a job whose `submit` raises never runs later.
+
+    `ThreadPoolExecutor.submit` queues the job before it starts a thread for it,
+    which the OS may refuse. The queued job would then still run on a later
+    thread, after it was reported failed and its memory went to another request.
+    So a refusal cancels the job's own future, the one `submit` returns. That
+    fails once a thread has taken the job: no raise then, the job reports for
+    itself. `shutdown(cancel_futures=True)` or a failing initializer would leave
+    that future pending.
+    """
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        job: Future = Future()
+
+        def run() -> None:
+            if not job.set_running_or_notify_cancel():
+                return
+            try:
+                job.set_result(fn(*args, **kwargs))
+            except BaseException as exc:
+                job.set_exception(exc)
+                # Into the pool's inner future, which nobody reads: ruff's BLE001
+                # fails a blind except that does not re-raise.
+                raise
+
+        try:
+            super().submit(run)
+        except Exception:
+            if job.cancel():
+                raise
+            logger.warning(
+                "KV offload: submit raised for a job that runs", exc_info=True
+            )
+        return job
+
+
+class LoadExecutor(OffloadExecutor):
     """The load pool: every job rings the KV progress doorbell when it ends
-    (where the worker's engine serves one, `progress_doorbell.connect`; a plain
-    pool otherwise).
+    (where the worker's engine serves one, `progress_doorbell.connect`; an
+    `OffloadExecutor` otherwise).
 
     A load job records its terminal result (`_done_load` / `_failed_load`)
     before it returns, so the ring follows the record; `get_finished` rearms
@@ -327,7 +414,7 @@ class OffloadWorkerMixin:
         # workers busy-wait in every rank at once: a token-keyed save then
         # stalls the decode steps beside it, and under GNU libgomp a tier load
         # whose team is the process's only one takes twice as long.
-        self._save_executor = ThreadPoolExecutor(
+        self._save_executor = OffloadExecutor(
             max_workers=n_save,
             thread_name_prefix=f"{thread_name_prefix}-save",
             initializer=one_omp_thread,
@@ -337,12 +424,13 @@ class OffloadWorkerMixin:
         if progress_doorbell.connect(config.kv_progress_doorbell_addr):
             load_pool = LoadExecutor
         else:
-            load_pool = ThreadPoolExecutor
+            load_pool = OffloadExecutor
         self._load_executor = load_pool(
             max_workers=n_load,
             thread_name_prefix=f"{thread_name_prefix}-load",
             initializer=one_omp_thread,
         )
+        self.producer_fence = ProducerFence()
         self._lock = threading.Lock()
         self._done_save: set[SaveCompletionId] = set()
         self._done_load: set[LoadCompletionId] = set()
