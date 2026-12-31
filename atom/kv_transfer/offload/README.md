@@ -588,8 +588,9 @@ reverse).
   prompt: the chunks closest to eviction are pinned, stored by an ordinary save
   of the workers, and given back where they were. HBM evicts a prompt tail first,
   so a hit is the run of chunks the Store holds from where HBM's ends. A failed
-  save pauses them all for 1 s, doubling to 30 s. `[OFFLOAD-LAZY]` counts these
-  saves (`in_flight`), the `save_inflight` of `[KV-OCC]` does not. An engine that
+  save pauses them all for 1 s, doubling to 30 s. Such a save holds its blocks and
+  is reclaimed as any other, and counts in the `save_pinned` and `save_inflight` of
+  `[KV-OCC]`; `[OFFLOAD-LAZY]` says what became of the chunks. An engine that
   stops, pauses, sleeps or changes its KV starts none: the rest of HBM is not
   stored. More may start while `POST /recapture` drains; it writes to KV blocks only
   once they have ended. Refused with pipeline parallelism; the other limits and
@@ -784,7 +785,6 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
-| `mooncake_store.lease_ttl_s` | 10 | The master's read lease (its `--default_kv_lease_ttl`), in seconds. Only `ATOM_STORE_LAZY_SAVE` reads it: a waiting request's lookup answer older than this is asked for again. |
 | `mooncake_store.worker_metrics_port_base` | unset | Every worker serves its Mooncake client's own metrics over HTTP (`/metrics`), on port `base + dp_rank * W + rank`, where `W` is the workers of one DP replica (pipeline stages × TP) and `rank` the worker's place among them. Servers that share a host need ranges that do not overlap: Mooncake goes on without the endpoint when its port is taken, and says so only in its own log. The lookup clients serve none. The endpoint has no authentication, and Mooncake has to be new enough to offer it (v0.3.14 is). Refused with prefill context parallelism, whose workers share a Store rank. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way; six in all with `ATOM_STORE_LAZY_SAVE`). |
 
