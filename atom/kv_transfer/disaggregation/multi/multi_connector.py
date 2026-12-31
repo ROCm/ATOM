@@ -964,13 +964,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             for c in self._connectors
         )
 
-    def deferring_legs(self, seq: Any) -> tuple[str, ...]:
-        """Every sub's legs still holding `seq`'s blocks."""
-        return tuple(
-            leg
-            for connector in self._connectors
-            for leg in connector.deferring_legs(seq)
-        )
+    def only_send_holds(self, seq: Any) -> bool:
+        """True only when the one sub still holding `seq` says its send alone does."""
+        holders = [c for c in self._connectors if c.should_defer_free(seq)]
+        return len(holders) == 1 and holders[0].only_send_holds(seq)
 
     def protected_block_ids(self, seq: Any):
         """Union exact protections only when every deferring sub can narrow."""

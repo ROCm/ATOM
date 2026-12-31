@@ -997,6 +997,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
 
+    def only_send_holds(self, seq: Sequence) -> bool:
+        return self.should_defer_free(seq)
+
     def send_finished(self, req_id) -> None:
         self._awaiting_send.discard(str(req_id))
         self._unpin(req_id)

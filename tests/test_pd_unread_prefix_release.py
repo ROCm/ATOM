@@ -24,6 +24,9 @@ from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 
 with stubbed_aiter():
+    from atom.kv_transfer.disaggregation.mooncake.mooncake_connector import (
+        MooncakeConnectorScheduler,
+    )
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 BLOCK = 4
@@ -64,9 +67,8 @@ class _Producer(KVConnectorSchedulerBase):
     def should_defer_free(self, seq):
         return str(seq.id) in self.sending | self.saving
 
-    def deferring_legs(self, seq):
-        held = (("send", self.sending), ("save", self.saving))
-        return tuple(leg for leg, ids in held if str(seq.id) in ids)
+    def only_send_holds(self, seq):
+        return str(seq.id) in self.sending - self.saving
 
 
 def _scheduler(**overrides):
@@ -249,7 +251,7 @@ def test_an_aborted_request_whose_load_is_in_flight_frees_nothing(
     from test_scheduler_early_load import _make
 
     sched, _, (seq,) = _make(monkeypatch, seq_factory)
-    sched.kv_connector.deferring_legs = lambda seq: ("send",)
+    sched.kv_connector.only_send_holds = lambda seq: True
     sched.schedule()
     assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert sched.abort_request(seq.id)
@@ -289,20 +291,18 @@ def test_an_aborted_source_whose_chunk_is_in_flight_keeps_its_table():
     assert list(other.block_table[:2]) == table[:2]
 
 
-def test_a_second_report_frees_nothing_more():
+@pytest.mark.parametrize("extra", [0, 5])
+def test_a_report_not_below_the_table_length_frees_nothing(extra):
+    """The send ships the whole table when the offset reaches its end."""
     sched = _scheduler()
     pool = sched.block_manager.kv
-    start = pool.num_free
     seq = _finished(sched)
     table = list(seq.block_table)
-    _report(sched, unread_prefix={seq.id: 2})
     free = pool.num_free
 
-    _report(sched, unread_prefix={seq.id: 3})
+    _report(sched, unread_prefix={seq.id: len(table) + extra})
 
-    assert pool.num_free == free and list(seq.block_table) == table[2:]
-    _report(sched, finished_sending={seq.id})
-    assert pool.num_free == start and pool.num_used == 0
+    assert pool.num_free == free and list(seq.block_table) == table
 
 
 def test_the_deferred_free_metric_counts_only_the_blocks_still_held():
@@ -351,34 +351,27 @@ def test_the_tp_aggregator_reports_the_fewest_once_every_worker_did():
     assert not agg._unread_prefix
 
 
-def _sent_by_both(req_id):
-    return [KVConnectorOutput(finished_sending={req_id})] * 2
-
-
-def _source_safe_on_both(req_id):
-    done = ConnectorCompletion("pd_source_safe", req_id, True)
-    return [KVConnectorOutput(connector_completions={done})] * 2
-
-
-@pytest.mark.parametrize("retire", [_sent_by_both, _source_safe_on_both])
-def test_a_retired_send_drops_a_report_only_some_workers_made(retire):
+def test_a_retired_send_drops_a_report_only_some_workers_made():
     agg = KVOutputAggregator(world_size=2)
     agg.aggregate([KVConnectorOutput(unread_prefix={7: 4}), KVConnectorOutput()])
 
-    agg.aggregate(retire(7))
+    out = agg.aggregate([KVConnectorOutput(finished_sending={7})] * 2)
 
-    assert not agg._unread_prefix
-    late = agg.aggregate([KVConnectorOutput(), KVConnectorOutput(unread_prefix={7: 2})])
-    assert late.unread_prefix == {}
-    assert not agg._unread_prefix
+    assert out.unread_prefix == {} and not agg._unread_prefix
 
 
-def test_the_retired_send_record_is_bounded():
-    agg = KVOutputAggregator(world_size=1, terminal_tombstone_limit=2)
-    for req_id in (1, 2, 3):
-        agg.aggregate([KVConnectorOutput(finished_sending={req_id})])
+def test_outputs_without_a_report_leave_no_unread_prefix_state():
+    """A send completion with no report costs nothing: no record is kept."""
+    agg = KVOutputAggregator(world_size=1)
+    before = {k: repr(v) for k, v in vars(agg).items()}
+    safe = ConnectorCompletion("pd_source_safe", 2, False)
+    for out in (
+        KVConnectorOutput(finished_sending={1}),
+        KVConnectorOutput(connector_completions={safe}),
+    ):
+        agg.aggregate([out])
 
-    assert list(agg._retired_sends) == [2, 3]
+    assert {k: repr(v) for k, v in vars(agg).items()} == before
 
 
 def test_a_last_report_with_the_send_completion_is_still_emitted():
@@ -405,21 +398,15 @@ def test_a_multi_connector_carries_its_producers_unread_prefix():
     assert multi.get_finished().unread_prefix == {7: 3}
 
 
-@pytest.mark.parametrize(
-    ("is_offload", "is_producer", "defers", "legs"),
-    [
-        (False, True, True, ("send",)),
-        (True, False, True, ("save",)),
-        (False, False, True, ()),
-        (False, True, False, ()),
-    ],
-)
-def test_a_connector_names_the_leg_that_holds_a_source(
-    is_offload, is_producer, defers, legs
-):
-    connector = SimpleNamespace(
-        is_offload=is_offload,
-        is_producer=is_producer,
-        should_defer_free=lambda seq: defers,
+def test_a_connector_without_a_send_claim_never_says_only_its_send_holds():
+    assert KVConnectorSchedulerBase.only_send_holds(object(), None) is False
+
+
+@pytest.mark.parametrize("claimed", [True, False])
+def test_a_mooncake_scheduler_answers_from_its_send_claim(claimed):
+    connector = SimpleNamespace(_awaiting_send={"7"} if claimed else set())
+    connector.should_defer_free = (
+        lambda seq: MooncakeConnectorScheduler.should_defer_free(connector, seq)
     )
-    assert KVConnectorSchedulerBase.deferring_legs(connector, None) == legs
+    seq = SimpleNamespace(id=7)
+    assert MooncakeConnectorScheduler.only_send_holds(connector, seq) is claimed

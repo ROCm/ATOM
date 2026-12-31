@@ -578,7 +578,10 @@ class KVConnectorOutput:
     # aggregator validates agreement and discards it on any worker failure.
     received_handoffs: dict[ReqId, PrefillHandoff] = field(default_factory=dict)
     # P/D producer: per sending request, how many leading source blocks no
-    # decode rank reads.
+    # decode rank reads, fewer than its table holds. A worker reports a request
+    # at most once, only for a send `finished_sending` retires, and never after
+    # its own `finished_sending` of it. The scheduler applies the TP minimum
+    # only to a finished source its send alone holds; any other report is dropped.
     unread_prefix: dict[ReqId, int] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
