@@ -179,8 +179,8 @@ class Attention(BaseAttention):
         positions: torch.Tensor = None,
         qkv: torch.Tensor = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """o_proj's MXFP8 input from an impl that writes it (the gfx1250 NVFP4
-        sparse attention, ``ATOM_MINIMAX_M3_PA_MXFP8_OUT``): OCP-FP8 rows and
+        """o_proj's MXFP8 input from an impl that writes it (MiniMax-M3's sparse
+        attention over its NVFP4 K/V pool): OCP-FP8 rows and
         E8M0 scales ``[tokens, heads * head_dim // 32]`` (one per 32 consecutive
         values, row-major: a native MXFP8 GEMM's activation). An E8M0
         ``output_scale`` is what selects the MXFP8 output in the impl."""

@@ -13,7 +13,7 @@ unfused one:
   indexer-CP merge) against the torch one here;
 - o_proj's FP8 input: the paged decode writes it (``quantized_output``) instead of
   the BF16 output plus a per-token quant;
-- o_proj's MXFP8 input (``ATOM_MINIMAX_M3_PA_MXFP8_OUT``): likewise, instead of
+- o_proj's MXFP8 input: likewise, instead of
   the BF16 output plus o_proj's own ``quantize_fp8``.
 
 The table tests are plain Triton: without a GPU they run on the CPU under
@@ -370,8 +370,7 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
 def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     phase, rows, pad, hkv, monkeypatch
 ):
-    """o_proj's MXFP8 input from the attention (ATOM_MINIMAX_M3_PA_MXFP8_OUT)
-    equals the split path it replaces bit for bit: the BF16-only attention, then
+    """o_proj's MXFP8 input from the attention equals the split path it replaces bit for bit: the BF16-only attention, then
     o_proj's own ``quantize_fp8``. The MXFP8 output keeps the BF16 call's split
     (aiter writes it in every output mode), so the oracle is the BF16-only call
     itself, not a re-split one. A padded bucket's extra rows are FP8 zeros with

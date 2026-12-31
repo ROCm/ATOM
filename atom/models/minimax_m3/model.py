@@ -725,25 +725,23 @@ def _enable_tbo() -> bool:
     return bool(getattr(get_current_atom_config(), "enable_tbo", False))
 
 
-def _sparse_pa_mxfp8_conditions(attn: nn.Module, o_proj: nn.Module) -> dict:
-    """What the sparse attention needs to write o_proj's MXFP8 input
-    (ATOM_MINIMAX_M3_PA_MXFP8_OUT): the NVFP4 K/V pool, which is attended through
-    aiter's paged decode, an o_proj that is a native group-32 A8 GEMM, whose
-    own input quant (``quantize_fp8``) the attention's epilogue replaces bit for
-    bit, and no Ulysses SP (its head gather takes the BF16 output).
+def _sparse_attention_writes_mxfp8(attn: nn.Module, o_proj: nn.Module) -> bool:
+    """Whether the sparse attention writes o_proj's MXFP8 input itself
+    (`Attention.forward_mxfp8`): over the NVFP4 K/V pool, for an o_proj that is a
+    native group-32 A8 GEMM, whose own input quant (``quantize_fp8``) that output
+    equals bit for bit. A BF16-fallback o_proj takes no quantized input, and Ulysses
+    SP's head gather takes the BF16 output.
 
-    All of it is known at construction, and has to be: torch.compile traces the
-    forward once, in the warmup run, before the KV cache is bound, and the
-    compiled graph keeps the branch it saw. The K/V format is the one the layer
-    declares (``SparseMHAPagedAttentionImpl.kv_format``, which sizes and binds
-    its pool), not ``impl.kv_nvfp4``, which is set only when the cache is bound."""
-    return {
-        "ATOM_MINIMAX_M3_PA_MXFP8_OUT": bool(envs.ATOM_MINIMAX_M3_PA_MXFP8_OUT),
-        "NVFP4 K/V (declared)": getattr(attn.impl, "kv_format", "") == "nvfp4",
-        "native group-32 o_proj": getattr(o_proj, "native_a8_group_rows", None)
-        is not None,
-        "no Ulysses SP": getattr(attn, "sp_columns", None) is None,
-    }
+    Decided at construction: torch.compile traces the forward once, in the warmup
+    run, before the KV cache is bound, and keeps the branch it saw. So the pool is
+    the one the layer declares (``kv_format``), not ``impl.kv_nvfp4``, which is set
+    when the cache is bound."""
+    return (
+        getattr(attn.impl, "kv_format", "") == "nvfp4"
+        and getattr(o_proj, "native_a8_group_rows", None) is not None
+        and not getattr(o_proj, "runs_bf16", False)
+        and getattr(attn, "sp_columns", None) is None
+    )
 
 
 def _attn_qout_kernel_served() -> bool:
@@ -850,9 +848,9 @@ class MiniMaxM3Attention(nn.Module):
 class MiniMaxM3SparseAttention(nn.Module):
     """Native ATOM MiniMax-M3 lightning-indexer sparse attention."""
 
-    # Set at construction (`_sparse_pa_mxfp8_conditions`); off for a layer built
+    # Set at construction (`_sparse_attention_writes_mxfp8`); off for a layer built
     # without __init__.
-    sparse_pa_mxfp8_out = False
+    writes_mxfp8 = False
 
     def __init__(
         self,
@@ -1006,17 +1004,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
         )
         self.qkv_front_name = prefix
-        # Opt-in: the NVFP4 sparse attention writes o_proj's MXFP8 input. Only
-        # gfx1250's NVFP4 attention (aiter's paged decode) has that output.
-        # Decided here, never in forward (see _sparse_pa_mxfp8_conditions).
-        mxfp8_conditions = _sparse_pa_mxfp8_conditions(self.attn, self.o_proj)
-        self.sparse_pa_mxfp8_out = all(mxfp8_conditions.values())
-        if envs.ATOM_MINIMAX_M3_PA_MXFP8_OUT and not self.sparse_pa_mxfp8_out:
-            logger.info(
-                "%s: ATOM_MINIMAX_M3_PA_MXFP8_OUT not taken (%s)",
-                prefix,
-                ", ".join(f"{k}={v}" for k, v in mxfp8_conditions.items()),
-            )
+        self.writes_mxfp8 = _sparse_attention_writes_mxfp8(self.attn, self.o_proj)
         # NVFP4 caches exist on gfx950 only (`config.py`), the arch the chain serves.
         self.qkv_chain_eligible = False
         if cache_config == "nvfp4":
@@ -1121,6 +1109,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
         # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load).
         qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
+        if self.writes_mxfp8:
+            q, k, v = self._split_qkv(qkv)
+            codes, scales = self.attn.forward_mxfp8(q, k, v, positions, qkv=qkv)
+            return self.o_proj(codes, x_scale=scales)
         attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
@@ -1131,10 +1123,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             return self.o_proj(x, x_scale=x_scale)
         return self.o_proj(attn_output)
 
-    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
-        """The attention on the packed qkv projection, before o_proj: o_proj's
-        MXFP8 input as ``(codes, scales)`` where the gfx1250 NVFP4 attention
-        writes it (ATOM_MINIMAX_M3_PA_MXFP8_OUT), else the attention's output."""
+    def _split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """(q, k, v) of the packed qkv projection."""
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -1145,8 +1135,13 @@ class MiniMaxM3SparseAttention(nn.Module):
             ],
             dim=-1,
         )
-        if self.sparse_pa_mxfp8_out:
-            return self.attn.forward_mxfp8(q, k, v, positions, qkv=qkv)
+        return q, k, v
+
+    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
+        """The attention on the packed qkv projection, before o_proj. Never o_proj's
+        MXFP8 input (``writes_mxfp8``): sequence-parallel prefill and the TP1 prefill
+        layers, which call this, run o_proj's quant or BF16 GEMM themselves."""
+        q, k, v = self._split_qkv(qkv)
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:

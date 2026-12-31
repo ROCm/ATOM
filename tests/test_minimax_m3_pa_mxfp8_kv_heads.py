@@ -2,9 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The NVFP4 sparse PA -> o_proj MXFP8 input (ATOM_MINIMAX_M3_PA_MXFP8_OUT), with
-one and with several local KV heads (DP x TP1: 4 KV heads, 64 query heads a
-GPU). Runs on a CPU runner: aiter, Triton and FlyDSL are stand-ins."""
+"""The NVFP4 sparse attention writes o_proj's MXFP8 input: which layers do, what
+o_proj and ``attend``'s callers get, and the bytes with one and with several local KV
+heads (DP x TP1: 4 KV heads, 64 query heads a GPU). Runs on a CPU runner: aiter,
+Triton and FlyDSL are stand-ins."""
 
 import importlib
 import importlib.abc
@@ -51,25 +52,66 @@ def mods():
         sys.modules.update(saved)
 
 
-def _conditions(mods, monkeypatch, kv_heads, **attn_fields):
-    monkeypatch.setattr(mods.model.envs, "ATOM_MINIMAX_M3_PA_MXFP8_OUT", True)
-    attn = SimpleNamespace(
-        num_kv_heads=kv_heads, impl=SimpleNamespace(kv_format="nvfp4"), **attn_fields
+def _writes_mxfp8(mods, *, kv_format="nvfp4", o_proj=None, **attn_fields):
+    attn = SimpleNamespace(impl=SimpleNamespace(kv_format=kv_format), **attn_fields)
+    o_proj = SimpleNamespace(**{"native_a8_group_rows": 1, **(o_proj or {})})
+    return mods.model._sparse_attention_writes_mxfp8(attn, o_proj)
+
+
+def test_the_pool_writes_a_native_o_projs_input(mods):
+    assert _writes_mxfp8(mods)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"kv_format": ""},  # the fp8 KV
+        {"o_proj": {"native_a8_group_rows": None}},
+        {"o_proj": {"runs_bf16": True}},  # refuses a quantized input
+        {"sp_columns": (0, 1)},  # Ulysses SP gathers BF16 heads
+    ],
+    ids=["fp8-kv", "o_proj-not-native", "o_proj-runs-bf16", "ulysses-sp"],
+)
+def test_every_other_layer_keeps_the_bf16_output(mods, case):
+    assert not _writes_mxfp8(mods, **case)
+
+
+@pytest.fixture
+def layer(mods):
+    """A sparse attention layer whose attention names the output it was asked for."""
+    layer = mods.model.MiniMaxM3SparseAttention.__new__(
+        mods.model.MiniMaxM3SparseAttention
     )
-    o_proj = SimpleNamespace(native_a8_group_rows=1)
-    return mods.model._sparse_pa_mxfp8_conditions(attn, o_proj)
+    torch.nn.Module.__init__(layer)
+
+    class Attention:
+        layer_name = "layer"
+
+        def __call__(self, *_args, **_kw):
+            return "bf16"
+
+        def forward_mxfp8(self, *_args, **_kw):
+            return "codes", "scales"
+
+    layer.__dict__.update(
+        q_size=4, kv_size=2, index_q_size=1, idx_head_dim=1, attn_qout=False,
+        project_qkv=lambda x, x_scale=None: x, attn=Attention(),
+        o_proj=lambda x, x_scale=None: (x, x_scale),
+    )  # fmt: skip
+    return layer
 
 
-@pytest.mark.parametrize("kv_heads", [1, 4])
-def test_mxfp8_out_conditions_take_any_local_kv_heads(mods, monkeypatch, kv_heads):
-    """Decided at construction; the attention splits the output by kv head."""
-    assert all(_conditions(mods, monkeypatch, kv_heads).values())
+def test_o_proj_takes_the_codes_the_attention_wrote(layer):
+    layer.writes_mxfp8 = True
+    assert layer(None, torch.zeros(3, 10)) == ("codes", "scales")
+    layer.writes_mxfp8 = False
+    assert layer(None, torch.zeros(3, 10)) == ("bf16", None)
 
 
-def test_mxfp8_out_conditions_refuse_ulysses_sp(mods, monkeypatch):
-    """Ulysses SP's head gather takes the BF16 output: no MXFP8 hand-off."""
-    conditions = _conditions(mods, monkeypatch, 1, sp_columns=(0, 1))
-    assert not conditions["no Ulysses SP"]
+def test_attend_gives_a_caller_of_its_own_the_bf16_output(layer):
+    """Sequence-parallel prefill runs o_proj itself, on ``attend``'s output."""
+    layer.writes_mxfp8 = True
+    assert layer.attend(None, torch.zeros(3, 10)) == "bf16"
 
 
 def _mxfp8(x):
