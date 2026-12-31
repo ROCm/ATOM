@@ -4,6 +4,7 @@
 
 """atom.utils.aiter_jit_check on temporary git checkouts and a stand-in AITER."""
 
+import json
 import logging
 import os
 import subprocess
@@ -58,8 +59,10 @@ def test_stale_modules(tmp_path, caplog):
     outside.write_text("x")  # a source outside the checkout is not dated
     for n, t in (("module_old", T - 1000), ("module_new", T + 1000), ("module_u", 1)):
         _built(jit, n, t)
-    srcs = {"module_old": [str(src), str(outside)], "module_new": [str(src)]}
+    srcs = {"module_old": [str(src)], "module_new": [str(src)]}
     assert _stale(jit, root, srcs) == ([("module_old", T)], 2, 3)
+    # a generator's module: checked only where a dated source shows it stale
+    assert _stale(jit, root, srcs, generated=set(srcs)) == ([("module_old", T)], 1, 3)
     # a new header beside the source that it does not include does not count
     (root / "op" / "other.cuh").write_text("x")
     _commit(root, when=T + 1500)
@@ -77,8 +80,9 @@ def test_stale_modules(tmp_path, caplog):
     assert _stale(jit, root, srcs)[0] == [(n, T + 3000) for n, _ in both]
     os.utime(src, (T + 2400,) * 2)
     assert _stale(jit, root, srcs) == ([], 2, 3)
-    # a module whose only source is outside the checkout is not checked
-    assert _stale(jit, root, srcs | {"module_u": [str(outside)]}) == ([], 2, 3)
+    # a module with a source outside the checkout is not checked
+    out = srcs | {"module_u": [str(src), str(outside)]}
+    assert _stale(jit, root, out) == ([], 2, 3)
     assert _stale(jit, root, {"module_old": [str(outside)]}) == ([], 0, 3)
     # no budget: no module's sources asked for, nothing compared
     asked = []
@@ -131,6 +135,13 @@ def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
     src.write_text("b")
     _commit(root, when=T + 3000)
     assert _stale(jit, root, {"module_op": [str(src)]})[0] == [("module_op", T + 3000)]
+    # two edits, built, then only one committed: dated by the file's mtime alone
+    src.write_text("bc")
+    _commit(root, when=T + 5000)
+    src.write_text("bcd")
+    os.utime(src, (T + 3500,) * 2)
+    _built(jit, "module_op", T + 4000)
+    assert _stale(jit, root, {"module_op": [str(src)]}) == ([], 1, 1)
 
 
 def test_a_module_with_a_source_git_cannot_date_is_not_checked(tmp_path):
@@ -155,11 +166,12 @@ def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
     _built(jit, "module_op", T - 1000)
     srcs = {"module_op": [str(root / "op.cu")]}
     assert _stale(jit, root, srcs) == ([("module_op", T)], 1, 1)
-    # `git log` fails after `git rev-parse` worked
+    # `git log` or `git status` fails after `git rev-parse` worked
     git = aiter_jit_check._git
-    no_log = lambda r, a, d: None if a[0] == "log" else git(r, a, d)
-    monkeypatch.setattr(aiter_jit_check, "_git", no_log)
-    assert _stale(jit, root, srcs) == ([], 0, 1)
+    for cmd in ("log", "status"):
+        fails = lambda r, a, d: None if a[0] == cmd else git(r, a, d)  # noqa: B023
+        monkeypatch.setattr(aiter_jit_check, "_git", fails)
+        assert _stale(jit, root, srcs) == ([], 0, 1)
     monkeypatch.undo()
     # a git call that outlasts what is left of the budget is cut off there
     timeouts = []
@@ -191,21 +203,20 @@ def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
 
 
 def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, caplog):
-    # a stand-in AITER: a git checkout holding aiter/jit's build config and one source
-    config = '{"module_old": {}, "module_bad": {}}'
-    files = {"aiter/jit/optCompilerConfig.json": config, "op.cu": "a"}
+    # a stand-in AITER checkout. Only `srcs` is evaluated (module_old's other field
+    # raises); module_gen has a generator; module_bad's `srcs` fail; module_other: none
+    entries = {
+        "module_old": {"srcs": ["SRC"], "flags_extra_hip": ["1 / 0"]},
+        "module_new": {"srcs": ["SRC"], "blob_gen_cmd": "''"},
+        "module_gen": {"srcs": ["SRC"], "blob_gen_cmd": ["f'{SRC} --out {{}}'"]},
+        "module_bad": {"srcs": ["UNDEFINED"]},
+    }
+    files = {"aiter/jit/optCompilerConfig.json": json.dumps(entries), "op.cu": "a"}
     root, jit = _checkout(tmp_path, files)
-    # module_other: not in the config; module_bad: in it, but AITER cannot resolve it
-    for name in ("module_old", "module_other", "module_bad"):
-        _built(jit, name, T - 1000)
-
-    def get_args_of_build(name):
-        if name == "module_bad":
-            raise KeyError(name)
-        return {"srcs": [str(root / "op.cu")]}
-
-    core = ns(__file__=str(root / "aiter" / "jit" / "core.py"))
-    core.get_user_jit_dir, core.get_args_of_build = lambda: str(jit), get_args_of_build
+    for name in [*entries, "module_other"]:
+        _built(jit, name, T - 1000 if name == "module_old" else T + 1000)
+    core = ns(__file__=str(root / "aiter" / "jit" / "core.py"), SRC=str(root / "op.cu"))
+    core.get_user_jit_dir = lambda: str(jit)
     monkeypatch.setitem(sys.modules, "aiter.jit", ns(core=core))
     # a checkout another user owns (a bind mount), with no safe.directory configured
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
@@ -221,5 +232,7 @@ def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, capl
     # nothing else at debug: no git call failed
     (d, dm), (i, im), (w, wm) = [(r.levelno, r.getMessage()) for r in caplog.records]
     assert (d, dm) == (logging.DEBUG, "AITER JIT check: no sources for module_bad")
-    assert i == logging.INFO and "1 of 3 modules checked" in im
-    assert w == logging.WARNING and "module_old" in wm
+    assert i == logging.INFO and "2 of 5 modules checked" in im
+    assert "headers outside the listed files' folders not compared" in im
+    assert w == logging.WARNING
+    assert f"Delete {jit}/module_old.so and {jit}/build/module_old to rebuild" in wm

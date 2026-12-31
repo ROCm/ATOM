@@ -9,17 +9,20 @@ at the sources, so a cache built before an AITER C++ / HIP change keeps running
 the old code, with no error: an OPUS logits module built before it learned an
 output argument silently never wrote that output. A module is reported when it is
 older than its sources (the files its build lists, and the headers they include from
-those files' directories): than the last commit that touched them in the AITER git
-checkout, or, for a source with uncommitted changes, than that file's mtime. A commit
-dates a source, not its arrival: a module built before a pull brought in a commit made
-earlier than the build is not reported (file mtimes would catch it, but would flag
-every module of a JIT dir older than a fresh clone). A clean source whose mtime is
-older than its commit (built, then committed; a shallow update that left it alone) is
-dated by that mtime. Read-only: nothing is rebuilt, moved or changed. An AITER without
-a git checkout (installed in an image), or a module with a source git cannot date
-(git-ignored, or in a submodule such as composable_kernel), is not checked. Listing
-the modules' sources and the three git calls for all of them share a time budget;
-what it leaves unchecked is counted in the summary log line.
+those files' directories; a header elsewhere, such as csrc/include, is not compared):
+than the last commit that touched them in the AITER git checkout, or, for a source
+with uncommitted changes, than that file's mtime alone. A commit dates a source, not
+its arrival: a module built before a pull brought in a commit made earlier than the
+build is not reported (file mtimes would catch it, but would flag every module of a
+JIT dir older than a fresh clone). A clean source whose mtime is older than its commit
+(built, then committed; a shallow update that left it alone) is dated by that mtime.
+Read-only: only the build entries' `srcs` are evaluated, nothing is rebuilt, moved or
+changed. Not checked: an AITER without a git checkout (installed in an image); a
+module with a source git cannot date (git-ignored, in a submodule such as
+composable_kernel, or outside the checkout); a module whose build runs a generator
+(``blob_gen_cmd``), whose output is not dated, unless a dated source shows it stale.
+Listing the modules' sources and the three git calls for all of them share a time
+budget; what it leaves unchecked is counted in the summary log line.
 """
 
 import datetime
@@ -74,14 +77,16 @@ def _sources(srcs):
     return paths
 
 
-def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
+def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
     """`(stale, checked, total)`: `stale` the (name, the .so's mtime, its sources'
     newest time) of every ``module_*.so`` in `jit_dir` older than its sources in the
     git checkout `root` -- a source's time is its last commit's (its mtime if older),
-    or its mtime where it has uncommitted changes; `checked` how many of the `total`
-    modules were compared. `srcs_of(name)`: the module's source paths, None if
-    unknown. A module with a source git has no date for is not checked. The listing
-    and the git calls stop at `budget` seconds; comparing their output does not."""
+    or its mtime alone where it has uncommitted changes; `checked` how many of the
+    `total` modules were compared. `srcs_of(name)`: the module's source paths, None if
+    unknown. A module with a source git has no date for is not checked, nor one named
+    in `generated` (built from a generator's output too) unless it is stale. The
+    listing and the git calls stop at `budget` seconds; comparing their output does
+    not."""
     deadline = time.monotonic() + budget
     sos = sorted(glob.glob(os.path.join(jit_dir, "module_*.so")))
     modules = {}  # name -> (.so path, its sources and the headers they include)
@@ -98,33 +103,26 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
         top = _git(root, ["rev-parse", "--show-toplevel"], deadline)
         if top is None:  # no git checkout: nothing to compare with
             return [], 0, len(sos)
-        log = None
         top = os.path.realpath(top.strip())
-        # a path outside the checkout would fail the one `git log` for all of them,
-        # and has no commit to date it: a module with no other source is not checked
-        modules = {
-            n: (so, {p for p in ps if p.startswith(top + os.sep)})
-            for n, (so, ps) in modules.items()
-        }
-        modules = {n: m for n, m in modules.items() if m[1]}
-        if not modules:
+        # a path outside the checkout would fail the one `git log` for all of them;
+        # git has no date for it, so its module is not checked
+        every = sorted(
+            {p for _, ps in modules.values() for p in ps if p.startswith(top + os.sep)}
+        )
+        if not every:
             return [], 0, len(sos)
-        every = sorted(set().union(*(p for _, p in modules.values())))
         # newest commit time of each path (a file, or a directory: any file under it)
         log = _git(
             root, ["log", "--format=%x00%ct", "--name-only", "--", *every], deadline
         )
-        status = (
-            _git(
-                root,
-                ["status", "--porcelain", "--untracked-files=all", "--", *every],
-                deadline,
-            )
-            or ""
+        status = _git(
+            root,
+            ["status", "--porcelain", "--untracked-files=all", "--", *every],
+            deadline,
         )
     except (TimeoutError, subprocess.TimeoutExpired):
         return [], 0, len(sos)
-    if log is None:
+    if log is None or status is None:
         return [], 0, len(sos)
     committed = {}
     for entry in log.split("\0")[1:]:
@@ -140,9 +138,9 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
         for f, t in committed.items():
             if f == rel or f.startswith(rel + "/"):
                 p = os.path.join(top, f)
-                # a clean file: its mtime where older (built, then committed)
-                clean = f not in changed and os.path.isfile(p)
-                times.append(min(t, os.path.getmtime(p)) if clean else t)
+                # on disk: its mtime where older (built, then committed, even in part;
+                # a modified file is thus dated by its mtime alone); deleted: its commit
+                times.append(min(t, os.path.getmtime(p)) if os.path.isfile(p) else t)
         dirty = [f for f in changed if f == rel or f.startswith(rel + "/")]
         times += [
             os.path.getmtime(os.path.join(top, f))
@@ -154,12 +152,14 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
     stale, checked = [], 0
     for name, (so, paths) in modules.items():
         times = [newest(p) for p in paths]
-        if None in times:  # git-ignored, or in a submodule: it could be newer
+        if None in times:  # ignored, in a submodule or outside: it could be newer
             continue
-        checked += 1
         built, latest = os.path.getmtime(so), max(times)
         if latest > built:
             stale.append((name, built, latest))
+        elif name in generated:  # the generator's output is not dated
+            continue
+        checked += 1
     return stale, checked, len(sos)
 
 
@@ -180,28 +180,34 @@ def check_aiter_jit(config, rank):
         here = os.path.dirname(os.path.abspath(core.__file__))
         root = os.path.dirname(os.path.dirname(here))  # the checkout's top
         with open(os.path.join(here, "optCompilerConfig.json")) as f:
-            known = set(json.load(f))
+            entries = json.load(f)
+        no_gen = (None, "", "''", [])
+        generated = {
+            n for n, e in entries.items() if e.get("blob_gen_cmd") not in no_gen
+        }
 
         def srcs_of(name):
             # a .so AITER's build config does not name (another tool's, a stale
-            # name) is skipped: asking AITER about it makes it complain
-            if name not in known:
+            # name) is skipped
+            if name not in entries:
                 return None
             try:
-                return core.get_args_of_build(name)["srcs"]
+                # only `srcs`, evaluated as AITER does: get_args_of_build evaluates
+                # every field, and a generator's may write (its tuned tables)
+                return [eval(s, vars(core)) for s in entries[name]["srcs"]]
             except Exception:  # a config entry it cannot resolve
                 logger.debug("AITER JIT check: no sources for %s", name, exc_info=True)
                 return None
 
         t0 = time.monotonic()
-        stale, checked, total = stale_modules(jit_dir, root, srcs_of)
+        stale, checked, total = stale_modules(jit_dir, root, srcs_of, generated)
     except Exception:  # a check must never stop a server
         logger.debug("AITER JIT check skipped", exc_info=True)
         return []
     logger.info(
-        "AITER JIT check of %s: %d of %d modules checked (%d not: unknown or undated "
-        "sources, no git checkout or the %.0f s budget), %d older than their sources, "
-        "%.1f s",
+        "AITER JIT check of %s: %d of %d modules checked (%d not: unknown, undated or "
+        "generated sources, no git checkout or the %.0f s budget), %d older than their "
+        "sources (headers outside the listed files' folders not compared), %.1f s",
         jit_dir,
         checked,
         total,
@@ -219,11 +225,13 @@ def check_aiter_jit(config, rank):
     for name, built, changed in stale:
         logger.warning(
             "AITER JIT module %s was built %s, before its sources last changed (%s): "
-            "it may run old code. Delete %s.so to rebuild it, or use a fresh "
-            "AITER_JIT_DIR.",
+            "it may run old code. Delete %s.so and %s to rebuild it (the build "
+            "reuses that directory, and a changed header alone does not rebuild it), "
+            "or use a fresh AITER_JIT_DIR.",
             name,
             utc(built),
             utc(changed),
             os.path.join(jit_dir, name),
+            os.path.join(jit_dir, "build", name),
         )
     return [s[0] for s in stale]
