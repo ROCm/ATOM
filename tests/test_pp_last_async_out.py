@@ -30,6 +30,7 @@ def _run(batches):
     proc.is_last = True
     proc.pp_last_async_out = True
     proc.kv_transfer_enabled = False
+    proc.pp_runner_reports = proc.pp_kv_push = False
     proc.scheduler = MagicMock()
     proc.scheduler.kv_connector = None
     proc.utility_handler = MagicMock()

@@ -1064,6 +1064,8 @@ class TestPPLoopPublication:
             _wait_for_input=lambda: None,
             _drain_kv_work_at_exit=lambda: None,
             kv_transfer_enabled=False,
+            pp_runner_reports=False,
+            pp_kv_push=False,
             pp_transport=SimpleNamespace(recv_metadata=recv_metadata),
             runner_mgr=SimpleNamespace(call_func=lambda *_, **__: None),
             scheduler=scheduler,
