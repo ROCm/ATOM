@@ -69,11 +69,11 @@ def _sole_owner_refcount() -> int:
 _SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
 
 
-class _Returned:
+class _ReturnedFutures:
     """Futures and replaced fences, each holding an interprocess event, kept
     for the forward thread to drop (`take_returned`): its destroy waits for the
     process's GPU work, so it must not land on a transfer thread, nor on the
-    step path when that can wait (`LMCacheMPConnector._settle_transfer_thread`).
+    step path when that can wait (`LMCacheMPConnector._settle_transfers`).
     """
 
     def __init__(self) -> None:
@@ -149,7 +149,7 @@ class _ProducerFences:
         return retired
 
 
-class _TransferThread(_Returned):
+class _TransferThread(_ReturnedFutures):
     """Runs queued transfer submissions in order on one thread.
 
     With ``poll``, also a round of polls whenever the queue runs dry or the

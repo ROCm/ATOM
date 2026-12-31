@@ -3014,13 +3014,13 @@ def test_handed_back_futures_are_dropped_while_the_stream_is_idle(
     stream.idle = False
     for _ in range(2):
         worker._transfer.hand_back(object())
-    worker._settle_transfer_thread()
+    worker._settle_transfers()
     assert worker._transfer.returned == 2
     worker._transfer.hand_back(object())
-    worker._settle_transfer_thread()
+    worker._settle_transfers()
     assert worker._transfer.returned == 2
     stream.idle = True
-    worker._settle_transfer_thread()
+    worker._settle_transfers()
     assert worker._transfer.returned == 0
 
 
@@ -3103,7 +3103,7 @@ def test_a_transfer_that_finished_is_not_failed_while_rounds_are_held(
         [entry] = pending.values()
         entry.future.ready = True
         now[0] = 1031.0
-        worker._settle_transfer_thread()
+        worker._settle_transfers()
     finally:
         release.set()
     _settle(worker)

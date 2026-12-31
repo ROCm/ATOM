@@ -73,7 +73,7 @@ from atom.kv_transfer.offload.mp.transfer import (
 )
 from atom.kv_transfer.offload.mp.transfer_thread import (
     _ProducerFences,
-    _Returned,
+    _ReturnedFutures,
     _TransferThread,
 )
 from atom.utils import envs
@@ -117,9 +117,9 @@ class LMCacheMPConnector(KVConnectorBase):
     restores_into_slot = False
     # OFFLOAD_MP_DEFER_EVENT_DESTROY: where finished transfers' futures and
     # replaced fences, i.e. the interprocess events they hold, wait for
-    # `_settle_transfer_thread`; the transfer thread once one runs, which holds
+    # `_settle_transfers`; the transfer thread once one runs, which holds
     # its polls' futures the same way. None when off.
-    _held: _Returned | None = None
+    _held: _ReturnedFutures | None = None
 
     def __init__(self, config: Any, *, transfers_off_step: bool = False) -> None:
         _validate_mp_config(config)
@@ -178,7 +178,7 @@ class LMCacheMPConnector(KVConnectorBase):
         self._queued_requests: dict[str, int] = {}
         self._polled = KVConnectorOutput()
         if envs.OFFLOAD_MP_DEFER_EVENT_DESTROY:
-            self._held = _Returned()
+            self._held = _ReturnedFutures()
 
     def register_kv_caches(
         self,
@@ -405,7 +405,7 @@ class LMCacheMPConnector(KVConnectorBase):
         if self._adapter is None or self.chunk_size is None:
             raise RuntimeError("lmcache_mp KV caches are not registered")
 
-        self._settle_transfer_thread()
+        self._settle_transfers()
         # Saves still held from the previous step: this fence follows its
         # forward too.
         self._flush_after_forward()
@@ -548,8 +548,8 @@ class LMCacheMPConnector(KVConnectorBase):
                 else:
                     self._queued_requests.pop(owner, None)
 
-    def _settle_transfer_thread(self) -> None:
-        """Forward-thread housekeeping for the submission thread.
+    def _settle_transfers(self) -> None:
+        """Forward-thread housekeeping for finished transfers.
 
         Drops the events finished submissions referenced (an interprocess
         event must not be destroyed on that thread) and the futures its polls
@@ -827,7 +827,7 @@ class LMCacheMPConnector(KVConnectorBase):
         it, and same-step saves held for it can go out.
         """
         self._flush_after_forward()
-        self._settle_transfer_thread()
+        self._settle_transfers()
         if self._fences is not None:
             retired = self._fences.release_retired()
             if self._held is not None and retired:
@@ -836,7 +836,7 @@ class LMCacheMPConnector(KVConnectorBase):
 
     def _hold(self, future: Any) -> None:
         """Keep a finished transfer's future or a replaced fence, and the
-        interprocess events it holds, for `_settle_transfer_thread`
+        interprocess events it holds, for `_settle_transfers`
         (OFFLOAD_MP_DEFER_EVENT_DESTROY); otherwise let it go now.
 
         Destroying an interprocess event waits for the process's GPU work. On
@@ -844,7 +844,9 @@ class LMCacheMPConnector(KVConnectorBase):
         fences from its ring, inside the next submission, which runs before
         the next forward is enqueued -- the GPU idles while that forward is
         prepared. Held, the last reference goes at a step boundary while the
-        stream is idle, as a polling transfer thread's futures do.
+        stream is idle, as a polling transfer thread's futures do; on a stream
+        that is never idle, once more than `_RETURNED_FUTURES_CAP` are held,
+        `_RETURNED_FUTURES_BATCH` of them go at each boundary.
         """
         if self._held is not None:
             self._held.hand_back(future)
