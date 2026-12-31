@@ -116,10 +116,10 @@ def get_pp_indices(
 def pp_world_size(config: Any) -> int:
     """``config``'s PP size. A vLLM plugin ``Config`` keeps its own at 1 and
     vLLM's on ``parallel_config`` (`_generate_atom_config_from_vllm_config`)."""
-    parallel_config = getattr(config, "parallel_config", None)
+    # ATOM's own ParallelConfig has no PP field; vLLM's has.
     return max(
-        int(getattr(config, "pipeline_parallel_size", 1) or 1),
-        int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1),
+        config.pipeline_parallel_size,
+        getattr(config.parallel_config, "pipeline_parallel_size", 1),
     )
 
 

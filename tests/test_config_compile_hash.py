@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.config import Config
+from atom.plugin.config import PluginConfig
 
 
 def _hash(**overrides):
@@ -18,6 +19,7 @@ def _hash(**overrides):
         "parallel_config": None,
         "tensor_parallel_size": 4,
         "pipeline_parallel_size": 1,
+        "plugin_config": None,
         "prefill_context_parallel_size": 1,
         "sequence_parallel_size": 1,
         "dcp_config": None,
@@ -228,8 +230,23 @@ def test_vllm_plugin_keys_the_split_on_vllms_pp_size(monkeypatch):
             pipeline_parallel_size=2, compute_hash=lambda: "vllm-parallel"
         ),
         "hf_config": SimpleNamespace(text_config=text),
+        "plugin_config": PluginConfig(is_vllm=True),
     }
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     even = _hash(**plugin)
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "5,3")
     assert _hash(**plugin) != even
+
+
+def test_a_vllm_standalone_draft_is_not_split(monkeypatch):
+    # An EAGLE3 draft's Config: vLLM's PP, its own 1-layer hf_config, and the
+    # target's partition in the environment, which does not fit that one layer.
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "30,31")
+    draft = {
+        "parallel_config": SimpleNamespace(
+            pipeline_parallel_size=2, compute_hash=lambda: "vllm-parallel"
+        ),
+        "hf_config": SimpleNamespace(num_hidden_layers=1),
+        "plugin_config": PluginConfig(is_vllm=True, vllm_standalone_draft=True),
+    }
+    assert "'pp_layers'" not in _hashed_factors(monkeypatch, **draft)
