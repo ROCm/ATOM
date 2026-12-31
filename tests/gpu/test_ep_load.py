@@ -130,6 +130,46 @@ def test_ep_load_graph_replay(tmp_path, monkeypatch, compiled):
     assert [row["step_id"] for row in rows[::2]] == [1, 2, 3, 4]
 
 
+def test_multiple_counter_blocks_split_rows_and_mask_the_tail(monkeypatch):
+    # 87 * 6 = 522 assignments: two block boundaries inside rows and a
+    # partial third block. The last physical row is padding with valid IDs.
+    stats = ExpertLoadStats(1, 17, "cuda")
+    stats.set_profiling(True)
+    record = stats.bind_record(0, 17, 6, gathered=False)
+    valid = torch.tensor([87], device="cuda", dtype=torch.int32)
+    monkeypatch.setattr(ep_load_counter, "pass_scheduled_tokens_gpu", lambda _: valid)
+    ids = torch.arange(88 * 6, dtype=torch.int32).view(88, 6) % 17
+    ids.view(-1)[255:258] = torch.tensor([-1, 17, 16])
+    ids.view(-1)[511:514] = torch.tensor([3, 3, 3])
+    ids[-1].fill_(0)
+    record(ids.cuda())
+    live = ids[:87].flatten()
+    expected = torch.bincount(live[(live >= 0) & (live < 17)], minlength=17)
+    assert stats.counts[0].tolist() == expected.tolist()
+
+
+@pytest.mark.parametrize(
+    "shape, columns",
+    [((4,), 1), ((2, 2, 1), 2), ((2, 3), 0), ((2, 3), -1), ((0, 1), 2)],
+)
+def test_counter_rejects_invalid_input(shape, columns):
+    stats = ExpertLoadStats(1, 8, "cuda")
+    record = stats.bind_record(0, 8, columns, gathered=True)
+    with pytest.raises(ValueError, match="cannot hold"):
+        record(torch.empty(shape, device="cuda", dtype=torch.int32))
+
+
+def test_empty_counter_skips_row_lookup_and_launch(monkeypatch):
+    stats = ExpertLoadStats(1, 8, "cuda")
+    stats.set_profiling(True)
+    stats.counts.fill_(7)
+    record = stats.bind_record(0, 8, 2, gathered=False)
+    monkeypatch.setattr(ep_load_counter, "pass_scheduled_tokens_gpu", None)
+    monkeypatch.setattr(ep_load_counter, "_ep_load_count", None)
+    record(torch.empty((0, 2), device="cuda", dtype=torch.int32))
+    assert stats.counts.tolist() == [[7] * 8]
+
+
 def test_gathered_noncontiguous_ids_ignore_padding_and_local_prefix(monkeypatch):
     valid = torch.tensor([1], dtype=torch.int32, device="cuda")
     monkeypatch.setattr(ep_load_counter, "pass_scheduled_tokens_gpu", lambda _: valid)

@@ -224,7 +224,7 @@ class EPLoadDump:
 
     def __init__(self, model, config, manager=None):
         self.active = False
-        self.file = self.writer = self.error = None
+        self.file = self.writer = self.error = self._write_error = None
         self._copy_unconfirmed = False
         self.forward_id = self.map_version = 0
         layers, replay_model = _target_layers(model)
@@ -457,6 +457,9 @@ class EPLoadDump:
             _write_all(self.file, self.record.tobytes())
         except Exception as exc:
             self._write_error = self._write_error or (forward_id, exc)
+            # Do not issue device operations on the writer thread. The next
+            # producer or close() restores the recording flag on its stream.
+            self.active = False
             logger.debug(
                 "EP load writer failed at forward %d", forward_id, exc_info=True
             )
@@ -506,6 +509,8 @@ class EPLoadDump:
 
     def submit(self, step_id, batch, sync):
         if not self.active:
+            if self._write_error is not None and self.error is None:
+                self._stop(*self._write_error)
             return
         try:
             tokens = int(batch.total_tokens_num)
@@ -550,11 +555,7 @@ class EPLoadDump:
         self.active = False
         self._cleanup(self.stats.set_profiling, False)
         if self.writer is not None:
-            # Waiting is confined to stop_profile / exit. The final future
-            # covers both slots on the single ordered writer.
-            if self._submitted:
-                pending = self.slots[(self._submitted - 1) % len(self.slots)][2]
-                self._cleanup(pending.result)
+            # shutdown waits for every accepted copy and write at stop/exit.
             self._cleanup(self.writer.shutdown)
         self._cleanup(self._finish_unconfirmed_copy)
         # An accepted record may have failed before a later overflow.

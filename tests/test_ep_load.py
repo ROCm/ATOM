@@ -3,7 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """EP recording with CPU tensors, a synchronous copy and the real writer."""
 
+import ast
+import inspect
 import logging
+import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
@@ -515,14 +518,23 @@ class _FailingFile:
         self.file.close()
 
 
-@pytest.mark.parametrize("fail, passes", [(1, 1), (2, 1), (2, 2), (2, 8)])
+@pytest.mark.parametrize("fail, passes", [(1, 1), (2, 1), (2, 8)])
 @pytest.mark.parametrize("short", [True, False])
 def test_writer_error_never_stops_serving(tmp_path, fail, passes, short, caplog):
     runner = _runner(_layer())
     dump = _start(runner, tmp_path)
     dump.file = _FailingFile(dump.file, fail, short)
-    for _ in range(passes):
+    for index in range(passes):
         assert runner.run_model([torch.tensor([[0, 1]])], _batch()) == "output"
+        if index + 1 == fail:
+            # Ensure the writer has failed before the next enqueue. Otherwise
+            # slot saturation could mask a missing writer-error check.
+            _drain(dump)
+            assert not dump.active
+        if index >= fail:
+            assert not dump.active and not dump.stats.profiling
+            assert dump.forward_id == fail
+            assert isinstance(dump.error[1], OSError)
     dump.close()
     assert not dump.active and not dump.stats.profiling
     assert dump.file is dump.writer is None
@@ -651,6 +663,25 @@ def _manager(monkeypatch, layer, *, policy="naive"):
     monkeypatch.setattr(eplb, "_PLACED_LAYERS", {layer: manager.target})
     monkeypatch.setattr(eplb, "_EPLB_HAS_TRITON", False)
     return manager
+
+
+def test_runner_initializes_expert_load_before_warmup():
+    from atom.model_engine.model_runner import ModelRunner
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(ModelRunner.__init__)))
+    calls = [
+        statement.value
+        for statement in tree.body[0].body
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+    ]
+    (init,) = [
+        call for call in calls if ast.unparse(call.func) == "self._init_expert_load"
+    ]
+    (warmup,) = [
+        call for call in calls if ast.unparse(call.func) == "self._maybe_warmup"
+    ]
+    assert init.lineno < warmup.lineno
+    assert ast.unparse(init) == "self._init_expert_load(mono_decode_installed)"
 
 
 @pytest.mark.parametrize("mono", [False, True])
@@ -886,6 +917,7 @@ def test_eplb_arm_freeze_and_commit_are_seen_in_the_correct_order(
     header, records, closing = _read(tmp_path)
     assert header["layers"][0]["physical_to_logical"] == [0, 1, 2, 3]
     assert records["kind"].tolist() == [fmt.STEP] * 2 + [fmt.MAP] * 2 + [fmt.STEP] * 2
+    assert records["layer_id"][records["kind"] == fmt.MAP].tolist() == [2, 2]
     assert records["map_version"].tolist() == [0, 0, 1, 2, 2, 2]
     assert records["counts"][2:4, 0].tolist() == [[3, 2, 1, 0], [1, 0, 2, 3]]
     assert records["counts"][[0, 1, 4, 5], 0].tolist() == [[1, 1, 0, 0]] * 4

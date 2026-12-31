@@ -353,6 +353,43 @@ def test_bad_rank_record(tmp_path, field, value, message):
         list(analyzer.analyze(tmp_path))
 
 
+def test_end_counts_forwards_only(tmp_path):
+    layer = _layer(placed=True)
+    update = {"kind": fmt.MAP, "layer_id": 6, "counts": [[3, 1, 2, 0]]}
+    paths = _both(tmp_path, [_step(), update], layers=[layer])
+    # Corrupt just the closing count: the MAP is not a second forward.
+    with paths[1].open("r+b") as stream:
+        dtype = fmt.record_dtype(json.loads(stream.readline()))
+        stream.seek(-dtype.itemsize + dtype.fields["forward_id"][1], 2)
+        stream.write((2).to_bytes(8, "little"))
+    with pytest.raises(ValueError, match="end record has the wrong forward count"):
+        next(analyzer.analyze(tmp_path))
+
+
+def test_nonzero_padding_outside_narrower_layer(tmp_path):
+    layers = [_layer(2), _layer(3, mapping=list(range(6)))]
+    layers[1]["num_routed"] = 6
+    _both(
+        tmp_path,
+        [_step(counts=[[2, 1, 1, 0, 0, 1], [1, 1, 0, 0, 1, 1]])],
+        layers=layers,
+    )
+    with pytest.raises(ValueError, match="Nonzero padding at step 12, layer 2"):
+        next(analyzer.analyze(tmp_path))
+
+
+def test_wrong_shared_totals_do_not_cancel_across_senders(tmp_path):
+    layer = _layer(scope="local", mapping=[0, 1, 4, 2, 3, 4])
+    layer.update(shared_mode="LOCAL_REPLICA", num_shared=1)
+    for rank, shared in enumerate((1, 3)):
+        step = _step(counts=[[1, 1, shared, 1, 1, 0]], dp_tokens=[2, 2])
+        _dump(tmp_path, rank, [step], dp=True, layers=[layer])
+    with pytest.raises(
+        ValueError, match="Shared route total mismatch at step 12, layer 6"
+    ):
+        next(analyzer.analyze(tmp_path))
+
+
 def test_disagreeing_maps_are_rejected(tmp_path):
     _dump(tmp_path, 0, [_step()])
     _dump(tmp_path, 1, [_step()], layers=[_layer(mapping=[2, 3, 0, 1])])
