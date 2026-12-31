@@ -468,7 +468,10 @@ def _receive_block_offset(
 
 def free_unread_prefix_enabled(config) -> bool:
     """Whether a Mooncake producer of ``config`` reports the source prefix no
-    decode rank reads; the flag on a producer that cannot is refused."""
+    decode rank reads; the flag on a producer that cannot is refused.
+    Chunked transfer (also ATOM_PD_EARLY_HANDOFF) is refused: its source
+    retires through ``pd_source_safe``, not ``finished_sending``, and its
+    write requests come during prefill, so it has no report to make."""
     if not envs.ATOM_PD_FREE_UNREAD_PREFIX:
         return False
     producers = mooncake_producer_connectors(config)

@@ -495,3 +495,42 @@ def test_a_release_both_pushed_and_relayed_frees_each_block_once():
     assert _refs(pool, table) == [0] * len(table)
     assert not sched.kv_connector.sending
 
+
+def test_a_stage_0_report_frees_the_prefix_through_the_aggregator(monkeypatch):
+    """End to end: a real stage-0 write listener hears both decode ranks'
+    write requests; its get_finished, through the TP aggregator, frees the
+    fewest skipped blocks at the scheduler, and its release frees the rest."""
+    from test_pd_pp import _listen, _release, _unread_stage, _unread_write
+
+    with stubbed_aiter("aiter.ops", "aiter.ops.communication"):
+        from atom.kv_transfer.disaggregation.mooncake import (
+            mooncake_connector as mc,
+        )
+
+        sched = _scheduler()
+        pool = sched.block_manager.kv
+        start = pool.num_free
+        seq = _finished(sched)
+        table = list(seq.block_table)
+        held = pool.num_free
+        stage = _unread_stage(mc, hold=False)
+        stage._await_release({7: seq.id})  # the save of the finished prefill
+        agg = KVOutputAggregator(world_size=1)
+
+        def poll():
+            output = agg.aggregate([stage.get_finished()])
+            sched._update_from_kv_xfer_finished(output)
+
+        _listen(monkeypatch, mc, stage, [_unread_write(mc, 0, 3)])
+        poll()
+        assert pool.num_free == held  # one rank of two asked
+
+        _listen(monkeypatch, mc, stage, [_unread_write(mc, 1, 2)])
+        poll()
+        assert pool.num_free == held + 2 and list(seq.block_table) == table[2:]
+        assert _refs(pool, table[:2]) == [0, 0]
+
+        _listen(monkeypatch, mc, stage, [_release(mc), _release(mc)])
+        poll()
+        assert pool.num_free == start and pool.num_used == 0
+        assert seq.id not in sched.deferred_free_blocks
