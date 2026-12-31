@@ -153,6 +153,7 @@ def test_lossless_sampling_arms_with_an_injected_acceptance_length(
     """The InferenceX configuration: the flag, ``--method dspark`` and the
     golden AL for ``k`` draft tokens. The engine starts, armed (the two were
     refused together before)."""
+    monkeypatch.delenv("ATOM_SPEC_BLOCK_VERIFY", raising=False)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     spec = speculative_config(k, GOLDEN_AL[k])
     assert len(spec.synthetic_acceptance_rates) == k
@@ -475,10 +476,17 @@ def test_without_a_sampled_row_forced_acceptance_keeps_its_own_kernel(
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
-def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
+@pytest.mark.parametrize("override", [None, "0", "1"])
+def test_the_sampler_warms_the_verify_it_will_launch(
+    load, monkeypatch, forced, override
+):
     """`RejectionSampler.arm_ratio` builds the chain at the draft's forced
     acceptance, so no serving step compiles it, and its verifies hand the
     chain the same rates."""
+    if override is None:
+        monkeypatch.delenv("ATOM_SPEC_BLOCK_VERIFY", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_SPEC_BLOCK_VERIFY", override)
     rs = load("atom.model_ops.rejection_sampler")
     k = 4
     rates = rs.acceptance_length_to_rates(GOLDEN_AL[k], k) if forced else None
@@ -503,7 +511,7 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
         k,
         VOCAB_SIZE,
         torch.bfloat16,
-        False,
+        override == "1",
         (1,),
     )
     assert scratch is sampler._ratio_scratch
@@ -518,4 +526,5 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
         draft,
     )
     ((*_, ratio, _steps),) = launched
+    assert ratio.block is block
     assert ratio.synthetic_rates is synthetic

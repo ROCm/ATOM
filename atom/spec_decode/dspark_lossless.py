@@ -408,8 +408,13 @@ class DSparkLossless:
         vocab_size = int(model.vocab_size)
         shard = model.lossless_sample_shard()
         # Only the sharded op distributes the owner's q rows to all ranks.
+        # Verify a sampled request's drafts as one block where
+        # ATOM_SPEC_BLOCK_VERIFY says so, else where the flavor does.
+        block_verify = envs.ATOM_SPEC_BLOCK_VERIFY
+        if block_verify is None:
+            block_verify = bool(model.lossless_block_verify)
         self.ratio_spec = RatioVerifySpec(
-            block=bool(model.lossless_block_verify),
+            block=block_verify,
             ids_agree=shard is not None,
             synthetic_rates=synthetic_cond_rates(
                 drafter.speculative_config.synthetic_acceptance_rates
@@ -452,7 +457,7 @@ class DSparkLossless:
             logger.info(
                 "Lossless speculative sampling armed: draft q store %d slots x "
                 "[%d, top %d of %d] (%.1f MiB) + %.1f MiB draft work buffers "
-                "(%s)",
+                "(%s), block_verify=%s",
                 num_draft_tokens // rows_per_slot,
                 rows_per_slot,
                 num_q_candidates,
@@ -464,6 +469,7 @@ class DSparkLossless:
                     if shard is None
                     else f"1 of {shard.tp_size} vocab shards"
                 ),
+                self.ratio_spec.block,
             )
             if self.ratio_spec.synthetic_rates is not None:
                 # Forced acceptance keeps the sampled draft and the whole

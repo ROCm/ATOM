@@ -1152,6 +1152,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request's own sampling, and its draft refuses to start where it cannot
     # arm. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # Once lossless sampling arms, verify each sampled request's drafts as one
+    # block (Sun et al. 2024) rather than token by token: SGLang's
+    # --speculative-use-block-verification. Unset keeps the draft flavor's own
+    # choice (`DSparkDraftModel.lossless_block_verify`); "1" / "0" force it.
+    "ATOM_SPEC_BLOCK_VERIFY": lambda: _optional_flag_env("ATOM_SPEC_BLOCK_VERIFY"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
     # instead of the top-n draft. Unset selects the qualified architectures.

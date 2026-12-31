@@ -321,6 +321,34 @@ def test_m3_keeps_its_greedy_block_unless_it_samples(m, bound, greedy):
     assert head_and_sample(model, None, None, 7, greedy=greedy) == "greedy"
 
 
+@pytest.mark.parametrize(
+    "model_default, override, expected",
+    [
+        (False, None, False),
+        (True, None, True),
+        (False, "1", True),
+        (True, "0", False),
+        (False, "0", False),
+        (True, "1", True),
+    ],
+)
+def test_bind_target_respects_block_verify_override(
+    m, monkeypatch, model_default, override, expected
+):
+    model = FakeDraftModel()
+    model.lossless_block_verify = model_default
+    armed = drafter(model)
+    lossless = m.lossless.DSparkLossless(armed)
+    patch_markov_work(monkeypatch, m, lambda *args: ())
+
+    if override is None:
+        monkeypatch.delenv("ATOM_SPEC_BLOCK_VERIFY", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_SPEC_BLOCK_VERIFY", override)
+    lossless.bind_target(target_vars(m), armed)
+    assert lossless.ratio_spec.block is expected
+
+
 @pytest.mark.parametrize("shard", [None, (2, TP_SIZE)], ids=["whole", "shard"])
 def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch, shard):
     """Nothing is allocated before the draft is loaded, when its head and so
@@ -329,6 +357,7 @@ def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch,
     ranks' ids agree (`RatioVerifySpec.ids_agree`): only a draft sampled
     through the sharded op, never one over gathered logits."""
     # The top-n op's work; the race's arming is the next test's.
+    monkeypatch.delenv("ATOM_SPEC_BLOCK_VERIFY", raising=False)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
     real = m.sample_launch.dspark_markov_sample_work
     calls = []
