@@ -80,7 +80,9 @@ def test_a_graph_s_padding_requests_write_nothing(monkeypatch, load, graph, num_
 def test_a_repeated_write_map_is_not_built(monkeypatch, load):
     bridge = load("atom.plugin.sglang.deepseek_v4_bridge")
     held = SimpleNamespace(gpu=torch.arange(4))
-    bufs = SimpleNamespace(swa_batch_ids=held, staged_swa_batch_ids=(4, 3))
+    bufs = SimpleNamespace(swa_batch_ids=held, staged_swa_batch_ids=None)
+    bufs.stage = lambda *_: None
+    bridge._stage_swa_batch_ids(bufs, 4, 3)
     monkeypatch.setattr(bridge, "np", None)
     assert bridge._stage_swa_batch_ids(bufs, 4, 3).data_ptr() == held.gpu.data_ptr()
 

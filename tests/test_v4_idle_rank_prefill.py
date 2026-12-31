@@ -268,7 +268,7 @@ def _count_sets(function, field):
 
 
 def test_whoever_sets_the_batch_ids_sets_the_window_write_s():
-    """Every window write but a mixed step's fused one reads `swa_batch_ids`: each
+    """The window write's map, `swa_batch_ids`, is None until it is set: each
     function of V4's, its plugin bridges' too, that gives a step's metadata
     `batch_id_per_q_token` gives it both, as often (branches are not told apart)."""
     setters, missing = [], []
