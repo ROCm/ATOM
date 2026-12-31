@@ -331,8 +331,11 @@ class AsyncIOProc:
                     f"{self.label}: KV connector metadata sent beside a forward failed"
                 ) from self._side_kv_error
             if func_name == "exit":
+                # Closed before the wait: the lock is unfair, and the receiver
+                # could take it again for a queued load before this thread does.
+                self._side_kv_closed = True
                 with self._kv_meta_lock:  # waits for a load that is running
-                    self._side_kv_closed = True
+                    pass
             payload = (
                 args[0] if len(args) == 1 and isinstance(args[0], RpcPayload) else None
             )

@@ -15,6 +15,7 @@ channel (`AsyncIOProc.recv_side_kv`).
 import logging
 import pickle
 import queue
+import signal
 import threading
 import time
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ from unittest.mock import Mock
 
 import pytest
 import zmq
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_without_aiter, stubbed_aiter
 from test_mooncake_store_offload import (  # noqa: F401 (fixtures)
     BLOCK,
     MooncakeStoreOffloadScheduler,
@@ -56,7 +57,7 @@ from atom.kv_transfer.offload import load_wait
 from atom.kv_transfer.offload.mooncake_store import async_lookup
 from atom.model_engine.sequence import Sequence, SequenceStatus, get_exit_sequence
 from atom.sampling_params import SamplingParams
-from atom.utils import get_open_zmq_ipc_path, make_zmq_socket
+from atom.utils import get_open_zmq_ipc_path, init_exit_handler, make_zmq_socket
 
 with stubbed_aiter():
     from atom.model_engine.async_proc import AsyncIOProc, AsyncIOProcManager
@@ -735,10 +736,10 @@ def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
 def test_the_exit_rpc_waits_for_a_running_load():
     order, started, release = [], threading.Event(), threading.Event()
 
-    def load(_meta):
+    def load(meta):
         started.set()
         release.wait(5)
-        order.append("load done")
+        order.append(meta)
 
     proc = _WatchedProc("rank 1")
     proc.runners = [
@@ -746,7 +747,7 @@ def test_the_exit_rpc_waits_for_a_running_load():
             process_kvconnector_output=load, exit=lambda: order.append("exit")
         )
     ]
-    proc._kv_meta_lock = threading.Lock()
+    proc._kv_meta_lock = lock = _WatchedLock()
     proc.get_func = Mock(return_value=("exit", []))
     mgr, ctx = _side_channel(proc)
     loop = threading.Thread(target=proc.busy_loop, daemon=True)
@@ -754,12 +755,15 @@ def test_the_exit_rpc_waits_for_a_running_load():
         proc.receiver.start()
         mgr.send_side_kv("load")
         assert started.wait(5)
+        mgr.send_side_kv("a queued load")
+        lock.wanted.clear()
         loop.start()
-        loop.join(timeout=0.3)
-        assert order == []
+        assert lock.wanted.wait(5)  # the exit request, behind the running load
+        assert proc._side_kv_closed and order == []  # so no next load can start
         release.set()
         loop.join(timeout=5)
-        assert order == ["load done", "exit"]
+        proc.receiver.join(timeout=5)
+        assert order == ["load", "exit"]
     finally:
         release.set()
         proc.still_running = False
@@ -787,24 +791,47 @@ def test_a_load_that_arrives_after_the_exit_rpc_is_dropped():
         ctx.term()
 
 
-def test_a_load_is_not_run_on_a_runner_that_sigterm_closed():
-    """SIGTERM calls the runner's `exit` alone; a forward it lands in still counts."""
+def test_a_load_is_not_run_on_a_runner_that_sigterm_closed(monkeypatch):
+    """SIGTERM calls the runner's `exit` alone; the forward it lands in still returns."""
+    with atom_without_aiter() as load:
+        mr = load("atom.model_engine.model_runner")
+
+    for name in ("get_kvconnector", "close_eplb_manager", "destroy_dist_env"):
+        monkeypatch.setattr(mr, name, lambda: None)
+    monkeypatch.setattr(mr.torch.cuda, "empty_cache", lambda: None)
     done = []
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+
+    class Runner:
+        label, exit = "rank 1", mr.ModelRunner.exit
+        vision_embeddings, structured_compile_executor = {}, None
+
+        def forward(self, _batch):
+            assert signal.getsignal(signal.SIGTERM) != handlers[signal.SIGTERM]
+            signal.raise_signal(signal.SIGTERM)
+
+        def process_kvconnector_output(self, meta):
+            done.append(meta)
+
     proc = _WatchedProc("rank 1")
-    runner = SimpleNamespace(process_kvconnector_output=done.append, still_running=True)
-    proc.runners = [runner]
+    proc.runners = [Runner()]
+    # The loop ends on the second request, without the exit RPC.
+    proc.get_func = Mock(side_effect=[("forward", ["batch"]), EOFError])
     mgr, ctx = _side_channel(proc)
     mgr.outputs_queue.put_nowait("rank 0's reply")
     mgr.call_func("forward", "batch", wait_out=True)
     try:
+        init_exit_handler(proc.runners[0])
         proc.receiver.start()
         mgr.send_side_kv("load")
         assert proc.waiting.wait(5)
-        runner.still_running = False  # the first thing `ModelRunner.exit` does
-        proc._num_forwards = 1
+        with pytest.raises(EOFError):
+            proc.busy_loop()
         proc.receiver.join(timeout=5)
         assert not proc.receiver.is_alive() and done == []
     finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
         proc.still_running = False
         mgr.side_kv_sockets[0].close(linger=0)
         ctx.term()
