@@ -907,4 +907,4 @@ def test_a_finished_native_transfer_keeps_its_future_with_the_switch(
             ConnectorCompletion(NATIVE_STATE_MP_STORE_CHANNEL, req.save_operation, True)
             in output.connector_completions
         )
-    assert list(instance._held) == [instance.future]
+    assert list(instance._held._returned) == [instance.future]

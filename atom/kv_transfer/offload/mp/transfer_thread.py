@@ -69,24 +69,46 @@ def _sole_owner_refcount() -> int:
 _SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
 
 
-def take_unshared(items: deque, limit: int | None) -> list[Any]:
-    """Up to ``limit`` (None: no limit) items of ``items`` that nothing else
-    holds, in one pass from the front that puts each shared item it passes
-    back at the end; the pass stops once it has ``limit``.
-
-    `_SOLE_OWNER_REFCOUNT` is calibrated for ``item``'s shape here (one local
-    variable), so this is its only reader.
+class _Returned:
+    """Futures and replaced fences, each holding an interprocess event, kept
+    for the forward thread to drop (`take_returned`): its destroy waits for the
+    process's GPU work, so it must not land on a transfer thread, nor on the
+    step path when that can wait (`LMCacheMPConnector._settle_transfer_thread`).
     """
-    unshared = []
-    for _ in range(len(items)):
-        if limit is not None and len(unshared) >= limit:
-            break
-        item = items.popleft()
-        if sys.getrefcount(item) <= _SOLE_OWNER_REFCOUNT:
-            unshared.append(item)
-        else:
-            items.append(item)
-    return unshared
+
+    def __init__(self) -> None:
+        self._returned: deque[Any] = deque()
+        self._returned_lock = threading.Lock()
+
+    def hand_back(self, future: Any) -> None:
+        """A future a poll finished, or a replaced fence, for the forward
+        thread to drop."""
+        if future is not None:
+            with self._returned_lock:
+                self._returned.append(future)
+
+    @property
+    def returned(self) -> int:
+        """Handed-back futures not yet taken."""
+        return len(self._returned)
+
+    def take_returned(self, limit: int | None = None) -> list[Any]:
+        """Up to ``limit`` handed-back futures nothing else holds any more.
+
+        One LMCache still holds waits for its next submission rather than
+        leave the drop to that submission, on this thread.
+        """
+        unshared = []
+        with self._returned_lock:
+            for _ in range(len(self._returned)):
+                if limit is not None and len(unshared) >= limit:
+                    break
+                future = self._returned.popleft()
+                if sys.getrefcount(future) <= _SOLE_OWNER_REFCOUNT:
+                    unshared.append(future)
+                else:
+                    self._returned.append(future)
+        return unshared
 
 
 class _ProducerFences:
@@ -127,7 +149,7 @@ class _ProducerFences:
         return retired
 
 
-class _TransferThread:
+class _TransferThread(_Returned):
     """Runs queued transfer submissions in order on one thread.
 
     With ``poll``, also a round of polls whenever the queue runs dry or the
@@ -139,6 +161,7 @@ class _TransferThread:
     def __init__(
         self, name: str, poll: Callable[[_TransferThread], bool] | None = None
     ) -> None:
+        super().__init__()
         self._queue: queue.SimpleQueue = queue.SimpleQueue()
         self._idle = threading.Condition()
         self._outstanding = 0
@@ -154,7 +177,6 @@ class _TransferThread:
         self._rounds_requested = 0
         self._poll_failed = False
         self._in_flight = False
-        self._returned: deque[Any] = deque()
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
         self._thread.start()
 
@@ -206,26 +228,6 @@ class _TransferThread:
                 self._error = exc
             if poll:
                 self._poll_failed = True
-
-    def hand_back(self, future: Any) -> None:
-        """A future a poll finished, for the forward thread to drop."""
-        if future is not None:
-            with self._spent_lock:
-                self._returned.append(future)
-
-    @property
-    def returned(self) -> int:
-        """Handed-back futures not yet taken."""
-        return len(self._returned)
-
-    def take_returned(self, limit: int | None = None) -> list[Any]:
-        """Up to ``limit`` handed-back futures nothing else holds any more.
-
-        One LMCache still holds waits for its next submission rather than
-        leave the drop to that submission, on this thread.
-        """
-        with self._spent_lock:
-            return take_unshared(self._returned, limit)
 
     def request_round(self) -> int:
         """Ask for a round after the submission in progress; its number."""

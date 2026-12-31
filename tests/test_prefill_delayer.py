@@ -969,12 +969,18 @@ class TestPrefillDecodeInterval:
         assert d._stat_hold_decode_interval == 0
 
 
-def _held_passes(d, queued, later=None):
+def _held_passes(d, queued, later=None, partial=0):
     """Decode passes the interval holds after a prefill-only forward, with
-    `queued` requests waiting on the arming tick (`later` on the ticks after)."""
+    `queued` fresh requests waiting on the arming tick (`later` on the ticks
+    after) beside `partial` resumable partials."""
     d.notify_prefill_executed()
     n = 0
-    while not call(d, pending_tokens=MAX_BATCHED, queued_requests=queued):
+    while not call(
+        d,
+        pending_tokens=MAX_BATCHED,
+        waiting_requests=queued + partial,
+        partial_requests=partial,
+    ):
         queued = queued if later is None else later
         n += 1
         assert n < 100
@@ -1002,6 +1008,8 @@ class TestWhenQueuedDecodeInterval:
         # Only the arming tick's queue picks the interval.
         assert _held_passes(d, queued=0, later=5) == 12
         assert _held_passes(d, queued=2, later=0) == 10
+        # Partials are not queued requests.
+        assert _held_passes(d, queued=1, partial=1) == 12
 
     def test_capped_off_at_zero_and_local_only(self):
         def when_queued(**kw):
@@ -1154,7 +1162,9 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     assert d.prefill_ramp is armed
 
 
-@pytest.mark.parametrize("raw, when_queued", [("3", 3), ("0", None), ("", None)])
+@pytest.mark.parametrize(
+    "raw, when_queued", [("3", 3), ("0", None), ("", None), ("-3", None), ("x", None)]
+)
 def test_engine_core_passes_the_when_queued_interval_env(monkeypatch, raw, when_queued):
     d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED=raw)
     assert d.prefill_decode_interval_when_queued == when_queued

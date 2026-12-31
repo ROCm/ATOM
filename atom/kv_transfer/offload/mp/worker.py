@@ -73,8 +73,8 @@ from atom.kv_transfer.offload.mp.transfer import (
 )
 from atom.kv_transfer.offload.mp.transfer_thread import (
     _ProducerFences,
+    _Returned,
     _TransferThread,
-    take_unshared,
 )
 from atom.utils import envs
 
@@ -93,11 +93,6 @@ _LAST_LOOK_WAIT_S = 0.001
 # once this many are held.
 _RETURNED_FUTURES_CAP = 8192
 _RETURNED_FUTURES_BATCH = 64
-# OFFLOAD_MP_DEFER_EVENT_DESTROY: held objects dropped per step boundary while
-# the stream is idle. Each destroy waits for the process's GPU work (not timed
-# on this code), so below the held cap a request arriving at an idle engine
-# waits for at most this many.
-_HELD_IDLE_BATCH = 8
 
 
 def _takes_recorded_events(adapter: Any) -> bool:
@@ -120,10 +115,11 @@ class LMCacheMPConnector(KVConnectorBase):
     # load then names and no save may. Here the image stays in the PAGE units a
     # load fills, and the backend restores it from there.
     restores_into_slot = False
-    # OFFLOAD_MP_DEFER_EVENT_DESTROY: finished transfers' futures and replaced
-    # fences, i.e. the interprocess events they hold, kept until `_drop_held`;
-    # None when off.
-    _held: deque[Any] | None = None
+    # OFFLOAD_MP_DEFER_EVENT_DESTROY: where finished transfers' futures and
+    # replaced fences, i.e. the interprocess events they hold, wait for
+    # `_settle_transfer_thread`; the transfer thread once one runs, which holds
+    # its polls' futures the same way. None when off.
+    _held: _Returned | None = None
 
     def __init__(self, config: Any, *, transfers_off_step: bool = False) -> None:
         _validate_mp_config(config)
@@ -182,7 +178,7 @@ class LMCacheMPConnector(KVConnectorBase):
         self._queued_requests: dict[str, int] = {}
         self._polled = KVConnectorOutput()
         if envs.OFFLOAD_MP_DEFER_EVENT_DESTROY:
-            self._held = deque()
+            self._held = _Returned()
 
     def register_kv_caches(
         self,
@@ -488,6 +484,8 @@ class LMCacheMPConnector(KVConnectorBase):
         self._transfer = _TransferThread(
             f"mp-transfer-{rank}", poll=self._poll_round if off_step else None
         )
+        if self._held is not None:
+            self._held = self._transfer
         logger.info(
             "LMCache MP transfer thread started rank=%d polls=%s", rank, off_step
         )
@@ -555,18 +553,20 @@ class LMCacheMPConnector(KVConnectorBase):
 
         Drops the events finished submissions referenced (an interprocess
         event must not be destroyed on that thread) and the futures its polls
-        finished, and surfaces a submission that raised.
+        finished, and surfaces a submission that raised. Without a transfer
+        thread, drops what `_hold` kept by the same rule.
         """
         transfer = self._transfer
-        if transfer is None:
-            return
-        transfer.take_spent()
-        if transfer.returned:
+        if transfer is not None:
+            transfer.take_spent()
+        held = transfer if transfer is not None else self._held
+        if held is not None and held.returned:
             if torch.cuda.current_stream().query():
-                transfer.take_returned()
-            elif transfer.returned > _RETURNED_FUTURES_CAP:
-                transfer.take_returned(_RETURNED_FUTURES_BATCH)
-        transfer.raise_error()
+                held.take_returned()
+            elif held.returned > _RETURNED_FUTURES_CAP:
+                held.take_returned(_RETURNED_FUTURES_BATCH)
+        if transfer is not None:
+            transfer.raise_error()
 
     def _block_slice(self, req: MPReqMeta, start: int, end: int) -> list[int]:
         if start < 0 or end < start:
@@ -831,42 +831,23 @@ class LMCacheMPConnector(KVConnectorBase):
         if self._fences is not None:
             retired = self._fences.release_retired()
             if self._held is not None and retired:
-                self._held.extend(retired)
-        self._drop_held()
+                for fence in retired:
+                    self._held.hand_back(fence)
 
     def _hold(self, future: Any) -> None:
-        """Keep a finished transfer's future, and the interprocess events it
-        holds, for `_drop_held` (OFFLOAD_MP_DEFER_EVENT_DESTROY); otherwise
-        let it go now."""
-        if self._held is not None and future is not None:
-            self._held.append(future)
-
-    def _drop_held(self) -> None:
-        """Drop held futures and fences, only those nothing else holds.
+        """Keep a finished transfer's future or a replaced fence, and the
+        interprocess events it holds, for `_settle_transfer_thread`
+        (OFFLOAD_MP_DEFER_EVENT_DESTROY); otherwise let it go now.
 
         Destroying an interprocess event waits for the process's GPU work. On
         the step path -- LMCache prunes finished futures, and evicts exported
         fences from its ring, inside the next submission, which runs before
         the next forward is enqueued -- the GPU idles while that forward is
-        prepared. Held here, the last reference goes while the stream is idle,
-        `_HELD_IDLE_BATCH` a step boundary, or at any boundary past
-        `_RETURNED_FUTURES_CAP` held; one LMCache still holds stays for a later
-        boundary rather than be destroyed in its next submission.
+        prepared. Held, the last reference goes at a step boundary while the
+        stream is idle, as a polling transfer thread's futures do.
         """
-        held = self._held
-        if not held:
-            return
-        # Past the cap any boundary drops back to it: on a busy stream those
-        # destroys land on the step path again, but what is held stays bounded.
-        over = len(held) - _RETURNED_FUTURES_CAP
-        if torch.cuda.current_stream().query():
-            budget = max(_HELD_IDLE_BATCH, over)
-        elif over > 0:
-            budget = over
-        else:
-            return
-        # The taken list is the last holder; it goes when this returns.
-        take_unshared(held, budget)
+        if self._held is not None:
+            self._held.hand_back(future)
 
     def _poll_entries(
         self,
