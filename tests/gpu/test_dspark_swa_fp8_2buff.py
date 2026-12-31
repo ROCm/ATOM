@@ -88,7 +88,16 @@ def test_write_then_gather_roundtrip():
     main_kv = torch.randn(bs, V4_DIM_QK, dtype=torch.bfloat16, device=dev)
     k_packed, k_rope = quantize_bf16_to_v4_2buff_triton(main_kv.contiguous())
     swa_write_2buff_prepacked(
-        k_packed, k_rope, anchor.clone(), cu, slots, nope, rope, params, 1
+        k_packed,
+        k_rope,
+        anchor.clone(),
+        cu,
+        slots,
+        nope,
+        rope,
+        params,
+        1,
+        batch_id_per_q_token=torch.arange(bs, dtype=torch.int32, device=dev),
     )
     window = dspark_paged_window_gather_2buff(nope, rope, slots, anchor, W, params)
     torch.cuda.synchronize()

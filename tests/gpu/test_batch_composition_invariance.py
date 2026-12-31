@@ -56,7 +56,16 @@ def _run_swa(torch, geo, swa_write, ratio, seqs, window):
     plane = torch.zeros(geo.plane_rows, _HEAD_DIM, dtype=torch.bfloat16, device=dev)
     # What deepseek_v4.py passes: the window, capped by the batch's longest seq.
     wpb = min(window, max(n for _, n, _, _ in seqs))
-    swa_write(kv, positions, cu, slots, plane, geo.window_params(ratio), wpb)
+    swa_write(
+        kv,
+        positions,
+        cu,
+        slots,
+        plane,
+        geo.window_params(ratio),
+        wpb,
+        batch_id_per_q_token=torch.zeros_like(positions),
+    )
     torch.cuda.synchronize()
     return plane
 
