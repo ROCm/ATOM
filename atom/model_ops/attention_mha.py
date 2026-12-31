@@ -1429,8 +1429,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self._decode_select_supported = decode_select_supported
         # The sparse PA writes o_proj's per-token FP8 input itself (aiter #7401)
         # on a GPU without gluon, whose sparse PA is FlyDSL's on every call, and
-        # over an FP8 KV cache, the one measured. One KV head: a token's row is
-        # then one PA sequence, which its one descale must cover.
+        # over what `--kv-cache-dtype fp8` gives a sparse layer: the FP8 cache, the
+        # one measured, or the NVFP4 K/V pool. One KV head: a token's row is then
+        # one PA sequence, which its one descale must cover.
         self.supports_output_quant = (
             self.kv_cache_dtype == "fp8"
             and num_kv_heads == 1
@@ -1460,7 +1461,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         ``[q | k | v | index_q | index_k]``. Writes:
           * normed+roped main K/V          -> the K/V cache: SHUFFLE (asm_layout=True),
                                               or one MXFP4 page per (page, kv head)
-                                              under ``kv_cache_dtype == "fp4"``
+                                              under ``kv_cache_dtype == "fp4"``; for
+                                              the NVFP4 K/V pool the step's stage, from
+                                              which ``kv_nvfp4_store`` writes the pool's
+                                              data and scale planes
           * normed+roped index_k           -> index_cache (page-128, or FP4 pages)
           * fp8 per-token dequant scales   -> k_scale / v_scale (fp8 SHUFFLE only;
                                               FP4 pages carry their own scales)
@@ -1760,9 +1764,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
         Prefill and decode both: select per-(token/request) top-k index blocks
         (fusing the page-16 sparse block-table emit), then run the selected
-        paged-attention backend over the cache (SHUFFLE, or the MXFP4 pages through
-        ``sparse_pa_mxfp4``). fp8 vs bf16 follows the
-        cache dtype inside the runners. Consumes ``self._index_q`` from rope_cache.
+        paged-attention backend over the cache (SHUFFLE, the MXFP4 pages through
+        ``sparse_pa_mxfp4`` or the NVFP4 K/V pool through ``nvfp4_sparse_attention``).
+        fp8 vs bf16 follows the cache dtype inside the runners. Consumes
+        ``self._index_q`` from rope_cache.
         """
         if fwd_ctx.context.is_prefill:
             return self._sparse_prefill

@@ -948,9 +948,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             # SparseMHAPagedAttentionImpl.rope_cache re-views as page-16 at attention
             # time; under `--kv-cache-dtype fp4`, scale-less MXFP4 pages (8704 B a page
             # and kv head), under `nvfp4` NVFP4 pages (data and scales in one buffer,
-            # 18432 B a page and kv head), used as they are. Only the separate
-            # indexer-key cache is
-            # bound here; each sparse layer has its own row in that second space.
+            # 18432 B a page and kv head), used as they are; under
+            # ATOM_M3_SPARSE_KV_NVFP4 page-128 NVFP4 data and scale planes. Only the
+            # separate indexer-key cache is bound here; each sparse layer has its own
+            # row in that second space.
             runner = self.model_runner
             pool = next(p for p in self.kv_pools.values() if p.extra_fields)
             spec = self._index_cache_spec(self.block_size * self.block_ratio)

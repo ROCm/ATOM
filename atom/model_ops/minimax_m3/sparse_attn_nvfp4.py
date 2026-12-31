@@ -27,8 +27,9 @@ gfx1250) is another layout, per kv head:
 :func:`nvfp4_sparse_attention` runs aiter's FlyDSL paged decode over it, the operator
 the FP8 sparse path runs on gfx1250: every (row, kv head) is a length-1 sequence with
 its own compacted table of selected pages, and the plan's partitions merge in the
-kernel or the reducer. The top-k selectors emit that table in the launch that selects
-(``pages_per_block`` = ``block_page_stride`` = 1). aiter decides which shapes it serves.
+kernel or the reducer. The top-k selection emits that table (``pages_per_block`` =
+``block_page_stride`` = 1), in the same launch except where aiter's selector serves the
+step. aiter decides which shapes the attention serves.
 """
 
 import torch

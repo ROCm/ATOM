@@ -5,7 +5,8 @@
 
 NVFP4 here is e2m1 data with one e4m3 scale per 16 elements, and (K, V only) one
 fp32 *global* scale per layer that lives outside the page. A page is one buffer
-holding data and scales, 128 tokens of head_dim 128.
+holding data and scales, 128 tokens of head_dim 128. The K/V pool of
+``ATOM_M3_SPARSE_KV_NVFP4`` is another layout, with neither: :class:`TokenNvfp4Layout`.
 
 Index page, one per block (9216 B)::
 
