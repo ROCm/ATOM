@@ -42,6 +42,8 @@ PROMPTS = json.loads(
 FULL, KEEP, CLIP_SECONDS, LARGEST = PROMPTS[1], (0, 5, 10, 15), 5.0, Clip()
 
 os.makedirs(args.out, exist_ok=True)
+# So that a run that fails leaves no earlier report for judge.py to read.
+Path(args.out, "result.json").unlink(missing_ok=True)
 runner, rank, world = start(args.out)
 dev, pipe = runner.device, runner.pipeline
 say = (lambda *a: print(*a, flush=True)) if rank == 0 else (lambda *a: None)

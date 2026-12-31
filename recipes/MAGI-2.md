@@ -85,8 +85,8 @@ and after, **on the same machine**:
 export NODE=$(hostname)                       # inside a container, pass the host's name
 RUN="torchrun --standalone --nproc-per-node 8 tools/magi2/suite.py"
 $RUN out/ref                                  # without the change
-$RUN out/new --ref out/ref                    # with it
-python tools/magi2/judge.py out/ref out/new   # exit code 0 is a pass
+# With it. Exit code 0 is a pass.
+$RUN out/new --ref out/ref && python tools/magi2/judge.py out/ref out/new
 ```
 
 It checks, in this order:
@@ -95,9 +95,10 @@ It checks, in this order:
    compared with one step. Then every layer is checked alone, all fed the same
    embedding. The second check is the sharper one: differences grow through 40
    layers, and a fault in one layer can hide below the noise of a whole step.
-2. **Speed and memory** of a 10 s 720p clip. Compared only when both runs were
-   on one machine, because machines differ by more than most changes gain. The
-   slowest GPU is reported: it sets the pace of all of them.
+2. **Speed and memory** of a 10 s 720p clip. Speed is compared only when both
+   runs were on one machine, because machines differ by more than most changes
+   gain. The slowest GPU is reported: it sets the pace of all of them. Memory
+   is that of the fullest GPU and is always compared.
 3. **Eight 5 s clips** with fixed prompts and seeds: NaN, frozen or silent
    clips, jumps, and large shifts in brightness, sharpness, motion or loudness.
    This finds broken clips, not slightly worse ones.
@@ -109,8 +110,8 @@ change pass.
 A change that trades accuracy for speed (lower precision, sparse attention,
 skipped steps) uses `--lossy --blind out/pairs`. The step and layer numbers are
 then printed but do not fail the run (the text-feature limit still does), and
-people compare the clip pairs without knowing which side is new: `NAME.mp4` shows both, `NAME-left.mp4` and `NAME-right.mp4` have the
-sound.
+people compare the clip pairs without knowing which side is new: `NAME.mp4`
+shows both, `NAME-left.mp4` and `NAME-right.mp4` have the sound.
 
 `suite.py out/ref --selftest` also breaks the model on purpose and prints what
 the numbers part sees. Run it after changing the suite.
