@@ -14,7 +14,11 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from atom.model_loader.weight_utils import SafetensorsShards, safetensors_header
+from atom.model_loader.weight_utils import (
+    SafetensorsShards,
+    local_model_dir,
+    safetensors_header,
+)
 from atom.model_ops.engram.tables import HostEmbeddingTable
 
 from .config import AttentionMode, build_attention_topology
@@ -90,6 +94,34 @@ class LocalWeight:
         return tuple(shape)
 
 
+def draft_linears_converted(model) -> bool | None:
+    """Whether the checkpoint `model` (a directory, or a hub id resolved by
+    `local_model_dir`) stores the draft's linears as FP4PTPC's per-channel FP8
+    (`weight_scale`) instead of native blocks (`scale`). None when its weights
+    are not there to tell: not a local checkpoint, such as a hub id not
+    downloaded yet, or a snapshot holding only the `config.json` that reading
+    the config fetched (`resolve_fp4ptpc_draft` asks again later)."""
+    directory = local_model_dir(str(model))
+    if not directory or not Path(directory).is_dir():
+        return None
+    shards = SafetensorsShards(directory)
+    if shards.index is None and not shards.shards:
+        return None
+    return "mtp.0.attn.wkv.weight_scale" in shards.weight_map
+
+
+def resolve_fp4ptpc_draft(config, model) -> bool:
+    """`config.fp4ptpc_draft`, asking the checkpoint `model` again when the
+    config was read before its weights were there (None), and recording the
+    answer on `config`. Called where the format is used, after the backbone's
+    weights are loaded: the checkpoint schema and the draft's construction. A
+    checkpoint that still cannot tell reads as the published conversion."""
+    converted = getattr(config, "fp4ptpc_draft", False)
+    if converted is None:
+        converted = config.fp4ptpc_draft = draft_linears_converted(model)
+    return bool(converted)
+
+
 def checkpoint_schema(config) -> dict[str, WeightSpec]:
     """Build the exact parameter set from topology, independently of shard names."""
     specs = {}
@@ -129,6 +161,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
     # The format of a backbone linear the FP4PTPC conversion covers
     # (`layers.converted_linear_spec`).
     backbone_linear = per_channel_linear if config.fp4ptpc else linear
+    draft_converted = config.fp4ptpc and getattr(config, "fp4ptpc_draft", False)
     d, h, hd = config.hidden_size, config.num_attention_heads, config.head_dim
     hc, mid = config.hc_mult, config.moe_intermediate_size
     for name in ("embed", "head"):
@@ -141,8 +174,9 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
             layer.layer_id - config.num_hidden_layers if draft else layer.layer_id
         )
         prefix = f"{'mtp' if draft else 'layers'}.{layer_id}"
-        # The draft's linears stay native in an FP4PTPC checkpoint.
-        converted = linear if draft else backbone_linear
+        # The draft's linears stay native in the published FP4PTPC conversion;
+        # a checkpoint that converted them too says so (`fp4ptpc_draft`).
+        converted = backbone_linear if not draft or draft_converted else linear
         for sublayer in ("attn", "ffn"):
             add(f"{prefix}.{sublayer}_norm.weight", (d,), scope=scope)
             mixes = hc * (hc + 2)
@@ -251,7 +285,7 @@ def checkpoint_schema(config) -> dict[str, WeightSpec]:
                 )
                 add(prefix + ".norm.weight", (d,), scope=scope)
             if layer_id == 0:
-                linear(
+                (backbone_linear if draft_converted else linear)(
                     prefix + ".main_proj",
                     d,
                     d * len(config.dspark_target_layer_ids),

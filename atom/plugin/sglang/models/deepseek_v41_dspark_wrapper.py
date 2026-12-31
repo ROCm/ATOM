@@ -141,7 +141,7 @@ def _speculative_algorithm():
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     """SGLang's DSpark draft contract, backed by ATOM's ``DeepseekV41DSpark``."""
 
-    # ATOM owns the draft's quantization (block-32 FP8 dense, FP4 experts).
+    # ATOM owns the draft's quantization (block-32 FP8 dense, or per-channel FP8 when fp4ptpc_draft is set; FP4 experts).
     sglang_skip_quant_config = True
     # The block's row 0 is the bonus token: SGLang samples five rows from it.
     sample_from_anchor = True
@@ -282,6 +282,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         SGLang's iterator is not read."""
         del weights
         from atom.model_loader.loader import load_model
+        from atom.models.deepseek_v41.config import draft_load_config
 
         target = self.target_atom_config
         speculative = target.speculative_config
@@ -289,7 +290,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             loaded = load_model(
                 self.model,
                 target.model,
-                speculative.draft_model_hf_config,
+                draft_load_config(speculative.draft_model_hf_config),
                 target.load_dummy,
                 True,
             )

@@ -46,7 +46,11 @@ def test_zero_expert_rows_sort_and_replay(monkeypatch, rows, router, shared):
     meta_ids[:, top_k:] = experts
     monkeypatch.setattr(topK, "aiter_topK_meta_data", (meta_w, meta_ids))
     layer = SimpleNamespace(
-        expert_layout=SimpleNamespace(mode=SharedExpertMode.LEGACY_AITER), top_k=top_k
+        expert_layout=SimpleNamespace(
+            mode=SharedExpertMode.LEGACY_AITER, num_routed=experts
+        ),
+        num_fused_shared_experts=shared,
+        top_k=top_k,
     )
 
     def route_and_sort():
