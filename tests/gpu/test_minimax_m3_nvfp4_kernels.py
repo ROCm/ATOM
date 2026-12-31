@@ -6,9 +6,12 @@
 
 - the values the K/V store kernel wrote, dequantized, equal a torch quantizer's;
   padding is skipped;
-- the attention (gfx1250) against softmax attention over the dequantized cache;
-- the step staging the fused writer takes.
+- a layer's write of a step (gfx1250), at scattered slots, against the fused kernel's
+  own BF16 write;
+- the attention (gfx1250) against softmax attention over the dequantized cache.
 """
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -62,6 +65,112 @@ def test_kv_store_matches_torch_and_skips_padding(heads):
             got = dequant(p[:, h], s[:, h]).view(blocks * PAGE, D)
             assert torch.equal(got[slots[ok]], quantize_ref(src[:, h])[ok])
             assert int(p[:, h].reshape(blocks * PAGE, -1)[~written].sum()) == 0
+
+
+def norm():
+    weight = torch.rand(D, device=DEV, dtype=torch.bfloat16) + 0.5
+    return SimpleNamespace(weight=weight, variance_epsilon=1e-6)
+
+
+@pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize("kv_heads", [1, 4])
+def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
+    """`rope_cache` over more than one stage page, on a pool smaller than the stage."""
+    import aiter
+
+    from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
+    from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
+
+    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+    # Reads the engine's config, which a layer on its own has not.
+    monkeypatch.setattr("atom.distributed.indexer_cp.indexer_cp_enabled", lambda: False)
+    torch.manual_seed(2)
+    heads, pages, tokens, rotary_dim = 16 * kv_heads, 4, 300, 64
+    rope = torch.nn.Module()
+    angles = torch.rand(4096, 1, 1, rotary_dim // 2, device=DEV) * 6
+    rope.register_buffer("cos_cache", angles.cos().bfloat16())
+    rope.register_buffer("sin_cache", angles.sin().bfloat16())
+    rope.rotary_dim = rotary_dim
+    impl = SparseMHAPagedAttentionImpl(
+        heads,
+        D,
+        D**-0.5,
+        kv_heads,
+        kv_cache_dtype="fp8",
+        index_cache_dtype="fp8",
+        rotary_emb=rope,
+        q_norm=norm(),
+        k_norm=norm(),
+        index_q_norm=norm(),
+        index_k_norm=norm(),
+        index_head_dim=D,
+        topk=16,
+    )
+    fp8 = aiter.dtypes.fp8
+    impl.index_cache = torch.zeros(pages, PAGE, D, device=DEV, dtype=fp8)
+    stage = torch.full((6, 2, PAGE, kv_heads, D), 99.0, device=DEV)
+    impl.kv_stage = stage.bfloat16()
+    impl.kv_stage_slots = torch.arange(6 * PAGE, device=DEV)
+    planes = [
+        torch.zeros(pages, kv_heads, PAGE, D // n, dtype=torch.uint8, device=DEV)
+        for n in (2, 16, 2, 16)
+    ]  # K payload, K scales, V payload, V scales
+    slots = torch.randperm(pages * PAGE, device=DEV)[:tokens]
+    slots[[7, 299]] = -1  # padding
+    width = (heads + 3 * kv_heads + 1) * D
+    qkv = torch.randn(tokens, width, device=DEV).bfloat16()
+    position = torch.arange(tokens, device=DEV) + 5
+    layer = SimpleNamespace(
+        k_cache=planes[0], k_scale=planes[1], v_cache=planes[2], v_scale=planes[3]
+    )
+    ctx = SimpleNamespace(
+        attn_metadata=SimpleNamespace(slot_mapping=slots),
+        kv_cache_data={"layer_0": layer},
+    )
+    q = impl.rope_cache(None, None, None, qkv.clone(), position, ctx)[0]
+
+    # The same kernel writing BF16 rows straight at the slots.
+    want_k = torch.zeros(pages, PAGE, kv_heads, D, device=DEV, dtype=torch.bfloat16)
+    want_v, want_index = torch.zeros_like(want_k), torch.zeros_like(impl.index_cache)
+    want_q = torch.empty(tokens, heads * D, device=DEV, dtype=torch.bfloat16)
+    want_index_q = torch.empty(tokens, kv_heads * D, device=DEV, dtype=torch.bfloat16)
+    aiter.fused_qknorm_idxrqknorm(
+        qkv,
+        impl.q_norm.weight,
+        impl.k_norm.weight,
+        _minimax_m3_cos_sin_cache(rope, qkv),
+        position,
+        heads,
+        kv_heads,
+        rotary_dim,
+        1e-6,
+        impl.index_q_norm.weight,
+        impl.index_k_norm.weight,
+        kv_heads,
+        slots,
+        want_k,
+        want_v,
+        want_index,
+        PAGE,
+        want_q,
+        want_index_q,
+        slots,
+        kv_cache_dtype="auto",
+        index_cache_dtype="fp8",
+        asm_layout=False,
+    )
+    torch.cuda.synchronize()
+    kept = slots[slots >= 0]
+    page, row = kept // PAGE, kept % PAGE
+    written = torch.zeros(pages * PAGE, dtype=torch.bool, device=DEV)
+    written[kept] = True
+    for (payload, scale), want in ((planes[:2], want_k), (planes[2:], want_v)):
+        got = dequant(payload, scale).transpose(1, 2)
+        assert torch.equal(got[page, row], quantize_ref(want[page, row]))
+        assert not payload.transpose(1, 2).flatten(0, 1)[~written].any()
+    assert torch.equal(q.flatten(1), want_q)
+    assert torch.equal(impl._index_q.flatten(1), want_index_q)
+    assert torch.equal(impl.index_cache.view(torch.uint8), want_index.view(torch.uint8))
 
 
 def attention_case(kv_heads, rows=96, full_pages=48, topk=16):
@@ -128,93 +237,3 @@ def test_attention_matches_the_dequantized_reference(kv_heads, plan_rows, monkey
     # aiter multiplies V by FP8 weights; a wrong page, head, length or scale is
     # an error of 0.1 or more here.
     torch.testing.assert_close(out.float(), want, atol=5e-2, rtol=2e-2)
-
-
-def test_step_staging_fits_a_small_fp8_index_pool():
-    """NVFP4 KV with an FP8 index: the writer checks the index pool against the KV
-    pages it is given, so it gets only the step's staging pages, not the whole
-    buffer (sized for max_num_batched_tokens), which the pool may be smaller than."""
-    import aiter
-
-    from atom.model_ops.attention_mha import _step_stage
-
-    torch.manual_seed(10)
-    T, heads, rot = 1, 16, 64
-    kv_stage = torch.zeros(4, 2, PAGE, 1, D, dtype=torch.bfloat16, device=DEV)
-    index_pool = torch.zeros(2, PAGE, D, dtype=torch.float8_e4m3fn, device=DEV)
-    qkv = torch.randn(T, (heads + 4) * D, dtype=torch.bfloat16, device=DEV)
-    w = [torch.randn(D, dtype=torch.bfloat16, device=DEV) * 0.1 for _ in range(4)]
-    cos_sin = torch.randn(4096, rot, dtype=torch.bfloat16, device=DEV)
-    pos = torch.zeros(T, dtype=torch.int64, device=DEV)
-    slots = torch.arange(T, dtype=torch.int64, device=DEV)
-
-    def write(stage):
-        q_out = torch.empty(T, heads * D, dtype=torch.bfloat16, device=DEV)
-        index_q = torch.empty(T, D, dtype=torch.bfloat16, device=DEV)
-        aiter.fused_qknorm_idxrqknorm(
-            qkv, w[0], w[1], cos_sin, pos, heads, 1, rot, 1e-6, w[2], w[3], 1,
-            slots, stage[:, 0], stage[:, 1], index_pool, PAGE, q_out, index_q,
-            slots, kv_cache_dtype="auto", index_cache_dtype="fp8",
-            k_scale=None, v_scale=None, asm_layout=False,
-        )  # fmt: skip
-
-    # AITER's host check (index_cache.numel() >= kv pages * 128 * 128) aborts the
-    # process on failure, so the whole buffer is checked by its arithmetic only.
-    assert index_pool.numel() < kv_stage.shape[0] * PAGE * D
-    step = _step_stage(kv_stage, T, page_dim=2)
-    assert step.shape[0] == 1
-    write(step)
-    torch.cuda.synchronize()
-    assert kv_stage[0, 0, 0].abs().sum() > 0  # the token's K landed in page 0
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_quant_stage_follows_the_model_dtype(dtype):
-    """The fused writer stores the staged rows in qkv's dtype under "auto", so
-    the staging buffer must be the model's dtype (fp16 models too)."""
-    from types import SimpleNamespace
-
-    from atom.model_ops.attentions.aiter_attention import AiterAttentionMetadataBuilder
-
-    builder = AiterAttentionMetadataBuilder.__new__(AiterAttentionMetadataBuilder)
-    builder.block_size = PAGE
-    builder.model_runner = SimpleNamespace(
-        config=SimpleNamespace(
-            max_num_batched_tokens=300,
-            max_num_seqs=64,
-            speculative_config=SimpleNamespace(num_speculative_tokens=7),
-            torch_dtype=dtype,
-        )
-    )
-    stage, slots = builder._quant_stage("kv", (2, PAGE, 1, D))
-    # 300 tokens bound every step (capture drops decode buckets past
-    # max_schedulable_decode_bs), so 64 seqs x 8 rows never reach the stage.
-    assert stage.dtype == dtype and stage.shape == (3, 2, PAGE, 1, D)
-    assert torch.equal(slots, torch.arange(384, device=slots.device))
-
-
-def test_nvfp4_stage_is_the_step_bound_not_the_seq_count():
-    """max_num_seqs 512 x 8 verify rows is 32 pages, but max_num_batched_tokens
-    1024 caps every step (and capture) at 8: a 16-page FP8 index pool fits."""
-    from types import SimpleNamespace
-
-    from atom.config import m3_nvfp4_stage_unsupported_reason
-    from atom.model_engine.mixed_budget import max_schedulable_decode_bs
-    from atom.model_ops.attentions.aiter_attention import AiterAttentionMetadataBuilder
-
-    builder = AiterAttentionMetadataBuilder.__new__(AiterAttentionMetadataBuilder)
-    builder.block_size = PAGE
-    builder.model_runner = SimpleNamespace(
-        config=SimpleNamespace(
-            max_num_batched_tokens=1024,
-            max_num_seqs=512,
-            speculative_config=SimpleNamespace(num_speculative_tokens=7),
-            torch_dtype=torch.bfloat16,
-        )
-    )
-    stage, _ = builder._quant_stage("kv", (2, PAGE, 1, D))
-    assert stage.shape[0] == 8
-    # The largest captured decode bucket fits the stage.
-    assert max_schedulable_decode_bs(512, 1024, 8) * 8 <= stage.shape[0] * PAGE
-    assert m3_nvfp4_stage_unsupported_reason(stage.shape[0], 16) is None
-    assert m3_nvfp4_stage_unsupported_reason(stage.shape[0], 7) is not None

@@ -52,9 +52,14 @@ def mods():
         sys.modules.update(saved)
 
 
-def _writes_mxfp8(mods, *, kv_format="nvfp4", o_proj=None, **attn_fields):
-    attn = SimpleNamespace(impl=SimpleNamespace(kv_format=kv_format), **attn_fields)
-    o_proj = SimpleNamespace(**{"native_a8_group_rows": 1, **(o_proj or {})})
+def _writes_mxfp8(mods, *, pool=True, o_proj=(), sp_columns=None):
+    layout = mods.load("atom.model_ops.minimax_m3.nvfp4_pages").TOKEN_NVFP4
+    attn = SimpleNamespace(
+        impl=SimpleNamespace(kv_layout=layout if pool else None), sp_columns=sp_columns
+    )
+    o_proj = SimpleNamespace(
+        **{"native_a8_group_rows": 1, "runs_bf16": False, **dict(o_proj)}
+    )
     return mods.model._sparse_attention_writes_mxfp8(attn, o_proj)
 
 
@@ -65,7 +70,7 @@ def test_the_pool_writes_a_native_o_projs_input(mods):
 @pytest.mark.parametrize(
     "case",
     [
-        {"kv_format": ""},  # the fp8 KV
+        {"pool": False},  # the fp8 KV
         {"o_proj": {"native_a8_group_rows": None}},
         {"o_proj": {"runs_bf16": True}},  # refuses a quantized input
         {"sp_columns": (0, 1)},  # Ulysses SP gathers BF16 heads
@@ -94,10 +99,15 @@ def layer(mods):
             return "codes", "scales"
 
     layer.__dict__.update(
-        q_size=4, kv_size=2, index_q_size=1, idx_head_dim=1, attn_qout=False,
-        project_qkv=lambda x, x_scale=None: x, attn=Attention(),
+        q_size=4,
+        kv_size=2,
+        index_q_size=1,
+        idx_head_dim=1,
+        attn_qout=False,
+        project_qkv=lambda x, x_scale=None: x,
+        attn=Attention(),
         o_proj=lambda x, x_scale=None: (x, x_scale),
-    )  # fmt: skip
+    )
     return layer
 
 
@@ -169,12 +179,20 @@ def _call(mods, monkeypatch, *, rows, bucket, kv_heads, mxfp8):
     out_scale = out_scale.view(sdtype) if mxfp8 else out_scale.float()
     seqs = rows * kv_heads
     nvfp4._flydsl_attention(
-        q, payload, scales, payload, scales,
-        torch.zeros(seqs, 1, dtype=torch.int32), torch.ones(seqs, dtype=torch.int32),
-        D**-0.5, None, None,
-        quantized_output=out.view(torch.float8_e4m3fn), output_scale=out_scale,
+        q,
+        payload,
+        scales,
+        payload,
+        scales,
+        torch.zeros(seqs, 1, dtype=torch.int32),
+        torch.ones(seqs, dtype=torch.int32),
+        D**-0.5,
+        None,
+        None,
+        quantized_output=out.view(torch.float8_e4m3fn),
+        output_scale=out_scale,
         quantized_direct=True,
-    )  # fmt: skip
+    )
     return SimpleNamespace(q=q, out=out, scale=out_scale, seen=seen)
 
 

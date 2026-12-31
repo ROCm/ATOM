@@ -182,8 +182,15 @@ def test_nvfp4_chunked_quantized_output_slices(monkeypatch, planner):
     _run_nvfp4(
         q, kp, ks, table, ctx, md, md, quantized_output=quant, output_scale=scale
     )
-    got = [(kw["quantized_output"].data_ptr(), kw["quantized_output"].shape[0],
-            kw["output_scale"].shape[0], kw["quantized_pad_rows"]) for *_, kw in launches]  # fmt: skip
+    got = [
+        (
+            kw["quantized_output"].data_ptr(),
+            kw["quantized_output"].shape[0],
+            kw["output_scale"].shape[0],
+            kw["quantized_pad_rows"],
+        )
+        for *_, kw in launches
+    ]
     row_bytes = quant[0].numel()
     assert got == [
         (quant.data_ptr(), 4, 4, 0),

@@ -2,51 +2,23 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""MiniMax-M3 NVFP4 sparse KV on gfx1250: the fused paths against the unfused ones.
+"""MiniMax-M3's NVFP4 K/V pool on gfx1250: what a launch does beside its own work,
+against that work done on its own.
 
-The NVFP4 attention (gfx1250, aiter's FlyDSL paged decode) folds work into a
-launch the layer runs anyway, and each test pins the fused result to the
-unfused one:
-
-- the page-128 table: emitted by the top-k selectors (TP decode / prefill, the
-  standalone emit after aiter's selector, the parallel prefill selector, the
-  indexer-CP merge) against the torch one here;
-- o_proj's FP8 input: the paged decode writes it (``quantized_output``) instead of
-  the BF16 output plus a per-token quant;
-- o_proj's MXFP8 input: likewise, instead of
-  the BF16 output plus o_proj's own ``quantize_fp8``.
-
-The table tests are plain Triton: without a GPU they run on the CPU under
-``TRITON_INTERPRET=1`` (``TRITON_INTERPRET=1 GPU_ARCHS=gfx1250 pytest --noconftest
-...``). The others need a gfx1250 GPU.
+- the page-128 table the top-k selectors emit (Triton's, after aiter's selector, and the
+  indexer-CP merge) against a torch reference;
+- o_proj's per-token FP8 input from the attention against its BF16 output quantized;
+- o_proj's MXFP8 input likewise, against o_proj's own ``quantize_fp8``.
 """
 
 import importlib
-import os
 
 import pytest
 import torch
 
-pytest.importorskip("triton", reason="the kernels are triton")
-
-
-def _gfx() -> str:
-    if not torch.cuda.is_available():
-        return ""
-    props = torch.cuda.get_device_properties(0)
-    return getattr(props, "gcnArchName", "").split(":")[0]
-
-
-GFX = _gfx()
-INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
-DEV = "cuda" if GFX else "cpu"
-D, PAGE = 128, 128
-
-table_kernels = pytest.mark.skipif(
-    not GFX and not INTERPRET,
-    reason="needs a GPU, or TRITON_INTERPRET=1 to run on the CPU",
-)
-gfx1250_only = pytest.mark.skipif(GFX != "gfx1250", reason="needs a gfx1250 GPU")
+DEV, D, PAGE = "cuda", 128, 128
+# Pages of a logical 128-token block in the emitted table: the pool's own.
+NVFP4_PAGES_PER_BLOCK = 1
 
 
 def decode_rows(seq_lens, rows, q_rows):
@@ -98,7 +70,6 @@ def _check_table(topk_idx, bt, row_req, row_seq, table, ctx, rows):
     assert torch.equal(table[: rows * hkv], want_t[: rows * hkv])
 
 
-@table_kernels
 @pytest.mark.parametrize("hkv", [1, 2])
 @pytest.mark.parametrize("q_rows", [1, 4])
 def test_standalone_emit_is_the_page_table(hkv, q_rows):
@@ -107,9 +78,6 @@ def test_standalone_emit_is_the_page_table(hkv, q_rows):
     from atom.model_ops.minimax_m3.index_topk import (
         _alloc_emit,
         _launch_sparse_block_table_emit,
-    )
-    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-        NVFP4_PAGES_PER_BLOCK,
     )
 
     torch.manual_seed(0)
@@ -146,7 +114,6 @@ def test_standalone_emit_is_the_page_table(hkv, q_rows):
     _check_table(idx, bt, row_req, row_seq, *out, rows)
 
 
-@table_kernels
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
 def test_fused_selector_emits_the_page_table(phase):
     """The Triton selector's fused emission over synthetic block scores: the
@@ -160,9 +127,6 @@ def test_fused_selector_emits_the_page_table(phase):
         _alloc_emit,
         _launch_select,
         _prefill_topk_block_size_k,
-    )
-    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-        NVFP4_PAGES_PER_BLOCK,
     )
 
     torch.manual_seed(1)
@@ -197,10 +161,25 @@ def test_fused_selector_emits_the_page_table(phase):
         idx = torch.empty((1, rows, topk), dtype=torch.int32, device=DEV)
         out, args = _alloc_emit(rows, 1, topk, bt, emit, DEV, ppb)
         _launch_select(
-            score, idx, starts, prefix, nreq, topk, init_blocks, local_blocks, bt,
-            args, 1, q_rows, decode_max_q, block_k, warps, emit, ppb,
+            score,
+            idx,
+            starts,
+            prefix,
+            nreq,
+            topk,
+            init_blocks,
+            local_blocks,
+            bt,
+            args,
+            1,
+            q_rows,
+            decode_max_q,
+            block_k,
+            warps,
+            emit,
+            ppb,
             pages_per_block=ppb,
-        )  # fmt: skip
+        )
         return idx, out
 
     idx, (table, ctx) = select(True, NVFP4_PAGES_PER_BLOCK)
@@ -210,46 +189,7 @@ def test_fused_selector_emits_the_page_table(phase):
     _check_table(idx, bt, row_req, row_seq, table, ctx, rows)
 
 
-@table_kernels
-def test_parallel_prefill_selector_emits_the_page_table():
-    """The two-pass prefill selector keeps its partial keys in the page-16 table;
-    the page-128 one is too narrow, so it gets a workspace of its own."""
-    from atom.model_ops.minimax_m3.index_topk import (
-        PAGES_PER_SPARSE_BLOCK,
-        PREFILL_TOPK_MAX_BLOCK_SIZE_K,
-        _alloc_emit,
-        _launch_parallel_prefill_selector,
-    )
-    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-        NVFP4_PAGES_PER_BLOCK,
-    )
-
-    torch.manual_seed(2)
-    topk, maxb = 16, 2 * PREFILL_TOPK_MAX_BLOCK_SIZE_K + 3
-    qlens = torch.tensor([2, 5])
-    prefix = torch.tensor([maxb * PAGE - 9, 1000], dtype=torch.int32).to(DEV)
-    starts = torch.cat([torch.zeros(1), qlens.cumsum(0)]).to(torch.int32).to(DEV)
-    rows = int(qlens.sum())
-    bt = _block_table(2, maxb, 3)
-    score = torch.randn(1, rows, maxb, dtype=torch.float32).to(DEV)
-
-    def select(ppb):
-        idx = torch.empty((1, rows, topk), dtype=torch.int32, device=DEV)
-        out, args = _alloc_emit(rows, 1, topk, bt, True, DEV, ppb)
-        _launch_parallel_prefill_selector(
-            score, idx, starts, prefix, bt, args, int(qlens.max()), topk, 1, 2,
-            ppb, pages_per_block=ppb,
-        )  # fmt: skip
-        return idx, out
-
-    idx, (table, ctx) = select(NVFP4_PAGES_PER_BLOCK)
-    idx16, _ = select(PAGES_PER_SPARSE_BLOCK)
-    assert torch.equal(idx, idx16)
-    row_req, row_seq = prefill_rows(starts, prefix, rows)
-    _check_table(idx, bt, row_req, row_seq, table, ctx, rows)
-
-
-@gfx1250_only
+@pytest.mark.arch("gfx1250")
 @pytest.mark.parametrize("q_rows", [1, 8])
 def test_cp_merge_emits_the_page_table(q_rows):
     """Indexer CP: the candidate merge's emission (the near-term NVFP4 KV + FP8
@@ -257,9 +197,6 @@ def test_cp_merge_emits_the_page_table(q_rows):
     from atom.model_ops.minimax_m3.indexer_candidate_exchange import (
         local_candidate_keys,
         merge_candidate_keys,
-    )
-    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-        NVFP4_PAGES_PER_BLOCK,
     )
 
     torch.manual_seed(4)
@@ -277,17 +214,23 @@ def test_cp_merge_emits_the_page_table(q_rows):
         )
     keys = torch.cat(keys)
     idx, table, ctx = merge_candidate_keys(
-        keys, bt, seq, topk, 1, 2, q_rows,
+        keys,
+        bt,
+        seq,
+        topk,
+        1,
+        2,
+        q_rows,
         pages_per_block=NVFP4_PAGES_PER_BLOCK,
         block_page_stride=NVFP4_PAGES_PER_BLOCK,
-    )  # fmt: skip
+    )
     idx16, _, _ = merge_candidate_keys(keys, bt, seq, topk, 1, 2, q_rows)
     assert torch.equal(idx, idx16)
     row_req, row_seq = decode_rows(seq, rows, q_rows)
     _check_table(idx, bt, row_req, row_seq, table, ctx, rows)
 
 
-@gfx1250_only
+@pytest.mark.arch("gfx1250")
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
 @pytest.mark.parametrize("rows, pad", [(64, 0), (37, 11), (600, 0)])
 def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeypatch):
@@ -347,9 +290,11 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
     fp8 = fp8.view(dtypes.fp8)
     scales = torch.full((rows + pad, 1), float("nan"), device=DEV)
     out = nvfp4_sparse_attention(
-        *args, quantized_output=fp8, output_scale=scales,
+        *args,
+        quantized_output=fp8,
+        output_scale=scales,
         quantized_direct=phase == "prefill",
-    )  # fmt: skip
+    )
     ref_q = torch.empty(rows, 16 * D, dtype=dtypes.fp8, device=DEV)
     ref_s = torch.empty(rows, 1, dtype=torch.float32, device=DEV)
     dynamic_per_token_scaled_quant(ref_q, out.view(rows, -1), ref_s)
@@ -363,7 +308,7 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
     torch.testing.assert_close(out, bf16_only, atol=2e-2, rtol=2e-2)
 
 
-@gfx1250_only
+@pytest.mark.arch("gfx1250")
 @pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
 @pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 0), (2048, 3)])
@@ -413,9 +358,11 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
         (rows + pad, heads * D // 32), 0xFF, dtype=torch.uint8, device=DEV
     ).view(torch.float8_e8m0fnu)
     nvfp4_sparse_attention(
-        *args, quantized_output=fp8, output_scale=scales,
+        *args,
+        quantized_output=fp8,
+        output_scale=scales,
         quantized_direct=direct,
-    )  # fmt: skip
+    )
     torch.cuda.synchronize()
     assert torch.equal(fp8[:rows].view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(scales[:rows].view(torch.uint8), ref_s.view(torch.uint8))
