@@ -196,6 +196,23 @@ def test_transfers_only_ready_pages_once_and_waits_for_handoff(pp_size):
         assert c.get_finished().is_empty()
 
 
+def test_a_source_named_again_before_its_first_forward_sends_the_new_blocks():
+    """A tier load that fails moves the prompt into other blocks."""
+    c, state, req, src, dst = producer()
+    meta = ConnectorMetadata()
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+    }
+    meta.add_new_req_to_save(7, [5, 1, 3], params)
+    c.start_load_kv(meta)
+    publish(state, 10)
+    state.finish({"first_token_id": 42, "draft_token_ids": []})
+    dispatch(c, req)
+    assert bytes(dst[0][16:20]) == bytes(src[12:16])  # block 3, not the first 8
+
+
 def test_decode_prefix_is_skipped_even_before_source_blocks_are_available():
     c, state, req, src, dst = producer()
     req.update(num_computed_blocks=1, dst_block_ids=[9, 4])

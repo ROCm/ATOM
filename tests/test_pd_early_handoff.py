@@ -577,6 +577,22 @@ def test_real_scheduler_commit_dispatch_cannot_take_back_early_source(
     assert not connector._chunked_waiting and not connector._pending_early_answers
 
 
+def test_blocks_changed_before_the_first_forward_are_named_again(
+    monkeypatch, seq_factory
+):
+    """A tier load that fails moves the prompt into other blocks."""
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    seq = seq_factory(_prompt(1), kv_transfer_params=p_params("moved"))
+    seq.block_table = new_block_table([0])
+    p.update_state_after_alloc(seq)
+    assert p.build_connector_meta().reqs_to_save[seq.id].local_block_ids == [0]
+    seq.block_table = new_block_table([3])
+    p.note_scheduled_tokens({seq.id: seq}, [1])
+    assert p.build_connector_meta().reqs_to_save[seq.id].local_block_ids == [3]
+
+
 @pytest.mark.parametrize("cleanup", ["answer", "cancel", "forget", "abort"])
 def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cleanup):
     from atom.model_engine.sequence import SequenceStatus, new_block_table
