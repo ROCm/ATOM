@@ -55,9 +55,9 @@ def _attention(nvfp4, monkeypatch, *, rows=ROWS, kv_heads=1, prefill=True, out=N
     base = importlib.import_module("atom.model_ops.base_attention")
     monkeypatch.setattr(pa, "pa_decode", lambda *_args, **kw: launches.append(kw))
     monkeypatch.setattr(gluon, "get_recommended_splits", lambda *_args: 3)
-    monkeypatch.setattr(base, "_flydsl_prepare_explicit_plan", lambda **_kw: None)
+    plan = SimpleNamespace(capacity=1)
+    monkeypatch.setattr(base, "_flydsl_prepare_explicit_plan", lambda **_kw: plan)
     monkeypatch.setattr(base, "_flydsl_plan_scratch", lambda *_a, **_kw: (None,) * 3)
-    monkeypatch.setattr(base, "flydsl_row_chunks", lambda rows, _heads: [(0, rows)])
     sparse = importlib.import_module("atom.model_ops.minimax_m3.sparse_attn")
     monkeypatch.setattr(sparse, "_fp8_output_plan_budget", lambda _device: None)
     heads, seqs = GROUP * kv_heads, rows * kv_heads

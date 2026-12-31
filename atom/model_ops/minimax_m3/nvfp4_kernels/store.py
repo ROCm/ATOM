@@ -109,8 +109,6 @@ def _nvfp4_store(
     """``stage_strides`` = (per stage page, per token, per head) in elements;
     ``payload`` / ``scale`` are ``[blocks, heads, PAGE, x]``."""
     num_tokens = slot_mapping.shape[0]
-    if num_tokens == 0:
-        return
     p_strides = (payload.stride(0), payload.stride(1), payload.stride(2))
     s_strides = (scale.stride(0), scale.stride(1), scale.stride(2))
     block_t = 16

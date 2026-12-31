@@ -240,13 +240,16 @@ def test_attention_matches_the_dequantized_reference(
     """One and four KV heads a rank (TP4, TP1), rows past one plan's in chunks, and
     aiter's reuse prefill kernel, as it routes so small a grid and on v3."""
     from atom.model_ops import base_attention
-    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+        nvfp4_sparse_attention,
+        row_chunks,
+    )
 
     if plan_rows is not None:
         limit = plan_rows * kv_heads
         monkeypatch.setattr(base_attention, "_FLYDSL_PLAN_MAX_BATCH", 1)
         monkeypatch.setattr(base_attention, "_flydsl_plan_max_batch", lambda: limit)
-        assert len(base_attention.flydsl_row_chunks(96, kv_heads)) > 1
+        assert len(row_chunks(96, kv_heads)) > 1
     launches, prefill = route_prefill(monkeypatch, kernel), kernel != "paged"
     args, want = attention_case(kv_heads)
     out = nvfp4_sparse_attention(*args, D**-0.5, prefill=prefill)
