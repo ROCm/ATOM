@@ -663,6 +663,13 @@ class MiniMaxM3MoE(nn.Module):
             and self.shared_experts is not None
             and self.experts.reduce_adds_shared()
         )
+        if (
+            self.reduce_adds_shared
+            and getattr(self.experts, "use_ep", False)
+            and envs.ATOM_MINIMAX_M3_EP_COMBINE_TAIL
+        ):
+            # register_combine_tail keeps the last launcher: every layer may call it
+            _register_ep_combine_tail()
         # (Decided afresh on every load: a weight-cache hit restores the
         # exporting process's buffers. And the pairing was made at
         # construction: an online quant recipe (ptpc FP8) can turn the next

@@ -16,6 +16,7 @@ epilogue as separate ops. Declined cases:
 from __future__ import annotations
 
 import logging
+import math
 
 import torch
 
@@ -81,6 +82,10 @@ def launch_ep_combine_tail(a) -> torch.Tensor | None:
         raise ValueError("EP combine tail: null arena / comb_inp")
 
     scale = float(a.scale)
+    # aiter's tail contract scales before it rounds; this kernel rounds the top-k sum to
+    # bf16 first. The two agree byte for byte only when the scale is a power of two.
+    if math.frexp(scale)[0] != 0.5:
+        return _decline(f"scale {scale} is not a power of two")
     key = (
         add.device.index,
         int(a.rank),
@@ -112,8 +117,6 @@ def launch_ep_combine_tail(a) -> torch.Tensor | None:
 
     out = torch.empty((n, hidden), dtype=torch.bfloat16, device=add.device)
     blocks = min(MAX_BLOCKS, max(1, -(-n * (hidden * 2 // PACK) // BLOCK)))
-    if a.before is not None:
-        a.before()
     stream = torch.cuda.current_stream()
     _run_compiled(
         run,

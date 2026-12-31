@@ -1676,6 +1676,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
     # of the MegaMoE kernel. "0": MegaMoE on every step.
     "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
+    # MiniMax-M3 EP decode on gfx1250: when the routed experts take the scale and the
+    # shared add (`MiniMaxM3MoE.reduce_adds_shared`), MegaMoE's fused-scatter combine
+    # barrier + reduce run in ATOM's one-launch combine tail
+    # (mono/gfx1250/ep_combine_tail). "0" (default): aiter's own sync + reduce.
+    "ATOM_MINIMAX_M3_EP_COMBINE_TAIL": lambda: os.getenv(
+        "ATOM_MINIMAX_M3_EP_COMBINE_TAIL", "0"
+    )
+    == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
