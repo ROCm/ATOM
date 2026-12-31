@@ -231,20 +231,17 @@ def test_cp_merge_emits_the_page_table(q_rows):
 
 
 @pytest.mark.arch("gfx1250")
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
 @pytest.mark.parametrize("rows, pad", [(64, 0), (37, 11), (600, 0)])
-def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeypatch):
+def test_nvfp4_attention_fp8_output_is_bf16_then_quant(rows, pad, monkeypatch):
     """o_proj's FP8 input from the attention epilogue equals the BF16 output of the
     same split quantized per token, bit for bit (aiter's FP8 page16 test holds the
     epilogue to the same oracle); a padded bucket's extra rows are FP8 zeros with a
-    unit descale. Decode rows take the cluster-of-8 split, prefill rows one task
-    each, 600 rows aiter's fallback.
+    unit descale.
 
     The oracle is the BF16 output that call itself stores (store_output forced on):
-    the FP8 split differs from the BF16-only call's (prefill: one task a row instead
-    of get_recommended_splits), and a different split merges the softmax in another
-    order, so that output differs from it by BF16 rounding. It is checked against it
-    with a tolerance only."""
+    an FP8 output has a larger plan budget than the BF16-only call, and another plan
+    merges the softmax in another order, so the two differ by BF16 rounding. They are
+    checked against each other with a tolerance only."""
     from aiter import dtypes
     from aiter.ops.quant import dynamic_per_token_scaled_quant
 
@@ -293,7 +290,6 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
         *args,
         quantized_output=fp8,
         output_scale=scales,
-        quantized_direct=phase == "prefill",
     )
     ref_q = torch.empty(rows, 16 * D, dtype=dtypes.fp8, device=DEV)
     ref_s = torch.empty(rows, 1, dtype=torch.float32, device=DEV)
@@ -310,18 +306,14 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
 
 @pytest.mark.arch("gfx1250")
 @pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
 @pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 0), (2048, 3)])
-def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
-    phase, rows, pad, hkv, monkeypatch
-):
-    """o_proj's MXFP8 input from the attention equals the split path it replaces bit for bit: the BF16-only attention, then
-    o_proj's own ``quantize_fp8``. The MXFP8 output keeps the BF16 call's split
-    (aiter writes it in every output mode), so the oracle is the BF16-only call
-    itself, not a re-split one. A padded bucket's extra rows are FP8 zeros with
-    E8M0 1.0 scales. ``hkv`` 4: DP x TP1's 64 query heads over 4 KV heads a GPU,
-    the (row, kv head) sequences writing the row-major ``[rows, 64 * D]``
-    activation."""
+def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(rows, pad, hkv):
+    """o_proj's MXFP8 input from the attention equals the path it replaces bit for bit:
+    the BF16-only attention, then o_proj's own ``quantize_fp8``. The MXFP8 output keeps
+    the BF16 call's plan (aiter writes it in every output mode), so the oracle is the
+    BF16-only call itself. A padded bucket's extra rows are FP8 zeros with E8M0 1.0
+    scales. ``hkv`` 4: DP x TP1's 64 query heads over 4 KV heads a GPU, the (row, kv
+    head) sequences writing the row-major ``[rows, 64 * D]`` activation."""
     from aiter import dtypes
 
     from atom.model_ops.blockscale import quantize_fp8
@@ -348,8 +340,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     q[:, ::5] *= 16  # heads of very different output magnitude
     table = page_table(idx, bt, row_req, row_seq)
     args = (q, kp, ks, vp, vs, *table, D**-0.5)
-    direct = phase != "decode"
-    bf16_only = nvfp4_sparse_attention(*args, quantized_direct=direct)
+    bf16_only = nvfp4_sparse_attention(*args)
     ref_q, ref_s = quantize_fp8(bf16_only.view(rows, -1))
 
     fp8 = torch.full((rows + pad, heads * D), 0x7F, dtype=torch.uint8, device=DEV)
@@ -357,12 +348,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     scales = torch.full(
         (rows + pad, heads * D // 32), 0xFF, dtype=torch.uint8, device=DEV
     ).view(torch.float8_e8m0fnu)
-    nvfp4_sparse_attention(
-        *args,
-        quantized_output=fp8,
-        output_scale=scales,
-        quantized_direct=direct,
-    )
+    nvfp4_sparse_attention(*args, quantized_output=fp8, output_scale=scales)
     torch.cuda.synchronize()
     assert torch.equal(fp8[:rows].view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(scales[:rows].view(torch.uint8), ref_s.view(torch.uint8))

@@ -98,3 +98,6 @@ class Mxfp4KvLayout:
 
     def head_runs(self, field, num_kv_heads):
         return None
+
+    def bind(self, module, pool, config):
+        pass

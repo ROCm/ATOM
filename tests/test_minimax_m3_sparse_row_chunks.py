@@ -21,7 +21,7 @@ import torch
 from tests.aiter_stub import atom_without_aiter
 
 # Bound by ``modules``: ATOM's modules, and aiter's as _flydsl_attention imports them.
-ba = sparse_attn_nvfp4 = flydsl_pa = pa_decode_gluon = None
+ba = sparse_attn = sparse_attn_nvfp4 = flydsl_pa = pa_decode_gluon = None
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -29,6 +29,7 @@ def modules():
     with atom_without_aiter() as load:
         globals().update(
             ba=load("atom.model_ops.base_attention"),
+            sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
             sparse_attn_nvfp4=load("atom.model_ops.minimax_m3.sparse_attn_nvfp4"),
             flydsl_pa=load("aiter.ops.flydsl.pa_decode"),
             pa_decode_gluon=load("aiter.ops.triton.gluon.pa_decode_gluon"),
@@ -67,13 +68,22 @@ def test_row_chunks(monkeypatch, rows, kv_heads, want):
 @pytest.fixture
 def planner(monkeypatch):
     """The real `_flydsl_prepare_explicit_plan` over a stub planner: every
-    plan records the lengths it was last refreshed with."""
+    plan records its split, its budget and the lengths it was last refreshed with."""
     calls = []
 
-    def plan_pa_decode(lengths, num_kv_heads, *, plan=None, **_kw):
+    def plan_pa_decode(
+        lengths,
+        num_kv_heads,
+        *,
+        plan=None,
+        max_partitions=None,
+        workgroup_budget=None,
+        **_kw,
+    ):
         if plan is None:
             plan = SimpleNamespace(
-                max_partitions=1,
+                max_partitions=max_partitions,
+                workgroup_budget=workgroup_budget,
                 capacity=1,
                 num_kv_heads=num_kv_heads,
                 reduce_info=torch.empty(lengths.numel(), 2),
@@ -91,6 +101,11 @@ def planner(monkeypatch):
         lambda device=None: SimpleNamespace(cuda_stream=0),
     )
     monkeypatch.setattr(ba.torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        ba.torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(multi_processor_count=256),
+    )
     return calls
 
 
@@ -196,3 +211,55 @@ def test_nvfp4_chunked_quantized_output_slices(monkeypatch, planner):
         (quant.data_ptr(), 4, 4, 0),
         (quant.data_ptr() + 4 * row_bytes, 3 + pad, 3 + pad, pad),
     ]
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+@pytest.mark.parametrize("rows, splits", [(64, 8), (128, 4), (240, 3), (600, 1)])
+def test_an_fp8_output_is_planned_as_the_fp8_caches(
+    monkeypatch, planner, rows, splits, mode
+):
+    """The same split and workgroup budget as `sparse_pa_fp8_per_row`, on 256 CUs; the
+    BF16 output keeps aiter's default budget."""
+    _record_pa_decode(monkeypatch)
+    monkeypatch.setattr(ba, "_FLYDSL_PLAN_MAX_BATCH", 4096)
+    monkeypatch.setattr(
+        pa_decode_gluon,
+        "get_recommended_splits",
+        lambda n, _heads: min(8, -(-512 // n)),
+    )
+    step = SimpleNamespace()
+    owners = {
+        "plan_step_owner": step,
+        "plan_cache_owner": step if mode == "prefill" else None,
+    }
+    quantized = {
+        "quantized_output": torch.zeros(rows, 2, 8, dtype=torch.uint8),
+        "output_scale": torch.zeros(rows, 1),
+    }
+    q, kp, ks, table, ctx = _nvfp4_inputs(rows, 1)
+    for output in ({}, quantized):
+        sparse_attn_nvfp4.nvfp4_sparse_attention(
+            q, kp, ks, kp, ks, table, ctx, 1.0, **owners, **output
+        )
+    fp8 = torch.zeros(6, 1, 8, 16, 1, dtype=torch.uint8)  # [pages, 1, D / x, 16, x]
+    sparse_attn.sparse_pa_fp8_per_row(
+        q,
+        fp8,
+        fp8,
+        table,
+        ctx,
+        1.0,
+        torch.empty_like(q),
+        None,
+        None,
+        **quantized,
+        plan_step_owner=SimpleNamespace(),
+        plan_cache_owner=SimpleNamespace(),
+    )
+    bf16_plan, fp8_plan, fp8_cache_plan = planner
+    assert (bf16_plan.max_partitions, bf16_plan.workgroup_budget) == (splits, None)
+    assert (fp8_plan.max_partitions, fp8_plan.workgroup_budget) == (splits, 6 * 256)
+    assert (fp8_cache_plan.max_partitions, fp8_cache_plan.workgroup_budget) == (
+        fp8_plan.max_partitions,
+        fp8_plan.workgroup_budget,
+    )

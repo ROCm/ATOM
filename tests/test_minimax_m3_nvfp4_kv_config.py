@@ -15,7 +15,8 @@ import torch
 import atom.config as config_module
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.pool_rows import KvGeometry
-from atom.model_ops.minimax_m3.nvfp4_pages import TOKEN_NVFP4, nvfp4_stage_refusal
+from atom.model_ops.minimax_m3.mxfp4_pages import Mxfp4KvLayout
+from atom.model_ops.minimax_m3.nvfp4_pages import TOKEN_NVFP4, Nvfp4KvLayout
 from atom.models.minimax_m3.config import validate_runtime_config
 from atom.models.minimax_m3.index_schedule import (
     reuses_index_topk,
@@ -153,22 +154,6 @@ def test_reuses_index_topk_follows_the_model_rule(fields, reuses):
     assert reuses is any(should_skip_index_topk(cfg, layer)[0] for layer in range(6))
 
 
-@pytest.mark.parametrize(
-    "stage_pages, index_pages, refused",
-    [
-        (2, 1, True),  # a 256-row capture bucket over a one-page pool
-        (128, 127, True),
-        (128, 128, False),
-        (128, 57011, False),
-    ],
-)
-def test_the_kv_pool_must_hold_the_staging_buffer(stage_pages, index_pages, refused):
-    reason = nvfp4_stage_refusal(stage_pages, index_pages)
-    assert (reason is not None) is refused
-    if refused:
-        assert "one full step" in reason
-
-
 BLOCK, HEAD_DIM = 128, 128
 
 
@@ -214,6 +199,13 @@ def test_a_page_the_kernels_do_not_read_is_refused():
             kv_dtype=torch.float8_e4m3fn,
             layout=TOKEN_NVFP4,
         )
+
+
+@pytest.mark.parametrize("layout", [None, Mxfp4KvLayout(), Nvfp4KvLayout()])
+def test_the_other_layouts_bind_nothing(layout):
+    pool = _pool(4, layout=layout)
+    pool.layout.bind(object(), pool, None)  # an attribute set on `object()` raises
+    assert pool.layout_state is None
 
 
 def test_geometry_name():
