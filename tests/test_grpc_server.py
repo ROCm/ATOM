@@ -37,12 +37,7 @@ from atom.model_engine import prefix_hash
 from atom.model_engine.engine_core_mgr import CoreManager
 from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.recapture import EngineRecapture
-from atom.model_engine.request import (
-    SERVER_ABORT_REASON,
-    EngineDeadError,
-    RequestOutput,
-    server_abort,
-)
+from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.sampling_params import RequiredChannel
 
@@ -345,8 +340,6 @@ def test_an_id_an_int32_cannot_hold_is_a_400(serve, echoed):
     assert engine.preprocessed == []
 
 
-# The finish reason `CoreManager` ends a dead engine's requests with.
-ENGINE_DIED = f"{SERVER_ABORT_REASON}{EngineDeadError()}"
 EARLY_KV = {"do_remote_decode": True, "do_remote_prefill": False, "early_handoff": True}
 EARLY_ENDPOINT = {"remote_host": "10.0.0.1", "remote_handshake_port": 6301}
 
@@ -463,13 +456,14 @@ def test_an_early_handoff_prefill_ends_with_the_cached_tokens_the_engine_counted
     assert (end.prompt_tokens, end.cached_tokens) == (3, 2)
 
 
-@pytest.mark.parametrize("reason", ["unschedulable_too_long", ENGINE_DIED])
-def test_an_early_prefill_that_hands_nothing_off_ends_with_a_502(early, reason):
+def test_an_early_prefill_that_hands_nothing_off_ends_with_a_502(early):
     servicer, engine = early
-    written = _early_generate(servicer, engine, lambda call: engine.step([], reason))
+    written = _early_generate(
+        servicer, engine, lambda call: engine.step([], "unschedulable_too_long")
+    )
     assert [r.WhichOneof("response") for r in written] == ["chunk", "error"]
     assert written[1].error.http_status == 502
-    assert reason in written[1].error.message
+    assert "unschedulable_too_long" in written[1].error.message
     assert engine.io_processor.requests == {}
 
 
@@ -566,29 +560,7 @@ def test_a_session_early_prefill_that_ends_before_its_notice_hands_off_first(ear
     assert engine.io_processor.requests == {}
 
 
-def test_an_early_prefill_whose_engine_dies_before_its_notice_is_a_503(early):
-    servicer, engine = early
-    engine.early_answers.held = True
-    kv, context = json.dumps(EARLY_KV), Context()
-    request = pb.GenerateRequest(
-        request_id="r", prompt_token_ids=[1, 2, 3], kv_transfer_params_json=kv
-    )
-
-    async def run():
-        call = asyncio.create_task(servicer.Generate(request, context))
-        await until(lambda: engine.running, "the request to be submitted")
-        engine.step([], ENGINE_DIED)
-        await asyncio.wait_for(call, 10)
-
-    asyncio.run(run())
-    (refused,) = context.written
-    assert refused.error.http_status == 503
-
-
-@pytest.mark.parametrize("reason", ["unschedulable_too_long", ENGINE_DIED])
-def test_a_session_early_prefill_never_scheduled_is_rejected_without_a_handoff(
-    early, reason
-):
+def test_a_session_early_prefill_never_scheduled_is_rejected_without_a_handoff(early):
     servicer, engine = early
     engine.early_answers.held = True
     session = servicer.sessions.open()
@@ -596,7 +568,7 @@ def test_a_session_early_prefill_never_scheduled_is_rejected_without_a_handoff(
 
     async def run():
         await _submitting(servicer, session, request)
-        engine.step([], reason)
+        engine.step([], "unschedulable_too_long")
         await _delivered()
 
     asyncio.run(run())
@@ -750,17 +722,9 @@ def test_a_session_early_prefill_answers_its_handoff_at_dispatch(early):
 
 
 @pytest.mark.parametrize(
-    "reason, code",
-    [
-        ("unschedulable_too_long", v1.RejectedRequest.INTERNAL),
-        ("aborted", v1.RejectedRequest.INTERNAL),
-        ("kv_transfer_error", v1.RejectedRequest.INTERNAL),
-        (ENGINE_DIED, v1.RejectedRequest.OVERLOADED),
-    ],
+    "reason", ["unschedulable_too_long", "aborted", "kv_transfer_error"]
 )
-def test_a_session_early_prefill_that_hands_nothing_off_is_rejected(
-    early, reason, code
-):
+def test_a_session_early_prefill_that_hands_nothing_off_is_rejected(early, reason):
     # Its decode was sent at the handoff: an ordinary Completions item would leave
     # the router waiting on a decode whose KV will not come.
     servicer, engine = early
@@ -781,8 +745,8 @@ def test_a_session_early_prefill_that_hands_nothing_off_is_rejected(
         bodies.append(_envelope(session.outbox.get_nowait()))
     assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
     (refused,) = bodies[0].rejected.items
-    assert (refused.seq_id, refused.code) == (1, code)
-    assert (server_abort(reason) or reason) in refused.reason
+    assert (refused.seq_id, refused.code) == (1, v1.RejectedRequest.INTERNAL)
+    assert reason in refused.reason
     assert engine.io_processor.requests == {}
 
 

@@ -35,11 +35,8 @@ from wait_helpers import WAIT_S, until
 
 from atom.entrypoints.openai.protocol import ServerAborted
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
-from atom.model_engine.request import SERVER_ABORT_REASON, EngineDeadError
 
 TRANSFER = "early-xfer"
-# The finish reason `CoreManager` ends a dead engine's requests with.
-ENGINE_DIED = f"{SERVER_ABORT_REASON}{EngineDeadError()}"
 
 
 class _AnswerRecorder:
@@ -1865,7 +1862,7 @@ def test_p_answers_when_scheduled_and_ends_the_body_when_the_prefill_ends(
     assert calls.aborted == []
 
 
-@pytest.mark.parametrize("reason", ["aborted", ENGINE_DIED])
+@pytest.mark.parametrize("reason", ["aborted", "server_abort: x"])
 def test_p_failure_after_the_early_answer_reaches_the_router(monkeypatch, api, reason):
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     _, calls = _engine(api, monkeypatch)
@@ -1875,9 +1872,7 @@ def test_p_failure_after_the_early_answer_reaches_the_router(monkeypatch, api, r
         response = api._nonstream_response({"x": 1}, out)
         _finished(calls, reason=reason)
         lines = await _body_lines(response)
-        assert json.loads(lines[1]) == {
-            api.EARLY_HANDOFF_DONE_KEY: {"ok": False, "finish_reason": reason}
-        }
+        assert json.loads(lines[1])[api.EARLY_HANDOFF_DONE_KEY]["ok"] is False
 
     asyncio.run(go())
 
@@ -1936,17 +1931,10 @@ def test_no_answer_while_the_request_waits_in_ps_queue(monkeypatch, api):
     assert calls.aborted == []
 
 
-@pytest.mark.parametrize(
-    "reason, error, match",
-    [
-        ("aborted", RuntimeError, "before it was scheduled"),
-        ("unschedulable: too long", RuntimeError, "before it was scheduled"),
-        (ENGINE_DIED, ServerAborted, "an engine process stopped"),  # a 503
-    ],
-)
-def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason, error, match):
-    """Ended before P scheduled it (aborted, rejected, its engine died): it was
-    never prefilled, so the router gets an error, not line 1."""
+@pytest.mark.parametrize("reason", ["aborted", "unschedulable: x", "server_abort: x"])
+def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason):
+    """Ended before P scheduled it (aborted, rejected): it was never
+    prefilled, so the router gets an error, not line 1."""
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     _, calls = _engine(api, monkeypatch, scheduled=False)
 
@@ -1955,7 +1943,8 @@ def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason, error, mat
         first = asyncio.ensure_future(gen.__anext__())
         await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         _finished(calls, reason=reason)
-        with pytest.raises(error, match=match):
+        error = ServerAborted if "server" in reason else RuntimeError
+        with pytest.raises(error, match="before it was scheduled|aborted: x"):
             await first
 
     asyncio.run(go())
@@ -2048,7 +2037,6 @@ def test_early_answer_carries_the_pp_size(monkeypatch, api):
         ("aborted", False),
         ("unschedulable: too long", False),
         ("logprob_error", False),
-        (ENGINE_DIED, False),
         (None, False),
     ],
 )

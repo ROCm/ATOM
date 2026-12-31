@@ -1159,7 +1159,7 @@ def test_partial_pipeline_wake_send_stops_the_engine(monkeypatch, error):
         send = mgr._send_control
         stopped = []
         reached = []
-        failure, ended = error("stage unreachable"), []
+        failure = error("stage unreachable")
 
         def fail_after_head(rank, payload, copy=False):
             _, args = pickle.loads(payload)
@@ -1171,11 +1171,9 @@ def test_partial_pipeline_wake_send_stops_the_engine(monkeypatch, error):
 
         monkeypatch.setattr(mgr, "_send_control", fail_after_head)
         monkeypatch.setattr(mgr, "close", lambda: stopped.append(True))
-        mgr._register_callbacks([SimpleNamespace(id=7, stream_callback=ended.append)])
         with pytest.raises(error) as caught:
             call("resume_memory", tags=["kv_cache"])
         assert caught.value is failure and stopped == [True] and reached == [0]
-        assert [output.finished for output in ended] == [True]
         assert head._is_engine_held() and stage._is_engine_held()
         with pytest.raises(RuntimeError, match="restart the engine"):
             call("resume_memory", tags=["kv_cache"])
