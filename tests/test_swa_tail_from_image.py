@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import threading
 import time
 from collections import Counter, OrderedDict
 from types import SimpleNamespace
@@ -959,6 +960,66 @@ def test_a_worker_that_cannot_read_images_fails_the_tails_it_is_handed_without_t
         (muse_swa.SWA_TAIL_SOURCE_CHANNEL, True),
         (muse_swa.SWA_TAIL_STORED_CHANNEL, False),
     ]
+
+
+def test_a_tail_whose_submit_raised_reads_no_units(
+    worker_env, monkeypatch, refuse_next_thread
+):
+    """`ThreadPoolExecutor.submit` can raise with the job queued. The lease went back then: the units may hold another image by the time it runs."""
+    flat = worker_env
+    w, *_ = make_worker(flat, ppo=2)
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda stream: None)
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
+    refused = a_store(flat, PAGES, UNIT_IDS, ORDERS[1], 2)
+    later = muse_swa.SwaTailStore(
+        StateStoreOperationId(78, 2), b"\xd2" * DIGEST_BYTES, 8192, refused.unit_ids
+    )
+    w._swa_store_ex = None
+    refuse_next_thread()
+    w._start_swa_tail_stores([refused])
+    assert w.reports == [
+        (muse_swa.SWA_TAIL_SOURCE_CHANNEL, refused.operation, True),
+        (muse_swa.SWA_TAIL_STORED_CHANNEL, refused.operation, False),
+    ]
+    w.reports.clear()
+    w._start_swa_tail_stores([later])
+    w._swa_store_ex.shutdown(wait=True)
+    assert w.reports == [
+        (muse_swa.SWA_TAIL_SOURCE_CHANNEL, later.operation, True),
+        (muse_swa.SWA_TAIL_STORED_CHANNEL, later.operation, True),
+    ]
+    group = muse_swa.tail_group("ns-test", later.digest)
+    assert {g for _, groups, _ in w._client.puts for g in groups} == {group}
+
+
+def test_a_tail_load_whose_submit_raised_writes_no_page(
+    monkeypatch, refuse_next_thread
+):
+    """The load was reported failed, so its pages are written by the prefill or belong to another request."""
+    w = muse_swa.MuseSwaMooncakeConnector.__new__(muse_swa.MuseSwaMooncakeConnector)
+    w._swa_stats, w._swa_log_stats = Counter(), lambda: None
+    written, reports = [], []
+    w._swa_load_tail = lambda req, sl: written.append(req.req_id) or True
+    monkeypatch.setattr(
+        muse_swa.MooncakeStoreOffloadConnector,
+        "_report_load_terminal",
+        lambda self, req, ok: reports.append((req.req_id, ok)),
+    )
+
+    def reaper():
+        refuse_next_thread()
+        for name in ("refused", "later"):
+            sl = muse_swa.SwaLoadSpec(b"\xd1" * DIGEST_BYTES, 4096, (3, 4))
+            w._report_load_terminal(SimpleNamespace(req_id=name, swa_load=sl), True)
+
+    thread = threading.Thread(target=reaper, name="kv-load-slot-reaper")
+    thread.start()
+    thread.join(timeout=30)
+    w._swa_tail_ex.shutdown(wait=True)
+    assert reports == [("refused", False), ("later", True)]
+    assert written == ["later"]
 
 
 def test_a_steps_tails_and_saves_share_its_one_producer_fence(worker_env, monkeypatch):

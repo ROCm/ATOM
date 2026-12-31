@@ -304,7 +304,7 @@ def test_a_dcp_decode_behind_an_unsharded_producer_writes_no_shared_page(
 
 @pytest.mark.parametrize("chunked", [False, True])
 def test_a_receive_whose_private_pages_do_not_fit_waits(monkeypatch, mc, chunked):
-    # No `pd_admission` (as for MoRI-IO): only the refused lowering keeps the
+    # No `pd_admission`: only the refused lowering keeps the
     # receive off the shared hit. 8 pages: the holder's 3 hashed ones, 3 of
     # another request, 2 free. The full transfer (producer pages of 8) rewrites
     # all 4 of its pages: its 3 hit pages are held, so it needs 4 private ones.

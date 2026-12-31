@@ -347,6 +347,7 @@ def test_engram_staging_skips_its_lookup_on_a_served_step():
 
     staging = object.__new__(EngramStaging)
     staging.host = SimpleNamespace()
+    staging.collective = None
     staging._snapshot = snapshot
     staging._advance_cursor = lambda w: calls.append(("cursor", w))
     staging.step = SimpleNamespace(served_by_round=True)
