@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -417,6 +418,34 @@ def test_transfer_thread_runs_in_order_off_the_caller_and_returns_arguments():
         assert thread.take_spent() == []
     finally:
         thread.close(5.0)
+
+
+def test_a_spent_submission_is_released_on_the_transfer_thread_under_the_lock():
+    # Once in `_spent`, take_spent may hand it over at once: the forward
+    # thread must then hold its last reference.
+    still_held = []
+
+    class _Lock:
+        def __init__(self):
+            self._lock = threading.Lock()
+
+        def __enter__(self):
+            self._lock.acquire()
+
+        def __exit__(self, *exc):
+            if threading.current_thread() is thread._thread:
+                still_held.append("args" in sys._getframe(1).f_locals)
+            self._lock.release()
+
+    thread = transfer_thread._TransferThread("mp-transfer-test")
+    thread._spent_lock = _Lock()
+    try:
+        thread.submit(lambda marker: None, object())
+        assert thread.drain(WAIT_S)
+        assert len(thread.take_spent()) == 1
+    finally:
+        thread.close(5.0)
+    assert still_held == [False]
 
 
 def test_transfer_thread_reraises_a_failed_submission_on_the_caller():

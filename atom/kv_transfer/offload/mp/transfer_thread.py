@@ -429,7 +429,7 @@ class _TransferThread:
                     del fn, ready, item
                     with self._spent_lock:
                         self._spent.append(args)
-                    del args
+                        del args  # before take_spent can hand it over
                     with self._idle:
                         self._outstanding -= 1
                         if not self._outstanding:
