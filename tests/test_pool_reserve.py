@@ -2,12 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""ATOM_POOL_RESERVE_PASSES: a waiting request reserves all it needs of a pool
+"""Reservations (ATOM_POOL_RESERVE_PASSES): a waiting request reserves all it needs of a pool
 the ranks share, or nothing; what is reserved stays until its forward owns it.
 The real scheduler over the Python model of the UMBP service."""
 
 import random
-import time
 import types
 
 import pytest
@@ -20,7 +19,7 @@ from atom.config import KVEventsConfig
 from atom.distributed.kv_events import BlockRemoved
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.engine_stats import EngineStats
-from atom.model_engine.prefill_order import choose_prefill_order
+from atom.model_engine.prefill_order import ReservedOrder, choose_prefill_order
 from atom.model_engine.scheduler import ScheduledBatchOutput
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
@@ -99,7 +98,7 @@ class Rank:
 @pytest.fixture
 def make(ranks, monkeypatch):
     """`make(passes, blocks)`: a block manager whose pool holds what other ranks
-    have, and the rank under test."""
+    have, and the rank under test. `passes` "" leaves the switch unset."""
 
     def build(passes=3, blocks=POOL, **overrides):
         store = BlockManager(_config(num_kvcache_blocks=4000), kv_connector=ranks())
@@ -118,7 +117,7 @@ def make(ranks, monkeypatch):
     return build
 
 
-@pytest.mark.parametrize("passes, found", [(0, 0), (3, 24)], ids=["off", "on"])
+@pytest.mark.parametrize("passes, found", [(0, 0), ("", 24)], ids=["off", "unset"])
 @pytest.mark.parametrize("way", ["evicted by the next copies", "no room for it"])
 def test_two_ways_to_lose_a_whole_prefix(make, passes, found, way):
     store, b = make(passes)
@@ -143,19 +142,18 @@ def reserved(b, seqs):
     return [i for i, seq in enumerate(seqs) if b.bm.is_reserved(seq)]
 
 
-def test_who_reserves_first_and_how_far_ahead(make):
-    """One that waited too long, then the newest; and any that misses a step."""
-    _, b = make(passes=2, blocks=400)
-    seqs = [request(i, n) for i, n in enumerate((2, 6, 30, 6, 6, 6))]  # 4 to a step
+@pytest.mark.parametrize("passes, ahead", [(2, 2), ("", 3)])
+def test_requests_reserve_by_arrival_and_only_the_steps_ahead(make, passes, ahead):
+    _, b = make(passes, blocks=400)
+    seqs = [request(i, n) for i, n in enumerate((30, 6, 6, 6, 1))]  # 4 to a step
     running = take(b.kv, 396)
-    for i, seq in enumerate(seqs):
-        seq.arrive_time = time.time() + i - 100 * (i == 2)
-        b.sched.add(seq)
+    b.sched.extend(seqs)
+    b.sched.waiting.rotate(3)  # the queue is not in order of arrival
     b.hold_admission()
     assert reserved(b, seqs) == []  # the room is kept for the first
     b.kv.free_many(running)
     b.hold_admission()
-    assert reserved(b, seqs) == [0, 2, 5]
+    assert reserved(b, seqs) == list(range(ahead))
 
 
 def test_admission_reaches_one_reserved_behind_many(make, monkeypatch):
@@ -336,23 +334,25 @@ DECODE = {
         ({"scheduler_delay_factor": 0.5}, "--scheduler-delay-factor"),
         ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
         ({"kv_transfer_config": DECODE}, "P/D decode server"),
-        ({"kv_transfer_config": None}, "copies nothing"),
-        ({"kv_transfer_config": transfer(fetch=False)}, "copies nothing"),
+        ({"kv_transfer_config": None}, "no KV pool that copies"),
+        ({"kv_transfer_config": transfer(fetch=False)}, "fetch off"),
+        ({"kv_transfer_config": transfer(share_ratio=0.5)}, "share ratio below 1"),
         ({"enable_prefix_caching": False}, "prefix caching off"),
         ({"age": "60"}, "ATOM_SCHED_SHORTEST_FIRST_AGE_S"),
     ],
 )
-def test_a_server_it_is_not_for_is_refused(monkeypatch, overrides, message):
+def test_a_server_it_is_not_for_runs_without_it_and_refuses_a_value(
+    monkeypatch, overrides, message
+):
     settings = {"enable_rapidserve": False, "kv_transfer_config": transfer()}
+    settings["parallel_config"] = types.SimpleNamespace(data_parallel_size=1)
     settings |= overrides
     monkeypatch.setenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", settings.pop("age", "0"))
-    monkeypatch.setenv("ATOM_POOL_RESERVE_PASSES", "3")
+    config = _config(**settings)
     sched = types.SimpleNamespace(max_num_batched_tokens=16, kv_connector=object())
-    with pytest.raises(ValueError, match=message):
-        choose_prefill_order(sched, _config(**settings))
-
-
-def test_a_split_pool_is_refused(ranks, monkeypatch):
+    for off in ("", "0"):
+        monkeypatch.setenv("ATOM_POOL_RESERVE_PASSES", off)
+        assert not isinstance(choose_prefill_order(sched, config), ReservedOrder)
     monkeypatch.setenv("ATOM_POOL_RESERVE_PASSES", "3")
-    with pytest.raises(ValueError, match="share ratio of 1"):
-        BlockManager(_config(), kv_connector=ranks(0.5))
+    with pytest.raises(ValueError, match=message):
+        choose_prefill_order(sched, config)

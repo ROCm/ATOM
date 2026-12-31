@@ -68,6 +68,7 @@ from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ArrivalOrder,
+    ReservedOrder,
     choose_prefill_order,
 )
 from atom.model_engine.queue_retention import WaitingRetention
@@ -1225,6 +1226,7 @@ class Scheduler:
             state_runtime=state_runtime,
             kv_connector=self.kv_connector,
             retain_waiting_prefix=retain,
+            reserves_for_waiting=isinstance(self.prefill_order, ReservedOrder),
         )
         self.waiting_retention = None
         if isinstance(self.block_manager.kv, RetainingBlockPool):

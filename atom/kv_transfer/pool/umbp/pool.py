@@ -62,7 +62,6 @@ from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import Block, pack_tokens
 from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
-from atom.utils import envs
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -1471,10 +1470,6 @@ def make_umbp_block_pool(
             cache_policy,
         )
     offset = split_point(num_blocks, ratio)
-    if envs.ATOM_POOL_RESERVE_PASSES and offset:
-        # Copies land in UMBP's part only, and demotions take blocks of it that
-        # no reservation counts.
-        raise ValueError("ATOM_POOL_RESERVE_PASSES needs a share ratio of 1")
     if reserve_null_block and offset == 0:
         raise ValueError(
             "paged state checkpoints reserve block 0, which a share ratio of 1 "

@@ -278,6 +278,7 @@ class BlockManager:
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         kv_connector: Any = None,
         retain_waiting_prefix: bool = False,
+        reserves_for_waiting: bool = False,
     ):
         self._min_load_tokens = config.offload_min_load_tokens
         # Asked whether a P/D receive brings a request's state whole.
@@ -413,11 +414,10 @@ class BlockManager:
         # The background copies to tell the event stream of once they land:
         # by owner, the sequence, the first block it asked for and its chain.
         self._shared_fetches: dict[Any, tuple[Sequence, int, list[int]]] = {}
-        # ATOM_POOL_RESERVE_PASSES: waiting requests reserve what they need of
-        # such a pool before they are copied for (`reserve`), by request id.
-        self.reserves_for_waiting: bool = (
-            envs.ATOM_POOL_RESERVE_PASSES > 0 and self.fetches_shared_prefix
-        )
+        # Waiting requests reserve what they need of such a pool before they are
+        # copied for (`reserve`), by request id. Decided by the scheduler, whose
+        # prefill order makes the reservations (`prefill_order.ReservedOrder`).
+        self.reserves_for_waiting = reserves_for_waiting
         self._reservations: dict[Any, _Reservation] = {}
         # Those that reserve without holding anything (`refuse_reserved`).
         self._refused: WeakSet[Sequence] = WeakSet()
@@ -2015,11 +2015,6 @@ class BlockManager:
         still be copied for it counts until it has landed."""
         reservation = self._reservations[seq.id]
         return self._to_take(reservation) * self.hash_block_size
-
-    def missing_prompt_tokens(self, seq: Sequence) -> int:
-        """Tokens of `seq` no block here holds."""
-        here = len(self._memoised_walk_of()(seq).ids)
-        return len(seq) - here * self.hash_block_size
 
     def _to_take(self, reservation: _Reservation) -> int:
         """Blocks its admission has still to take from the free ones."""

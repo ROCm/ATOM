@@ -24,7 +24,8 @@ prefill left ahead of the long prompts, inside a step the DP group has already
 agreed on: the delayer's decision, the step's cost target and the long-prefill
 cap are not its to change.
 
-`ReservedOrder` (ATOM_POOL_RESERVE_PASSES) has the waiting requests reserve
+`ReservedOrder` (ATOM_POOL_RESERVE_PASSES), the default with a pool that copies
+prefixes from other ranks, has the waiting requests reserve
 what they need of a pool the ranks share, a few steps ahead, and puts those
 that can be admitted first.
 """
@@ -512,27 +513,22 @@ class ShortestFirstAdmission(ArrivalOrder):
         return reserve
 
 
+# Full steps the waiting requests reserve ahead unless set.
+_RESERVE_PASSES = 3
+
+
 class ReservedOrder(ArrivalOrder):
     """A waiting request reserves all it needs of a pool the ranks share, or
     nothing, before its prefix is copied in (`BlockManager.reserve`), and is
     admitted once the copy is here.
 
-    Only so far ahead (`passes`): what waiting requests hold is not there for
-    the prefixes of later turns. A request reserves while those before it,
-    reserved and not running yet, have less than that many full steps to
-    compute; or at any time when what is not here of its prompt is one step at
-    most. Each counts for one step at most: the rest of a longer one is computed
-    beside the others. The first that does not fit ends the walk, so nobody
-    behind it takes the room it waits for.
-
-    The newest request reserves first. Its prefix is the one most likely still
-    in some pool's HBM: by the turn of the oldest in a long queue it is often
-    gone from there, and comes from a slower tier or is computed again. Before
-    it go the requests that have waited `max_wait_s`, by arrival, so none waits
-    for good, and those reserved already.
+    Requests reserve by arrival, and only so far ahead (`passes`): what waiting
+    requests hold is not there for the prefixes of later turns. A request
+    reserves while those before it, reserved and not running yet, have less than
+    that many full steps to compute. Each counts for one step at most: the rest
+    of a longer one is computed beside the others. The first that does not fit
+    ends the walk, so nobody behind it takes the room it waits for.
     """
-
-    max_wait_s = 60.0
 
     def __init__(self, passes: int) -> None:
         self.passes = passes
@@ -567,20 +563,11 @@ class ReservedOrder(ArrivalOrder):
                 bm.drop_reservation(seq)
         step = sched.max_num_batched_tokens
         left = self.passes * step
-        waited = time.time() - self.max_wait_s
-
-        def turn(seq: Sequence) -> tuple[int, float]:
-            if seq.arrive_time <= waited:
-                return (0, seq.arrive_time)
-            if bm.is_reserved(seq):
-                return (1, seq.arrive_time)
-            return (2, -seq.arrive_time)
-
-        for seq in sorted(sched.waiting, key=turn):
+        for seq in sorted(sched.waiting, key=_arrival):
+            if left <= 0:
+                break
             if not bm.is_reserved(seq):
                 if seq.block_table or not sched._is_admittable_prefill(seq):
-                    continue
-                if left <= 0 and bm.missing_prompt_tokens(seq) > step:
                     continue
                 if sched._held_at_admission_gate(seq):
                     continue
@@ -604,40 +591,73 @@ class ReservedOrder(ArrivalOrder):
         return left > 0
 
 
-def _reserved_order(sched: Scheduler, config: Config, others: list[str]):
-    """`ReservedOrder` for a server it works on; refuses another."""
+def _reserved_order(config: Config, others: list[str]) -> ReservedOrder | None:
+    """`ReservedOrder` on a server it is for, None on any other or with
+    ATOM_POOL_RESERVE_PASSES=0. Refuses a value set on a server it is not for."""
     from atom.kv_transfer.disaggregation.factory import (
         KVConnectorFactory,
-        is_pd_consumer,
+        pd_transfer_config,
     )
 
-    sharing = KVConnectorFactory.pool_sharing(config)
-    if others:
-        refusal = " and ".join(others)
-    elif config.enable_rapidserve:
-        refusal = "--enable-rapidserve"
-    elif config.scheduler_delay_factor > 0:
-        refusal = "--scheduler-delay-factor"
-    elif config.enable_mixed_prefill_decode:
-        refusal = "--enable-mixed-prefill-decode"
-    elif is_pd_consumer(config.kv_transfer_config):
-        # Its prompts are received, not computed: there is no step to be ahead of.
-        refusal = "a P/D decode server"
-    elif sharing is None or not sharing.copies:
-        refusal = "a KV pool that copies nothing from other ranks"
-    elif not config.enable_prefix_caching:
-        refusal = "prefix caching off"
-    else:
-        return ReservedOrder(envs.ATOM_POOL_RESERVE_PASSES)
+    passes = envs.ATOM_POOL_RESERVE_PASSES
+    if passes == 0:
+        return None
+    pool = next(
+        (
+            leaf.kv_transfer_config
+            for name, leaf in KVConnectorFactory.leaf_connectors(config) or ()
+            if name == "umbp_pool"
+        ),
+        None,
+    )
+    refusal = "no KV pool that copies from other ranks (umbp_pool)"
+    if pool is not None:
+        refusal = _reservation_refusal(
+            config, pool, pd_transfer_config(config.kv_transfer_config), others
+        )
+    if refusal is None:
+        return ReservedOrder(_RESERVE_PASSES if passes is None else passes)
+    if passes is None:
+        return None
     raise ValueError(f"ATOM_POOL_RESERVE_PASSES does not apply with {refusal}")
+
+
+def _reservation_refusal(
+    config: Config, pool: dict, pd: dict | None, others: list[str]
+) -> str | None:
+    """Why waiting requests cannot reserve in the `umbp_pool` that `pool`
+    configures, beside the P/D transfer `pd`, or None."""
+    from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
+
+    settings = UmbpPoolSettings.from_transfer_config(pool)
+    if others:
+        return " and ".join(others)
+    if config.enable_rapidserve:
+        return "--enable-rapidserve"
+    if config.scheduler_delay_factor > 0:
+        return "--scheduler-delay-factor"
+    if config.enable_mixed_prefill_decode:
+        return "--enable-mixed-prefill-decode"
+    if pd is not None and pd.get("kv_role", "kv_producer") != "kv_producer":
+        # Its prompts are received, not computed: there is no step to be ahead of.
+        return "a P/D decode server"
+    if not settings.fetch:
+        return "fetch off in the umbp_pool"
+    if settings.share_ratio < 1:
+        # Copies land in UMBP's part only, and demotions take blocks of it that
+        # no reservation counts.
+        return "a umbp_pool share ratio below 1"
+    if not config.enable_prefix_caching:
+        return "prefix caching off"
+    return None
 
 
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
     ATOM_SCHED_SHORTEST_FIRST_AGE_S or ATOM_SCHED_PARTIAL_RESERVE_TOKENS set,
-    `ReservedOrder` with ATOM_POOL_RESERVE_PASSES set, `ARRIVAL_ORDER`
-    otherwise. Refuses at startup a setting that cannot work, and a server the
+    `ReservedOrder` with a pool that copies prefixes from other ranks
+    (`_reserved_order`), `ARRIVAL_ORDER` otherwise. Refuses at startup a setting that cannot work, and a server the
     order is not for."""
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
     age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
@@ -651,8 +671,9 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         )
         if value
     ]
-    if envs.ATOM_POOL_RESERVE_PASSES:
-        return _reserved_order(sched, config, switches)
+    reserved = _reserved_order(config, switches)
+    if reserved is not None:
+        return reserved
     if not switches:
         return ARRIVAL_ORDER
     if config.enable_rapidserve:
