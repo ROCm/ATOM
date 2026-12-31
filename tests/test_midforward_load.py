@@ -60,6 +60,7 @@ from atom.sampling_params import SamplingParams
 from atom.utils import get_open_zmq_ipc_path, init_exit_handler, make_zmq_socket
 
 with stubbed_aiter():
+    from atom.model_engine import async_proc
     from atom.model_engine.async_proc import AsyncIOProc, AsyncIOProcManager
 
 PRODUCER = SimpleNamespace(
@@ -706,6 +707,50 @@ def test_a_rank_counts_every_forward_it_runs():
     proc.get_func = Mock(side_effect=[(call, []) for call in (*calls, "exit")])
     proc.busy_loop()
     assert counted == [0, 1, 2]
+
+
+@pytest.mark.parametrize("side_kv_addr", [None, "ipc://side"])
+def test_a_worker_built_with_a_side_channel_counts_and_reads_it(
+    monkeypatch, side_kv_addr
+):
+    """The counter and the receiver follow the constructor's `side_kv_addr`."""
+    for name in (
+        "MessageQueue",
+        "PushSender",
+        "cap_worker_threads",
+        "init_exit_handler",
+        "local_device_index",
+        "maybe_attach_gc_debug_callback",
+        "numa_bind_to_node",
+        "quick_reduce_int4",
+        "fly_ar_pull_default",
+        "resolve_obj_by_qualname",
+        "set_process_title",
+        "setup_model_runner_process",
+        "tune_gc",
+    ):
+        monkeypatch.setattr(async_proc, name, Mock())
+    monkeypatch.setattr("atom.utils.enable_orphan_reaping", Mock())
+    monkeypatch.setattr("atexit.register", Mock())
+    monkeypatch.setattr(async_proc.threading, "Thread", thread := Mock())
+    monkeypatch.setattr(AsyncIOProc, "busy_loop", Mock())
+    config = SimpleNamespace(master_addr="", port=0, mono_poll_sleep_units=None)
+    proc = AsyncIOProc(
+        "rank 0",
+        None,
+        0,
+        "Runner",
+        0,
+        None,
+        None,
+        config,
+        rpc_output_addr="",
+        side_kv_addr=side_kv_addr,
+    )
+    assert proc._side_kv is bool(side_kv_addr)
+    assert [c.kwargs["target"] for c in thread.call_args_list] == (
+        [proc.recv_side_kv] if side_kv_addr else []
+    )
 
 
 def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
