@@ -1755,6 +1755,12 @@ class Scheduler:
             return []
         return self.pd_admission.landed_waiting_ids()
 
+    def _landed_receive_ids(self) -> list[str]:
+        """Every landed receive on record, whether or not a slot is free."""
+        if self.pd_admission is None:
+            return []
+        return self.pd_admission.landed_waiting_ids()
+
     def _is_landed_waiting(self, seq: Sequence) -> bool:
         """Landed, parked for a running slot (`_admission_decision`)."""
         return self.pd_admission is not None and self.pd_admission.is_landed_waiting(
@@ -7377,11 +7383,11 @@ class Scheduler:
         scheduling step.  When ready, the sequence transitions back
         from ``WAITING_FOR_REMOTE_KVS`` to ``WAITING``.
         """
-        # Landed while every slot ran: its record, not the list, holds it.
-        if not (
-            self._pop_req_id(self.finished_recving_kv_req_ids, seq.id)
-            or self._take_landed_waiting(seq)
-        ):
+        # Landed while every slot ran: its record, not the list, holds it. Both
+        # are consumed, so a duplicate completion cannot leave the record behind.
+        landed_in_list = self._pop_req_id(self.finished_recving_kv_req_ids, seq.id)
+        landed_on_record = self._take_landed_waiting(seq)
+        if not (landed_in_list or landed_on_record):
             return False
 
         logger.debug("KV transfer finished for seq %s, ready for scheduling.", seq.id)
@@ -7494,7 +7500,12 @@ class Scheduler:
                 self.finished_recving_kv_req_ids, self.failed_recving_kv_req_ids
             )
         }
-        recving.update(self._freed_landed_receives())
+        if recving:
+            # A new completion re-sorts with the landed receives on record too,
+            # so a later completion never moves ahead of an earlier landed one.
+            recving.update(self._landed_receive_ids())
+        else:
+            recving.update(self._freed_landed_receives())
 
         def completed(seq: Sequence) -> bool:
             return (

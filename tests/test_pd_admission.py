@@ -1879,6 +1879,44 @@ def test_a_freed_slot_goes_to_a_landed_receive_before_a_local_prefill(
     assert local.id not in batch.req_ids
 
 
+def test_staggered_landings_keep_their_arrival_order_when_a_slot_frees(build):
+    """A lands and is recorded, then B lands on a later tick: when one slot
+    frees, A goes first, as it arrived."""
+    sched, request, running = full(build, 2)
+    first, second = request(), request()
+    sched.add(first)
+    sched.schedule()
+    sched.add(second)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(receive_success(first))
+    sched.schedule()  # first lands, every slot taken: recorded
+    sched._update_from_kv_xfer_finished(receive_success(second))
+    sched.schedule()  # second lands on a later tick: still no slot
+    assert sched.pd_admission.is_landed_waiting(first)
+    assert sched.pd_admission.is_landed_waiting(second)
+    finish(sched, running[0])
+    batch, _ = sched.schedule()
+    assert first.id in batch.req_ids
+    assert second.id not in batch.req_ids
+
+
+def test_a_duplicate_completion_does_not_outlive_a_resumed_landed_receive(build):
+    """A landed receive on record that gets a duplicate completion resumes once
+    and leaves neither the record nor the completion behind."""
+    sched, request, running = full(build, 1)
+    first = request()
+    sched.add(first)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(receive_success(first))
+    sched.schedule()  # landed, every slot taken: recorded
+    sched._update_from_kv_xfer_finished(receive_success(first))  # duplicate
+    finish(sched, running[0])
+    batch, _ = sched.schedule()
+    assert first.id in batch.req_ids
+    assert not sched.pd_admission.is_landed_waiting(first)
+    assert sched.finished_recving_kv_req_ids == []
+
+
 def test_a_landed_receive_waiting_for_a_slot_is_recorded_once(build):
     """Parked while every slot runs: the completion list drops it at once, so
     the ticks after see no completion; it resumes in the tick a slot frees."""
