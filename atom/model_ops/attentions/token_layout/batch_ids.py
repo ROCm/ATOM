@@ -63,6 +63,7 @@ def build_query_layout(
     *,
     cu_seqlens_q: np.ndarray,
     batch_ids: np.ndarray,
+    is_padding: bool = False,
 ) -> None:
     """Write a step's `cu_seqlens_q` (out to `running_bs + 1`) and
     `batch_id_per_q_token` (out to `running_tokens`) for the scheduled
@@ -70,9 +71,14 @@ def build_query_layout(
 
     The rows past `scheduled_bs` repeat the last offset: they are zero long, so
     attention running at `running_bs` reads nothing for them.
+
+    `is_padding`: ``lengths`` is no request's but the padding of a prefill
+    with none (`PrefillBatch.padding`), whose tokens keep its span and belong
+    to no request, `-1`.
     """
     build_cu_seqlens(lengths, running_bs, out=cu_seqlens_q)
-    build_batch_ids(lengths, pad_to=running_tokens, out=batch_ids)
+    owned = lengths[:0] if is_padding else lengths
+    build_batch_ids(owned, pad_to=running_tokens, out=batch_ids)
 
 
 def build_cu_seqlens(lengths: np.ndarray, running_bs: int, *, out: np.ndarray) -> None:

@@ -47,6 +47,9 @@ def _meta(cu, slots, max_q):
         total_kv=0,
         state=AttnState.PREFILL_PREFIX if max_q > 1 else AttnState.DECODE,
         swa_dest_rows=None,
+        swa_batch_ids=torch.arange(len(slots)).repeat_interleave(
+            torch.tensor(cu).diff()
+        ),
     )
 
 
@@ -456,6 +459,8 @@ def test_mixed_fused_swa_mask_preserves_prefill_history():
     }
     merged = _mixed_carrier(prefill, decode, 1, 2, 5, 3, 3)
     assert merged.batch_id_per_q_token.tolist() == [-1] * 5 + [0, 0, 1]
+    # The draft's context write takes the prefill rows too: none is padding.
+    assert merged.swa_batch_ids.tolist() == [0] * 5 + [0, 0, 1]
     assert merged.swa_dest_rows[1].tolist() == [0] * 5 + [31, 32, 77]
     assert merged.swa_dest_rows[4].tolist() == [0] * 5 + [15, 16, 22]
 
