@@ -112,9 +112,17 @@ class Policy(unittest.TestCase):
         self.assertIsNone(self.decide())
         self.assertIn("draft", self.gh.rest.call_args.kwargs["body"]["description"])
         self.pr.draft = False
-        self.merge["parents"].reverse()
+        for parent in self.merge["parents"]:
+            with self.subTest(parent=parent["sha"]), patch.dict(parent, sha="stale"):
+                self.assertIsNone(self.decide())
+                self.assertEqual(
+                    self.gh.rest.call_args.kwargs["body"]["state"], "error"
+                )
+
+        self.gh.rest.reset_mock()
+        self.gh.rest.return_value["head"]["sha"] = "new"
         self.assertIsNone(self.decide())
-        self.assertEqual(self.gh.rest.call_args.kwargs["body"]["state"], "error")
+        self.gh.rest.assert_called_once_with("GET", "repos/org/project/pulls/12")
 
     def test_finished_head_and_retry_ownership(self):
         for state in ("success", "failure"):
@@ -217,9 +225,26 @@ class Workflow(unittest.TestCase):
             if s.get("with", {}).get("path", "").startswith("candidate-")
         )
         install = next(s for s in steps if "--no-index" in s.get("run", ""))
-        for merge in ("", "sha"):
+        for merge in ("", "merge"):
             ctx = Mock()
-            ctx.lookup.side_effect = {"env.FORK_MERGE": merge}.__getitem__
+            ctx.lookup.side_effect = {
+                "env.FORK_MERGE": merge,
+                "github.workflow_sha": "trusted",
+                "github.sha": "event",
+                "needs.fork-policy.outputs.head": "head",
+                "needs.fork-policy.outputs.merge": merge,
+            }.__getitem__
+            for name in ("fork-policy", "gpu-unit-tests", "report"):
+                refs = [
+                    evaluate(s["with"]["ref"], ctx)
+                    for s in self.jobs[name]["steps"]
+                    if s.get("uses", "").startswith("actions/checkout@")
+                ]
+                host = "trusted" if merge else "event"
+                expected = (
+                    [host, host, merge] if name == "gpu-unit-tests" else ["trusted"]
+                )
+                self.assertEqual(refs, expected, name)
             for step in (disconnect, checkout, steps[verify], install):
                 self.assertIs(evaluate(step["if"], ctx), bool(merge))
         self.assertRegex(
