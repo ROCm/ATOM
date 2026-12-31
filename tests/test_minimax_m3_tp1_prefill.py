@@ -273,11 +273,12 @@ def test_the_moe_route_mode_reaches_the_next_norm(
     logits = torch.zeros(m, 8)
     q4 = torch.zeros(m, h // 2, dtype=torch.uint8)
     s4 = torch.zeros(m, h // 32, dtype=torch.uint8)
-    calls = []
+    calls, outs = [], []
 
     class Experts:
         def forward_route_rows(self, hidden, router_logits, x_fp4, x_fp4_scale, out):
             calls.append("routes")
+            outs.append(out)
             assert hidden is x and router_logits is logits
             assert x_fp4.dtype == torch.float4_e2m1fn_x2
             assert x_fp4.data_ptr() == q4.data_ptr() and x_fp4.shape == q4.shape
@@ -289,6 +290,7 @@ def test_the_moe_route_mode_reaches_the_next_norm(
 
         def __call__(self, hidden, router_logits, out):
             calls.append("summed")
+            outs.append(out)
             assert hidden is x and router_logits is logits
             assert out.shape == (m, h)
 
@@ -298,6 +300,9 @@ def test_the_moe_route_mode_reaches_the_next_norm(
     routed, shared = tp1_prefill._moe_ffn(x, None, None, q4, s4, logits, "moe")
     assert padded_m.calls == [m]  # one bucket lookup per MoE call
     assert calls == ["routes" if in_bucket else "summed"]
+    # the MoE writes into the returned routes: same storage, from its start
+    assert outs[0].data_ptr() == routed.data_ptr()
+    assert outs[0].untyped_storage().data_ptr() == routed.untyped_storage().data_ptr()
     tp1_prefill._norm_mxfp8(routed, shared, x, x[0], 1e-6)
     tp1_prefill._materialize(routed, shared)
     if ran_routes and tp1_prefill.route_bucket(m):
