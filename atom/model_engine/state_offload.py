@@ -468,7 +468,7 @@ class StateOffloadIndex:
             "loads_failed": self.loads_failed,
             "indexed": len(self.hashes),
             # Hashes dropped at `_hash_cap`, which tracks the worker codec's
-            # LRU state-entry bound (`OFFLOAD_STATE_CPU_SIZE`). Each one is an
+            # state-entry bound (`OFFLOAD_STATE_CPU_SIZE`). Each one is an
             # image the CPU tier has most likely dropped too; a value climbing
             # far past `indexed` means the state budget is smaller than the
             # reusable working set.

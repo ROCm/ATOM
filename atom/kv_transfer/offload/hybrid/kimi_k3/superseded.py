@@ -200,7 +200,7 @@ class DemoteSuperseded(StateRetention):
             # The refusals before the scan: a shared prefix has one child per
             # request that resumed from it, and every turn would scan them.
             # Childless (or -1): never superseded. `is_loading`, O(loads in
-            # flight), and `is_touch_out`, a set lookup, only for an image
+            # flight), and `is_touch_out`, a dict lookup, only for an image
             # the scan found superseded.
             if (
                 x in self._children
