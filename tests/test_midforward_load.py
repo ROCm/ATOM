@@ -692,15 +692,19 @@ def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it():
 
 
 def test_a_rank_counts_every_forward_it_runs():
-    proc = object.__new__(AsyncIOProc)
-    proc.label, proc.all_ranks_barrier = "rank 1", None
+    """A forward is counted before its reply leaves, and no other call is."""
+    proc, counted = object.__new__(AsyncIOProc), []
+    proc.label, proc.all_ranks_barrier = "rank 0", None
     proc._side_kv = True
-    proc.runners = [SimpleNamespace(dummy_execution=lambda: None, forward=lambda: None)]
-    proc.get_func = Mock(
-        side_effect=[("dummy_execution", []), ("forward", []), ("exit", [])]
+    proc.primary_output = SimpleNamespace(
+        send=lambda _reply: counted.append(proc._num_forwards)
     )
+    proc.kv_output = None
+    calls = ("freeze_gc_heap", "dummy_execution", "forward")
+    proc.runners = [SimpleNamespace(**dict.fromkeys(calls, lambda: "reply"))]
+    proc.get_func = Mock(side_effect=[(call, []) for call in (*calls, "exit")])
     proc.busy_loop()
-    assert proc._num_forwards == 2
+    assert counted == [0, 1, 2]
 
 
 def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
