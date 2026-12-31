@@ -44,7 +44,7 @@ from atom.spec_decode.draft_q_staging import race_takes_block
 from atom.utils import envs
 
 if TYPE_CHECKING:
-    from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+    from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
     from atom.quant_spec import LayerQuantConfig
 
@@ -75,9 +75,15 @@ class DraftSampling:
     q_row_base: torch.Tensor
     #: [1] int32, the Philox key. Must hold the same value on every TP rank.
     seed: torch.Tensor
+    #: The noise counter's stride a block position, ``q_row_base``'s rows
+    #: (the buffers' max batch, not a step's) times the whole vocab: the
+    #: uniform a (position, row, id) samples does not move with the batch,
+    #: and no two positions of one block share one. Every sampler of the
+    #: block keys on it (`sample_block`, the V4.1 mono draft's race head).
+    position_stride: int
     #: The sampled op's work buffers, allocated once for the max batch
-    #: (`dspark_markov_sample_work`) and for the op the block calls: a TP
-    #: group's where it samples a vocab shard
+    #: (`markov_sample_launch.dspark_markov_sample_work`) and for the op the
+    #: block calls: a TP group's where it samples a vocab shard
     #: (`DSparkDraftModel.lossless_sample_shard`), this rank's own where it
     #: samples the whole vocab. So the draft step allocates nothing and the
     #: profiling run sees them.
@@ -106,6 +112,11 @@ class VocabShard(NamedTuple):
     vocab_start_idx: int
     tp_rank: int
     tp_size: int
+
+    @classmethod
+    def of_head(cls, head) -> "VocabShard":
+        """This rank's slice of ``head`` (a `ParallelLMHead`)."""
+        return cls(head.vocab_start_idx, head.tp_rank, head.tp_size)
 
 
 class ConcatenatedLinears(NamedTuple):
@@ -270,6 +281,23 @@ class DSparkMarkovHead(nn.Module):
         )
         return logits_bias, markov_embed
 
+    def previous_token_embeds(
+        self, anchor_ids: torch.Tensor, out_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """``W1[x_{k-1}]`` of every position of a sampled block: the confidence
+        head's input, which the greedy op hands over and the sampled one does
+        not.
+
+        Args:
+            anchor_ids: (batch_size,) the token before each block.
+            out_ids:    (batch_size, num_draft) the sampled block.
+
+        Returns:
+            (batch_size, num_draft, markov_rank)
+        """
+        prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
+        return self.markov_w1(prev_ids)
+
     def sample_next(
         self, token_ids: torch.Tensor, base_logits: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
@@ -333,11 +361,12 @@ class DSparkMarkovHead(nn.Module):
         and the noise counters cannot drift apart. V4, V4.1 and MiniMax-M3.1
         keep their own greedy loops, because their confidence head reads each
         position's ``W1[x_{k-1}]``, which the sampled op does not produce
-        (V4.1's sampled block takes this loop and gathers those rows after
-        it). Lossless, each row writes its q straight into the row block its
-        request owns (``sampling.q_row_base``), which the accept kernel reads a
-        step later. The branch on ``sampling`` is python, so a recording holds
-        one side; an armed drafter records both (`DSparkProposer.block_greedy`).
+        (V4.1's and MiniMax-M3.1's sampled blocks take this loop and gather
+        those rows after it, `previous_token_embeds`). Lossless, each row
+        writes its q straight into the row block its request owns
+        (``sampling.q_row_base``), which the accept kernel reads a step later.
+        The branch on ``sampling`` is python, so a recording holds one side; an
+        armed drafter records both (`DSparkProposer.block_greedy`).
 
         ``shard``: ``base_logits`` is this rank's ``[B, T, V / tp]`` slice of a
         sharded LM head, which the sampled op keeps sharded
@@ -345,20 +374,16 @@ class DSparkMarkovHead(nn.Module):
         the whole vocab. Lossless only: a greedy flavor that shards its head
         runs its own loop.
         """
-        bs, num_draft, vocab = base_logits.shape
+        bs, num_draft, _ = base_logits.shape
         if shard is not None:
             assert sampling is not None, "only the sampled block keeps a shard"
-            vocab *= shard.tp_size
         if sampling is not None:
             # Imported here for the reason `sample_next` gives.
             from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
                 sample_position,
             )
 
-            # The noise counter stride is the buffer's max batch, not this
-            # step's, so the uniform a (position, row, id) samples does not move
-            # with the batch, and no two positions of one block share one.
-            position_stride = sampling.q_row_base.shape[0] * vocab
+            position_stride = sampling.position_stride
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
         out_ids[:, 0] = anchor_ids
         race = None if sampling is None else sampling.race
@@ -625,10 +650,66 @@ class DSparkGQADecoderLayer(nn.Module):
         self.self_attn.write_context_kv(ctx_hidden, positions, slot_mapping)
 
 
-class DSparkDraftModel(nn.Module):
+class LosslessDraft:
+    """What `DSparkLossless` asks of a draft model that samples, a DSpark block
+    or a serial draft (`EagleProposer`'s), and the answers most share. One with
+    ``supports_lossless_draft`` also gives ``vocab_size``,
+    ``lossless_draft_unsupported`` and ``allocate_lossless_work``."""
+
+    #: Does this draft sample from, and publish, a real q (`draft_sampling`)?
+    #: A class flag, not a probe: a flavor with a ``DSparkMarkovHead`` has its
+    #: ``sample_block`` also where it only drafts greedily.
+    #: The drafter binds sampling buffers only where it is set.
+    supports_lossless_draft = False
+
+    #: Once lossless sampling arms, verify a sampled request's drafts as one
+    #: block (Sun et al. 2024; `ratio_verify`) rather than token by token: the
+    #: same output law, never fewer accepted drafts in expectation. A class
+    #: flag beside ``supports_lossless_draft``, set where it has been run.
+    lossless_block_verify: ClassVar[bool] = False
+
+    #: Set where the API server admits this model's sampled requests only
+    #: because lossless sampling arms (`api_server._serves_greedy_sampling`): a
+    #: draft that cannot arm then refuses to start instead of falling back to
+    #: the greedy pair (`DSparkLossless.arm`).
+    lossless_unpins_greedy_admission: ClassVar[bool] = False
+
+    #: The buffers the draft samples into, set once lossless speculative
+    #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
+    #: capture. A DSpark block is greedy where it is None or
+    #: ``head_and_sample(..., greedy=True)`` asks; a serial draft's greedy step
+    #: runs ``compute_draft_ids``, which does not read it. The branch is
+    #: python, so a captured graph holds whichever side it was recorded with.
+    draft_sampling: "DraftSampling | None" = None
+
+    def lossless_sample_shard(self) -> VocabShard | None:
+        """The vocab shard the draft hands the sampled op (for a DSpark block
+        `DSparkMarkovHead.sample_block`'s ``shard``), or None where it hands
+        it the whole vocab's logits. `DSparkLossless.bind_target` allocates
+        the op's work by the same answer, so it is asked after load, once a
+        DSpark draft shares its target's head. None here: every TP rank samples
+        the gathered logits (a DSpark block through ``head_and_sample``, an MTP
+        draft through ``compute_logits``)."""
+        return None
+
+    def lossless_num_q_candidates(self) -> int:
+        """Entries per q row this draft stores (`SparseQStore`), a row a block
+        position or a serial draft's step: the vocab's default top-n, or fewer
+        where a flavor samples over its own shorter candidate set (Muse DFlash2
+        selector keeps 16)."""
+        from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
+
+        return num_q_candidates_for(int(self.vocab_size))
+
+
+class DSparkDraftModel(LosslessDraft, nn.Module):
     """What a DSpark draft model must provide to ``DSparkProposer``."""
 
     supports_block_graph = True
+    # Whether `write_context_kv` is a fixed-shape, side-effect-only pass whose
+    # addresses stay stable across decode steps, so the proposer may record it
+    # per request bucket and replay it after the target graph.
+    supports_context_kv_graph = False
     # Whether the block attends through MLA decode, whose persistent metadata
     # the proposer plans. A draft that attends its block another way (MiniMax-
     # M3.1's per-row MHA decode) builds what it reads itself: in
@@ -639,24 +720,9 @@ class DSparkDraftModel(nn.Module):
     # generic pool, inside the group.
     kv_pool_spec: ClassVar[DraftKvPoolSpec | None] = None
 
-    #: Does this flavor's block sampler hand ``draft_sampling`` to
-    #: ``DSparkMarkovHead.sample_block``, so it samples from, and publishes, a
-    #: real q? A class flag, not a probe: every flavor's head has the method.
-    #: ``DSparkProposer`` binds sampling buffers only where it is set.
-    supports_lossless_draft = False
-
-    #: Once lossless sampling arms, verify a sampled request's drafts as one
-    #: block (Sun et al. 2024; `ratio_verify`) rather than token by token: the
-    #: same output law, never fewer accepted drafts in expectation. A class
-    #: flag beside ``supports_lossless_draft``, set where it has been run.
-    lossless_block_verify: ClassVar[bool] = False
-
-    #: The buffers the block sampler samples into, set once lossless speculative
-    #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
-    #: capture; None keeps the greedy block sampler, as does
-    #: ``head_and_sample(..., greedy=True)`` whatever is set. The branch is
-    #: python, so a captured graph holds whichever side it was recorded with.
-    draft_sampling: "DraftSampling | None" = None
+    #: Does the draft's block begin with the anchor row, so it proposes one
+    #: token fewer than its width (`DSparkProposer.draft_tokens_per_seq`)?
+    draft_block_has_anchor = False
 
     def init_block_fields(self, config) -> None:
         """The fields every standalone draft reads off its config alike: the
@@ -949,14 +1015,54 @@ class DSparkDraftModel(nn.Module):
             base_logits, anchor_ids, None if greedy else self.draft_sampling
         )
 
-    def lossless_sample_shard(self) -> VocabShard | None:
-        """The vocab shard the lossless block hands the sampled op
-        (`DSparkMarkovHead.sample_block`'s ``shard``), or None where it hands
-        it the whole vocab's logits. `DSparkLossless.bind_target` allocates
-        the op's work by the same answer, so it is asked after load, once the
-        draft shares its target's head. None here: ``head_and_sample`` scores
-        the block with the gathered head."""
-        return None
+    def lossless_draft_unsupported(self, device) -> str | None:
+        """Why the loaded draft cannot run the fused sampled op, or None.
+        Default: its Markov head's weights (`sampled_weights_unsupported`).
+        Asked by `DSparkLossless.arm` before any serve."""
+        from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
+            sampled_weights_unsupported,
+        )
+
+        head = self.markov_head
+        weights = [head.markov_w1.weight, head.markov_w2.weight]
+        if weights[0].is_meta:
+            # Built ahead of its weights, which then land on the drafter's
+            # device: ask about weights like them there.
+            weights = [
+                torch.empty(0, *w.shape[1:], dtype=w.dtype, device=device)
+                for w in weights
+            ]
+        return sampled_weights_unsupported(*weights)
+
+    def allocate_lossless_work(
+        self, owner, max_bs, vocab_size, logits_dtype, device, shard
+    ):
+        """The sampled op's work buffers, allocated once by
+        `DSparkLossless.bind_target` for the max batch. Default: the fused
+        Markov op's (`dspark_markov_sample_work`), this rank's own on a whole
+        vocab and the TP group's on a sharded head. ``()`` where the block
+        needs no work buffers (Muse DFlash2's candidate-selector walk)."""
+        from aiter.dist.parallel_state import get_tp_group
+
+        from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
+            dspark_markov_sample_work,
+        )
+
+        head = self.markov_head
+        args = (
+            owner,
+            max_bs,
+            vocab_size,
+            head.markov_w1.weight,
+            head.markov_w2.weight,
+            logits_dtype,
+            device,
+        )
+        if shard is None:
+            return dspark_markov_sample_work(*args)
+        return dspark_markov_sample_work(
+            *args, get_tp_group().cpu_group, shard.tp_rank, shard.tp_size
+        )
 
     def share_with_target(self, target_base: nn.Module, loaded: set) -> None:
         """Bind the embedding and LM head to the target's loaded instances.

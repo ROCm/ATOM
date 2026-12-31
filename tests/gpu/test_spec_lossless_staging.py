@@ -18,10 +18,12 @@ import pytest
 import torch
 from torch import nn
 
-from atom.model_ops.rejection_sampler import VerifySampling
+from atom.model_ops.rejection_sampler import StepSampling
 from atom.model_ops.spec_sampling import sparse_q_store
+from atom.model_ops.spec_sampling.draft import dspark_markov_sample
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
 from atom.model_ops.spec_sampling.verify.layout import TILE
+from atom.models.dspark_draft import DSparkDraftModel
 from atom.mono.device import target
 from atom.spec_decode import dspark_lossless, dspark_proposer
 from atom.spec_decode.drafter import Drafter
@@ -43,7 +45,13 @@ LOSSLESS = (
 class FakeDraftModel:
     supports_lossless_draft = True
     lossless_block_verify = False
+    lossless_unpins_greedy_admission = False
+    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
+
+    lossless_num_q_candidates = DSparkDraftModel.lossless_num_q_candidates
+    lossless_draft_unsupported = DSparkDraftModel.lossless_draft_unsupported
+    allocate_lossless_work = DSparkDraftModel.allocate_lossless_work
 
     def __init__(self):
         self.markov_head = SimpleNamespace(
@@ -71,7 +79,7 @@ def proposer(
     monkeypatch.setattr(dspark_lossless, "get_pcp_world_size", lambda: pcp)
     # CPU stand-in weights; the GPU arming check has its own test below.
     monkeypatch.setattr(
-        dspark_lossless, "sampled_weights_unsupported", lambda w1, w2: None
+        dspark_markov_sample, "sampled_weights_unsupported", lambda w1, w2: None
     )
     monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: "gfx950")
     prop = DSparkProposer.__new__(DSparkProposer)
@@ -255,7 +263,13 @@ def test_the_q_store_is_k_wide_and_never_wider_than_the_vocab(
         {"lossless": False},
         {"pp": 2},
         {"pcp": 2},
-        {"model": SimpleNamespace(supports_lossless_draft=False)},
+        {
+            "model": SimpleNamespace(
+                supports_lossless_draft=False,
+                lossless_unpins_greedy_admission=False,
+                draft_block_has_anchor=False,
+            )
+        },
         {"kv_transfer_config": {"kv_role": "kv_producer"}},
         {"kv_transfer_config": {"connectors": [{"kv_role": "kv_producer"}]}},
         {"enable_rapidserve": True, "disagg_is_decode": False},
@@ -278,7 +292,7 @@ def test_the_greedy_pair_stays_when_not_armed(monkeypatch, kwargs):
 
 def test_a_block_narrower_than_the_verify_keeps_the_greedy_pair(monkeypatch, caplog):
     """A window caps the drafted rows below `mtp_k`, which the verify walks;
-    q rows that short would let the verify read into the next slot."""
+    the verify would read q rows the block never wrote."""
     model = FakeDraftModel()
     model.window_size = MTP_K - 1
     with caplog.at_level("WARNING", logger="atom"):
@@ -308,7 +322,7 @@ def test_a_head_the_fused_op_cannot_run_keeps_the_greedy_pair(monkeypatch):
     prop = proposer(monkeypatch, lossless=False)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(
-        dspark_lossless,
+        dspark_markov_sample,
         "sampled_weights_unsupported",
         lambda w1, w2: "markov weights are torch.float32/torch.float32",
     )
@@ -360,7 +374,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
         VOCAB_SIZE,
         torch.bfloat16,
         "cpu",
-        block=block,
+        spec=rs_mod.RatioVerifySpec(block, True),
         vocab_shard_counts=vocab_shard_counts,
     )
     renorm = sampler._ratio_scratch.work.renorm
@@ -524,8 +538,8 @@ def test_the_verify_reads_the_store_and_each_requests_first_q_row(monkeypatch):
     stage(prop, batch([1, 2]))
     stage(prop, batch([2, 1]))
     temps, top_ks, top_ps = torch.ones(2), 5, torch.tensor([0.9, 0.7])
-    sampling = VerifySampling(temps, top_ks, top_ps, False, False, False)
-    ratio = prop.lossless.verify_inputs(2, sampling)
+    sampling = StepSampling(temps, top_ks, top_ps, False, False, False)
+    ratio = prop.lossless.verify_inputs(2, sampling).ratio
     # The sparse store itself; the verify borrows nothing of the draft's.
     assert ratio.q_store is prop.lossless.q_store
     # The step the last stage published: this forward's draft and verify key.
@@ -584,8 +598,8 @@ def test_dspark_arms_lossless_sampling_under_synthetic_acceptance(
 
 
 def test_a_plain_drafter_starts_with_both_flags_set(monkeypatch):
-    """Only DSpark reads ATOM_SPEC_LOSSLESS_SAMPLING to arm, so an MTP/EAGLE
-    relaxed deployment that inherits it is not refused."""
+    """A drafter whose model has no sampled draft never arms, so its relaxed
+    deployment that inherits ATOM_SPEC_LOSSLESS_SAMPLING is not refused."""
     from atom.spec_decode import drafter as drafter_mod
 
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")

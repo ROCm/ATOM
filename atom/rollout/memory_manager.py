@@ -5,9 +5,8 @@ import logging
 import os
 
 import torch
-import torch.distributed as dist
 
-from atom.distributed.group_agreement import group_max_each
+from atom.distributed.group_agreement import group_max_each, world_cpu_group
 from atom.process_env import expandable_segments
 from atom.rollout.weight_sync_record import is_calibrated
 from atom.utils.forward_context import reset_forward_context, set_kv_cache_data
@@ -60,16 +59,6 @@ def kv_release_refusal(runner) -> str | None:
     return runner.attn_metadata_builder.kv_release_refusal
 
 
-def _world_cpu_group():
-    """The CPU group of every rank `allocate_kv_cache`'s barrier spans; None
-    for a single rank."""
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
-        return None
-    from aiter.dist.parallel_state import get_world_group
-
-    return get_world_group().cpu_group
-
-
 def release_cudagraphs(runner) -> None:
     """Drop every captured graph *runner* holds, and mark them for recapture.
 
@@ -116,6 +105,9 @@ def _release_draft_graphs(runner) -> bool:
     released = False
     for pass_ in getattr(drafter, "draft_graphs", None) or ():
         released |= bool(pass_.release_graphs())
+    release_context_kv = getattr(drafter, "release_context_kv_graphs", None)
+    if release_context_kv is not None:
+        released |= bool(release_context_kv())
     if released:
         logger.info(f"{runner.label}: draft CUDA graphs released for sleep")
     return released
@@ -123,10 +115,15 @@ def _release_draft_graphs(runner) -> bool:
 
 def _release_manual_graphs(runner) -> bool:
     """The whole-forward store a FULL capture fills: its request buckets
-    (`ReqGraph`, which holds the logits it recorded only weakly)."""
+    (`ReqGraph`, which holds the logits it recorded only weakly), and the
+    post-target verify-head graphs reading the same output buffer."""
+    released = False
+    lm_graphs = getattr(runner, "_lm_head_graphs", None)
+    if lm_graphs is not None and lm_graphs.keys():
+        released |= bool(lm_graphs.release_graphs())
     req_graph = runner.req_graph
     if req_graph is None or not req_graph.keys():
-        return False
+        return released
     runner._graphs_backup_keys = list(req_graph.keys())
     req_graph.release_graphs()
     return True
@@ -288,7 +285,7 @@ class MemoryManagerMixin:
             pending = self._weights_discarded or (
                 "kv_cache" not in tags and self._kv_cache_num_blocks is not None
             )
-            group = _world_cpu_group()
+            group = world_cpu_group()
             try:
                 failed, pending, recapture = group_max_each(
                     (not resumed, pending, graphs_released), group
@@ -500,7 +497,7 @@ class MemoryManagerMixin:
                 del self._graphs_backup_keys
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except BaseException as exc:
-            if _world_cpu_group() is not None:
+            if world_cpu_group() is not None:
                 # Peers can already be blocked in a capture collective. GPU
                 # cleanup can wait on that group too. Exit so the worker
                 # monitor marks the engine unhealthy and stops its workers.
@@ -532,6 +529,16 @@ class MemoryManagerMixin:
             # Fall back to eager mode rather than crashing
             self.enforce_eager = True
             self.req_graph = None
+            # Drop any of the extra graph stores a partial capture published;
+            # `FixedGraph` is also a registered holder, cleared as a backstop.
+            lm_graphs = getattr(self, "_lm_head_graphs", None)
+            if lm_graphs is not None:
+                lm_graphs.release_graphs()
+            self._lm_head_graphs = None
+            drafter = getattr(self, "drafter", None)
+            release_context_kv = getattr(drafter, "release_context_kv_graphs", None)
+            if release_context_kv is not None:
+                release_context_kv()
             self._graphs_released_for_sleep = False
             if hasattr(self, "_graphs_backup_keys"):
                 del self._graphs_backup_keys

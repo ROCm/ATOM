@@ -193,10 +193,11 @@ class KVBlockPool(ABC):
         """Make the longest leading run of `hashes` resident in this pool.
 
         `hashes` is a chain no local block is indexed under. A backend that
-        shares content copies what other pools hold into free blocks of this
-        one and indexes them, so the next `lookup` hits; the bytes are local
-        before this returns. `tokens_of(i)` is the tokens `hashes[i]` stands
-        for. Returns how many leading hashes are now resident.
+        shares content copies what other pools, or a store under them, hold
+        into free blocks of this one and indexes them, so the next `lookup`
+        hits; the bytes are local before this returns. `tokens_of(i)` is the
+        tokens `hashes[i]` stands for. Returns how many leading hashes are now
+        resident.
         """
         return 0
 
@@ -214,6 +215,13 @@ class KVBlockPool(ABC):
     def fetch_pending(self, owner: Hashable) -> bool:
         """Whether a background copy for `owner` is still in flight."""
         return False
+
+    def take_removals(self) -> list[tuple[str, list[int]]]:
+        """Blocks the backend found gone from a tier it does not evict itself,
+        since the last call: `(medium, hashes)` pairs for the event stream.
+        What the pool itself evicts is told through `on_evict`. Empty for a
+        backend with no such tier."""
+        return []
 
     def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
         """Index what finished background copies brought in. Once per
@@ -251,6 +259,11 @@ class KVPoolMemory(ABC):
     #: backend that adopts it whole). A builder that allocates its arena in
     #: parts takes them all from one `allocate` then.
     single_allocation: bool = True
+
+    #: Whether this memory is offered only so a transport gets the kind it
+    #: moves. Under `multi` the pool another sub provides is used instead, and
+    #: that transport checks at registration that it can move it.
+    transport_only: bool = False
 
     @abstractmethod
     def allocate(self, nbytes: int, device: torch.device) -> torch.Tensor:

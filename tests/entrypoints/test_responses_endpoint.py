@@ -211,6 +211,106 @@ class TestResponsesToChat:
             "content": "Done",
         }
 
+    @staticmethod
+    def _call(call_id, name="read"):
+        return {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": name,
+            "arguments": "{}",
+        }
+
+    @staticmethod
+    def _output(call_id):
+        return {"type": "function_call_output", "call_id": call_id, "output": "ok"}
+
+    def test_parallel_calls_are_one_assistant_turn(self):
+        # Kimi-K3's template answers tool results by the order of the
+        # assistant turn's calls: one message a call left the second result
+        # after a turn holding only the second call, a 400.
+        request = ResponsesRequest(
+            input=[
+                {"role": "user", "content": "go"},
+                {
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "t"}],
+                },
+                {"role": "assistant", "content": "both"},
+                self._call("a"),
+                self._call("b", "exec"),
+                self._output("a"),
+                self._output("b"),
+                self._call("c"),
+                self._output("c"),
+            ]
+        )
+        messages = responses_to_openai_messages(request)
+        roles = [m["role"] for m in messages]
+        assert roles == [
+            "user",
+            "assistant",  # the reasoning item
+            "assistant",  # the text, then both calls of the turn
+            "tool",
+            "tool",
+            "assistant",
+            "tool",
+        ]
+        assert [c["id"] for c in messages[2]["tool_calls"]] == ["a", "b"]
+        assert messages[2]["content"] == "both"
+        assert [c["id"] for c in messages[5]["tool_calls"]] == ["c"]
+
+    def test_a_call_after_its_reasoning_joins_that_turn(self):
+        request = ResponsesRequest(
+            input=[
+                {"role": "user", "content": "go"},
+                {
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "t"}],
+                },
+                self._call("a"),
+                self._output("a"),
+            ]
+        )
+        messages = responses_to_openai_messages(request)
+        assert [m["role"] for m in messages] == ["user", "assistant", "tool"]
+        assert messages[1]["reasoning_content"] == "t"
+        assert [c["id"] for c in messages[1]["tool_calls"]] == ["a"]
+
+    def test_reasoning_between_parallel_calls_stays_in_their_turn(self):
+        def reasoning(text):
+            return {
+                "type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": text}],
+            }
+
+        request = ResponsesRequest(
+            input=[
+                {"role": "user", "content": "go"},
+                reasoning("r1"),
+                self._call("a"),
+                reasoning("r2"),
+                self._call("b", "exec"),
+                self._output("a"),
+                self._output("b"),
+                reasoning("r3"),
+                self._call("c"),
+                self._output("c"),
+            ]
+        )
+        messages = responses_to_openai_messages(request)
+        assert [m["role"] for m in messages] == [
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "assistant",
+            "tool",
+        ]
+        assert messages[1]["reasoning_content"] == "r1\nr2"
+        assert [c["id"] for c in messages[1]["tool_calls"]] == ["a", "b"]
+        assert messages[4]["reasoning_content"] == "r3"
+        assert [c["id"] for c in messages[4]["tool_calls"]] == ["c"]
+
     def test_flat_function_tools_wrap_for_template(self):
         tools = responses_tools_to_openai(
             [

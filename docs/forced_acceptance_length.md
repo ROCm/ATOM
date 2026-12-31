@@ -200,7 +200,8 @@ cached per device. On rejection it emits the target's argmax as the correction
 token, keeping the output layout and `num_bonus_tokens` semantics identical to
 the real path.
 
-**With lossless sampling** (`ATOM_SPEC_LOSSLESS_SAMPLING=1` and a DSpark draft)
+**With lossless sampling** (`ATOM_SPEC_LOSSLESS_SAMPLING=1` and a DSpark draft, or
+an MTP draft that samples, `SpeculativeConfig._SAMPLED_MTP_ARCHS`)
 requests keep their own sampling, as under vLLM's and SGLang's forced
 acceptance: the draft samples from them and a step with a sampled row runs the
 whole probability-ratio verify (`atom/model_ops/spec_sampling/verify/`), its
@@ -210,7 +211,7 @@ changes: the chain build under `RatioVerifyInputs.synthetic_rates`
 (`first_forced_rejection`) keeps a draft while the request's accept uniform at
 that position (`philox_uniform` on the verify's step and the request's noise
 stream id, alike on every TP rank; for a sampled request the race drafted,
-the race verify's accept coin, `race_verify._accept_coins`, under its own
+the race verify's accept coin, `race_stages._inputs`, under its own
 purpose) is below the position's conditional rate,
 for greedy rows, sampled rows, rows without `q` and block-verified requests
 alike. At the first draft it does not keep, a greedy row emits the target
@@ -222,12 +223,13 @@ constant of the chain, which `warmup_ratio_verify` compiles at startup
 throughput point that replays a probabilistic-draft golden AL: its connector
 treats an ATOM DSpark run as a probabilistic draft only with the flag, and
 injects the golden AL through `--spec-decode-acceptance-length`. Where the flag
-is set but the drafter cannot arm the sampled draft (a draft without one, PP,
+is set but the drafter cannot arm the sampled draft (a DSpark draft without one, PP,
 PCP, a GPU or filter ops the kernels lack; `DSparkLossless.arm` says why), the
 engine refuses to start under forced acceptance rather than verify the sampled
 requests by exact match; unset `ATOM_SPEC_LOSSLESS_SAMPLING` to force
-acceptance on the greedy pair (requests admitted greedy). A P/D producer, which
-verifies nothing, starts as before.
+acceptance on the greedy pair (requests admitted greedy). An MTP or EAGLE3 draft
+without a sampled one starts on the greedy pair with a warning, its requests admitted
+greedy. A P/D producer, which verifies nothing, starts as before.
 
 The accept/reject sample has to be bit-identical on every TP rank. `sampled_tokens`
 is broadcast from rank 0 (unless the step's verify says every rank holds the

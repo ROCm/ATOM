@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Sparse attention with two KV sources: paged `unified_kv` and a flat `kv`
 of rows, each token's keys drawn from both.
@@ -51,6 +52,8 @@ Numerics: identical online-softmax + sink finalization to
 import torch
 import triton
 import triton.language as tl
+from aiter.jit.utils.asm_guard import is_gfx1250_asm_supported
+from aiter.jit.utils.build_targets import is_gfx1250_family
 
 from atom.model_ops.v4_kernels.paged_decode import _cu_count
 from atom.model_ops.v4_kernels.pool_index import row_offset
@@ -73,7 +76,7 @@ except ImportError:
     mla_sparse_prefill_fp8_asm = None
     _HAS_PREFILL_ASM = False
 
-from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
 
 # Local head count the aiter asm fp8 prefill kernel ships for; anything else
@@ -929,7 +932,8 @@ def sparse_attn_v4_paged_2src(
         if (
             _HAS_PREFILL_ASM
             and not envs.ATOM_FORCE_V4_PREFILL_OPUS
-            and get_gfx_runtime() == "gfx1250"
+            and is_gfx1250_family(get_gfx_runtime())
+            and is_gfx1250_asm_supported()
             and q_packed.shape[1] == _PREFILL_ASM_HEADS
         ):
             try:
@@ -966,7 +970,7 @@ def sparse_attn_v4_paged_2src(
             )
         except RuntimeError:
             pass
-    if get_gfx() == "gfx1250":
+    if is_gfx1250_family(get_gfx_runtime()):
         return pa_prefill_sparse(
             q,
             unified_kv,
