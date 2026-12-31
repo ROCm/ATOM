@@ -269,7 +269,7 @@ class AsyncIOProc:
         or a runner is exiting. SIGTERM runs the runner's `exit` alone, as the runner
         installs its handler after the process's (`init_exit_handler`)."""
         return self._side_kv_closed or not all(
-            getattr(obj, "still_running", True) for obj in (self, *self.runners)
+            obj.still_running for obj in (self, *self.runners)
         )
 
     def recv_side_kv(self, addr: str) -> None:

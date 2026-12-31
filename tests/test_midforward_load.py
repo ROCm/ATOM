@@ -498,10 +498,15 @@ def test_a_wake_runs_a_pass_while_a_forward_is_awaited_and_only_then():
     assert passes == [0, 1, 2]
 
 
+def _runner(**methods):
+    """A runner stand-in, with the flag the receiver reads."""
+    return SimpleNamespace(still_running=True, **methods)
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
     proc = object.__new__(AsyncIOProc)
-    proc.label = "test-worker"
+    proc.label, proc.still_running = "test-worker", True
     proc._kv_meta_lock = threading.Lock()
     seen = queue.Queue()
 
@@ -510,9 +515,7 @@ def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
         if fail:
             raise ValueError("submit failed")
 
-    proc.runners = [
-        SimpleNamespace(process_kvconnector_output=process_kvconnector_output)
-    ]
+    proc.runners = [_runner(process_kvconnector_output=process_kvconnector_output)]
     addr = get_open_zmq_ipc_path()
     thread = threading.Thread(target=proc.recv_side_kv, args=(addr,), name="side-kv")
     thread.start()
@@ -549,7 +552,7 @@ class _WatchedProc(AsyncIOProc):
     def __init__(self, label):
         self.label, self.all_ranks_barrier = label, None
         self.receiver, self.waiting, self.looks = None, threading.Event(), 0
-        self._side_kv = True
+        self._side_kv, self.still_running = True, True
 
     @property
     def _num_forwards(self):
@@ -587,9 +590,7 @@ def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
         done.append("forward")
 
     proc = _WatchedProc("rank 1")
-    proc.runners = [
-        SimpleNamespace(forward=forward, process_kvconnector_output=done.append)
-    ]
+    proc.runners = [_runner(forward=forward, process_kvconnector_output=done.append)]
     calls = iter([("forward", ["batch"]), ("exit", [])])
 
     def get_func():
@@ -629,7 +630,7 @@ def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
 def test_a_receiver_waiting_for_a_forward_leaves_at_shutdown():
     done = []
     proc = _WatchedProc("rank 1")
-    proc.runners = [SimpleNamespace(process_kvconnector_output=done.append)]
+    proc.runners = [_runner(process_kvconnector_output=done.append)]
     mgr, ctx = _side_channel(proc)
     mgr.outputs_queue.put_nowait("rank 0's reply")
     mgr.call_func("forward", "batch", wait_out=True)  # replied for, never run here
@@ -663,7 +664,7 @@ class _WatchedLock:
 def test_a_load_waiting_for_the_lock_is_dropped_at_shutdown():
     done = []
     proc = _WatchedProc("rank 1")
-    proc.runners = [SimpleNamespace(process_kvconnector_output=done.append)]
+    proc.runners = [_runner(process_kvconnector_output=done.append)]
     proc._kv_meta_lock = lock = _WatchedLock()
     mgr, ctx = _side_channel(proc)
     try:
@@ -713,7 +714,7 @@ def test_a_rank_counts_every_forward_it_runs():
 def test_a_worker_built_with_a_side_channel_counts_and_reads_it(
     monkeypatch, side_kv_addr
 ):
-    """The counter and the receiver follow the constructor's `side_kv_addr`."""
+    """Counter, lock and receiver follow the constructor's `side_kv_addr`."""
     for name in (
         "MessageQueue",
         "PushSender",
@@ -748,6 +749,7 @@ def test_a_worker_built_with_a_side_channel_counts_and_reads_it(
         side_kv_addr=side_kv_addr,
     )
     assert proc._side_kv is bool(side_kv_addr)
+    assert isinstance(proc._kv_meta_lock, type(threading.Lock())) is bool(side_kv_addr)
     assert [c.kwargs["target"] for c in thread.call_args_list] == (
         [proc.recv_side_kv] if side_kv_addr else []
     )
@@ -757,7 +759,7 @@ def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
     done = []
     proc = _WatchedProc("rank 1")
     proc.runners = [
-        SimpleNamespace(
+        _runner(
             process_kvconnector_output=done.append, exit=lambda: done.append("exit")
         )
     ]
@@ -788,9 +790,7 @@ def test_the_exit_rpc_waits_for_a_running_load():
 
     proc = _WatchedProc("rank 1")
     proc.runners = [
-        SimpleNamespace(
-            process_kvconnector_output=load, exit=lambda: order.append("exit")
-        )
+        _runner(process_kvconnector_output=load, exit=lambda: order.append("exit"))
     ]
     proc._kv_meta_lock = lock = _WatchedLock()
     proc.get_func = Mock(return_value=("exit", []))
@@ -819,9 +819,7 @@ def test_the_exit_rpc_waits_for_a_running_load():
 def test_a_load_that_arrives_after_the_exit_rpc_is_dropped():
     done = []
     proc = _WatchedProc("rank 1")
-    proc.runners = [
-        SimpleNamespace(process_kvconnector_output=done.append, exit=lambda: None)
-    ]
+    proc.runners = [_runner(process_kvconnector_output=done.append, exit=lambda: None)]
     proc.get_func = Mock(return_value=("exit", []))
     mgr, ctx = _side_channel(proc)
     try:
