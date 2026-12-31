@@ -342,9 +342,11 @@ def test_plugin_draft_names_the_targets_it_serves_for_a_vllm_native_target(
             torch.bfloat16,
             atom_config=current_atom_config,
         )
-    # Only the plugin's own targets are named, not every profile's (Kimi's
-    # are not plugin-registered).
-    assert "Kimi" not in str(refusal.value)
+    # Only the plugin's own targets are named, not every profile's: these two
+    # Kimi targets have profiles but no plugin registration.
+    assert "KimiK31ForConditionalGeneration" not in str(refusal.value)
+    assert "KimiLinearForCausalLM" not in str(refusal.value)
+    assert "KimiK3ForConditionalGeneration" in str(refusal.value)
 
 
 def test_plugin_draft_refuses_glm53_flash_on_a_non_bf16_host(monkeypatch):
