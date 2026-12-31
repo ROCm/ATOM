@@ -27,13 +27,16 @@ def test_admission_acquires_refuses_releases_and_reuses_smallest_id():
 
     assert admission.capacity == 3
     assert admission.num_free == 3
-    assert [admission.try_acquire("loads") for _ in range(4)] == [0, 1, 2, None]
+    holders = ("saves", "loads", "loads", "loads")
+    assert [admission.try_acquire(h) for h in holders] == [0, 1, 2, None]
     assert admission.num_free == 0
+    assert admission.held_by == "loads+saves"
 
     admission.release(1)
     admission.release(0)
 
     assert admission.num_free == 2
+    assert admission.held_by == "loads"
     assert admission.try_acquire("loads") == 0
     assert admission.try_acquire("loads") == 1
     assert admission.try_acquire("loads") is None
@@ -46,22 +49,10 @@ def test_admission_quarantine_permanently_removes_acquired_id():
     admission.quarantine(slot_id)
 
     assert admission.num_free == 0
+    assert admission.held_by is None
     assert admission.try_acquire("loads") is None
     with pytest.raises(ValueError, match="quarantined"):
         admission.release(slot_id)
-
-
-def test_admission_says_who_holds_the_rows():
-    admission = DSV4StagingAdmission(3)
-    assert admission.held_by is None
-    save, load, lost = [admission.try_acquire(h) for h in ("saves", "loads", "loads")]
-    assert admission.held_by == "loads+saves"
-    admission.release(save)
-    assert admission.held_by == "loads"
-    admission.quarantine(lost)
-    assert admission.held_by == "loads"
-    admission.release(load)
-    assert admission.held_by is None  # nobody gives a quarantined row back
 
 
 @pytest.mark.parametrize("slot_id", [-1, 2, 1.5, True])

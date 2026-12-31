@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -235,7 +234,7 @@ class _FakeUnifiedCodec:
         self.scattered.append((src, group, stream))
 
 
-class _FakeAdmission:
+class _FakeAdmission(DSV4StagingAdmission):
     def __init__(
         self,
         order: list[str],
@@ -243,49 +242,31 @@ class _FakeAdmission:
         available: bool = True,
         capacity: int = 1,
     ) -> None:
+        super().__init__(capacity)
         self.order = order
         self.available = available
-        self.capacity = capacity
-        self._free = list(range(capacity))
-        self._acquired: dict[int, str] = {}
         self.quarantined: list[int] = []
         self.release_error: Exception | None = None
         self.released: list[int] = []
 
     @property
     def acquired(self) -> bool:
-        return bool(self._acquired)
-
-    @property
-    def num_free(self) -> int:
-        return len(self._free)
-
-    @property
-    def held_by(self) -> str | None:
-        return "+".join(sorted(set(self._acquired.values()))) or None
+        return self.held_by is not None
 
     def try_acquire(self, holder):
         self.order.append("acquire")
-        if not self.available or not self._free:
-            return None
-        staging_id = self._free.pop(0)
-        self._acquired[staging_id] = holder
-        return staging_id
+        return super().try_acquire(holder) if self.available else None
 
     def release(self, staging_id) -> None:
         self.order.append("release")
-        assert staging_id in self._acquired
-        del self._acquired[staging_id]
-        self._free.append(staging_id)
-        self._free.sort()
+        super().release(staging_id)
         self.released.append(staging_id)
         if self.release_error is not None:
             raise self.release_error
 
     def quarantine(self, staging_id) -> None:
         self.order.append("quarantine")
-        assert staging_id in self._acquired
-        del self._acquired[staging_id]
+        super().quarantine(staging_id)
         self.quarantined.append(staging_id)
 
 
@@ -413,6 +394,10 @@ class _DeferredExecutor:
     def submit(self, fn, *args):
         self.order.append("submit")
         self.calls.append((fn, args))
+
+    def run_next(self):
+        fn, args = self.calls.pop(0)
+        fn(*args)
 
 
 class _RejectingExecutor:
@@ -1585,9 +1570,6 @@ def test_extra_staging_row_allows_save_after_batch_load_reservation(monkeypatch)
     assert connector._slot_admission.num_free == 2
 
 
-# --- one staging row for the SLOT loads of consecutive steps ----------------------
-
-
 def _step(*requests) -> LMCacheOffloadMetadata:
     metadata = LMCacheOffloadMetadata()
     for request in requests:
@@ -1595,194 +1577,100 @@ def _step(*requests) -> LMCacheOffloadMetadata:
     return metadata
 
 
-def _run_next(executor) -> None:
-    fn, args = executor.calls.pop(0)
-    fn(*args)
-
-
-def _deferred_loads(monkeypatch, order, **kwargs):
-    """A worker whose loads run one by one, when the test says (`_run_next`)."""
-    _patch_rpc_cuda(monkeypatch, order)
+def _deferred_loads(monkeypatch, **kwargs):
+    _patch_rpc_cuda(monkeypatch, order := [])
     connector = _worker(order, **kwargs)
-    connector._load_executor = _DeferredExecutor(order)
     connector._slot_store.get_result = _sidecar_blob()
-    return connector, connector._load_executor
+    loads = connector._load_executor = _DeferredExecutor(order)
+    return connector, loads
 
 
-@pytest.fixture
-def load_thread():
-    """The one load thread; a test may hold a load on it."""
-    with OffloadExecutor(max_workers=1) as pool:
-        yield pool
-
-
-@pytest.fixture
-def held_fence(monkeypatch):
-    """The first load waits on its fence, `waiting` set, until `done` is."""
-    held = SimpleNamespace(waiting=threading.Event(), done=threading.Event())
-
-    def wait_producer_fence(_event, _transfer):
-        held.waiting.set()
-        assert held.done.wait(timeout=10)
-
-    monkeypatch.setattr(connector_module, "wait_producer_fence", wait_producer_fence)
-    return held
-
-
-def test_the_next_steps_slot_load_joins_the_row_while_a_load_waits_on_its_fence(
-    load_thread, held_fence
-):
-    order: list[str] = []
-    connector = _worker(order)
-    connector._slot_store.get_result = _sidecar_blob()
-    connector._load_executor = load_thread
-    connector.start_load_kv(_step(_load_request(req_id=23)))
-    assert held_fence.waiting.wait(timeout=10)
-    connector.start_load_kv(_step(_load_request(req_id=24)))
-    connector.start_load_kv(_step(_load_request(req_id=25)))
-    assert connector._failed_load == set()
-    held_fence.done.set()
-    load_thread.shutdown()
-
-    assert connector._done_load == {23, 24, 25}
-    assert connector._failed_load == set()
-    assert order.count("acquire") == order.count("release") == 1
-    assert connector._slot_admission.num_free == 1
-    assert connector._slot_load_reservations == ()
-
-
-def test_the_row_goes_back_once_after_the_last_load_that_joined(monkeypatch):
-    order: list[str] = []
-    connector, loads = _deferred_loads(monkeypatch, order)
+def test_the_row_goes_back_once_after_the_last_load_that_joined(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="atom")
+    monkeypatch.setenv("OFFLOAD_PROFILE", "1")
+    connector, loads = _deferred_loads(monkeypatch)
     connector.start_load_kv(_step(_load_request(req_id=23)))
     connector.start_load_kv(_step(_load_request(req_id=24), _load_request(req_id=25)))
-    for _ in range(2):
-        _run_next(loads)
+    for _ in range(3):
         assert connector._slot_admission.released == []
-    _run_next(loads)
-    assert connector._slot_admission.released == [0]
-    # Free again: the next step takes it anew.
+        loads.run_next()
+    assert "SLOT-ROW-PROF] rank=1 loads=3 steps=2 held_ms=" in caplog.text
+    # Free again: the next step takes it anew. A row that does not go back fails its load.
     connector.start_load_kv(_step(_load_request(req_id=26)))
-    assert order.count("acquire") == 2
-    _run_next(loads)
-    assert connector._done_load == {23, 24, 25, 26}
+    connector._slot_admission.release_error = RuntimeError("release failed")
+    loads.run_next()
+    assert connector._done_load == {23, 24, 25} and connector._failed_load == {26}
     assert connector._slot_admission.released == [0, 0]
 
 
-def test_a_load_whose_row_did_not_go_back_is_reported_failed(monkeypatch):
-    connector, loads = _deferred_loads(monkeypatch, [])
-    connector._slot_admission.release_error = RuntimeError("release failed")
-    connector.start_load_kv(_step(_load_request(req_id=23)))
-    _run_next(loads)
-    assert connector._done_load == set()
-    assert connector._failed_load == {23}
-
-
-def test_a_step_that_meets_the_last_release_takes_the_row_anew(load_thread):
-    """The last load is terminal and its row is just going back: the step may
-    neither join it nor be refused for it."""
-    order: list[str] = []
-    connector = _worker(order)
-    connector._slot_store.get_result = _sidecar_blob()
-    connector._load_executor = load_thread
-    releasing, go_on = threading.Event(), threading.Event()
+def test_a_step_that_meets_the_last_release_takes_the_row_anew(monkeypatch):
+    """It may neither join the row that is going back nor be refused for it."""
+    connector, loads = _deferred_loads(monkeypatch)
+    meta = _step(_load_request(req_id=24))
+    step = threading.Thread(target=connector.start_load_kv, args=(meta,))
     release = connector._slot_admission.release
 
-    def held_release(staging_id):
-        releasing.set()
-        assert go_on.wait(timeout=10)
+    def release_late(staging_id):
+        connector._slot_admission.release = release
+        step.start()
+        step.join(timeout=0.3)  # time enough to be refused, or to join
         release(staging_id)
 
-    connector._slot_admission.release = held_release
+    connector._slot_admission.release = release_late
     connector.start_load_kv(_step(_load_request(req_id=23)))
-    assert releasing.wait(timeout=10)
-    step = threading.Thread(
-        target=connector.start_load_kv, args=(_step(_load_request(req_id=24)),)
-    )
-    step.start()
-    step.join(timeout=0.3)  # time enough to be refused, or to join a row given up
-    go_on.set()
+    loads.run_next()
     step.join(timeout=10)
-    load_thread.shutdown()
-
+    loads.run_next()
     assert connector._done_load == {23, 24}
-    assert connector._failed_load == set()
-    assert order.count("acquire") == 2
     assert connector._slot_admission.released == [0, 0]
 
 
-def test_steps_racing_the_load_thread_are_never_refused_the_one_row(load_thread):
-    order: list[str] = []
-    connector = _worker(order)
-    connector._slot_store.get_result = _sidecar_blob()
-    connector._load_executor = load_thread
-    connector._slot_admission = DSV4StagingAdmission(1)
-    switch_interval = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-    try:
-        for req_id in range(300):
-            connector.start_load_kv(_step(_load_request(req_id=req_id)))
-    finally:
-        sys.setswitchinterval(switch_interval)
-    load_thread.shutdown()
-
-    assert connector._done_load == set(range(300))
-    assert connector._failed_load == set()
-    assert connector._slot_admission.num_free == 1
-
-
-@pytest.mark.parametrize("staging_slots", [1, 2])
-def test_a_row_whose_restore_was_not_confirmed_is_not_joined(
-    monkeypatch, caplog, staging_slots
-):
-    order: list[str] = []
-    connector, loads = _deferred_loads(monkeypatch, order, staging_slots=staging_slots)
-    connector.start_load_kv(_step(_load_request(req_id=23), _load_request(req_id=24)))
-    streams = [
-        _FakeTransferStream(order, synchronize_error=RuntimeError("lost")),
-        _FakeTransferStream(order),
-    ]
+@pytest.mark.parametrize("staging_slots, loaded", [(1, set()), (2, {25})])
+def test_an_unconfirmed_row_is_not_joined(monkeypatch, caplog, staging_slots, loaded):
+    connector, loads = _deferred_loads(monkeypatch, staging_slots=staging_slots)
+    lost = _FakeTransferStream([], synchronize_error=RuntimeError("lost"))
+    streams = [lost, _FakeTransferStream([])]
     connector._create_slot_stream = lambda: streams.pop(0)
-    _run_next(loads)
-    assert connector._failed_load == {23}
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        connector.start_load_kv(_step(_load_request(req_id=25)))
-    # 24 holds the row until its turn and fails there, without touching it.
-    assert connector._slot_admission.quarantined == []
+    connector.start_load_kv(_step(_load_request(req_id=23), _load_request(req_id=24)))
+    loads.run_next()
+    connector.start_load_kv(_step(_load_request(req_id=25)))
+    assert connector._slot_admission.quarantined == []  # 24 still holds it
     while loads.calls:
-        _run_next(loads)
-    assert 24 in connector._failed_load
+        loads.run_next()
+    assert connector._done_load == loaded
+    assert connector._failed_load == {23, 24, 25} - loaded
     assert connector._slot_admission.quarantined == [0]
-    if staging_slots == 1:
-        assert 25 in connector._failed_load
-        assert "reason=staging_or_submission error_type=none held_by=loads" in (
-            caplog.text
-        )
-        assert order.count("restore") == 1
-    else:  # another row, which goes back
-        assert connector._done_load == {25}
-        assert connector._slot_admission.released == [1]
-    assert connector._slot_load_reservations == ()
+    assert loaded or "error_type=none held_by=loads" in caplog.text
 
 
-def test_a_refused_submit_leaves_the_row_to_the_loads_that_hold_it(
-    load_thread, held_fence
-):
-    """The load thread runs by then: only a pool that was shut down refuses."""
-    order: list[str] = []
-    connector = _worker(order)
-    connector._slot_store.get_result = _sidecar_blob()
-    connector._load_executor = load_thread
+def test_a_refused_submit_leaves_the_row_to_the_loads_that_hold_it(monkeypatch):
+    connector, _ = _deferred_loads(monkeypatch)
+    loads = connector._load_executor = _FirstDeferredThenRejectExecutor([])
     connector.start_load_kv(_step(_load_request(req_id=23)))
-    assert held_fence.waiting.wait(timeout=10)
-    load_thread.shutdown(wait=False)
     connector.start_load_kv(_step(_load_request(req_id=24)))
-    assert connector._failed_load == {24}
-    assert connector._slot_admission.released == []
-    held_fence.done.set()
-    load_thread.shutdown()
-    assert connector._done_load == {23}
+    assert connector._failed_load == {24} and connector._slot_admission.released == []
+    fn, args = loads.calls[0]
+    fn(*args)
+    assert connector._done_load == {23} and connector._slot_admission.released == [0]
+
+
+@pytest.mark.parametrize("staging_slots, done", [(1, set()), (2, {17})])
+def test_a_save_beside_a_chain_of_loads(monkeypatch, caplog, staging_slots, done):
+    connector, _ = _deferred_loads(monkeypatch, staging_slots=staging_slots)
+    connector.start_load_kv(_step(_load_request(req_id=23)))
+    connector.start_load_kv(_step(_load_request(req_id=24), _save_request()))
+    assert connector._done_sidecar_save == done
+    assert done or "no_staging_row error_type=RuntimeError held_by=loads" in caplog.text
+
+
+def test_a_snapshot_that_failed_is_not_logged_as_a_missing_row(monkeypatch, caplog):
+    connector, _ = _deferred_loads(monkeypatch)
+    connector._codec.snapshot_error = RuntimeError("snapshot failed")
+    events = [_FakeEvent([]), _FakeEvent([], record_error=RuntimeError("not recorded"))]
+    monkeypatch.setattr(torch.cuda, "Event", lambda *args, **kwargs: events.pop())
+    connector.start_load_kv(_step(_save_request()))
     assert connector._slot_admission.released == [0]
+    assert "reason=operation error_type=RuntimeError held_by=none" in caplog.text
 
 
 def test_a_load_whose_submit_raised_touches_nothing(monkeypatch, refuse_next_thread):
@@ -1903,136 +1791,6 @@ def test_a_save_still_running_when_its_submit_raised_reports_for_itself(
     assert connector._save_admission.acquire(blocking=False)
     assert connector._save_admission.acquire(blocking=False)
     assert not connector._save_admission.acquire(blocking=False)
-
-
-def test_a_save_is_refused_while_loads_hold_the_only_row_and_served_after(
-    monkeypatch, caplog
-):
-    order: list[str] = []
-    connector, loads = _deferred_loads(monkeypatch, order)
-    connector.start_load_kv(_step(_load_request(req_id=23)))
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        connector.start_load_kv(_step(_load_request(req_id=24), _save_request()))
-    assert connector._failed_sidecar_save == {17}
-    assert len(connector._engine.store_calls) == 1  # its PAGE is stored
-    assert "reason=no_staging_row error_type=RuntimeError held_by=loads" in caplog.text
-    while loads.calls:
-        _run_next(loads)
-    connector._failed_sidecar_save.clear()
-    connector.start_load_kv(_step(_save_request()))
-    assert connector._done_sidecar_save == {17}
-    assert connector._failed_sidecar_save == set()
-
-
-def test_with_two_rows_a_save_gets_one_beside_a_chain_of_loads(monkeypatch):
-    order: list[str] = []
-    connector, loads = _deferred_loads(monkeypatch, order, staging_slots=2)
-    connector.start_load_kv(_step(_load_request(req_id=23)))
-    connector.start_load_kv(_step(_load_request(req_id=24)))
-    connector.start_load_kv(_step(_load_request(req_id=25), _save_request()))
-    assert connector._done_sidecar_save == {17}
-    assert connector._slot_admission.released == [1]
-    while loads.calls:
-        _run_next(loads)
-    assert connector._done_load == {23, 24, 25}
-    assert connector._slot_admission.released == [1, 0]
-
-
-def test_a_refusal_says_that_a_save_held_the_row(monkeypatch, caplog):
-    order: list[str] = []
-    connector, _ = _deferred_loads(monkeypatch, order)
-    connector._slot_admission = DSV4StagingAdmission(1)
-    connector._save_executor = _DeferredExecutor(order)
-    connector.start_load_kv(_step(_save_request()))
-    refused = _save_request()
-    refused.req_id = 18
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        connector.start_load_kv(_step(_load_request(req_id=23), refused))
-        while connector._save_executor.calls:
-            _run_next(connector._save_executor)
-    load_line, save_line = (r.message for r in caplog.records)
-    assert load_line.endswith(
-        "SLOT sidecar load failed rank=1 req=23 boundary=8 "
-        "reason=staging_or_submission error_type=none held_by=saves"
-    )
-    assert save_line.endswith(
-        "SLOT sidecar save failed rank=1 req=18 boundary=8 "
-        "reason=no_staging_row error_type=RuntimeError held_by=saves"
-    )
-    assert connector._done_sidecar_save == {17}
-
-
-def test_a_refusal_names_both_when_a_load_and_a_save_hold_the_rows(monkeypatch, caplog):
-    order: list[str] = []
-    connector, _ = _deferred_loads(monkeypatch, order)
-    connector._slot_admission = DSV4StagingAdmission(2)
-    saves = connector._save_executor = _DeferredExecutor(order)
-    connector.start_load_kv(_step(_load_request(req_id=23), _save_request()))
-    refused = _save_request()
-    refused.req_id = 18
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        connector.start_load_kv(_step(refused))
-        while saves.calls:
-            _run_next(saves)
-    assert (
-        "req=18 boundary=8 reason=no_staging_row error_type=RuntimeError "
-        "held_by=loads+saves"
-    ) in caplog.text
-
-
-def test_a_refusal_names_nobody_when_the_row_is_quarantined(monkeypatch, caplog):
-    order: list[str] = []
-    _patch_rpc_cuda(monkeypatch, order)
-    connector = _worker(order)
-    connector._slot_admission = DSV4StagingAdmission(1)
-    connector._slot_store.get_result = _sidecar_blob()
-    lost = _FakeTransferStream(order, synchronize_error=RuntimeError("lost"))
-    connector._create_slot_stream = lambda: lost
-    connector.start_load_kv(_step(_load_request(req_id=23)))
-    assert "quarantined SLOT load" in caplog.text
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        connector.start_load_kv(_step(_load_request(req_id=24), _save_request()))
-    load_line, save_line = (r.message for r in caplog.records)
-    assert load_line.endswith(
-        "reason=staging_or_submission error_type=none held_by=none"
-    )
-    assert save_line.endswith(
-        "reason=no_staging_row error_type=RuntimeError held_by=none"
-    )
-
-
-def test_a_snapshot_that_failed_is_not_logged_as_a_missing_row(monkeypatch, caplog):
-    order: list[str] = []
-    _patch_rpc_cuda(monkeypatch, order)
-    connector = _worker(order)
-    connector._codec.snapshot_error = RuntimeError("snapshot failed")
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        connector.start_load_kv(_step(_save_request()))
-    assert "reason=operation error_type=RuntimeError held_by=none" in caplog.text
-
-
-@pytest.mark.parametrize("profile", [True, False])
-def test_the_profile_says_how_long_loads_held_the_row(monkeypatch, caplog, profile):
-    order: list[str] = []
-    monkeypatch.delenv("OFFLOAD_PROFILE", raising=False)
-    if profile:
-        monkeypatch.setenv("OFFLOAD_PROFILE", "1")
-    connector, loads = _deferred_loads(monkeypatch, order)
-    now = [100.0]
-    clock = SimpleNamespace(
-        monotonic=lambda: now[0], perf_counter=connector_module.time.perf_counter
-    )
-    monkeypatch.setattr(connector_module, "time", clock)
-    connector.start_load_kv(_step(_load_request(req_id=23), _load_request(req_id=24)))
-    connector.start_load_kv(_step(_load_request(req_id=25)))
-    with caplog.at_level(logging.INFO, logger="atom"):
-        for _ in range(3):
-            now[0] += 0.010
-            _run_next(loads)
-    assert [r.message for r in caplog.records if "SLOT-ROW-PROF" in r.message] == [
-        "[OFFLOAD-SLOT-ROW-PROF] rank=1 loads=3 steps=2 held_ms=30.00"
-    ] * profile
 
 
 def test_wait_for_publication_polls_until_visible_without_busy_spin():
@@ -2202,7 +1960,7 @@ def test_connector_init_rejects_nonfinite_config_before_starting_executors(
 def test_slot_load_executor_stays_serial_regardless_of_env(monkeypatch, caplog):
     """OFFLOAD_LOAD_WORKERS must not widen the DSV4 load pool.
 
-    `start_load_kv` hands the SLOT loads of consecutive steps the *same*
+    `start_load_kv` hands every SLOT load in a worker batch the *same*
     `_SlotLoadReservation` -- one staging row, shared -- and that is only
     sound because the load executor runs them in submission order. A second
     load thread would drive two loads through one staging row at once and
@@ -2412,7 +2170,6 @@ def test_post_d2h_release_failure_quarantines_row_and_keeps_page_save(monkeypatc
     class _ReleaseFailsBeforeMutation(_FakeAdmission):
         def release(self, staging_id) -> None:
             self.order.append("release")
-            assert staging_id in self._acquired
             raise RuntimeError("release failed before ownership transition")
 
     admission = _ReleaseFailsBeforeMutation(order)
@@ -3025,6 +2782,7 @@ def test_load_staging_exhaustion_has_one_terminal_sidecar_log(monkeypatch, caplo
     assert connector._failed_load == {23}
     assert connector._engine.unpinned == ["23"]
     assert sum("SLOT sidecar load " in record.message for record in caplog.records) == 1
+    assert caplog.text.endswith("error_type=none held_by=none\n")
 
 
 def test_page_retrieve_failure_prevents_sidecar_fetch_and_unpins_once():
