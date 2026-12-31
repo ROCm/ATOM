@@ -2876,14 +2876,21 @@ class MooncakeConnector(KVConnectorBase):
                                 )
                             continue
                         state = self._chunked_prefills.get(meta.transfer_id)
-                        if meta.prefill_aborted and (
-                            (state is not None and state.req_id != req_id)
-                            or any(
-                                rid != req_id and tid == meta.transfer_id
-                                for rid, tid in self._chunked_local_ids.items()
-                            )
+                        if (state is not None and state.req_id != req_id) or any(
+                            rid != req_id and tid == meta.transfer_id
+                            for rid, tid in self._chunked_local_ids.items()
                         ):
-                            continue  # A rejected ID reuse cannot cancel its owner.
+                            # A rejected ID reuse changes nothing of its owner's:
+                            # not its blocks, handoff or cancellation. Nothing
+                            # reads its own source, so give that back once it
+                            # ends. Not before: the send claim keeps a running
+                            # reuse from being preempted, which would clear its
+                            # abort mark.
+                            if meta.prefill_handoff is not None or meta.prefill_aborted:
+                                self._admission_results.add(
+                                    ConnectorCompletion("pd_source_safe", req_id, True)
+                                )
+                            continue
                         if state is None and meta.prefill_aborted:
                             # Cancellation before admission owns no source blocks.
                             self._retire_chunked_transfer(meta.transfer_id)
