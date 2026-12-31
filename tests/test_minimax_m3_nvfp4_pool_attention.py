@@ -69,6 +69,22 @@ def test_the_switch_puts_a_sparse_layer_on_the_pool(mods, make_impl):
     assert off.kv_layout is None and off._select_page_kwargs == {}
 
 
+def test_a_broken_reuse_kernel_stops_the_start(mods, make_impl, monkeypatch):
+    """The layer resolves aiter's reuse prefill kernel when it is built."""
+    real = mods.attn.importlib.import_module
+
+    def import_module(name, *args):
+        if name == mods.attn.REUSE_PREFILL_MODULE:
+            raise ImportError("a broken build")
+        return real(name, *args)
+
+    mods.attn.reuse_prefill_module.cache_clear()
+    monkeypatch.setattr(mods.attn.importlib, "import_module", import_module)
+    make_impl(pool=False)  # no other cache asks for it
+    with pytest.raises(ImportError, match="a broken build"):
+        make_impl()
+
+
 @pytest.fixture
 def bind(mods, make_impl, monkeypatch):
     """Two sparse layers and their metadata builder, bound to a pool of its own making."""

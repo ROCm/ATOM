@@ -18,29 +18,11 @@ import importlib
 import pytest
 import torch
 
+from gpu.minimax_m3_reuse_prefill import route_prefill
+
 DEV, D, PAGE = "cuda", 128, 128
 # Pages of a logical 128-token block in the emitted table: the pool's own.
 NVFP4_PAGES_PER_BLOCK = 1
-
-
-@pytest.fixture
-def route_prefill(monkeypatch):
-    """The ``prefill`` flag that sends a call to the ``paged`` decode, to aiter's
-    ``reuse`` kernel as ATOM calls it (aiter runs v2 on grids as small as these), or to
-    that kernel's v3 (``reuse-v3``). Skips where aiter does not have the kernel."""
-    from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
-
-    def route(kernel):
-        if kernel == "paged":
-            return False
-        module = pytest.importorskip(sparse_attn_nvfp4.REUSE_PREFILL_MODULE)
-        monkeypatch.setattr(sparse_attn_nvfp4, "REUSE_PREFILL_MIN_ROWS", 1)
-        if kernel == "reuse-v3":
-            call = {"impl": "v3", "tile_rows": 8, "v3": {"min_ctas": 0}}
-            monkeypatch.setattr(module, "M31_PREFILL_CALL", call)
-        return True
-
-    return route
 
 
 def decode_rows(seq_lens, rows, q_rows):
@@ -331,7 +313,7 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(rows, pad, monkeypatch):
 @pytest.mark.parametrize("kernel", ["paged", "reuse", "reuse-v3"])
 @pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 0), (2048, 3)])
 def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
-    kernel, rows, pad, hkv, route_prefill
+    kernel, rows, pad, hkv, monkeypatch
 ):
     """o_proj's MXFP8 input from the attention equals the path it replaces bit for bit:
     the BF16-only attention, then o_proj's own ``quantize_fp8``. The MXFP8 output keeps
@@ -352,7 +334,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     )
 
     torch.manual_seed(11)
-    prefill = route_prefill(kernel)
+    launches, prefill = route_prefill(monkeypatch, kernel), kernel != "paged"
     blocks, topk, maxb, heads = 4096 // hkv, 16, 48, 16 * hkv
     stage = torch.randn(blocks, 2, PAGE, hkv, D, device=DEV).to(torch.bfloat16)
     kp = torch.zeros(blocks, hkv, PAGE, D // 2, dtype=torch.uint8, device=DEV)
@@ -381,6 +363,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     nvfp4_sparse_attention(
         *args, quantized_output=fp8, output_scale=scales, prefill=prefill
     )
+    assert len(launches) == 2 * prefill
     torch.cuda.synchronize()
     assert torch.equal(fp8[:rows].view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(scales[:rows].view(torch.uint8), ref_s.view(torch.uint8))
@@ -392,9 +375,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
 @pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
 @pytest.mark.parametrize("kernel", ["reuse", "reuse-v3"])
 @pytest.mark.parametrize("rows", [256, 2048, 9000])
-def test_nvfp4_prefill_reuse_bf16_matches_paged_decode(
-    kernel, rows, hkv, route_prefill
-):
+def test_nvfp4_prefill_reuse_bf16_matches_paged_decode(kernel, rows, hkv, monkeypatch):
     """The reuse kernel against the paged decode it replaces, BF16 output, to
     rounding: a token's pages accumulate in its tile's union order, and v3's PV
     runs on FP16 operands."""
@@ -437,7 +418,9 @@ def test_nvfp4_prefill_reuse_bf16_matches_paged_decode(
     table = page_table(idx, bt, row_req, row_seq)
     args = (q, kp, ks, vp, vs, *table, D**-0.5)
     paged = nvfp4_sparse_attention(*args)
-    reuse = nvfp4_sparse_attention(*args, prefill=route_prefill(kernel))
+    launches = route_prefill(monkeypatch, kernel)
+    reuse = nvfp4_sparse_attention(*args, prefill=True)
+    assert len(launches) == 1
     torch.cuda.synchronize()
     assert reuse.isfinite().all()
     torch.testing.assert_close(reuse, paged, atol=3e-2, rtol=3e-2)

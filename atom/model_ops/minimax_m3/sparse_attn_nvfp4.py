@@ -71,12 +71,14 @@ REUSE_PREFILL_MIN_ROWS = 256
 
 
 @functools.cache
-def _reuse_prefill_module():
+def reuse_prefill_module():
     """The module of aiter's reuse prefill kernel, or None with an aiter that does not
-    have it: every prefill then runs the paged decode, and one INFO line says so. A
-    module that is there and does not import raises."""
+    have it: every prefill then runs the paged decode, and one INFO line says so.
+
+    Resolved when a layer of the pool is built. A module that is there and does not
+    import, or lacks a name ATOM uses, raises then, not in the first long prefill."""
     try:
-        return importlib.import_module(REUSE_PREFILL_MODULE)
+        module = importlib.import_module(REUSE_PREFILL_MODULE)
     except ModuleNotFoundError as e:
         if e.name != REUSE_PREFILL_MODULE:
             raise
@@ -86,6 +88,13 @@ def _reuse_prefill_module():
             REUSE_PREFILL_MODULE,
         )
         return None
+    for name in (
+        "M31_PREFILL_CALL",
+        "pa_sparse_prefill_nvfp4",
+        "pa_sparse_prefill_nvfp4_supported",
+    ):
+        getattr(module, name)
+    return module
 
 
 def _flydsl_attention(
@@ -282,7 +291,7 @@ def _prefill_reuse(
     implementation and tile aiter names for MiniMax-M3.1 (``M31_PREFILL_CALL``; aiter
     itself takes another one on small grids). False where aiter lacks the kernel or
     does not serve these shapes."""
-    aiter_prefill = _reuse_prefill_module()
+    aiter_prefill = reuse_prefill_module()
     if aiter_prefill is None:
         return False
     rows, num_q_heads, head_dim = q.shape

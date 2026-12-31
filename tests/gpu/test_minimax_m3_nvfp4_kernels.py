@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from gpu.minimax_m3_reuse_prefill import route_prefill
+
 DEV, D, PAGE = "cuda", 128, 128
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -220,34 +222,35 @@ def attention_case(kv_heads, rows=96, full_pages=48, topk=16):
 
 @pytest.mark.arch("gfx1250")
 @pytest.mark.parametrize(
-    "kv_heads, plan_rows, reuse",
+    "kv_heads, plan_rows, kernel",
     [
-        (1, None, False),
-        (4, None, False),
-        (4, 25, False),
-        (1, None, True),
-        (4, None, True),
+        (1, None, "paged"),
+        (4, None, "paged"),
+        (4, 25, "paged"),
+        (1, None, "reuse"),
+        (4, None, "reuse"),
+        (1, None, "reuse-v3"),
+        (4, None, "reuse-v3"),
     ],
-    ids=["tp4", "tp1", "chunks", "tp4-reuse", "tp1-reuse"],
+    ids=["tp4", "tp1", "chunks", "tp4-reuse", "tp1-reuse", "tp4-v3", "tp1-v3"],
 )
 def test_attention_matches_the_dequantized_reference(
-    kv_heads, plan_rows, reuse, monkeypatch
+    kv_heads, plan_rows, kernel, monkeypatch
 ):
     """One and four KV heads a rank (TP4, TP1), rows past one plan's in chunks, and
-    aiter's reuse prefill kernel where aiter has it."""
+    aiter's reuse prefill kernel, as it routes so small a grid and on v3."""
     from atom.model_ops import base_attention
-    from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
 
     if plan_rows is not None:
         limit = plan_rows * kv_heads
         monkeypatch.setattr(base_attention, "_FLYDSL_PLAN_MAX_BATCH", 1)
         monkeypatch.setattr(base_attention, "_flydsl_plan_max_batch", lambda: limit)
         assert len(base_attention.flydsl_row_chunks(96, kv_heads)) > 1
-    if reuse:
-        pytest.importorskip(sparse_attn_nvfp4.REUSE_PREFILL_MODULE)
-        monkeypatch.setattr(sparse_attn_nvfp4, "REUSE_PREFILL_MIN_ROWS", 1)
+    launches, prefill = route_prefill(monkeypatch, kernel), kernel != "paged"
     args, want = attention_case(kv_heads)
-    out = sparse_attn_nvfp4.nvfp4_sparse_attention(*args, D**-0.5)
+    out = nvfp4_sparse_attention(*args, D**-0.5, prefill=prefill)
+    assert len(launches) == prefill
     # aiter multiplies V by FP8 weights; a wrong page, head, length or scale is
     # an error of 0.1 or more here.
     torch.testing.assert_close(out.float(), want, atol=5e-2, rtol=2e-2)

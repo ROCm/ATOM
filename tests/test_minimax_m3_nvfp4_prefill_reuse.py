@@ -28,9 +28,9 @@ def nvfp4():
 @pytest.fixture(autouse=True)
 def fresh_lookup(nvfp4):
     """The kernel is looked up once a process."""
-    nvfp4._reuse_prefill_module.cache_clear()
+    nvfp4.reuse_prefill_module.cache_clear()
     yield
-    nvfp4._reuse_prefill_module.cache_clear()
+    nvfp4.reuse_prefill_module.cache_clear()
 
 
 def _aiter_with_the_kernel(monkeypatch, supported=True, call=None):
@@ -146,4 +146,11 @@ def test_a_kernel_that_does_not_import_raises(nvfp4, monkeypatch):
 
     monkeypatch.setattr(nvfp4.importlib, "import_module", import_module)
     with pytest.raises(ModuleNotFoundError, match="flydsl.new"):
-        nvfp4._reuse_prefill_module()
+        nvfp4.reuse_prefill_module()
+
+
+def test_an_aiter_whose_kernel_lacks_a_name_raises(nvfp4, monkeypatch):
+    """An older revision of the module, say."""
+    monkeypatch.setitem(sys.modules, MODULE, SimpleNamespace(M31_PREFILL_CALL={}))
+    with pytest.raises(AttributeError, match="pa_sparse_prefill_nvfp4"):
+        nvfp4.reuse_prefill_module()
