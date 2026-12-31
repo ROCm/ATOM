@@ -12,6 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".github" / "scripts"))
 
 from ci_gate import decide as d
+from ci_gate import fork_gpu
 from ci_gate.github_api import GitHubError
 from ci_gate.state import load_pr, load_runs
 from ci_gate.suites import SUITES
@@ -93,6 +94,42 @@ def pr_node(**changes):
     }
     node.update(changes)
     return node
+
+
+def test_gpu_eligibility():
+    fork = {"nameWithOwner": "dev/ATOM"}
+    for changes in (
+        {"baseRefName": "release"},
+        {"state": "CLOSED"},
+        {"headRepository": None},
+        {"headRepository": {"nameWithOwner": "rocm/atom"}},
+    ):
+        node = pr_node(**{"headRepository": fork, **changes})
+        assert fork_gpu.eligible(FakeGitHub(pr=node), 7) is None
+    assert fork_gpu.eligible(FakeGitHub(pr=pr_node(headRepository=fork)), 7).number == 7
+
+
+@pytest.mark.parametrize("reporting", [False, True])
+def test_gpu_recheck_sees_same_head_dismissal(monkeypatch, reporting):
+    approved = pr_node(
+        headRepository={"nameWithOwner": "dev/ATOM"}, reviewDecision="APPROVED"
+    )
+    gh = FakeGitHub(pr_reads=[approved, dict(approved, reviewDecision=None)])
+    monkeypatch.setattr(fork_gpu, "GitHub", lambda *_: gh)
+    for key, value in {
+        "RECHECK_PR": "7",
+        "HEAD_SHA": HEAD,
+        "GH_TOKEN": "test",
+        "GITHUB_REPOSITORY": gh.repo,
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": "1",
+    }.items():
+        monkeypatch.setenv(key, value)
+    if reporting:
+        monkeypatch.setenv("RESULT", "success")
+        monkeypatch.setenv("MERGE_SHA", "merge")
+    with pytest.raises(SystemExit, match="Approval no longer valid"):
+        fork_gpu.main()
 
 
 def test_a_missing_pr_is_none():

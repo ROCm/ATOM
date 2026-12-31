@@ -281,6 +281,27 @@ def select(limit, pass_index, approved_missing=(), approved=(), missing=(), othe
     )
 
 
+def test_thread_resolution_wakes_pending_gpu_without_push(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    node = page_entry(7, ())
+    status = {"context": ev.FORK_GPU_CONTEXT, "state": "PENDING"}
+    node["commits"]["nodes"][0]["commit"]["status"]["contexts"].append(status)
+
+    def scan():
+        page = {"pageInfo": {"hasNextPage": False}, "nodes": [node]}
+        ev.reconcile_targets(FakeGitHub(pages=[page]), limit=10, pass_index=0)
+
+    scan()
+    assert not output.exists()
+    node["reviewDecision"] = "APPROVED"
+    scan()
+    assert output.read_text() == "gpu_pr=7\n"
+    status["state"] = "SUCCESS"
+    scan()
+    assert output.read_text() == "gpu_pr=7\n"
+
+
 def test_scheduled_pass_takes_approved_then_missing_then_every_other():
     pages = [
         {

@@ -32,7 +32,7 @@ _PR_QUERY = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      number state isDraft baseRefName headRefOid title body reviewDecision changedFiles
+      number state isDraft baseRefName baseRefOid headRefOid title body reviewDecision changedFiles
       headRepository { nameWithOwner }
       labels(first: 100) { totalCount nodes { name } }
       timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) {
@@ -67,9 +67,13 @@ def load_pr(gh: GitHub, number: int) -> PrState | None:
             return None
         changed = _changed_paths(gh, number, node["changedFiles"])
         again = _pr_node(gh, number)
-        if again is not None and again["headRefOid"] == node["headRefOid"]:
-            return _pr_state(gh, number, node, changed)
-    raise GitHubError(0, f"pull {number}", "its head kept moving while it was read")
+        # A dismissal can change the decision without moving either ref.
+        if again is not None and all(
+            again.get(key) == node.get(key)
+            for key in ("headRefOid", "baseRefName", "baseRefOid", "changedFiles")
+        ):
+            return _pr_state(gh, number, again, changed)
+    raise GitHubError(0, f"pull {number}", "its refs or changed files kept moving while it was read")
 
 
 def _pr_node(gh: GitHub, number: int) -> dict | None:

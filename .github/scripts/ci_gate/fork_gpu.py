@@ -8,11 +8,11 @@ import os
 from pathlib import Path
 
 from .decide import _path_matches, is_authorized
+from .evaluate import FORK_GPU_CONTEXT as CONTEXT
 from .evaluate import StatusWriter, event_targets
 from .github_api import GitHub
 from .state import load_pr
 
-CONTEXT = "Fork GPU unit tests"
 WORKFLOW = Path(__file__).resolve().parents[2] / "workflows/atom-gpu-unit-test.yaml"
 
 
@@ -112,7 +112,11 @@ def main():
     paths = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["on"][
         "pull_request"
     ]["paths"]
-    for number in event_targets(gh, env["GITHUB_EVENT_NAME"], event, "") or []:
+    if env["GITHUB_EVENT_NAME"] == "schedule":
+        numbers = [int(env["GPU_PR"])]
+    else:
+        numbers = event_targets(gh, env["GITHUB_EVENT_NAME"], event, "") or []
+    for number in numbers:
         pr = eligible(gh, number)
         if pr:
             merge = decide(gh, pr, paths, url, int(env["GITHUB_RUN_ATTEMPT"]) > 1)

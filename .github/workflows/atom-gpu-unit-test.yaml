@@ -38,13 +38,19 @@ on:
   workflow_run:
     workflows: ["CI Review Relay"]
     types: [completed]
+  workflow_call:
+    inputs:
+      gpu_pr:
+        type: number
+        required: true
   workflow_dispatch:
 
 concurrency:
   # Match ci-review-relay.yaml's run-name. Both status writers live inside
   # this lock. Even a delayed event reads current PR state after acquiring it.
   group: >-
-    ${{ github.workflow }}-${{
+    ATOM GPU Unit Test-${{
+      github.event_name == 'schedule' && format('fork-review-relay #{0}', inputs.gpu_pr) ||
       github.event_name == 'workflow_run' && format('fork-{0}', github.event.workflow_run.display_title) ||
       github.event_name == 'pull_request_target' && format('fork-review-relay #{0}', github.event.pull_request.number) ||
       github.event.pull_request.number || github.ref }}
@@ -79,7 +85,7 @@ jobs:
           fi
 
   fork-policy:
-    if: github.event_name == 'workflow_run' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.id != github.event.repository.id)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.id != github.event.repository.id)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -97,6 +103,7 @@ jobs:
       - run: python3 -m pip install PyYAML==6.0.5
       - id: check
         env:
+          GPU_PR: ${{ inputs.gpu_pr }}
           GH_TOKEN: ${{ github.token }}
         working-directory: .github/scripts
         run: python3 -m ci_gate.fork_gpu

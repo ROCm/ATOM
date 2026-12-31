@@ -191,13 +191,28 @@ docker() {
         choose = script[start : script.index('MODEL_HOST_ROOT=""', start)].replace(
             "/etc/podinfo/gha-render-devices", "allocation"
         )
-        launch = script[script.index('IMAGE_TAG="') : script.index("docker run -dt")]
+        launch = script[script.index('IMAGE_TAG="') :]
+        setup = next(
+            s
+            for s in self.job["steps"]
+            if s.get("uses", "").endswith("/setup-gpu-container")
+        )
+        self.assertEqual(
+            self.job["env"]["FORK_MERGE"], "${{ needs.fork-policy.outputs.merge }}"
+        )
+        condition = setup["with"]["isolated"]
+        self.assertEqual(condition, "${{ env.FORK_MERGE != '' }}")
         stub = """
 docker() { printf '%s\\0' "$@"; }
 getent() { echo render:x:777:; }
 """
         with tempfile.TemporaryDirectory() as d:
-            for devices in (None, "--device /dev/dri/renderD131", ""):
+            for merge, devices in (
+                ("", None),
+                ("sha", None),
+                ("sha", "--device /dev/dri/renderD131"),
+                ("sha", ""),
+            ):
                 if devices is not None:
                     (Path(d) / "allocation").write_text(devices)
                 result = subprocess.run(
@@ -209,7 +224,7 @@ getent() { echo render:x:777:; }
                     env={
                         "PATH": os.environ["PATH"],
                         "ENV_FILE": "/dev/null",
-                        "ISOLATED": "true",
+                        "ISOLATED": str(merge != "").lower(),
                         "RUNNER_LABEL": "linux-atom-do-mi350x-8",
                         "CONTAINER_NAME": "test",
                         "ATOM_BASE_IMAGE": "test-image",
@@ -221,6 +236,10 @@ getent() { echo render:x:777:; }
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
                 args = result.stdout.splitlines()[-1].rstrip("\0").split("\0")
+                if not merge:
+                    self.assertIn("-v", args)
+                    self.assertIn("--ipc=host", args)
+                    continue
                 self.assertEqual(
                     args,
                     [
