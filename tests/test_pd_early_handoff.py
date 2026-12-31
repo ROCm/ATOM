@@ -615,6 +615,9 @@ def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cl
         seq.leave_reason = "aborted"
         p.request_finished(seq)
     assert not p._pending_early_answers
+    # Only forgetting the early source keeps the blocks noted for the first
+    # forward; every other way out drops them.
+    assert (seq.id in p._source_tables) is (cleanup == "forget")
 
 
 def test_pending_notice_does_not_answer_reused_id_without_its_allocation(
