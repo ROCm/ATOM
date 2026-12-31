@@ -58,8 +58,10 @@ def _layer(**over):
         qk_rope_head_dim=PE,
         kv_lora_rank=L,
         _fused_q_head_pad=False,
-        # The writer was picked from the absorb decision; a step does not ask it.
-        _absorb_into_q_out=lambda *a: pytest.fail("absorb gate asked per step"),
+        # `MLAAttention._absorb_into_q_out` with the pack on (test_mla_prefill_wiring).
+        _absorb_into_q_out=lambda kv_cache, dtype_q: (
+            dtype_q == FP8 and kv_cache.numel() > 0
+        ),
         W_K_qrep=torch.empty(H, L, P, dtype=torch.bfloat16),
         _q_scale=torch.ones(1),
         _k_scale=torch.ones(1),
@@ -94,7 +96,7 @@ def test_selected_from_the_absorb_decision_for_a_nope_layer(
     assert isinstance(writer, W.NopeQTail) == selected
 
 
-def _step(layer, use_qrep=True, slots=T, positions=T, cache_dtype=FP8, cache_rows=64):
+def _step(layer, use_qrep=True, slots=T, positions=T, q_dtype=FP8, cache_rows=64):
     def project(x, **kw):
         assert kw == {"x_scale": "scale", "group": True, "k_up_proj": False}
         q = torch.randn(T, H, P + PE, dtype=torch.bfloat16)
@@ -102,7 +104,7 @@ def _step(layer, use_qrep=True, slots=T, positions=T, cache_dtype=FP8, cache_row
 
     layer._q_proj_and_k_up_proj = project
     md = SimpleNamespace(
-        dtype_q=FP8, slot_mapping=torch.arange(slots, dtype=torch.int64)
+        dtype_q=q_dtype, slot_mapping=torch.arange(slots, dtype=torch.int64)
     )
     return W.NopeQTail().prepare(
         layer,
@@ -111,7 +113,7 @@ def _step(layer, use_qrep=True, slots=T, positions=T, cache_dtype=FP8, cache_row
         k_nope=torch.empty(T, 1, L, dtype=torch.bfloat16),
         k_rope=torch.empty(T, 1, PE, dtype=torch.bfloat16),
         positions=torch.arange(positions),
-        kv_cache=torch.empty(cache_rows, L + PE, dtype=cache_dtype),
+        kv_cache=torch.empty(cache_rows, L + PE, dtype=FP8),
         attn_metadata=md,
         use_qrep=use_qrep,
     )
@@ -143,7 +145,7 @@ def test_eligible_step_writes_q_out_and_cache_in_one_launch(
 
 
 @pytest.mark.parametrize(
-    "case", ["no_qrep", "empty_cache", "bf16_cache", "slots", "positions"]
+    "case", ["no_qrep", "empty_cache", "bf16_q", "slots", "positions"]
 )
 def test_any_other_step_keeps_the_default_path(kernel, case):
     out = _step(
@@ -151,7 +153,7 @@ def test_any_other_step_keeps_the_default_path(kernel, case):
         use_qrep=case != "no_qrep",
         slots=T + 3 if case == "slots" else T,
         positions=T + 1 if case == "positions" else T,
-        cache_dtype=torch.bfloat16 if case == "bf16_cache" else FP8,
+        q_dtype=torch.bfloat16 if case == "bf16_q" else FP8,
         cache_rows=0 if case == "empty_cache" else 64,
     )
     assert out is None and not kernel
