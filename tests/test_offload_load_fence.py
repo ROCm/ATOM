@@ -189,6 +189,16 @@ def _kv_load(req_id, block):
     )
 
 
+def _kv_save(req_id, block):
+    return LMCacheReqMeta(
+        req_id=req_id,
+        token_ids=list(range(8)),
+        block_ids=[block, block + 1],
+        save_spec=SaveSpec(skip_leading_tokens=0),
+        save_operation=SaveOperationId(req_id, 1),
+    )
+
+
 def _path(worker, gpu, metadata, *, ids, writes, lanes=1, close=None, unpinned=()):
     return SimpleNamespace(
         lanes=lanes,
@@ -358,13 +368,7 @@ def test_a_load_that_cannot_be_fenced_fails_and_reports(path, broken):
 
 
 def _add_save(path):
-    save = LMCacheReqMeta(
-        req_id="saved",
-        token_ids=list(range(8)),
-        block_ids=[30, 31],
-        save_spec=SaveSpec(skip_leading_tokens=0),
-        save_operation=SaveOperationId("saved", 1),
-    )
+    save = _kv_save("saved", 30)
     path.metadata.requests.append(save)
     return save.save_operation
 

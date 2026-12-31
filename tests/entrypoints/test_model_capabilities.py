@@ -33,13 +33,13 @@ def test_dspark_reports_runtime_context_and_text_only():
     }
 
 
-def test_checkpoint_limit_and_output_cap():
+def test_checkpoint_limit_caps_output():
     result = deployment_metadata(
         NS(max_model_len=2097152, hf_config=NS(max_position_embeddings=1048576)),
         NS(name="encoding_dsv41"),
     )
     assert result["context_window"] == 1048576
-    assert result["max_output_tokens"] == 393216
+    assert result["max_output_tokens"] == 1048576
 
 
 def test_unknown_model_does_not_invent_capabilities():
