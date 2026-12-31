@@ -548,6 +548,18 @@ def _fused_shared_serves(moe, hidden_states: torch.Tensor) -> bool:
     )
 
 
+def _shared_inside_serves(moe, hidden_states: torch.Tensor) -> bool:
+    """ATOM_M3_MEGA_SHARED_INSIDE serves this MoE call: the switch, prepared
+    weights, a MegaMoE that takes the shared expert with the routed scale, and
+    rows to run. Stand-ins without the attributes: False."""
+    return (
+        getattr(moe, "_shared_inside", False)
+        and getattr(moe, "_fsh", None) is not None
+        and hidden_states.shape[0] > 0
+        and MiniMaxM3MoE._shared_inside_ready(moe)
+    )
+
+
 def _linear_consumes_mxfp8(linear: nn.Module) -> bool:
     """Whether a linear consumes native E4M3 plus row-major group-32 E8M0."""
     quant_type = getattr(linear, "quant_type", None)
@@ -1067,12 +1079,30 @@ class MiniMaxM3MoE(nn.Module):
         )
         self._fsh: dict[str, torch.Tensor] | None = None
         self._fsh_ready: bool | None = None
+        # ATOM_M3_MEGA_SHARED_INSIDE: the MXFP8 shared expert, the routed scale and
+        # the add all run inside aiter's EP MegaMoE (forward(shared_experts=,
+        # routed_scale=)), which returns routed_scale * routed + shared: no
+        # ``alt_stream`` MLP, no scale or add launch of the block's, no glue
+        # epilogue needed. The same prepared weights as ATOM_M3_MEGA_FUSED_SHARED
+        # (which wins when both are set and is unchanged); a refusal at load or on
+        # the first call leaves the layer on its usual path.
+        self._shared_inside = bool(
+            envs.ATOM_M3_MEGA_SHARED_INSIDE
+            and not self._fused_shared
+            and self._use_dual_stream
+            and getattr(self.experts, "use_ep", False)
+            and not self.fuse_shared_experts
+        )
+        self._shared_inside_ok: bool | None = None
 
     def process_weights_after_loading(self) -> None:
         """TP MegaMoE's copy of the shared expert, or (ATOM_M3_MEGA_FUSED_SHARED)
         EP MegaMoE's. The loader processes a parent before its children, so the
         MLP still holds checkpoint bytes."""
-        if getattr(self, "_fused_shared", False):
+        if getattr(self, "_fused_shared", False) or getattr(
+            self, "_shared_inside", False
+        ):
+            # (a refusal leaves `_fsh` None, which keeps either switch off the layer)
             self._prepare_fused_shared()
         if not self.tp_mega:
             return
@@ -1156,6 +1186,76 @@ class MiniMaxM3MoE(nn.Module):
                 warn=why is not None,
             )
         return self._fsh_ready
+
+    def _shared_inside_ready(self) -> bool:
+        """Whether this layer's routed MoE is an EP MegaMoE that runs the shared
+        expert, the routed scale and the add itself (decided on the first call,
+        before any capture)."""
+        if self._shared_inside_ok is None:
+            from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
+                MoriV2ModularKernel,
+                mega_runs_shared_inside,
+            )
+
+            kernel = getattr(self.experts.quant_method, "fused_experts", None)
+            why = (
+                "the routed experts are not MoriV2's MegaMoE"
+                if not isinstance(kernel, MoriV2ModularKernel)
+                else mega_runs_shared_inside(
+                    getattr(kernel.prepare_finalize, "mega", None)
+                )
+            )
+            self._shared_inside_ok = why is None
+            _log_once(
+                f"shared_inside_{why}",
+                (
+                    "MiniMax-M3 MoE: MegaMoE runs the MXFP8 shared expert, the routed "
+                    "scale and the add (ATOM_M3_MEGA_SHARED_INSIDE)"
+                    if why is None
+                    else "MiniMax-M3 MoE: ATOM_M3_MEGA_SHARED_INSIDE is not used "
+                    f"({why}); the shared expert stays where it was"
+                ),
+                warn=why is not None,
+            )
+        return self._shared_inside_ok
+
+    def _shared_inside_forward(
+        self,
+        hidden_states: torch.Tensor,
+        shared_in: tuple[torch.Tensor, torch.Tensor] | None,
+    ) -> torch.Tensor:
+        """The block as one MegaMoE call (ATOM_M3_MEGA_SHARED_INSIDE): the shared
+        expert's prepared ``SharedExperts`` and the routed scale handed to it, its
+        return ``routed_scale * routed + shared``. The router's top-k weights go
+        in as they are (not pre-multiplied by the scale); nothing is scaled or
+        added here and no second stream is touched."""
+        SharedExperts = ext_kernels.aiter("ops.flydsl.shared_expert").SharedExperts
+
+        from atom.model_ops.fused_moe.mega_shared_experts import mega_shared_inside
+
+        if shared_in is None:
+            from atom.model_ops.blockscale import quantize_fp8
+
+            # the group-32 E8M0 quant the norm's MXFP8 output and gate_up's own make
+            shared_in = quantize_fp8(hidden_states.contiguous())
+        x, x_scale = shared_in
+        fsh = self._fsh
+        shared = SharedExperts(
+            x.contiguous(),
+            x_scale.contiguous().view(torch.uint8),
+            fsh["w1"],
+            fsh["w1_scale"],
+            fsh["w2"],
+            fsh["w2_scale"],
+        )
+        with mega_shared_inside(shared, self._routed_scale()) as pending:
+            output = self._route_and_experts(hidden_states)
+        if not pending.consumed:
+            raise RuntimeError(
+                "ATOM_M3_MEGA_SHARED_INSIDE: the routed MoE did not take the shared "
+                "expert, so the block's output has neither it nor the routed scale"
+            )
+        return output
 
     def _fused_shared_forward(
         self,
@@ -1605,6 +1705,11 @@ class MiniMaxM3MoE(nn.Module):
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, orig_shape[-1])
+        if _shared_inside_serves(self, hidden_states):
+            # ATOM_M3_MEGA_SHARED_INSIDE: MegaMoE returns the block's output
+            return self._shared_inside_forward(hidden_states, shared_in).view(
+                orig_shape
+            )
         if _fused_shared_serves(self, hidden_states):
             return self._fused_shared_forward(hidden_states, shared_in).view(orig_shape)
         if getattr(self, "_glue_epilogue", None) is not None and self._use_dual_stream:
@@ -1806,6 +1911,11 @@ class MiniMaxM3MoE(nn.Module):
         front = launch_a.take_moe_front(self, hidden_states)
         if front is not None:
             return self._front_moe_forward(hidden_states, front).view(orig_shape)
+        if _shared_inside_serves(self, hidden_states):
+            # ATOM_M3_MEGA_SHARED_INSIDE: no second stream, no scale or add here
+            return self._shared_inside_forward(hidden_states, shared_in).view(
+                orig_shape
+            )
         if _fused_shared_serves(self, hidden_states):
             # ATOM_M3_MEGA_FUSED_SHARED: no second stream, the shared expert is MegaMoE's
             return self._fused_shared_forward(hidden_states, shared_in).view(orig_shape)

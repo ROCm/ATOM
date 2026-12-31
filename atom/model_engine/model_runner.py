@@ -1521,6 +1521,9 @@ class ModelRunner:
         # Here, not in load_weights: the weight-cache daemon loads through that
         # too, and what a hook does there (GPU state, module globals) would be
         # exported to clients, which run the hooks themselves on a cache hit.
+        from atom.model_ops.fused_moe.moe_loc import place_moe_weights  # MOE_LOC
+
+        place_moe_weights(model)
         run_post_load_hooks(model)
         # The parameters the checkpoint wrote, by name; None if none was read.
         self._checkpoint_param_names = None if config.load_dummy else frozenset(loaded)

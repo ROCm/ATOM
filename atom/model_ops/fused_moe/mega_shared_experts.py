@@ -23,6 +23,14 @@ kernel takes it once with ``take_mega_fused_shared`` and passes it to MegaMoE wi
 the shared output is added by the block's glue epilogue in ATOM's one-launch combine tail (and its next-input-norm
 variant), after the routed scale, as the side-stream output was.
 
+ATOM_M3_MEGA_SHARED_INSIDE is the other hand-off of the same prepared ``SharedExperts``, for an aiter whose
+``MegaMoE.forward`` takes ``shared_experts`` together with ``routed_scale`` and returns
+``routed_scale * routed + shared`` itself (its staged combine, and its single-kernel megakernel under
+AITER_MEGAKERNEL, which needs the whole device and so cannot share it with a second-stream MLP): the block offers
+the ``SharedExperts`` and its routed scale through ``mega_shared_inside``, the kernel takes them with
+``take_mega_shared_inside`` and passes both, and the block then neither scales nor adds. A slot of its own, so the
+ATOM_M3_MEGA_FUSED_SHARED hand-off above is untouched.
+
 No aiter import at module level: the helpers are CPU-testable with stand-in shuffles.
 """
 
@@ -148,3 +156,38 @@ def take_mega_fused_shared():
         return None
     pending.consumed = True
     return pending.shared_experts
+
+
+_SLOT_INSIDE = threading.local()
+
+
+class PendingSharedInside:
+    """One MoE call's prepared ``SharedExperts`` and routed scale, for a MegaMoE that scales and adds itself."""
+
+    __slots__ = ("consumed", "routed_scale", "shared_experts")
+
+    def __init__(self, shared_experts, routed_scale: float) -> None:
+        self.shared_experts = shared_experts
+        self.routed_scale = float(routed_scale)
+        self.consumed = False
+
+
+@contextlib.contextmanager
+def mega_shared_inside(shared_experts, routed_scale: float):
+    """Offer ``shared_experts`` and the routed scale to the next MegaMoE call in this scope (ATOM_M3_MEGA_SHARED_INSIDE)."""
+    prev = getattr(_SLOT_INSIDE, "value", None)
+    pending = PendingSharedInside(shared_experts, routed_scale)
+    _SLOT_INSIDE.value = pending
+    try:
+        yield pending
+    finally:
+        _SLOT_INSIDE.value = prev
+
+
+def take_mega_shared_inside():
+    """The pending ``PendingSharedInside`` (once per scope), or None."""
+    pending = getattr(_SLOT_INSIDE, "value", None)
+    if pending is None or pending.consumed:
+        return None
+    pending.consumed = True
+    return pending

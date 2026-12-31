@@ -825,6 +825,17 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         self._assert_recipe_matches(mega, kwargs)
 
         ids = topk_ids.to(torch.int32).contiguous()
+        from atom.model_ops.fused_moe.moe_loc import require_slots  # MOE_LOC
+
+        require_slots(
+            mega,
+            w1,
+            w2,
+            self._recv_bound(
+                self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank
+            ),
+            hidden_states.shape[0],
+        )
         # ATOM_M3_MEGA_FUSED_SHARED: the MoE block's prepared shared expert runs
         # inside MegaMoE; the block's glue epilogue adds its output in the combine
         # tail (shared_add_by_caller), so the side stream's shared_add is not here.
@@ -832,12 +843,16 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             take_mega_fused_shared,
         )
 
-        fused_shared = take_mega_fused_shared()
-        extra = (
-            {}
-            if fused_shared is None
-            else {"shared_experts": fused_shared, "shared_add_by_caller": True}
-        )
+        # ATOM_M3_MEGA_SHARED_INSIDE: MegaMoE runs the shared expert, scales the
+        # routed sum and adds; nothing of it is left to the block.
+        extra = _shared_inside_kwargs(shared_add, shared_ready)
+        if extra is None:
+            fused_shared = take_mega_fused_shared()
+            extra = (
+                {}
+                if fused_shared is None
+                else {"shared_experts": fused_shared, "shared_add_by_caller": True}
+            )
         return mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
@@ -905,6 +920,43 @@ def mega_takes_fused_shared(mega: Any) -> str | None:
     if "shared_add_by_caller" not in inspect.signature(mega.forward).parameters:
         return "this aiter's MegaMoE has no shared_add_by_caller"
     return None
+
+
+def mega_runs_shared_inside(mega: Any) -> str | None:
+    """Why this MegaMoE cannot run a caller's shared expert, the routed scale and
+    the add itself (None: it can; ATOM_M3_MEGA_SHARED_INSIDE): the compact
+    dispatch, the fused-scatter combine and ``forward(shared_experts=,
+    routed_scale=)``."""
+    import inspect
+
+    if mega is None:
+        return "no MegaMoE transport bound"
+    compact, fused = _mega_kinds(mega)
+    if not (compact and fused):
+        return "needs the compact dispatch and the fused-scatter combine"
+    params = inspect.signature(mega.forward).parameters
+    if "shared_experts" not in params or "routed_scale" not in params:
+        return "this aiter's MegaMoE has no forward(shared_experts=, routed_scale=)"
+    return None
+
+
+def _shared_inside_kwargs(shared_add, shared_ready) -> dict | None:
+    """MegaMoE.forward's arguments for a pending ATOM_M3_MEGA_SHARED_INSIDE
+    hand-off, or None when the block offered none (the switch off: every call)."""
+    from atom.model_ops.fused_moe.mega_shared_experts import take_mega_shared_inside
+
+    pending = take_mega_shared_inside()
+    if pending is None:
+        return None
+    if shared_add is not None or shared_ready is not None:
+        raise RuntimeError(
+            "ATOM_M3_MEGA_SHARED_INSIDE: the block handed MegaMoE its shared expert "
+            "and a second-stream shared output at once"
+        )
+    return {
+        "shared_experts": pending.shared_experts,
+        "routed_scale": pending.routed_scale,
+    }
 
 
 def _mega_kinds(mega: Any) -> tuple[bool, bool]:

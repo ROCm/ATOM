@@ -1712,6 +1712,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shared_add_by_caller. Not bitwise the side-stream MLP (other GEMM
     # kernels). Read at construction. Opt-in.
     "ATOM_M3_MEGA_FUSED_SHARED": lambda: _flag_env("ATOM_M3_MEGA_FUSED_SHARED"),
+    # MiniMax-M3 EP decode on an aiter whose gfx1250 MegaMoE takes
+    # forward(shared_experts=, routed_scale=) (ATOM_MORI_V2, compact dispatch +
+    # fused-scatter combine): MegaMoE runs the MXFP8 shared expert, multiplies
+    # the routed sum by the routed scale and adds, and returns the block's
+    # output -- no second-stream shared MLP and no scale / add launch of the
+    # block's. What aiter's single-kernel MegaMoE (AITER_MEGAKERNEL) is built
+    # for: that kernel needs the whole device. Does not need the glue epilogue;
+    # ATOM_M3_MEGA_FUSED_SHARED wins when both are set. Needs a 1x32 MXFP8
+    # shared expert. Not bitwise the side-stream MLP. Read at construction.
+    # Opt-in.
+    "ATOM_M3_MEGA_SHARED_INSIDE": lambda: _flag_env("ATOM_M3_MEGA_SHARED_INSIDE"),
     # The one-launch EP combine tail (plain or with the next input norm): its
     # cross-device barrier pushes the phase to the peers before the arrival
     # fetch-add, which moves off the polling wave (kernels/ep_combine_tail.py,
