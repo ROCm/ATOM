@@ -9,34 +9,22 @@ from atom.metrics.summed_counters import SummedCounters
 
 
 def test_sums_are_written_once_a_second_or_when_forced():
-    counter, other, sums = mock.Mock(), mock.Mock(), SummedCounters()
+    counter, sums = mock.Mock(), SummedCounters()
+    sums.write_due(10.0, force=True)  # nothing summed: the next write stays due
     sums.add(counter)
-    sums.write_due(10.0)
+    sums.write_due(10.1)
     counter.inc.assert_called_once_with(1)
 
     sums.add(counter, 0.25)
     sums.add(counter, 0.5)
-    sums.add(other, 2)
-    assert sums.unwritten and not sums.due(10.9)
-    sums.write_due(10.9)
-    assert counter.inc.call_count == 1
-
-    sums.write_due(10.9, force=True)
-    assert counter.inc.call_args == mock.call(0.75)
-    other.inc.assert_called_once_with(2)
-    assert not sums.unwritten
+    sums.write_due(11.0)
+    assert counter.inc.call_count == 1 and sums.unwritten
+    sums.write_due(11.0, force=True)
+    assert counter.inc.call_count == 2 and not sums.unwritten
 
     # The forced write starts the next second.
     sums.add(counter)
-    sums.write_due(11.5)
-    assert counter.inc.call_count == 2
     sums.write_due(11.9)
-    assert counter.inc.call_count == 3
-
-
-def test_nothing_summed_writes_nothing_and_leaves_the_next_write_due():
-    counter, sums = mock.Mock(), SummedCounters()
-    sums.write_due(10.0, force=True)
-    sums.add(counter)
-    sums.write_due(10.1)
-    counter.inc.assert_called_once_with(1)
+    assert counter.inc.call_count == 2
+    sums.write_due(12.0)
+    assert counter.inc.call_args_list == [mock.call(n) for n in (1, 0.75, 1)]

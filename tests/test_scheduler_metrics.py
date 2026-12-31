@@ -517,7 +517,7 @@ def test_pp_head_records_once_when_dispatching_a_real_forward(clock):
     metrics.enqueue(seqs[7])
     scheduled = batch(seqs, decode=1)
     scheduled.produces_output = lambda: True
-    dispatched = []
+    dispatched, skipped = [], []
     proposals = iter([(scheduled, seqs)])
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
     proc.pp_size = 1
@@ -530,7 +530,7 @@ def test_pp_head_records_once_when_dispatching_a_real_forward(clock):
         schedule=lambda: next(proposals),
         take_rejected=list,
         mark_pp_inflight=lambda _: None,
-        count_skipped_pass=lambda reason: None,
+        count_skipped_pass=skipped.append,
     )
     proc.runner_mgr = SimpleNamespace(
         call_func=lambda name, *a, **k: dispatched.append(name)
@@ -545,6 +545,7 @@ def test_pp_head_records_once_when_dispatching_a_real_forward(clock):
     proc._pp_head_step()
     proc._pp_head_step()  # full pipeline: collect only; no second submission
     assert dispatched == ["forward", "flush_pp_send"]
+    assert skipped == ["pp_inflight"]
     assert histogram_values_by_name(metrics)["decode_batch_size"]["buckets"][-1][1] == 1
     assert histogram_values_by_name(metrics)["queue_time"]["buckets"][-1][1] == 1
 
