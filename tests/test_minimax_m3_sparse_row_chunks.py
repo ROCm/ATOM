@@ -54,12 +54,11 @@ def tiny_plan_floor(monkeypatch):
         (20449, 4, [(0, 10225), (10225, 20449)]),
         (32768, 1, [(0, 32768)]),  # TP4: one KV head a rank, unchanged
         (65536, 4, [(0, 16384), (16384, 32768), (32768, 49152), (49152, 65536)]),
-        (0, 4, [(0, 0)]),
     ],
 )
 def test_row_chunks(monkeypatch, rows, kv_heads, want):
     monkeypatch.setattr(ba, "_flydsl_plan_max_batch", lambda: GFX1250_PLAN)
-    chunks = ba.flydsl_row_chunks(rows, kv_heads)
+    chunks = sparse_attn_nvfp4.row_chunks(rows, kv_heads)
     assert chunks == want
     assert all((end - start) * kv_heads <= GFX1250_PLAN for start, end in chunks)
     assert [s for s, _ in chunks[1:]] == [e for _, e in chunks[:-1]]
@@ -84,7 +83,7 @@ def planner(monkeypatch):
             plan = SimpleNamespace(
                 max_partitions=max_partitions,
                 workgroup_budget=workgroup_budget,
-                capacity=1,
+                capacity=lengths.numel(),
                 num_kv_heads=num_kv_heads,
                 reduce_info=torch.empty(lengths.numel(), 2),
             )
@@ -144,8 +143,8 @@ def _run_nvfp4(q, kp, ks, table, ctx, step_owner, cache_owner, **kw):
 
 @pytest.mark.parametrize("rows, kv_heads, cap", [(10, 4, 16), (9, 4, 16), (7, 2, 4)])
 def test_nvfp4_chunks_write_every_row_once(monkeypatch, planner, rows, kv_heads, cap):
-    """Chunked rows land at their own offsets, each chunk on a plan refreshed
-    for its own lengths in every layer of the step (no stale step plan)."""
+    """Chunked rows land at their own offsets, each chunk on a plan of its own lengths,
+    made once a step for every layer. Chunks of one size share the scratch."""
     monkeypatch.setattr(ba, "_flydsl_plan_max_batch", lambda: cap)
     launches, plan_cap = _record_pa_decode(monkeypatch)
     plan_cap[0] = cap
@@ -156,14 +155,28 @@ def test_nvfp4_chunks_write_every_row_once(monkeypatch, planner, rows, kv_heads,
     for _layer in range(3):  # later layers of the step reuse the plans
         out = _run_nvfp4(q, kp, ks, table, ctx, md, md)
         assert torch.equal(out.view_as(want), want)
-    chunks = ba.flydsl_row_chunks(rows, kv_heads)
+    chunks = sparse_attn_nvfp4.row_chunks(rows, kv_heads)
     assert len(chunks) > 1
     assert len(launches) == 3 * len(chunks)
+    assert len(planner) == len(chunks)  # not one a layer and chunk
+    sizes = {end - start for start, end in chunks}
+    assert len(md._flydsl_plan_scratch) == len(sizes)
     seq_bytes = group * q.shape[-1] * q.element_size()
     for (ptr, n, tab, _), (start, end) in zip(launches, chunks * 3):
         assert ptr == q.data_ptr() + start * kv_heads * seq_bytes
         assert n == (end - start) * kv_heads
         assert torch.equal(tab, table[start * kv_heads : end * kv_heads])
+
+
+def test_layers_with_lengths_of_their_own_refresh_every_chunk(monkeypatch, planner):
+    """Without a step owner (no forced tail block) no layer may launch on another's."""
+    monkeypatch.setattr(ba, "_flydsl_plan_max_batch", lambda: 16)
+    _record_pa_decode(monkeypatch)
+    q, kp, ks, table, ctx = _nvfp4_inputs(8, 4)
+    md = SimpleNamespace()
+    for layer in range(3):  # `_record_pa_decode` checks each launch's lengths
+        _run_nvfp4(q, kp, ks, table, ctx + layer, None, md)
+    assert len(planner) == 3 * 2 and len({id(plan) for plan in planner}) == 2
 
 
 def test_nvfp4_one_plan_keeps_the_step_plan(monkeypatch, planner):

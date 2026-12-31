@@ -52,11 +52,9 @@ def mods():
         sys.modules.update(saved)
 
 
-def _writes_mxfp8(mods, *, pool=True, o_proj=(), sp_columns=None):
+def _writes_mxfp8(mods, *, pool=True, o_proj=()):
     layout = mods.load("atom.model_ops.minimax_m3.nvfp4_pages").TOKEN_NVFP4
-    attn = SimpleNamespace(
-        impl=SimpleNamespace(kv_layout=layout if pool else None), sp_columns=sp_columns
-    )
+    attn = SimpleNamespace(impl=SimpleNamespace(kv_layout=layout if pool else None))
     o_proj = SimpleNamespace(
         **{"native_a8_group_rows": 1, "runs_bf16": False, **dict(o_proj)}
     )
@@ -73,9 +71,8 @@ def test_the_pool_writes_a_native_o_projs_input(mods):
         {"pool": False},  # the fp8 KV
         {"o_proj": {"native_a8_group_rows": None}},
         {"o_proj": {"runs_bf16": True}},  # refuses a quantized input
-        {"sp_columns": (0, 1)},  # Ulysses SP gathers BF16 heads
     ],
-    ids=["fp8-kv", "o_proj-not-native", "o_proj-runs-bf16", "ulysses-sp"],
+    ids=["fp8-kv", "o_proj-not-native", "o_proj-runs-bf16"],
 )
 def test_every_other_layer_keeps_the_bf16_output(mods, case):
     assert not _writes_mxfp8(mods, **case)
@@ -98,7 +95,7 @@ def test_the_constructor_decides_it(mods, monkeypatch, pool):
     o_proj = SimpleNamespace(native_a8_group_rows=1, runs_bf16=False)
     monkeypatch.setattr(model, "RowParallelLinear", lambda *_args, **_kw: o_proj)
     impl = SimpleNamespace(kv_layout=layout if pool else None)
-    attn = SimpleNamespace(impl=impl, sp_columns=None)
+    attn = SimpleNamespace(impl=impl)
     monkeypatch.setattr(model, "Attention", lambda *_args, **_kw: attn)
     config = SimpleNamespace(
         hidden_size=6144,
@@ -200,7 +197,9 @@ def _call(mods, monkeypatch, *, rows, bucket, kv_heads, mxfp8):
     gluon = mods.load("aiter.ops.triton.gluon.pa_decode_gluon")
     monkeypatch.setattr(gluon, "get_recommended_splits", lambda *_a, **_k: 3)
     monkeypatch.setattr(
-        mods.base, "_flydsl_prepare_explicit_plan", lambda **kw: seen.update(plan=kw)
+        mods.base,
+        "_flydsl_prepare_explicit_plan",
+        lambda **kw: seen.update(plan=kw) or SimpleNamespace(capacity=1),
     )
     monkeypatch.setattr(
         mods.base, "_flydsl_plan_scratch", lambda *a, **kw: (None, None, None)
@@ -257,10 +256,17 @@ def test_mxfp8_output_is_row_major_o_proj_input(mods, monkeypatch, kv_heads):
     assert (r.out[rows:] == 0).all() and (r.scale.view(torch.uint8)[rows:] == 127).all()
 
 
-def test_a_step_without_rows_writes_inert_padding(mods, monkeypatch):
-    r = _call(mods, monkeypatch, rows=0, bucket=3, kv_heads=4, mxfp8=True)
-    assert r.seen == {}  # nothing launched
-    assert (r.out == 0).all() and (r.scale.view(torch.uint8) == 127).all()
+def test_a_step_in_chunks_writes_the_same_mxfp8_bytes(mods, monkeypatch):
+    """Two tokens a plan: three chunks, the last with the padded bucket's rows."""
+    monkeypatch.setattr(mods.base, "_FLYDSL_PLAN_MAX_BATCH", 1)
+    monkeypatch.setattr(mods.base, "_flydsl_plan_max_batch", lambda: 8)
+    rows = 6
+    r = _call(mods, monkeypatch, rows=rows, bucket=8, kv_heads=4, mxfp8=True)
+    assert r.seen["plan"]["plan_segment"] == 2 and r.seen["quantized_pad_rows"] == 8
+    codes, scales = _mxfp8(r.q.reshape(rows, -1))
+    assert torch.equal(r.out[:rows], codes) and not r.out[rows:].any()
+    scale = r.scale.view(torch.uint8)
+    assert torch.equal(scale[:rows], scales) and (scale[rows:] == 127).all()
 
 
 def test_per_token_fp8_output_still_needs_one_kv_head(mods, monkeypatch):

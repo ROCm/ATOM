@@ -225,13 +225,16 @@ def attention_case(kv_heads, rows=96, full_pages=48, topk=16):
 def test_attention_matches_the_dequantized_reference(kv_heads, plan_rows, monkeypatch):
     """One and four KV heads a rank (TP4, TP1), and rows past one plan's in chunks."""
     from atom.model_ops import base_attention
-    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+        nvfp4_sparse_attention,
+        row_chunks,
+    )
 
     if plan_rows is not None:
         limit = plan_rows * kv_heads
         monkeypatch.setattr(base_attention, "_FLYDSL_PLAN_MAX_BATCH", 1)
         monkeypatch.setattr(base_attention, "_flydsl_plan_max_batch", lambda: limit)
-        assert len(base_attention.flydsl_row_chunks(96, kv_heads)) > 1
+        assert len(row_chunks(96, kv_heads)) > 1
     args, want = attention_case(kv_heads)
     out = nvfp4_sparse_attention(*args, D**-0.5)
     # aiter multiplies V by FP8 weights; a wrong page, head, length or scale is

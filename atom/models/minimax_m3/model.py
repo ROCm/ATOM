@@ -119,7 +119,8 @@ def _validate_sparse_flydsl_config(
         )
     if envs.ATOM_M3_SPARSE_KV_NVFP4:
         # The NVFP4 pool's attention runs rows past one FlyDSL plan (tokens x
-        # local KV heads, e.g. DP x TP1) in chunks (``flydsl_row_chunks``).
+        # local KV heads, e.g. DP x TP1) in chunks
+        # (``sparse_attn_nvfp4.row_chunks``).
         return
     local_kv_heads = local_num_kv_heads(int(config.num_key_value_heads))
     max_tokens = int(atom_config.max_num_batched_tokens)
@@ -730,8 +731,7 @@ def _sparse_attention_writes_mxfp8(attn: nn.Module, o_proj: nn.Module) -> bool:
     """Whether the sparse attention writes o_proj's MXFP8 input itself
     (`Attention.forward_mxfp8`): over the NVFP4 K/V pool, for an o_proj that is a
     native group-32 A8 GEMM, whose own input quant (``quantize_fp8``) that output
-    equals bit for bit. A BF16-fallback o_proj takes no quantized input, and Ulysses
-    SP's head gather takes the BF16 output.
+    equals bit for bit. A BF16-fallback o_proj takes no quantized input.
 
     Decided at construction: torch.compile traces the forward once, in the warmup
     run, before the KV cache is bound, and keeps the branch it saw."""
@@ -739,7 +739,6 @@ def _sparse_attention_writes_mxfp8(attn: nn.Module, o_proj: nn.Module) -> bool:
         attn.impl.kv_layout is TOKEN_NVFP4
         and o_proj.native_a8_group_rows is not None
         and not o_proj.runs_bf16
-        and attn.sp_columns is None
     )
 
 
