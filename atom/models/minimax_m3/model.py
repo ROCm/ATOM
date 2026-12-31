@@ -6,6 +6,7 @@
 
 import itertools
 import logging
+import weakref
 from typing import ClassVar
 
 import torch
@@ -554,6 +555,11 @@ class MiniMaxM3MoE(nn.Module):
         # ATOM_MINIMAX_M3_EP_TAIL_NORM: set by the model when the next layer's input
         # norm can take this layer's EP combine tail (`_defer_ep_tail_now`)
         self._ep_tail_next = False
+        # ... and the pair itself (weak: the model owns the layers), and the name
+        # `minimax_m3_moe_ep_tail` finds this block under (`_bind_ep_tail_norm`)
+        self._ep_tail_owner = None
+        self._ep_tail_nxt = None
+        self._ep_tail_name: str | None = None
 
     def process_weights_after_loading(self) -> None:
         """TP MegaMoE's copy of the shared expert. The loader processes a
@@ -758,6 +764,15 @@ class MiniMaxM3MoE(nn.Module):
         router_logits = self.gate(hidden_states)
 
         if self.reduce_adds_shared:
+            if self._ep_tail_next:
+                # decided per call, inside an op (ATOM_MINIMAX_M3_EP_TAIL_NORM)
+                return minimax_m3_moe_ep_tail_op(
+                    hidden_states,
+                    router_logits,
+                    self.shared_experts(hidden_states),
+                    float(self.routed_scaling_factor),
+                    self._ep_tail_name,
+                )
             return self.experts.forward_add_shared(
                 hidden_states,
                 router_logits,
@@ -803,11 +818,10 @@ class MiniMaxM3MoE(nn.Module):
             return False
         if _nn_module._global_forward_hooks or _nn_module._global_forward_pre_hooks:
             return False
-        owner = self._owner_layer() if self._owner_layer is not None else None
+        owner = self._ep_tail_owner() if self._ep_tail_owner is not None else None
         if owner is None or owner._forward_hooks:
             return False
-        nxt = getattr(owner, "_next_layer", None)
-        nxt = nxt() if nxt is not None else None
+        nxt = self._ep_tail_nxt() if self._ep_tail_nxt is not None else None
         return (
             nxt is not None
             and getattr(nxt, "_ep_tail_norm", False)
@@ -1595,6 +1609,56 @@ direct_register_custom_op(
 )
 
 
+def minimax_m3_moe_ep_tail(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_output: torch.Tensor,
+    routed_scale: float,
+    layer_name: str,
+) -> torch.Tensor:
+    """`MiniMaxM3MoE._forward`'s `forward_add_shared` on a block paired with the next
+    layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM), decided per call. When
+    `_defer_ep_tail_now` holds, the routed pass runs inside `defer_to_next_norm()`: its
+    combine tail is recorded and `minimax_m3_ep_tail_input_norm` runs it with the
+    residual add and the norm. Otherwise the tail launches here. An op, because the
+    compiled forward is traced once: a row-count test there would be fixed at trace
+    time."""
+    block = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    if block._defer_ep_tail_now(hidden_states):
+        from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+            defer_to_next_norm,
+        )
+
+        with defer_to_next_norm():
+            return block.experts.forward_add_shared(
+                hidden_states, router_logits, shared_output, routed_scale
+            )
+    return block.experts.forward_add_shared(
+        hidden_states, router_logits, shared_output, routed_scale
+    )
+
+
+def _minimax_m3_moe_ep_tail_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_output: torch.Tensor,
+    routed_scale: float,
+    layer_name: str,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+minimax_m3_moe_ep_tail_op = direct_register_custom_op(
+    op_name="minimax_m3_moe_ep_tail",
+    op_func=minimax_m3_moe_ep_tail,
+    mutates_args=(),
+    fake_impl=_minimax_m3_moe_ep_tail_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 @token_graph(per_phase=True)
 @support_torch_compile
 class MiniMaxM3Model(nn.Module):
@@ -1678,7 +1742,14 @@ class MiniMaxM3Model(nn.Module):
         is ATOM's one-launch tail (the glue epilogue on MegaMoE) with the next layer's
         TP 1 MXFP8 input norm, which then takes that tail when the MoE defers it
         (`MiniMaxM3MoE._defer_ep_tail_now`). TP 1 (DP attention) only: a TP > 1 norm
-        all-reduces first."""
+        all-reduces first. Re-run on every `post_load` (a weight-cache hit runs it
+        again): each run starts from no pair."""
+        for idx in range(self.start_layer, self.end_layer):
+            layer = self.layers[idx]
+            if isinstance(layer, MiniMaxM3DecoderLayer):
+                layer._ep_tail_norm = False
+                if layer.is_moe_layer:
+                    layer.block_sparse_moe._ep_tail_next = False
         if not (
             envs.ATOM_MINIMAX_M3_EP_TAIL_NORM
             and get_tensor_model_parallel_world_size() == 1
@@ -1700,15 +1771,27 @@ class MiniMaxM3Model(nn.Module):
             ):
                 continue
             moe = layer.block_sparse_moe
-            if moe._glue_epilogue is None or not getattr(moe.experts, "use_ep", False):
+            # the routed experts end in MegaMoE's combine (scale + shared add) and
+            # ATOM's one-launch tail runs it (ATOM_MINIMAX_M3_EP_COMBINE_TAIL)
+            if not (
+                moe.reduce_adds_shared
+                and getattr(moe.experts, "use_ep", False)
+                and envs.ATOM_MINIMAX_M3_EP_COMBINE_TAIL
+            ):
                 continue
+            moe._ep_tail_owner = weakref.ref(layer)
+            moe._ep_tail_nxt = weakref.ref(nxt)
+            moe._ep_tail_name = f"minimax_m3_ep_tail.{id(self)}.{idx}"
+            context = (
+                get_current_atom_config().compilation_config.static_forward_context
+            )
+            context[moe._ep_tail_name] = moe
             moe._ep_tail_next = True
             nxt._ep_tail_norm = True
             pairs += 1
-        _log_once(
-            "ep_tail_norm",
+        logger.info(
             f"MiniMax-M3: {pairs} EP MoE layer(s) hand their combine tail to the next "
-            "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM)",
+            "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM)"
         )
 
     def post_load(self) -> None:
@@ -1724,6 +1807,8 @@ class MiniMaxM3Model(nn.Module):
             from atom.model_ops.minimax_m3 import qkv_chain
 
             self._qkv_chain_rows = qkv_chain.chain_supported
+        # the MoE blocks' `post_load` ran first: `reduce_adds_shared` is final
+        self._bind_ep_tail_norm()
 
     def _wire_tp_small_moe(self) -> None:
         """TP MegaMoE's decode-size steps (`MiniMaxM3MoE.tp_small_rows`): pair

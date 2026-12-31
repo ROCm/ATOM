@@ -95,8 +95,13 @@ def launch_ep_combine_tail(a) -> torch.Tensor | None:
     if not int(a.arena) or not int(a.comb_inp):
         raise ValueError("EP combine tail: null arena / comb_inp")
 
+    scale = float(a.scale)
+    # aiter's tail contract scales before it rounds; this kernel rounds the top-k sum to
+    # bf16 first. The two agree byte for byte only when the scale is a power of two.
+    if math.frexp(scale)[0] != 0.5:
+        return _decline(f"scale {scale} is not a power of two")
     out = torch.empty((n, hidden), dtype=torch.bfloat16, device=add.device)
-    call = _Call(args=a, out=out, n=n, hidden=hidden, bound=bound, scale=float(a.scale))
+    call = _Call(args=a, out=out, n=n, hidden=hidden, bound=bound, scale=scale)
     if _DEFER["on"]:
         _PENDING[out.data_ptr()] = call
         return out
@@ -158,8 +163,6 @@ def _plain_launch(call: _Call) -> None:
 
     a, n, add = call.args, call.n, call.args.addend
     blocks = min(MAX_BLOCKS, max(1, -(-n * (call.hidden * 2 // PACK) // BLOCK)))
-    if a.before is not None:
-        a.before()
     stream = torch.cuda.current_stream()
     _run_compiled(
         run,
@@ -259,8 +262,6 @@ def _norm_launch(call: _Call, residual, weight, eps, q, qs, res_out, *, barrier:
 
     a, n = call.args, call.n
     blocks = min(MAX_BLOCKS, max(1, n))  # a workgroup a row; one at 0 rows (the barrier still runs)
-    if a.before is not None:
-        a.before()
     _run_compiled(
         run,
         int(a.arena),

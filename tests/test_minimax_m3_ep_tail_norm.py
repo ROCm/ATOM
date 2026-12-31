@@ -81,7 +81,7 @@ def test_plain_call_launches_at_once(launches):
 
 def test_deferred_call_runs_in_the_input_norm(launches):
     with T.defer_to_next_norm():
-        out = T.launch_ep_combine_tail(_args(96, scale=2.5))
+        out = T.launch_ep_combine_tail(_args(96, scale=2.0))
     assert launches["plain"] == [] and list(T._PENDING) == [out.data_ptr()]
     res = torch.zeros(96, H, dtype=torch.bfloat16)
     w = torch.zeros(H, dtype=torch.bfloat16)
@@ -91,7 +91,7 @@ def test_deferred_call_runs_in_the_input_norm(launches):
     assert (ro.dtype, tuple(ro.shape)) == (torch.bfloat16, (96, H))
     ((call, r_, w_, eps, q_, qs_, ro_),) = launches["norm"]
     assert (
-        call.out is out and call.scale == 2.5 and r_ is res and w_ is w and eps == 1e-6
+        call.out is out and call.scale == 2.0 and r_ is res and w_ is w and eps == 1e-6
     )
     assert (
         q_ is q
@@ -151,16 +151,22 @@ def test_a_declined_call_is_not_recorded(launches):
 # ---- the model side ----
 
 class _Layer(torch.nn.Module):
-    """A decoder layer as `_defer_ep_tail_now` reads it: hooks, `_next_layer`, `_ep_tail_norm`."""
+    """A decoder layer as `_defer_ep_tail_now` reads it: hooks, `_ep_tail_norm`, and the
+    layer after it (which the MoE's `_ep_tail_nxt` names)."""
 
     def __init__(self, nxt=None, takes=True):
         super().__init__()
-        self._next_layer = (lambda: nxt) if nxt is not None else None
+        self._after = [nxt]  # a list: not a registered submodule
         self._ep_tail_norm = takes
 
 
 def _moe(owner, flag=True):
-    return types.SimpleNamespace(_ep_tail_next=flag, _owner_layer=(lambda: owner))
+    nxt = owner._after[0]
+    return types.SimpleNamespace(
+        _ep_tail_next=flag,
+        _ep_tail_owner=lambda: owner,
+        _ep_tail_nxt=(lambda: nxt) if nxt is not None else None,
+    )
 
 
 def test_moe_defers_only_into_a_norm_that_is_the_only_reader():
@@ -237,9 +243,12 @@ def _decoder_layer(moe=None):
 
 def _ep_moe(ep=True, glue=True):
     return types.SimpleNamespace(
-        _glue_epilogue=object() if glue else None,
+        reduce_adds_shared=glue,
         experts=types.SimpleNamespace(use_ep=ep),
         _ep_tail_next=False,
+        _ep_tail_owner=None,
+        _ep_tail_nxt=None,
+        _ep_tail_name=None,
     )
 
 
@@ -248,6 +257,17 @@ def _ep_moe(ep=True, glue=True):
 )
 def test_model_pairs_ep_moe_layers_with_the_next_norm(monkeypatch, on, tp, expect):
     monkeypatch.setattr(mm.envs, "ATOM_MINIMAX_M3_EP_TAIL_NORM", on, raising=False)
+    monkeypatch.setattr(
+        mm.envs, "ATOM_MINIMAX_M3_EP_COMBINE_TAIL", True, raising=False
+    )
+    context = {}
+    monkeypatch.setattr(
+        mm,
+        "get_current_atom_config",
+        lambda: types.SimpleNamespace(
+            compilation_config=types.SimpleNamespace(static_forward_context=context)
+        ),
+    )
     monkeypatch.setattr(mm, "_linear_consumes_per_token_fp8", lambda linear: False)
     monkeypatch.setattr(mm, "get_tensor_model_parallel_world_size", lambda: tp)
     moes = [_ep_moe(), _ep_moe(ep=False), _ep_moe(glue=False), _ep_moe()]
@@ -259,6 +279,9 @@ def test_model_pairs_ep_moe_layers_with_the_next_norm(monkeypatch, on, tp, expec
     mm.MiniMaxM3Model._bind_ep_tail_norm(model)
     # layer 1 (EP + glue) -> layer 2; layers 2 / 3 are not EP-glue; layer 4 is the last
     assert [m._ep_tail_next for m in moes] == [expect, False, False, False]
+    # the paired block is found under its name by `minimax_m3_moe_ep_tail`
+    assert (context.get(moes[0]._ep_tail_name) is moes[0]) == expect
+    assert (moes[0]._ep_tail_owner is not None) == expect
     assert [layer._ep_tail_norm for layer in layers] == [
         False,
         False,
@@ -266,3 +289,42 @@ def test_model_pairs_ep_moe_layers_with_the_next_norm(monkeypatch, on, tp, expec
         False,
         False,
     ]
+
+
+def test_model_pairing_is_redone_on_every_post_load(monkeypatch):
+    monkeypatch.setattr(mm.envs, "ATOM_MINIMAX_M3_EP_TAIL_NORM", True, raising=False)
+    monkeypatch.setattr(mm, "_linear_consumes_per_token_fp8", lambda linear: False)
+    monkeypatch.setattr(mm, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(
+        mm,
+        "get_current_atom_config",
+        lambda: types.SimpleNamespace(
+            compilation_config=types.SimpleNamespace(static_forward_context={})
+        ),
+    )
+    moes = [_ep_moe(), _ep_moe()]
+    layers = [_decoder_layer(m) for m in moes]
+    model = types.SimpleNamespace(layers=layers, start_layer=0, end_layer=len(layers))
+    monkeypatch.setattr(
+        mm.envs, "ATOM_MINIMAX_M3_EP_COMBINE_TAIL", True, raising=False
+    )
+    mm.MiniMaxM3Model._bind_ep_tail_norm(model)
+    assert [m._ep_tail_next for m in moes] == [True, False]
+    assert [layer._ep_tail_norm for layer in layers] == [False, True]
+    # without ATOM's combine tail there is no tail to hand over: the rerun unpairs
+    monkeypatch.setattr(
+        mm.envs, "ATOM_MINIMAX_M3_EP_COMBINE_TAIL", False, raising=False
+    )
+    mm.MiniMaxM3Model._bind_ep_tail_norm(model)
+    assert [m._ep_tail_next for m in moes] == [False, False]
+    assert [layer._ep_tail_norm for layer in layers] == [False, False]
+
+
+def test_a_scale_that_is_not_a_power_of_two_is_declined(launches):
+    # aiter scales before rounding, this kernel after: byte-equal only for 2^k
+    with T.defer_to_next_norm():
+        assert T.launch_ep_combine_tail(_args(8, scale=2.5)) is None
+    assert T.launch_ep_combine_tail(_args(8, scale=2.5)) is None
+    assert not T._PENDING and launches == {"plain": [], "norm": []}
+    assert T.launch_ep_combine_tail(_args(8, scale=2.0)) is not None
+    assert len(launches["plain"]) == 1
