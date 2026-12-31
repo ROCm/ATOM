@@ -141,6 +141,7 @@ Four rules carry the module:
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
 | `mooncake_store/pool.py` | `TransferSlotPool` named for the Mooncake Store. |
 | `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake gave up on, which every client of the Store checks before it loads. |
+| `mooncake_store/master_metrics.py` | Background poller for `mooncake_master`'s HTTP `/metrics` (`master_allocated_bytes` / `master_total_capacity_bytes`), registered on `KVConnectorFactory` to feed `atom:host_kv_cache_*` gauges on ATOM's `/metrics`. |
 | `umbp_store/config.py` | The settings of `umbp_pool` at `share_ratio` 0, the layouts UMBP moves (dense, M3 PAGE, V4.1 replay PAGE), the `atomumbp1-` key namespace, and the startup refusals. |
 | `umbp_store/client.py` | `mori.umbp.UMBPClient` against one standalone server: bool-per-key answers, one deregister for every region, per-call counters. |
 | `umbp_store/taint.py` | Which servers this process no longer loads from, after a put that raised (UMBP has no pinned object for a shared mark). |

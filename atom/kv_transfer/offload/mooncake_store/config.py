@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from numbers import Real
 from typing import Any, NamedTuple
 
@@ -32,7 +32,6 @@ class StorePool(NamedTuple):
 
     master: str
     metadata: str
-    metrics_port: int | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +66,9 @@ class MooncakeStoreOffloadConfig:
     # HTTP admin/metrics port of the shared Mooncake master (`--metrics_port`);
     # None auto-detects ATOM's default (26090 / metadata+10) and Mooncake's 9003.
     master_metrics_port: int | None = None
+    # Per-master HTTP metrics ports declared inside `mooncake_store.pools`,
+    # keyed by master RPC `host:port`. Derived from `pools`, not a top-level key.
+    pool_metrics_ports: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def load_pool_bytes(self) -> int:
@@ -80,14 +82,13 @@ class MooncakeStoreOffloadConfig:
         """Every distinct ``(master, metadata)`` a lookup must ask."""
         if not self.pools:
             return [self.pool_of(None)]
-        return sorted(
-            set(self.pools.values()),
-            key=lambda p: (
-                p.master,
-                p.metadata,
-                -1 if p.metrics_port is None else p.metrics_port,
-            ),
-        )
+        return sorted(set(self.pools.values()))
+
+    def metrics_port_for(self, master: str) -> int | None:
+        """Explicit HTTP metrics port configured for ``master``, or None."""
+        if self.pools:
+            return self.pool_metrics_ports.get(master)
+        return self.master_metrics_port
 
     def pool_of(self, nic: str | None) -> StorePool:
         """The pool of the worker whose Store client uses RDMA device ``nic``.
@@ -96,9 +97,7 @@ class MooncakeStoreOffloadConfig:
             ValueError: Per-NIC pools have none for ``nic``.
         """
         if not self.pools:
-            return StorePool(
-                str(self.master), str(self.metadata), self.master_metrics_port
-            )
+            return StorePool(str(self.master), str(self.metadata))
         pool = self.pools.get(nic)
         if pool is None:
             raise ValueError(
@@ -108,8 +107,10 @@ class MooncakeStoreOffloadConfig:
         return pool
 
 
-# The known setting names, after KEY_PREFIX.
-_FIELDS = tuple(field.name for field in fields(MooncakeStoreOffloadConfig))
+# The known top-level setting names, after KEY_PREFIX.
+_FIELDS = tuple(
+    f.name for f in fields(MooncakeStoreOffloadConfig) if f.name != "pool_metrics_ports"
+)
 
 
 def store_chunk_tokens(kv_transfer_config: Mapping[str, Any] | None) -> int:
@@ -147,7 +148,7 @@ def parse_mooncake_store_config(
     protocol = _choice(
         "mooncake_store.protocol", values.get("protocol", "rdma"), _PROTOCOLS
     )
-    pools = _pools(values.get("pools"))
+    pools, pool_metrics_ports = _pools(values.get("pools"))
     master = values.get("master")
     metadata = values.get("metadata")
     master_metrics_port = _optional_port(
@@ -224,6 +225,7 @@ def parse_mooncake_store_config(
             )
         ),
         master_metrics_port=master_metrics_port,
+        pool_metrics_ports=pool_metrics_ports,
     )
 
 
@@ -386,27 +388,37 @@ def _devices(name: str, value: Any) -> tuple[str, ...]:
     return tuple(parse_device_list(value))
 
 
-def _pools(value: Any) -> dict[str, StorePool]:
-    """``mooncake_store.pools``, RDMA device -> its pool; empty when unset."""
+def _pools(value: Any) -> tuple[dict[str, StorePool], dict[str, int]]:
+    """``mooncake_store.pools``, RDMA device -> its pool plus per-master metrics ports."""
     if value is None:
-        return {}
+        return {}, {}
     if not isinstance(value, Mapping) or not value:
         raise ValueError(
             "mooncake_store.pools must be a non-empty JSON object keyed by RDMA device"
         )
-    pools = {}
+    pools: dict[str, StorePool] = {}
+    metrics_ports: dict[str, int] = {}
     for device, pool in value.items():
         name = f"mooncake_store.pools[{device!r}]"
         if not isinstance(pool, Mapping):
             raise ValueError(  # noqa: TRY004
                 f'{name} must be {{"master": "host:port", "metadata": "<url>"}}'
             )
+        master_addr = _address(f"{name}.master", pool.get("master"))
         pools[offcfg._strict_text(name, device)] = StorePool(
-            _address(f"{name}.master", pool.get("master")),
+            master_addr,
             offcfg._strict_text(f"{name}.metadata", pool.get("metadata")),
-            _optional_port(f"{name}.metrics_port", pool.get("metrics_port")),
         )
-    return pools
+        mport = _optional_port(f"{name}.metrics_port", pool.get("metrics_port"))
+        if mport is not None:
+            existing = metrics_ports.get(master_addr)
+            if existing is not None and existing != mport:
+                raise ValueError(
+                    f"{name}.metrics_port={mport} conflicts with earlier "
+                    f"metrics_port={existing} for master {master_addr!r}"
+                )
+            metrics_ports[master_addr] = mport
+    return pools, metrics_ports
 
 
 def _optional_port(name: str, value: Any) -> int | None:

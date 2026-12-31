@@ -2496,6 +2496,13 @@ async def lifespan(app: FastAPI):
     maybe_attach_gc_debug_callback("api_server")
     # A front-end worker holds no engine metrics: the hub answers /metrics.
     refresh_metrics = _frontend_hub_uds is None
+    host_kv_poller = None
+    if refresh_metrics and engine is not None:
+        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+        host_kv_poller = KVConnectorFactory.create_host_metrics_poller(engine.config)
+        if host_kv_poller is not None:
+            _metrics_exporter.attach_host_kv_usage(host_kv_poller.snapshot)
     if refresh_metrics:
         await _refresh_metrics_once()
     # The engine was built in `main()`, so this is the last point before the
@@ -2524,6 +2531,9 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*_background_tasks, return_exceptions=True)
         _background_tasks.clear()
         await _metrics_exporter.wait_for_render()
+        if host_kv_poller is not None:
+            _metrics_exporter.attach_host_kv_usage(None)
+            host_kv_poller.close()
         logger.info("Server shutting down, releasing resources...")
         try:
             try:  # gRPC first: its calls end, seqs aborted, while the engine runs

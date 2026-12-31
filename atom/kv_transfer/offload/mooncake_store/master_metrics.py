@@ -8,7 +8,7 @@
 including `master_allocated_bytes` and `master_total_capacity_bytes`.
 
 The API server's metrics refresh runs inline on the asyncio event loop, so
-this poller runs on a single daemon thread per engine and serves cached byte
+this poller runs on a single daemon thread per API hub and serves cached byte
 totals via an O(1) lock-protected `snapshot()` call.
 """
 
@@ -21,10 +21,10 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.offload.mooncake_store.config import (
     StorePool,
     parse_mooncake_store_config,
@@ -107,23 +107,28 @@ def candidate_metrics_ports(
     pool: StorePool, explicit_port: int | None = None
 ) -> tuple[int, ...]:
     """Ordered HTTP ports to query for a Mooncake master's ``/metrics`` endpoint."""
-    port = pool.metrics_port if pool.metrics_port is not None else explicit_port
-    if port is not None:
-        return (port,)
+    if explicit_port is not None:
+        return (explicit_port,)
 
     _, rpc_port = _split_host_port(pool.master)
     ports: list[int] = []
 
     parsed = urllib.parse.urlparse(pool.metadata)
-    if parsed.scheme in ("http", "https") and parsed.port is not None:
-        meta_port = parsed.port
-        if meta_port == _ATOM_DEFAULT_METADATA_PORT or (
+    try:
+        meta_port = parsed.port if parsed.scheme in ("http", "https") else None
+    except ValueError:
+        meta_port = None
+
+    if meta_port is not None and (
+        meta_port == _ATOM_DEFAULT_METADATA_PORT
+        or (
             rpc_port - _ATOM_DEFAULT_MASTER_PORT
             == meta_port - _ATOM_DEFAULT_METADATA_PORT
-        ):
-            derived = meta_port + _ATOM_METADATA_TO_METRICS_OFFSET
-            if 1 <= derived <= 65535:
-                ports.append(derived)
+        )
+    ):
+        derived = meta_port + _ATOM_METADATA_TO_METRICS_OFFSET
+        if 1 <= derived <= 65535:
+            ports.append(derived)
 
     if (
         rpc_port == _ATOM_DEFAULT_MASTER_PORT
@@ -148,6 +153,15 @@ def _default_fetch(url: str, timeout_s: float) -> str | None:
         return None
 
 
+@dataclass
+class _TargetState:
+    host: str
+    candidates: tuple[int, ...]
+    resolved_port: int | None = None
+    last_reading: tuple[int, int] | None = None
+    consecutive_failures: int = 0
+
+
 class MasterCapacityPoller:
     """Periodically reads Mooncake master DRAM capacity without blocking callers."""
 
@@ -155,6 +169,7 @@ class MasterCapacityPoller:
         self,
         pools: Sequence[StorePool],
         *,
+        metrics_ports: Mapping[str, int] | None = None,
         master_metrics_port: int | None = None,
         poll_interval_s: float = _POLL_INTERVAL_S,
         backoff_interval_s: float = _BACKOFF_INTERVAL_S,
@@ -162,17 +177,21 @@ class MasterCapacityPoller:
         fetch: Callable[[str, float], str | None] = _default_fetch,
         auto_start: bool = True,
     ) -> None:
-        self._targets: list[tuple[str, tuple[int, ...]]] = []
+        self._targets: list[_TargetState] = []
         seen_masters: set[tuple[str, tuple[int, ...]]] = set()
         for pool in pools:
             host, _ = _split_host_port(pool.master)
-            ports = candidate_metrics_ports(pool, master_metrics_port)
+            explicit = (
+                metrics_ports.get(pool.master) if metrics_ports is not None else None
+            )
+            if explicit is None:
+                explicit = master_metrics_port
+            ports = candidate_metrics_ports(pool, explicit)
             key = (host, ports)
             if key not in seen_masters:
                 seen_masters.add(key)
-                self._targets.append(key)
+                self._targets.append(_TargetState(host=host, candidates=ports))
 
-        self._resolved_ports: dict[int, int] = {}
         self._poll_interval_s = poll_interval_s
         self._backoff_interval_s = backoff_interval_s
         self._timeout_s = timeout_s
@@ -180,7 +199,6 @@ class MasterCapacityPoller:
 
         self._lock = threading.Lock()
         self._snapshot: tuple[int, int] | None = None
-        self._consecutive_failures = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -210,47 +228,55 @@ class MasterCapacityPoller:
             return self._snapshot
 
     def poll_once(self) -> bool:
-        """Fetch capacity once from every distinct master; returns True on success."""
-        used_sum = 0
-        total_sum = 0
-        seen_endpoints: set[tuple[str, int]] = set()
-        responded = False
-
-        for idx, (host, candidates) in enumerate(self._targets):
+        """Fetch capacity once from every distinct master; returns True if all succeeded."""
+        any_failed = False
+        for target in self._targets:
             if self._stop.is_set():
                 return False
-            resolved = self._resolved_ports.get(idx)
             ports_to_try = (
-                (resolved,) + tuple(p for p in candidates if p != resolved)
-                if resolved is not None
-                else candidates
+                (target.resolved_port,)
+                + tuple(p for p in target.candidates if p != target.resolved_port)
+                if target.resolved_port is not None
+                else target.candidates
             )
+            reading: tuple[int, int] | None = None
             for port in ports_to_try:
-                if (host, port) in seen_endpoints:
-                    responded = True
-                    break
-                body = self._fetch(_format_url(host, port), self._timeout_s)
+                body = self._fetch(_format_url(target.host, port), self._timeout_s)
                 if body is None:
                     continue
                 parsed = parse_master_capacity(body)
                 if parsed is None:
                     continue
-                self._resolved_ports[idx] = port
-                seen_endpoints.add((host, port))
-                used_sum += parsed[0]
-                total_sum += parsed[1]
-                responded = True
+                target.resolved_port = port
+                reading = parsed
                 break
 
+            if reading is not None:
+                target.last_reading = reading
+                target.consecutive_failures = 0
+            else:
+                any_failed = True
+                target.consecutive_failures += 1
+                if target.consecutive_failures >= _MAX_STALE_FAILURES:
+                    target.last_reading = None
+
+        used_sum = 0
+        total_sum = 0
+        seen_endpoints: set[tuple[str, int]] = set()
+        for target in self._targets:
+            if target.last_reading is None:
+                continue
+            if target.resolved_port is not None:
+                endpoint = (target.host, target.resolved_port)
+                if endpoint in seen_endpoints:
+                    continue
+                seen_endpoints.add(endpoint)
+            used_sum += target.last_reading[0]
+            total_sum += target.last_reading[1]
+
         with self._lock:
-            if responded and total_sum > 0:
-                self._snapshot = (used_sum, total_sum)
-                self._consecutive_failures = 0
-                return True
-            self._consecutive_failures += 1
-            if self._consecutive_failures >= _MAX_STALE_FAILURES:
-                self._snapshot = None
-            return False
+            self._snapshot = (used_sum, total_sum) if total_sum > 0 else None
+        return not any_failed and total_sum > 0
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -263,24 +289,20 @@ class MasterCapacityPoller:
             self._stop.wait(wait_s)
 
 
-def build_host_kv_metrics_poller(config: Any) -> MasterCapacityPoller | None:
-    """Create and start a host KV capacity poller when `mooncake_store` is configured."""
-    leaves = KVConnectorFactory.leaf_connectors(config)
-    if not leaves:
-        return None
-    for name, sub in leaves:
-        if name != "mooncake_store":
-            continue
-        try:
-            cfg = parse_mooncake_store_config(sub.kv_transfer_config)
-        except Exception:
-            logger.debug(
-                "Skipping Mooncake master metrics poller: invalid store config",
-                exc_info=True,
-            )
-            return None
-        return MasterCapacityPoller(
-            cfg.store_masters(),
-            master_metrics_port=cfg.master_metrics_port,
+def create_poller(
+    kv_transfer_config: Mapping[str, Any] | None,
+) -> MasterCapacityPoller | None:
+    """Factory hook registered on `KVConnectorFactory` for `mooncake_store`."""
+    try:
+        cfg = parse_mooncake_store_config(kv_transfer_config)
+    except Exception:
+        logger.debug(
+            "Skipping Mooncake master metrics poller: invalid store config",
+            exc_info=True,
         )
-    return None
+        return None
+    return MasterCapacityPoller(
+        cfg.store_masters(),
+        metrics_ports=cfg.pool_metrics_ports,
+        master_metrics_port=cfg.master_metrics_port,
+    )

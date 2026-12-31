@@ -461,26 +461,32 @@ class _AtomMetricsCollector:
             metric.add_metric([], float(value))
             yield metric
 
-        if describe or "host_kv_cache_usage_ratio" in offload:
-            for name, documentation, key in (
+        host_kv = None if describe else self._exporter.host_kv_usage()
+        if describe or (host_kv is not None and host_kv[1] > 0):
+            if host_kv is not None and host_kv[1] > 0:
+                used_bytes, total_bytes = host_kv
+                ratio = min(max(used_bytes / total_bytes, 0.0), 1.0)
+            else:
+                used_bytes, total_bytes, ratio = 0, 0, 0.0
+            for name, documentation, value in (
                 (
                     "atom:host_kv_cache_usage_ratio",
                     "Fraction of host KV offload pool capacity currently allocated.",
-                    "host_kv_cache_usage_ratio",
+                    ratio,
                 ),
                 (
                     "atom:host_kv_cache_used_bytes",
                     "Bytes currently allocated in the host KV offload pool.",
-                    "host_kv_cache_used_bytes",
+                    used_bytes,
                 ),
                 (
                     "atom:host_kv_cache_total_bytes",
                     "Total capacity in bytes of the host KV offload pool.",
-                    "host_kv_cache_total_bytes",
+                    total_bytes,
                 ),
             ):
                 metric = GaugeMetricFamily(name, documentation)
-                metric.add_metric([], float(offload.get(key, 0.0)))
+                metric.add_metric([], float(value))
                 yield metric
 
         mtp = snapshot.get("mtp", {})
@@ -678,6 +684,8 @@ class AtomMetricsExporter:
         self._stream_silence = stream_silence
         # Front-end worker readings (--api-server-count > 1), set by the hub.
         self._frontend_board = None
+        # Optional live host-KV pool `(used_bytes, total_bytes)` reader.
+        self._host_kv_usage: Callable[[], tuple[int, int] | None] | None = None
         self._lock = threading.Lock()
         self._snapshot: Snapshot = {}
         self._refresh_errors = 0
@@ -715,6 +723,17 @@ class AtomMetricsExporter:
         """Export the front-end workers' silence and GC readings too.
         ``board`` provides ``longest_silence()`` and ``gc_readings()``."""
         self._frontend_board = board
+
+    def attach_host_kv_usage(
+        self, reader: Callable[[], tuple[int, int] | None] | None
+    ) -> None:
+        """Attach an O(1) reader returning ``(used_bytes, total_bytes)`` for the
+        host KV offload pool, or ``None`` to detach."""
+        self._host_kv_usage = reader
+
+    def host_kv_usage(self) -> tuple[int, int] | None:
+        reader = self._host_kv_usage
+        return reader() if reader is not None else None
 
     def other_processes_gc(self) -> list[tuple[str, list, tuple]] | None:
         board = self._frontend_board

@@ -199,6 +199,9 @@ class KVConnectorFactory:
     # Engine-level config validators ("module:function" taking the leaf's
     # `Config`), run before model weights load (`validate_config`).
     _validators: ClassVar[dict[str, str]] = {}
+    # Optional background host-KV capacity pollers ("module:function" taking
+    # the leaf's `kv_transfer_config`), started once per API server hub.
+    _host_metrics_poller: ClassVar[dict[str, str]] = {}
 
     @classmethod
     def register(
@@ -231,6 +234,7 @@ class KVConnectorFactory:
         resolve_backend: str | None = None,
         internal_to: str | None = None,
         validate_config: str | None = None,
+        host_metrics_poller: str | None = None,
     ) -> None:
         """Register a KV connector backend.
 
@@ -295,6 +299,9 @@ class KVConnectorFactory:
                 leaf's engine ``Config`` from ``Config.__post_init__``
                 (`validate_config`), refusing unsupported topologies before
                 model weights load.
+            host_metrics_poller: ``"module:function"`` taking the leaf's
+                ``kv_transfer_config`` and returning a started host-KV capacity
+                poller with ``snapshot()`` and ``close()``, or ``None``.
         """
         cls._registry[name] = {
             "worker_module": worker_module,
@@ -349,6 +356,8 @@ class KVConnectorFactory:
             cls._resolvers[name] = resolve_backend
         if validate_config:
             cls._validators[name] = validate_config
+        if host_metrics_poller:
+            cls._host_metrics_poller[name] = host_metrics_poller
 
     @classmethod
     def canonical_name(cls, value: object, *, path: str = "kv_transfer_config") -> str:
@@ -493,6 +502,21 @@ class KVConnectorFactory:
         if moving:
             return moving[0]
         return offers[0] if offers else None
+
+    @classmethod
+    def create_host_metrics_poller(cls, config: Any) -> Any:
+        """Start the configured offload tier's host-KV capacity poller, if any."""
+        for name, sub in cls.leaf_connectors(config) or ():
+            target = cls._host_metrics_poller.get(name)
+            if target is None:
+                continue
+            module, attr = target.split(":", 1)
+            poller = getattr(importlib.import_module(module), attr)(
+                sub.kv_transfer_config
+            )
+            if poller is not None:
+                return poller
+        return None
 
     @classmethod
     def _saves_and_loads(cls, name: str, sub: Any) -> bool:
