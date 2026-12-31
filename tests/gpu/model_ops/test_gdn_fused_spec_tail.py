@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_GDN_FUSED_SPEC_TAIL writes what the separate launches write.
+"""The one-launch GDN spec decode tail writes what each step's inputs give.
 
-Two builders run the same spec decode steps, one per path, and every buffer
-the step leaves behind -- masks, query start loc, accepted counts, the
-ReplaySSM record cursors -- must match bit for bit. Here on the GPU (the
-compiled kernel); tests/compile_only/model_ops/test_gdn_fused_spec_tail.py
-loads this file in a child process and runs `check_fused_tail` under Triton's
-interpreter. Which steps take the tail: tests/test_gdn_fused_spec_tail_gate.py.
+A builder runs spec decode steps, and every buffer a step leaves behind --
+masks, query start loc, accepted counts, the ReplaySSM record cursors -- must
+equal the values computed from the step's inputs, the cursors by
+`replayssm_commit` on a copy. Here on the GPU (the compiled kernel);
+tests/compile_only/model_ops/test_gdn_fused_spec_tail.py loads this file in a
+child process and runs `check_spec_tail` under Triton's interpreter.
 """
 
 from types import SimpleNamespace
@@ -16,13 +16,15 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+import triton
 
 from atom.model_ops.attentions import gdn_attn
+from atom.model_ops.fla_ops.replayssm import replayssm_commit
 
 MAX_BS, NUM_SPEC, SLOTS, CACHE_LEN = 8, 4, 24, 16
 
 
-def _builder(fused, replay, device):
+def _builder(replay, device):
     b = object.__new__(gdn_attn.GDNAttentionMetadataBuilder)
     b.device = device
     b.max_bs = MAX_BS
@@ -32,7 +34,7 @@ def _builder(fused, replay, device):
     b.replayssm_max_query_len = NUM_SPEC + 1
     b.replayssm_cache_len = CACHE_LEN
     b.replayssm_route = "auto"
-    b._fused_spec_tail = fused
+    b.spec_tail_block = triton.next_power_of_2(MAX_BS + 1)
     b._has_state_fork = False
     b._fork_slots = []
     width = NUM_SPEC + 1
@@ -119,23 +121,50 @@ def _run(builder, n, slots, num_bonus, cursors, cu):
     }
 
 
-def check_fused_tail(replay, device):
-    fused, separate = _builder(True, replay, device), _builder(False, replay, device)
+def _expected(replay, device, n, slots, num_bonus, cursors, cu):
+    masks = torch.arange(MAX_BS) < n
+    query_start_loc = torch.from_numpy(cu[np.minimum(np.arange(MAX_BS + 1), n)])
+    num_accepted = torch.ones(MAX_BS, dtype=torch.int32)
+    if n:
+        num_accepted[:n] = torch.from_numpy(num_bonus) + 1
+    write_pos = torch.from_numpy(cursors).to(device)
+    if replay:
+        replayssm_commit(
+            write_pos,
+            torch.from_numpy(slots[:n]).to(device),
+            num_accepted[:n].to(device),
+            NUM_SPEC + 1,
+            CACHE_LEN,
+        )
+    return {
+        "masks": masks,
+        "query_start_loc": query_start_loc,
+        "num_accepted": num_accepted,
+        "write_pos": write_pos.cpu(),
+        "md.masks": masks[:n],
+        "md.query_start_loc": query_start_loc[: n + 1],
+        "md.num_accepted": num_accepted[:n],
+    }
+
+
+def check_spec_tail(replay, device):
+    builder = _builder(replay, device)
     buffers = (
-        fused.spec_sequence_masks,
-        fused.spec_query_start_loc,
-        fused.num_accepted_tokens,
+        builder.spec_sequence_masks,
+        builder.spec_query_start_loc,
+        builder.num_accepted_tokens,
     )
     addresses = [t.data_ptr() for t in buffers]
     for step in _steps():
-        got, want = _run(fused, *step), _run(separate, *step)
+        got = _run(builder, *step)
+        want = _expected(replay, device, *step)
         for name in want:
             assert got[name].dtype == want[name].dtype, name
-            assert torch.equal(got[name], want[name]), (name, step[0])
+            assert torch.equal(got[name].cpu(), want[name]), (name, step[0])
     # Captured graphs read these buffers by address.
     assert addresses == [t.data_ptr() for t in buffers]
 
 
 @pytest.mark.parametrize("replay", [True, False])
-def test_fused_tail_matches_the_separate_launches(replay):
-    check_fused_tail(replay, "cuda")
+def test_spec_tail_writes_what_the_step_inputs_give(replay):
+    check_spec_tail(replay, "cuda")
