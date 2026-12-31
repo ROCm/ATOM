@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Lossless speculative sampling for `DSparkProposer` (ATOM_SPEC_LOSSLESS_SAMPLING).
+"""Lossless speculative sampling (ATOM_SPEC_LOSSLESS_SAMPLING): what
+`DSparkProposer` and `EagleProposer` (`SerialDraftLossless`) share.
 
 `DSparkLossless.arm` returns None, and the greedy pair stays, unless the flag
 is set, the flavor has a sampled entry point and the engine can run it
@@ -12,6 +13,7 @@ stages and reads it directly.
 """
 
 import logging
+from functools import cached_property
 
 import torch
 from aiter.dist.parallel_state import get_tp_group
@@ -54,7 +56,7 @@ from atom.utils import CpuGpuBuffer, envs
 logger = logging.getLogger("atom")
 
 #: Persistent q slots, as a multiple of `max_num_seqs`; one slot holds one
-#: request's block of `mtp_k` q rows (`draft_tokens_per_seq` less the anchor row). Slots are reclaimed by expiry (`DraftQSlots`), and
+#: request's block of `mtp_k` q rows. Slots are reclaimed by expiry (`DraftQSlots`), and
 #: the headroom above the live set is what makes the expired entry usually a
 #: finished request rather than a running one.
 _Q_SLOT_OVERSUBSCRIBE = 2
@@ -86,14 +88,15 @@ def lossless_unsupported_reason(drafter) -> str | None:
     with it and keeps the greedy pair.
     """
     config = drafter.config
-    if _proposed_draft_tokens(drafter) != drafter.mtp_k:
-        # The store holds one q row per proposed token but the verify walks
-        # `mtp_k`: a narrower draft would read into the next slot.
+    if drafter.is_block_drafter and _proposed_draft_tokens(drafter) != drafter.mtp_k:
+        # The block fills one q row per proposed token but the verify walks
+        # `mtp_k`: a narrower draft would leave it rows of no draft. A serial
+        # drafter runs a pass a draft, so its pass is one token wide.
         return (
             "needs the draft block to be as wide as the verify "
             f"(draft_tokens_per_seq={drafter.draft_tokens_per_seq}, "
-            f"mtp_k={drafter.mtp_k}): the verify would read q rows past each "
-            "request's slot."
+            f"mtp_k={drafter.mtp_k}): the verify would read q rows the "
+            "block never wrote."
         )
     if not AITER_TOPK_TOPP_AVAILABLE:
         # A prefill's next id is still `Sampler`'s sample: its native fallback
@@ -150,15 +153,19 @@ def _verifies_nothing(config) -> bool:
     )
 
 
-def _refuse_greedy_fallback(drafter, reason: str) -> None:
+def _refuse_greedy_fallback(drafter, reason: str, *, unpins: bool) -> None:
     """Refuse to start where the engine admits requests with their own
     sampling only because the sampled draft arms: under forced acceptance
-    (`SpeculativeConfig.synthetic_forces_greedy`) or for a model whose API
-    server stops pinning greedy (`lossless_unpins_greedy_admission`). A drafter
-    that fell back to the greedy pair would verify those sampled requests by
-    exact match, a step neither admission measures."""
-    forced = drafter.speculative_config.synthetic_acceptance_rates is not None
-    if not (forced or drafter.model.lossless_unpins_greedy_admission):
+    (unless `SpeculativeConfig.synthetic_forces_greedy`) or for a model whose API
+    server stops pinning greedy (``unpins``: `lossless_unpins_greedy_admission`).
+    A drafter that fell back to the greedy pair would verify those sampled
+    requests by exact match, a step neither admission measures."""
+    spec = drafter.speculative_config
+    forced = (
+        spec.synthetic_acceptance_rates is not None
+        and not spec.synthetic_forces_greedy()
+    )
+    if not (forced or unpins):
         return
     if _verifies_nothing(drafter.config):
         # A P/D producer drafts for handoff only: no verify to misjudge.
@@ -199,7 +206,7 @@ def _sampling_buffer(
 
 
 class DSparkLossless:
-    """An armed DSpark drafter's lossless state: the draft's q store, work
+    """An armed drafter's lossless state: the draft's q store, work
     buffers and `DraftSampling`, and its host `DraftQStaging`. The verify's
     own state is `RejectionSampler`'s."""
 
@@ -214,12 +221,14 @@ class DSparkLossless:
         `ATOM_SPEC_LOSSLESS_SAMPLING` in `docs/model_ops_guide.md`."""
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             return None
-        if not drafter.model.supports_lossless_draft:
+        # Only a draft that samples has to be a `LosslessDraft`.
+        if not getattr(drafter.model, "supports_lossless_draft", False):
             # Not ported to this flavor yet, which is not an operator error.
             _refuse_greedy_fallback(
                 drafter,
                 f"is not available: {type(drafter.model).__name__} has no "
                 "sampled draft.",
+                unpins=False,
             )
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING is set but %s has no sampled "
@@ -229,7 +238,8 @@ class DSparkLossless:
             return None
         reason = lossless_unsupported_reason(drafter)
         if reason is not None:
-            _refuse_greedy_fallback(drafter, reason)
+            unpins = drafter.model.lossless_unpins_greedy_admission
+            _refuse_greedy_fallback(drafter, reason, unpins=unpins)
             logger.warning(
                 "ATOM_SPEC_LOSSLESS_SAMPLING %s Falling back to greedy proposal "
                 "with exact-match acceptance.",
@@ -264,6 +274,7 @@ class DSparkLossless:
         step allocates. The sampled op's work waits for `bind_target`: which
         op the block calls depends on the head the draft shares with its
         target, bound at load."""
+        self._config = drafter.config
         max_bs = drafter.config.max_num_seqs
         rows_per_slot = _draft_rows_per_seq(drafter)
         model = drafter.model
@@ -311,6 +322,20 @@ class DSparkLossless:
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
         )
+
+    @cached_property
+    def declares_greedy(self) -> bool:
+        """Whether the drafter declares its greedy pass beside the sampled
+        ones. Not under DP: whether a request samples is this rank's own fact,
+        while a replay is agreed across the ranks and the greedy head may
+        exchange vocab shards with them. The sampled head drafts the argmax
+        for a request without a q."""
+        return self._config.parallel_config.data_parallel_size == 1
+
+    @property
+    def drafts_greedy(self) -> bool:
+        """Whether the staged step runs the greedy pass: no row samples a q."""
+        return self.declares_greedy and not self.staging.samples_q
 
     def _arm_race(self, drafter, vocab_size: int, shard) -> None:
         """The race draft's work and slot map and its verify's work, this
