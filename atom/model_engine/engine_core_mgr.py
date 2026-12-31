@@ -391,6 +391,8 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
+        # Terminates engines a death left running (`_on_engine_rank_dead`).
+        self._reaper: Thread | None = None
         # A pipeline stage that dies leaves the head waiting on batches no
         # stage will finish, and a lockstep DP rank leaves its peers in a
         # collective with no partner, so either stops every engine too.
@@ -788,9 +790,9 @@ class CoreManager:
                     self.async_output_queue = None
                     self._output_handler_task = None
                     self._asyncio_mode = False
-                    # shortcut: no death watch or terminate-after-grace for these
-                    # engines (only the coordinator's own), add one if a remote
-                    # rank's death must stop the others.
+                    # These engines get SHUTDOWN from the coordinator but no
+                    # death watch or terminate-after-grace: those run only on
+                    # the coordinator's node.
                     for proc in self.engine_core_processes:
                         proc.join()
                     return
@@ -1211,32 +1213,16 @@ class CoreManager:
             if thread and thread.is_alive():
                 thread.join(timeout=0.5)
 
-        # Wait for EngineCore processes to exit gracefully.
-        # Use a single deadline so all processes share the grace period
-        # instead of sequential per-process timeouts.  This prevents early
-        # process exits from destroying the NCCL TCPStore while later
-        # processes' HeartbeatMonitor threads still depend on it.
-        import time
-
         deadline = time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S
-        for proc in self.engine_core_processes:
-            if proc is not None and proc.is_alive():
-                remaining = max(deadline - time.monotonic(), 0)
-                proc.join(timeout=remaining)
-
-        # Terminate any that are still alive.
-        for proc in self.engine_core_processes:
-            if proc is not None and proc.is_alive():
-                proc.terminate()
-        for proc in self.engine_core_processes:
-            if proc is not None and proc.is_alive():
-                proc.join(timeout=1)
+        if self._reaper is not None:
+            # It stops at its next step now that `_closed` is set; one thread at
+            # a time joins the processes, and none after close() releases them.
+            self._reaper.join()
+        self._stop_engine_processes(deadline)
 
         # Final join + close to release sentinel semaphores
         for proc in self.engine_core_processes:
             if proc is not None:
-                if proc.is_alive():
-                    proc.kill()
                 proc.join(timeout=1)
                 try:
                     proc.close()
@@ -2934,33 +2920,50 @@ class CoreManager:
             self._shutdown_engine_core_rank(rank)
         # An engine reads SHUTDOWN only between steps, and one blocked on its
         # dead peer never gets there: terminate what still runs after the grace.
-        Thread(
-            target=self._terminate_after_grace, name=f"{self.label}-reap", daemon=True
-        ).start()
+        self._reaper = Thread(
+            target=self._stop_engine_processes,
+            args=(time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S, True),
+            name=f"{self.label}-reap",
+            daemon=True,
+        )
+        self._reaper.start()
 
-    def _terminate_after_grace(self) -> None:
-        deadline = time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S
-        for proc in list(self.engine_core_processes):
-            try:
-                if proc is not None:
-                    proc.join(timeout=max(deadline - time.monotonic(), 0))
-                if self._closed:
-                    return  # close() terminates the rest itself
-                if proc is not None and proc.is_alive():
-                    logger.error(
-                        f"{self.label}: {proc.name} ignored SHUTDOWN; terminating"
-                    )
-                    proc.terminate()
-                    # An EngineCore's SIGTERM handler runs exit() and returns; one
-                    # blocked on a peer then keeps waiting. Kill it, as close() does.
-                    # Wait on the sentinel, not join(): close() may reap it too.
-                    if not multiprocessing.connection.wait([proc.sentinel], 1):
-                        logger.error(
-                            f"{self.label}: {proc.name} survived SIGTERM; killing"
-                        )
-                        proc.kill()
-            except ValueError:  # already closed by close()
+    def _stop_engine_processes(
+        self, deadline: float, unless_closed: bool = False
+    ) -> None:
+        """Wait for every EngineCore until `deadline`, SIGTERM those still
+        running, then SIGKILL those still alive a second later.
+
+        One deadline for all, not one grace each, so that early exits do not
+        destroy the NCCL TCPStore while later processes' HeartbeatMonitor
+        threads still depend on it. `unless_closed` (the reaper): stop as soon
+        as close() has begun, which waits for it and then does this itself.
+        """
+        procs = [proc for proc in self.engine_core_processes if proc is not None]
+        for proc in procs:
+            if unless_closed and self._closed:
                 return
+            if proc.is_alive():
+                proc.join(timeout=max(deadline - time.monotonic(), 0))
+        if unless_closed and self._closed:
+            return
+        alive = [proc for proc in procs if proc.is_alive()]
+        for proc in alive:
+            logger.warning(
+                f"{self.label}: EngineCore pid {proc.pid} outlived the grace; terminating"
+            )
+            proc.terminate()
+        # An EngineCore's SIGTERM handler runs exit() and returns, so one blocked
+        # on a peer keeps waiting: kill what still runs a second later.
+        for proc in alive:
+            proc.join(timeout=1)
+        for proc in alive:
+            if proc.is_alive():
+                logger.warning(
+                    f"{self.label}: EngineCore pid {proc.pid} survived SIGTERM; killing"
+                )
+                proc.kill()
+                proc.join(timeout=1)
 
     def _start_rank_death_watch(self) -> None:
         """Where one death stops every engine, also catch an EngineCore that

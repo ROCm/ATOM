@@ -487,7 +487,6 @@ class AsyncIOProcManager:
         local_proc_num: int | None = None,
         on_worker_failure=None,
         kv_progress_event: threading.Event | None = None,
-        max_inflight: int = 0,
     ):
         self.parent_finalizer = finalizer
         self.on_worker_failure = on_worker_failure
@@ -511,7 +510,7 @@ class AsyncIOProcManager:
             max_chunk_bytes=16 * 1024 * 1024,
             connect_ip=host,
         )
-        self._block_table_encoder = BlockTableDeltaEncoder(max_inflight)
+        self._block_table_encoder = BlockTableDeltaEncoder()
         scheduler_output_handle = self.rpc_broadcast_mq.export_handle()
         self.still_running = True
         # Register atexit to clean up shared memory even if exit() doesn't complete

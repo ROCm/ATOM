@@ -349,16 +349,13 @@ def test_real_engine_dispatch_keeps_tracing_when_metrics_returns_early(
     }
 
 
-@pytest.mark.parametrize("inflight", [0, 20])
-def test_engine_initializes_tracing_before_ready(monkeypatch, inflight):
+def test_engine_initializes_tracing_before_ready(monkeypatch):
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
         from atom.model_engine import engine_core
     events = []
     cls = engine_core.EngineCore
-    # A PP core's in-flight count reaches its runner channel's block-table codec.
-    monkeypatch.setattr(cls, "pp_max_inflight", inflight)
     monkeypatch.setattr(
         engine_core.threading, "Thread", lambda **k: SimpleNamespace(start=lambda: None)
     )
@@ -381,11 +378,8 @@ def test_engine_initializes_tracing_before_ready(monkeypatch, inflight):
 
     failure_callbacks = []
 
-    def runner_manager(
-        *args, local_proc_num, on_worker_failure, kv_progress_event, max_inflight
-    ):
+    def runner_manager(*args, local_proc_num, on_worker_failure, kv_progress_event):
         assert kv_progress_event is not None
-        assert max_inflight == inflight
         failure_callbacks.append(on_worker_failure)
         return SimpleNamespace(call_func=call)
 

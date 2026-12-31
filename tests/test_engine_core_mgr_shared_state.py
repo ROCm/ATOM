@@ -21,6 +21,8 @@ import ast
 import os
 import pathlib
 import pickle
+import signal
+import time
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -231,6 +233,40 @@ class RankDeathTest(unittest.TestCase):
         mgr._shutdown_engine_core_rank = stopped.append
         return mgr, stopped
 
+    def _sleepers(self, count, ignore_sigterm=False):
+        """`count` spawned processes, each sleeping once it is up."""
+        import multiprocessing
+
+        ctx = multiprocessing.get_context("spawn")
+        ready = [ctx.Event() for _ in range(count)]
+        # `exec` keeps the child from importing this module (and atom, whose
+        # SIGTERM handler would decide how the child dies).
+        code = (
+            "import signal, time\n"
+            + (
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                if ignore_sigterm
+                else ""
+            )
+            + "ready.set()\n"
+            "time.sleep(60)\n"
+        )
+        procs = [ctx.Process(target=exec, args=(code, {"ready": r})) for r in ready]
+        for proc in procs:
+            proc.start()
+
+        def reap():
+            for proc in procs:
+                try:
+                    proc.kill()
+                    proc.join()
+                except ValueError:  # already released by close()
+                    pass
+
+        self.addCleanup(reap)
+        self.assertTrue(all(r.wait(timeout=60) for r in ready))
+        return procs
+
     def _send_shutdown_from_rank(self, mgr, rank):
         url = f"inproc://rank-death-{uuid.uuid4().hex}"
         receiver = mgr.ctx.socket(zmq.PULL)
@@ -288,7 +324,6 @@ class RankDeathTest(unittest.TestCase):
     def test_a_killed_engine_process_stops_every_rank_under_dwdp(self):
         # SIGKILL leaves no SHUTDOWN frame; only the process exit says so.
         import multiprocessing
-        import time
 
         ctx = multiprocessing.get_context("spawn")
         procs = [ctx.Process(target=time.sleep, args=(60,)) for _ in range(4)]
@@ -308,48 +343,37 @@ class RankDeathTest(unittest.TestCase):
 
     def test_an_engine_that_ignores_shutdown_is_terminated_after_the_grace(self):
         # e.g. a stage blocked on a send to its dead peer never reads SHUTDOWN.
-        import multiprocessing
-        import time
-
-        ctx = multiprocessing.get_context("spawn")
-        procs = [ctx.Process(target=time.sleep, args=(60,)) for _ in range(4)]
-        for proc in procs:
-            proc.start()
-        self.addCleanup(lambda: [p.kill() or p.join() for p in procs])
+        procs = self._sleepers(4)
         mgr, stopped = self._manager(enable_dwdp=False, pp=4)
         mgr.engine_core_processes = procs
         with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "0.2"}):
             mgr._on_engine_rank_dead(2)
-            for proc in procs:
-                proc.join(timeout=10)
+            mgr._reaper.join(timeout=15)
         self.assertEqual(stopped, [0, 1, 2, 3])
-        self.assertEqual([p.is_alive() for p in procs], [False] * 4)
+        # SIGTERM, not the SIGKILL fallback, stopped these sleepers.
+        self.assertEqual([p.exitcode for p in procs], [-signal.SIGTERM] * 4)
+
+    def test_close_waits_for_the_reaper_before_releasing_the_processes(self):
+        procs = [_StuckEngineProcess(), _StuckEngineProcess()]
+        mgr, _ = self._manager(enable_dwdp=False, pp=2, engines=2)
+        mgr.engine_core_processes = procs
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "1"}):
+            mgr._on_engine_rank_dead(1)  # the reaper now sits in a 1 s join
+        mgr.input_sockets = []  # stand-ins: close() would close them
+        with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "0.1"}):
+            mgr.close()
+        self.assertFalse(mgr._reaper.is_alive())
+        self.assertTrue(all(proc.closed for proc in procs))
 
     def test_an_engine_that_survives_sigterm_is_killed_after_the_grace(self):
         # An EngineCore traps SIGTERM (exit() and return); blocked on a dead
         # peer it would then live on until the server closes.
-        import multiprocessing
-
-        ctx = multiprocessing.get_context("spawn")
-        ready = [ctx.Event() for _ in range(2)]
-        # `exec` keeps the child from importing this module (and atom).
-        code = (
-            "import signal, time\n"
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "ready.set()\n"
-            "time.sleep(60)\n"
-        )
-        procs = [ctx.Process(target=exec, args=(code, {"ready": r})) for r in ready]
-        for proc in procs:
-            proc.start()
-        self.assertTrue(all(r.wait(timeout=60) for r in ready))
-        self.addCleanup(lambda: [p.kill() or p.join() for p in procs])
+        procs = self._sleepers(2, ignore_sigterm=True)
         mgr, _ = self._manager(enable_dwdp=False, pp=2)
         mgr.engine_core_processes = procs
         with mock.patch.dict(os.environ, {"ATOM_SHUTDOWN_TIMEOUT_S": "1"}):
             mgr._on_engine_rank_dead(1)
-            for proc in procs:
-                proc.join(timeout=15)
+            mgr._reaper.join(timeout=15)
         self.assertEqual([p.is_alive() for p in procs], [False] * 2)
 
     def test_without_dwdp_pp_or_dp_no_process_watch_is_started(self):
@@ -361,6 +385,38 @@ class RankDeathTest(unittest.TestCase):
         self.assertFalse(
             [t for t in threading.enumerate() if t.name.endswith("-rank-death")]
         )
+
+
+class _StuckEngineProcess:
+    """Ignores SHUTDOWN until terminated; `join` blocks for its whole timeout
+    while alive, and a closed handle raises as `multiprocessing` does."""
+
+    pid = 0
+
+    def __init__(self):
+        self.alive, self.closed = True, False
+
+    def _check(self):
+        if self.closed:
+            raise ValueError("process object is closed")
+
+    def is_alive(self):
+        self._check()
+        return self.alive
+
+    def join(self, timeout=None):
+        self._check()
+        if self.alive and timeout:
+            time.sleep(timeout)
+
+    def terminate(self):
+        self._check()
+        self.alive = False
+
+    kill = terminate
+
+    def close(self):
+        self.closed = True
 
 
 class _FakeEngineProcess:
