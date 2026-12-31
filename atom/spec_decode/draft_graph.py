@@ -82,6 +82,9 @@ class DraftGraph:
     warmup_inputs: Callable[..., None] | None = None
     # Tells apart two passes declared over one forward, in `name` and `label`.
     variant: str = ""
+    # The pass whose storage this one stages into, bound before it: two passes
+    # over one forward that a step picks between, or runs in turn.
+    buffers_of: "DraftGraph | None" = None
 
     _buffers: dict[str, torch.Tensor] = field(init=False, default_factory=dict)
     # Keyed by `running_bs` alone: a pass drafts the same tokens per sequence
@@ -114,6 +117,10 @@ class DraftGraph:
             f"to land in -- declare no pass rather than an unpaddable one"
         )
         self._runner = runner
+        if self.buffers_of is not None:
+            assert self.buffers_of._buffers, f"{self.name} is bound before its owner"
+            self._buffers = self.buffers_of._buffers
+            return self
         self._buffers = {
             role: torch.zeros(
                 (

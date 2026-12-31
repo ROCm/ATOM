@@ -339,8 +339,8 @@ class Drafter(abc.ABC):
     ModelRunner used to scatter through its code.
     """
 
-    #: Lossless speculative sampling's state, armed by a DSpark drafter
-    #: (`DSparkLossless.arm`); None keeps the greedy pair. The runner drives it
+    #: Lossless speculative sampling's state, armed by a drafter
+    #: whose model samples (`DSparkLossless.arm`); None keeps the greedy pair. The runner drives it
     #: directly: binds it, stages it, and asks it for the verify's q.
     lossless: "DSparkLossless | None" = None
 
@@ -407,7 +407,7 @@ class Drafter(abc.ABC):
 
     def _arm_lossless_draft(self) -> "DSparkLossless | None":
         """Arm lossless speculative sampling, or return None and keep the
-        greedy pair. Only a DSpark drafter arms it."""
+        greedy pair. Base: no sampled draft."""
         return None
 
     def stage_sampling(self, batch, bs: int, group) -> None:

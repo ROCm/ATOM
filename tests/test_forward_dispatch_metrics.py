@@ -300,6 +300,17 @@ def test_a_draft_pass_counts_the_route_it_takes(captured):
     assert not any(metrics.route_counts)
 
 
+def test_a_pass_sharing_its_owners_buffers_is_bound_to_the_runner():
+    owner = DraftGraph(forward=lambda running_bs: None, inputs={"x": None})
+    owner._buffers = {"x": "storage"}
+    shared = DraftGraph(
+        forward=lambda running_bs: None, inputs={"x": None}, buffers_of=owner
+    )
+    assert shared.bind("config", "cpu", "runner") is shared
+    assert shared._runner == "runner"
+    assert shared._buffers is owner._buffers
+
+
 def test_the_drafter_binds_its_passes_to_the_runner(modules):
     seen = []
     drafter = types.SimpleNamespace(

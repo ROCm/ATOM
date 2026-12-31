@@ -21,8 +21,8 @@ sizes:
   a wave32 and positions spanning two waves of lanes;
 - the DSpark draft's, of int32 ids (the proposer's ``anchor_ids``) and bf16
   logits and Markov tables, for each drafter (DeepSeek-V4.1, Kimi-K3,
-  Kimi-K3.1, MiniMax-M3.1): the Markov planes at every CTA width the target's LDS holds
-  (`_fitting_wave_counts`), with and without run maxima; on one GPU the
+  Kimi-K3.1, MiniMax-M3.1; GLM-5.x MTP, DeepSeek-V3 MTP): the Markov planes at
+  every CTA width the target's LDS holds (`_fitting_wave_counts`), with and without run maxima; on one GPU the
   ``fused`` sampling and the ``split`` one at each width a power-of-two
   token count up to a 16K-token step takes (`shard_bits`,
   `fits_one_launch`), and, for a drafter of a Markov rank the ``survivors``
@@ -117,6 +117,8 @@ NUM_INDEX_ENTRY_WORDS = 1
 #: The drafters' (vocab_size, markov_rank): DeepSeek-V4.1, Kimi-K3, Kimi-K3.1,
 #: MiniMax-M3.1.
 DRAFTERS = ((129280, 256), (163840, 256), (163840, 512), (200064, 256))
+#: The MTP drafts' (zero tables): GLM-5.x, DeepSeek-V3.
+DRAFTERS += ((154880, 64), (129280, 64))
 #: The Markov tables' rows, contiguous (`row_layout`), and their dtype.
 ROW_LAYOUT = "c"
 TABLE_DTYPE = TABLE_DTYPES[torch.bfloat16]
