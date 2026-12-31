@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: MIT
 """A speculative preemption may replay only finalized host token IDs."""
 
+import logging
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from conftest import MockConfig
 
-from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.scheduler import (
+    DecodeScheduler,
+    ScheduledBatchOutput,
+    Scheduler,
+    _log_preemption,
+)
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
 
@@ -60,6 +66,44 @@ def test_preempt_before_first_deferred_output_drops_all_placeholders():
     assert list(seq.token_ids) == [10, 11, 12, 13]
     assert seq.num_tokens == seq.num_finalized_tokens == 4
     assert not seq.output_tokens
+
+
+def test_preemptions_are_logged_the_first_ones_and_every_hundredth(caplog, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
+    sched, seq = setup_request()
+    for tokens, rejected in (([20], 0), ([21, 22], 4)):
+        batch, active = sched.schedule()
+        sched.postprocess(
+            list(active.values()), output(seq, tokens, rejected), batch=batch
+        )
+    assert "Repairing" not in caplog.text  # nothing the engine does not produce
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        preempt(sched, seq)
+        assert seq.num_prompt_tokens == 4 and seq.num_tokens == 7
+        assert f"Preempted request {seq.id}" in caplog.text
+        assert "its 7 tokens" in caplog.text
+        assert "(preemption 1, 1 waiting)" in caplog.text
+        for total in (16, 17, 50, 99, 100, 101, 150, 200):
+            caplog.clear()
+            _log_preemption(seq, total, 0)
+            assert bool(caplog.records) is (total in (16, 100, 200))
+
+
+def test_the_preemption_log_counts_every_queue_of_a_shared_cache_decode(
+    caplog, monkeypatch
+):
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
+    sched = DecodeScheduler(MockConfig(enable_rapidserve=True), disagg_cu_shm_name="")
+    running, *others = [Sequence([1, 2, 3, i], block_size=4) for i in range(4)]
+    for seq in (running, *others):
+        sched.add(seq)
+    assert len(sched.allocate_waiting()) == 4
+    sched.on_prefill_done(running.id, 4, 5)
+    sched.schedule()
+    assert list(sched.prefill_waiting) == [seq.id for seq in others]
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        preempt(sched, running)
+    assert "(preemption 1, 4 waiting)" in caplog.text  # it and the three others
 
 
 def test_preempt_middle_prefill_never_strips_prompt_tokens():
