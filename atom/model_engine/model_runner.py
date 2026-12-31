@@ -26,7 +26,6 @@ from aiter.dist.parallel_state import (
     get_dp_group,
     get_pp_group,
     get_tp_group,
-    get_world_group,
     graph_capture,
 )
 from torch.profiler import record_function
@@ -37,6 +36,7 @@ from atom.distributed.group_agreement import (
     agree_kv_budget,
     group_agree,
     kv_ready_barrier,
+    world_cpu_group,
 )
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -3244,13 +3244,8 @@ class ModelRunner:
                 )
 
         self._reserve_post_forward_descriptors()
-        # Skip on single-rank: there is no other rank to wait for.
-        if (
-            barrier
-            and torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            kv_ready_barrier(get_world_group().cpu_group)
+        if barrier:
+            kv_ready_barrier(world_cpu_group())
         return True
 
     def _local_tbo_eligibility(
