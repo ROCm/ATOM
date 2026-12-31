@@ -63,7 +63,11 @@ from atomrl.insight.api.identity import (
 from atomrl.insight.api.launch import LaunchPatch, WorkerSpec
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
-from atomrl.trainer.option_paths import TrainerPath, check_setup
+from atomrl.trainer.option_paths import (
+    TrainerPath,
+    check_setup,
+    rollout_takes_weights,
+)
 from atomrl.utils.metrics import MetricsTracker
 from atomrl.utils.profiler import DistProfiler
 from atomrl.workers import AtomActorWorker, RefPolicyWorker
@@ -737,6 +741,7 @@ class RLTrainer:
 
     def setup(self) -> None:
         """Initialize models, optimizer, dataset, and algorithm."""
+        self._check_actor_class()
         check_setup(self.config, self._trainer_path)
         model_name = self.config.policy.model_name
         if not model_name:
@@ -2211,7 +2216,9 @@ class RLTrainer:
         raise RuntimeError(f"{reason}; restart actor and rollout servers")
 
     def _ensure_resumed_rollout_refit(self) -> bool:
-        """Perform a resumed rollout reconstruction at most once."""
+        """Reload the actor's weights into the Ray rollout before its first
+        rollout, at most once: the restored ones on a resume, and on a fresh
+        start those of an actor that holds its own conversion of the checkpoint."""
         if self._resume_rollout_refit_completed:
             return False
         rollout_engine = self._ray_vllm_engine
@@ -2297,7 +2304,7 @@ class RLTrainer:
 
         # A sleeping or resumed rollout also enters here outside the
         # post-update sync. With sync disabled, keep ATOM's original weights.
-        if not self.config.weight_sync.enabled and self._ray_use_atom:
+        if not rollout_takes_weights(self.config):
             if self._ray_vllm_engine.is_sleeping:
                 # The KV cache wakes on the actors' GPUs only when colocated.
                 if getattr(self, "_rollout_wg", None) is None:
@@ -6524,6 +6531,8 @@ class RLTrainer:
         Same frame and width handling as ``_mismatch_by_response_position``.
         The rollout is read as reported, exact zeros included, as NeMo-RL does:
         a 0.0 may be a gap or a real mismatch, which is what this metric is for.
+        Under algorithm.force_on_policy_ratio, which computes no old log-probs,
+        neither is reported.
         """
         width = min(
             old_log_probs.shape[-1],
@@ -6897,6 +6906,28 @@ class RLTrainer:
         declared = getattr(self._actor_cls, "capabilities", None)
         return None if declared is None else frozenset(declared)
 
+    def _check_actor_class(self) -> None:
+        """Refuse, before any worker starts, an actor class other than the
+        built-in one that declares no capabilities, or that lacks a call of the
+        trainer contract or a way the controller makes one; otherwise it would
+        load its model and fail at its first save, resume or weight sync."""
+        cls = self._actor_cls
+        name = f"{cls.__module__}.{cls.__qualname__}"
+        if self._actor_capabilities is None:
+            if issubclass(cls, AtomActorWorker):
+                return
+            raise ValueError(
+                f"actor {name} declares no capabilities: a class other than "
+                "AtomActorWorker declares what it serves in its 'capabilities'"
+            )
+        from atomrl.architecture.abc.worker_roles import actor_contract_gaps
+
+        gaps = actor_contract_gaps(cls)
+        if gaps:
+            raise ValueError(
+                f"actor {name} does not meet the trainer contract: " + "; ".join(gaps)
+            )
+
     @property
     def _actor_holds_reference(self) -> bool:
         capabilities = self._actor_capabilities
@@ -6915,12 +6946,13 @@ class RLTrainer:
         return capabilities is None or "weight_sync:shared_folder" in capabilities
 
     @property
-    def _sync_before_first_rollout(self) -> bool:
-        """Whether a fresh start syncs the actor's weights before it rolls out.
+    def _actor_holds_own_weights(self) -> bool:
+        """Whether the actor holds its own conversion of the checkpoint, so that
+        a fresh start syncs its weights before the first rollout.
 
         The built-in actor and the rollout load one checkpoint; an actor on
-        another framework holds its own conversion of it, so the rollout never
-        samples from weights the actor does not hold.
+        another framework converts it, so the rollout never samples from weights
+        the actor does not hold.
         """
         return self._actor_capabilities is not None
 
@@ -6954,31 +6986,28 @@ class RLTrainer:
         return True
 
     def _sync_before_first_step(self, start_step: int, use_ray_rollout: bool) -> None:
-        """Before the first rollout, a resume reloads the restored weights into a
-        Ray rollout. On a fresh start an actor class from another package, which
-        holds its own conversion of the checkpoint the rollout loaded, sends its
-        weights to either rollout, the ray_http or the FIFO engine."""
+        """Before the first rollout, a resume reloads the restored weights into
+        either rollout, the ray_http or the FIFO engine. On a fresh start an
+        actor class from another package, which holds its own conversion of the
+        checkpoint the rollout loaded, sends its weights to either. An ATOM
+        rollout with weight_sync.enabled off keeps its checkpoint's weights."""
         if start_step > 0:
             logger.info(
                 "Skipping global steps 1..%d (resuming from checkpoint).", start_step
             )
-            if use_ray_rollout and (
-                not self._ray_use_atom or self.config.weight_sync.enabled
-            ):
-                logger.info(
-                    "Resume: syncing restored actor weights to Ray rollout before first rollout."
-                )
-                self._ensure_resumed_rollout_refit()
-        elif self._sync_before_first_rollout:
-            logger.info(
-                "Syncing the actor's initial weights to the rollout before the first "
-                "rollout."
-            )
-            if use_ray_rollout:
-                # As on a resume, a rollout that sleeps does so before it reloads.
-                self._ensure_resumed_rollout_refit()
-            else:
-                self._sync_rollout_weights()
+        elif not self._actor_holds_own_weights:
+            return
+        if not rollout_takes_weights(self.config):
+            return
+        logger.info(
+            "Syncing the actor's %s weights to the rollout before the first rollout.",
+            "restored" if start_step > 0 else "initial",
+        )
+        if use_ray_rollout:
+            # A rollout that sleeps does so before it reloads.
+            self._ensure_resumed_rollout_refit()
+        else:
+            self._sync_rollout_weights()
 
     def _train_with_ray_controller(self) -> None:
         """Ray worker orchestration path (no torch.distributed collectives)."""

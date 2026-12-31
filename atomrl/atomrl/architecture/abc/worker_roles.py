@@ -12,16 +12,14 @@ from typing import Any
 
 from atomrl.core.protocol import DataProto
 
-ACTOR_CONTRACT_VERSION = 1
-
 # The trainer contract: every call RLTrainer's Ray controller makes on an actor,
 # each way it makes it, with the arguments it passes (positional, keyword), so
 # that a conformance test can bind them to an actor class's signatures: an
 # argument that one call passes and another leaves out needs a default. A class
 # that implements another framework's actor does not inherit from
-# ActorWorkerABC; it declares ``capabilities`` and passes
-# ``actor_contract_gaps``. Every batch holds CPU tensors, which the actor places
-# on its own devices.
+# ActorWorkerABC; it declares ``capabilities``, and RLTrainer.setup refuses it,
+# before any worker starts, unless it passes ``actor_contract_gaps``. Every
+# batch holds CPU tensors, which the actor places on its own devices.
 _BATCH = object()  # a DataProto
 Call = tuple[tuple[Any, ...], dict[str, Any]]
 ACTOR_CALLS: dict[str, list[Call]] = {

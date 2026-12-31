@@ -13,6 +13,7 @@ import inspect
 import pathlib
 from collections.abc import Iterator
 
+import pytest
 from atomrl.architecture.abc.worker_roles import (
     ACTOR_CALLS,
     BUILTIN_ACTOR_CAPABILITIES,
@@ -21,6 +22,8 @@ from atomrl.architecture.abc.worker_roles import (
     actor_calls,
     actor_contract_gaps,
 )
+from atomrl.core.config import AtomRLConfig
+from atomrl.trainer.rl_trainer import RLTrainer
 from atomrl.workers.actor_worker import AtomActorWorker
 
 # What runs in a worker's process rather than the controller's.
@@ -260,6 +263,28 @@ def test_free_cached_memory_takes_each_of_its_arguments_alone() -> None:
     gaps = actor_contract_gaps(actor)
     assert gaps
     assert all(gap.startswith("free_cached_memory(") for gap in gaps)
+
+
+def test_setup_refuses_an_actor_short_of_the_contract_before_a_worker_starts() -> None:
+    """A class that lacks a call fails at setup, not at its first save, resume
+    or weight sync after its model has loaded."""
+    actor = _conforming(capabilities=frozenset({"weight_sync:shared_folder"}))
+    trainer = RLTrainer(AtomRLConfig(), actor_cls=actor)
+    trainer._setup_ray_controller = lambda: pytest.fail("a worker started")
+    with pytest.raises(ValueError, match="export_state_dict_safetensors: missing"):
+        trainer.setup()
+
+
+def test_setup_refuses_another_class_that_declares_no_capabilities() -> None:
+    trainer = RLTrainer(AtomRLConfig(), actor_cls=_conforming())
+    with pytest.raises(ValueError, match="declares no capabilities"):
+        trainer.setup()
+
+
+def test_the_builtin_actor_and_a_conforming_class_pass_setups_check() -> None:
+    RLTrainer(AtomRLConfig())._check_actor_class()
+    actor = _conforming(capabilities=frozenset())
+    RLTrainer(AtomRLConfig(), actor_cls=actor)._check_actor_class()
 
 
 def test_the_abc_declares_exactly_the_common_calls() -> None:

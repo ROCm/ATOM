@@ -426,7 +426,9 @@ def test_compute_rewards_full_can_score_quietly(caplog) -> None:
 def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
-        policy=SimpleNamespace(train_global_batch_size=2048, gen_batch_size=384),
+        policy=SimpleNamespace(
+            train_global_batch_size=2048, gen_batch_size=384, generation_backend="atom"
+        ),
         algorithm=SimpleNamespace(
             name="dapo",
             dapo=SimpleNamespace(num_generations=16),
@@ -434,9 +436,11 @@ def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
         ),
         num_training_steps=60,
         controller=SimpleNamespace(ray=SimpleNamespace(one_step_off_policy=False)),
+        weight_sync=SimpleNamespace(enabled=True),
     )
     trainer._algorithm = object()
     trainer._actor_wg = object()
+    trainer._use_atom = True
     trainer._atom_engine = None
     trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
     trainer._resume_step = 60

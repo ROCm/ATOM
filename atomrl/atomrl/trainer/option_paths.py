@@ -266,7 +266,11 @@ def _reference_kl(cfg: AtomRLConfig) -> bool:
 # Its loss family (``loss:<algorithm.name>``), its weight-sync sender and, under
 # an ATOM rollout, the vocabulary it scores over are checked as well, and
 # policy.training_backend, which only the built-in actor reads, is refused
-# unless left at its default.
+# unless left at its default. Declaring ``loss:<name>`` commits the actor to
+# AtomRL's loss of that name as update_policy's batch and meta give it: its
+# settings (loss_agg_mode, the clip ratios, the KL terms) and, when
+# quantization.rollout_correction.rollout_is is set, the batch's
+# ``rollout_is_weights``; none of these is checked on its own.
 ACTOR_NEEDS: dict[str, tuple[Callable[[AtomRLConfig], bool], str]] = {
     "controller.ray.ref_in_actor": (
         lambda cfg: bool(cfg.controller.ray.ref_in_actor and _reference_kl(cfg)),
@@ -308,17 +312,21 @@ def _weight_sync_senders(cfg: AtomRLConfig) -> set[str]:
     return {f"weight_sync:{backend}"}
 
 
-def _sends_weights(cfg: AtomRLConfig, path: TrainerPath) -> bool:
-    """Whether the driver sends the actor's weights through weight_sync.backend:
-    to a ray_http rollout, unless weight_sync.enabled is off for ATOM, which then
-    keeps the checkpoint's weights (a vLLM rollout is synced either way). The
-    FIFO engine takes them through get_state_dict, which every actor has."""
-    if path.rollout != "ray_http":
-        return False
+def rollout_takes_weights(cfg: AtomRLConfig) -> bool:
+    """Whether the rollout takes the actor's weights: an ATOM rollout with
+    weight_sync.enabled off keeps its checkpoint's, and a vLLM rollout is synced
+    either way."""
     return bool(
         cfg.weight_sync.enabled
         or cfg.policy.generation_backend.lower() != GenerationBackend.ATOM.value
     )
+
+
+def _sends_weights(cfg: AtomRLConfig, path: TrainerPath) -> bool:
+    """Whether the driver sends the actor's weights through weight_sync.backend:
+    to a ray_http rollout that takes them. The FIFO engine takes them through
+    get_state_dict, which every actor has."""
+    return path.rollout == "ray_http" and rollout_takes_weights(cfg)
 
 
 def refuse_actor_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:

@@ -17,7 +17,9 @@ from atomrl.core.config import AtomRLConfig
 from atomrl.trainer.option_paths import TrainerPath, check_setup
 from atomrl.trainer.rl_trainer import RLTrainer
 
-JAX_LIKE = frozenset(
+# A small declared set, not any real actor's: what the options below need of
+# a class that declares its capabilities.
+DECLARED = frozenset(
     {
         "loss:grpo",
         "loss:dapo",
@@ -66,9 +68,9 @@ def _config(tmp_path, backend: str = "shared_folder", **edits) -> AtomRLConfig:
     return cfg
 
 
-def _path(capabilities=JAX_LIKE, rollout="ray_http") -> TrainerPath:
+def _path(capabilities=DECLARED, rollout="ray_http") -> TrainerPath:
     return TrainerPath(
-        "rl", rollout=rollout, actor_capabilities=capabilities, actor="JaxLike"
+        "rl", rollout=rollout, actor_capabilities=capabilities, actor="Declaring"
     )
 
 
@@ -104,13 +106,13 @@ def test_an_option_the_actor_does_not_declare_is_refused(
     tmp_path, edits, named
 ) -> None:
     cfg = _config(tmp_path, **edits)
-    with pytest.raises(ValueError, match=f"JaxLike does not serve this run.*{named}"):
+    with pytest.raises(ValueError, match=f"Declaring does not serve this run.*{named}"):
         check_setup(cfg, _path())
 
 
 def test_an_actor_that_scores_atoms_vocabulary_takes_an_atom_rollout(tmp_path) -> None:
     cfg = _config(tmp_path, **{"policy.generation_backend": "atom"})
-    check_setup(cfg, _path(JAX_LIKE | {"sampled_logprob_vocab_size"}))
+    check_setup(cfg, _path(DECLARED | {"sampled_logprob_vocab_size"}))
 
 
 @pytest.mark.parametrize(
@@ -130,15 +132,15 @@ def test_a_megatron_native_option_is_keyed_on_the_actors_capability(
     with pytest.raises(ValueError, match=f"{option} needs .* or an actor class"):
         check_setup(cfg, _path())
     capability = option.rsplit(".", 1)[1]
-    check_setup(cfg, _path(JAX_LIKE | {capability}))
+    check_setup(cfg, _path(DECLARED | {capability}))
 
 
 def test_holding_the_reference_is_a_declared_capability(tmp_path) -> None:
     cfg = _config(tmp_path)
     with pytest.raises(ValueError, match="controller.ray.ref_in_actor needs"):
-        check_setup(cfg, _path(JAX_LIKE - {"ref_in_actor"}))
+        check_setup(cfg, _path(DECLARED - {"ref_in_actor"}))
     cfg.algorithm.grpo.kl_coeff = 0.0
-    check_setup(cfg, _path(JAX_LIKE - {"ref_in_actor"}))
+    check_setup(cfg, _path(DECLARED - {"ref_in_actor"}))
 
 
 @pytest.mark.parametrize(
@@ -161,7 +163,7 @@ def test_the_weight_sync_needs_the_actors_sender(
 
 def test_auto_syncs_a_rollout_on_workers_of_its_own_through_files(tmp_path) -> None:
     """There it has no replica on the actors' GPUs to send to by CUDA IPC."""
-    ipc_only = JAX_LIKE - {"weight_sync:shared_folder"} | {"weight_sync:ipc"}
+    ipc_only = DECLARED - {"weight_sync:shared_folder"} | {"weight_sync:ipc"}
     with pytest.raises(
         ValueError,
         match=re.escape(
@@ -204,7 +206,7 @@ def test_the_fifo_rollout_takes_the_weights_without_a_sender(tmp_path) -> None:
 def test_another_actor_runs_only_on_rl_trainers_ray_path(tmp_path) -> None:
     cfg = _config(tmp_path)
     with pytest.raises(ValueError, match="assembly.role_impl_keys.actor needs"):
-        check_setup(cfg, TrainerPath("rl", rollout="hf", actor_capabilities=JAX_LIKE))
+        check_setup(cfg, TrainerPath("rl", rollout="hf", actor_capabilities=DECLARED))
 
 
 @pytest.mark.parametrize("backend", ["megatron_native", "megatron", "fsdp"])
@@ -218,7 +220,7 @@ def test_the_built_in_actors_training_backend_is_refused(tmp_path, backend) -> N
 
 
 class _Declaring:
-    capabilities = JAX_LIKE
+    capabilities = DECLARED
 
 
 class _ActorGroup:
@@ -231,6 +233,15 @@ class _ActorGroup:
         return self.infos
 
 
+def _first_step_syncs(cfg, actor_cls, start_step, use_ray_rollout) -> list[str]:
+    trainer = RLTrainer(cfg, actor_cls=actor_cls)
+    calls: list[str] = []
+    trainer._ensure_resumed_rollout_refit = lambda: calls.append("refit")
+    trainer._sync_rollout_weights = lambda: calls.append("fifo sync")
+    trainer._sync_before_first_step(start_step, use_ray_rollout)
+    return calls
+
+
 @pytest.mark.parametrize(
     ("actor_cls", "start_step", "use_ray_rollout", "sent"),
     [
@@ -239,20 +250,125 @@ class _ActorGroup:
         (None, 0, True, []),
         (None, 0, False, []),
         (None, 3, True, ["refit"]),
+        (None, 3, False, ["fifo sync"]),
+        (_Declaring, 3, False, ["fifo sync"]),
     ],
 )
 def test_another_actor_sends_its_weights_before_the_first_rollout(
     actor_cls, start_step, use_ray_rollout, sent
 ) -> None:
     """It holds its own conversion of the checkpoint the rollout loaded, which
-    the built-in actor shares; a resume reloads the restored weights for any
-    actor."""
-    trainer = RLTrainer(AtomRLConfig(), actor_cls=actor_cls)
-    calls: list[str] = []
-    trainer._ensure_resumed_rollout_refit = lambda: calls.append("refit")
-    trainer._sync_rollout_weights = lambda: calls.append("fifo sync")
-    trainer._sync_before_first_step(start_step, use_ray_rollout)
-    assert calls == sent
+    the built-in actor shares; a resume reloads the restored weights into
+    either rollout, for any actor."""
+    assert (
+        _first_step_syncs(AtomRLConfig(), actor_cls, start_step, use_ray_rollout)
+        == sent
+    )
+
+
+@pytest.mark.parametrize(
+    ("actor_cls", "start_step", "use_ray_rollout"),
+    [(_Declaring, 0, True), (_Declaring, 0, False), (None, 3, True), (None, 3, False)],
+)
+def test_an_atom_rollout_left_unsynced_keeps_its_weights_at_the_first_rollout(
+    actor_cls, start_step, use_ray_rollout
+) -> None:
+    cfg = AtomRLConfig()
+    cfg.policy.generation_backend = "atom"
+    cfg.weight_sync.enabled = False
+    assert _first_step_syncs(cfg, actor_cls, start_step, use_ray_rollout) == []
+
+
+class _IpcOnly:
+    capabilities = frozenset({"loss:grpo", "weight_sync:ipc"})
+
+
+def test_endpoints_that_do_not_match_the_actors_need_its_file_export(tmp_path) -> None:
+    """Under weight_sync.backend=auto, a colocated rollout whose endpoints do
+    not match the actors takes the weights through files; an actor that does not
+    export them is refused there, before the export fails part-way."""
+    trainer = RLTrainer(_config(tmp_path, backend="auto"), actor_cls=_IpcOnly)
+    trainer._rollout_wg = None
+    trainer._ray_rollout_mgr = SimpleNamespace(num_replicas=2, tensor_parallel_size=2)
+    trainer._actor_wg = SimpleNamespace(num_workers=4)
+    trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False, is_sleeping=False)
+    trainer._ipc_endpoints_match_actors = lambda mgr: False
+    trainer._sync_weights_safetensors = lambda mgr: pytest.fail("exported files")
+    with pytest.raises(
+        RuntimeError, match="does not declare 'weight_sync:shared_folder'"
+    ):
+        trainer._sync_weights_ipc()
+
+
+def test_each_worker_group_takes_its_roles_placement(tmp_path, monkeypatch) -> None:
+    """The actor, reference and rollout groups each get their own role's
+    gpus_per_worker, resources and runtime_env, which is what lets one worker
+    hold a node's trainer GPUs."""
+    import transformers
+    from atomrl.trainer import rl_trainer
+
+    groups: dict[str, dict] = {}
+
+    class Group:
+        def __init__(self, **kwargs) -> None:
+            groups[kwargs.get("role", "rollout")] = kwargs
+
+        def start(self) -> None:
+            pass
+
+        def call_all(self, *args, **kwargs) -> list:
+            return []
+
+        def setup_dispatch_collect_info(self) -> None:
+            pass
+
+    class Cluster:
+        def __init__(self, cfg) -> None:
+            pass
+
+        def init(self) -> None:
+            pass
+
+        def create_pool(self, name, **kwargs) -> str:
+            return name
+
+    monkeypatch.setattr(rl_trainer, "RayCluster", Cluster)
+    monkeypatch.setattr(rl_trainer, "RayWorkerGroup", Group)
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: object()
+    )
+    monkeypatch.setenv("ATOMRL_SKIP_ROLLOUT_INIT", "1")
+    cfg = _config(
+        tmp_path,
+        **{
+            "controller.ray.ref_in_actor": False,
+            "controller.ray.ref.gpus_per_worker": 1.0,
+            "controller.ray.ref.resources": {"ref_node": 1},
+            "controller.ray.rollout.gpus_per_worker": 1.0,
+            "controller.ray.rollout.runtime_env": {"env_vars": {"ROLE": "rollout"}},
+        },
+    )
+    trainer = RLTrainer(cfg, actor_cls=_Declaring)
+    trainer._configure_tokenizer = lambda tokenizer: None
+    trainer._rendezvous_ray_group = lambda group: None
+    trainer._set_actor_mesh = lambda role: None
+    trainer._try_resume_ray_checkpoint = lambda: None
+    trainer._weight_sync_launch_hook = lambda: None
+    trainer._setup_ray_controller()
+
+    placement = {
+        role: (group["gpus_per_worker"], group["resources"], group["runtime_env"])
+        for role, group in groups.items()
+    }
+    assert placement == {
+        "actor": (
+            4.0,
+            {"jax_trainer": 4},
+            {"env_vars": {"XLA_PYTHON_CLIENT_MEM_FRACTION": "0.9"}},
+        ),
+        "ref": (1.0, {"ref_node": 1}, {}),
+        "rollout": (1.0, {}, {"env_vars": {"ROLE": "rollout"}}),
+    }
 
 
 def test_the_ray_loop_sends_the_weights_before_its_first_rollout() -> None:
