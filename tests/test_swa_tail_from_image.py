@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from kv_store_test_support import FakeGPUConnector, engine_config
 from test_swa_window_checkpoint import (
     GEOS,
     Device,
@@ -36,16 +37,20 @@ from test_swa_window_checkpoint import (
     toks,
     turn,
 )
+from wait_helpers import wait_until
 
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
+    LoadOperationId,
     StateStoreOperationId,
 )
 from atom.kv_transfer.offload import muse_swa
-from atom.kv_transfer.offload._offload_common import ProducerFence
+from atom.kv_transfer.offload._offload_common import OffloadExecutor, ProducerFence
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
+from atom.kv_transfer.offload.kv_store.pool import TransferSlotPool
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.kv_transfer.offload.kv_store.worker import _LoadSlotReaper
 from atom.kv_transfer.offload.metadata import LMCacheReqMeta, SaveSpec
 from atom.model_engine.swa_window import HOLD_SLOTS, swa_pool_plan
 from atom.model_engine.swa_window_checkpoint import WindowStoreOp
@@ -999,6 +1004,7 @@ def test_a_tail_load_whose_submit_raised_writes_no_page(
 ):
     """The load was reported failed, so its pages are written by the prefill or belong to another request."""
     w = muse_swa.MuseSwaMooncakeConnector.__new__(muse_swa.MuseSwaMooncakeConnector)
+    w._swa_tail_ex = OffloadExecutor(max_workers=2)
     w._swa_stats, w._swa_log_stats = Counter(), lambda: None
     written, reports = [], []
     w._swa_load_tail = lambda req, sl: written.append(req.req_id) or True
@@ -1020,6 +1026,137 @@ def test_a_tail_load_whose_submit_raised_writes_no_page(
     w._swa_tail_ex.shutdown(wait=True)
     assert reports == [("refused", False), ("later", True)]
     assert written == ["later"]
+
+
+class HeldGets:
+    """A Store client whose gets stay inside until `go_on`, and which notes a close under one of them."""
+
+    master_server_addr = "10.0.0.1:26051"
+
+    def __init__(self):
+        self.go_on = threading.Event()
+        self.inside, self.gets, self.closes = [], [], []  # what each close met inside
+
+    def register(self, ptr, nbytes):
+        pass
+
+    def unregister(self, ptr):
+        pass
+
+    def exists(self, keys):
+        return [0] * len(keys)
+
+    def get(self, keys, ptrs, sizes):
+        self.gets.append(keys)
+        self.inside.append(keys)
+        assert self.go_on.wait(30)
+        self.inside.remove(keys)
+        return list(sizes)
+
+    def close(self):
+        self.closes.append(list(self.inside))
+
+
+@pytest.fixture(
+    params=[muse_swa.MuseSwaMooncakeConnector, muse_swa.MuseSwaStateConnector]
+)
+def tcp_worker(request, worker_env, monkeypatch):
+    """A real worker as registration leaves it over tcp: a slot pool, a slot reaper, and `HeldGets`. `hand_over` ends a load as the load thread does."""
+    extra = {
+        "mooncake_store.master": HeldGets.master_server_addr,
+        "mooncake_store.metadata": "http://10.0.0.1:26080/metadata",
+        "mooncake_store.local_hostname": "10.0.0.2",
+        "mooncake_store.protocol": "tcp",
+        "mooncake_store.chunk_tokens": 8,
+    }
+    w = request.param(engine_config("mooncake_store", extra))
+    w._client, w._gpu_connector = HeldGets(), FakeGPUConnector()
+    w._pool = TransferSlotPool(
+        device="cpu", chunk_bytes=64, save_bytes=8192, load_bytes=8192, client=w._client
+    )
+    w._namespace, w._rank, w._world = "ns-test", 0, 1
+    w._swa_pages_per_object, w._swa_object_bytes = 2, 64
+    w._codec = SimpleNamespace(device=torch.device("cpu"))
+    w._in_place_stream, w._swa_unpack = lambda: None, lambda stage, objects: None
+    reaper = w._load_reaper = _LoadSlotReaper("test", torch.device("cpu"))
+    w.terminals = []
+    monkeypatch.setattr(
+        muse_swa.MooncakeStoreOffloadConnector,
+        "_report_load_terminal",
+        lambda self, req, ok: self.terminals.append((req.req_id, ok)),
+    )
+
+    def hand_over(name, synchronize=lambda: None):
+        sl = muse_swa.SwaLoadSpec(b"\xd1" * DIGEST_BYTES, 4096, (3, 4))
+        req = SimpleNamespace(
+            req_id=name, swa_load=sl, load_operation=LoadOperationId(name, 0)
+        )
+        reaper.submit_after(
+            SimpleNamespace(synchronize=synchronize),
+            lambda ok: w._report_load_terminal(req, ok),
+        )
+
+    client, w.hand_over = w._client, hand_over
+    yield w
+    client.go_on.set()
+    w.close()
+
+
+def _tail_load_threads():
+    return [t for t in threading.enumerate() if t.name.startswith("swa-tail-load")]
+
+
+def test_close_waits_for_the_tail_loads_before_it_closes_the_client(tcp_worker):
+    """Three on a pool of two threads: the one still queued counts too."""
+    w, client = tcp_worker, tcp_worker._client
+    for name in ("a", "b", "c"):
+        w.hand_over(name)
+    wait_until(
+        lambda: len(client.inside) == len(_tail_load_threads()) == 2,
+        "two tail loads inside their gets",
+    )
+    closer = threading.Thread(target=w.close)
+    closer.start()
+    closer.join(timeout=0.3)  # time enough to close the client under the gets
+    assert client.closes == [] and closer.is_alive()
+    client.go_on.set()
+    closer.join(timeout=30)
+    assert client.closes == [[]] and not closer.is_alive()
+    assert len(client.gets) == 3
+    assert sorted(w.terminals) == [("a", True), ("b", True), ("c", True)]
+    assert _tail_load_threads() == []
+
+
+def test_a_load_that_ends_while_close_drains_the_reaper_still_gets_its_tail(tcp_worker):
+    w, client, unpacked = tcp_worker, tcp_worker._client, threading.Event()
+    client.go_on.set()
+    w.hand_over("a", unpacked.wait)
+    closer = threading.Thread(target=w.close)
+    closer.start()
+    closer.join(timeout=0.3)  # `close` is at the reaper by now
+    unpacked.set()
+    closer.join(timeout=30)
+    assert w.terminals == [("a", True)] and client.closes == [[]]
+
+
+def test_a_tail_handed_over_after_close_is_reported_failed_once(tcp_worker):
+    """By a reaper that outlived `close`'s wait for it."""
+    w, client = tcp_worker, tcp_worker._client
+    w._load_reaper, reaper = None, w._load_reaper
+    w.close()
+    w.close()
+    assert client.closes == [[]] and _tail_load_threads() == []
+    w.hand_over("late")
+    assert reaper.close()
+    assert w.terminals == [("late", False)] and client.gets == []
+    assert _tail_load_threads() == []
+
+
+def test_another_call_inside_the_client_still_keeps_it_open(tcp_worker):
+    w, client = tcp_worker, tcp_worker._client
+    w._taint_marker = SimpleNamespace(close=lambda: False)
+    w.close()
+    assert client.closes == []
 
 
 def test_a_steps_tails_and_saves_share_its_one_producer_fence(worker_env, monkeypatch):

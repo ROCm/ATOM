@@ -240,6 +240,10 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         self._swa_image = False
         self._swa_export = None
         self._swa_store_ex = None
+        # for the tail loads the slot reaper hands over (a Store over tcp); it starts no thread before the first one
+        self._swa_tail_ex = OffloadExecutor(
+            max_workers=2, thread_name_prefix="swa-tail-load"
+        )
         if self._swa_on:
             inner = (
                 self._do_save_req
@@ -509,6 +513,11 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             ex.shutdown(wait=True)
         super().close()
 
+    def _stop_client_users(self) -> bool:
+        # Closing the client under a tail load's get crashes the process. The pool refuses a tail handed over after this, and its load is reported failed.
+        self._swa_tail_ex.shutdown(wait=True)
+        return super()._stop_client_users()
+
     def _swa_store_executor(self):
         ex = self._swa_store_ex
         if ex is None:
@@ -704,7 +713,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             # The unpack-ahead path reports from the reaper thread, which is also the only thread that returns the slots of the windows queued behind this
             # call: a tail load blocking here on `pool.acquire` while the load threads hold the slots would never wake (nor would the reaper).
             try:
-                self._swa_tail_executor().submit(self._tail_then_report, req, ok, sl)
+                self._swa_tail_ex.submit(self._tail_then_report, req, ok, sl)
                 return
             except (
                 Exception
@@ -715,17 +724,6 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 ok = False
                 sl = None
         self._tail_then_report(req, ok, sl)
-
-    def _swa_tail_executor(self):
-        ex = getattr(self, "_swa_tail_ex", None)
-        if ex is None:
-            with _SWA_TAIL_LOCK:
-                ex = getattr(self, "_swa_tail_ex", None)
-                if ex is None:
-                    ex = self._swa_tail_ex = OffloadExecutor(
-                        max_workers=2, thread_name_prefix="swa-tail-load"
-                    )
-        return ex
 
     def _tail_then_report(self, req: LMCacheReqMeta, ok: bool, sl) -> None:
         if ok and sl is not None:
