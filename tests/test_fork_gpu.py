@@ -49,37 +49,59 @@ class Policy(unittest.TestCase):
             self.assertIsNone(self.decide())
 
     def test_recheck(self):
-        env = {
-            "RECHECK_PR": "12",
-            "HEAD_SHA": "head",
-            "GH_TOKEN": "test",
-            "GITHUB_REPOSITORY": "org/project",
-            "GITHUB_SERVER_URL": "https://github.com",
-            "GITHUB_RUN_ID": "1",
-            "RESULT": "success",
-            "MERGE_SHA": "merge",
-        }
-        with (
-            patch.dict(os.environ, env),
-            patch.object(gate, "eligible", return_value=self.pr),
-            patch.object(gate, "report") as report,
+        jobs = yaml.safe_load(gate.WORKFLOW.read_text())["jobs"]
+        values = {"github.token": "test"}
+        ctx = Mock()
+        ctx.lookup.side_effect = values.__getitem__
+        for key, value in (("number", "12"), ("head", "head"), ("merge", "merge")):
+            values[f"steps.check.outputs.{key}"] = value
+        for key, expr in jobs["fork-policy"]["outputs"].items():
+            values[f"needs.fork-policy.outputs.{key}"] = evaluate(expr, ctx)
+        url = "https://github.com/org/project/actions/runs/1"
+        self.statuses.append({"context": gate.CONTEXT, "target_url": url})
+        for job, result in (
+            ("gpu-unit-tests", None),
+            ("report", "success"),
+            ("report", "failure"),
         ):
-            for head, decision, draft in (
-                ("new", "APPROVED", False),
-                ("head", "REVIEW_REQUIRED", False),
-                ("head", "APPROVED", True),
+            steps = jobs[job]["steps"]
+            step = next(s for s in steps if "RECHECK_PR" in s.get("env", {}))
+            values["needs.gpu-unit-tests.result"] = result
+            env = {k: evaluate(v, ctx) for k, v in step["env"].items()}
+            env.update(
+                GITHUB_REPOSITORY=self.gh.repo,
+                GITHUB_SERVER_URL="https://github.com",
+                GITHUB_RUN_ID="1",
+            )
+            with (
+                patch.dict(os.environ, env),
+                patch.object(gate, "GitHub", return_value=self.gh),
+                patch.object(gate, "eligible", return_value=self.pr) as eligible,
             ):
-                self.pr.head_sha, self.pr.review_decision, self.pr.draft = (
-                    head,
-                    decision,
-                    draft,
-                )
-                with self.assertRaises(SystemExit):
-                    gate.main()
-            report.assert_not_called()
-            self.pr.draft = False
-            gate.main()
-            report.assert_called_once()
+                self.gh.rest.reset_mock()
+                for head, decision, draft in (
+                    ("new", "APPROVED", False),
+                    ("head", "REVIEW_REQUIRED", False),
+                    ("head", "APPROVED", True),
+                ):
+                    self.pr.head_sha, self.pr.review_decision, self.pr.draft = (
+                        head,
+                        decision,
+                        draft,
+                    )
+                    with self.assertRaises(SystemExit):
+                        gate.main()
+                self.gh.rest.assert_not_called()
+                self.pr.draft = False
+                gate.main()
+                eligible.assert_called_with(self.gh, 12)
+                if result is None:
+                    self.gh.rest.assert_not_called()
+                    continue
+                call = self.gh.rest.call_args
+                self.assertEqual(call.args, ("POST", "repos/org/project/statuses/head"))
+                self.assertEqual(call.kwargs["body"]["state"], result)
+                self.assertIn("on merge merge:", call.kwargs["body"]["description"])
 
     def test_paths_draft_and_stale_merge(self):
         self.pr.changed = ChangedPaths(("README.md",), True)
@@ -188,7 +210,18 @@ class Workflow(unittest.TestCase):
             verify,
             next(i for i, s in enumerate(steps) if "--no-index" in s.get("run", "")),
         )
-        self.assertIn("env.FORK_MERGE != ''", steps[verify]["if"])
+        disconnect = next(s for s in steps if "network disconnect" in s.get("run", ""))
+        checkout = next(
+            s
+            for s in steps
+            if s.get("with", {}).get("path", "").startswith("candidate-")
+        )
+        install = next(s for s in steps if "--no-index" in s.get("run", ""))
+        for merge in ("", "sha"):
+            ctx = Mock()
+            ctx.lookup.side_effect = {"env.FORK_MERGE": merge}.__getitem__
+            for step in (disconnect, checkout, steps[verify], install):
+                self.assertIs(evaluate(step["if"], ctx), bool(merge))
         self.assertRegex(
             self.job["if"],
             r"github.event_name == 'pull_request'\s*&&\s*github.event.pull_request.head.repo.id == github.event.repository.id",
