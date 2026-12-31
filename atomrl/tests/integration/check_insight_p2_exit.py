@@ -200,13 +200,18 @@ def trainer_wait_check(data, results, mode: str) -> dict:
     known = expected is not None and all(
         value is not None for value in (reported, *parts.values())
     )
-    # The pause is derived from the recorded wait, so the identity alone would
-    # hold with no wait span at all.
-    recorded = any(e.name == "rl.stage.wait_rollout" for e in data.selected("span"))
+    timing = results.get("stage_timing")
+    details = timing.values.get("details", {}) if timing else {}
+    incomplete = details.get("incomplete_wait_steps", {})
+    recorded = bool(steps) and all(
+        "wait_rollout" not in reasons for reasons in incomplete.values()
+    ) and details.get("step_count") == len(steps)
     return {
         "status": status_of(
             known
             and recorded
+            and not incomplete
+            and not details.get("wait_mismatch_steps")
             and len(waits) == len(steps)
             and close(reported, expected)
             and close(sum(parts.values()), expected)
@@ -216,6 +221,7 @@ def trainer_wait_check(data, results, mode: str) -> dict:
         "trainer_wait_s_mean": expected,
         "steps_with_wait": len(waits),
         "wait_rollout_recorded": recorded,
+        "incomplete_wait_steps": incomplete,
     }
 
 

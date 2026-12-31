@@ -50,14 +50,14 @@ def test_missing_observations_fail() -> None:
 
 
 def test_checks_follow_the_run_mode() -> None:
-    checks = statuses(async_step(5.5), fully_async(enabled=True))
+    checks = statuses(async_step(5), fully_async(enabled=True))
     assert checks["stage_total.gen"] == "NOT_APPLICABLE"
     assert checks["stage_total.update_actor"] == "PASS"
     assert checks["stage_total.ref"] == "NOT_APPLICABLE"
     assert checks["trainer_wait.identity"] == "PASS"
     assert checks["staleness.s_max_mean"] == "FAIL"
     # The recorded wait alone satisfies the identity; its spans must be there.
-    checks = statuses(async_step(5.5)[1:], fully_async(enabled=True))
+    checks = statuses(async_step(5)[1:], fully_async(enabled=True))
     assert checks["trainer_wait.identity"] == "FAIL"
 
 
@@ -84,3 +84,30 @@ def test_perfetto_imports_the_links_the_events_record() -> None:
     timeline = {k: v for k, v in checks.items() if k.startswith("timeline.")}
     assert set(timeline.values()) == {"PASS"}, json.dumps(timeline)
     assert len(timeline) == 5
+
+
+@pytest.mark.parametrize("omit", [None, "drain", "wait"])
+def test_one_step_wait_coverage(omit):
+    records = async_step(5)
+    if omit == "drain":
+        records.pop(1)
+    if omit != "wait":
+        records.append(span(10, "rl.stage.wait_rollout", 10, 12, step=1))
+    metrics = {"timing_s/step": 10, "async/trainer_wait_s": 2}
+    records.append(at(event(11, "step", step=1, metrics=metrics), 20))
+    data = dataset(records, window=(0, 21))
+    results = run_analysis(data, builtin_registry(), ["stage_timing"])
+    check = probe.trainer_wait_check(data, results, "one_step")
+    assert check["status"] == ("FAIL" if omit else "PASS")
+    assert check["parts_s"]["sync_pause"] == 0
+
+
+def test_pause_requires_partial_sync_evidence():
+    records = async_step(3.5)
+    records.pop(1)
+    cfg = fully_async(enabled=True, partial_rollout=True)
+    assert statuses(records, cfg)["trainer_wait.identity"] == "FAIL"
+    records.insert(2, span(5, "rl.sync.pause", 6, 6.5))
+    assert statuses(records, cfg)["trainer_wait.identity"] == "PASS"
+    cfg = fully_async(enabled=True, partial_rollout=False)
+    assert statuses(records, cfg)["trainer_wait.identity"] == "FAIL"

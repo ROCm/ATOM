@@ -60,23 +60,23 @@ def async_step(trainer_wait: float):
     ]
 
 
-def test_trainer_wait_splits_into_starvation_drain_and_pause():
+def test_trainer_wait_splits_into_starvation_and_drain():
     results = run_analysis(
-        dataset(async_step(5.5), window=(0, 11)), builtin_registry(), ["stage_timing"]
+        dataset(async_step(5), window=(0, 11)), builtin_registry(), ["stage_timing"]
     )
     timing = results["stage_timing"].values
-    assert value(results, "stage_timing", "rl.trainer.wait") == pytest.approx(5.5)
+    assert value(results, "stage_timing", "rl.trainer.wait") == pytest.approx(5)
     assert value(results, "stage_timing", "rl.trainer.starvation") == pytest.approx(3)
     assert value(results, "stage_timing", "rl.trainer.sync_drain") == pytest.approx(2)
-    assert value(results, "stage_timing", "rl.trainer.sync_pause") == pytest.approx(0.5)
+    assert value(results, "stage_timing", "rl.trainer.sync_pause") == 0
     assert value(results, "stage_timing", "rl.trainer.wait_share") == pytest.approx(
-        0.55
+        0.5
     )
     row = timing["tables"]["step_timing"][0]
     # The step is the sum of its stages plus what no stage covers.
     assert sum(row["stages_s"].values()) + row["untracked_s"] == pytest.approx(10)
     assert row["stages_s"]["sync_drain"] == pytest.approx(2)
-    assert timing["details"]["stage_totals_s"]["sync_pause"] == pytest.approx(0.5)
+    assert timing["details"]["trainer_wait_s"]["sync_pause"] == 0
 
 
 def test_trainer_wait_below_its_spans_is_flagged():
@@ -365,6 +365,7 @@ def test_stages_longer_than_the_step_are_a_data_quality_finding():
     records = [
         span(1, "rl.stage.wait_rollout", 2, 3, step=0),
         span(2, "rl.stage.update_actor", 3, 12, step=0),
+        span(3, "rl.sync.pause", 4, 5),
         at(
             event(
                 9,
@@ -376,7 +377,9 @@ def test_stages_longer_than_the_step_are_a_data_quality_finding():
         ),
     ]
     results = run_analysis(
-        dataset(records, window=(0, 15)), builtin_registry(), ["bottleneck"]
+        dataset(records, window=(0, 15), manifest=fully_async(enabled=True, partial_rollout=True)),
+        builtin_registry(),
+        ["bottleneck"],
     )
     details = results["bottleneck"].values["details"]
     assert details["primary"]["stage"] == "update_actor"
@@ -392,7 +395,9 @@ def test_staleness_budget_is_evidence_not_a_stage():
         at(event(2, "rollout_state", "budget_blocked"), 0),
     )
     results = run_analysis(
-        dataset(records, window=(0, 15)), builtin_registry(), ["bottleneck"]
+        dataset(records, window=(0, 15), manifest=fully_async(enabled=True, partial_rollout=True)),
+        builtin_registry(),
+        ["bottleneck"],
     )
     details = results["bottleneck"].values["details"]
     evidence = results["bottleneck"].values["tables"]["pipeline_evidence"]

@@ -31,7 +31,10 @@ from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.api.stages import TIMING_TO_STAGE
 from atomrl.insight.core.analysis_utils import (
+    MODE_FULLY_ASYNC,
+    MODE_ONE_STEP,
     MODE_SYNC,
+    config,
     gpu_count,
     indexed,
     metric,
@@ -172,6 +175,20 @@ class StageTiming:
         stage_seconds: dict[str, float] = defaultdict(float)
         ambiguous = 0
         pause_total = 0.0
+        mode = run_mode(data)
+        cfg = config(data, "controller.ray.fully_async", {}) or {}
+        pause_steps = {
+            owner(e)
+            for e in data.selected("span")
+            if e.name == "rl.sync.pause"
+            and e.source_id == "controller"
+            and e.clock == "wall"
+            and e.start_ns is not None
+            and e.end_ns is not None
+            and e.end_ns > e.start_ns
+        }
+        last_step = max(durations, default=None)
+        incomplete = {}
         wait_mismatch = []
         for event in steps:
             step = event.step
@@ -187,6 +204,25 @@ class StageTiming:
                 pause = trainer_wait[step] - starvation - drain
                 if pause < -_WAIT_TOLERANCE_S:
                     wait_mismatch.append(step)
+                missing = []
+                observed = step_spans.get(step, {})
+                if "wait_rollout" not in observed:
+                    missing.append("wait_rollout")
+                if mode == MODE_ONE_STEP and step != last_step and "sync_drain" not in observed:
+                    missing.append("sync_drain")
+                if not (
+                    mode == MODE_FULLY_ASYNC
+                    and isinstance(cfg, dict)
+                    and cfg.get("partial_rollout") is not False
+                    and step in pause_steps
+                    and not missing
+                    and "sync_drain" not in observed
+                ):
+                    if pause > _WAIT_TOLERANCE_S:
+                        missing.append("unexplained_wait")
+                    pause = 0.0
+                if missing:
+                    incomplete[step] = missing
                 pause = max(0.0, pause)
                 if pause:
                     stages["sync_pause"] = pause
@@ -246,10 +282,12 @@ class StageTiming:
         # The learner's wait: starvation + sync drain + sync pause.
         starvation = stage_seconds.get("wait_rollout", 0.0)
         drain = stage_seconds.get("sync_drain", 0.0)
-        async_mode = run_mode(data) != MODE_SYNC
+        async_mode = mode != MODE_SYNC
         wait_reason = issues
         if trainer_wait and len(trainer_wait) != n:
             wait_reason = "trainer_wait_not_recorded_every_step"
+        if incomplete:
+            wait_reason = "incomplete_trainer_wait_telemetry"
         if wait_mismatch:
             wait_reason = "trainer_wait_below_recorded_spans"
         wait = sum(trainer_wait.values()) if trainer_wait else starvation + drain
@@ -344,6 +382,8 @@ class StageTiming:
                     "sync_drain": drain,
                     "sync_pause": pause_total,
                 },
+                "incomplete_wait_steps": incomplete,
+                "wait_mismatch_steps": wait_mismatch,
                 "async": async_mode,
                 "spans_outside_steps": unowned_spans,
                 "unowned_s": unowned_s,
