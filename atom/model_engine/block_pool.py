@@ -562,10 +562,10 @@ class BlockPool(KVBlockPool):
             prev[after] = before
             prev[block_id] = -1
             cached.size -= 1
-        # Only `free` and `PinningBlockPool.unpin` put an id in `_protected`, and
-        # only one in `_reused`; every path that drops it from `_reused` drops it
-        # from there too. The set lookup skips a call on every hit and allocation,
-        # and under plain LRU `_reused` is always empty.
+        # Only `free` and `PinningBlockPool` put an id in `_protected`, and only
+        # one in `_reused`; every path that drops it from `_reused` drops it from
+        # there too. The set lookup skips a call on every hit and allocation, and
+        # under plain LRU `_reused` is always empty.
         if block_id in self._reused:
             self._protected.discard(block_id)
 
@@ -588,9 +588,13 @@ class BlockPool(KVBlockPool):
         it: `allocate`'s reset would drop the hash and destroy the entry for
         every other request that could still hit it.
         """
-        block = self.blocks[block_id]
-        if self.cache_policy == "slru" and block.hash != -1:
+        if self.cache_policy == "slru" and self.blocks[block_id].hash != -1:
             self._reused.add(block_id)
+        return self._take_share(block_id)
+
+    def _take_share(self, block_id: int) -> Block:
+        """`claim` without SLRU's mark of a cache hit."""
+        block = self.blocks[block_id]
         if block_id in self._used:
             block.ref_count += 1
         else:
@@ -883,13 +887,15 @@ class BlockPool(KVBlockPool):
 
 
 class PinningBlockPool(BlockPool):
-    """`BlockPool` whose blocks a reader can hold while it copies them out, and
-    give back to where their release times put them (`unpin`). Allocations take the
-    next blocks meanwhile. For `ATOM_STORE_LAZY_SAVE`."""
+    """`BlockPool` for saves of blocks no request holds (`ATOM_STORE_LAZY_SAVE`): the
+    share such a save takes is no cache hit (`pin`), and goes back to where the
+    block's release time puts it (`free_leased`). Allocations take the next blocks
+    meanwhile."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.stamp_release = True  # `unpin` goes by the release times
+        self.stamp_release = True  # `free_leased` goes by the release times
+        self._pinned_at = array.array("d", [0.0]) * self.max_blocks
         # Per half, `_cached` and `_protected`: where its last `_put_back` ended.
         self._resume = [self._cached.end, self._protected.end]
 
@@ -901,24 +907,21 @@ class PinningBlockPool(BlockPool):
     def free(self, block_id: int) -> None:
         super().free(block_id)
         if self.blocks[block_id].ref_count:
-            # Where `unpin` puts it, if a pin is what is left.
+            # Where `free_leased` puts it, if a save's share is what is left.
             order = self._protected if block_id in self._reused else self._cached
             order.times[block_id] = monotonic()
 
     def pin(self, block_ids: Iterable[int]) -> None:
-        """Hold blocks with content: no cache hit, so SLRU does not count it."""
+        """Take a share of blocks with content for a save to read them."""
+        now = monotonic()
         for block_id in block_ids:
-            block = self.blocks[block_id]
-            if not block.ref_count:
-                self._take_named(block_id)
-                self._used.add(block_id)
-            block.ref_count += 1
+            self._take_share(block_id)
+            self._pinned_at[block_id] = now
 
-    def unpin(self, block_ids: Iterable[int], pinned_at: float) -> None:
-        """Give back blocks `pin` took at `pinned_at`. One whose last share this
-        is goes where its release time belongs in its half (one SLRU demoted from
-        the protected half: ahead of the newer ones it waited behind). Not for a
-        pool with `dedupe`."""
+    def free_leased(self, block_ids: Iterable[int]) -> None:
+        """A block whose last share this is goes where its release time belongs in
+        its half (one SLRU demoted from the protected half: ahead of the newer ones
+        it waited behind). Not for a pool with `dedupe`."""
         back: tuple[list[int], list[int]] = ([], [])
         for block_id in block_ids:
             block = self.blocks[block_id]
@@ -929,20 +932,20 @@ class PinningBlockPool(BlockPool):
                 # The pool's own int; see `BlockPool.free`.
                 back[block_id in self._reused].append(block.block_id)
         for half in (0, 1):
-            self._put_back(half, back[half], pinned_at)
+            self._put_back(half, back[half])
         self._trim_protected()
 
-    def _put_back(self, half: int, block_ids: list[int], pinned_at: float) -> None:
-        """Link absent ids where their times belong. Those released before
-        `pinned_at` were near the front, the others are near the back; each part
-        costs one walk, the first from where the last one ended if it can. A block
-        of an older prompt that a newer one shares lies further back: a longer walk."""
+    def _put_back(self, half: int, block_ids: list[int]) -> None:
+        """Link absent ids where their times belong. Those released before they were
+        pinned were near the front, the others are near the back; each part costs
+        one walk, the first from where the last one ended if it can. A block of an
+        older prompt that a newer one shares lies further back: a longer walk."""
         order = (self._cached, self._protected)[half]
         prev, nxt, times, end = order.prev, order.next, order.times, order.end
         before, used = self._resume[half], False
         for block_id in sorted(block_ids, key=times.__getitem__):
             at = times[block_id]
-            if at >= pinned_at and not used:
+            if at >= self._pinned_at[block_id] and not used:
                 before, used = prev[end], True
                 while before != end and times[before] > at:
                     before = prev[before]

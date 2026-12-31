@@ -4545,7 +4545,7 @@ class BlockManager:
         one lease -- calling this twice for the same ID double-frees the block,
         same as calling `BlockPool.free` twice would.
         """
-        self.kv.free_many(block_ids)
+        self.kv.free_leased(block_ids)
 
     def _swa_gated_hit(
         self,

@@ -19,7 +19,6 @@ from typing import Any, NamedTuple
 
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
-from atom.kv_transfer.offload.mooncake_store.client import READ_LEASE_S
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
 from atom.utils import envs
@@ -62,8 +61,6 @@ class MooncakeStoreOffloadConfig:
     # rank is as far below it, and loads its history from the Store; None
     # keeps sessions pinned.
     session_migrate_margin: float | None = None
-    # The master's read lease (its --default_kv_lease_ttl): ATOM_STORE_LAZY_SAVE.
-    lease_ttl_s: float = READ_LEASE_S
     # First port of the workers' Mooncake HTTP metrics (`worker_metrics_port`);
     # None serves none.
     worker_metrics_port_base: int | None = None
@@ -198,9 +195,6 @@ def parse_mooncake_store_config(
         session_migrate_margin=_margin(
             "mooncake_store.session_migrate_margin",
             values.get("session_migrate_margin"),
-        ),
-        lease_ttl_s=offcfg._positive_seconds(
-            "mooncake_store.lease_ttl_s", values.get("lease_ttl_s", READ_LEASE_S)
         ),
         worker_metrics_port_base=(
             None

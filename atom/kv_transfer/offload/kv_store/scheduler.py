@@ -187,6 +187,12 @@ class StoreLookupBase(LookupClient):
             keys += [prefix + digest for digest in digests]
         return keys
 
+    def _rank_answers(self, answers: list[Any], chunks: int) -> list[list[Any]]:
+        """``answers``, per key of `_rank_keys` over ``chunks`` chunks, by rank."""
+        return [
+            answers[rank * chunks : (rank + 1) * chunks] for rank in range(self._world)
+        ]
+
     def _rank_prefixes(
         self, answers: list[Any], chunks: int
     ) -> tuple[list[int], list[int]]:
@@ -198,8 +204,7 @@ class StoreLookupBase(LookupClient):
         present (``bound``); they are equal when every key was answered.
         """
         held, bound = [], []
-        for rank in range(self._world):
-            shard = answers[rank * chunks : (rank + 1) * chunks]
+        for shard in self._rank_answers(answers, chunks):
             held.append(next((i for i, code in enumerate(shard) if code != 1), chunks))
             bound.append(next((i for i, code in enumerate(shard) if code == 0), chunks))
         return held, bound

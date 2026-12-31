@@ -582,13 +582,17 @@ class OrderedDictPool(BlockPool):
 class PinnedOrderedDictPool(OrderedDictPool):
     """The reference for `PinningBlockPool`: giving a block back sorts its half."""
 
-    pin, stamp_release = PinningBlockPool.pin, True
+    stamp_release = True
+
+    def pin(self, block_ids):
+        for block_id in block_ids:
+            self._take_share(block_id)
 
     def free(self, block_id):
         self.blocks[block_id].given_back = block_pool.monotonic()
         super().free(block_id)
 
-    def unpin(self, block_ids, pinned_at):
+    def free_leased(self, block_ids):
         for block_id in block_ids:
             block = self.blocks[block_id]
             block.ref_count -= 1
@@ -664,7 +668,7 @@ class TestPoolMatchesTheOrderedDictPool:
         ]
         rng = random.Random(seed)
         held: list[int] = []
-        pins: list[tuple[list[int], float]] = []
+        pins: list[list[int]] = []
         next_hash = 1
         for step in range(3000):
             clock[0] = float(step + 1)
@@ -726,25 +730,17 @@ class TestPoolMatchesTheOrderedDictPool:
             elif op < 0.97 and stamp_from == "pins" and len(pins) < 3:
                 full = [b.block_id for b in new.blocks if b.hash != -1]
                 ids = rng.sample(full, min(len(full), 4))
-                pins.append((ids, clock[0]))
+                pins.append(ids)
                 for p in pools:
                     p.pin(ids)
             elif pins:
-                ids, pinned_at = pins.pop(rng.randrange(len(pins)))
-                was = list(new._cached)
+                ids, was = pins.pop(rng.randrange(len(pins))), list(new._cached)
                 for p in pools:
-                    p.unpin(ids, pinned_at)
+                    p.free_leased(ids)
                 if policy == "slru":
                     order = list(new._cached.items())
                     assert_put_back_in_time(was, order, ref.demoted)
                     assert {b for b, _ in order} == set(ref._cached)
-                    # `clear_index` moves a pinned block to the cached half with the
-                    # time that half has of it: no hit can reach it any more.
-                    assert all(
-                        ref._cached[b] == released
-                        for b, released in order
-                        if new.lookup(new.blocks[b].hash) == b
-                    )
                     ref._cached = OrderedDict(order)
             assert snapshot(new) == snapshot(ref), f"step {step}"
             # `_take_named` and `_unindex` look in `_protected` only for these.

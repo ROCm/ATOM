@@ -1234,14 +1234,11 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 source_block_size = getattr(self, "virtual_block_size", self.block_size)
                 start_block = saved // source_block_size
                 end_block = -(-aligned // source_block_size)  # ceil div
-                self._save_operation_blocks[save_operation] = {
+                blocks = {
                     index: block_ids[index]
                     for index in range(start_block, min(end_block, len(block_ids)))
                 }
-                self._save_operation_safe[save_operation] = set()
-                self._save_operation_owner[save_operation] = seq
-                if late_acquired:
-                    self.activate_block_leases(seq, late_acquired)
+                self._record_save_source(save_operation, seq, blocks, late_acquired)
         dispatched = set(meta.lookup_requests_in_step)
         for sid in dispatched:
             self._lookup_results.pop(sid, None)
@@ -1253,6 +1250,21 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self._perf_bump("build_meta_n")
         self._perf_maybe_log()
         return meta
+
+    def _record_save_source(
+        self,
+        operation: SaveOperationId,
+        owner,
+        blocks: dict[int, int],
+        leased: frozenset[int],
+    ) -> None:
+        """Keep which ``blocks`` (index in the save -> block id) ``operation`` reads
+        for ``owner``, and the shares of them it took at dispatch (``leased``)."""
+        self._save_operation_blocks[operation] = blocks
+        self._save_operation_safe[operation] = set()
+        self._save_operation_owner[operation] = owner
+        if leased:
+            self.activate_block_leases(owner, leased)
 
     def build_load_meta(self) -> LMCacheOffloadMetadata:
         """`build_connector_meta` without the saves, for workers that are

@@ -200,7 +200,8 @@ class LMCacheReqMeta:
     native_state: NativeStateTransfer | None = None
     # 16-byte prefix-chained digests of chunks [0, n), concatenated, for
     # transports that key objects by hash; they ship these instead of
-    # `token_ids`. A lazy save's name the chunks of its `block_ids`, in order.
+    # `token_ids`. A lazy save's digests name the chunks its `block_ids` hold, in
+    # order.
     chunk_hashes: bytes | None = None
     # When the scheduler dispatched this save, on its CLOCK_MONOTONIC
     # (`time.monotonic()`), and which clock that is (its host's boot ID), for

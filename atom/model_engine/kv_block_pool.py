@@ -165,6 +165,10 @@ class KVBlockPool(ABC):
         for block_id in block_ids:
             self.free(block_id)
 
+    def free_leased(self, block_ids: Iterable[int]) -> None:
+        """Drop the share an offload save's lease held of each of `block_ids`."""
+        self.free_many(block_ids)
+
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None: ...

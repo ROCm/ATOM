@@ -176,8 +176,6 @@ class _StoreLookup(StoreLookupBase):
         self.window_probe = None
         self._found_windows: OrderedDict[str, list[bytes]] = OrderedDict()
         self._found_lock = threading.Lock()
-        # `lazy_save`: lookup id -> which chunks every rank has, a byte each.
-        self.presence: OrderedDict[str, bytes] | None = None
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
         self._coevict_lock = threading.Lock()
@@ -234,14 +232,6 @@ class _StoreLookup(StoreLookupBase):
             merged[len(keys) : image_end],
             merged[image_end:],
         )
-        if self.presence is not None and lookup_id is not None:
-            self.presence[lookup_id] = bytes(
-                all(merged[r * chunks + i] == 1 for r in range(self._world))
-                for i in range(chunks)
-            )
-            self.presence.move_to_end(lookup_id)
-            while len(self.presence) > _FOUND_IMAGES_CAP:
-                self.presence.popitem(last=False)
         decided = self._hit_chunks(merged, chunks, lookup_id)
         if decided is None:
             return None
@@ -773,6 +763,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     supports_early_load = True
     # Whether a load may park on its lease renewal (`ATOM_STORE_ASYNC_RENEW`).
     supports_async_renew = True
+    LOOKUP_CLASS = _StoreLookup
 
     def __init__(self, config: Any) -> None:
         kvc = getattr(config, "kv_transfer_config", {}) or {}
@@ -797,7 +788,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             namespace=namespace,
             world=world,
             lookup_client=AsyncStoreLookup(
-                _StoreLookup(
+                self.LOOKUP_CLASS(
                     cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
                 )
             ),

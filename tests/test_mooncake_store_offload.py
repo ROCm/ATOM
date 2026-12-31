@@ -870,7 +870,6 @@ def test_config_takes_the_launcher_worker_config(launcher_json):
         ({"save_abandon_timeout_s": 0}, "finite and > 0"),
         ({"save_abandon_timeout_s": float("inf")}, "finite and > 0"),
         ({"save_abandon_timeout_s": "300"}, "number of seconds"),
-        ({"lease_ttl_s": 0}, "lease_ttl_s must be finite and > 0"),
         ({"rdma_devices": ["rdma0"]}, "comma-separated string"),
         ({"session_migrate_margin": -0.1}, "finite and >= 0"),
         ({"session_migrate_margin": float("inf")}, "finite and >= 0"),
