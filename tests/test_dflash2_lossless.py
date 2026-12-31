@@ -28,6 +28,7 @@ def _state(*, max_num_seqs=3, top_k=16, metadata_buffers=None):
         lossless = load("atom.spec_decode.dflash2_lossless")
     proposer = SimpleNamespace(
         config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        is_block_drafter=True,
         draft_tokens_per_seq=7,
         mtp_k=7,
         model=selector_model(top_k),

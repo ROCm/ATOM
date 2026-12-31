@@ -520,6 +520,7 @@ def _arm_lossless(monkeypatch, model):
     monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: "gfx950")
     proposer = SimpleNamespace(
         model=model,
+        is_block_drafter=True,
         draft_tokens_per_seq=7,
         mtp_k=7,
         config=SimpleNamespace(
