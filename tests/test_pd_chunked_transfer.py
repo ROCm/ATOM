@@ -319,6 +319,24 @@ def test_replaced_blocks_must_cover_the_prompt():
         state.replace_blocks([4])
 
 
+def test_an_abort_with_no_block_table_cancels_the_source():
+    """A failed tier load can drop the whole table before the request is aborted."""
+    c, state, _, _, _ = producer()
+    meta = ConnectorMetadata()
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+        "prefill_aborted": True,
+    }
+    meta.add_new_req_to_save(7, [], params)
+    c.start_load_kv(meta)
+    assert state.cancelled
+    assert c.get_finished().connector_completions == {
+        ConnectorCompletion("pd_source_safe", 7, True)
+    }
+
+
 def test_fanout_and_duplicate_write_request_keep_independent_cursors():
     c, state, req, _, _ = producer()
     req["consumer_tp_size"] = 2
