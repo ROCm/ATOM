@@ -3705,8 +3705,9 @@ class Scheduler:
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
                 + min(admittable_waiting, free_slots),
-                # the partials in waiting_requests: the backlog flag counts
-                # only the fresh requests beyond them
+                # the partials in waiting_requests: the backlog flag and the
+                # when-queued decode interval count only the fresh requests
+                # beyond them (requests a drain holds back are not counted)
                 partial_requests=self._partial_prefill_count,
                 # read by the delayer's initial ramp only
                 free_slots=free_slots,
@@ -7829,7 +7830,7 @@ class PrefillScheduler:
     _METRICS_ROLE = "prefill"
     # Its KV blocks are the decode engine's, assigned per request.
     can_recompute_prompts = False
-    # P/D admission is decode-side Mooncake policy; this prefill side has none.
+    # P/D admission is decode-side policy; this prefill side has none.
     pd_admission: PdAdmissionController | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):

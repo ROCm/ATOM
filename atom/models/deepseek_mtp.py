@@ -18,6 +18,7 @@ from atom.model_ops.fused_mtp_prologue import (
 from atom.model_ops.layernorm import RMSNorm, fused_dual_rmsnorm_cat
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.moe import FusedMoE
+from atom.models.sampled_mtp import SampledMTPDraft
 from atom.models.utils import IntermediateTensors
 from atom.utils.decorators import support_torch_compile
 
@@ -336,7 +337,7 @@ class DeepSeekMultiTokenPredictor(nn.Module):
 
 
 @support_torch_compile
-class DeepSeekMTP(nn.Module):
+class DeepSeekMTP(SampledMTPDraft, nn.Module):
     predictor_layer_cls = DeepSeekMultiTokenPredictorLayer
     packed_modules_mapping_override: dict[str, tuple[str, int]] | None = None
     supports_indexer_projection_fusion = True
