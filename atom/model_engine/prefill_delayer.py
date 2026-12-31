@@ -14,7 +14,7 @@ forward carrying 500 of a 16384-token budget wastes ~97% of that forward.
 
 The delayer has two related jobs: **hold back prefill admission until the
 accumulated prefill is worth a forward, then release** — Nagle's algorithm for
-prefill — and optionally protect a fixed number of decode passes after every
+prefill — and optionally protect up to a set number of decode passes after every
 prefill-only forward. While it holds, decode keeps running. Coalescing hold episodes are
 bounded; the decode interval, backlog, and execution add to observed TTFT.
 
