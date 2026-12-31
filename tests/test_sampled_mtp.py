@@ -143,7 +143,10 @@ def make_proposer(m, monkeypatch, draft, max_bs, *, flag=True, dp=1, k=2, pcp=1)
     )
     p.aux_for = lambda hidden: None
     p._publish_draft_shape = lambda *args, **kwargs: None
-    p._enter_decode_metadata = lambda bs, running_bs, pos, *_: (1, pos[:running_bs])
+    p._enter_decode_metadata = lambda bs, running_bs, pos, *_, **__: (
+        1,
+        pos[:running_bs],
+    )
     p._advance_decode_metadata = lambda *args, **kwargs: {}
     p.lossless = p._arm_lossless_draft()
     p.dtype = torch.float32  # the stand-in's hidden states

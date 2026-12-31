@@ -2017,8 +2017,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENGRAM_CACHE_DIR": lambda: _path_env(
         "ATOM_ENGRAM_CACHE_DIR", str(Path.home() / ".cache" / "atom" / "engram")
     ),
-    # Overlap hash/UVA lookup and TP reassembly with early layers, using private
-    # IPC state where supported. Requires UVA; set 0 to disable.
+    # Overlap the hash/UVA lookup with early layers; under TP reassemble on a
+    # private IPC collective where supported, its all-gather on the compute
+    # stream at the first Engram layer (the same place on every rank).
+    # Requires UVA; set 0 to disable.
     "ATOM_ENGRAM_OVERLAP": lambda: os.getenv("ATOM_ENGRAM_OVERLAP", "1") == "1",
     # Fuse FP32 post-wkv gating and residual addition; 0 selects the torch reference.
     "ATOM_ENGRAM_FUSED_GATE": lambda: os.getenv("ATOM_ENGRAM_FUSED_GATE", "1") == "1",
