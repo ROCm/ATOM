@@ -709,6 +709,7 @@ def _v41_atom_config(**overrides):
         ),
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
         "hf_config": SimpleNamespace(
+            architectures=["DeepseekV41ForCausalLM"],
             sliding_window=128,
             index_topk=512,
             candidate_topk_blocks=2048,
@@ -721,6 +722,7 @@ def _v41_atom_config(**overrides):
             engram_layer_ids=[1, 14],
         ),
         "max_model_len": 1 << 20,
+        "load_dummy": None,
         "runner_qualname": "atom.rollout.model_runner_ext.RLHFModelRunner",
     }
     fields.update(overrides)
@@ -760,6 +762,77 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
         )
         assert shared.startswith("rollout weight updates")
         assert gfx1250.config_refusal(config, dims).startswith("rollout weight updates")
+
+
+@pytest.mark.parametrize(
+    "changed, keeps",
+    [
+        ({}, True),
+        ({"gfx": "gfx950"}, False),
+        ({"mono": "0"}, False),
+        ({"tensor_parallel_size": 4}, False),
+        ({"tensor_parallel_size": 2}, False),  # a TP the manifest does not hold
+        ({"kv_cache_dtype": "fp4"}, False),  # no TP8 objects in this KV format
+        ({"index_cache_dtype": "fp8"}, False),  # V4.1's default
+        ({"speculative_config": None}, False),
+        ({"block": 3}, False),
+        ({"dspark": SimpleNamespace(confidence_schedule=True, ragged=False)}, False),
+        ({"dspark": SimpleNamespace(confidence_schedule=False, ragged=True)}, False),
+        ({"load_dummy": "zero"}, False),
+        ({"ATOM_ENGRAM_UVA": "0"}, False),
+        ({"ATOM_ENGRAM_OVERLAP": "0"}, False),
+        ({"ATOM_SPEC_LOSSLESS_SAMPLING": "1"}, False),
+        ({"HSA_CU_MASK": "0:0-191"}, False),
+        ({"ROC_GLOBAL_CU_MASK": "0xffff"}, False),
+        ({"HIP_CU_MASK": "0:0-191"}, False),
+        ({"noretry": "-1"}, True),  # the driver's own default
+        ({"noretry": "0"}, False),
+        ({"noretry": None}, False),  # no such parameter on this host
+    ],
+)
+def test_only_a_group_the_gfx1250_step_serves_keeps_gtt_over_nodes(
+    monkeypatch, tmp_path, changed, keeps
+):
+    """The engine asks through the registry, no deployment set in its process, against the shipped manifest."""
+    changed = dict(changed)
+    gfx = changed.pop("gfx", "gfx1250")
+    monkeypatch.setenv("ATOM_MONO_ENABLE", changed.pop("mono", "1"))
+    for name, default in (
+        ("ATOM_ENGRAM_UVA", "1"),
+        ("ATOM_ENGRAM_OVERLAP", "1"),
+        ("ATOM_SPEC_LOSSLESS_SAMPLING", "0"),
+    ):
+        monkeypatch.setenv(name, changed.pop(name, default))
+    for name in ("HSA_CU_MASK", "ROC_GLOBAL_CU_MASK", "HIP_CU_MASK"):
+        monkeypatch.setenv(name, changed.pop(name, ""))
+    noretry = changed.pop("noretry", "1")
+    if noretry is not None:
+        (tmp_path / "noretry").write_text(noretry)
+    fields = {
+        "tensor_parallel_size": 8,
+        "is_multinode_tp": True,
+        "index_cache_dtype": "fp4",
+        "index_cache_layout": "natural",
+        "speculative_config": SimpleNamespace(
+            method="dspark", num_speculative_tokens=changed.pop("block", 5)
+        ),
+    } | changed
+    with atom_without_aiter() as load:
+        registry = load("atom.models.registry")
+        deployment = load("atom.mono.runtime.deployment")
+        for name, value in (
+            ("is_vllm", False),
+            ("is_sglang", False),
+            ("_fabric_supported", True),
+            ("_gfx", gfx),
+        ):
+            monkeypatch.setattr(deployment, name, lambda value=value: value)
+        monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: False)
+        chip_info = load("aiter.jit.utils.chip_info")
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: gfx)
+        xnack = load("atom.models.deepseek_v41.mono.gfx1250.xnack")
+        monkeypatch.setattr(xnack, "NORETRY_PARAM", str(tmp_path / "noretry"))
+        assert registry.keeps_gtt_over_nodes(_v41_atom_config(**fields)) is keeps
 
 
 # ---- the rollout sync through V4.1's routing wrapper

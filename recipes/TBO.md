@@ -19,7 +19,7 @@ The two ubatches' compute and communication are fully interleaved: while ubatch 
 
 ## When to use TBO
 
-- **Best fit**: DP attention + Expert Parallel ([MORI](https://github.com/ROCm/mori) all-to-all) on large MoE models, especially multi-node where communication cost is high
+- **Best fit**: DP attention + Expert Parallel ([MORI](https://github.com/ROCm/mori) all-to-all) on large MoE models, on one node. Over nodes TBO is untested: the two-node MORI workers of the ATOMesh cells run without it, and the RCCL all-to-all turns it off ([distributed guide](../docs/distributed_guide.md#9-wide-expert-parallelism-multi-node-ep))
 - **Also works**: DP attention + all_gather/reduce_scatter (without EP)
 - **Also works**: pure TP, prefill (see below)
 - **Requires** at least 2 GPUs.

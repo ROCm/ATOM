@@ -1441,6 +1441,57 @@ def test_a_repeated_init_reuses_its_group_only_for_the_same_join(monkeypatch):
     assert [j["master"] for j in joined] == ["10.0.0.1:29500", "10.0.0.2:29500"]
 
 
+@pytest.mark.parametrize(
+    "userptr, nic, master, workers, world_size, warned",
+    [
+        ("0", True, "192.0.2.1", 1, 2, "trainer on another node"),
+        ("0", True, "127.0.0.1", 1, 2, None),  # trainer and engine on this node
+        ("0", True, "127.0.0.1", 2, 3, None),
+        # another replica's ranks, which may be on another node
+        ("0", True, "127.0.0.1", 1, 3, "has 1 rank(s) of other engines"),
+        ("0", True, "127.0.0.1", 2, 5, "has 2 rank(s) of other engines"),
+        ("0", False, "192.0.2.1", 1, 2, None),  # RCCL has no NIC to use
+        ("0", False, "127.0.0.1", 1, 3, None),
+        ("1", True, "192.0.2.1", 1, 2, None),
+        ("1", True, "127.0.0.1", 1, 3, None),
+        (None, True, "192.0.2.1", 1, 2, None),
+    ],
+)
+def test_joining_a_group_over_nodes_warns_where_no_nic_takes_the_buffers(
+    monkeypatch, caplog, userptr, nic, master, workers, world_size, warned
+):
+    """The join succeeds and the first stream fails, on every rejoin too: only
+    a relaunch changes the switch. 192.0.2.1 is no node's (RFC 5737)."""
+    joined = _joins(monkeypatch)
+    monkeypatch.setattr(receiver.logger, "propagate", True)
+    monkeypatch.setattr(receiver, "rccl_may_use_rdma", lambda: nic)
+    if userptr is None:
+        monkeypatch.delenv("HSA_USERPTR_FOR_PAGED_MEM", raising=False)
+    else:
+        monkeypatch.setenv("HSA_USERPTR_FOR_PAGED_MEM", userptr)
+
+    worker = _Worker(tp_world=workers)
+    worker._vote_with_engine_peers = lambda *ballots: ballots
+    join = {"base_rank": 1, "world_size": world_size, "group_name": "g"}
+    assert worker.init_rdma_weight_group(master, 29500, **join) is True
+    assert len(joined) == 1
+    assert ("HSA_USERPTR_FOR_PAGED_MEM=1" in caplog.text) is (warned is not None)
+    assert warned is None or warned in caplog.text
+
+
+def test_an_address_is_local_only_if_this_node_holds_it(monkeypatch):
+    from atom.utils import network
+
+    assert network.is_local_address("127.0.0.1")
+    assert not network.is_local_address("192.0.2.1")
+
+    def unresolved(*args, **kwargs):
+        raise network.socket.gaierror
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", unresolved)
+    assert not network.is_local_address("trainer")
+
+
 def _voting_worker(outcome):
     """A worker whose engine's vote on joining comes out as *outcome* gives it;
     records the ballots it cast."""

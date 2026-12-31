@@ -20,6 +20,7 @@ from atom.mono.runtime.deployment import (
     cu_mask_variables,
     first_refusal,
 )
+from atom.utils import envs
 
 # the TPs the step is written for; a deployment is served only if the manifest has objects and constants for its TP
 # (``abi.tp_refusal``: "no prebuilt objects for TP 8" when it has none)
@@ -38,6 +39,16 @@ MAX_ROWS = MAX_REQUESTS * ROWS_PER_REQ
 NL, NDR = 40, 3  # target layers, draft stages
 
 
+def cu_mask_refusal() -> str | None:
+    """Why this process's environment masks CUs the step needs, or None. The launch's 16-CTA clusters do not dispatch on a
+    masked device (HSA_CU_MASK = 192 CUs hangs even a kernel with no handoff), and HSA / torch / the occupancy query all
+    still report the unmasked device: a refusal of the environment, not a switch."""
+    for name, value in cu_mask_variables():
+        if value.strip():
+            return f"{name}={value.strip()} (a masked device does not dispatch the step's clusters of {_abi.dims.CL})"
+    return None
+
+
 def device_refusal() -> str | None:
     """Why the process's environment cannot run the single-launch step, from what is known before any object is loaded, or
     None (no GPU: nothing to refuse here). What the prebuilt code objects ask of the device -- their ISA and wave width, and
@@ -47,13 +58,7 @@ def device_refusal() -> str | None:
 
     if not torch.cuda.is_available():
         return None
-    # a CU mask in this process's environment: the launch's 16-CTA clusters do not dispatch on a masked device (HSA_CU_MASK = 192 CUs hangs
-    # even a kernel with no handoff), and HSA / torch / the occupancy query all still
-    # report the unmasked device -- a refusal of the environment, not a switch
-    for name, value in cu_mask_variables():
-        if value.strip():
-            return f"{name}={value.strip()} (a masked device does not dispatch the step's clusters of {_abi.dims.CL})"
-    return None
+    return cu_mask_refusal()
 
 
 def admission_refusal(
@@ -125,44 +130,60 @@ def format_pair_refusal(kv_dtype, index_dtype, index_layout="natural") -> str | 
     return None
 
 
-def config_refusal(atom_config, dims) -> str | None:
-    """Why this deployment cannot run the single-launch step, or None."""
+def _shared_checks(atom_config, dims) -> list[tuple[bool, str]]:
+    """The conditions every mono model needs, but their arch check (gfx950 only: the per-layer kernels' wave64 code)."""
+    checks = common_refusals(
+        atom_config,
+        dims,
+        SUPPORTED_TP,
+        # TP8 runs over two 4-GPU hosts; TP4 is one host's, and is not run over more
+        fabric_peer_buffers=int(atom_config.tensor_parallel_size) == 8,
+    )
+    return [
+        c for c in checks if not (isinstance(c[1], str) and c[1].startswith("arch "))
+    ]
+
+
+def _step_checks(atom_config) -> list[tuple[bool, str]]:
+    """What the step itself asks of the cache formats and the draft."""
     spec = atom_config.speculative_config
     method = None if spec is None else spec.method
-    # the shared refusals but their arch check (gfx950 only: the per-layer kernels' wave64 code)
-    drop = ("arch ",)
-    shared = [
-        c
-        for c in common_refusals(
-            atom_config,
-            dims,
-            SUPPORTED_TP,
-            # TP8 runs over two 4-GPU hosts; TP4 is one host's, and is not run over more
-            fabric_peer_buffers=int(atom_config.tensor_parallel_size) == 8,
-        )
-        if not (isinstance(c[1], str) and c[1].startswith(drop))
-    ]
     pair_why = format_pair_refusal(
         atom_config.kv_cache_dtype,
         atom_config.index_cache_dtype,
         atom_config.index_cache_layout,
     )
+    return [
+        (pair_why is None, pair_why),
+        (method == "dspark", f"speculative method {method}"),
+        (
+            spec is None or spec.num_speculative_tokens == SPEC_TOKENS,
+            "DSpark block size",
+        ),
+        # a request's verify is all 6 rows: the confidence schedule and ragged verify give it fewer
+        (not atom_config.dspark.confidence_schedule, "DSpark confidence schedule"),
+        (not atom_config.dspark.ragged, "DSpark ragged verify"),
+    ]
+
+
+def engram_refusal(atom_config) -> str | None:
+    """Why the step's own Engram lookup would have nothing to read, or None."""
+    if atom_config.load_dummy:
+        return "dummy weights (no Engram tables to look up)"
+    if not (envs.ATOM_ENGRAM_UVA and envs.ATOM_ENGRAM_OVERLAP):
+        # the lookup reads the history snapshot of the device staging
+        return "ATOM_ENGRAM_UVA=0 or ATOM_ENGRAM_OVERLAP=0 (no Engram staging on the device)"
+    return None
+
+
+def config_refusal(atom_config, dims) -> str | None:
+    """Why this deployment cannot run the single-launch step, or None."""
     tp_why = _abi.tp_refusal(int(atom_config.tensor_parallel_size))
     checks = (
         [(tp_why is None, tp_why)]
-        + shared
-        + [
-            (_abi.available(), f"prebuilt step objects: {_abi.unavailable_reason()}"),
-            (pair_why is None, pair_why),
-            (method == "dspark", f"speculative method {method}"),
-            (
-                spec is None or spec.num_speculative_tokens == SPEC_TOKENS,
-                "DSpark block size",
-            ),
-            # a request's verify is all 6 rows: the confidence schedule and ragged verify give it fewer
-            (not atom_config.dspark.confidence_schedule, "DSpark confidence schedule"),
-            (not atom_config.dspark.ragged, "DSpark ragged verify"),
-        ]
+        + _shared_checks(atom_config, dims)
+        + [(_abi.available(), f"prebuilt step objects: {_abi.unavailable_reason()}")]
+        + _step_checks(atom_config)
     )
     why = first_refusal(checks)
     if why is None:
@@ -172,3 +193,29 @@ def config_refusal(atom_config, dims) -> str | None:
             return str(no_widths)
     # the device last: the deployment's own refusals name the configuration, this one the hardware it is asked to run on
     return why if why is not None else device_refusal()
+
+
+def keeps_gtt_over_nodes(atom_config) -> bool:
+    """Whether a TP group over nodes may run the single-launch step, which a queue eviction can hang: its workers then keep
+    host memory no eviction follows from (``registry.gtt_over_nodes``). Asked on each host before its workers start, so
+    without the device: a group refused at load for what only the device or another host tells keeps GTT too.
+    """
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from atom.models.deepseek_v41.mono.gfx1250 import xnack
+    from atom.models.deepseek_v41.mono.kernels.dims import Dims
+
+    return (
+        envs.ATOM_MONO_ENABLE
+        and get_gfx_runtime() == "gfx1250"
+        and _abi.has_format(
+            int(atom_config.tensor_parallel_size), atom_config.kv_cache_dtype == "fp4"
+        )
+        # no drafter exists yet to say whether it arms: over nodes the step refuses by the switch (``gfx1250.refusal``)
+        and not envs.ATOM_SPEC_LOSSLESS_SAMPLING
+        and engram_refusal(atom_config) is None
+        and cu_mask_refusal() is None
+        and not xnack.driver_retries_faults()
+        and first_refusal(_shared_checks(atom_config, Dims) + _step_checks(atom_config))
+        is None
+    )

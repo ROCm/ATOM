@@ -3,6 +3,23 @@ import socket
 import warnings
 
 
+def is_local_address(host: str) -> bool:
+    """Whether *host*, a name or an address, is one of this node's own: only
+    those can be bound. False if the name does not resolve."""
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
+    except OSError:
+        return False
+    for family, kind, proto, _, address in infos:
+        try:
+            with socket.socket(family, kind, proto) as s:
+                s.bind(address)
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def get_ip() -> str:
     # Check environment variable first
     host_ip = os.environ.get("ATOM_HOST_IP")

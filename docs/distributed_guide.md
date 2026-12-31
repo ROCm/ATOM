@@ -720,6 +720,16 @@ the whole group. Conflating the two is the classic multi-node bug — global ran
 drive process groups and expert sharding, local ranks drive GPU index, NUMA
 binding, and MoRI's `gpu_per_node`.
 
+Collectives between nodes go through RCCL, with MoRI too. Where a node has an
+active RDMA NIC its workers therefore keep userptr-backed pinned memory: the NIC
+cannot register ATOM's single-node default, which avoids GPU queue evictions
+([`HSA_USERPTR_FOR_PAGED_MEM`](environment_variables.md#worker-placement-numa)).
+The exception is DeepSeek-V4.1 at TP8 on gfx1250 where its [single-launch
+step](../recipes/DeepSeek-V4.1-Flash.md) serves the deployment (DSpark, BF16 KV and FP4
+index cache), because an eviction can hang that kernel: ATOM warns, and the
+launcher has to set `HSA_USERPTR_FOR_PAGED_MEM=1` and accept that, or keep RCCL
+off the NIC (`NCCL_IB_DISABLE=1` or `NCCL_NET=Socket`).
+
 ### DP state sync interval
 
 `ATOM_DP_SYNC_INTERVAL=N` reduces CPU Gloo state synchronization to once per
@@ -780,7 +790,13 @@ multi-node EP group automatically. Requirements:
 - **Set `--data-parallel-size-local` correctly.** It reaches MoRI as
   `gpu_per_node` via `FusedMoEParallelConfig.local_ep_size`. A wrong value
   describes the wrong node topology to the all-to-all kernels.
-- **Use the mori all2all backend.** The FlyDSL backend raises on internode.
+- **Choose the all-to-all backend.** MoRI, the default, runs over nodes in the
+  ATOMesh DPA16 + EP16 cells, whose launcher sets `MORI_ENABLE_HOST_PROXY=1` on
+  every node of such a worker; without that setting it did not get through
+  warm-up on two MI355X hosts (see the status below). `--all2all-backend rccl`
+  ran on those two hosts. It is experimental, runs without TBO (`--enable-tbo` is
+  turned off with a warning) and is refused with `--moe-backend mega`. The FlyDSL
+  backend raises on internode.
 - Kernel selection follows aiter's shared-memory topology probe
   (`all2all_manager.internode`): `IntraNode` within a node, `InterNodeV1` with
   RDMA across nodes. Both the synchronous prefill handle and the TBO decode path
@@ -790,9 +806,13 @@ multi-node EP group automatically. Requirements:
 
 ### Status and validation
 
-> **Multi-node DP and wide EP are implemented but have NOT been validated on
-> real multi-node hardware.** The `InterNodeV1` MoRI path and RDMA behavior are
-> unverified. Validate in your cluster before production use.
+> **Multi-node DP has run over two hosts with RCCL over RDMA: a dense model
+> (Qwen3-8B, DP4), and wide EP with `--all2all-backend rccl` (Qwen3-30B-A3B, DP4).
+> The default MoRI path (`InterNodeV1`) did NOT get through warm-up on the same two
+> MI355X hosts, where `MORI_ENABLE_HOST_PROXY` was not set. With it set to 1, MoRI
+> serves the two-node DPA16 + EP16 workers of the ATOMesh accuracy cells
+> (`.github/benchmark/models_atomesh.yaml`).** Validate in your cluster before
+> production use.
 
 What *is* verified: single-node behavior is unchanged (global == local, IPC
 sockets, coordinator path), and the rank arithmetic, port planning, routing, and
@@ -861,6 +881,10 @@ the whole group.
 - Rejected with a `ValueError`: DP, `--enable-dp-attention`, PP, prefill
   context parallelism, `--fake-eplb`, RapidServe.
 - Mono decode is refused (its peer memory is HIP IPC, which cannot reach another
-  node), and so are barrier RPCs (the TP barrier is a local multiprocessing one).
+  node), except DeepSeek-V4.1's single-launch step at TP8 on gfx1250, whose peer
+  memory is fabric handles.
+- Barrier RPCs are refused (the TP barrier is a local multiprocessing one).
 - The custom all-reduce is node-local, so collectives between nodes go through
-  RCCL. On gfx950 also set `ATOM_USE_CUSTOM_ALL_GATHER=0`.
+  RCCL. On gfx950 also set `ATOM_USE_CUSTOM_ALL_GATHER=0`. With an active RDMA
+  NIC the workers keep userptr-backed pinned memory; where that single-launch
+  step serves the group the launcher has to choose, as in section 8.
