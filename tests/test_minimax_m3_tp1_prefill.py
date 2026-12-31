@@ -210,17 +210,17 @@ def test_fake_impls_give_the_real_shapes(tp1_prefill):
 
 
 @pytest.fixture
-def padded_m(monkeypatch):
-    """aiter.fused_moe.get_padded_M (the next power of two below 32768)."""
-    import sys
-    from types import ModuleType
+def padded_m(tp1_prefill, monkeypatch):
+    """aiter.fused_moe.get_padded_M (the next power of two below 32768), as
+    tp1_prefill binds it; ``padded_m.calls`` counts its lookups."""
+    calls = []
 
-    aiter = sys.modules.get("aiter") or ModuleType("aiter")
-    fused_moe = ModuleType("aiter.fused_moe")
-    fused_moe.get_padded_M = lambda m: min(1 << (m - 1).bit_length(), 32768)
-    monkeypatch.setitem(sys.modules, "aiter", aiter)
-    monkeypatch.setitem(sys.modules, "aiter.fused_moe", fused_moe)
-    monkeypatch.setattr(aiter, "fused_moe", fused_moe, raising=False)
+    def get_padded_M(m):
+        calls.append(m)
+        return min(1 << (m - 1).bit_length(), 32768)
+
+    monkeypatch.setattr(tp1_prefill, "get_padded_M", get_padded_M)
+    return SimpleNamespace(calls=calls)
 
 
 @pytest.mark.parametrize("m,routes", [(1, False), (2048, False), (2049, True)])
@@ -275,7 +275,9 @@ def test_the_moe_route_mode_reaches_the_next_norm(
     x = torch.zeros(m, h, dtype=torch.bfloat16)
     q4 = torch.zeros(m, h // 2, dtype=torch.uint8)
     s4 = torch.zeros(m, h // 32, dtype=torch.uint8)
+    padded_m.calls.clear()
     routed, shared = tp1_prefill._moe_ffn(x, None, None, q4, s4, None, "moe")
+    assert padded_m.calls == [m]  # one bucket lookup per MoE call
     tp1_prefill._norm_mxfp8(routed, shared, x, x[0], 1e-6)
     tp1_prefill._materialize(routed, shared)
     if ran_routes and tp1_prefill.route_bucket(m):

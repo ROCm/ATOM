@@ -33,6 +33,7 @@ build (``tp1_triton``).
 import logging
 
 import torch
+from aiter.fused_moe import get_padded_M
 from torch import nn
 from torch.library import Library
 
@@ -183,8 +184,6 @@ linear_q = direct_register_custom_op(
 def route_bucket(m: int) -> bool:
     """Whether a MoE call of m rows may hand on per-route rows; the MoE op
     records whether it did (`_ROUTE_MODE`)."""
-    from aiter.fused_moe import get_padded_M
-
     return get_padded_M(m) >= _ROUTE_MIN_PADDED_M
 
 
@@ -196,8 +195,6 @@ _ROUTE_MODE: dict[int, bool] = {}
 def _routed_input(routed: torch.Tensor, m: int, h: int):
     """``routed`` [m, 4, h] as norm_mx reads it: (whether the route rows are
     summed first, the rows or their sum in the first m * h elements)."""
-    from aiter.fused_moe import get_padded_M
-
     if _ROUTE_MODE.get(get_padded_M(m), False):
         return True, routed
     return False, routed.view(-1)[: m * h].view(m, h)
@@ -392,14 +389,13 @@ def _moe_ffn(
     the four per-route rows where the MoE records route mode for the bucket,
     else their top-k sum in the first M * H elements. The routed scale (2) and
     the sum are the consumer's."""
-    from aiter.fused_moe import get_padded_M
-
     moe = _module(layer_name)
     m, h = x.shape
     routes = torch.empty((m, _TOPK, h), dtype=_BF16, device=x.device)
     shared = mlp_forward(moe.shared_experts, q8, s8)
-    fp4 = route_bucket(m)
-    _ROUTE_MODE[get_padded_M(m)] = moe.experts.forward_route_rows(
+    bucket = get_padded_M(m)
+    fp4 = bucket >= _ROUTE_MIN_PADDED_M  # route_bucket(m), one lookup
+    _ROUTE_MODE[bucket] = moe.experts.forward_route_rows(
         x,
         router_logits,
         q4.view(torch.float4_e2m1fn_x2) if fp4 else None,
