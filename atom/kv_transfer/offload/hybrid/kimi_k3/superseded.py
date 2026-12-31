@@ -103,10 +103,10 @@ class DemoteSuperseded(StateRetention):
         self._undemote(h)
 
     def touched(self, index, h: int) -> None:
-        # Undone at the send (`touch_sent`), and none decided while the touch
-        # is out (`_demote_around`; a re-store does not end it), so `h` is
-        # demoted here only if an earlier touch's verdict cleared
-        # `is_touch_out` while this one was out. Then the rewarm moves it on
+        # Undone at the send (`touch_sent`), and none decided while any touch
+        # of `h` is out (`_demote_around`; a re-store does not end one), so
+        # `h` is not demoted here. Kept for a verdict that outlives its count
+        # (`StateOffloadIndex._touches_out`): the rewarm then moves `h` on
         # both sides with the next metadata.
         self._undemote(h)
 

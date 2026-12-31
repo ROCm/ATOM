@@ -697,6 +697,37 @@ class TestUsedAgain:
         codec.apply(ix.retention.take_reorders(ix))
         assert ix.hashes == set(_codec_order(codec)) == {11, 22, 33, 44}
 
+    def test_a_second_touch_out_keeps_the_image_from_demotes(self):
+        # 9, then 11 -> 22 -> 33 fill the tier; 11's demote went out. Two
+        # touches of 11 go out a throttle interval apart (a held request
+        # over a long step). The first verdict comes back, then a re-store of
+        # 11 lands; the second touch is still out, so 11 is not demoted: the
+        # codec applied that touch before any such demote, and the index
+        # applies it at its verdict. 44 then trims 9 on both sides.
+        ix = _index(cap=4, verified_for_s=1.0)
+        ix.note_stored(9)
+        _turns(ix, 11, 22, 33)
+        codec = _Codec([9, 11, 22, 33], cap=4)
+        codec.apply(ix.retention.take_reorders(ix))
+        for _ in range(2):
+            ix.want_touch(11)
+            assert ix.take_touches() == [11]
+            ix._touch_sent_at[11] -= 1.0  # the throttle interval passes
+            codec.apply(ix.retention.take_reorders(ix))
+            codec._eviction.use(11)  # the touch, after the reorders
+        ix.apply_touch_verdict(11, True)
+        assert ix.is_touch_out(11)
+        codec.put(11, ())
+        ix.note_stored(11)
+        assert not ix.retention._demoted
+        codec.apply(ix.retention.take_reorders(ix))
+        ix.apply_touch_verdict(11, True)
+        assert not ix.is_touch_out(11)
+        codec.put(44, ())
+        ix.note_stored(44)
+        codec.apply(ix.retention.take_reorders(ix))
+        assert ix.hashes == set(_codec_order(codec)) == {11, 22, 33, 44}
+
     def test_a_store_reported_before_the_rewarm_goes_out_sits_before_it(self):
         # 11 demoted and sent; a failed touch forgets 33, which rewarms 11;
         # 44's store lands (the codec put it first) before the metadata.
