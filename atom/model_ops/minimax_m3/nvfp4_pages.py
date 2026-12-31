@@ -12,9 +12,10 @@ Index page, one per block (9216 B)::
 
     [128 tokens x 64 B e2m1 data][128 tokens x 8 B e4m3 scales]
 
-token-major, the low nibble the even element; what aiter's
-``score_flydsl_nvfp4`` / ``score_prefill_flydsl_nvfp4`` read as the two views of
-:func:`index_page_views`.
+token-major, the low nibble the even element; what aiter reads as the two views of
+:func:`index_page_views`: ``score_flydsl_nvfp4`` / ``score_prefill_flydsl_nvfp4`` on
+gfx950, and on gfx1250, beside that K/V pool, ``index_topk_decode_nvfp4`` /
+``index_score_prefill_nvfp4``.
 
 KV page, one per block, all kv heads of K then all of V (``2 * Hkv * 9216`` B)::
 
@@ -198,7 +199,8 @@ class TokenNvfp4Layout:
         every sparse layer, since each quantizes its rows out before the next one writes.
         It holds the largest step a forward can run, ``max_num_batched_tokens`` rows:
         prefill chunks, decode steps and warmup are scheduled under it, and CUDA graph
-        capture drops the decode buckets above it.
+        capture drops the decode buckets above it. The keys of an NVFP4 index wait
+        beside them, ``[pages, 128, D]``.
 
         The pool must hold that step too: AITER's page-128 writer checks the index cache,
         which has the pool's pages, against the K/V pages it is given."""
@@ -213,11 +215,14 @@ class TokenNvfp4Layout:
                 )
             shape = (pages, 2, SPARSE_BLOCK_SIZE, pool.num_kv_heads, pool.head_dim)
             device = module.k_cache.device
-            pool.layout_state = (
-                torch.zeros(shape, dtype=config.torch_dtype, device=device),
-                torch.arange(pages * SPARSE_BLOCK_SIZE, device=device),
-            )
-        module.impl.kv_stage, module.impl.kv_stage_slots = pool.layout_state
+            stage = torch.zeros(shape, dtype=config.torch_dtype, device=device)
+            slots = torch.arange(pages * SPARSE_BLOCK_SIZE, device=device)
+            index_stage = None
+            if module.impl.pool_index:
+                index_stage = stage.new_zeros((pages, SPARSE_BLOCK_SIZE, HEAD_DIM))
+            pool.layout_state = (stage, slots, index_stage)
+        impl = module.impl
+        impl.kv_stage, impl.kv_stage_slots, impl.index_stage = pool.layout_state
 
 
 # The one the sparse layers carry as ``kv_layout``: ``is`` tells them apart from every

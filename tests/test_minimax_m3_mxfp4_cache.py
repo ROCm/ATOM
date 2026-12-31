@@ -38,9 +38,9 @@ def sparse_hf(layers=4, freq=None, **sparse):
     }
 
 
-def _m3(monkeypatch, *, hf=None, architectures=M3, **overrides):
+def _m3(monkeypatch, *, hf=None, architectures=M3, arch="gfx950", **overrides):
     """A real `Config` for a MiniMax-M3 checkpoint, HF config, quantization and chip
-    probe (gfx950) stubbed."""
+    probe (``arch``) stubbed."""
     hf_config = PretrainedConfig(
         architectures=architectures, max_position_embeddings=8192, **(hf or {})
     )
@@ -53,7 +53,7 @@ def _m3(monkeypatch, *, hf=None, architectures=M3, **overrides):
         "QuantizationConfig",
         lambda *_a, **_k: SimpleNamespace(exclude_layers=[], compute_hash=lambda: ""),
     )
-    probe = _GfxProbe("gfx950")
+    probe = _GfxProbe(arch)
     _install_chip_info_stub(monkeypatch, probe)
     chip = sys.modules["aiter.jit.utils.chip_info"]
     patch(chip, "get_gfx_runtime", probe, raising=False)

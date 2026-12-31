@@ -2,14 +2,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3's NVFP4 K/V pool from the switch to the kernels' calls: the layer it is
-built on, the binding, the write, the attention, its plans and the P/D units. AITER, Triton and the
-kernels are stand-ins; the kernels themselves are tested in tests/gpu."""
+built on, the binding, the write, the attention, its plans and the P/D units. The same for
+the NVFP4 index beside it. AITER, Triton and the kernels are stand-ins; the kernels
+themselves are tested in tests/gpu."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from atom.model_ops.minimax_m3.index_buffers import allocate_index_scorers
+from atom.rollout.memory_manager import _POOL_VIEW_ATTRS
 from tests.aiter_stub import atom_without_aiter, stubbed_flydsl
 
 HEADS, KV_HEADS, D, TOPK, BLOCK = 32, 2, 128, 16, 128
@@ -48,7 +51,7 @@ def make_impl(mods, monkeypatch):
     monkeypatch.setattr(mods.mha, "pa_decode_gluon_supports_arch", lambda: False)
     monkeypatch.setattr("atom.distributed.indexer_cp.indexer_cp_enabled", lambda: False)
 
-    def make(pool=True, layer_num=0):
+    def make(pool=True, layer_num=0, index="fp8"):
         monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", str(int(pool)))
         return mods.mha.SparseMHAPagedAttentionImpl(
             HEADS,
@@ -56,7 +59,7 @@ def make_impl(mods, monkeypatch):
             D**-0.5,
             KV_HEADS,
             kv_cache_dtype="fp8",
-            index_cache_dtype="fp8",
+            index_cache_dtype=index,
             layer_num=layer_num,
             index_head_dim=D,
             topk=TOPK,
@@ -89,28 +92,28 @@ def bind(mods, make_impl, monkeypatch):
     fp8 = torch.float8_e4m3fn
     monkeypatch.setattr(mods.builder, "kv_cache_torch_dtype", lambda _dtype: fp8)
 
-    def run(blocks=16):
+    def run(blocks=16, index="fp8"):
         layers = torch.nn.ModuleList(torch.nn.Module() for _ in range(2))
         for n, layer in enumerate(layers):
             layer.base_attention, layer.use_mla = None, False
             layer.num_kv_heads, layer.head_dim, layer.layer_num = KV_HEADS, D, 5 + n
-            layer.impl = make_impl(layer_num=5 + n)
+            layer.impl = make_impl(layer_num=5 + n, index=index)
             layer.k_scale = layer.v_scale = None
         cls = mods.builder.AiterAttentionMetadataBuilder
         builder = cls.__new__(cls)
         config = SimpleNamespace(
             kv_cache_dtype="fp8",
+            index_cache_dtype=index,
             torch_dtype=torch.float16,
             max_model_len=4096,
             max_num_batched_tokens=600,
+            hf_config=SimpleNamespace(sparse_attention_config={"sparse_index_dim": D}),
         )
         builder.model_runner = SimpleNamespace(config=config)
         builder.block_size, builder.block_ratio = BLOCK, 1
         builder._pool_rows = None
+        builder._has_sparse_attention = True
         builder._pooled_models = lambda: [layers]
-        builder._index_cache_spec = lambda _entry_tokens: mods.builder._IndexCacheSpec(
-            2, (BLOCK * D,), fp8, (-1, BLOCK, D)
-        )
         builder.kv_pools = builder._declare_kv_pools()
         (pool,) = builder.kv_pools.values()
         pool.allocate(blocks, "cpu")
@@ -122,12 +125,16 @@ def bind(mods, make_impl, monkeypatch):
     return run
 
 
-def test_the_layers_share_one_stage_of_the_pool_that_a_release_drops(bind):
-    """600 tokens a step are five pages in the model's dtype, all this pool has."""
-    b = bind(blocks=5)
+@pytest.mark.parametrize("index, key_bytes", [("fp8", D), ("nvfp4", 72)])
+def test_the_layers_share_one_stage_of_the_pool_that_a_release_drops(
+    bind, index, key_bytes
+):
+    """600 tokens a step are five pages in the model's dtype, all this pool has. The keys
+    of an NVFP4 index have a stage of their own."""
+    b = bind(blocks=5, index=index)
     # Two layers, K and V of 64 B of payload and 8 B of scales a token and head.
     kv_bytes = 2 * 2 * KV_HEADS * BLOCK * 72
-    assert b.pool.entry_bytes == kv_bytes + 2 * BLOCK * D  # the index keys
+    assert b.pool.entry_bytes == kv_bytes + 2 * BLOCK * key_bytes
     planes = b.bound["layer_6"]
     for field, plane, width in (
         ("k", planes.k_cache, 64),
@@ -141,7 +148,17 @@ def test_the_layers_share_one_stage_of_the_pool_that_a_release_drops(bind):
     stage = first.kv_stage
     assert stage.shape == (5, 2, BLOCK, KV_HEADS, D) and stage.dtype == torch.float16
     assert torch.equal(first.kv_stage_slots, torch.arange(5 * BLOCK))
-    assert second.kv_stage is stage
+    assert second.kv_stage is stage and second.index_stage is first.index_stage
+    if index == "nvfp4":
+        assert first.index_cache.shape == (5, BLOCK * 72)
+        assert first.index_stage.shape == (5, BLOCK, D)
+        assert first.index_stage.dtype == torch.float16
+    else:
+        assert first.index_stage is None
+    # A rollout sleep takes back every view of the pool and its stages.
+    tensors = {**vars(b.layers[0]), **vars(first)}.items()
+    tensors = {name for name, value in tensors if isinstance(value, torch.Tensor)}
+    assert "index_cache" in tensors and tensors <= set(_POOL_VIEW_ATTRS)
     b.builder.release_kv_pools()
     assert b.pool.layout_state is None
     with pytest.raises(ValueError, match="4 pages < 5 staging pages"):
@@ -168,10 +185,11 @@ def test_the_builder_publishes_the_pools_units_by_head(bind):
     assert {p.unit_spec.layer for p in pages} == {5, 6}
 
 
-def test_a_step_goes_through_the_stage_to_its_slots(mods, bind, monkeypatch):
+@pytest.mark.parametrize("index", ["fp8", "nvfp4"])
+def test_a_step_goes_through_the_stage_to_its_slots(mods, bind, monkeypatch, index):
     """`rope_cache`: the fused kernel writes the step into three of the five stage pages
     at identity slots, the store takes it to the step's own."""
-    b = bind()
+    b = bind(index=index)
     impl, tokens = b.layers[1].impl, 300
     norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
     impl.q_norm = impl.k_norm = impl.index_q_norm = impl.index_k_norm = norm
@@ -186,6 +204,7 @@ def test_a_step_goes_through_the_stage_to_its_slots(mods, bind, monkeypatch):
     monkeypatch.setattr(
         mods.store, "kv_nvfp4_store", lambda *args: seen.update(store=args)
     )
+    monkeypatch.setattr(mods.store, "_nvfp4_store", lambda *args: seen.update(key=args))
     slots = torch.randperm(16 * BLOCK)[:tokens]
     qkv = torch.empty(tokens, (HEADS + 3 * KV_HEADS + 1) * D, dtype=torch.bfloat16)
     ctx = SimpleNamespace(
@@ -198,9 +217,20 @@ def test_a_step_goes_through_the_stage_to_its_slots(mods, bind, monkeypatch):
     assert len(k_stage) == len(v_stage) == 3
     assert k_stage.data_ptr() == impl.kv_stage.data_ptr()
     assert v_stage.data_ptr() == impl.kv_stage[:, 1].data_ptr()
-    # The index keys go to the step's own slots, not through the stage.
-    assert seen["write"][19] is slots and index_cache is impl.index_cache
-    assert (seen["kv_cache_dtype"], seen["index_cache_dtype"]) == ("auto", "fp8")
+    assert seen["write"][18].dtype == torch.bfloat16  # the index query
+    if index == "nvfp4":  # the index keys too, as rows of one head
+        assert seen["write"][19] is stage_slots and len(index_cache) == 3
+        assert index_cache.data_ptr() == impl.index_stage.data_ptr()
+        rows, strides, heads, width, at, codes, scales = seen["key"]
+        assert rows is impl.index_stage and at is slots
+        assert (strides, heads, width) == ((BLOCK * D, D, 0), 1, D)
+        assert codes.data_ptr() == impl.index_cache.data_ptr()
+        assert (codes.shape[1:], scales.shape[1:]) == ((1, BLOCK, 64), (1, BLOCK, 8))
+    else:  # they go to the step's own slots, not through the stage
+        assert seen["write"][19] is slots and index_cache is impl.index_cache
+        assert "key" not in seen
+    dtypes = seen["kv_cache_dtype"], seen["index_cache_dtype"]
+    assert dtypes == ("auto", "fp8" if index == "fp8" else "auto")
     assert seen["k_scale"] is seen["v_scale"] is None and seen["asm_layout"] is False
     t = b.bound["layer_6"]
     want = (impl.kv_stage, slots, t.k_cache, t.k_scale, t.v_cache, t.v_scale)
@@ -224,13 +254,16 @@ def test_the_planners_row_bound_does_not_hold_for_the_pool(mods, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("index", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_the_attention_of_a_padded_step(mods, make_impl, monkeypatch, mode, quantized):
+def test_the_attention_of_a_padded_step(
+    mods, make_impl, monkeypatch, mode, quantized, index
+):
     """Six rows in a bucket of eight: the attention reads the table the selector emits,
     and an FP8 output takes the whole bucket, a BF16 one zeros past the step."""
     rows, bucket = 6, 8
-    impl = make_impl()
+    impl = make_impl(index=index)
     impl._index_q = torch.zeros(bucket, KV_HEADS, D)
     ids = torch.zeros(KV_HEADS, rows, TOPK, dtype=torch.int32)
     table, lengths = ids.flatten(0, 1), torch.ones(rows * KV_HEADS, dtype=torch.int32)
@@ -269,6 +302,7 @@ def test_the_attention_of_a_padded_step(mods, make_impl, monkeypatch, mode, quan
     run = getattr(impl, f"_sparse_{mode}")
     got = run(q, None, q, k, v, k_scale, v_scale, ctx, *out)
 
+    assert seen.get("pool_index", False) is (index == "nvfp4")
     assert seen["emit_sparse_block_table"] is True
     assert seen["pages_per_block"] == seen["block_page_stride"] == 1
     # The tail block is forced: the step owns the plan.
@@ -282,6 +316,67 @@ def test_the_attention_of_a_padded_step(mods, make_impl, monkeypatch, mode, quan
     else:
         assert torch.equal(got[:rows], q[:rows] + 1) and not got[rows:].any()
         assert got.shape == q.shape
+
+
+def test_what_aiters_scorers_of_an_nvfp4_index_are_handed(mods, monkeypatch):
+    """aiter scores a prefill, whose blocks are then selected as from every index, and
+    scores and selects a decode step. Neither keeps state between steps."""
+    topk, seen, plane = mods.topk, {}, torch.zeros(1)
+
+    def note(name):
+        return lambda *args, **kw: seen.update({name: args, f"{name}_kw": kw})
+
+    ops = note("prefill"), note("decode"), lambda *of: seen.update(plane=of) or plane
+    for name, stand_in in (
+        ("_pool_index_ops", lambda: ops),
+        ("_launch_select", note("select")),
+        ("_prefill_score_config", lambda *_args: SimpleNamespace(chunk_blocks=4)),
+        ("_prefill_topk_block_size_k", lambda _blocks: 8),
+        ("_compute_units", lambda _index: 256),
+        ("get_gfx_runtime", lambda: "gfx1250"),
+    ):
+        monkeypatch.setattr(topk, name, stand_in)
+    monkeypatch.setattr(topk.triton, "cdiv", lambda a, b: -(-a // b))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    q = torch.zeros(16, KV_HEADS, D)
+    pages = torch.zeros(9, BLOCK * 72, dtype=torch.uint8)
+    table, lens = torch.zeros(2, 5), torch.ones(2)
+    starts, cached = torch.zeros(3), torch.zeros(2)
+    pins = (TOPK, 0, 1, KV_HEADS, 0.5, True)
+    layout = {"block_page_stride": 1, "pages_per_block": 1, "pool_index": True}
+
+    def views(query, codes, scales):
+        assert query is q and codes.data_ptr() == pages.data_ptr()
+        assert (codes.shape, scales.shape) == ((9, BLOCK, 64), (9, BLOCK, 8))
+
+    ids, *_ = topk.minimax_m3_index_topk(
+        q, pages, table, starts, lens, cached, 10, 600, *pins, **layout
+    )
+    views(*seen["prefill"][:3])
+    score, *rest = seen["prefill"][3:]
+    assert score.shape == (KV_HEADS, 16, 5) and score.dtype == torch.float32
+    assert all(a is b for a, b in zip(rest[:4], (table, starts, lens, cached)))
+    assert rest[4:] == [0.5, 10, 4]
+    select = seen.pop("select")
+    assert select[0] is score and select[1] is ids
+
+    ids, *emitted = topk.minimax_m3_index_topk_decode(
+        q, pages, table, lens, 600, *pins, 8, **layout
+    )
+    views(*seen["decode"][:3])
+    score, *rest = seen["decode"][3:]
+    assert score is plane and seen["plane"] == (KV_HEADS, 16, 5, q.device)
+    assert rest[0] is table and rest[1] is lens and rest[4] is ids
+    assert (rest[2:4], rest[5:]) == ([0.5, 8], [0, 1])
+    emit = seen["decode_kw"]
+    assert emit.pop("sparse_bt") is emitted[0] and emit.pop("sparse_ctx") is emitted[1]
+    assert emit == {"pages_per_block": 1, "block_page_stride": 1}
+    assert "select" not in seen
+
+    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+    config, sizes = SimpleNamespace(index_cache_dtype="nvfp4"), (16, 8, KV_HEADS)
+    sizes = dict(zip(("max_bs", "max_qlen", "num_idx_heads"), sizes))
+    assert allocate_index_scorers(config, "cpu", **sizes) == {}
 
 
 @pytest.fixture

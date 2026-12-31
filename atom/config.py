@@ -3937,6 +3937,8 @@ class Config:
         if envs.ATOM_M3_INDEXER_CP is not None:
             self.dcp_config.indexer_dcp_only = envs.ATOM_M3_INDEXER_CP == "1"
         if self.dcp_config.indexer_dcp_only:
+            from atom.models.minimax_m3.config import pool_index_cp_refusal
+
             text_cfg = getattr(self.hf_config, "text_config", self.hf_config)
             sparse_cfg = getattr(text_cfg, "sparse_attention_config", None) or {}
             indexer_cp_off = indexer_cp_unsupported_reason(
@@ -3948,7 +3950,7 @@ class Config:
                 self.enable_tbo_decode,
                 is_plugin_mode(),
                 dp_attention=self.enable_dp_attention,
-            )
+            ) or pool_index_cp_refusal(self)
             if indexer_cp_off is not None:
                 logger.warning(
                     "dcp_config.indexer_dcp_only disabled: %s.", indexer_cp_off
