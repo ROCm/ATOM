@@ -71,11 +71,18 @@ def _attention(nvfp4, monkeypatch, *, rows=ROWS, kv_heads=1, direct=True, out=No
         output_scale = torch.zeros(rows, heads * D // 32, dtype=torch.uint8)
         output_scale = output_scale.view(torch.float8_e8m0fnu)
     nvfp4.nvfp4_sparse_attention(
-        torch.randn(rows, heads, D, dtype=torch.bfloat16), payload, scales, payload,
-        scales, torch.zeros(seqs, 16, dtype=torch.int32),
-        torch.ones(seqs, dtype=torch.int32), D**-0.5, quantized_output=codes,
-        output_scale=output_scale, quantized_direct=direct,
-    )  # fmt: skip
+        torch.randn(rows, heads, D, dtype=torch.bfloat16),
+        payload,
+        scales,
+        payload,
+        scales,
+        torch.zeros(seqs, 16, dtype=torch.int32),
+        torch.ones(seqs, dtype=torch.int32),
+        D**-0.5,
+        quantized_output=codes,
+        output_scale=output_scale,
+        quantized_direct=direct,
+    )
     return launches
 
 

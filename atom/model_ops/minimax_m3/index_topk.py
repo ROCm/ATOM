@@ -1106,28 +1106,19 @@ def _launch_parallel_prefill_selector(
     block_page_stride,
     pages_per_block,
 ):
-    """Select exact top-k, using sparse_bt as the partial-key workspace (the
-    page-128 table, one page a block, is too narrow for it: a workspace of its
-    own then)."""
+    """Select exact top-k, using sparse_bt as the partial-key workspace."""
     num_idx_heads, total_q, max_block = score.shape
     batch = row_starts.shape[0] - 1
     num_groups = triton.cdiv(max_block, PREFILL_TOPK_MAX_BLOCK_SIZE_K)
     block_size_t = triton.next_power_of_2(topk)
     sparse_bt, sparse_ctx, stride_bt_b, stride_sbt_n = emit_args
+    partial_keys = sparse_bt.view(torch.int64).view(num_idx_heads, total_q, -1)
     required_keys = num_groups * block_size_t
-    if pages_per_block == PAGES_PER_SPARSE_BLOCK:
-        partial_keys = sparse_bt.view(torch.int64).view(num_idx_heads, total_q, -1)
-        if required_keys > partial_keys.shape[2]:
-            raise RuntimeError(
-                "parallel prefill selector needs "
-                f"{required_keys} int64 workspace keys per row, but the emitted "
-                f"block table provides {partial_keys.shape[2]}"
-            )
-    else:
-        partial_keys = torch.empty(
-            (num_idx_heads, total_q, required_keys),
-            dtype=torch.int64,
-            device=score.device,
+    if required_keys > partial_keys.shape[2]:
+        raise RuntimeError(
+            "parallel prefill selector needs "
+            f"{required_keys} int64 workspace keys per row, but the emitted "
+            f"block table provides {partial_keys.shape[2]}"
         )
     _prefill_partial_topk_kernel[(rows_per_req, batch * num_idx_heads, num_groups)](
         score,
@@ -1645,7 +1636,8 @@ def minimax_m3_index_topk(
     every layer, never filled: the selection reads a row only up to its valid
     blocks). Without one the Triton scorer runs. ``pages_per_block`` /
     ``block_page_stride`` describe the emitted block table: 8 / 8 page-16 SHUFFLE,
-    1 / 1 MXFP4 KV (the NVFP4 KV takes the logical block ids, no emitted table).
+    1 / 1 MXFP4 KV and the NVFP4 K/V pool (the KV of ``--kv-cache-dtype nvfp4`` takes
+    the logical block ids, no emitted table).
 
     Returns topk_idx [num_kv_heads, total_q, topk] of 0-indexed block ids
     (right-padded with -1). M3 has num_idx_heads == num_kv_heads, so the

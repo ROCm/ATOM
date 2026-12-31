@@ -51,6 +51,7 @@ from atom.model_ops.linear import (
     mxfp4_k_pad_align,
 )
 from atom.model_ops.minimax_m3 import tp1_prefill
+from atom.model_ops.minimax_m3.nvfp4_pages import TOKEN_NVFP4
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
     QkvChainCodes,
@@ -733,14 +734,12 @@ def _sparse_attention_writes_mxfp8(attn: nn.Module, o_proj: nn.Module) -> bool:
     SP's head gather takes the BF16 output.
 
     Decided at construction: torch.compile traces the forward once, in the warmup
-    run, before the KV cache is bound, and keeps the branch it saw. So the pool is
-    the one the layer declares (``kv_format``), not ``impl.kv_nvfp4``, which is set
-    when the cache is bound."""
+    run, before the KV cache is bound, and keeps the branch it saw."""
     return (
-        getattr(attn.impl, "kv_format", "") == "nvfp4"
-        and getattr(o_proj, "native_a8_group_rows", None) is not None
-        and not getattr(o_proj, "runs_bf16", False)
-        and getattr(attn, "sp_columns", None) is None
+        attn.impl.kv_layout is TOKEN_NVFP4
+        and o_proj.native_a8_group_rows is not None
+        and not o_proj.runs_bf16
+        and attn.sp_columns is None
     )
 
 

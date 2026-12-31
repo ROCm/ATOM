@@ -28,7 +28,7 @@ gfx1250) is another layout, per kv head:
 the FP8 sparse path runs on gfx1250: every (row, kv head) is a length-1 sequence with
 its own compacted table of selected pages, and the plan's partitions merge in the
 kernel or the reducer. The top-k selectors emit that table in the launch that selects
-(``pages_per_block`` = ``NVFP4_PAGES_PER_BLOCK``). Beside the BF16 output it can write
+(``pages_per_block`` = ``block_page_stride`` = 1). Beside the BF16 output it can write
 o_proj's per-token FP8 input, as the FP8 path does, or its MXFP8 input. aiter decides
 which shapes it serves.
 
@@ -47,9 +47,6 @@ import torch
 logger = logging.getLogger("atom")
 
 BLOCK = 128  # sparse block == cache page
-# Pages per logical 128-block of the pool (page 128): what the selectors emit
-# into the paged decode's table (`pages_per_block` == `block_page_stride`).
-NVFP4_PAGES_PER_BLOCK = 1
 
 
 def prefill_row_positions(
@@ -99,26 +96,41 @@ def _cluster_resident_rows(device) -> int:
 
 
 def _flydsl_attention(
-    q, k_payload, k_scale, v_payload, v_scale, table, ctx, sm_scale,
-    plan_step_owner, plan_cache_owner,
-    quantized_output=None, output_scale=None, quantized_direct=True,
+    q,
+    k_payload,
+    k_scale,
+    v_payload,
+    v_scale,
+    table,
+    ctx,
+    sm_scale,
+    plan_step_owner,
+    plan_cache_owner,
+    quantized_output=None,
+    output_scale=None,
+    quantized_direct=True,
     output=None,
-):  # fmt: skip
+):
     """aiter's FlyDSL paged decode over the NVFP4 cache, one length-1 sequence a
     (row, kv head), planned and scratch-cached like the FP8 sparse path's.
 
     ``quantized_output`` / ``output_scale``: o_proj's FP8 input, written by the
     attention's epilogue instead of the BF16 output (rows past q's are a padded
-    token bucket's, written inert). FP32 ``[rows, 1]`` per-token descales (one
-    kv head a rank: a token's scale spans every head) are split as
-    ``sparse_attn.sparse_pa_per_row`` splits the FP8 path's: prefill rows
-    (``quantized_direct``) one task a row, decode rows a cluster of eight. E8M0
-    ``[rows, heads * D // 32]`` MXFP8 scales keep the BF16 output's split: aiter
+    token bucket's, written inert). ``output``: a chunk's rows of the caller's BF16
+    output.
+
+    FP32 ``[rows, 1]`` per-token descales (one kv head a rank: a token's scale spans
+    every head) have a split of the pool's own: prefill rows (``quantized_direct``)
+    one task a row, decode rows a cluster of eight, the two modes whose epilogue
+    quantizes in the attention's launch. The FP8 path
+    (``sparse_attn.sparse_pa_fp8_per_row``) takes the static split for both and a
+    larger workgroup budget instead.
+
+    E8M0 ``[rows, heads * D // 32]`` MXFP8 scales keep the BF16 output's split: aiter
     writes them in every output mode, bit for bit the BF16 output quantized as
-    o_proj's ``quantize_fp8`` would. A group of 32 never spans two heads, so
-    with several kv heads the (row, kv head) sequences write the row-major
-    values and scales through ``[rows * Hkv, group * D // 32]`` views.
-    ``output``: a chunk's rows of the caller's BF16 output."""
+    o_proj's ``quantize_fp8`` would. A group of 32 never spans two heads, so with
+    several kv heads the (row, kv head) sequences write the row-major values and
+    scales through ``[rows * Hkv, group * D // 32]`` views."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
@@ -169,9 +181,18 @@ def _flydsl_attention(
         and rows >= REUSE_PREFILL_MIN_ROWS
     )
     if reuse_eligible and _prefill_reuse(
-        q, k_payload, k_scale, v_payload, v_scale, table, ctx, sm_scale,
-        output, quant_args, mxfp8,
-    ):  # fmt: skip
+        q,
+        k_payload,
+        k_scale,
+        v_payload,
+        v_scale,
+        table,
+        ctx,
+        sm_scale,
+        output,
+        quant_args,
+        mxfp8,
+    ):
         return output
     chunks = flydsl_row_chunks(rows, num_kv_heads)
     if len(chunks) > 1:
@@ -182,12 +203,21 @@ def _flydsl_attention(
             tail = None if end == rows else end  # a padded bucket's rows
             seq_slice = slice(start * num_kv_heads, end * num_kv_heads)
             _flydsl_attention(
-                q[start:end], k_payload, k_scale, v_payload, v_scale,
-                table[seq_slice], ctx[seq_slice], sm_scale, None, plan_cache_owner,
+                q[start:end],
+                k_payload,
+                k_scale,
+                v_payload,
+                v_scale,
+                table[seq_slice],
+                ctx[seq_slice],
+                sm_scale,
+                None,
+                plan_cache_owner,
                 None if quantized_output is None else quantized_output[start:tail],
                 None if output_scale is None else output_scale[start:tail],
-                quantized_direct, output[start:end],
-            )  # fmt: skip
+                quantized_direct,
+                output[start:end],
+            )
         return output
     # (row, kv head) -> sequence, as the FP8 path collapses them; zero-copy
     # (.view raises rather than copy, which would break the page encoding).
@@ -204,8 +234,8 @@ def _flydsl_attention(
     workgroup_budget = None
     if quantized_output is not None and not mxfp8:
         # The FP8 epilogue is in the one-task (direct) and cluster-of-8 output
-        # modes; any other mode the plan picks quantizes after the BF16 output
-        # inside aiter (`sparse_pa_per_row` explains the choice).
+        # modes; in any other mode aiter quantizes the BF16 output in another
+        # launch.
         if quantized_direct:
             partitions = 1
         elif seqs <= _cluster_resident_rows(q.device):
@@ -249,9 +279,18 @@ def _flydsl_attention(
 
 
 def _prefill_reuse(
-    q, k_payload, k_scale, v_payload, v_scale, table, ctx, sm_scale,
-    output, quant_args, mxfp8,
-):  # fmt: skip
+    q,
+    k_payload,
+    k_scale,
+    v_payload,
+    v_scale,
+    table,
+    ctx,
+    sm_scale,
+    output,
+    quant_args,
+    mxfp8,
+):
     """Prefill rows on aiter's reuse kernel (``pa_sparse_prefill_nvfp4``), in the
     implementation and tile aiter names for MiniMax-M3.1 (``M31_PREFILL_CALL``; aiter
     itself takes another one on small grids). False where aiter lacks the kernel or
