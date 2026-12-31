@@ -944,8 +944,9 @@ def _probe_runner(mr, *, pp_size, spec_k, head, drafter):
         step_needs_eager=Mock(return_value=False),
         consumes_device_verdict=Mock(return_value=False),
         settles_spec_status=Mock(return_value=False),
-        query_lengths=lambda batch, is_prefill, running_tokens: np.asarray(
-            batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32
+        query_lengths=lambda batch, is_prefill, running_tokens: (
+            np.asarray(batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32),
+            False,
         ),
     )
     modes, settled = [], []

@@ -3676,12 +3676,13 @@ class ModelRunner:
             # Token assembly consumes decode-local spans. Prefill publishes
             # its independent query layout in the private metadata bank.
             lengths = batch.num_scheduled_tokens[batch.total_seqs_num_prefill :]
+            is_padding = False
             query_bs, query_tokens = (
                 batch.total_seqs_num_decode,
                 batch.total_tokens_num_decode,
             )
         else:
-            lengths = builder.query_lengths(
+            lengths, is_padding = builder.query_lengths(
                 batch, forward_mode.is_prefill, forward_mode.running_tokens
             )
             query_bs, query_tokens = (
@@ -3694,6 +3695,7 @@ class ModelRunner:
                 query_bs,
                 query_tokens,
                 forward_mode.decode_ubatch_slices,
+                is_padding,
             )
         )
         spec_group = self.h2d_groups.get("spec_decode")

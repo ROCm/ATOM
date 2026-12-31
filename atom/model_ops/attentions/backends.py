@@ -174,10 +174,12 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
 
     def query_lengths(
         self, batch: ScheduledBatch, is_prefill: bool, running_tokens: int
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         """The query lengths a step's query layout lays out
-        (`prepare_query_metadata`): its scheduled requests'."""
-        return np.asarray(batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32)
+        (`prepare_query_metadata`), and whether they are padding alone: its
+        scheduled requests', no padding."""
+        lengths = batch.num_scheduled_tokens[: batch.total_seqs_num]
+        return np.asarray(lengths, np.int32), False
 
     def commit_speculative_state(self, metadata, last_token_indices):
         """Commit accepted target rows before draft reads and state checkpoints.
@@ -1264,6 +1266,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         running_bs: int,
         running_tokens: int,
         decode_ubatch_slices: tuple[UBatchSlice, ...] | None = None,
+        is_padding: bool = False,
     ) -> dict[str, int]:
         """Stage the query-side metadata of ``lengths`` (each scheduled
         request's query tokens): what depends on the query layout alone, and
@@ -1271,7 +1274,8 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         `prepare_prefill` / `prepare_decode`.
 
         `cu_seqlens_q`, the token -> request map (`batch_id_per_q_token`, out
-        to `running_tokens`, `-1` past the scheduled tokens), and a split
+        to `running_tokens`, `-1` past the scheduled tokens, and for all of
+        them with ``is_padding``, see `build_query_layout`), and a split
         decode's token order (`decode_ubatch_token_order`) with each
         micro-batch's scheduled tokens. Returns each staged buffer's count:
         `prepare_model` publishes them with the token inputs, everything else
@@ -1284,6 +1288,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             running_tokens,
             cu_seqlens_q=var["cu_seqlens_q"].np,
             batch_ids=var["batch_id_per_q_token"].np,
+            is_padding=is_padding,
         )
         counts = {
             "cu_seqlens_q": running_bs + 1,
@@ -1478,6 +1483,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
                 ub.running_tokens,
                 cu_seqlens_q=var[f"{prefix}cu_seqlens_q"].np,
                 batch_ids=var[f"{prefix}batch_id_per_q_token"].np,
+                is_padding=ub_batch.is_padding,
             )
             group.set_counts(
                 {
@@ -1587,10 +1593,11 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
 
     def query_lengths(
         self, batch: ScheduledBatch, is_prefill: bool, running_tokens: int
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         # A prefill with no request lays out its padding request.
         if is_prefill and not batch.total_seqs_num:
-            return self.prefill_batch(batch, running_tokens).seqlens_q
+            padding = self.prefill_batch(batch, running_tokens)
+            return padding.seqlens_q, padding.is_padding
         return super().query_lengths(batch, is_prefill, running_tokens)
 
     def prefill_batch(self, batch: ScheduledBatch, running_tokens: int) -> PrefillBatch:
