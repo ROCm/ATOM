@@ -474,6 +474,32 @@ the PyTorch trace on both engines, leaving the baseline graph uninstrumented.
 These samples include run-to-run variation. Use the dump to relate routing
 skew to kernel time. Measure baseline serving performance with the directory unset.
 
+### Frozen EPLB
+
+On two MI355X GPUs with DeepSeek-V4.1-Flash, DP2 + EP2, MoRI v1, bounded
+replay and eight redundant slots, the synchronous `naive` policy froze after
+one rebalance. Both ranks recorded layers 0–19 and listed 20–39 as unplaced.
+Opening the window re-enabled the fused counter. The placement and EPLB
+window stayed unchanged across all six profiling windows.
+
+The same engine ran three warmups with fixed prompts. Each profiling window
+followed a closed-window run of the same prompts. A measurement extension
+skipped dump startup in the trace-only control. The table reports rank 0 HIP
+event times around `ModelRunner.forward` in ms, medians of three trials per
+arm. Each trial used the last 15 full batch-16 decode steps (eight requests
+per rank), excluding mixed and partially idle steps, and one 4,096-token
+prefill. Engram UVA and prefix caching were off, with level 0 and FULL graphs.
+
+| Workload | Closed before trace | Trace only | Closed before dump | Trace + dump |
+|---|---:|---:|---:|---:|
+| Decode | 135.437 | 149.820 | 157.094 | 150.851 |
+| Prefill | 182.908 | 204.595 | 183.686 | 203.225 |
+
+Opening the full window increased prefill time by 10.64% over its closed
+control, including PyTorch tracing. With tracing already active the two
+prefill medians differed by less than 1%. Decode varied substantially across
+trials (100–154 ms with the dump), limiting conclusions about its overhead.
+
 ## EPLB
 
 Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
