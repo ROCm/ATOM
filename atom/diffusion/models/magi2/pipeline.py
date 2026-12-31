@@ -62,7 +62,7 @@ class Clip:
         unknown = sorted(target.keys() - {f.name for f in fields(cls)})
         if unknown:
             raise ValueError(f"unknown target fields {unknown}")
-        wrong = {k: v for k, v in target.items() if not isinstance(v, (int, float))}
+        wrong = {k: v for k, v in target.items() if type(v) not in (int, float)}
         if wrong:
             raise ValueError(f"target fields must be numbers, got {wrong}")
         clip = cls(**target)

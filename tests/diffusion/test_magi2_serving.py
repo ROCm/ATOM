@@ -94,6 +94,7 @@ def test_accepted_targets(target):
         # Few video rows, hours of audio.
         ({"target": {"height": 16, "width": 16, "duration_seconds": 3600}}, "limit"),
         ({"target": {"duration_seconds": "5"}}, "number"),
+        ({"target": {"duration_seconds": True}}, "number"),
         ({"target": {"hieght": 480}}, "unknown"),
         ({"target": {"height": float("inf")}}, "positive"),
         ({"target": {"fps": 60}}, "limit"),
