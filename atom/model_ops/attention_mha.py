@@ -28,10 +28,9 @@ from atom.model_ops.base_attention import (
     window_left,
 )
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
-from atom.utils import envs
+from atom.utils import envs, region_graph
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
-from atom.utils.region_graph import region_output
 from atom.utils.tbo.ubatching import tbo_current_ubatch_id
 
 from .attention_mla import MLAModules
@@ -1946,9 +1945,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             output = quantized_output
         else:
             # one output, its rows past the metadata's zero, written in place (as decode)
-            output = region_output(
-                q.shape, dtype=v.dtype if fp4_kv else q.dtype, device=q.device
-            )
+            output = region_graph.region_output(q, dtype=v.dtype if fp4_kv else None)
             if rows < q.shape[0]:
                 output[rows:].zero_()
             if self.kv_cache_dtype == "nvfp4":
@@ -2300,9 +2297,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else:
             # one output, its pad rows (past the metadata's) zero, written in place; the
             # MXFP4 KV's q is e4m3, so its output takes the value dtype instead
-            output = region_output(
-                q.shape, dtype=v.dtype if fp4_kv else q.dtype, device=q.device
-            )
+            output = region_graph.region_output(q, dtype=v.dtype if fp4_kv else None)
             if rows < q.shape[0]:
                 output[rows:].zero_()
             if self.kv_cache_dtype == "nvfp4":

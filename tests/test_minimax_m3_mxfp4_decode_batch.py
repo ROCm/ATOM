@@ -112,6 +112,8 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
         attn_metadata=types.SimpleNamespace(sparse_attention_metadata=md)
     )
     q = v = torch.zeros(q_rows, 4, 8)
+    if kv == "fp4":  # whose output takes the values' dtype
+        v = v.double()
     fp8 = {}
     if fp8_out:
         # a sentinel, so the zero pad rows below are the PA's own writes
@@ -119,7 +121,7 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     out = getattr(layer, f"_sparse_{phase}")(
         q, None, v, None, None, None, None, ctx, **fp8
     )
-    assert out.shape == q.shape
+    assert out.shape == q.shape and out.dtype == v.dtype
     if fp8_out:
         assert out.data_ptr() == fp8["quantized_output"].data_ptr()
         assert seen["fp8 rows"] == q_rows

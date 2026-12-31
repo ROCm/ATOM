@@ -16,12 +16,14 @@ each method reads, so no device is needed: on a host without a usable AITER
 
 import ast
 import sys
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from region_graph_stub import replayed_in_place
 
 _BUDGET = 8192
 H, D = 2, 4  # query heads, head dim; one KV head and one index head
@@ -342,6 +344,7 @@ def _kernels(monkeypatch, m, slots):
     monkeypatch.setattr(
         torch, "empty_like", lambda t, **kw: torch.full_like(t, 7.0, **kw)
     )
+    monkeypatch.setattr(m.region_graph, "region_output", torch.empty_like)
 
 
 def _model_stub(monkeypatch, m):
@@ -407,11 +410,11 @@ def _layers(monkeypatch, m, impls):
     )
 
 
-@pytest.mark.parametrize("direct", [False, True], ids=["copied", "direct"])
+@pytest.mark.parametrize("replayed", [False, True], ids=["eager", "replayed"])
 @pytest.mark.parametrize("fp8_out", [False, True], ids=["bf16_out", "fp8_out"])
 @pytest.mark.parametrize("bucket", [5, 8])
 def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
-    monkeypatch, m, bucket, fp8_out, direct
+    monkeypatch, m, bucket, fp8_out, replayed
 ):
     """M3's attention regions on a prefill padded to its token-graph bucket,
     against the same prefill unpadded, over a layer that selects its top-k
@@ -419,9 +422,9 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
     (unit descales) past them, the same KV and index cache. The cache writes
     take the bucket's rows, the pads on -1 slots; the top-k and the attention
     are sized to the rows the metadata covers. The FP8 output is the op's
-    (`unified_attention_fp8`). ``direct``: as in a replay with
-    ATOM_TOKEN_GRAPH_DIRECT_OUTPUT, which hands the region the next segment's
-    buffer: either output is written there."""
+    (`unified_attention_fp8`). ``replayed``: the padded prefill's regions
+    recorded and replayed with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT, either output
+    written into the next segment's buffer."""
     base = m.base
     rows, slots = 5, torch.tensor([9, 2, 7, 4, 11])
     _kernels(monkeypatch, m, slots)
@@ -435,7 +438,7 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
     qkv[rows:] = 1e4  # pad rows: they must reach neither the output nor a cache
     positions = torch.arange(bucket) + 7
 
-    def run(n):
+    def run(n, call=lambda region: region()):
         metadata = _prefill_metadata(rows)
         # the builder's slot mapping: the step's rows, -1 for the padding
         metadata.slot_mapping = torch.cat([slots, slots.new_full((n - rows,), -1)])
@@ -444,28 +447,21 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
         q, k, v, _, _ = qkv[:n].split([H * D, D, D, D, D], dim=-1)
         outs = []
         for layer in ("0", "1"):
-            target = None
-            if direct:
-                dtype = base.dtypes.fp8 if fp8_out else q.dtype
-                target = torch.full((n, H * D), 3.0, dtype=dtype)
-            monkeypatch.setattr(m.region_graph._local, "target", target, raising=False)
             if fp8_out:
                 scale = torch.full((n, 1), float("nan"))
-                out = base.unified_attention_fp8(
-                    q, k, v, positions[:n], layer, qkv[:n], scale
-                )
+                args = q, k, v, positions[:n], layer, qkv[:n], scale
+                out = call(partial(base.unified_attention_fp8, *args))
+                assert out.dtype == base.dtypes.fp8
                 outs += [out.float(), scale]
             else:
-                out = base._attention_region(
-                    q, None, k, v, positions[:n], layer, False, qkv[:n]
-                )
-                outs.append(out)
-            assert target is None or out.data_ptr() == target.data_ptr()
+                args = q, None, k, v, positions[:n], layer, False, qkv[:n]
+                outs.append(call(partial(base._attention_region, *args)))
         caches = [c for kv in ctx.kv_cache_data.values() for c in vars(kv).values()]
         return outs, [impls[0].index_cache, *caches[:2], *caches[4:6]]
 
     eager, eager_caches = run(rows)
-    padded, padded_caches = run(bucket)
+    in_place = partial(replayed_in_place, monkeypatch, m.region_graph)
+    padded, padded_caches = run(bucket, in_place) if replayed else run(bucket)
 
     assert all(out.abs().sum() > 0 for out in eager)
     for got, want in zip(padded, eager):
