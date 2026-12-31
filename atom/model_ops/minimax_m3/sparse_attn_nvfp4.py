@@ -31,8 +31,6 @@ kernel or the reducer. The top-k selectors emit that table in the launch that se
 (``pages_per_block`` = ``block_page_stride`` = 1). aiter decides which shapes it serves.
 """
 
-import functools
-
 import torch
 
 BLOCK = 128  # sparse block == cache page
@@ -54,13 +52,6 @@ def prefill_row_positions(
     return req.to(torch.int32), kv_lens.to(torch.int32)
 
 
-@functools.cache
-def _cluster_resident_rows(device) -> int:
-    """Sequences (one KV head each) whose workgroup clusters all stay resident:
-    gfx1250 keeps 15 clusters per 16 CUs, whatever their size."""
-    return torch.cuda.get_device_properties(device).multi_processor_count * 15 // 16
-
-
 def _flydsl_attention(
     q,
     k_payload,
@@ -74,7 +65,6 @@ def _flydsl_attention(
     plan_cache_owner,
     quantized_output=None,
     output_scale=None,
-    quantized_direct=True,
     output=None,
 ):
     """aiter's FlyDSL paged decode over the NVFP4 cache, one length-1 sequence a
@@ -83,13 +73,7 @@ def _flydsl_attention(
     ``quantized_output`` / ``output_scale``: o_proj's per-token FP8 input and
     descales, written by the attention's epilogue instead of the BF16 output
     (one kv head a rank; rows past q's are a padded token bucket's, written
-    inert). ``output``: a chunk's rows of the caller's BF16 output.
-
-    The split of an FP8 output is the pool's own: prefill rows
-    (``quantized_direct``) one task a row, decode rows a cluster of eight, the two
-    modes whose epilogue quantizes in the attention's launch. The FP8 path
-    (``sparse_attn.sparse_pa_fp8_per_row``) takes the static split for both and a
-    larger workgroup budget instead."""
+    inert). ``output``: a chunk's rows of the caller's BF16 output."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
@@ -98,6 +82,7 @@ def _flydsl_attention(
         _flydsl_prepare_explicit_plan,
         flydsl_row_chunks,
     )
+    from atom.model_ops.minimax_m3.sparse_attn import _fp8_output_plan_budget
 
     rows, num_q_heads, head_dim = q.shape
     pages, num_kv_heads = k_payload.shape[:2]
@@ -144,7 +129,6 @@ def _flydsl_attention(
                 plan_cache_owner,
                 None if quantized_output is None else quantized_output[start:tail],
                 None if output_scale is None else output_scale[start:tail],
-                quantized_direct,
                 output[start:end],
             )
         return output
@@ -158,17 +142,11 @@ def _flydsl_attention(
     ]
     k_view, v_view = caches[0], caches[1]
     ks_view, vs_view = (t.view(torch.float8_e4m3fn) for t in caches[2:])
-    # The FP8 sparse path's split: a bounded top-k window per row.
-    partitions = get_recommended_splits(seqs, 1)
+    # The FP8 sparse path's plan: a bounded top-k window per row, and for an FP8
+    # output the budget that path was measured with.
     workgroup_budget = None
     if quantized_output is not None:
-        # The FP8 epilogue is in the one-task (direct) and cluster-of-8 output
-        # modes; in any other mode aiter quantizes the BF16 output in another
-        # launch.
-        if quantized_direct:
-            partitions = 1
-        elif seqs <= _cluster_resident_rows(q.device):
-            partitions, workgroup_budget = 8, 8 * seqs
+        workgroup_budget = _fp8_output_plan_budget(q.device)
     context_bound = table.shape[1] * BLOCK
     plan = _flydsl_prepare_explicit_plan(
         q=q_view,
@@ -176,7 +154,7 @@ def _flydsl_attention(
         context_lens=ctx,
         num_seqs=seqs,
         query_length=1,
-        plan_partition_cap=partitions,
+        plan_partition_cap=get_recommended_splits(seqs, 1),
         context_bound=context_bound,
         existing_plan=None,
         plan_step_owner=plan_step_owner,
@@ -221,16 +199,14 @@ def nvfp4_sparse_attention(
     plan_cache_owner=None,
     quantized_output: torch.Tensor | None = None,
     output_scale: torch.Tensor | None = None,
-    quantized_direct: bool = True,
 ) -> torch.Tensor:
     """O ``[rows, num_heads, D]`` of every row over its top-k blocks.
 
     ``page_table`` / ``lengths``: the selector's emission, shared by the sparse
     layers that share its top-k.
     ``plan_step_owner`` / ``plan_cache_owner``: as for the FP8 sparse path's
-    ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale`` /
-    ``quantized_direct``: see ``_flydsl_attention``; the returned BF16 output is
-    then unspecified.
+    ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale``: see
+    ``_flydsl_attention``; the returned BF16 output is then unspecified.
     """
     return _flydsl_attention(
         q.contiguous(),
@@ -245,5 +221,4 @@ def nvfp4_sparse_attention(
         plan_cache_owner,
         quantized_output,
         output_scale,
-        quantized_direct,
     )

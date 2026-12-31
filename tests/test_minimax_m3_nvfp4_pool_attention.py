@@ -317,8 +317,6 @@ def test_the_attention_reads_the_table_the_selector_emits(step, mode):
     assert table is r.table and ctx is r.ctx
     # the tail block is forced: one plan refresh a step
     assert step_owner is r.md and cache_owner is (r.md if mode == "prefill" else None)
-    # a prefill row is one task; a decode row keeps the split
-    assert r.attend[12] is (mode == "prefill")
     assert torch.equal(r.got, r.q + 1)
 
 

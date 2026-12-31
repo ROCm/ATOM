@@ -230,20 +230,17 @@ def test_cp_merge_emits_the_page_table(q_rows):
 
 
 @pytest.mark.arch("gfx1250")
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
 @pytest.mark.parametrize("rows, pad", [(64, 0), (37, 11), (600, 0)])
-def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeypatch):
+def test_nvfp4_attention_fp8_output_is_bf16_then_quant(rows, pad, monkeypatch):
     """o_proj's FP8 input from the attention epilogue equals the BF16 output of the
     same split quantized per token, bit for bit (aiter's FP8 page16 test holds the
     epilogue to the same oracle); a padded bucket's extra rows are FP8 zeros with a
-    unit descale. Decode rows take the cluster-of-8 split, prefill rows one task
-    each, 600 rows aiter's fallback.
+    unit descale.
 
     The oracle is the BF16 output that call itself stores (store_output forced on):
-    the FP8 split differs from the BF16-only call's (prefill: one task a row instead
-    of get_recommended_splits), and a different split merges the softmax in another
-    order, so that output differs from it by BF16 rounding. It is checked against it
-    with a tolerance only."""
+    an FP8 output has a larger plan budget than the BF16-only call, and another plan
+    merges the softmax in another order, so the two differ by BF16 rounding. They are
+    checked against each other with a tolerance only."""
     from aiter import dtypes
     from aiter.ops.quant import dynamic_per_token_scaled_quant
 
@@ -292,7 +289,6 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
         *args,
         quantized_output=fp8,
         output_scale=scales,
-        quantized_direct=phase == "prefill",
     )
     ref_q = torch.empty(rows, 16 * D, dtype=dtypes.fp8, device=DEV)
     ref_s = torch.empty(rows, 1, dtype=torch.float32, device=DEV)

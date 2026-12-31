@@ -1975,7 +1975,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 plan_cache_owner=prefill_md,
                 quantized_output=quantized_output,
                 output_scale=output_scale,
-                quantized_direct=True,
             )
             if quantized_output is not None:
                 output = quantized_output
@@ -2353,7 +2352,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 plan_step_owner=decode_md if self.local_blocks >= 1 else None,
                 quantized_output=quantized_output,
                 output_scale=output_scale,
-                quantized_direct=False,
             )
             if quantized_output is not None:
                 output = quantized_output
