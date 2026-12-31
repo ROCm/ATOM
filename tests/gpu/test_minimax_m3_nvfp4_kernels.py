@@ -7,7 +7,8 @@
 - the values the K/V store kernel wrote, dequantized, equal a torch quantizer's;
   padding is skipped;
 - a layer's write of a step (gfx1250), at scattered slots, against the fused kernel's
-  own BF16 write;
+  own BF16 write, its index keys among it;
+- the blocks a step selects from an NVFP4 index (gfx1250), and their page table;
 - the attention (gfx1250) against softmax attention over the dequantized cache, and its
   FP8 output against its own BF16 output quantized.
 """
@@ -17,6 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+from atom.model_ops.minimax_m3.nvfp4_pages import INDEX_PAGE_BYTES, index_page_views
 
 DEV, D, PAGE = "cuda", 128, 128
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -53,6 +56,10 @@ def empty_planes(pages, kv_heads):
     ]
 
 
+def empty_index(pages):
+    return torch.zeros(pages, INDEX_PAGE_BYTES, dtype=torch.uint8, device=DEV)
+
+
 @pytest.mark.parametrize("heads", [1, 2])
 def test_kv_store_matches_torch_and_skips_padding(heads):
     from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
@@ -78,8 +85,8 @@ def norm():
 
 
 @pytest.mark.arch("gfx1250")
-@pytest.mark.parametrize("kv_heads", [1, 4])
-def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
+@pytest.mark.parametrize("kv_heads, index", [(1, "fp8"), (4, "fp8"), (4, "nvfp4")])
+def test_a_layer_writes_a_step_at_its_slots(kv_heads, index, monkeypatch):
     """`rope_cache` over more than one stage page, on a pool smaller than the stage."""
     import aiter
 
@@ -106,7 +113,7 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
         D**-0.5,
         kv_heads,
         kv_cache_dtype="fp8",
-        index_cache_dtype="fp8",
+        index_cache_dtype=index,
         rotary_emb=rope,
         q_norm=norm(),
         k_norm=norm(),
@@ -119,6 +126,9 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     stage = torch.full((6, 2, PAGE, kv_heads, D), 99.0, device=DEV)
     impl.kv_stage = stage.bfloat16()
     impl.kv_stage_slots = torch.arange(6 * PAGE, device=DEV)
+    if index == "nvfp4":
+        impl.index_cache = empty_index(pages)
+        impl.index_stage = impl.kv_stage[:, 0, :, 0].clone()
     planes = empty_planes(pages, kv_heads)
     slots = torch.randperm(pages * PAGE, device=DEV)[:tokens]
     slots[[7, 299]] = -1  # padding
@@ -135,7 +145,9 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
 
     # The same kernel writing BF16 rows straight at the slots.
     want_k = torch.zeros(pages, PAGE, kv_heads, D, device=DEV, dtype=torch.bfloat16)
-    want_v, want_index = torch.zeros_like(want_k), torch.zeros_like(impl.index_cache)
+    want_v = torch.zeros_like(want_k)
+    want_index = want_k[:, :, 0] if index == "nvfp4" else impl.index_cache
+    want_index = torch.zeros_like(want_index)
     want_q = torch.empty(tokens, heads * D, device=DEV, dtype=torch.bfloat16)
     want_index_q = torch.empty(tokens, kv_heads * D, device=DEV, dtype=torch.bfloat16)
     ((args, kw),) = calls
@@ -146,14 +158,78 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     write(*args, **kw)
     torch.cuda.synchronize()
     kept = slots[slots >= 0]
-    for (payload, scale), want in ((planes[:2], want_k), (planes[2:], want_v)):
+    written = [(planes[:2], want_k), (planes[2:], want_v)]
+    if index == "nvfp4":  # the rows of one head
+        views = [view.unsqueeze(1) for view in index_page_views(impl.index_cache)]
+        written.append((views, want_index.unsqueeze(2)))
+    else:
+        got = impl.index_cache.view(torch.uint8)
+        assert torch.equal(got, want_index.view(torch.uint8))
+    for (payload, scale), want in written:
         got = dequant(payload, scale).transpose(1, 2).flatten(0, 1)
         expected = torch.zeros_like(got)
         expected[kept] = quantize_ref(want.flatten(0, 1)[kept])
         assert torch.equal(got, expected)
     assert torch.equal(q.flatten(1), want_q)
     assert torch.equal(impl._index_q.flatten(1), want_index_q)
-    assert torch.equal(impl.index_cache.view(torch.uint8), want_index.view(torch.uint8))
+
+
+@pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize("heads", [1, 4])
+@pytest.mark.parametrize("queries", [None, 1, 8], ids=["prefill", "decode", "verify"])
+def test_a_step_selects_the_best_blocks_of_an_nvfp4_index(heads, queries):
+    """The ids and the page table, against torch: the block of a row's last token, then
+    the best before it by the largest dot of a key up to that token."""
+    from atom.model_ops.minimax_m3 import index_topk
+    from atom.model_ops.minimax_m3.nvfp4_kernels.store import index_nvfp4_store
+
+    torch.manual_seed(3)
+    pages, topk = 64, 16
+    if queries is None:
+        lens, new, longest = [300, 701, 5010], [300, 1, 40], 5010
+    else:  # a graph's bound is past every request
+        lens, new, longest = [9, 701, 5010], [queries] * 3, 8192
+    ends = [(req, lens[req] - n + i + 1) for req, n in enumerate(new) for i in range(n)]
+    keys = torch.randn(pages, PAGE, D, dtype=torch.bfloat16, device=DEV)
+    index = empty_index(pages)
+    index_nvfp4_store(keys, torch.arange(pages * PAGE, device=DEV), index)
+    table = torch.stack([torch.randperm(pages)[: -(-longest // PAGE)] for _ in new])
+    blocks = table.to(DEV, torch.int32)
+    q = torch.randn(len(ends), heads, D, dtype=torch.bfloat16, device=DEV)
+    pins = (topk, 0, 1, heads, D**-0.5, True)
+    layout = {"block_page_stride": 1, "pages_per_block": 1, "pool_index": True}
+    lens, new = torch.tensor([lens, new], dtype=torch.int32, device=DEV)
+    if queries is None:
+        starts = torch.cat([new.new_zeros(1), new.cumsum(0)]).to(torch.int32)
+        out = index_topk.minimax_m3_index_topk(
+            q, index, blocks, starts, lens, lens - new, 300, longest, *pins, **layout
+        )
+        q = q.to(torch.float8_e4m3fn)  # as aiter's scorer rounds it
+    else:
+        out = index_topk.minimax_m3_index_topk_decode(
+            q, index, blocks, lens, longest, *pins, queries, **layout
+        )
+    ids, got_table, lengths = (x.cpu() for x in out)
+    q, keys = q.float().cpu(), dequant(*index_page_views(index)).cpu()
+    want_table = torch.zeros(len(ends), heads, topk, dtype=torch.int32)
+    for row, (req, end) in enumerate(ends):
+        held = -(-end // PAGE)
+        kept, mine = min(topk, held), table[req, :held]
+        dots = q[row] @ keys[mine].flatten(0, 1).T * D**-0.5
+        dots[:, end:] = -torch.inf
+        best = dots.view(heads, held, PAGE).amax(-1)
+        best[:, -1] = torch.inf
+        picks = ids[:, row, :kept].long()
+        assert all(len(set(head)) == kept for head in picks.tolist())
+        assert (ids[:, row, kept:] == -1).all()
+        # By value, for ties: aiter's scaled WMMA adds up to its own rounding.
+        found, want = best.gather(1, picks), best.topk(kept).values
+        torch.testing.assert_close(found, want, atol=5e-2, rtol=0)
+        # The table has the last token's block at its end, and page p of head h as p * heads + h.
+        order = mine[picks.roll(-1, 1)] * heads + torch.arange(heads)[:, None]
+        want_table[row, :, :kept] = order
+        assert (lengths.view(-1, heads)[row] == (kept - held) * PAGE + end).all()
+    assert torch.equal(got_table.view_as(want_table), want_table)
 
 
 def attention_case(kv_heads, rows=96, first=0, full_pages=128, topk=16):

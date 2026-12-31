@@ -19,7 +19,7 @@ class _Runner(MemoryManagerMixin, SimpleNamespace):
 
 
 class _SparseImpl(nn.Module):
-    """`SparseMHAPagedAttentionImpl`: holds `index_cache` and the NVFP4 pool's stages.
+    """`SparseMHAPagedAttentionImpl`: holds `index_cache` and the NVFP4 pool's stage.
 
     The nesting is the whole point. MiniMax-M3's indexer slice is bound to the
     impl (`module.impl.index_cache`) while K/V go on the `Attention` around it,
@@ -32,7 +32,6 @@ class _SparseImpl(nn.Module):
         self.index_cache = torch.empty(1)
         self.kv_stage = torch.empty(1)
         self.kv_stage_slots = torch.empty(1)
-        self.index_stage = torch.empty(1)
 
 
 class _IndexerCache(nn.Module):
@@ -150,7 +149,6 @@ def test_release_kv_cache_drops_every_view_of_the_one_pool(monkeypatch):
     # The impl's, which no sibling `k_cache` announces.
     assert owner.impl.index_cache is None
     assert owner.impl.kv_stage is owner.impl.kv_stage_slots is None
-    assert owner.impl.index_stage is None
     # And the one a level up, which only shares the name, keeps its value.
     assert outer.v_scale == 0.5
 
