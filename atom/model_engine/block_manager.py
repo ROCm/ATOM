@@ -4535,7 +4535,8 @@ class BlockManager:
         return block_ids, available_end, tuple(claimed)
 
     def free_leased_blocks(self, block_ids) -> None:
-        """Return block IDs a `deallocate_partial` lease held back, to the pool.
+        """Return to the pool the blocks an offload save's lease held: kept back by
+        `deallocate_partial`, or taken when the save was dispatched.
 
         Called once the offload connector reports the exact save generation
         that read `block_ids` as source-safe (`take_source_safe_releases`) or

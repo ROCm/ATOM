@@ -1229,8 +1229,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._save_rr_last = sid
             if getattr(self, "_early_release", False):
                 # Freeze the exact token-index -> block-id mapping before a
-                # finished request clears its block table. The lease itself is
-                # activated only by `activate_block_leases` at teardown.
+                # finished request clears its block table. Only a late save
+                # leases its blocks here; the others' are leased at teardown.
                 source_block_size = getattr(self, "virtual_block_size", self.block_size)
                 start_block = saved // source_block_size
                 end_block = -(-aligned // source_block_size)  # ceil div

@@ -12,12 +12,13 @@ from types import SimpleNamespace
 
 import pytest
 import test_mooncake_store_offload as offload
+import test_multi_connector as multi
 from test_mooncake_store_offload import BLOCK, CHUNK, _config, _extra, _seq, _store
 from test_mooncake_store_state_tier import _k3_config
 from test_muse_plan_c_sa import _muse_hybrid
 from test_state_checkpoint import run_prompt
 
-from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
 from atom.kv_transfer.offload.mooncake_store import config as store
 from atom.kv_transfer.offload.mooncake_store import lazy_save
@@ -498,6 +499,22 @@ def test_what_it_cannot_run_with_is_refused(cluster, monkeypatch, why, build, fi
     config.parallel_config = SimpleNamespace(data_parallel_size=8)
     with pytest.raises(ValueError, match=why):
         _make(monkeypatch, config)
+
+
+def test_beside_a_pd_producer_a_save_goes_out_and_comes_back(lazy, monkeypatch):
+    producer = multi._InheritingPDSched((0, False))
+    producer.is_producer, producer.build_connector_meta = True, ConnectorMetadata
+    both = multi._sched([producer, lazy[1]])
+    lazy[1]._block_manager = None
+    engine = _engine(monkeypatch, both)
+    lazy = engine, lazy[1], engine.block_manager.kv
+    _released(lazy)
+    _fill(lazy[2], vacant=2)
+    metas = [both.build_connector_meta() for _ in range(lazy_save._STEPS_PER_LOOK)]
+    [request] = [r for meta in metas for r in meta.metas[1].requests]
+    free = lazy[2].num_free
+    _report(lazy, request)
+    assert lazy[2].num_free == free + len(request.block_ids)
 
 
 def test_what_it_asks_of_the_engine(cluster, monkeypatch, caplog):
