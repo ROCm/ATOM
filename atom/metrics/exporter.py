@@ -461,32 +461,26 @@ class _AtomMetricsCollector:
             metric.add_metric([], float(value))
             yield metric
 
-        host_kv = None if describe else self._exporter.host_kv_usage()
-        if describe or (host_kv is not None and host_kv[1] > 0):
-            if host_kv is not None and host_kv[1] > 0:
-                used_bytes, total_bytes = host_kv
-                ratio = min(max(used_bytes / total_bytes, 0.0), 1.0)
-            else:
-                used_bytes, total_bytes, ratio = 0, 0, 0.0
-            for name, documentation, value in (
+        if describe or "host_kv_cache_usage_ratio" in offload:
+            for name, documentation, key in (
                 (
                     "atom:host_kv_cache_usage_ratio",
                     "Fraction of host KV offload pool capacity currently allocated.",
-                    ratio,
+                    "host_kv_cache_usage_ratio",
                 ),
                 (
                     "atom:host_kv_cache_used_bytes",
                     "Bytes currently allocated in the host KV offload pool.",
-                    used_bytes,
+                    "host_kv_cache_used_bytes",
                 ),
                 (
                     "atom:host_kv_cache_total_bytes",
                     "Total capacity in bytes of the host KV offload pool.",
-                    total_bytes,
+                    "host_kv_cache_total_bytes",
                 ),
             ):
                 metric = GaugeMetricFamily(name, documentation)
-                metric.add_metric([], float(value))
+                metric.add_metric([], float(offload.get(key, 0.0)))
                 yield metric
 
         mtp = snapshot.get("mtp", {})
@@ -717,7 +711,17 @@ class AtomMetricsExporter:
             last_refresh = self._last_refresh
         # A renderer must not hold up the API loop's next update while copying
         # the engine state. The captured snapshot is immutable here.
-        return copy.deepcopy(snapshot), refresh_errors, last_refresh
+        copied = copy.deepcopy(snapshot)
+        host_kv = self.host_kv_usage()
+        if host_kv is not None and host_kv[1] > 0:
+            used_bytes, total_bytes = host_kv
+            offload = copied.setdefault("offload", {})
+            offload["host_kv_cache_used_bytes"] = used_bytes
+            offload["host_kv_cache_total_bytes"] = total_bytes
+            offload["host_kv_cache_usage_ratio"] = min(
+                max(used_bytes / total_bytes, 0.0), 1.0
+            )
+        return copied, refresh_errors, last_refresh
 
     def attach_frontend_board(self, board) -> None:
         """Export the front-end workers' silence and GC readings too.

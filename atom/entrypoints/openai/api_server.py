@@ -300,6 +300,7 @@ _stream_batch_dispatcher: StreamBatchDispatcher | None = None
 # FrontendHub that feeds the workers' requests to the engine.
 _frontend_hub_uds: str | None = None
 _frontend_hub = None
+_host_kv_poller = None
 # In a front-end worker: (FrontendStatsBoard, worker index), published on the
 # metrics cadence so the hub's /metrics covers this process too.
 _frontend_stats = None
@@ -2496,13 +2497,6 @@ async def lifespan(app: FastAPI):
     maybe_attach_gc_debug_callback("api_server")
     # A front-end worker holds no engine metrics: the hub answers /metrics.
     refresh_metrics = _frontend_hub_uds is None
-    host_kv_poller = None
-    if refresh_metrics and engine is not None:
-        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-
-        host_kv_poller = KVConnectorFactory.create_host_metrics_poller(engine.config)
-        if host_kv_poller is not None:
-            _metrics_exporter.attach_host_kv_usage(host_kv_poller.snapshot)
     if refresh_metrics:
         await _refresh_metrics_once()
     # The engine was built in `main()`, so this is the last point before the
@@ -2531,9 +2525,9 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*_background_tasks, return_exceptions=True)
         _background_tasks.clear()
         await _metrics_exporter.wait_for_render()
-        if host_kv_poller is not None:
+        if _host_kv_poller is not None:
             _metrics_exporter.attach_host_kv_usage(None)
-            host_kv_poller.close()
+            _host_kv_poller.close()
         logger.info("Server shutting down, releasing resources...")
         try:
             try:  # gRPC first: its calls end, seqs aborted, while the engine runs
@@ -5045,7 +5039,7 @@ async def set_offload_lookups(raw_request: Request):
 
 def main():
     """Main entry point for the server."""
-    global engine, encoder, _stop_grpc_server
+    global engine, encoder, _stop_grpc_server, _host_kv_poller
 
     parser = FlexibleArgumentParser(description="ATOM OpenAI API Server")
     EngineArgs.add_cli_args(parser)
@@ -5196,6 +5190,12 @@ def main():
 
     engine = engine_args.create_engine(tokenizer=tokenizer)
     _setup_stream_dispatch(args)
+
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    _host_kv_poller = KVConnectorFactory.create_host_metrics_poller(engine.config)
+    if _host_kv_poller is not None:
+        _metrics_exporter.attach_host_kv_usage(_host_kv_poller.snapshot)
 
     # Wire the batched stream-flush hook: per-seq stream callbacks only buffer
     # their chunks into a thread-local; the engine core manager's output thread
