@@ -335,6 +335,61 @@ def test_main_rank_only_stage_skipped_off_main():
     assert pipe.forward(_batch()).get("ran") is None
 
 
+class _Encode(PipelineStage):
+    parallelism = StageParallelism.MAIN_RANK_BROADCAST
+    produces = ("a",)
+
+    def forward(self, batch, config):
+        if batch.job.prompt == "bad":
+            raise ValueError("too long")
+        batch.set("a", 1)
+        return batch
+
+
+def _broadcasting(rank, received=None):
+    """A pipeline whose broadcast is recorded, and answered with ``received``."""
+
+    class _P(ComposedPipeline):
+        def build_stages(self):
+            return [_Encode()]
+
+    pipe, sent = _P(make_config()), []
+    pipe.ulysses._rank = rank
+
+    def broadcast(obj, src=0):
+        sent.append(obj)
+        return obj if rank == 0 else received
+
+    pipe.ulysses.broadcast_object = broadcast
+    return pipe, sent
+
+
+def test_a_main_rank_result_reaches_the_others():
+    pipe, sent = _broadcasting(0)
+    assert pipe.forward(_batch()).get("a") == 1
+    other, _ = _broadcasting(1, received=sent[0])
+    assert other.forward(_batch()).get("a") == 1
+
+
+def test_a_main_rank_failure_reaches_the_others():
+    """They are already waiting, so rank 0 has to broadcast before it raises."""
+    pipe, sent = _broadcasting(0)
+    with pytest.raises(ValueError, match="too long"):
+        pipe.forward(DiffusionBatch(job=DiffusionJob(prompt="bad")))
+    other, _ = _broadcasting(1, received=sent[0])
+    with pytest.raises(RuntimeError, match="_Encode failed on rank 0.*too long"):
+        other.forward(_batch())
+
+
+def test_progress_reaches_the_job_and_the_listener():
+    batch, seen = _batch(), []
+    batch.report_progress(1, 4)
+    batch.meta["on_progress"] = lambda *a: seen.append(a)
+    batch.report_progress(2, 4)
+    assert (batch.job.current_step, batch.job.total_steps) == (2, 4)
+    assert seen == [(2, 4)]
+
+
 # ── runner ────────────────────────────────────────────────────────────────
 
 

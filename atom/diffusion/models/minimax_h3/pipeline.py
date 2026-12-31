@@ -639,23 +639,6 @@ class PackedSequenceStage(PipelineStage):
         return batch
 
 
-def _progress_reporter(batch: DiffusionBatch):
-    """Record denoise progress on the job and forward it to any listener.
-
-    The job field is what an in-process caller polls; the listener is how the
-    serving worker pushes progress to the API process without the denoise loop
-    knowing a socket exists.
-    """
-    sink = batch.meta.get("on_progress")
-
-    def report(step: int, total: int) -> None:
-        batch.job.current_step = step
-        if sink is not None:
-            sink(step, total)
-
-    return report
-
-
 class DenoiseStage(PipelineStage):
     """The hot loop: 49 collectively-parallel DiT steps."""
 
@@ -705,7 +688,7 @@ class DenoiseStage(PipelineStage):
             refined_prompt_embeds_length=text_len,
             rope_cache=rope_cache,
             scheduler=MiniMaxH3EulerAncestralEta0Scheduler(),
-            progress=_progress_reporter(batch),
+            progress=batch.report_progress,
         )
         batch.set("denoised_video", video)
         batch.set("denoised_audio", audio)

@@ -41,7 +41,8 @@ class VideoCreateRequest(BaseModel):
     model: str | None = None
     conditions: list[dict[str, Any]] = Field(default_factory=list)
     target: dict[str, Any] = Field(default_factory=dict)
-    num_inference_steps: int = 50
+    num_inference_steps: int | None = Field(default=None, ge=1)
+    """None: the server's ``--num-inference-steps``, else the model's default."""
     seed: int | None = None
     seconds: float | None = None
 
@@ -90,7 +91,8 @@ def create_video(body: VideoCreateRequest, request: Request) -> VideoResponse:
         task=body.task,
         conditions=body.conditions,
         target=target,
-        num_inference_steps=body.num_inference_steps,
+        num_inference_steps=body.num_inference_steps
+        or engine.config.num_inference_steps,
         seed=body.seed,
     )
     try:

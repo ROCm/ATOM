@@ -33,6 +33,7 @@ from atom.diffusion.engine.protocol import (
     OutputType,
     RequestType,
 )
+from atom.diffusion.examples.dummy_pipeline import DummyPipeline
 from atom.diffusion.request import DiffusionJob, JobStatus
 from atom.process_env import setup_diffusion_worker_process
 
@@ -817,3 +818,49 @@ def test_a_malformed_index_is_a_missing_one(tmp_path):
 
     tmp_path.joinpath("model_index.json").write_text("{not json")
     assert pipeline_class_for_checkpoint(str(tmp_path)) is None
+
+
+# default step count: the pipeline's, unless the server or the request sets one
+
+
+class ShortPipeline(DummyPipeline):
+    default_inference_steps = 7
+
+
+@pytest.mark.parametrize(
+    "flags, asked, steps",
+    [
+        ([], {}, 7),
+        (["--num-inference-steps", "9"], {}, 9),
+        (["--num-inference-steps", "9"], {"num_inference_steps": 4}, 4),
+    ],
+)
+def test_steps_come_from_the_request_then_the_flag_then_the_pipeline(
+    flags, asked, steps
+):
+    fastapi = pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    from atom.diffusion.entrypoints.diffusion_server import (
+        build_parser,
+        config_from_args,
+    )
+    from atom.diffusion.entrypoints.video_api import router
+
+    pipeline = f"{__name__}.ShortPipeline"
+    args = build_parser().parse_args(
+        ["--model", "/m", PIPELINE_ARG_NAME, pipeline, *flags]
+    )
+    jobs = []
+    app = fastapi.FastAPI()
+    app.state.engine = SimpleNamespace(
+        config=config_from_args(args), submit=jobs.append
+    )
+    app.include_router(router)
+    client = TestClient(app)
+    body = {"prompt": "a dog", "task": "t2va"}
+    assert client.post("/v1/videos", json={**body, **asked}).status_code == 202
+    assert jobs[0].num_inference_steps == steps
+    bad = {**body, "num_inference_steps": 0}
+    assert client.post("/v1/videos", json=bad).status_code == 422
