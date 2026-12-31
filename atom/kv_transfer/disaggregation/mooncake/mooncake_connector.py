@@ -2888,7 +2888,10 @@ class MooncakeConnector(KVConnectorBase):
                             # save without a handoff or cancellation: the
                             # scheduler took a fresh claim), or the finished
                             # request keeps its blocks and state slot forever.
-                            # A repeat is dropped by the quorum's tombstones.
+                            # The save sent again at the first forward
+                            # (`_send_changed_table`) counts as one here, though
+                            # no new claim was taken for it. A repeat is dropped
+                            # by the quorum's tombstones.
                             allocation = (
                                 meta.prefill_handoff is None
                                 and not meta.prefill_aborted

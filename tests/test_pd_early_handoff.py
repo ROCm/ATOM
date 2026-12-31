@@ -593,6 +593,18 @@ def test_blocks_changed_before_the_first_forward_are_named_again(
     assert p.build_connector_meta().reqs_to_save[seq.id].local_block_ids == [3]
 
 
+def test_unchanged_blocks_are_not_named_again(monkeypatch, seq_factory):
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    seq = seq_factory(_prompt(1), kv_transfer_params=p_params("same"))
+    seq.block_table = new_block_table([0])
+    p.update_state_after_alloc(seq)
+    assert seq.id in p.build_connector_meta().reqs_to_save
+    p.note_scheduled_tokens({seq.id: seq}, [1])
+    assert seq.id not in p.build_connector_meta().reqs_to_save
+
+
 @pytest.mark.parametrize("cleanup", ["answer", "cancel", "forget", "abort"])
 def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cleanup):
     from atom.model_engine.sequence import SequenceStatus, new_block_table

@@ -3,9 +3,10 @@
 
 """CPU-side publication and lifetime of a Mooncake chunked prefill.
 
-The block table is allocated once. Publications describe completed forwards,
-not the scheduler's (possibly already advanced) live sequence. Each consumer
-has its own cursor into this table. No network or GPU dependency lives here.
+The block table is fixed once a reader has claimed it and may be replaced
+before that. Publications describe completed forwards, not the scheduler's
+(possibly already advanced) live sequence. Each consumer has its own cursor
+into this table. No network or GPU dependency lives here.
 """
 
 from __future__ import annotations
@@ -58,7 +59,8 @@ class PrefillHandoff:
 class ChunkedPrefill:
     """Track chunk publication and source lifetime for one prefill on a P worker.
 
-    The full block table stays fixed; each consumer advances its own cursor.
+    The full block table is fixed once a reader has claimed it and may be replaced
+    before that (`replace_blocks`); each consumer advances its own cursor.
     A condition variable coordinates chunk/handoff waits and reader exit.
     Callers handle GPU synchronization and RDMA.
     """

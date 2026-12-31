@@ -313,6 +313,12 @@ def test_blocks_replaced_under_a_running_send_cancel_it():
     }
 
 
+def test_replaced_blocks_must_cover_the_prompt():
+    state = ChunkedPrefill(1, [4, 9], 8, 4)
+    with pytest.raises(ValueError, match="does not cover the prompt"):
+        state.replace_blocks([4])
+
+
 def test_fanout_and_duplicate_write_request_keep_independent_cursors():
     c, state, req, _, _ = producer()
     req["consumer_tp_size"] = 2
