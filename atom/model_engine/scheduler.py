@@ -1759,7 +1759,7 @@ class Scheduler:
     ) -> bool | None:
         """`_resolve_waiting_remote_kv`'s answer for `seq`, without resolving
         it: None for a receive still in flight, True for one whose KV landed,
-        False for any other request. A failed receive, which admission
+        False for any other request. A failed tier load, which admission
         recomputes locally, is None and makes `admission` uncertain."""
         if seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS:
             return False
@@ -1875,7 +1875,7 @@ class Scheduler:
         count as evictable, its fork state slot as free).
 
         `is_uncertain`: a request whose fit only admission can tell came up (a
-        connector query for the remote-load seats, a failed receive's
+        connector query for the remote-load seats, a failed tier load's
         recompute); with `stop_when_uncertain` the walk ends there, else it
         goes on as if the request ran no load. `is_budget_stopped`: it stopped
         where the budget left cannot take the next request. `first_only`
@@ -2080,7 +2080,7 @@ class Scheduler:
             needs_remote_load = False  # without a tier only a receive loads
 
         if admission.is_no_prefill_only and not needs_remote_load:
-            # Nothing to load after all (a failed receive's recompute): a
+            # Nothing to load after all (a failed tier load's recompute): a
             # local prefill.
             return _PARK_COUNTED
         if (
@@ -5017,13 +5017,9 @@ class Scheduler:
 
     def _no_media_rejection(self) -> str:
         """Why a decode leg whose media its prefill kept ends here: its KV is
-        lost, or this instance is no P/D decode and never receives any. An
-        offload tier runs beside a P/D producer only (`validate_multi_config`)."""
-        if (
-            self.kv_connector is None
-            or self._connector_flag("is_offload")
-            or self._connector_flag("is_producer")
-        ):
+        lost, or this instance is no P/D decode (only one's connector sets
+        `runs_no_prefill`) and never receives any."""
+        if self.kv_connector is None or self.kv_connector.runs_no_prefill is None:
             return SERVER_ABORT_REASON + NO_KV_RECEIVER
         return _NO_MEDIA_REJECTION
 

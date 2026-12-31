@@ -24,6 +24,7 @@ from atom.entrypoints.openai.protocol import (
     ChatMessage,
     CompletionRequest,
 )
+from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.model_engine.multimodal_runtime import multimodal_cache_seed
 from atom.model_engine.request import KV_LOST, NO_KV_RECEIVER, server_abort
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -904,6 +905,7 @@ def _pd_connector(scheduler, **methods):
     scheduler.kv_connector = _ConnectorNamespace(
         is_producer=False, is_offload=False, **methods
     )
+    set_pd_admission_hooks(scheduler.kv_connector)
 
 
 def _received_image_decode(scheduler, seq_factory, **connector):
@@ -951,9 +953,10 @@ def _image_decode_on_way_in(way_in, scheduler, seq_factory):
         # Taken back after its receive was queued, which ends the connector's
         # remote-prefill answer: its next query finds nothing to load.
         _pd_connector(scheduler, get_num_new_matched_tokens=lambda _seq: (0, False))
-    elif way_in == "producer":
+    elif way_in in ("producer", "pool_alone"):
+        # `umbp_pool` alone is neither a producer nor an offload tier.
         scheduler.kv_connector = _ConnectorNamespace(
-            is_producer=True,
+            is_producer=way_in == "producer",
             is_offload=False,
             get_num_new_matched_tokens=lambda _seq: (0, False),
         )
@@ -995,6 +998,7 @@ def _image_decode_on_way_in(way_in, scheduler, seq_factory):
     [
         ("no_connector", NO_KV_RECEIVER),
         ("producer", NO_KV_RECEIVER),
+        ("pool_alone", NO_KV_RECEIVER),
         ("failed_receive", KV_LOST),
         ("requeued", KV_LOST),
         ("preempted", KV_LOST),

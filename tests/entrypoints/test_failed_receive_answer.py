@@ -13,6 +13,7 @@ from conftest import MockConfig
 
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.streaming_dispatch import StreamBatchDispatcher
+from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.engine_core_mgr import CoreManager
 from atom.model_engine.scheduler import Scheduler
@@ -50,6 +51,7 @@ def decode(monkeypatch):
             (0, False) if seq.media_on_prefill_instance else (len(seq.token_ids), True)
         ),
     )
+    set_pd_admission_hooks(sched.kv_connector)
     manager = CoreManager.__new__(CoreManager)
     manager.label, manager._seq_id_to_callback = "test", {}
     aborted = []
