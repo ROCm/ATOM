@@ -103,11 +103,11 @@ def prepare_config(model, tokenizer=None, **kwargs):
 
 
 class LLMEngine:
-
     def __init__(self, model, tokenizer=None, **kwargs):
         config, self.tokenizer = prepare_config(model, tokenizer, **kwargs)
         self.config = config
         self._recapture = EngineRecapture()
+        self._host_kv_poller = None
         # Whether this engine's launch uses a weight cache daemon: asked once,
         # before its engines start, whose ranks then map that daemon's weights.
         self._weight_session = (
@@ -160,6 +160,11 @@ class LLMEngine:
             logger.info(f"KV transfer config loaded: {config.kv_transfer_config}")
         except json.JSONDecodeError:
             config.kv_transfer_config = {}
+        from atom.kv_transfer.offload.mooncake_store.master_metrics import (
+            build_host_kv_metrics_poller,
+        )
+
+        self._host_kv_poller = build_host_kv_metrics_poller(config)
         logger.info(
             f"LLMEngine init with {self.data_parallel_size} data parallel ranks"
         )
@@ -169,6 +174,9 @@ class LLMEngine:
 
     def close(self):
         """Shut down engine and release all GPU resources."""
+        if getattr(self, "_host_kv_poller", None) is not None:
+            self._host_kv_poller.close()
+            self._host_kv_poller = None
         if self._weight_session:
             # Its daemon counts this launch among its servers no more.
             weight_session.close_session()
@@ -670,10 +678,39 @@ class LLMEngine:
             "lookups_skipped_by_memo",
             "suppressed_load_retries",
         )
-        offload_totals = {
+        offload_totals: dict[str, int | float] = {
             key: sum(int(stats.get(key, 0)) for stats in offload_rank_stats)
             for key in offload_keys
         }
+        host_kv = (
+            self._host_kv_poller.snapshot()
+            if getattr(self, "_host_kv_poller", None) is not None
+            else None
+        )
+        if host_kv is None:
+            rank_totals = [
+                (
+                    int(stats["host_kv_cache_used_bytes"]),
+                    int(stats["host_kv_cache_total_bytes"]),
+                )
+                for stats in offload_rank_stats
+                if "host_kv_cache_used_bytes" in stats
+                and "host_kv_cache_total_bytes" in stats
+                and int(stats["host_kv_cache_total_bytes"]) > 0
+            ]
+            if rank_totals:
+                host_kv = (
+                    sum(used for used, _ in rank_totals),
+                    sum(total for _, total in rank_totals),
+                )
+        if host_kv is not None:
+            used_bytes, total_bytes = host_kv
+            if total_bytes > 0:
+                offload_totals["host_kv_cache_used_bytes"] = used_bytes
+                offload_totals["host_kv_cache_total_bytes"] = total_bytes
+                offload_totals["host_kv_cache_usage_ratio"] = min(
+                    max(used_bytes / total_bytes, 0.0), 1.0
+                )
 
         return {
             "enabled": bool(rank_stats),

@@ -461,6 +461,28 @@ class _AtomMetricsCollector:
             metric.add_metric([], float(value))
             yield metric
 
+        if describe or "host_kv_cache_usage_ratio" in offload:
+            for name, documentation, key in (
+                (
+                    "atom:host_kv_cache_usage_ratio",
+                    "Fraction of host KV offload pool capacity currently allocated.",
+                    "host_kv_cache_usage_ratio",
+                ),
+                (
+                    "atom:host_kv_cache_used_bytes",
+                    "Bytes currently allocated in the host KV offload pool.",
+                    "host_kv_cache_used_bytes",
+                ),
+                (
+                    "atom:host_kv_cache_total_bytes",
+                    "Total capacity in bytes of the host KV offload pool.",
+                    "host_kv_cache_total_bytes",
+                ),
+            ):
+                metric = GaugeMetricFamily(name, documentation)
+                metric.add_metric([], float(offload.get(key, 0.0)))
+                yield metric
+
         mtp = snapshot.get("mtp", {})
         for name, documentation, value in (
             (

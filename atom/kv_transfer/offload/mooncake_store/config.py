@@ -32,6 +32,7 @@ class StorePool(NamedTuple):
 
     master: str
     metadata: str
+    metrics_port: int | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,9 @@ class MooncakeStoreOffloadConfig:
     # First port of the workers' Mooncake HTTP metrics (`worker_metrics_port`);
     # None serves none.
     worker_metrics_port_base: int | None = None
+    # HTTP admin/metrics port of the shared Mooncake master (`--metrics_port`);
+    # None auto-detects ATOM's default (26090 / metadata+10) and Mooncake's 9003.
+    master_metrics_port: int | None = None
 
     @property
     def load_pool_bytes(self) -> int:
@@ -76,7 +80,14 @@ class MooncakeStoreOffloadConfig:
         """Every distinct ``(master, metadata)`` a lookup must ask."""
         if not self.pools:
             return [self.pool_of(None)]
-        return sorted(set(self.pools.values()))
+        return sorted(
+            set(self.pools.values()),
+            key=lambda p: (
+                p.master,
+                p.metadata,
+                -1 if p.metrics_port is None else p.metrics_port,
+            ),
+        )
 
     def pool_of(self, nic: str | None) -> StorePool:
         """The pool of the worker whose Store client uses RDMA device ``nic``.
@@ -85,7 +96,9 @@ class MooncakeStoreOffloadConfig:
             ValueError: Per-NIC pools have none for ``nic``.
         """
         if not self.pools:
-            return StorePool(str(self.master), str(self.metadata))
+            return StorePool(
+                str(self.master), str(self.metadata), self.master_metrics_port
+            )
         pool = self.pools.get(nic)
         if pool is None:
             raise ValueError(
@@ -137,12 +150,20 @@ def parse_mooncake_store_config(
     pools = _pools(values.get("pools"))
     master = values.get("master")
     metadata = values.get("metadata")
+    master_metrics_port = _optional_port(
+        "mooncake_store.master_metrics_port", values.get("master_metrics_port")
+    )
     if pools:
         if master is not None or metadata is not None:
             raise ValueError(
                 "set either mooncake_store.master and mooncake_store.metadata "
                 "(one shared pool) or mooncake_store.pools (one pool per NIC), "
                 "not both"
+            )
+        if master_metrics_port is not None:
+            raise ValueError(
+                "set metrics_port per entry inside mooncake_store.pools "
+                "instead of mooncake_store.master_metrics_port"
             )
         if protocol != "rdma":
             raise ValueError(
@@ -202,6 +223,7 @@ def parse_mooncake_store_config(
                 "mooncake_store.worker_metrics_port_base", port_base, minimum=1
             )
         ),
+        master_metrics_port=master_metrics_port,
     )
 
 
@@ -382,8 +404,18 @@ def _pools(value: Any) -> dict[str, StorePool]:
         pools[offcfg._strict_text(name, device)] = StorePool(
             _address(f"{name}.master", pool.get("master")),
             offcfg._strict_text(f"{name}.metadata", pool.get("metadata")),
+            _optional_port(f"{name}.metrics_port", pool.get("metrics_port")),
         )
     return pools
+
+
+def _optional_port(name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    port = offcfg._strict_integer(name, value, minimum=1)
+    if port > 65535:
+        raise ValueError(f"{name} must be <= 65535, got {port}")
+    return port
 
 
 def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
