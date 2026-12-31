@@ -1781,6 +1781,7 @@ def _budgeted_runner(
     runner.state_runtime = DEFAULT_STATE_RUNTIME
     runner.config = SimpleNamespace(
         hf_config=SimpleNamespace(head_dim=128),
+        kv_block_residue_classes=1,
         enable_mixed_prefill_decode=True,
         enforce_eager=False,
         max_num_seqs=4,
@@ -1857,6 +1858,25 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
     assert result["keeps_request_state"] is keeps_request_state
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1
+
+
+@pytest.mark.parametrize("classes, blocks", [(1, 60), (4, 60), (7, 56)])
+def test_get_num_blocks_keeps_a_whole_number_of_blocks_a_residue_class(
+    monkeypatch, runner_module, classes, blocks
+):
+    """A split index cache holds `blocks / classes` pages a rank, so the count
+    and the pool plan it was sized by round down together."""
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.config.kv_block_residue_classes = classes
+    result = runner.get_num_blocks()  # 60 blocks fit
+    assert result["num_kvcache_blocks"] == blocks
+    assert list(result["pool_entries"].values()) == [blocks]
 
 
 def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(

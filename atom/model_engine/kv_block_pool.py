@@ -315,12 +315,18 @@ def make_block_pool(
     reserve_null_block: bool = False,
     kv_connector: Any = None,
     retain_waiting_prefix: bool = False,
+    residue_classes: int = 1,
 ) -> KVBlockPool:
     """The scheduler-side pool: the connector's if it provides one, else ATOM's.
 
     `retain_waiting_prefix` (decided in `Scheduler.__init__`) builds ATOM's
     as a `RetainingBlockPool`; a connector's pool orders no claims, and the
-    scheduler then runs no retention."""
+    scheduler then runs no retention.
+
+    ``residue_classes`` > 1 (MiniMax-M3's split index cache) needs ATOM's
+    `ResidueClassBlockPool`, which hands out a block by its id's residue; a
+    connector's pool cannot. It orders no claims either, so the scheduler asks
+    for one of the two."""
     if kv_connector is not None:
         pool = kv_connector.make_block_pool(
             config,
@@ -332,16 +338,35 @@ def make_block_pool(
             reserve_null_block=reserve_null_block,
         )
         if pool is not None:
+            if residue_classes > 1:
+                raise NotImplementedError(
+                    f"{type(kv_connector).__name__} provides its own block pool, "
+                    "which cannot place blocks by residue class "
+                    "(ATOM_M3_INDEX_CACHE_SPLIT)"
+                )
             return pool
-    from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
+    from atom.model_engine.block_pool import (
+        BlockPool,
+        ResidueClassBlockPool,
+        RetainingBlockPool,
+    )
 
+    kwargs = {
+        "on_evict": on_evict,
+        "cache_policy": cache_policy,
+        "protected_ratio": protected_ratio,
+        "on_remap": on_remap,
+        "reserve_null_block": reserve_null_block,
+    }
+    # Decided once: the default pool keeps `BlockPool`'s per-block path.
+    if residue_classes > 1:
+        if retain_waiting_prefix:
+            raise ValueError("a residue-class pool orders no waiting claims")
+        return ResidueClassBlockPool(
+            num_blocks, residue_classes=residue_classes, **kwargs
+        )
     return (RetainingBlockPool if retain_waiting_prefix else BlockPool)(
-        num_blocks,
-        on_evict=on_evict,
-        cache_policy=cache_policy,
-        protected_ratio=protected_ratio,
-        on_remap=on_remap,
-        reserve_null_block=reserve_null_block,
+        num_blocks, **kwargs
     )
 
 

@@ -246,6 +246,10 @@ class KVTransferRegion:
     # and list positions are process-local implementation details; a named role
     # makes equal-sized planes distinguishable across code versions.
     semantic_role: str | None = None
+    # `(splits, rank)`: this rank holds unit `i` only when `i % splits == rank`,
+    # at `base_addr + (i // splits) * unit_bytes` (MiniMax-M3's index cache
+    # under ATOM_M3_INDEX_CACHE_SPLIT). A producer writes only those units there.
+    unit_split: tuple[int, int] | None = None
 
     @staticmethod
     def unit_offset(

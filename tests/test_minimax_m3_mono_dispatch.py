@@ -77,6 +77,8 @@ def test_nvfp4_caches_are_supported_together_only(native):
         ({"kv_cache_dtype": "fp4"}, "kv cache fp4"),
         ({"index_cache_dtype": "bf16"}, "index cache"),
         ({"kv_cache_block_size": 16}, "block size"),
+        # a split index cache is addressed by rank row, not by KV slot and page
+        ({"kv_block_residue_classes": 4}, "ATOM_M3_INDEX_CACHE_SPLIT"),
         ({"max_model_len": (1 << 20) + 1}, "max_model_len"),
         ({"enable_tbo": True, "enable_tbo_decode": True}, "decode TBO"),
         (

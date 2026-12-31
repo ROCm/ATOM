@@ -182,6 +182,49 @@ def test_stage_fills_each_tp4_rank_with_its_head(
     assert len(producer._unit_plans) == 4  # one plan per consumer rank
 
 
+@pytest.mark.parametrize("slot", [False, True])
+def test_a_split_region_is_written_once_at_its_rank_row(slot, monkeypatch):
+    """A consumer rank that holds only its part of the index cache gets block
+    `b` at row `b // P`, on rank `b % P` alone; its KV regions get every block
+    at `b`. With `slot`, the path a draft window ring takes."""
+    mem, src_ids, dst_ids, splits, units = _Memory(), [3, 1, 2], [5, 2, 1], 4, 8
+    pages = stage_pages([*range(LAYERS), MTP], 1)
+    producer = _producer(pages, mem, 1, (LAYERS,), 0, monkeypatch)
+    for rank in range(splits):
+        bases = [mem.add(units * p.region.unit_bytes, False) for p in pages]
+        request = _request(pages, bases, rank)
+        request["consumer_region_splits"] = [
+            [splits, rank] if p.unit_spec.field == "index" else None for p in pages
+        ]
+        if slot:
+            assert producer._execute_block_slot_transfer(
+                _slot_request(request),
+                "consumer",
+                src_ids,
+                dst_ids,
+                {"slot_index": 0},
+                f"req-{rank}",
+            )
+        else:
+            assert producer._execute_block_transfer(
+                request, "consumer", src_ids, dst_ids, f"req-{rank}"
+            )
+        fields = set()
+        for page, src_base, dst_base in zip(pages, producer.kv_caches_base_addr, bases):
+            size = page.region.unit_bytes
+            src = mem.at(src_base, 4 * size).reshape(4, -1)
+            want = np.zeros((units, size), np.uint8)
+            fields.add(page.unit_spec.field)
+            for s, d in zip(src_ids, dst_ids):
+                if page.unit_spec.field != "index":
+                    want[d] = src[s]
+                elif d % splits == rank:
+                    want[d // splits] = src[s]
+            dst = mem.at(dst_base, units * size).reshape(units, -1)
+            assert np.array_equal(dst, want), (rank, page.unit_spec)
+        assert "index" in fields and len(fields) > 1
+
+
 def test_equal_tp_pairs_named_widths_after_the_wire(monkeypatch):
     # One spelling on both ends, still equal once msgpack turned its tuples to lists.
     page = page_region(
