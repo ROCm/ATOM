@@ -177,7 +177,7 @@ def test_a_scheduling_pass_reports_the_prefix_it_copied_in(
 ):
     """With KV events on, the pass that indexes a landed copy reports its
     blocks as stored, under the hashes the rank that computed them stored
-    them by: the scheduler is the only caller of `poll_shared_fetches`."""
+    them by: a pass starts with `poll_shared_fetches`."""
     events = KVEventsConfig(enable=True, publisher="null")
     peer = BlockManager(_config(kv_events_config=events), kv_connector=ranks())
     computed = seq_factory(PROMPT)

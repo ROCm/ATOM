@@ -546,26 +546,31 @@ class ReservedOrder(ArrivalOrder):
     def arrange_waiting(self, sched: Scheduler) -> None:
         if not sched.waiting:
             return
-        bm = sched.block_manager
+        reservations = sched.block_manager.prefix_copies
         self._reserve(sched)
-        ready = [seq for seq in sched.waiting if not bm.shared_prefix_pending(seq)]
+        # Only a request that has reserved can be ready: the queue is not asked.
+        ready = reservations.ready()
         if self._leaves_room(sched, ready):
             # The step has room for a request nothing has to be copied for:
             # hear now what the other pools hold, not a step later.
-            bm.poll_shared_fetches(wait_asks=True)
+            sched.block_manager.poll_shared_fetches(wait_asks=True)
+            ready = reservations.ready()
         # Admission walks past a few heads only (`_prefix_bypass_limit`). One
         # reserved behind more of them would never run, and would hold for good
-        # the room they wait for.
-        ordered = sorted(sched.waiting, key=bm.shared_prefix_pending)
-        sched.waiting.clear()
-        sched.waiting.extend(ordered)
+        # the room they wait for. The next steps mostly find them in front.
+        ready_ids = {seq.id for seq in ready}
+        heads = itertools.islice(sched.waiting, len(ready_ids))
+        if any(seq.id not in ready_ids for seq in heads):
+            ordered = sorted(sched.waiting, key=lambda seq: seq.id not in ready_ids)
+            sched.waiting.clear()
+            sched.waiting.extend(ordered)
 
     def _reserve(self, sched: Scheduler) -> None:
         reservations = sched.block_manager.prefix_copies
-        for seq in sched.waiting:
+        for seq in reservations.reserved():
             # Aborted in place; or decode took back its room for this one, and
             # may have it for a later one first, which needs what is held here.
-            if reservations.is_reserved(seq) and (
+            if (
                 seq.status == SequenceStatus.ABORTED
                 or not reservations.is_pending(seq)
                 and sched._held_at_admission_gate(seq)

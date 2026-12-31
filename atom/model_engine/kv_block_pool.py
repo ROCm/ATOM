@@ -249,11 +249,11 @@ class KVBlockPool(ABC):
     def poll_fetches(
         self, *, wait_asks: bool = False
     ) -> list[tuple[Hashable, list[int]]]:
-        """Index what finished background copies brought in. Once per
-        scheduling pass, before any prefix walk. For each owner whose copy
-        finished, or whose ask brought none: which of the hashes it asked for are now indexed, by their
-        position among them. `wait_asks`: wait for the answers still out
-        (`ask_async`), not for the copies."""
+        """Index what finished background copies brought in. A scheduling pass
+        calls it before its first prefix walk, and may again with `wait_asks`:
+        wait for the answers still out (`ask_async`), not for the copies. For each
+        owner whose copy finished, or whose ask brought none: which of the hashes
+        it asked for are now indexed, by their position among them."""
         return []
 
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:

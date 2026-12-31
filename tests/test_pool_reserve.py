@@ -187,7 +187,7 @@ def test_requests_reserve_by_arrival_and_only_the_steps_ahead(make, passes, ahea
 def test_admission_reaches_one_reserved_behind_many(make, monkeypatch):
     """D has room for one of twenty only, then for the last instead."""
     _, b = make(blocks=400)
-    seqs = [request(i, 20) for i in range(1, 21)]
+    seqs = [request(i, 2) for i in range(1, 21)]
     ready = {seqs[3].id}
     monkeypatch.setattr(
         b.sched.kv_connector, "admission_ready", lambda seq: seq.id in ready
@@ -204,6 +204,9 @@ def test_admission_reaches_one_reserved_behind_many(make, monkeypatch):
     assert reserved(b, seqs) == [19]
     b.step()
     assert list(b.hits) == [seqs[-1].id]
+    ready = {seqs[12].id}
+    b.step()  # reserves, hears that nobody has its prefix, and starts
+    assert list(b.hits) == [seqs[-1].id, seqs[12].id]
 
 
 def test_a_step_waits_for_the_answers_only_while_it_has_room(make):
@@ -215,8 +218,9 @@ def test_a_step_waits_for_the_answers_only_while_it_has_room(make):
     b.sched.max_num_seqs = seats
     b.step()
     assert first.id in b.hits  # nobody has its prefix: it starts at once
-    b.sched.add(request(2, 10 * STEP))
+    b.sched.add(long := request(2, 10 * STEP))
     b.step()
+    assert long.is_partial_prefill
     b.sched.add(request(3, 2))
     b.sched.schedule()
     assert not b.asks[0].done()  # the long one fills the step

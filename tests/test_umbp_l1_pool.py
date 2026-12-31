@@ -24,6 +24,7 @@ import os
 import random
 import time
 from collections import OrderedDict
+from threading import current_thread
 
 import pytest
 from conftest import MockConfig
@@ -909,6 +910,21 @@ class TestBackgroundFetch:
         mine = cache(b, [1])  # computed here before the copy is indexed
         self.wait(b, "s")
         assert b.lookup(1) == mine[0] and b.num_indexed == 1 and b.num_used == 0
+
+    def test_an_ask_runs_on_a_thread_of_its_own_until_the_pool_closes(self, pools):
+        a, b = pools
+        cache(a, [1, 2])
+        threads = []
+        probe = b._probe
+        b._probe = lambda keys: threads.append(current_thread().name) or probe(keys)
+        assert b.ask_async("s", [1, 2], lambda i: toks(i))
+        b.poll_fetches(wait_asks=True)
+        assert [name.rsplit("_", 1)[0] for name in threads] == ["umbp-ask"]
+        self.wait(b, "s")
+        assert b.lookup(1) != -1 and b.lookup(2) != -1
+        b.close()
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            b.ask_async("t", [1], lambda i: toks(i))
 
     def test_the_pool_keeps_allocating_while_a_copy_runs(self, pools):
         a, b = pools

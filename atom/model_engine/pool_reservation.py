@@ -109,6 +109,13 @@ class PoolReservations(PrefixCopies):
             bm.fetch_shared_prefix(seq, ask)
         return True
 
+    def reserved(self) -> list[Sequence]:
+        return [reservation.seq for reservation in self._reservations.values()]
+
+    def ready(self) -> list[Sequence]:
+        """Those reserved whose copy is here."""
+        return [seq for seq in self.reserved() if not self.is_pending(seq)]
+
     def is_reserved(self, seq: Sequence) -> bool:
         return seq.id in self._reservations
 
