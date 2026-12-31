@@ -116,6 +116,17 @@ def test_the_cudagraph_mode_keys_the_compile_cache():
     assert full != hybrid
 
 
+def test_the_m3_nvfp4_pool_keys_the_compile_cache(monkeypatch):
+    # Over the pool a sparse layer traces another attention op and hands o_proj codes
+    # and scales. A restart with the other setting must not load that graph.
+    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+    on = _hash()
+    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "0")
+    off = _hash()
+    monkeypatch.delenv("ATOM_M3_SPARSE_KV_NVFP4")
+    assert on != off == _hash()
+
+
 def test_the_m3_tp1_prefill_switch_keys_the_compile_cache(monkeypatch):
     # The TP1 prefill path traces other ops on a P/D prefill producer where its
     # switch is on (`tp1_prefill.model_enabled`).
