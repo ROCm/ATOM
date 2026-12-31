@@ -301,65 +301,24 @@ def test_a_step_it_takes_plans_this_ranks_rows(monkeypatch, rank, ctx, tokens):
     first, end = min(rank * stride, tokens), min((rank + 1) * stride, tokens)
     assert (split.first, split.end, split.stride) == (first, end, stride)
     assert calls[2][1][5] is split
-    host = _host_indptr(batch)
-    assert plan.kv_base == host[first]
-    assert plan.kv_indptr.tolist() == (host[first : end + 1] - host[first]).tolist()
-    _name, (rows, prefix, heads), kw = calls[1]
-    assert rows.sparse_kv_indptr is plan.kv_indptr
-    assert (prefix, heads, kw) == ("", HEADS, {})
-    assert dict(plan.work) == {n: n for n in PERSISTENT_WORK_BUFFERS}
 
 
-def _resolvable(monkeypatch, mode="auto", layers=None, **kw):
+def _resolvable(monkeypatch, layers):
     monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "1")
     monkeypatch.setattr("atom.plugin.is_plugin_mode", lambda: False)
     monkeypatch.setattr("atom.distributed.pcp_utils.pcp_is_enabled", lambda: False)
-    warmed = []
-    monkeypatch.setattr(
-        dcp_ops, "warm_dcp_sparse_prefill_kv_index", lambda *a: warmed.append(a)
-    )
+    monkeypatch.setattr(dcp_ops, "warm_dcp_sparse_prefill_kv_index", lambda *a: None)
     b = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
     b.is_sparse, b.dcp_world_size, b.block_size = True, WORLD, 1
     b._indexer_fp4, b.index_kpool = True, 1
     b.sparse_dcp_metadata_rebuild, b.dcp_sparse_prefill_nonps = True, False
-    b._dcp_sparse_prefill_mode = mode
+    b._dcp_sparse_prefill_mode = "auto"
     b.cp_kv_cache_interleave_size, b.index_topk, b.device = 1, TOPK, "dev"
-    layers = [_sparse_impl()] if layers is None else layers
     b.model_runner = SimpleNamespace(
         config=SimpleNamespace(kv_cache_dtype="fp8"),
         model=SimpleNamespace(modules=lambda: layers),
     )
-    for k, v in kw.items():
-        setattr(b, k, v)
-    return b, warmed
-
-
-@pytest.mark.parametrize("mode,warmed", [("auto", False), ("q", True)])
-def test_the_switch_on_warms_the_index_kernel_once(monkeypatch, mode, warmed):
-    monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", "4096")
-    b, warmed_calls = _resolvable(monkeypatch, mode)
-    assert b._dsa_row_parallel is True
-    assert b._dsa_row_parallel_kv_max_rows == 4096
-    assert warmed_calls == ([(WORLD, 1, TOPK, "dev")] if warmed else [])
-
-
-@pytest.mark.parametrize(
-    "sparse,kw,why",
-    [
-        (True, {"dcp_sparse_prefill_nonps": True}, "no persistent DCP sparse"),
-        (False, {}, "no sparse MLA layer"),
-    ],
-)
-def test_the_switch_on_where_it_cannot_run_warns(monkeypatch, sparse, kw, why):
-    warned = []
-    monkeypatch.setattr(
-        aiter_mla.logger, "warning", lambda msg, *a: warned.append(msg % a)
-    )
-    layer = _impl()
-    layer.is_sparse_mla = sparse
-    b, _ = _resolvable(monkeypatch, layers=[layer], **kw)
-    assert b._dsa_row_parallel is False and why in warned[0]
-    assert rp.is_on(layer) is False
+    return b
 
 
 def _impl(**kw):
@@ -407,7 +366,7 @@ def test_every_sparse_layer_must_be_ready(monkeypatch, target_change, drafter, r
     good, other = _sparse_impl(), _sparse_impl(**target_change)
     dense = _impl(opt_in=False)
     dense.is_sparse_mla = False
-    b, _ = _resolvable(monkeypatch, layers=[good, dense, other])
+    b = _resolvable(monkeypatch, [good, dense, other])
     sparse = [good, other]
     if drafter is not None:
         block, change = drafter

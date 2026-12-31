@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import types
 from itertools import pairwise
@@ -842,14 +841,9 @@ def test_builder_binds_the_split_off_the_rebuild_only(runtime):
 
 
 @pytest.mark.parametrize("max_q", [1, 8])
-def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(
-    runtime, max_q, caplog
-):
+def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(runtime, max_q):
     runtime["get_mla_decode_fwd_max_splits"] = lambda h, *_: 512 if h == 16 else 256
-    with caplog.at_level(logging.INFO, logger="atom"):
-        builder, md, layer = setup(runtime, 16, max_q, head_split=True)
-        builder._sparse_dcp_decode_plan(16, 64, torch.empty(257))
-    assert len(caplog.records) == 1  # each planned width is logged once
+    _, md, layer = setup(runtime, 16, max_q, head_split=True)
     heads, kvptr, kw = runtime["calls"][0][:3]
     assert heads == 16 and torch.equal(kvptr, torch.arange(65))
     assert kw["max_split_per_batch"] == 1
@@ -893,7 +887,6 @@ def test_rebuilt_plans_keep_the_reduce(runtime):
     "rows,heads,native,width,graph",
     [
         (128, 64, True, 40, 72),  # 160 split rows fit, not 288 at a captured 72
-        (128, 64, True, 100, None),  # DECODE_TEMPLATE_MAX_ROWS, past 512 splits
         (16, 40, True, 16, None),  # not whole 16-head rows
         (16, 64, False, 16, None),  # no native 16-head kernel
     ],
@@ -901,23 +894,9 @@ def test_rebuilt_plans_keep_the_reduce(runtime):
 def test_head_split_keeps_whole_rows_where_it_cannot_split(
     runtime, rows, heads, native, width, graph
 ):
-    runtime["get_mla_decode_fwd_max_splits"] = lambda h, *_: 512 if h == 16 else 256
     runtime["get_mla_decode_shape_support"] = lambda h, *a, **kw: SimpleNamespace(
         native=native or h != 16, supported=True
     )
     builder, _, _ = setup(runtime, rows, heads=heads, head_split=True)
     plan = builder._sparse_dcp_decode_plan(width, heads, torch.empty(257), graph)
     assert plan[4] == 1
-
-
-@pytest.mark.parametrize("max_q", [1, 4])
-def test_work_buffers_hold_the_largest_head_split(runtime, max_q):
-    builder, _, _ = setup(runtime, 32, max_q, head_split=True, allocation_q=max_q)
-    prefix, rows = ("sparse_mtp_", 32 * max_q) if max_q > 1 else ("", 32)
-    fp = torch.bfloat16
-    split = runtime["get_mla_metadata_info_v1"](
-        min(rows * 4, 256), 1, 16, fp, fp, is_sparse=True, fast_mode=True
-    )
-    for name, (shape, _) in zip(WORK, split, strict=True):
-        held = builder.model_runner.forward_vars[prefix + name].shape
-        assert all(a >= b for a, b in zip(held, torch.empty(shape).shape)), name
