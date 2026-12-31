@@ -1782,6 +1782,8 @@ class MooncakeConnector(KVConnectorBase):
         # Retired transfer id -> whether `pd_source_safe` was reported for it
         # (`_retire_chunked_transfer`).
         self._retired_chunked_transfers: OrderedDict[ReqId, bool] = OrderedDict()
+        # Rejected reuses of a live transfer id whose sources wait for their end.
+        self._rejected_reuses: set[ReqId] = set()
         self._pending_chunked_requests: list[tuple[dict, float]] = []
         self._received_handoffs: dict[ReqId, PrefillHandoff] = {}
         self._pending_handoffs: dict[ReqId, _PendingHandoff] = {}
@@ -2852,6 +2854,25 @@ class MooncakeConnector(KVConnectorBase):
             for req_id, meta in metadata.reqs_to_save.items():
                 if meta.chunked_transfer:
                     with self._completed_prefills_cv:
+                        state = self._chunked_prefills.get(meta.transfer_id)
+                        if (state is not None and state.req_id != req_id) or any(
+                            rid != req_id and tid == meta.transfer_id
+                            for rid, tid in self._chunked_local_ids.items()
+                        ):
+                            self._rejected_reuses.add(req_id)
+                        if req_id in self._rejected_reuses:
+                            # A rejected ID reuse changes nothing of its owner's:
+                            # not its blocks, handoff or cancellation. Nothing
+                            # reads its own source, so give that back once it
+                            # ends, whether or not the owner is still here. Not
+                            # before: the send claim keeps a running reuse from
+                            # being preempted, which would clear its abort mark.
+                            if meta.prefill_handoff is not None or meta.prefill_aborted:
+                                self._rejected_reuses.discard(req_id)
+                                self._admission_results.add(
+                                    ConnectorCompletion("pd_source_safe", req_id, True)
+                                )
+                            continue
                         if meta.transfer_id in self._retired_chunked_transfers:
                             # Never resurrect an already released source. No
                             # reader can acquire a retired transfer, so the
@@ -2871,22 +2892,6 @@ class MooncakeConnector(KVConnectorBase):
                                 self._retired_chunked_transfers[meta.transfer_id]
                             ):
                                 self._retired_chunked_transfers[meta.transfer_id] = True
-                                self._admission_results.add(
-                                    ConnectorCompletion("pd_source_safe", req_id, True)
-                                )
-                            continue
-                        state = self._chunked_prefills.get(meta.transfer_id)
-                        if (state is not None and state.req_id != req_id) or any(
-                            rid != req_id and tid == meta.transfer_id
-                            for rid, tid in self._chunked_local_ids.items()
-                        ):
-                            # A rejected ID reuse changes nothing of its owner's:
-                            # not its blocks, handoff or cancellation. Nothing
-                            # reads its own source, so give that back once it
-                            # ends. Not before: the send claim keeps a running
-                            # reuse from being preempted, which would clear its
-                            # abort mark.
-                            if meta.prefill_handoff is not None or meta.prefill_aborted:
                                 self._admission_results.add(
                                     ConnectorCompletion("pd_source_safe", req_id, True)
                                 )

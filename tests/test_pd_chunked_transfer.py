@@ -90,6 +90,7 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c._swa_block_regions = []
     c._send_executor = SimpleNamespace(submit=lambda fn, *a, **kw: fn(*a, **kw))
     c._chunked_local_ids = {}
+    c._rejected_reuses = set()
     c._retired_chunked_transfers = OrderedDict()
     c._kv_cache_ready_events = {}
     c._kv_cache_ready_batches = deque()

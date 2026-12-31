@@ -1583,6 +1583,7 @@ def _make_connector(**overrides):
     conn._admission_results = set()
     conn._chunked_admissions = {}
     conn._chunked_local_ids = {}
+    conn._rejected_reuses = set()
     conn._received_handoffs = {}
     conn._pending_recv_stages = {}
     conn._pending_recv_failed = set()

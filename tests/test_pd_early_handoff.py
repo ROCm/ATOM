@@ -2158,6 +2158,47 @@ def test_a_rejected_transfer_id_reuse_is_not_preempted_while_it_runs(
     assert not p.preempt(reuse)
 
 
+def test_a_rejected_reuse_that_outlives_its_owner_is_released(monkeypatch, seq_factory):
+    """The owner's source can be sent and retired before the reuse ends."""
+    from atom.model_engine.scheduler import ScheduledBatchOutput
+    from atom.sampling_params import SamplingParams
+
+    p = _p_scheduler(monkeypatch)
+    owner, reuse = (
+        seq_factory(
+            _prompt(1),
+            sampling_params=SamplingParams(max_tokens=max_tokens),
+            kv_transfer_params=p_params(early=True),
+        )
+        for max_tokens in (1, 64)
+    )
+    p.extend([owner, reuse])
+    worker, request, *_ = idle_producer()
+    request.update(transfer_id=TRANSFER, dst_block_ids=[2])
+
+    def step():
+        batch, seqs = p.schedule()
+        worker.start_load_kv(batch.connector_meta_output)
+        if state := worker._chunked_prefills.get(TRANSFER):
+            publish(state, int(batch.context_lens[0]))
+        p.postprocess(
+            list(seqs.values()),
+            ScheduledBatchOutput(list(seqs), [(7,)] * len(seqs), None, None, None),
+            batch=batch,
+        )
+        worker.start_load_kv(p.kv_connector.build_connector_meta())
+
+    step()
+    request["prompt_digest"] = owner.kv_transfer_params["prompt_digest"]
+    dispatch(worker, request)  # D's write request: the owner is sent
+    p._update_from_kv_xfer_finished(worker.get_finished())  # and the refusal
+    assert TRANSFER in worker._retired_chunked_transfers
+    assert p.kv_connector._awaiting_send == {str(reuse.id)}
+    step()  # the refused reuse ends
+    p._update_from_kv_xfer_finished(worker.get_finished())
+    assert not p.kv_connector._awaiting_send and not p.deferred_free_blocks
+
+
 @pytest.mark.parametrize("owner_waits_for_d", [False, True])
 def test_a_rejected_transfer_id_reuse_leaves_its_owner_alone(
     monkeypatch, seq_factory, owner_waits_for_d

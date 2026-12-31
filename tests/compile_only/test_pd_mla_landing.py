@@ -563,6 +563,7 @@ def _listen(monkeypatch, mc, listener, messages):
     conn._pending_chunked_requests = []
     conn._chunked_admissions = {}
     conn._chunked_local_ids = {}
+    conn._rejected_reuses = set()
     conn._listener_bound = threading.Event()
     conn._listener_error = None
     if listener.__name__ == "_write_listener":
