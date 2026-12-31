@@ -455,8 +455,11 @@ class EPLoadDump:
                     record[name] = value
                 record["counts"] = host.numpy()[self.indices]
             _write_all(self.file, self.record.tobytes())
-        except Exception as exc:  # noqa: BLE001 - reported once when the queue drains
+        except Exception as exc:
             self._write_error = self._write_error or (forward_id, exc)
+            logger.debug(
+                "EP load writer failed at forward %d", forward_id, exc_info=True
+            )
 
     def _enqueue(self, kind, data):
         # One ordered queue for both record types. Never read a live CUDA map
@@ -497,8 +500,9 @@ class EPLoadDump:
         if self.active and layer_id in self.placed_ids:
             try:
                 self._enqueue(MAP, layer_id)
-            except Exception as exc:  # noqa: BLE001 - never fail an EPLB commit
+            except Exception as exc:
                 self._stop(self.forward_id, exc)
+                logger.debug("Failed to snapshot layer %d", layer_id, exc_info=True)
 
     def submit(self, step_id, batch, sync):
         if not self.active:
@@ -523,8 +527,9 @@ class EPLoadDump:
                     "decoder_skipped": skipped,
                 },
             )
-        except Exception as exc:  # noqa: BLE001 - never abort a forward
+        except Exception as exc:
             self._stop(self.forward_id, exc)
+            logger.debug("Failed to snapshot step %d", step_id, exc_info=True)
 
     def _stop(self, forward_id, exc):
         # Called by the forward or a migration. Neither can wait for storage.
@@ -535,8 +540,9 @@ class EPLoadDump:
     def _cleanup(self, operation, *args):
         try:
             operation(*args)
-        except Exception as exc:  # noqa: BLE001 - always attempt the remaining cleanup
+        except Exception as exc:
             self.error = self.error or (self.forward_id, exc)
+            logger.debug("EP load cleanup failed in %s", operation, exc_info=True)
 
     def close(self):
         if self.file is None and self.writer is None:
@@ -565,7 +571,7 @@ class EPLoadDump:
                 try:
                     _write_all(self.file, self.record.tobytes())
                     break
-                except Exception as exc:  # noqa: BLE001 - still try STOP and close
+                except (OSError, ValueError) as exc:
                     self.error = self.error or (self.forward_id, exc)
             self._cleanup(self.file.close)
         self.file = self.writer = None
