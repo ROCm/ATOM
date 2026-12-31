@@ -10,6 +10,7 @@ import json
 import logging
 import sys
 import time
+import zlib
 from typing import Annotated, Any
 
 import msgspec
@@ -226,6 +227,42 @@ def decode_prompt_token_ids_b64(text: str) -> array.array:
     if sys.byteorder != "little":
         ids.byteswap()
     return ids
+
+
+#: Beside the ids a prefill echoes that way (ATOM_PD_ECHO_IDS_B64), their CRC-32.
+PROMPT_TOKEN_IDS_CRC32 = "prompt_token_ids_crc32"
+#: Every `kv_transfer_params` entry such an echo, or one as a list, consists of.
+ECHOED_PROMPT_IDS = frozenset(
+    ("prompt_token_ids", PROMPT_TOKEN_IDS_B64, PROMPT_TOKEN_IDS_CRC32)
+)
+
+
+def pack_echoed_prompt_ids(ids: array.array) -> dict[str, Any]:
+    """The prompt ids a prefill echoes to decode, as `kv_transfer_params`
+    entries the PD router hands on unread."""
+    return {
+        PROMPT_TOKEN_IDS_B64: base64.b64encode(ids).decode("ascii"),
+        PROMPT_TOKEN_IDS_CRC32: zlib.crc32(ids),
+    }
+
+
+def unpack_echoed_prompt_ids(kv_transfer_params: dict[str, Any]) -> None:
+    """Replace the entries of `pack_echoed_prompt_ids` by ``prompt_token_ids``.
+
+    Ids that do not decode, or are not those the CRC was taken of, are dropped:
+    decode then renders and tokenizes the prompt itself, as it does for a
+    prefill that echoes none.
+    """
+    text = kv_transfer_params.pop(PROMPT_TOKEN_IDS_B64)
+    crc = kv_transfer_params.pop(PROMPT_TOKEN_IDS_CRC32, None)
+    try:
+        ids = decode_prompt_token_ids_b64(text)
+        if zlib.crc32(ids) != crc:
+            raise ValueError(f"{PROMPT_TOKEN_IDS_B64} does not match its CRC-32")
+    except ValueError as e:
+        _logger.warning("The prefill's prompt ids are dropped, decode renders: %s", e)
+    else:
+        kv_transfer_params["prompt_token_ids"] = ids
 
 
 # The leave reasons that mean the model ended the output itself: its EOS, one

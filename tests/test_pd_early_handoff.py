@@ -14,6 +14,7 @@ CPU only. Reuses the chunked-transfer protocol fixtures (real schedulers, real
 producer/consumer workers, CPU buffers in place of HBM and the NIC).
 """
 
+import array
 import asyncio
 import json
 import time
@@ -1787,6 +1788,21 @@ def _generate(api, params, return_ids=True):
         kv_transfer_params=params,
         return_token_ids=return_ids,
     )
+
+
+def test_an_early_answer_can_echo_the_ids_in_base64(monkeypatch, api):
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    monkeypatch.setenv("ATOM_PD_ECHO_IDS_B64", "1")
+    seq, _ = _engine(api, monkeypatch)
+    seq.prompt_token_ids = array.array("i", [1, 2, 3])
+
+    async def params():
+        async for out in _generate(api, dict(ROUTER_ASKS)):
+            return out["kv_transfer_output_meta_info"]
+
+    echo = asyncio.run(params())
+    api.unpack_echoed_prompt_ids(echo)
+    assert echo["prompt_token_ids"] == seq.prompt_token_ids
 
 
 async def _body_lines(response):

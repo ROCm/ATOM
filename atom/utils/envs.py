@@ -1982,6 +1982,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # field. A P or D that runs an ATOM without this change, or sets it to 0,
     # makes the pair mixed. "0": the field is ignored.
     "ATOM_PROMPT_IDS_B64": lambda: os.getenv("ATOM_PROMPT_IDS_B64", "1") == "1",
+    # P/D prefill over HTTP: echo a text prompt's ids to the PD router as one
+    # base64 string inside the answer's `kv_transfer_params`, which it hands to
+    # decode unread, not as a JSON list that each of the three writes, copies or
+    # parses. Decode reads the string whatever its own setting; one from before
+    # this setting ignores it and tokenizes the prompt again, so update the
+    # decodes first.
+    "ATOM_PD_ECHO_IDS_B64": lambda: _flag_env("ATOM_PD_ECHO_IDS_B64"),
     # One-pass prefix-hit walk (`BlockManager._hit_walk`) whose ids `allocate`
     # claims. "0" walks block by block with a token compare per block.
     "ATOM_PREFIX_FAST_WALK": lambda: os.getenv("ATOM_PREFIX_FAST_WALK", "1") == "1",

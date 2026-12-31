@@ -38,6 +38,7 @@ from dataclasses import replace
 from functools import partial
 from typing import Any
 
+import msgspec
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import (
@@ -124,6 +125,8 @@ from .protocol import (
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
+    ECHOED_PROMPT_IDS,
+    PROMPT_TOKEN_IDS_B64,
     BetaChatCompletionRequest,
     BetaCompletionRequest,
     ChatCompletionRequest,
@@ -134,8 +137,10 @@ from .protocol import (
     ServerAborted,
     check_media_handoff,
     ended_by_stop,
+    pack_echoed_prompt_ids,
     pack_token_ids,
     raise_for_server_abort,
+    unpack_echoed_prompt_ids,
     validate_max_tokens,
 )
 from .reasoning import (
@@ -1449,6 +1454,9 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
     answer (line 1 now, line 2 when the prefill ends)."""
     early = final_output.get("_early_prefill")
     if early is None:
+        if PROMPT_TOKEN_IDS_B64 in (body.get("kv_transfer_params") or ()):
+            # The stdlib encoder of JSONResponse takes milliseconds over that string.
+            return Response(msgspec.json.encode(body), media_type="application/json")
         return JSONResponse(content=body)
 
     async def lines():
@@ -1470,6 +1478,26 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
         media_type="application/x-ndjson",
         headers={EARLY_HANDOFF_HEADER: "1"},
     )
+
+
+def _echo_prompt_ids(
+    response: dict[str, Any], seq, kv_transfer_params: dict[str, Any] | None
+) -> None:
+    """Give a response the prompt's ids: as a JSON list, or, on a P/D prefill leg
+    under ATOM_PD_ECHO_IDS_B64, packed into what its router hands to decode."""
+    handoff = response.get("kv_transfer_output_meta_info")
+    if (
+        envs.ATOM_PD_ECHO_IDS_B64
+        and handoff
+        and (kv_transfer_params or {}).get("do_remote_decode")
+    ):
+        response["kv_transfer_output_meta_info"] = {
+            **handoff,
+            **pack_echoed_prompt_ids(seq.prompt_token_ids),
+        }
+    else:
+        # Convert the token array to a JSON-serializable list.
+        response["prompt_token_ids"] = list(seq.prompt_token_ids)
 
 
 async def generate_async(
@@ -1594,7 +1622,7 @@ async def generate_async(
             ),
         }
         if return_token_ids:
-            response["prompt_token_ids"] = list(seq.prompt_token_ids)
+            _echo_prompt_ids(response, seq, kv_transfer_params)
         logger.debug(
             "PD early handoff: request %s transfer %s answered at DP rank %d",
             request_id,
@@ -1656,8 +1684,7 @@ async def generate_async(
     if kv_transfer_output_meta_info is not None:
         response["kv_transfer_output_meta_info"] = kv_transfer_output_meta_info
     if return_token_ids:
-        # Convert the token array to a JSON-serializable list.
-        response["prompt_token_ids"] = list(seq.prompt_token_ids)
+        _echo_prompt_ids(response, seq, kv_transfer_params)
     yield response
 
 
@@ -1989,6 +2016,8 @@ def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """
     if not params:
         return
+    if PROMPT_TOKEN_IDS_B64 in params:
+        unpack_echoed_prompt_ids(params)
     if "prompt_token_ids" in params:
         params["prompt_token_ids"] = pack_token_ids(params["prompt_token_ids"])
     _validate_chunked_receive(params)
@@ -1999,9 +2028,9 @@ def _engine_kv_transfer_params(
     kv_transfer_params: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """Copy KV metadata without IDs already passed as the engine prompt."""
-    if kv_transfer_params is None or "prompt_token_ids" not in kv_transfer_params:
+    if not kv_transfer_params or ECHOED_PROMPT_IDS.isdisjoint(kv_transfer_params):
         return kv_transfer_params
-    return {k: v for k, v in kv_transfer_params.items() if k != "prompt_token_ids"}
+    return {k: v for k, v in kv_transfer_params.items() if k not in ECHOED_PROMPT_IDS}
 
 
 def _prepare_prompt(
