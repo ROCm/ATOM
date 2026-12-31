@@ -103,7 +103,7 @@ class DenoiseStage(PipelineStage):
             heads_shard = heads_shard * 1.0
             # head-parallel -> sequence-parallel
             x = self.ulysses.gather_heads(heads_shard)
-            batch.job.current_step = step + 1
+            batch.report_progress(step + 1, batch.job.num_inference_steps)
 
         # A pure round trip must be the identity. If the two permutes disagree
         # the result is a plausible-looking but wrongly-shuffled tensor, which

@@ -539,6 +539,16 @@ def test_polling_reports_progress(client):
     assert payload["progress"] == pytest.approx(0.2)
 
 
+def test_a_result_without_progress_before_it_is_complete(client):
+    http, engine = client
+    body = {"prompt": "a dog", "task": "t2va"}
+    job_id = http.post("/v1/videos", json=body).json()["id"]
+    engine._apply(EngineOutput(type=OutputType.RESULT, job_id=job_id, total_steps=7))
+    payload = http.get(f"/v1/videos/{job_id}").json()
+    assert payload["status"] == "completed"
+    assert payload["progress"] == 1.0
+
+
 def test_unknown_job_is_404(client):
     http, _engine = client
     assert http.get("/v1/videos/ghost").status_code == 404
