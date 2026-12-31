@@ -103,7 +103,9 @@ def _mha_page_region_refusal(config) -> str | None:
     ``restricts_mha_page_regions``, or None. Only fp8 KV with fp8 index keys is
     admitted on that path, without a speculative draft except a DSpark draft that
     keeps its window as per-request state, which MoRIIO's fabric moves as slots.
-    That one runs over the fabric alone so far, without an offload tier beside it."""
+    That one runs over the fabric alone so far, without an offload tier beside it
+    and with one TP rank per engine: a ring that landed wrong would fail no request,
+    only lower the draft's acceptance, so more waits for a run."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
     from atom.spec_decode.draft_window import draft_window
 
@@ -130,6 +132,17 @@ def _mha_page_region_refusal(config) -> str | None:
             "speculative draft, or with moriio_backend fabric as the only connector "
             "and a DSpark draft that keeps its window as per-request state "
             "(draft_window_state)"
+        )
+    # DP attention runs every engine at TP1 (`engine_core_mgr`).
+    if (
+        config.speculative_config is not None
+        and not config.enable_dp_attention
+        and config.tensor_parallel_size > 1
+    ):
+        return (
+            f"MiniMax-M3 over {who} (--kv-transfer-config) with a DSpark draft: it "
+            "runs one TP rank per engine only, got --tensor-parallel-size "
+            f"{config.tensor_parallel_size}"
         )
     return None
 

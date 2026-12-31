@@ -57,6 +57,8 @@ def dspark(window_state):
         ),
         "dspark": SimpleNamespace(draft_window_state=window_state),
         "kv_cache_block_size": 128,
+        "tensor_parallel_size": 1,
+        "enable_dp_attention": False,
     }
 
 
@@ -80,6 +82,12 @@ def test_the_fabric_admits_a_draft_that_keeps_its_window_as_state():
     check(kv_transfer_config=beside)
     with pytest.raises(ValueError, match="as the only connector"):
         check(kv_transfer_config=beside, **dspark(True))
+    # Nor with several TP ranks; DP attention runs each engine at TP1.
+    with pytest.raises(ValueError, match="one TP rank per engine"):
+        check(kv_transfer_config=fabric, **{**dspark(True), "tensor_parallel_size": 4})
+    check(kv_transfer_config=fabric, tensor_parallel_size=4)
+    dep = {"tensor_parallel_size": 4, "enable_dp_attention": True}
+    check(kv_transfer_config=fabric, **{**dspark(True), **dep})
     # Over RDMA no draft is.
     with pytest.raises(ValueError, match="speculative draft"):
         check(**dspark(True))
