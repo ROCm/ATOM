@@ -75,6 +75,7 @@ def _refusal(experts, shared_expert) -> str | None:
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
     from atom.distributed.ulysses_sp import sp_is_enabled
+    from atom.model_ops.fused_moe import mori_v2_prepare_finalize
     from atom.model_ops.fused_moe.flydsl_mega_experts import (
         _shared_expert_layout_mismatch,
     )
@@ -85,8 +86,16 @@ def _refusal(experts, shared_expert) -> str | None:
         return "it needs gfx1250"
     if not (envs.ATOM_MORI_V2 and experts.moe_config.use_mori_kernels):
         return "the layer does not run on MegaMoE (ATOM_MORI_V2=1 with EP)"
+    if not envs.ATOM_MEGA_STAGE1_FUSED:
+        return "MegaMoE's fused dispatch is off (ATOM_MEGA_STAGE1_FUSED=0)"
     if not envs.ATOM_MEGA_STAGE2_FUSED:
         return "MegaMoE's fused combine is off (ATOM_MEGA_STAGE2_FUSED=0)"
+    wire = mori_v2_prepare_finalize.MEGA_DISPATCH_WIRE
+    if wire != "fp4":
+        return (
+            f"MegaMoE's dispatch wire is {wire!r}, not 'fp4' "
+            "(MEGA_DISPATCH_WIRE=fp4)"
+        )
     if not isinstance(method, Mxfp4MoEMethod) or isinstance(method, MegaMxfp4MoEMethod):
         return "the routed experts are not MXFP4"
     if method.use_triton or method.use_triton_ep:
