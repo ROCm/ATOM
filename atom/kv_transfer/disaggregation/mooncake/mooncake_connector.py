@@ -2855,10 +2855,17 @@ class MooncakeConnector(KVConnectorBase):
                 if meta.chunked_transfer:
                     with self._completed_prefills_cv:
                         state = self._chunked_prefills.get(meta.transfer_id)
-                        if (state is not None and state.req_id != req_id) or any(
-                            rid != req_id and tid == meta.transfer_id
-                            for rid, tid in self._chunked_local_ids.items()
-                        ):
+                        # The state names the owner. Without one, a request
+                        # registered for the ID is its owner; only one that is
+                        # not looks through the other registrations.
+                        if state is not None:
+                            reuse = state.req_id != req_id
+                        else:
+                            reuse = (
+                                self._chunked_local_ids.get(req_id) != meta.transfer_id
+                                and meta.transfer_id in self._chunked_local_ids.values()
+                            )
+                        if reuse:
                             self._rejected_reuses.add(req_id)
                         if req_id in self._rejected_reuses:
                             # A rejected ID reuse changes nothing of its owner's:
