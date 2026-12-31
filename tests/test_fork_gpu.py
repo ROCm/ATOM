@@ -128,16 +128,24 @@ class Workflow(unittest.TestCase):
         caller = jobs["reconcile-fork-gpu"]
         self.assertTrue(caller["uses"].endswith("/" + gate.WORKFLOW.name))
         policy = self.jobs["fork-policy"]
+        for writer in (caller, policy, self.jobs["report"]):
+            self.assertEqual(writer["permissions"]["statuses"], "write")
+        self.assertNotIn("write", self.job["permissions"].values())
         check = next(s for s in policy["steps"] if s.get("id") == "check")
         context = Mock()
-        values = {"github.event_name": "schedule"}
+        values = {"inputs.pr": ""}
         context.lookup.side_effect = values.get
-        for number in ("", "7"):
+        for event, number, expected in (
+            ("workflow_dispatch", "7", False),
+            ("schedule", "", False),
+            ("schedule", "7", True),
+        ):
+            values["github.event_name"] = event
             values["steps.resolve.outputs.gpu_pr"] = number
             values["needs.resolve.outputs.gpu_pr"] = evaluate(
                 jobs["resolve"]["outputs"]["gpu_pr"], context
             )
-            self.assertIs(evaluate(caller["if"], context), bool(number))
+            self.assertIs(evaluate(caller["if"], context), expected)
         values["inputs.gpu_pr"] = evaluate(caller["with"]["gpu_pr"], context)
         self.assertIs(evaluate(policy["if"], context), True)
         env = {
