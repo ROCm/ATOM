@@ -2002,5 +2002,5 @@ def test_an_out_of_memory_hint_counts_the_receives_ahead(
     runner.config.max_num_seqs = 1 << 30  # its state alone is past the budget
     with pytest.raises(RuntimeError, match="reduce --max-num-seqs") as refused:
         runner.get_num_blocks()
-    counted = "plus 2 the KV connector holds ahead" in str(refused.value)
+    counted = "plus 2 from pd_admission.num_receives_ahead" in str(refused.value)
     assert counted == bool(ahead)

@@ -37,7 +37,6 @@ import numpy as np
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
-from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.kv_transfer.offload import _l1_stats
@@ -1418,8 +1417,6 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
-        # Requests the KV connector lets hold KV past `max_num_seqs`.
-        self._num_requests_ahead = KVConnectorFactory.num_requests_ahead(config)
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -1743,6 +1740,25 @@ class Scheduler:
         return seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and not (
             self._has_req_id(self.finished_recving_kv_req_ids, seq.id)
             or self._has_req_id(self.failed_recving_kv_req_ids, seq.id)
+            or self._is_landed_waiting(seq)
+        )
+
+    def _take_landed_waiting(self, seq: Sequence) -> bool:
+        return self.pd_admission is not None and self.pd_admission.take_landed_waiting(
+            seq
+        )
+
+    def _freed_landed_receives(self) -> list[str]:
+        """Landed receives waiting for a running slot, while one is free: they
+        are re-sorted and promoted in the tick a slot frees, and not before."""
+        if self.pd_admission is None or len(self.running) >= self.max_num_seqs:
+            return []
+        return self.pd_admission.landed_waiting_ids()
+
+    def _is_landed_waiting(self, seq: Sequence) -> bool:
+        """Landed, parked for a running slot (`_admission_decision`)."""
+        return self.pd_admission is not None and self.pd_admission.is_landed_waiting(
+            seq
         )
 
     def _received_kv_landed(
@@ -1759,7 +1775,9 @@ class Scheduler:
         if self._has_req_id(self.failed_recving_kv_req_ids, seq.id):
             admission.is_uncertain = True
             return None
-        if self._has_req_id(self.finished_recving_kv_req_ids, seq.id):
+        if self._has_req_id(
+            self.finished_recving_kv_req_ids, seq.id
+        ) or self._is_landed_waiting(seq):
             return True
         return None
 
@@ -1887,7 +1905,9 @@ class Scheduler:
                 admitted = admission.admitted
                 now = time.monotonic()
                 has_load_reports = bool(
-                    self.finished_recving_kv_req_ids or self.failed_recving_kv_req_ids
+                    self.finished_recving_kv_req_ids
+                    or self.failed_recving_kv_req_ids
+                    or self._freed_landed_receives()
                 )
                 # Asked before the decision's other checks, the admission gate
                 # gives the same answer, but where a shared prefix copy can park
@@ -2012,11 +2032,17 @@ class Scheduler:
                 admission.prefix_bypass_left -= 1
             return _PARK_COUNTED
         if admission.num_running >= self.max_num_seqs:
-            if not (self._num_requests_ahead and self._runs_no_prefill(seq)):
+            if not (self._num_receives_ahead and self._runs_no_prefill(seq)):
                 return AdmissionDecision(AdmissionAction.STOP)
             if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
                 # Pulled ahead of a free slot, landed or not: it keeps its
-                # place while the receives behind it may start.
+                # place while the receives behind it may start. A landed one
+                # is recorded once on its admission entry and leaves the
+                # completion list: the readers check that record instead.
+                if self._has_req_id(
+                    self.finished_recving_kv_req_ids, seq.id
+                ) and self.pd_admission.mark_landed_waiting(seq):
+                    self._pop_req_id(self.finished_recving_kv_req_ids, seq.id)
                 return _PARK_COUNTED
         if seq.id in self._early_load.entries and self._still_loading(seq):
             # Its early load is in flight: nothing to prefill yet.
@@ -2109,7 +2135,7 @@ class Scheduler:
                 needs_remote_load = False
             elif (
                 needs_remote_load
-                and num_resident >= self.max_num_seqs + self._num_requests_ahead
+                and num_resident >= self.max_num_seqs + self._num_receives_ahead
             ):
                 return AdmissionDecision(AdmissionAction.STOP)
             # The cache hit first, so the budget sees the real remaining count.
@@ -2385,9 +2411,15 @@ class Scheduler:
         Promotion executes no prefill, but its decode reserve reduces the prefill
         budget. A receive without a running slot remains a possible KV victim.
         """
-        if self._connector_flag("is_offload") or not self.finished_recving_kv_req_ids:
+        if self._connector_flag("is_offload"):
+            return limits
+        # A landed receive waiting for a slot is promoted only once a slot is
+        # free: while every slot runs, it has nothing to promote into.
+        landed = self._freed_landed_receives()
+        if not self.finished_recving_kv_req_ids and not landed:
             return limits
         ready = {str(req_id) for req_id in self.finished_recving_kv_req_ids}
+        ready.update(landed)
         count = limits.num_decodes
         blocks = limits.reserved_decode_blocks
         seats = self._mixed_decode_seats()
@@ -3578,6 +3610,7 @@ class Scheduler:
                 self._partial_prefill_count
                 or next(self._waiting_prefills(), None) is not None
                 or self.finished_recving_kv_req_ids
+                or self._freed_landed_receives()
                 or self.failed_recving_kv_req_ids
             )
             else self._unreserved_prefill_limits
@@ -3828,15 +3861,16 @@ class Scheduler:
             admission.num_batched_tokens = num_batched_tokens
             admission.num_running = len(self.running)
             admission.num_parked_remote_kv = self._num_parked_remote_kv
-            running_full = len(self.running) >= self.max_num_seqs
-            if self._muse_admission and not running_full:
-                seq = self.admission_policy.take_shortest(self)
-            elif self._muse_admission and not self._num_requests_ahead:
-                break
-            else:
-                # Arrival order; for Muse Spark, only the KV pulls of a full
-                # instance, which its shortest-first order is not for.
+            if not self._muse_admission:
                 seq = self.waiting.popleft()
+            elif len(self.running) < self.max_num_seqs:
+                seq = self.admission_policy.take_shortest(self)
+            elif self._num_receives_ahead:
+                # Arrival order: a full instance's KV pulls, which the
+                # shortest-first order is not for.
+                seq = self.waiting.popleft()
+            else:
+                break
             heads_left -= 1
             decision = self._admission_decision(seq, admission)
             action = decision.action
@@ -4118,7 +4152,7 @@ class Scheduler:
                 len(self.waiting),
                 len(self.running),
                 len(self.running) + self._num_parked_remote_kv,
-                self.max_num_seqs + self._num_requests_ahead,
+                self.max_num_seqs + self._num_receives_ahead,
                 self._kv_usage(),
             )
 
@@ -4672,9 +4706,12 @@ class Scheduler:
             return
 
         self.deferred_free_blocks[seq.id] = seq
-        terminal_queued = self._pop_req_id(
-            self.finished_recving_kv_req_ids, seq.id
-        ) or self._pop_req_id(self.failed_recving_kv_req_ids, seq.id)
+        terminal_queued = (
+            self._pop_req_id(self.finished_recving_kv_req_ids, seq.id)
+            or self._pop_req_id(self.failed_recving_kv_req_ids, seq.id)
+            # Landed while every slot ran: its terminal is the record instead.
+            or self._take_landed_waiting(seq)
+        )
         terminal_consumed = bool(seq.offload_loaded or seq.offload_load_failed)
         if terminal_queued or terminal_consumed:
             self._cleanup_aborted_load(seq)
@@ -6177,7 +6214,10 @@ class Scheduler:
             received = (
                 not offload
                 and seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-                and self._has_req_id(self.finished_recving_kv_req_ids, seq.id)
+                and (
+                    self._has_req_id(self.finished_recving_kv_req_ids, seq.id)
+                    or self._is_landed_waiting(seq)
+                )
             )
             if (
                 not (settled or received)
@@ -7294,6 +7334,13 @@ class Scheduler:
         scheduled_batch.detailed_sqsk = sqsk
         scheduled_batch.detailed_sk = sk
 
+    @property
+    def _num_receives_ahead(self) -> int:
+        """Receives the policy lets run past `max_num_seqs` (0 without it)."""
+        if self.pd_admission is None:
+            return 0
+        return self.pd_admission.num_receives_ahead
+
     def _connector_flag(self, name: str) -> bool:
         return bool(getattr(self.kv_connector, name, False))
 
@@ -7330,7 +7377,11 @@ class Scheduler:
         scheduling step.  When ready, the sequence transitions back
         from ``WAITING_FOR_REMOTE_KVS`` to ``WAITING``.
         """
-        if not self._pop_req_id(self.finished_recving_kv_req_ids, seq.id):
+        # Landed while every slot ran: its record, not the list, holds it.
+        if not (
+            self._pop_req_id(self.finished_recving_kv_req_ids, seq.id)
+            or self._take_landed_waiting(seq)
+        ):
             return False
 
         logger.debug("KV transfer finished for seq %s, ready for scheduling.", seq.id)
@@ -7443,6 +7494,7 @@ class Scheduler:
                 self.finished_recving_kv_req_ids, self.failed_recving_kv_req_ids
             )
         }
+        recving.update(self._freed_landed_receives())
 
         def completed(seq: Sequence) -> bool:
             return (

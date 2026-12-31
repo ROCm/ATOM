@@ -44,7 +44,7 @@ def _block_count(free, budget, groups):
     # The caller sizes from the budget clamped by free memory, with no connector.
     available_for_kv = min(agreed_budget, agreed_free)
     return plan_pools(
-        [page_pool(_ENTRY_BYTES)], available_for_kv, max_num_seqs=1
+        [page_pool(_ENTRY_BYTES)], available_for_kv, num_state_requests=1
     ).paged_entries
 
 
@@ -68,7 +68,7 @@ def test_larger_rank_builds_the_smaller_block_count(monkeypatch):
     assert low_blocks == high_blocks == 4
     assert (
         plan_pools(
-            [page_pool(_ENTRY_BYTES)], min(high_budget, high_free), max_num_seqs=1
+            [page_pool(_ENTRY_BYTES)], min(high_budget, high_free), num_state_requests=1
         ).paged_entries
         == 8
     )

@@ -180,7 +180,7 @@ def test_decode_keep_builds_the_step_image_with_its_ple_windows(
     builder, cls = _builder()
     builder.replayssm, builder.num_spec = replayssm, num_spec
     assert cls.state_transfer(builder).decode_keep == keep
-    plan = plan_pools(cls.sub_pool_specs(builder), 1 << 30, max_num_seqs=8)
+    plan = plan_pools(cls.sub_pool_specs(builder), 1 << 30, num_state_requests=8)
     assert plan.entries[PLE_STATE_SLOT_CLASS] == state_entries
     assert not logged
 
@@ -192,7 +192,7 @@ def test_every_pp_stage_keeps_the_same_decode_image(one_tp_rank, gdn_layers):
     builder, cls = _builder()
     builder.num_state_layers = lambda: gdn_layers
     assert cls.state_transfer(builder).decode_keep == "snapshot"
-    plan = plan_pools(cls.sub_pool_specs(builder), 1 << 30, max_num_seqs=8)
+    plan = plan_pools(cls.sub_pool_specs(builder), 1 << 30, num_state_requests=8)
     assert plan.entries[PLE_STATE_SLOT_CLASS] == 8 * 2 + 4
 
 

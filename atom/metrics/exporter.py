@@ -91,7 +91,7 @@ class _AtomMetricsCollector:
             ),
             (
                 "atom:requests_parked_kv_load",
-                "Number of requests parked for an external KV load or a P/D slot.",
+                "Number of requests parked for an external KV load.",
                 snapshot.get("requests_parked_kv_load", 0),
             ),
             (

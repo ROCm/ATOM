@@ -39,14 +39,19 @@ def _positive_int(name: str, value):
     return value
 
 
-def num_receives_ahead(config) -> int:
-    """Receives a decode instance may hold past `max_num_seqs`
-    (`pd_admission`'s `num_receives_ahead`), so that a slot that frees is
-    refilled by a landed one; 0 without the policy. The connector's answer to
-    `KVConnectorFactory.num_requests_ahead`."""
-    options = (config.kv_transfer_config or {}).get("pd_admission") or {}
-    if not isinstance(options, dict) or not options.get("enabled"):
-        return 0  # `PdAdmissionController.from_config` refuses a malformed one
+def num_receives_ahead_of(config) -> int:
+    """Receives a decode instance may hold past `max_num_seqs`: the policy's
+    `num_receives_ahead`, so that a slot that frees is refilled by a landed one.
+    0 without the policy. The one parse of the option: `from_config` and the
+    model runner's state pool both read it here, and it refuses a malformed
+    `pd_admission` the same way `from_config` does."""
+    options = (config.kv_transfer_config or {}).get("pd_admission", {})
+    if not isinstance(options, dict):
+        raise TypeError("pd_admission must be an object")
+    if type(options.get("enabled", False)) is not bool:
+        raise ValueError("pd_admission.enabled must be a boolean")
+    if not options.get("enabled", False):
+        return 0
     return _positive_int(_RECEIVES_AHEAD, options.get(_RECEIVES_AHEAD)) or 0
 
 
@@ -56,6 +61,8 @@ class PendingReceive:
     blocks: frozenset[int]
     ready: bool = False
     cancelled: bool = False
+    # Landed while every slot runs: the one record of it, until a slot frees.
+    is_waiting_for_slot: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,10 +79,8 @@ class PdAdmissionController:
     @classmethod
     def from_config(cls, config, connector, block_manager, *, first_decode_tokens):
         options = (config.kv_transfer_config or {}).get("pd_admission", {})
-        if not isinstance(options, dict):
-            raise TypeError("pd_admission must be an object")
-        if type(options.get("enabled", False)) is not bool:
-            raise ValueError("pd_admission.enabled must be a boolean")
+        # The type and enabled checks.
+        num_receives_ahead = num_receives_ahead_of(config)
         if not options.get("enabled", False):
             return None
         unknown = options.keys() - {"enabled", _RECEIVES_AHEAD, *_LIMITS}
@@ -121,10 +126,15 @@ class PdAdmissionController:
                 "pd_admission.num_reserved_decode_tokens must be at least the "
                 f"{first_decode_tokens} tokens a P/D receive's first decode takes"
             )
-        if num_receives_ahead(config) and reserve_tokens is None:
+        if num_receives_ahead and reserve_tokens is None:
             # Its pages would be the ones the running decodes grow into.
             raise ValueError(
                 "pd_admission.num_receives_ahead requires num_reserved_decode_tokens"
+            )
+        if num_receives_ahead and getattr(connector, "is_offload", False):
+            # A landed receive resolved as a tier load starts no pull behind it.
+            raise ValueError(
+                "pd_admission.num_receives_ahead cannot be combined with an offload tier"
             )
         if fraction is not None:
             if byte_limit is not None:
@@ -137,6 +147,7 @@ class PdAdmissionController:
             block_manager,
             reserve_tokens=reserve_tokens,
             first_decode_tokens=first_decode_tokens,
+            num_receives_ahead=num_receives_ahead,
         )
 
     def __init__(
@@ -148,6 +159,7 @@ class PdAdmissionController:
         *,
         reserve_tokens=None,
         first_decode_tokens=0,
+        num_receives_ahead=0,
     ):
         self.max_bytes = max_bytes
         self.block_bytes = block_bytes
@@ -159,6 +171,8 @@ class PdAdmissionController:
         # the fewest any request is given: what a first decode takes.
         self.reserve_tokens = reserve_tokens
         self.first_decode_tokens = first_decode_tokens
+        # Receives that may run past `max_num_seqs` (see `num_receives_ahead`).
+        self.num_receives_ahead = num_receives_ahead
         self.pending: dict[str, PendingReceive] = {}
         self._block_refs: dict[int, int] = {}
         # Requests deferred, once per admission wait and limit, for the metrics
@@ -296,6 +310,42 @@ class PdAdmissionController:
         entry = self.pending.get(str(req_id))
         if entry is not None:
             entry.ready = True
+
+    def mark_landed_waiting(self, seq) -> bool:
+        """Record a landed receive that waits for a running slot, once. False if
+        it has no landed pending entry (the caller keeps it as it was)."""
+        entry = self.pending.get(str(seq.id))
+        if entry is None or entry.sequence is not seq or not entry.ready:
+            return False
+        if entry.cancelled or entry.is_waiting_for_slot:
+            return False
+        entry.is_waiting_for_slot = True
+        return True
+
+    def is_landed_waiting(self, seq) -> bool:
+        entry = self.pending.get(str(seq.id))
+        return bool(
+            entry
+            and entry.sequence is seq
+            and entry.is_waiting_for_slot
+            and not entry.cancelled
+        )
+
+    def take_landed_waiting(self, seq) -> bool:
+        """Consume the landed-waiting record when the receive resumes or ends.
+        A cancelled entry still holds it: an abort cancels before it takes."""
+        entry = self.pending.get(str(seq.id))
+        if not (entry and entry.sequence is seq and entry.is_waiting_for_slot):
+            return False
+        entry.is_waiting_for_slot = False
+        return True
+
+    def landed_waiting_ids(self) -> list[str]:
+        return [
+            key
+            for key, entry in self.pending.items()
+            if entry.is_waiting_for_slot and not entry.cancelled
+        ]
 
     def cancel(self, seq):
         key = str(seq.id)

@@ -13,7 +13,7 @@ from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
 from atom.kv_transfer.disaggregation.pd_admission import (
     PdAdmissionController,
     ReceivePlan,
-    num_receives_ahead,
+    num_receives_ahead_of,
     receives_remote_prefill,
 )
 from atom.kv_transfer.disaggregation.pd_producer import (
@@ -1756,11 +1756,12 @@ def test_by_default_no_pull_starts_while_every_slot_is_taken(build, model_type):
 def test_a_full_instance_pulls_ahead_and_decodes_only_in_a_free_slot(
     build, ahead, chunked, model_type
 ):
-    """Muse Spark's own admission order, too, applies to free slots only."""
+    """the shortest-first admission order, too, applies to free slots only."""
     sched, request, running = full(
         build, ahead, chunked=chunked, hf_config=_MockHFConfig(model_type=model_type)
     )
-    waiting = [request() for _ in range(3)]
+    # Longest first: a shortest-first pick would pull a later request instead.
+    waiting = [request(tokens=16), request(), request()]
     sched.extend(waiting)
     batch, _ = sched.schedule()
     pulled, rest = waiting[:ahead], waiting[ahead:]
@@ -1801,6 +1802,56 @@ def test_a_landed_receive_does_not_block_a_pull_behind_it(build):
     assert first.id in batch.req_ids and second.id not in batch.req_ids
 
 
+def test_without_the_option_admission_stops_at_a_landed_receive(
+    build, seq_factory, monkeypatch
+):
+    """Default config: a landed receive that keeps its place while every slot
+    is taken stops admission, so the receive queued behind it is never checked."""
+    sched, request = build(
+        options={"enabled": True, "num_reserved_decode_tokens": 8},
+        max_num_seqs=CAP,
+        num_kvcache_blocks=2048,
+    )
+    first, second = request(), request()
+    sched.add(first)
+    sched.schedule()  # pulled while a slot is free
+    sched.extend([seq_factory(list(range(8))) for _ in range(CAP)])
+    sched.schedule()  # local prefills take the slots
+    assert len(sched.running) == CAP
+    sched._update_from_kv_xfer_finished(receive_success(first))
+    sched.add(second)
+    asked = []
+    check = sched.pd_admission.check
+
+    def spy(seq, *args, **kwargs):
+        asked.append(seq.id)
+        return check(seq, *args, **kwargs)
+
+    monkeypatch.setattr(sched.pd_admission, "check", spy)
+    batch, _ = sched.schedule()
+    assert pulls(batch) == set()
+    assert not second.block_table
+    assert second.id not in asked
+    assert first.id in sched.finished_recving_kv_req_ids
+    assert not sched.pd_admission.is_landed_waiting(first)
+
+
+def test_receives_ahead_refused_beside_an_offload_tier(build):
+    def offload(connector):
+        connector.is_offload = True
+        return connector
+
+    with pytest.raises(ValueError, match="cannot be combined with an offload tier"):
+        build(
+            options={
+                "enabled": True,
+                "num_reserved_decode_tokens": 8,
+                "num_receives_ahead": 2,
+            },
+            connector_wrapper=offload,
+        )
+
+
 def test_a_local_prefill_still_waits_for_a_running_slot(build, seq_factory):
     sched, request, _ = full(build, 2)
     local, remote = seq_factory(list(range(8))), request()
@@ -1808,6 +1859,49 @@ def test_a_local_prefill_still_waits_for_a_running_slot(build, seq_factory):
     batch, _ = sched.schedule()
     assert batch.total_seqs_num_prefill == 0
     assert not local.block_table and not remote.block_table
+
+
+def test_a_freed_slot_goes_to_a_landed_receive_before_a_local_prefill(
+    build, seq_factory
+):
+    """A landed receive waits behind a local prefill; when a slot frees, the
+    receive is promoted ahead of it and takes the slot."""
+    sched, request, running = full(build, 1)
+    landed, local = request(), seq_factory(list(range(8)))
+    sched.add(landed)
+    sched.schedule()  # pulled ahead of a free slot
+    sched._update_from_kv_xfer_finished(receive_success(landed))
+    sched.schedule()  # landed, every slot taken
+    sched.add(local)
+    finish(sched, running[0])
+    batch, _ = sched.schedule()
+    assert landed.id in batch.req_ids
+    assert local.id not in batch.req_ids
+
+
+def test_a_landed_receive_waiting_for_a_slot_is_recorded_once(build):
+    """Parked while every slot runs: the completion list drops it at once, so
+    the ticks after see no completion; it resumes in the tick a slot frees."""
+    sched, request, running = full(build, 1)
+    first, second = request(), request()
+    sched.add(first)
+    sched.schedule()  # pulled ahead of a free slot
+    sched._update_from_kv_xfer_finished(receive_success(first))
+    sched.schedule()  # landed, every slot taken
+    assert first.id not in sched.finished_recving_kv_req_ids
+    assert sched.pd_admission.is_landed_waiting(first)
+    assert sched.pd_admission.pending[str(first.id)].is_waiting_for_slot
+    sched.add(second)
+    for _ in range(3):
+        batch, _ = sched.schedule()
+        assert sched.finished_recving_kv_req_ids == []
+        assert pulls(batch) == set()  # the one ahead slot is the landed receive's
+        assert first.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        assert sched._num_parked_remote_kv == 1
+    finish(sched, running[0])
+    batch, _ = sched.schedule()
+    assert first.id in batch.req_ids
+    assert not sched.pd_admission.is_landed_waiting(first)
 
 
 def test_an_aborted_landed_receive_frees_its_place(build):
@@ -1876,14 +1970,28 @@ def test_a_pull_ahead_keeps_the_running_requests_growth(build, blocks, num_pulle
         ({"enabled": True, "num_receives_ahead": 2}, 2),
         ({"enabled": True}, 0),
         ({"enabled": False, "num_receives_ahead": 2}, 0),
-        (None, 0),
-        (["enabled"], 0),
     ],
 )
 def test_the_pool_counts_receives_ahead_only_under_the_policy(options, expected):
     config = SimpleNamespace(kv_transfer_config={"pd_admission": options})
-    assert num_receives_ahead(config) == expected
-    assert num_receives_ahead(SimpleNamespace(kv_transfer_config=None)) == 0
+    assert num_receives_ahead_of(config) == expected
+    assert num_receives_ahead_of(SimpleNamespace(kv_transfer_config=None)) == 0
+
+
+@pytest.mark.parametrize(
+    "options, error, match",
+    [
+        (None, TypeError, "pd_admission must be an object"),
+        (["enabled"], TypeError, "pd_admission must be an object"),
+        ({"enabled": 1, "num_receives_ahead": 2}, ValueError, "must be a boolean"),
+        ({"enabled": True, "num_receives_ahead": 0}, ValueError, "positive integer"),
+    ],
+)
+def test_the_pool_refuses_a_malformed_policy_as_from_config_does(options, error, match):
+    """One parse: the runner's pool and `from_config` refuse the same policies."""
+    config = SimpleNamespace(kv_transfer_config={"pd_admission": options})
+    with pytest.raises(error, match=match):
+        num_receives_ahead_of(config)
 
 
 def test_a_policy_that_is_no_object_is_refused_by_name(build):

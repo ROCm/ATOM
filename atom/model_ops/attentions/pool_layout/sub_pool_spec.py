@@ -10,8 +10,7 @@ There are exactly two pools, distinguished by what their size scales with:
               sliding window, the DeepSeek-V4 compressor ring, GDN/Mamba
               recurrent state. Classification follows the scaling, not the
               addressing: what puts a class in STATE is that its total is
-              `requests * per_req`, whatever the rows are indexed by:
-              `max_num_seqs`, plus those the KV connector holds ahead.
+              `max_num_seqs * per_req`, whatever the rows are indexed by.
 
 A pool is a budget region, not a single entry size. Inside one pool there can
 be several **entry classes**, each with its own index space, its own bytes
@@ -211,14 +210,13 @@ def merge_specs(specs: list[SubPoolSpec]) -> dict[str, SubPoolSpec]:
 
 
 def plan_pools(
-    specs: list[SubPoolSpec], available_bytes: int, max_num_seqs: int
+    specs: list[SubPoolSpec], available_bytes: int, num_state_requests: int
 ) -> PoolPlan:
     """Turn entry-class declarations plus a byte budget into entry counts.
 
     Pure function — no CUDA, no config, no env. The STATE floor is reserved
     first because a request cannot run without it; the PAGE pool absorbs what
-    is left. ``max_num_seqs`` is the requests that hold state at once, those the
-    KV connector holds ahead of a running slot included.
+    is left. ``num_state_requests`` is the requests that hold state at once.
 
     Raises `InsufficientPoolBudget` if the floor leaves nothing to page with.
     """
@@ -229,7 +227,7 @@ def plan_pools(
 
     state = {n: s for n, s in merged.items() if s.pool is Pool.STATE}
     for name, spec in state.items():
-        count = max_num_seqs * spec.entries_per_req + spec.extra_entries
+        count = num_state_requests * spec.entries_per_req + spec.extra_entries
         cost = count * spec.entry_bytes
         entries[name], reserved[name] = count, cost
         remaining -= cost
