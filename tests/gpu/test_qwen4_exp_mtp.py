@@ -154,6 +154,7 @@ def test_middle_prefill_draft_preserves_position_axes(
         model=draft_model,
         prepare_inputs=lambda _: torch.tensor([tokens - 1], device=device),
         aux_for=lambda _: None,
+        _draft_returns_head_input=False,
         runner=SimpleNamespace(
             tokenID_processor=SimpleNamespace(
                 input_ids=SimpleNamespace(gpu=torch.arange(tokens + 1, device=device))
@@ -180,6 +181,7 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
     indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim = 4, 1, 128
     indexer.token_topk, indexer.compress_ratio = 2048, ratio
     indexer.rotary_emb = qsa_rope
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(qsa_rope)
     indexer.q_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     indexer.k_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     # Supply packed projection output; exercise the real norm/RoPE/cache/selection.
@@ -200,7 +202,11 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
             compressed_key_cache=torch.zeros(
                 pages, block // ratio, 1, 128, device=device, dtype=torch.bfloat16
             ),
+            cache_page_size=block,
+            is_raw_key_windowed=False,
             compressed_key_scale=None,
+            # What `bind_caches` sets over this BF16 compressed cache.
+            is_compressed_key_store_fused=indexer.is_norm_rope_fused,
             rope_position_cache=(
                 torch.zeros(pages, block, 1, 3, device=device, dtype=torch.int64)
                 if cached
@@ -370,6 +376,7 @@ def test_mrope_draft_graph_declares_positions_with_the_batch_at_axis_1(opted_in)
         _step_forward=lambda *a, **kw: None,
         _step_head=lambda *a, **kw: None,
         _step_warmup_inputs=lambda *a, **kw: None,
+        lossless=None,
     )
     graphs = EagleProposer._declare_draft_graphs(proposer)
     if not opted_in:
@@ -517,7 +524,7 @@ def test_mtp_shared_projection_uses_full_width_hidden_norm():
     from atom.models.qwen4_exp_mtp import Qwen4ExpMultiTokenPredictor
 
     class IdentityDecoder(torch.nn.Module):
-        def forward(self, positions, hidden, input_ids):
+        def forward(self, positions, hidden, input_ids, selected_rows=None):
             return hidden
 
     torch.manual_seed(17)

@@ -886,22 +886,29 @@ def test_engram_uva_hands_its_flag_to_the_staging(monkeypatch, flag):
     made = []
 
     class Staging:
-        def __init__(self, uva, side_stream_collective=True):
-            made.append((uva, side_stream_collective))
+        def __init__(self, uva, private_tp_collective=True):
+            made.append((uva, private_tp_collective))
 
     monkeypatch.setenv("ATOM_ENGRAM_OVERLAP", "1")
     monkeypatch.setattr(runtime, "EngramStaging", Staging)
     monkeypatch.setattr(runtime.EngramHashTables, "from_mapping", lambda m, d: None)
-    monkeypatch.setattr(runtime, "UvaGather", lambda tables, device: None)
+    monkeypatch.setattr(
+        runtime,
+        "UvaGather",
+        lambda tables, device, *, head_start, local_heads, total_heads: None,
+    )
     host = SimpleNamespace(
         prefetcher=SimpleNamespace(_hash_mapping=None, _tables={1: None}),
         device=torch.device("cpu"),
         layer_ids=[1],
         max_num_tokens=4,
+        head_start=0,
+        local_heads=1,
+        total_heads=1,
     )
-    uva = runtime.EngramUva(host, 2, side_stream_collective=flag)
+    uva = runtime.EngramUva(host, 2, private_tp_collective=flag)
     assert made == [(uva, flag)]
-    # the constructor's default stays the side-stream collective
+    # the constructor's default stays the private TP collective
     made.clear()
     uva = runtime.EngramUva(host, 2)
     assert made == [(uva, True)]
@@ -949,11 +956,11 @@ def test_the_engram_preparer_passes_its_flag_to_the_uva_lookup(monkeypatch, flag
     monkeypatch.setattr(runtime, "EngramHost", Host)
     config = SimpleNamespace(to_dict=dict)
     runtime.EngramInputPreparer.from_checkpoint(
-        "dir", config, 4, "cpu", side_stream_collective=flag
+        "dir", config, 4, "cpu", private_tp_collective=flag
     )
     lookup = hosts[0].device_lookup
     assert lookup.func is runtime.EngramUva
-    assert lookup.keywords == {"side_stream_collective": flag}
+    assert lookup.keywords == {"private_tp_collective": flag}
 
 
 def test_the_step_shape_is_one_check_before_and_after_the_layout(host):

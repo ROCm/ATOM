@@ -632,7 +632,8 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
         # runner has no decode round, so its steps are never served by one.
         # The single-stream recording (`graph_records_single_stream`) needs no
         # port either: the plugin calls core's `start` / `join` themselves.
-        # Nor core's inline lookup on a decode step: measured on core's own
+        # Nor core's inline lookup on a decode step (the snapshot looking the
+        # rows up itself, `_snapshot(width, rows)`): measured on core's own
         # FULL graphs, where the fork cost the graph's other side streams
         # their overlap; the plugin keeps its fork (its breakable capture).
         (
@@ -641,8 +642,12 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
             ("start", "consume", "join"),
             # core's prefill fork passes the UVA side-grid cap (#4402); not
             # ported on purpose: the plugin forks on decode too and stays
-            # uncapped
-            "e741ffd6402a6419",
+            # uncapped.
+            # Under the private TP collective the all-gather is the step's
+            # first `consume`'s, on the compute stream (ported: `_assemble`,
+            # which the plugin's `_prefetch` reaches too, leaves it pending,
+            # and the plugin's `consume` issues it)
+            "4febf6157f9d9511",
         ),
     ],
 )

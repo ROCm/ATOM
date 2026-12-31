@@ -174,6 +174,10 @@ windows, accepted-prefix state, calibration profile, supported scope and **quali
 limitations** are in [the DSpark guide](deepseek_v41_dspark.md). Packed
 speculative caches and multimodal speculation are rejected, as are
 PP/CP, DP without DP attention, decode TBO, KV transfer other than `lmcache_mp`,
+`mooncake_store` or `umbp_pool` (both with encoder SWA bounded replay),
+`mooncake` or standalone `moriio` with `moriio_backend: fabric` (both with an
+explicit `kv_role`, and consumer `moriio_mode: write` on MoRIIO), or `multi`
+combining `mooncake` with `lmcache_mp` or `mooncake_store`,
 and RapidServe — all before loading. EPLB is supported with expert parallelism:
 under decoder bounded replay it places only layers before `decoder_start`
 (0..19 on V4.1-Flash), whose prefills run every row. Later layers keep the
@@ -214,8 +218,40 @@ no-EP GPU benchmark results with fixed acceptance length 3.51.
 
 The [chat and tool protocol](deepseek_v41_protocol.md) and
 [vision and multimodal chunking](deepseek_v41_vision.md) are enabled
-independently of speculation. Host Engram lookup still reads final GPU IDs on
-the CPU; moving the lookup to HBM and fusing it further is future work.
+independently of speculation.
+
+## Engram lookup
+
+Engram hashes a step's row ids on the device and reads their rows from this
+rank's page-locked shard of the hash tables over UVA; the tables stay in host
+memory (`ATOM_ENGRAM_UVA=0` gathers the rows on the host instead). A decode
+step, and a step in a graph window kept on one stream, looks its rows up in
+the snapshot's own launch: the launch that freezes the lookbacks also hashes
+this rank's heads and reads their rows (`engram_snapshot`'s `gather`), and
+staging publishes them on the compute stream (`EngramStaging.start`). A forked
+lookup (a prefill overlapping the early layers, and the vLLM plugin's every
+step) hashes the row ids in the snapshot and reads them with the UVA gather on
+the side stream. Under TP with the private collective the all-gather has to
+take the same place among the forward's TP collectives on every rank
+(unordered, the two deadlock the group). So only the lookup forks: `start`
+leaves the all-gather to the step's first `consume` (the first Engram layer),
+which waits for the lookup and issues it on the compute stream, ahead of that
+layer's TP collectives. Every path takes it there: eager and token-graph
+prefill, decode, and the vLLM plugin. A step the decode round serves only
+advances the cursor.
+
+## Verify steps
+
+A verify step is staged before the previous step's verdict is known, its
+requests at tentative heads (`_prepare_step`), and moved to the verdict's
+heads before the step is published (`_settle_heads`), at any batch size. A
+step whose Engram rows the forward looks up settles in `take_spec_status`; any
+other step settles in `prepare_model_inputs`, which reads where its requests
+start. Either restages only what a request's start decides: the positions,
+visible counts and the step planners' tables over them (`stage_positions`),
+and the compress plans' positions and boundary rows, moved in place
+(`move_compress_plans`). Nothing else the step staged depends on where its
+requests start.
 
 ## Data-parallel attention
 
@@ -405,7 +441,8 @@ attention and FFN through layer 39 -- records once per bucket as a `ReqGraph`
 with no Python; any other `running_bs`, a step with image rows, an FP8 index
 plane, or a decoder reading a selection carried off the encoder runs the same
 layout eagerly. The runner records the buckets after the token graphs
-(`ModelRunner._record_prefill_req_graphs`).
+(`ModelRunner._record_prefill_req_graphs`), and none on a decode instance
+(`ModelRunner._records_prefill_graphs`).
 
 Under DP attention a prefill replays too. The decoder's MoE collectives are
 sized by every rank's rows, which a tail changes. `running_bs` is the group's,

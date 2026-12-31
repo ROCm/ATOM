@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """V4/V4.1 metadata producers, isolated from unsupported full-model modes."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -82,8 +83,14 @@ def test_v41_plans_and_step_replay_preserve_padding_and_slots(monkeypatch, pp_si
             spans.append(PagedRequest(i, int(start), offset, int(length), i, (i,)))
             offset += int(length)
         torch.cuda._sleep(2_000_000)
-        plans = builder._build_compress_plans(
-            lengths, starts + lengths, running_bs=4, max_q_len=4, extra_write=3
+        plans = builder._compress_plans(
+            spans,
+            variables,
+            group=None,
+            extra_write=3,
+            write_from=None,
+            running_bs=4,
+            max_q_len=4,
         )
         step_group = runner.h2d_groups["v41_step"]
         metadata = prepare_step(
@@ -107,8 +114,12 @@ def test_v41_plans_and_step_replay_preserve_padding_and_slots(monkeypatch, pp_si
         # The second invocation must fail BEFORE it can overwrite a live source.
         before = {n: variables[n].cpu.clone() for n in expected}
         with pytest.raises(PublicationError, match="republish_reason"):
-            builder._build_compress_plans(
-                lengths, starts + lengths + 100, extra_write=0
+            builder._compress_plans(
+                [replace(span, position=span.position + 100) for span in spans],
+                variables,
+                group=None,
+                extra_write=0,
+                write_from=None,
             )
         with pytest.raises(PublicationError, match="republish_reason"):
             prepare_step(
@@ -348,8 +359,12 @@ def test_v41_combined_publication_precedes_indptr_consumer(monkeypatch, pp_size)
         # A plan was already included in the combined publication: its own
         # group still rejects duplicate writes before touching pinned sources.
         with pytest.raises(PublicationError, match="republish_reason"):
-            builder._build_compress_plans(
-                batch.num_scheduled_tokens, batch.context_lens, extra_write=0
+            builder._compress_plans(
+                metadata.step.requests,
+                runner.forward_vars,
+                group=None,
+                extra_write=0,
+                write_from=None,
             )
         runner._mark_staging_h2d_enqueued()
         runner._record_forward_vars_event()

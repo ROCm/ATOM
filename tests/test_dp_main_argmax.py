@@ -381,7 +381,7 @@ def test_head_that_bypasses_the_dispatch_has_no_bound(monkeypatch, bound):
     """A head whose own forward never takes the DP-sharded dispatch
     (`dp_sharded_dispatch = False`, e.g. MuseSparkLMHead) gets no bound and is
     not calibrated at warmup, even where the vocab would shard over DP."""
-    from atom.models.muse_spark import MuseSparkLMHead
+    from atom.models.muse_spark.model import MuseSparkLMHead
 
     _set_head_envs(monkeypatch, "all2all", bound)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
@@ -944,8 +944,9 @@ def _probe_runner(mr, *, pp_size, spec_k, head, drafter):
         step_needs_eager=Mock(return_value=False),
         consumes_device_verdict=Mock(return_value=False),
         settles_spec_status=Mock(return_value=False),
-        query_lengths=lambda batch, is_prefill, running_tokens: np.asarray(
-            batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32
+        query_lengths=lambda batch, is_prefill, running_tokens: (
+            np.asarray(batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32),
+            False,
         ),
     )
     modes, settled = [], []

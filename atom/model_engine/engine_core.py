@@ -34,6 +34,7 @@ from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
     ask_what_runners_cannot_take,
 )
+from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.prefill_backlog import prefill_backlog
 from atom.model_engine.prefix_hash import attach_shipped_chains
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
@@ -210,6 +211,7 @@ class EngineCore:
         # Separate from memory residency: an update in progress, or one that
         # failed after an in-place write, must not serve.
         self._weight_sync_fenced = False
+        self._rl_inconsistent_weight_scopes: set[str] = set()
         self._rl_weights_inconsistent = False
         # pause_generation .. resume_generation, or a weight cache daemon's
         # weights_stopped .. weights_in_use: nothing new is scheduled.
@@ -397,6 +399,7 @@ class EngineCore:
                 token_usage_low_watermark=envs.ATOM_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK,
                 max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
                 prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
+                prefill_decode_interval_when_queued=envs.ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED,
                 prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
@@ -803,6 +806,12 @@ class EngineCore:
         config.pool_entry_bytes = block_info.get("pool_entry_bytes", {})
         config.pool_entries_per_req = block_info.get("pool_entries_per_req", {})
         config.state_transfer_slots = block_info.get("state_transfer_slots", 0)
+        window_wire = block_info.get("swa_window_checkpoint")
+        config.swa_window_checkpoint_spec = (
+            None
+            if window_wire is None
+            else PagedStateCheckpointSpec.from_wire(window_wire)
+        )
         self.state_runtime = StateRuntime.from_wire(block_info["state_runtime"])
         self._release_attention_requests = bool(
             block_info.get("keeps_request_state", False)

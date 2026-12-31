@@ -209,7 +209,8 @@ def test_generate_streams_each_step_a_client_keeps_up_with(serve):
     assert (complete.finish_reason, complete.completion_tokens) == ("eos", 3)
     prompt, params, kwargs = engine.preprocessed[0]
     # As /v1/completions admits ids: its default max_tokens, stops given as ids.
-    assert prompt == [1, 2, 3] and params.max_tokens == DEFAULT_MAX_TOKENS
+    assert isinstance(prompt, array.array) and list(prompt) == [1, 2, 3]
+    assert params.max_tokens == DEFAULT_MAX_TOKENS
     assert params.max_tokens_is_default and params.stop_strings is None
     assert kwargs["stop_token_sequences"] == [[9, 9]]
     assert engine.io_processor.requests == {} and engine.aborted == []
@@ -325,6 +326,17 @@ def test_n_above_1_with_kv_transfer_params_is_a_400(serve):
     written = _generate(serve(engine), sampling=sampling, kv_transfer_params_json=kv)
     error = _error(written)
     assert error.http_status == 400 and "kv_transfer_params" in error.message
+    assert engine.preprocessed == []
+
+
+@pytest.mark.parametrize("echoed", [False, True])
+def test_an_id_an_int32_cannot_hold_is_a_400(serve, echoed):
+    engine, prompt = FakeEngine(), {"prompt_token_ids": [1, 2**31]}
+    if echoed:
+        kv = json.dumps(prompt)
+        prompt = {"prompt_token_ids": [], "kv_transfer_params_json": kv}
+    error = _error(_generate(serve(engine), **prompt))
+    assert error.http_status == 400 and "int32" in error.message
     assert engine.preprocessed == []
 
 
@@ -916,7 +928,7 @@ def test_a_prompt_only_in_kv_transfer_params_is_admitted(serve):
     written = _generate(serve(engine), prompt_token_ids=[], kv_transfer_params_json=kv)
     assert written[-1].HasField("complete")
     prompt, _, kwargs = engine.preprocessed[0]
-    assert prompt == [4, 5]
+    assert list(prompt) == [4, 5]
     assert kwargs["kv_transfer_params"] == {"do_remote_prefill": False}
 
 
@@ -1522,7 +1534,7 @@ def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(
     request = replace(
         _chained([7, 8, 9, 10, 11]), prompt_token_ids=None, kv_transfer_params=kv
     )
-    assert _preprocessed_prompt(serve, request) == [1, 2, 3]
+    assert list(_preprocessed_prompt(serve, request)) == [1, 2, 3]
 
 
 def _shipping(engine, size=2):
@@ -2690,7 +2702,7 @@ def test_a_session_admits_a_prompt_only_in_kv_transfer_params(serve):
     submit = replace(_submit(prompt=()), kv_transfer_params=kv)
     asyncio.run(_submitting(servicer, servicer.sessions.open(), submit, 0.0))
     prompt, _, kwargs = engine.preprocessed[0]
-    assert prompt == [4, 5]
+    assert list(prompt) == [4, 5]
     assert kwargs["kv_transfer_params"] == {"do_remote_prefill": False}
 
 

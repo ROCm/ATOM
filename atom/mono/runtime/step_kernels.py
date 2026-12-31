@@ -66,10 +66,11 @@ class StepKernels:
     (``gate_refusal(key)``) and its kernels' names (``kernel_names(launcher)``)
     -- ``code_objects.COMPILED_CODE``.
 
-    ``preloader`` (``aot_preload.AotPreloader``, or None) holds kernels built
-    in the background: a step whose every key it holds past the gate on
-    every rank is taken from it, without a build; one it refused on any rank
-    is refused; else the step is built here."""
+    ``preloader`` (``aot_preload.AotPreloader``; ``aot_preload.NoPreload``
+    where it did not start, which holds nothing yet takes the votes; or None)
+    holds kernels built in the background: a step whose every key it holds
+    past the gate on every rank is taken from it, without a build; one it
+    refused on any rank is refused; else the step is built here."""
 
     def __init__(
         self,
@@ -99,6 +100,10 @@ class StepKernels:
             return False
         self._held[step] = held
         return True
+
+    def __contains__(self, step: Hashable) -> bool:
+        """Whether every rank already holds this step. Never starts a collective."""
+        return step in self._held
 
     def __getitem__(self, step) -> StepLaunchers:
         return self._held[step]

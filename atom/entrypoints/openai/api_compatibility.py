@@ -40,7 +40,6 @@ class APICompatibility:
 DEFAULT_API_COMPATIBILITY = APICompatibility()
 DEEPSEEK_API_COMPATIBILITY = APICompatibility(
     display_name="DeepSeek-V4.1-Flash",
-    output_token_limit=393216,
     effort_levels=SUPPORTED_EFFORT_LEVELS,
     default_effort=DEFAULT_EFFORT_LEVEL,
     usage_on_finish=True,
