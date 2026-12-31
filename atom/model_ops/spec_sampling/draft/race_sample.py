@@ -272,6 +272,14 @@ def _winner(g_ptr, offs_row, row_mask, num_rows, temps, TP_SIZE: tl.constexpr):
     row's max ``M`` and ``log Z``. Each rank's best key, relative to its
     shard's max, moves by ``(max - M) / T`` (0 on the rank holding ``M``)
     before the ranks' keys compare."""
+    if TP_SIZE == 1:
+        rec = g_ptr + offs_row * _REC
+        ids = tl.load(rec + 1, mask=row_mask, other=0.0).to(tl.int32, bitcast=True)
+        logit = tl.load(rec + 2, mask=row_mask, other=0.0)
+        row_max = tl.load(rec + 3, mask=row_mask, other=float("-inf"))
+        rank_z = tl.load(rec + 4, mask=row_mask, other=0.0)
+        log_z = tl.log(rank_z)
+        return ids, logit, row_max, log_z
     offs_rank = tl.arange(0, TP_SIZE)
     rec = g_ptr + (offs_rank[:, None] * num_rows + offs_row[None, :]) * _REC
     m = row_mask[None, :] & (offs_rank[:, None] < TP_SIZE)
@@ -594,15 +602,20 @@ def race_sample_block(
         position_stride,
         work,
         vocab_start,
-        tp_group.world_size,
+        1 if tp_group is None else tp_group.world_size,
         has_stored_logits,
     )
     gathered = None
     for k in range(block.num_draft):
         rec = block.step(k, gathered)
-        gathered = tp_group.all_gather(rec, dim=0, use_custom=work.custom_all_gather)
-        if gathered.data_ptr() == rec.data_ptr():
-            gathered = gathered.clone()
+        if block.tp_size == 1:
+            gathered = rec
+        else:
+            gathered = tp_group.all_gather(
+                rec, dim=0, use_custom=work.custom_all_gather
+            )
+            if gathered.data_ptr() == rec.data_ptr():
+                gathered = gathered.clone()
     block.last(gathered)
 
 

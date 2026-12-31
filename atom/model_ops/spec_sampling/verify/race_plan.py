@@ -22,9 +22,16 @@ RACE_WORDS = 6
 STRIPE_LANES = 64
 IDS_PER_LANE = 4
 IDS_PER_STRIPE = STRIPE_LANES * IDS_PER_LANE
-MAX_SHARD_SIZE = RACE_STRIPES * IDS_PER_STRIPE
+SINGLE_PASS_SHARD_SIZE = RACE_STRIPES * IDS_PER_STRIPE
+MAX_SHARD_PASSES = 8
+MAX_SHARD_SIZE = MAX_SHARD_PASSES * SINGLE_PASS_SHARD_SIZE
 WAVES_PER_CTA = 4
 MAX_CTAS = 256
+
+
+def stripe_passes(logit_shard_size: int) -> int:
+    """Number of 256-id segments each of the 64 stripes scans."""
+    return (logit_shard_size + SINGLE_PASS_SHARD_SIZE - 1) // SINGLE_PASS_SHARD_SIZE
 
 
 def scannable_shard(vocab_shard_size: int) -> bool:
@@ -45,11 +52,14 @@ def race_unsupported_reason(
     checks the stream, occupancy of compiled launches and rank agreement."""
     if tp_size is None:
         return "a draft that does not keep its LM head TP-sharded"
+    if tp_size not in (1, 2, 4, MAX_RANKS):
+        return f"unsupported TP size {tp_size}"
     vocab_shard_size = vocab_size // tp_size
-    if vocab_shard_size > RACE_REF_SHARD:
+    max_shard = MAX_SHARD_SIZE if arch == "gfx1250" else RACE_REF_SHARD
+    if vocab_shard_size > max_shard:
         return (
             f"a {vocab_shard_size}-id vocab shard: it pays on shards of at most "
-            f"{RACE_REF_SHARD} ids"
+            f"{max_shard} ids"
         )
     if vocab_size % tp_size or not scannable_shard(vocab_shard_size):
         return f"Race needs equal shards aligned to {IDS_PER_LANE} ids"

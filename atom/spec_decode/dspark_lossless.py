@@ -339,21 +339,30 @@ class DSparkLossless:
 
     def _arm_race(self, drafter, vocab_size: int, shard) -> None:
         """The race draft's work and slot map and its verify's work, this
-        rank's vocab shard; the verify's peer buffer opened over the TP group
-        (collective)."""
+        rank's vocab shard (or the whole vocab at TP1/DEP8); the verify's peer
+        buffer opened over the TP group (collective)."""
+        from atom.model_ops.embed_head import lm_head_vocab_shard_counts
+
         max_bs = drafter.config.max_num_seqs
         steps = _draft_rows_per_seq(drafter)
-        vocab_shard_size = vocab_size // shard.tp_size
+        tp_rank = 0 if shard is None else shard.tp_rank
+        tp_size = 1 if shard is None else shard.tp_size
+        vocab_shard_size = vocab_size // tp_size
         race_rows = race_max_rows()
         race_slots = _RACE_SLOT_OVERSUBSCRIBE * race_rows
         group = get_tp_group()
+        logit_shard_counts = (
+            lm_head_vocab_shard_counts(drafter.runner.model)
+            if shard is None and hasattr(drafter.runner, "model")
+            else (1,)
+        )
 
         # A build refusal on one rank must precede every peer rendezvous
         # and every mutation of the draft's slot map.
         def prepare():
             arch = get_gfx_runtime()
             reason = race_unsupported_reason(
-                shard.tp_size, drafter.uses_confidence_schedule, arch, steps, vocab_size
+                tp_size, drafter.uses_confidence_schedule, arch, steps, vocab_size
             )
             reason = reason or race_disabled_reason(arch)
             if reason:
@@ -366,11 +375,14 @@ class DSparkLossless:
                 steps,
                 vocab_shard_size,
                 drafter.device,
-                shard.tp_rank,
-                shard.tp_size,
+                tp_rank,
+                tp_size,
             )
             race_verify_warmup(
-                work, self.ratio_spec.block, self.ratio_spec.synthetic_rates is not None
+                work,
+                self.ratio_spec.block,
+                self.ratio_spec.synthetic_rates is not None,
+                logit_shard_counts=logit_shard_counts,
             )
 
             return work
@@ -388,7 +400,9 @@ class DSparkLossless:
             vocab_shard_size,
             self.race_row_base.gpu,
             drafter.device,
-            custom_all_gather=race_custom_gather(group, race_rows),
+            custom_all_gather=(
+                False if tp_size == 1 else race_custom_gather(group, race_rows)
+            ),
         )
         # The host races a block on the work's own bound, the one the draft
         # head reads (`race_takes_block`).
@@ -406,17 +420,27 @@ class DSparkLossless:
         )
         store = self.race_work.store
         mib = sum(t.numel() * t.element_size() for t in store) / 2**20
-        if shard.tp_rank == 0:
+        if tp_rank == 0:
+            transport = (
+                "local (tp=1)"
+                if tp_size == 1
+                else (
+                    "aiter's custom all-gather"
+                    if self.race_work.custom_all_gather
+                    else "RCCL all-gather"
+                )
+            )
             logger.info(
                 "ATOM_SPEC_LOSSLESS_RACE: race draft armed for blocks of up to "
                 "%d rows; its dense q store holds %d race slots x %d rows x %d "
-                "vocab (%.1f MiB a rank; records by %s all-gather)",
+                "vocab (%.1f MiB a rank; logit_shards=%s; records %s)",
                 race_rows,
                 race_slots,
                 steps,
                 vocab_shard_size,
                 mib,
-                "aiter's custom" if self.race_work.custom_all_gather else "RCCL",
+                logit_shard_counts,
+                transport,
             )
 
     def bind_target(self, forward_vars, drafter) -> None:
@@ -455,7 +479,7 @@ class DSparkLossless:
         # the race's own slot map; the verify reads it (`race_verify`).
         self.race_work = None
         self.race_verify = None
-        if shard is not None:
+        if shard is not None or get_tp_group().world_size == 1:
             self._arm_race(drafter, vocab_size, shard)
             self.ratio_spec = self.ratio_spec._replace(
                 race_armed=self.race_verify is not None

@@ -60,6 +60,7 @@ ABI = KernelAbi(
         "bonus",
         "logits_launch_counts",
         "logits_copy_stride_bytes",
+        "logit_shard_stride_bytes",
         "row_bytes",
         "out_stride",
         "start",
@@ -94,6 +95,7 @@ class Build(NamedTuple):
     vocab_shard_size: int
     ratio: Rule
     num_tokens: int
+    num_logit_shards: int = 1
 
 
 def _flag(buffers, region, base):
@@ -104,7 +106,13 @@ def _flag(buffers, region, base):
     return Addr(region, Space.PEER, base, offset, ranks=tp_size)
 
 
-def prepare(work, ctas_per_slot, block_verification, forced_acceptance):
+def prepare(
+    work,
+    ctas_per_slot,
+    block_verification,
+    forced_acceptance,
+    num_logit_shards=1,
+):
     slots_per_req = work.num_spec_steps + 1
     kernel = build(
         work.tp_size,
@@ -113,6 +121,7 @@ def prepare(work, ctas_per_slot, block_verification, forced_acceptance):
         ctas_per_slot,
         block_verification,
         forced_acceptance,
+        num_logit_shards=num_logit_shards,
     )
     compile_gated(kernel, ABI)
     device = torch.device(work.device)
@@ -204,10 +213,13 @@ def build(
     ctas_per_slot,
     block_verification,
     forced_acceptance,
+    num_logit_shards=1,
 ):
     wave_size = target.wave_size()
     threads = wave_size * WAVES_PER_CTA
+    assert num_logit_shards >= 1 and vocab_shard_size % num_logit_shards == 0
     assert scannable_shard(vocab_shard_size), vocab_shard_size
+    assert scannable_shard(vocab_shard_size // num_logit_shards), vocab_shard_size
     grid = launch_grid(slots_per_req, ctas_per_slot)
     assert ctas_per_slot > 0 and RACE_STRIPES % (ctas_per_slot * WAVES_PER_CTA) == 0
     key = Build(
@@ -215,18 +227,21 @@ def build(
         vocab_shard_size,
         Rule(slots_per_req, block_verification, () if forced_acceptance else None),
         grid // ctas_per_slot,
+        num_logit_shards,
     )
-    name = kernel_symbol(
-        "race_verify",
-        tp_size=tp_size,
-        vocab_shard_size=vocab_shard_size,
-        slots_per_req=slots_per_req,
-        ctas_per_slot=ctas_per_slot,
-        block_verification=block_verification,
-        forced_acceptance=forced_acceptance,
-        logit_format=BF16.name,
-        index_entry_words=NUM_INDEX_ENTRY_WORDS,
-    )
+    sym_kw = {
+        "tp_size": tp_size,
+        "vocab_shard_size": vocab_shard_size,
+        "slots_per_req": slots_per_req,
+        "ctas_per_slot": ctas_per_slot,
+        "block_verification": block_verification,
+        "forced_acceptance": forced_acceptance,
+        "logit_format": BF16.name,
+        "index_entry_words": NUM_INDEX_ENTRY_WORDS,
+    }
+    if num_logit_shards != 1:
+        sym_kw["num_logit_shards"] = num_logit_shards
+    name = kernel_symbol("race_verify", **sym_kw)
 
     @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def standalone(
@@ -240,6 +255,7 @@ def build(
         bonus: Int64,
         logits_launch_counts: Int64,
         logits_copy_stride_bytes: Int64,
+        logit_shard_stride_bytes: Int64,
         row_bytes: Int64,
         out_stride: Int32,
         start: Int32,
@@ -281,6 +297,7 @@ def build(
         bonus: Int64,
         logits_launch_counts: Int64,
         logits_copy_stride_bytes: Int64,
+        logit_shard_stride_bytes: Int64,
         row_bytes: Int64,
         out_stride: Int32,
         start: Int32,
@@ -313,6 +330,7 @@ def build(
             bonus,
             logits_launch_counts,
             logits_copy_stride_bytes,
+            logit_shard_stride_bytes,
             row_bytes,
             out_stride,
             start,

@@ -66,8 +66,23 @@ class RaceVerifyWork:
         size = peer_bytes(tp_size)
         self.peers = open_sample_peers(self, size, group, tp_rank, tp_size, self.device)
 
-    def prepare(self, ctas_per_slot, block_verification, forced_acceptance):
-        key = (ctas_per_slot, block_verification, forced_acceptance)
+    def prepare(
+        self,
+        ctas_per_slot,
+        block_verification,
+        forced_acceptance,
+        num_logit_shards=1,
+    ):
+        key = (
+            (ctas_per_slot, block_verification, forced_acceptance)
+            if num_logit_shards == 1
+            else (
+                ctas_per_slot,
+                block_verification,
+                forced_acceptance,
+                num_logit_shards,
+            )
+        )
         if key not in self.launchers:
             if self.warmed:
                 raise ValueError(f"Race specialization was not prepared at bind: {key}")
@@ -141,6 +156,8 @@ def race_verify_fixup(
         raise ValueError("Race requires int64 target and bonus indices")
     assert target_index.is_contiguous() and bonus_index.is_contiguous()
     vocab_shard_size = work.vocab_shard_size
+    num_logit_shards = 1
+    logit_shard_stride_bytes = 0
     if isinstance(logits, HeadLogits):
         copies, launches = logits
         assert (
@@ -151,9 +168,16 @@ def race_verify_fixup(
         local = copies[0]
         logits_launch_counts = launches.data_ptr()
         logits_copy_stride_bytes = copies.stride(0) * copies.element_size()
-    else:
-        assert logits.shape[1:] == (1, tp_size * vocab_shard_size)
+    elif logits.shape[1] == 1:
+        assert logits.shape[2] == tp_size * vocab_shard_size
         local = logits[:, 0, tp_rank * vocab_shard_size :]
+        logits_launch_counts = logits_copy_stride_bytes = 0
+    else:
+        assert tp_size == 1, f"multi-shard target logits require tp_size=1, got {tp_size}"
+        num_logit_shards = int(logits.shape[1])
+        assert num_logit_shards * int(logits.shape[2]) == vocab_shard_size
+        local = logits[:, 0, :]
+        logit_shard_stride_bytes = logits.stride(1) * logits.element_size()
         logits_launch_counts = logits_copy_stride_bytes = 0
     assert local.stride(1) == 1
     if local.dtype != torch.bfloat16:
@@ -166,7 +190,16 @@ def race_verify_fixup(
         )
         work.rates_of = tuple(synthetic_rates)
     requests_per_launch, ctas_per_slot = geometry(batch_size, slots_per_req)
-    kernel = work.prepare(ctas_per_slot, block_verification, forced_acceptance)
+    kernel = (
+        work.prepare(ctas_per_slot, block_verification, forced_acceptance)
+        if num_logit_shards == 1
+        else work.prepare(
+            ctas_per_slot,
+            block_verification,
+            forced_acceptance,
+            num_logit_shards=num_logit_shards,
+        )
+    )
     ptr = torch.Tensor.data_ptr
     args = {
         "sym": ptr(peers.bytes),
@@ -179,6 +212,7 @@ def race_verify_fixup(
         "bonus": ptr(bonus_index),
         "logits_launch_counts": logits_launch_counts,
         "logits_copy_stride_bytes": logits_copy_stride_bytes,
+        "logit_shard_stride_bytes": logit_shard_stride_bytes,
         "row_bytes": local.stride(0) * local.element_size(),
         "out_stride": out.stride(0),
         "batch_size": batch_size,
@@ -205,12 +239,21 @@ def race_verify_fixup(
 
 
 def race_verify_warmup(
-    work: RaceVerifyWork, block_verification: bool, forced_acceptance: bool
+    work: RaceVerifyWork,
+    block_verification: bool,
+    forced_acceptance: bool,
+    logit_shard_counts: tuple[int, ...] = (1,),
 ) -> None:
     """Compile the bound acceptance rule for each reachable bf16 launch."""
     slots_per_req = work.num_spec_steps + 1
-    for ctas_per_slot in cta_counts(work.max_slots, slots_per_req):
-        work.prepare(ctas_per_slot, block_verification, forced_acceptance)
+    for num_logit_shards in logit_shard_counts:
+        for ctas_per_slot in cta_counts(work.max_slots, slots_per_req):
+            work.prepare(
+                ctas_per_slot,
+                block_verification,
+                forced_acceptance,
+                num_logit_shards=num_logit_shards,
+            )
     work.warmed = True
 
 
