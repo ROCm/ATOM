@@ -77,7 +77,7 @@ the bottleneck.
 * **Admission as the OpenAI server's.** `TokenBridge` builds `SamplingParams`
   with the same defaults (`protocol.py`), caps `max_tokens` by
   `deployment_metadata`, shrinks a defaulted `max_tokens` to the context left
-  and refuses what `_validate_context_length` / `_validate_pool_capacity`
+  and refuses what `_validate_context_length` / `_validate_prompt_limit`
   refuse. These are copies of the OpenAI server's admission for now; a later
   PR moves that admission out of FastAPI so the OpenAI routes, the gRPC
   servicer (#3673) and `TokenBridge` call one implementation.

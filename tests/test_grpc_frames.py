@@ -438,8 +438,8 @@ def test_kv_transfer_params_that_are_not_json_shaped_are_not_encoded():
 
 
 def test_ready_and_rejected_carry_their_fields():
-    assert envelope(frames.encode_ready(4096)).ready.max_pool_tokens == 4096
-    assert not envelope(frames.encode_ready()).ready.HasField("max_pool_tokens")
+    assert envelope(frames.encode_ready(4096)).ready.max_prompt_tokens == 4096
+    assert not envelope(frames.encode_ready()).ready.HasField("max_prompt_tokens")
     refused = [
         frames.Rejection(3, "max_tokens must be at least 1", frames.INVALID),
         frames.Rejection(4, "the KV pool is full", pb.RejectedRequest.OVERLOADED),

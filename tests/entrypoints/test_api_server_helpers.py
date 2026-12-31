@@ -1849,7 +1849,7 @@ class TestDeploymentDefaultOutputCap:
         sampling = api_server._build_sampling_params(**kwargs)
         assert sampling.max_tokens == 4096
         monkeypatch.setattr(api_server, "_get_engine_max_model_len", lambda: 4096)
-        monkeypatch.setattr(api_server, "_get_engine_max_pool_tokens", lambda: None)
+        monkeypatch.setattr(api_server, "_get_engine_max_prompt_tokens", lambda: None)
         seq = NS(num_prompt_tokens=100, max_tokens=sampling.max_tokens)
         api_server._validate_sequence_context_length(seq, sampling)
         assert seq.max_tokens == 3996

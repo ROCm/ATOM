@@ -467,7 +467,7 @@ class EngineCore:
         payload = {}
         if self.scheduler is not None:
             block_manager = self.scheduler.block_manager
-            payload["max_pool_tokens"] = self.scheduler.max_prompt_tokens
+            payload["max_prompt_tokens"] = self.scheduler.max_prompt_tokens
             payload["prefix_resume"] = block_manager.prefix_resume
         unavailable = self.utility_handler.runner_refusals()
         if unavailable:

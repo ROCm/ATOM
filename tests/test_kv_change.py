@@ -460,7 +460,7 @@ def _manager(engine_count):
     mgr._weight_sync_dispatch_token = object()
     mgr._rpc_ranks_per_engine = 1
     mgr._weight_syncs_unavailable = {}
-    mgr.max_pool_tokens = None
+    mgr.max_prompt_tokens = None
     mgr._dp_session_affinity_enabled = False
     return mgr
 
@@ -782,7 +782,7 @@ def test_an_engine_says_what_a_prefix_resume_needs_when_ready():
     core.utility_handler = EngineUtilityHandler(None, None)
 
     assert core._ready_payload() == {
-        "max_pool_tokens": 60,
+        "max_prompt_tokens": 60,
         "prefix_resume": "resume",
     }
 

@@ -351,10 +351,9 @@ message Shutdown {}
 
 // The Core is initialized and serving.
 message Ready {
-  // The longest prompt this Core admits, in tokens: what its KV pool can hold,
-  // or less if its steps need room past the prompt; absent when the Core
-  // does not own the pool (the prefill half of a disaggregated pair).
-  optional uint64 max_pool_tokens = 1;
+  // The longest prompt this Core admits, in tokens; absent when the Core does
+  // not own the KV pool (the prefill half of a disaggregated pair).
+  optional uint64 max_prompt_tokens = 1;
 }
 
 // A finished sequence, as much of it as a client reads.

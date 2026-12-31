@@ -140,8 +140,8 @@ def decode_client(frames) -> tuple[str, list]:
     return body, items
 
 
-def encode_ready(max_pool_tokens: int | None = None) -> list[bytes]:
-    return _finish(pb.Envelope(ready=pb.Ready(max_pool_tokens=max_pool_tokens)), [])
+def encode_ready(max_prompt_tokens: int | None = None) -> list[bytes]:
+    return _finish(pb.Envelope(ready=pb.Ready(max_prompt_tokens=max_prompt_tokens)), [])
 
 
 def encode_stream(entries: list[tuple[int, RequestOutput]]) -> list[bytes]:

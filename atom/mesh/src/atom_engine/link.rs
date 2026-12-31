@@ -34,7 +34,7 @@ struct Peer {
 
 impl CoreLink {
     /// Bind the Core's sockets, learn its identities and wait for its `Ready`.
-    /// Returns the link, the output socket and `Ready.max_pool_tokens`.
+    /// Returns the link, the output socket and `Ready.max_prompt_tokens`.
     pub fn connect(
         ctx: &zmq::Context,
         spec: CoreSpec,
@@ -59,7 +59,7 @@ impl CoreLink {
             input: Mutex::new(input),
             control: Mutex::new(control),
         };
-        Ok((link, output, ready.max_pool_tokens))
+        Ok((link, output, ready.max_prompt_tokens))
     }
 
     /// SubmitBatch only, per the protocol.

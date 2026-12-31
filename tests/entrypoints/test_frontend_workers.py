@@ -39,7 +39,7 @@ class _FakeCoreManager:
     """Answers each request with one chunk and a finished output, the way the
     engine's output thread drives the callbacks and then flushes."""
 
-    max_pool_tokens = 1234
+    max_prompt_tokens = 1234
 
     def __init__(self):
         self.added = []
@@ -92,7 +92,7 @@ def test_outputs_reach_the_worker_that_sent_the_request(hub_and_worker):
     assert got[-1].finished
     # The finished output released the worker's callback.
     assert seq.id not in worker._seq_id_to_callback
-    assert worker.max_pool_tokens == 1234
+    assert worker.max_prompt_tokens == 1234
 
 
 def test_abort_is_forwarded_and_drops_the_local_callback(hub_and_worker):

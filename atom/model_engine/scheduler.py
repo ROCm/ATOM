@@ -3386,12 +3386,11 @@ class Scheduler:
         forever and would head-of-line block the prefill loop, which
         `break`s on the first oversized seq):
           - prompt longer than `max_model_len` → exceeds per-seq KV cache
-            geometry; attention backends size `block_tables` as
-            `max_model_len // block_size` cols and would crash with a
-            broadcast error at prepare-time. (Checked first since it's the
-            usual actionable cause.)
-          - prompt so long that the steps it always runs pass the context or
-            those cols (`_prompt_limit`)
+            geometry. (Checked first since it's the usual actionable cause.)
+          - prompt so long that the steps it always runs pass `_position_limit`
+            (`_prompt_limit`): `max_model_len`, or the end of the builder's
+            `block_table_columns` (`config.block_table_cols`) where that comes
+            first → `prepare` would raise on the row and end the rank
           - prompt longer than `max_num_batched_tokens` AND chunked prefill
             disabled → no single prefill forward can ever fit it (with chunked
             prefill enabled, the prompt is split across steps and this is fine)

@@ -909,34 +909,31 @@ def _get_engine_max_model_len() -> int | None:
     return getattr(_get_engine_config(), "max_model_len", None)
 
 
-def _get_engine_max_pool_tokens() -> int | None:
-    """Longest prompt an engine takes (`Scheduler.max_prompt_tokens`), as each
-    rank reported it: what the KV pool holds, less if its steps need room.
+def _get_engine_max_prompt_tokens() -> int | None:
+    """`Scheduler.max_prompt_tokens`, the lowest any engine rank reported.
 
     None before the engine is up, or on a manager that never learned it, in
     which case the scheduler remains the only enforcer.
     """
-    return getattr(getattr(engine, "core_mgr", None), "max_pool_tokens", None)
+    return getattr(getattr(engine, "core_mgr", None), "max_prompt_tokens", None)
 
 
-def _validate_pool_capacity(
-    num_prompt_tokens: int, max_pool_tokens: int | None
+def _validate_prompt_limit(
+    num_prompt_tokens: int, max_prompt_tokens: int | None
 ) -> None:
-    """Refuse a prompt whose KV cannot fit even a completely empty pool, or whose
-    steps would run out of positions (`Scheduler.max_prompt_tokens`).
+    """Refuse a prompt the engine can never run (`Scheduler.max_prompt_tokens`).
 
-    `max_model_len` is a declared limit; these are physical ones. The pool is
-    sized from whatever device memory is free once the weights are loaded, so a
-    tight one binds first; drafts write past their prompt, and a block table can
-    end short of the context. The scheduler checks them too, but only once
+    `max_model_len` is a declared limit; this is a physical one, since the pool
+    is sized from whatever device memory is free once the weights are loaded, so
+    on a tight pool it binds first. The scheduler checks it too, but only once
     the request reaches the engine — by then the client holds a response it will
     never be answered on, so the request has to be turned away here instead.
     """
-    if max_pool_tokens is None or int(num_prompt_tokens) <= int(max_pool_tokens):
+    if max_prompt_tokens is None or int(num_prompt_tokens) <= int(max_prompt_tokens):
         return
 
     raise ContextLengthError(
-        f"This server's maximum context length is {max_pool_tokens} input tokens "
+        f"This server's maximum context length is {max_prompt_tokens} input tokens "
         f"for a single request, by the size of its KV cache or the positions its "
         f"steps need at the context's end, and your prompt contains at least "
         f"{num_prompt_tokens} input tokens. Please shorten the prompt, or restart "
@@ -944,18 +941,18 @@ def _validate_pool_capacity(
         int(num_prompt_tokens),
         0,
         # The prompt alone is too long: a limit it fills.
-        int(max_pool_tokens) + 1,
+        int(max_prompt_tokens) + 1,
     )
 
 
 def _validate_sequence_context_length(seq, sampling_params=None) -> None:
     limit = _get_engine_max_model_len()
-    pool = _get_engine_max_pool_tokens()
-    # The tighter limit answers first. A pool smaller than the context refuses
-    # a prompt it cannot hold whatever max_tokens is; a pool at least as large
-    # never binds once the context check passes.
-    if pool is not None and (limit is None or pool < limit):
-        _validate_pool_capacity(seq.num_prompt_tokens, pool)
+    prompt_limit = _get_engine_max_prompt_tokens()
+    # The tighter limit answers first. One below the context refuses a prompt
+    # the engine cannot run whatever max_tokens is; one at least as large never
+    # binds once the context check passes.
+    if prompt_limit is not None and (limit is None or prompt_limit < limit):
+        _validate_prompt_limit(seq.num_prompt_tokens, prompt_limit)
     if getattr(sampling_params, "max_tokens_is_default", False) and limit is not None:
         remaining = limit - seq.num_prompt_tokens
         if remaining <= 0:

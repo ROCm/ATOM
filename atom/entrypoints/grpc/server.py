@@ -372,7 +372,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             self._read(session, request_iterator)
         )
         try:
-            ready = frames.encode_ready(self.api._get_engine_max_pool_tokens())
+            ready = frames.encode_ready(self.api._get_engine_max_prompt_tokens())
             yield pb.Frames(frames=ready)
             while (message := await session.outbox.get()) is not None:
                 yield pb.Frames(frames=message)
