@@ -452,6 +452,50 @@ def test_abort_broadcasts_and_reports_whether_it_took():
     assert engine.abort("ghost") is False
 
 
+@pytest.mark.parametrize("terminal", [OutputType.RESULT, OutputType.ERROR, OutputType.DEAD])
+def test_abort_keeps_the_slot_until_worker_finishes(terminal):
+    engine = make_engine(max_queued_jobs=2)
+    job = engine.submit(make_job())
+    engine._dispatch_next()
+    next_job = engine.submit(make_job())
+    assert engine.abort(job.job_id)
+    assert not engine.abort(job.job_id)
+    engine._dispatch_next()
+    assert next_job.status is JobStatus.QUEUED
+
+    output = EngineOutput(
+        type=terminal,
+        job_id=job.job_id,
+        status=JobStatus.COMPLETED,
+        output_path="/tmp/discard.mp4",
+    )
+    engine._apply(output)
+    assert job.status is JobStatus.ABORTED
+    assert job.output_path is None
+    assert engine.scheduler.has_capacity
+    assert engine.scheduler.finished[job.job_id] is job
+    if terminal is OutputType.DEAD:
+        assert next_job.status is JobStatus.FAILED
+    else:
+        engine._dispatch_next()
+        engine._apply(output)
+        assert next_job.status is JobStatus.RUNNING
+        assert job.status is JobStatus.ABORTED
+
+
+def test_late_progress_cannot_revive_an_aborted_job():
+    engine = make_engine()
+    job = engine.submit(make_job())
+    engine._dispatch_next()
+    assert engine.abort(job.job_id)
+    engine._apply(
+        EngineOutput(type=OutputType.PROGRESS, job_id=job.job_id, current_step=3)
+    )
+    assert job.status is JobStatus.ABORTED
+    assert job.current_step == 0
+    assert not engine.scheduler.has_capacity
+
+
 def test_close_is_idempotent_and_tears_the_workers_down():
     engine = make_engine()
     engine.close()

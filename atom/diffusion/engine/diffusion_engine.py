@@ -179,6 +179,16 @@ class DiffusionEngine:
                 logger.warning("output for unknown job %s", output.job_id)
                 return
 
+            if job.is_finished:
+                # Abort is visible immediately, but the worker still owns its
+                # slot until the first result or error arrives.
+                if (
+                    output.type in (OutputType.RESULT, OutputType.ERROR)
+                    and job in self.scheduler.running
+                ):
+                    self.scheduler.complete(job)
+                return
+
             if output.type is OutputType.PROGRESS:
                 job.status = JobStatus.RUNNING
                 job.current_step = output.current_step
@@ -189,14 +199,13 @@ class DiffusionEngine:
                 # Every rank reports a failure, so keep the first: it is the
                 # one most likely to be the cause rather than a collateral
                 # collective timeout on a peer.
-                if not job.is_finished:
-                    logger.error(
-                        "job %s failed on rank %d: %s",
-                        job.job_id,
-                        output.rank,
-                        output.error,
-                    )
-                    self.scheduler.complete(job, error=output.error or "unknown error")
+                logger.error(
+                    "job %s failed on rank %d: %s",
+                    job.job_id,
+                    output.rank,
+                    output.error,
+                )
+                self.scheduler.complete(job, error=output.error or "unknown error")
                 return
 
             job.status = output.status or JobStatus.COMPLETED
@@ -216,3 +225,5 @@ class DiffusionEngine:
             for job in self._jobs.values():
                 if not job.is_finished:
                     self.scheduler.complete(job, error=reason)
+                elif job.status is JobStatus.ABORTED and job in self.scheduler.running:
+                    self.scheduler.complete(job)
