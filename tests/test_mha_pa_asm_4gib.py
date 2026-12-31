@@ -2,9 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""`paged_attention_asm` hands a one-query decode on a KV cache of 4 GiB or
-more to run_pa_decode: `pa_fwd_asm`'s one-query kernel reads KV past 4 GiB of
-a cache as zeros.
+"""`paged_attention_asm` hands a one-query decode on a bf16 KV cache of 4 GiB
+or more to run_pa_decode: `pa_fwd_asm`'s bf16 one-query kernel reads KV past
+4 GiB of a cache as zeros.
 
 Caches are meta tensors (sizes without memory) and the kernels are recorders,
 so no device is needed. The GPU twin, tests/gpu/test_pa_asm_4gib.py, checks
@@ -25,12 +25,13 @@ def mha():
         yield load("atom.model_ops.attention_mha")
 
 
-def _decode(monkeypatch, mha, k_elems, v_elems, max_seqlen_q=1):
+def _decode(monkeypatch, mha, k_elems, v_elems, max_seqlen_q=1, dtype="bf16"):
     calls = []
     monkeypatch.setattr(mha, "run_pa_fwd_asm", lambda **kw: calls.append("asm"))
     impl = object.__new__(mha.PagedAttentionImpl)
     torch.nn.Module.__init__(impl)
     impl.sinks = None
+    impl.kv_cache_dtype = dtype
     impl.paged_attention_triton = lambda *a: calls.append("triton")
     meta = {"dtype": torch.bfloat16, "device": "meta"}
     metadata = SimpleNamespace(
@@ -73,3 +74,10 @@ def test_multi_query_decode_past_4_gib_stays_on_pa_fwd_asm(monkeypatch, mha):
     twin checks it), and they read ragged query rows, which run_pa_decode
     does not."""
     assert _decode(monkeypatch, mha, GIB4_BF16, GIB4_BF16, 2) == ["asm"]
+
+
+def test_an_fp8_cache_past_4_gib_stays_on_pa_fwd_asm(monkeypatch, mha):
+    """The fp8 one-query kernel reads past 4 GiB correctly (MI355X, to 9 GiB)."""
+    assert _decode(monkeypatch, mha, 2 * GIB4_BF16, 2 * GIB4_BF16, dtype="fp8") == [
+        "asm"
+    ]

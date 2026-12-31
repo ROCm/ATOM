@@ -798,10 +798,13 @@ class PagedAttentionImpl(nn.Module):
             )
 
         attn_metadata = fwd_ctx.attn_metadata
-        # pa_fwd_asm's one-query kernel reads KV at byte offsets >= 4 GiB in a
-        # cache as zeros (32-bit addressing); its multi-query kernels do not.
-        if attn_metadata.max_seqlen_q == 1 and (
-            max(c.numel() * c.element_size() for c in (k_cache, v_cache)) >= 2**32
+        # pa_fwd_asm's bf16 one-query kernel reads KV at byte offsets >= 4 GiB
+        # in a cache as zeros (32-bit addressing); its fp8 and multi-query
+        # kernels do not.
+        if (
+            attn_metadata.max_seqlen_q == 1
+            and self.kv_cache_dtype == "bf16"
+            and max(c.numel() * c.element_size() for c in (k_cache, v_cache)) >= 2**32
         ):
             return self.paged_attention_triton(
                 q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx

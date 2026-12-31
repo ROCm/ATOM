@@ -72,6 +72,7 @@ def _decode(kc, vc, q, block):
     return out.float()
 
 
+@pytest.mark.arch("gfx942", "gfx950")  # aiter's paged-attention ASM kernel
 @pytest.mark.parametrize("qlen", [1, 2])
 def test_kv_past_4_gib_decodes_like_kv_below(caches, qlen):
     kc, vc = caches
