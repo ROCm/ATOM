@@ -2116,15 +2116,17 @@ Common diagnostics:
   validation and was dropped. Recompute is the correct outcome. (A boundary whose
   sidecar save failed, or that an earlier scheduler stored, is not offered for a
   load at all: version-1 discovery is session-local.)
-- **Fingerprint, TP, boundary, payload-size, or CRC failure:** the object is
-  stale, from different geometry/rank, truncated, or corrupt. Start a fresh
-  cache generation; do not bypass validation.
+- **Fingerprint, TP, boundary, payload-size, or CRC failure:** the log does not
+  name the failed check; the load ends with `reason=sidecar_unavailable`, as
+  above. The object is stale, from different geometry/rank, truncated, or
+  corrupt. Start a fresh cache generation; do not bypass validation.
 - **`SLOT sidecar load failed` with `reason=staging_or_submission`, or `SLOT
-  sidecar save failed` with `reason=operation error_type=RuntimeError`:** most
-  often no full-SLOT row was free. PAGE save can still succeed, but no sidecar
-  commit occurs; load recomputes. Increase `OFFLOAD_SLOT_STAGING_SLOTS` only
-  after accounting for `slot_bytes × staging_slots` HBM. The load line also comes
-  when the load's executor refused the load (`failed to submit load`).
+  sidecar save failed` with `reason=operation error_type=RuntimeError`:** no
+  full-SLOT row was free. PAGE save can still succeed, but no sidecar commit
+  occurs; load recomputes. Increase `OFFLOAD_SLOT_STAGING_SLOTS` only after
+  accounting for `slot_bytes × staging_slots` HBM. Both lines have other causes:
+  the load's executor refused the load (`failed to submit load`), or the save's
+  snapshot copy failed or its PAGE store raised a `RuntimeError`.
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.
