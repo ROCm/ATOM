@@ -143,8 +143,8 @@ def note(kind: int, a: int = 0, b: int = 0) -> None:
     try:
         sink(kind, a, b)
     except Exception:
-        logger.exception("A tracepoint sink raised; it is disarmed")
         _disarm(only=sink)
+        logger.exception("A tracepoint sink raised; it is disarmed")
 
 
 def key(*parts) -> int:
