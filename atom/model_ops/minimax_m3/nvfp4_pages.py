@@ -194,7 +194,7 @@ class TokenNvfp4Layout:
 
     def bind(self, module, pool, config):
         """Where a step's K/V wait, in the model dtype, for the pool's store: token-major
-        ``[rows // 128, 2, 128, Hkv, D]`` and the identity slot mapping beside it. One for
+        ``[pages, 2, 128, Hkv, D]`` and the identity slot mapping beside it. One for
         every sparse layer, since each quantizes its rows out before the next one writes.
         It holds the largest step a forward can run, ``max_num_batched_tokens`` rows:
         prefill chunks, decode steps and warmup are scheduled under it, and CUDA graph

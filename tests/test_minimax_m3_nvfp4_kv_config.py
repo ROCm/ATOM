@@ -40,6 +40,10 @@ def check(monkeypatch):
             "tensor_parallel_size": 1,
             "enable_dp_attention": False,
             "sequence_parallel_size": 1,
+            "decode_context_parallel_size": 1,
+            "prefill_context_parallel_size": 1,
+            "enable_tbo": False,
+            "enable_tbo_decode": False,
             "hf_config": hf_config,
         }
         validate_runtime_config(SimpleNamespace(**{**config, **fields}))
@@ -79,10 +83,14 @@ def test_the_pool_is_admitted(check, fields):
             {"sequence_parallel_size": 2},
             "does not run with --sequence-parallel-size > 1",
         ),
+        ({"decode_context_parallel_size": 2}, "--decode-context-parallel-size > 1"),
+        ({"prefill_context_parallel_size": 2}, "--prefill-context-parallel-size > 1"),
+        ({"enable_tbo": True}, "does not run with --enable-tbo"),
         ({"arch": "gfx950"}, "needs gfx1250, got gfx950"),
         ({"plugin_mode": True}, "vLLM/SGLang bridges"),
         ({"kv_cache_dtype": "nvfp4"}, "needs --kv-cache-dtype fp8, got nvfp4"),
         ({"index_cache_dtype": "nvfp4"}, "got --index-cache-dtype nvfp4"),
+        ({"index_cache_dtype": "fp4"}, "got --index-cache-dtype fp4"),
         ({"text": REUSE}, "top-k"),
         ({"kv_cache_block_size": 256}, "needs --block-size 128, got 256"),
         # MoRIIO over RDMA, a pool of its own, and one such connector among others

@@ -74,10 +74,12 @@ def test_the_switch_puts_a_sparse_layer_on_the_pool(mods, make_impl):
     assert off.kv_layout is None and off._select_page_kwargs == {}
 
 
-def test_the_other_layouts_bind_nothing(mods):
+def test_the_other_layouts_bind_nothing_and_name_the_caches_dtype(mods):
+    pool = SimpleNamespace(head_dim=D, kv_dtype=torch.bfloat16)
     others = (mods.pool.ShuffleLayout(torch.bfloat16), mods.pages.Nvfp4KvLayout())
     for layout in (*others, mods.mxfp4.Mxfp4KvLayout()):
-        layout.bind(object(), None, None)  # `object()` takes no attribute
+        layout.bind(object(), pool, None)  # `object()` takes no attribute
+        assert layout.unit_format(pool, "k") == (D, torch.bfloat16)
 
 
 @pytest.mark.parametrize(
@@ -344,8 +346,7 @@ def test_the_attention_of_a_padded_step(mods, make_impl, monkeypatch, mode, quan
 
 @pytest.fixture
 def planner(mods, monkeypatch):
-    """The real `_flydsl_prepare_explicit_plan` over a stub planner: every
-    plan records its split, its budget and the lengths it was last refreshed with."""
+    """aiter's planner, a stub: a plan holds its split, budget and last lengths."""
     calls = []
 
     def plan_pa_decode(lengths, num_kv_heads, *, plan=None, **kw):
@@ -403,10 +404,9 @@ def launches(mods, monkeypatch):
 def test_a_long_step_plans_each_chunk_once_for_all_layers(
     mods, monkeypatch, planner, launches, rows, scratch_sets, forced_tail
 ):
-    """At most five tokens a plan: aiter's planner takes 81792 sequences on gfx1250, so a
-    rank with four KV heads needs chunks from 20449 tokens on. Every chunk runs on a plan
-    of its own lengths. Without a forced tail block the layers' lengths differ and each
-    refreshes its plans. Chunks of one size share the scratch."""
+    """At most five tokens a plan (20448 on gfx1250). Every chunk runs on a plan of its own
+    lengths; without a forced tail block the layers' lengths differ and each refreshes its
+    plans. Chunks of one size share the scratch."""
     monkeypatch.setattr(mods.base, "_FLYDSL_PLAN_MAX_BATCH", 1)
     monkeypatch.setattr(mods.base, "_flydsl_plan_max_batch", lambda: 20)
     q, *planes, table, ctx, scale = _inputs(rows, 4)
@@ -459,8 +459,7 @@ def test_the_last_chunk_writes_the_fp8_outputs_padding(
 def test_an_fp8_output_is_planned_as_the_fp8_caches(
     mods, planner, launches, rows, splits, prefill
 ):
-    """The split of `sparse_pa_fp8_per_row` and its budget, six workgroups a CU; the BF16
-    output keeps aiter's default budget."""
+    """Its split and six workgroups a CU; a BF16 output keeps aiter's default budget."""
     step = SimpleNamespace()
     quantized = {
         "quantized_output": torch.zeros(rows, 2, 8, dtype=torch.uint8),
@@ -476,3 +475,6 @@ def test_an_fp8_output_is_planned_as_the_fp8_caches(
     assert [plan.split for plan in planner] == [(splits, None), (splits, 6 * 256)]
     with pytest.raises(AssertionError, match="one kv head"):
         mods.attn.nvfp4_sparse_attention(*_inputs(rows, 4), **quantized)
+    quantized["output_scale"] = quantized["output_scale"][1:]
+    with pytest.raises(AssertionError):
+        mods.attn.nvfp4_sparse_attention(*_inputs(rows, 1), **quantized)
