@@ -26,7 +26,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from atom.config import get_current_atom_config
 from atom.models.dflash2.layers import convolve_dflash2_side
 from atom.spec_decode.dflash2_contract import (
-    DFLASH2_PROFILES,
+    DFLASH2_TARGET_ARCHITECTURES,
     DRAFT_ARCHITECTURE,
     draft_modality_flags,
     validate_bound_dflash2_kv,
@@ -51,13 +51,16 @@ def target_dflash2_profile():
     speculative_config = atom_config.speculative_config if atom_config else None
     profile = speculative_config.dflash2_profile if speculative_config else None
     if profile is None:
+        # Local: `register` imports the plugin's target interface at its top.
+        from atom.plugin.vllm.register import _VLLM_MODEL_REGISTRY_OVERRIDES
+
         targets = sorted(
-            {identity[0] for p in DFLASH2_PROFILES for identity in p.target_identities}
+            DFLASH2_TARGET_ARCHITECTURES & _VLLM_MODEL_REGISTRY_OVERRIDES.keys()
         )
         raise ValueError(
             f"The ATOM vLLM plugin's {DRAFT_ARCHITECTURE} drafts only for a "
-            f"target ATOM builds with a registered DFlash2 profile "
-            f"({', '.join(targets)}); this target admitted none. Set "
+            "target ATOM builds with a registered DFlash2 profile, one of "
+            f"{', '.join(targets)}; this target admitted none. Set "
             "ATOM_DISABLE_VLLM_PLUGIN=1 to serve vLLM's own DFlash2 draft."
         )
     return profile

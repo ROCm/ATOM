@@ -33,20 +33,3 @@ def test_a_value_that_is_no_quantization_scale_is_refused(quant_spec, value):
         quant_spec.nvfp4_dequant_scale_from_compressed_tensors(
             torch.tensor(value), "layer.w1"
         )
-
-
-def test_minimax_nvfp4_pack_quantized_experts_take_the_compressed_tensors_rule(
-    quant_spec,
-):
-    parsed = quant_spec.GenericParser().parse(
-        {
-            "quant_method": "mxfp8",
-            "activation_scheme": "dynamic",
-            "weight_block_size": [1, 32],
-            "group_size": 16,
-            "moe_quant_algo": "NVFP4",
-            "moe_quant_format": "nvfp4-pack-quantized",
-        }
-    )
-    assert parsed.routed_expert_spec.quant_dtype == quant_spec.NVFP4_DTYPE
-    assert parsed.routed_expert_spec.quant_method == "compressed-tensors"

@@ -267,15 +267,20 @@ def test_shared_admission_rejects_draft_mrope_and_multimodal():
             validate_dflash2_admission(draft, target, 7, **kwargs)
 
 
-def _plugin_profile_draft(monkeypatch, profile_id, target_dtype):
+def _plugin_profile_draft(monkeypatch, profile_id, target_dtype, *, atom_config=None):
     """Build the plugin's draft for a registered profile on a TP4 host whose
     resolved dtype is ``target_dtype``; returns the vLLM config and the
-    upstream ``__init__`` calls."""
+    upstream ``__init__`` calls. By default the target's `Config` admitted the
+    profile; ``atom_config`` is instead what `get_current_atom_config` gives
+    (a target ATOM did not build)."""
     import atom.plugin.vllm.models.dflash2 as wrapper
     from tests.dflash2_profile_fixtures import dflash2_profile_configs
 
     draft, target = dflash2_profile_configs(profile_id)
-    _the_targets_stored_profile(monkeypatch, wrapper, draft, target)
+    if atom_config is None:
+        _the_targets_stored_profile(monkeypatch, wrapper, draft, target)
+    else:
+        monkeypatch.setattr(wrapper, "get_current_atom_config", atom_config)
     calls = []
     monkeypatch.setattr(
         wrapper.VllmDFlash2Qwen3ForCausalLM,
@@ -319,19 +324,27 @@ def test_plugin_draft_names_the_targets_it_serves_for_a_vllm_native_target(
     monkeypatch, atom_config
 ):
     """A target ATOM does not build sets no ATOM config (or admits no
-    profile): the draft refuses by name, not by a bare assertion."""
-    import atom.plugin.vllm.models.dflash2 as wrapper
+    profile): building the draft refuses by name, not by a bare assertion.
+    Built through the constructor, so it pins the constructor's use of the
+    check."""
 
     def current_atom_config():
         if atom_config == "unset":
             raise AssertionError("Current atom config is not set")
         return SimpleNamespace(speculative_config=None)
 
-    monkeypatch.setattr(wrapper, "get_current_atom_config", current_atom_config)
     with pytest.raises(
         ValueError, match="Qwen3_5ForConditionalGeneration.*ATOM_DISABLE_VLLM_PLUGIN"
-    ):
-        wrapper.target_dflash2_profile()
+    ) as refusal:
+        _plugin_profile_draft(
+            monkeypatch,
+            "minimax_m31_flash",
+            torch.bfloat16,
+            atom_config=current_atom_config,
+        )
+    # Only the plugin's own targets are named, not every profile's (Kimi's
+    # are not plugin-registered).
+    assert "Kimi" not in str(refusal.value)
 
 
 def test_plugin_draft_refuses_glm53_flash_on_a_non_bf16_host(monkeypatch):

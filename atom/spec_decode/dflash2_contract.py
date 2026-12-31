@@ -364,6 +364,14 @@ def _profile_expected(profile: DFlash2Profile) -> dict[str, object]:
     }
 
 
+# Every architecture a profile serves a target of.
+DFLASH2_TARGET_ARCHITECTURES = frozenset(
+    architecture
+    for profile in DFLASH2_PROFILES
+    for architecture in profile.target_architectures
+)
+
+
 def resolve_dflash2_profile(draft_config, target_config) -> DFlash2Profile:
     """Resolve one exact published profile; reject near matches and ambiguity."""
     _require_equal(
@@ -376,11 +384,6 @@ def resolve_dflash2_profile(draft_config, target_config) -> DFlash2Profile:
         profile for profile in DFLASH2_PROFILES if identity in profile.target_identities
     ]
     if not identity_matches:
-        known_architectures = {
-            candidate[0]
-            for profile in DFLASH2_PROFILES
-            for candidate in profile.target_identities
-        }
         architecture_matches = [
             candidate
             for profile in DFLASH2_PROFILES
@@ -394,7 +397,7 @@ def resolve_dflash2_profile(draft_config, target_config) -> DFlash2Profile:
         ]
         mismatch = (
             "target architecture"
-            if identity[0] not in known_architectures
+            if identity[0] not in DFLASH2_TARGET_ARCHITECTURES
             else "target model_type" if not model_matches else "target text model_type"
         )
         raise ValueError(
