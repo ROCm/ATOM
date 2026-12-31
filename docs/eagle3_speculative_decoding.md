@@ -81,8 +81,9 @@ Every draft model `EagleProposer` can build must also implement:
 def compute_draft_ids(self, hidden_states: torch.Tensor) -> torch.Tensor: ...  # [N] int64
 ```
 
-The propose loop calls it once per draft step, unconditionally — there is no
-capability probe, so a draft model missing it raises `AttributeError` mid
+The propose loop calls it once per draft step (an MTP draft that samples under
+`ATOM_SPEC_LOSSLESS_SAMPLING` runs `sample_draft_ids` instead on a step some request
+samples on, and with DP > 1 on every step) — there is no capability probe, so a draft model missing it raises `AttributeError` mid
 rollout.
 
 Every implementation routes through `ParallelLMHead.compute_argmax_token`: each
