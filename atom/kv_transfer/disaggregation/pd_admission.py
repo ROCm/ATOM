@@ -174,6 +174,8 @@ class PdAdmissionController:
         # Receives that may run past `max_num_seqs` (see `num_receives_ahead`).
         self.num_receives_ahead = num_receives_ahead
         self.pending: dict[str, PendingReceive] = {}
+        # Keys of the pending entries that hold a landed-waiting record.
+        self._landed_waiting_keys: set[str] = set()
         self._block_refs: dict[int, int] = {}
         # Requests deferred, once per admission wait and limit, for the metrics
         # snapshot. `_deferred_by` holds the limits each waiting request hit.
@@ -320,6 +322,7 @@ class PdAdmissionController:
         if entry.cancelled or entry.is_waiting_for_slot:
             return False
         entry.is_waiting_for_slot = True
+        self._landed_waiting_keys.add(str(seq.id))
         return True
 
     def is_landed_waiting(self, seq) -> bool:
@@ -338,13 +341,19 @@ class PdAdmissionController:
         if not (entry and entry.sequence is seq and entry.is_waiting_for_slot):
             return False
         entry.is_waiting_for_slot = False
+        self._landed_waiting_keys.discard(str(seq.id))
         return True
 
     def landed_waiting_ids(self) -> list[str]:
+        # Empty without the option: the common tick costs no walk over pending.
+        if not self._landed_waiting_keys:
+            return []
         return [
             key
-            for key, entry in self.pending.items()
-            if entry.is_waiting_for_slot and not entry.cancelled
+            for key in self._landed_waiting_keys
+            if (entry := self.pending.get(key)) is not None
+            and entry.is_waiting_for_slot
+            and not entry.cancelled
         ]
 
     def cancel(self, seq):
@@ -376,6 +385,7 @@ class PdAdmissionController:
         if entry is None or entry.sequence is not seq:
             return
         del self.pending[key]
+        self._landed_waiting_keys.discard(key)
         for block in entry.blocks:
             refs = self._block_refs[block] - 1
             if refs:
