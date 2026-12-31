@@ -152,8 +152,9 @@ class DraftWindow:
     ) -> np.ndarray:
         """Whether each target row's context K/V goes to its request's ring: a
         request without a slot (-1) keeps none, and a row below its request's
-        last `ring_tokens` would share a slot with a later one. Every row names
-        a request: `slots[row_seq]` its state slot, `seq_ends[row_seq]` its end.
+        last `ring_tokens` would share a slot with a later one. `row_seq`
+        is each row's request: `slots[row_seq]` its state slot, `seq_ends[row_seq]`
+        its end. It is -1 on an idle rank's padding, where no slot is held.
         The ring's own layout places the kept rows (`context_slots`)."""
         positions = np.asarray(positions, dtype=np.int64)
         held = np.asarray(slots, dtype=np.int64)[row_seq] >= 0

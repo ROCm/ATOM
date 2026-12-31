@@ -570,11 +570,13 @@ def _mixed_metadata():
     prefill = AttentionMetaData_DSV4(
         cu_seqlens_q=torch.tensor([0, 5, 8], dtype=torch.int32),
         state_slot_out=torch.tensor([0, 1]),
+        swa_batch_ids=torch.zeros(8, dtype=torch.int32),
         state=AttnState.PREFILL_PREFIX,
     )
     decode = AttentionMetaData_DSV4(
         cu_seqlens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
         state_slot_out=torch.tensor([2, 3]),
+        swa_batch_ids=torch.zeros(8, dtype=torch.int32),
         state=AttnState.DECODE,
     )
     return _mixed_carrier(prefill, decode, 2, 2, 8, 8, 4)
