@@ -1141,8 +1141,8 @@ class MiniMaxM3SparseAttention(nn.Module):
 
     def _attn_qout(self) -> bool:
         """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950, TP4) and
-        with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV cache, no indexer CP, no
-        TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by ``post_load``, never in the
+        with a native E4M3FN MXFP8 o_proj that does not run BF16, ``--kv-cache-dtype nvfp4``, no indexer
+        CP, no TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by ``post_load``, never in the
         traced forward.
         """
         ok = bool(

@@ -174,7 +174,7 @@ def _flydsl_attention(
     # FP8 output the budget that path was measured with.
     workgroup_budget = None
     if quantized_output is not None:
-        mxfp8 = output_scale.dtype != torch.float32
+        mxfp8 = output_scale.dtype == torch.float8_e8m0fnu
         assert (
             mxfp8 or num_kv_heads == 1
         ), "per-token o_proj quantization needs one kv head"

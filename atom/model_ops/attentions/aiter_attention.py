@@ -1075,7 +1075,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 continue  # hybrid layout: not addressable by scheduler block id (the Mooncake Store offload moves it through its own codec: kv_transfer/offload/muse_swa.py)
             # Each unit names its layer, so a PP stage's match the unsplit
             # model's; M3's sparse layers view their cache in page-16 SHUFFLE, except
-            # in a layout with head runs of its own (FP4 pages, the NVFP4 K/V pool),
+            # in a layout with head runs of its own (NVFP4 pages, the NVFP4 K/V pool),
             # which does not read the page size below.
             modules = sorted(self.pool_rows[geometry], key=self.pool_rows[geometry].get)
             extra = {}
