@@ -219,7 +219,7 @@ class StateSlotPool:
         the case the resume path takes. That is deliberate: the free list stays
         the single source of truth for "how many slots are free", which
         admission and every caller of `has_free` rely on. The scan is bounded by
-        max_num_seqs and runs once per resuming request, against a
+        state slots (max_num_seqs, plus the receives ahead) and runs once per resuming request, against a
         `can_allocate` that already hashed every block of the prompt.
         """
         self._free.discard(slot)
