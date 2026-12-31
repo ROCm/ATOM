@@ -48,7 +48,9 @@ def test_gpu_short_wait_preserves_timeout_and_errors(monkeypatch, completed):
     clock = iter([0, 0.0006, 0.0006])
     monkeypatch.setattr(receiver, "time", SimpleNamespace(monotonic=clock.__next__))
     with pytest.raises(RuntimeError, match="communicator error"):
-        receiver._receive(SimpleNamespace(is_cuda=True), None, timedelta(milliseconds=2))
+        receiver._receive(
+            SimpleNamespace(is_cuda=True), None, timedelta(milliseconds=2)
+        )
 
 
 def test_only_the_group_lifecycle_is_on_the_public_rpc_path():

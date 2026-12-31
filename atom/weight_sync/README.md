@@ -14,8 +14,21 @@ weight_sync:
 ```
 
 The first publication seeds a full baseline. Only a committed version can
-serve as the next base. Budget sender memory for a snapshot of the previous
-eligible BF16 buckets.
+serve as the next base. With any delta codec, **training rank 0 retains
+the previous eligible BF16 buckets on its GPU between updates**. Budget
+roughly two extra bytes per exported BF16 element on that rank, even with
+direct writes. The wire payload size does not determine this allocation.
+On Qwen3-30B-A3B the snapshot added about 61 GB. A run that fit with full
+sync ran out of memory during the next training step at 16,384 tokens
+per GPU. Check training peak memory after the seed before enabling deltas.
+Keep `codec: full` if the snapshot would reduce the training token budget.
+
+To verify the first sync, set `weight_sync.check_initial_update: true`
+(default `false`) on a fresh, awake rollout loaded from the same checkpoint.
+The check hashes reloadable parameters, inverts their bytes while generation
+is paused, then verifies the restored contents, worker identities and rank
+coverage after the update. It is independent of the codec. This is an
+AtomRL RDMA check and does not expose a vLLM HTTP checker endpoint.
 
 Full and sparse publication share the same training export. The training
 engine handles resharding and streams complete, named Hugging Face (HF)

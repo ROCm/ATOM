@@ -28,13 +28,15 @@ def _pack_gaps(indices, words, old):
     large_gap = gaps >= 255
     large_delta = (delta < -127) | (delta > 127)
     count = indices.new_full((1,), indices.numel(), dtype=torch.int32)
-    return torch.cat((
-        count.view(torch.uint8),
-        gaps.clamp_max(255).byte(),
-        delta.masked_fill(large_delta, -128).byte(),
-        gaps[large_gap].int().view(torch.uint8),
-        delta[large_delta].view(torch.uint8),
-    ))
+    return torch.cat(
+        (
+            count.view(torch.uint8),
+            gaps.clamp_max(255).byte(),
+            delta.masked_fill(large_delta, -128).byte(),
+            gaps[large_gap].int().view(torch.uint8),
+            delta[large_delta].view(torch.uint8),
+        )
+    )
 
 
 def _unpack_gaps(data, n):
@@ -43,8 +45,8 @@ def _unpack_gaps(data, n):
     k = int(data[:4].view(torch.int32).item())
     if k <= 0 or 4 + 2 * k > data.numel():
         raise ValueError("invalid gap count")
-    gaps = data[4:4 + k].long()
-    delta = data[4 + k:4 + 2 * k].view(torch.int8).short()
+    gaps = data[4 : 4 + k].long()
+    delta = data[4 + k : 4 + 2 * k].view(torch.int8).short()
     if data.numel() == 4 + 2 * k:
         # No escape payload. Avoid two synchronizing nonzero calls, but
         # still reject missing escape values and out-of-range positions.
@@ -142,8 +144,9 @@ def decode_sparse(mode, data, n):
             raise ValueError("invalid index32 payload")
         split = size // 6 * 4
         indices = data[:split].view(torch.int32).long()
-        if not ((indices[0] >= 0) & (indices[-1] < n)
-                & (indices[1:] > indices[:-1]).all()):
+        if not (
+            (indices[0] >= 0) & (indices[-1] < n) & (indices[1:] > indices[:-1]).all()
+        ):
             raise ValueError("invalid delta indices")
     elif mode == "bitmap":
         split = (n + 7) // 8

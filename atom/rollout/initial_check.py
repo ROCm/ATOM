@@ -46,7 +46,8 @@ class InitialCheck:
             raise RuntimeError("initial check did not reset any weights")
         mismatch = self.expected.keys() ^ params.keys()
         mismatch.update(
-            name for name, p in params.items()
+            name
+            for name, p in params.items()
             if name in self.expected and _digest(p) != self.expected[name]
         )
         if mismatch:

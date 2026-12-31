@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiter_stub import atom_without_aiter, stubbed_aiter
 
 with stubbed_aiter():
-    from test_weight_sync_coverage import _Runner, _dense_checkpoint, _dense_model
+    from test_weight_sync_coverage import _dense_checkpoint, _dense_model, _Runner
+
     from atom.rollout.sparse_loader import DirectLoader
     from atom.weight_sync.publication import Publication
 
@@ -68,8 +69,15 @@ def _pack(weights):
     meta, offset, pieces = [], 0, []
     for name, w in weights.items():
         data = w.view(torch.uint8).flatten()
-        meta.append(dict(name=name, shape=list(w.shape), dtype="bfloat16",
-                         offset=offset, nbytes=data.numel()))
+        meta.append(
+            {
+                "name": name,
+                "shape": list(w.shape),
+                "dtype": "bfloat16",
+                "offset": offset,
+                "nbytes": data.numel(),
+            }
+        )
         offset += data.numel()
         pieces.append(data)
     return meta, torch.cat(pieces)
@@ -87,7 +95,9 @@ def _step(runner, weights, version, bases, codec, require_full=False):
 
 
 @pytest.mark.parametrize("rank", range(4))
-@pytest.mark.parametrize("codec", ["index32", "bitmap", "gap_delta", "gap12d4", "compact"])
+@pytest.mark.parametrize(
+    "codec", ["index32", "bitmap", "gap_delta", "gap12d4", "compact"]
+)
 def test_direct_shards_match_dense_loader(rank, codec):
     runner, reference = _Runner(_model(rank)), _Runner(_model(rank))
     weights = {
@@ -144,18 +154,20 @@ def test_direct_rejects_invalid_resident_base(reason):
         _step(runner, weights, 2, bases, "auto", reason == "require_full")
 
 
-@pytest.mark.parametrize("codec", ["index32", "bitmap", "gap_delta", "gap12d4", "compact"])
+@pytest.mark.parametrize(
+    "codec", ["index32", "bitmap", "gap_delta", "gap12d4", "compact"]
+)
 def test_adjacent_shadows_survive_loader_mutation_and_padding(codec):
     runner = _Runner(_dense_model())
     sender = receiver = None
     entries = [
-        dict(
-            name=f"model.experts.{i}.weight",
-            shape=[4, 32],
-            dtype="bfloat16",
-            offset=offset,
-            nbytes=256,
-        )
+        {
+            "name": f"model.experts.{i}.weight",
+            "shape": [4, 32],
+            "dtype": "bfloat16",
+            "offset": offset,
+            "nbytes": 256,
+        }
         for i, offset in enumerate([4, 260, 520, 776])
     ]
     data = torch.zeros(1032, dtype=torch.uint8)
@@ -179,5 +191,7 @@ def test_adjacent_shadows_survive_loader_mutation_and_padding(codec):
             assert name == entry["name"]
             assert list(value.shape) == entry["shape"]
             start = entry["offset"]
-            assert torch.equal(value.view(torch.uint8).flatten(), data[start:start + 256])
+            assert torch.equal(
+                value.view(torch.uint8).flatten(), data[start : start + 256]
+            )
             value.fill_(3)

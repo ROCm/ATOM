@@ -18,7 +18,9 @@ def verify_initial_update(manager, sync):
                 if key in identities or reply["state"] != expected:
                     raise RuntimeError(f"invalid initial check reply: {reply}")
                 identities.add(key)
-        return {(i, r["rank"], r["worker"]) for i, rows in enumerate(replies) for r in rows}
+        return {
+            (i, r["rank"], r["worker"]) for i, rows in enumerate(replies) for r in rows
+        }
 
     manager.pause_all()
     # Fail closed. A timeout may leave live weights only partly overwritten.

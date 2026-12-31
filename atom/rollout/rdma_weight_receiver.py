@@ -373,7 +373,9 @@ def _take_frames(
             if got.publication is None:
                 weights = _decode_frame(metadata_tensor, payload)
             else:
-                weights = _decode_frame(metadata_tensor, payload, got.publication, got.direct)
+                weights = _decode_frame(
+                    metadata_tensor, payload, got.publication, got.direct
+                )
             try:
                 updated = runner._write_batch(
                     "RDMA", weights, complete=False, require_full=False

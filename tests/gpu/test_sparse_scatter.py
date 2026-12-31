@@ -59,8 +59,7 @@ def test_table_requires_dense_checkpoint_and_unique_destinations():
     wire = torch.empty(256, dtype=torch.uint8, device="cuda")
     entries = [{"offset": 64 * i, "nbytes": 64} for i in range(4)]
     parts = [
-        Shard(str(i), None, row.data_ptr(), 32, 0, 32)
-        for i, row in enumerate(buffers)
+        Shard(str(i), None, row.data_ptr(), 32, 0, 32) for i, row in enumerate(buffers)
     ]
     mapping = {str(i): (None, None, row) for i, row in enumerate(buffers)}
     table = _build_table(entries, parts, wire, mapping)
@@ -83,8 +82,7 @@ def test_packed_table_offsets_and_credit():
     entries = [{"offset": 64 * i, "nbytes": 64} for i in range(4)]
     mapping = {"packed": (None, None, param)}
     parts = [
-        Shard("packed", i, param.data_ptr(), 32, 0, 32, i * 32)
-        for i in (2, 0, 3, 1)
+        Shard("packed", i, param.data_ptr(), 32, 0, 32, i * 32) for i in (2, 0, 3, 1)
     ]
     table = _build_table(entries, parts, wire, mapping)
     pos = torch.arange(128, device="cuda")
@@ -92,7 +90,9 @@ def test_packed_table_offsets_and_credit():
     BucketWrite(parts, table, pos, pos.short(), False).apply(runner, mapping)
     runner._await_readers_of.assert_called_once_with(param)
     assert [c.args[1] for c in runner._sync.credit_part.call_args_list] == [2, 0, 3, 1]
-    assert torch.equal(param.view(torch.int16).view(4, 32)[[2, 0, 3, 1]].flatten(), pos.short())
+    assert torch.equal(
+        param.view(torch.int16).view(4, 32)[[2, 0, 3, 1]].flatten(), pos.short()
+    )
     for offset in (-1, 31, 97):
         parts[0] = replace(parts[0], offset=offset)
         assert _build_table(entries, parts, wire, mapping) is None

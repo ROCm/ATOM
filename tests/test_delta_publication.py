@@ -16,7 +16,9 @@ with stubbed_aiter():
     from atom.weight_sync.publication import Publication
 
 
-@pytest.mark.parametrize("codec", ["index32", "bitmap", "auto", "gap_delta", "gap12d4", "compact"])
+@pytest.mark.parametrize(
+    "codec", ["index32", "bitmap", "auto", "gap_delta", "gap12d4", "compact"]
+)
 @pytest.mark.parametrize("size", [1, 8, 65, 1025])
 def test_three_updates(codec, size):
     entries = [{"name": "q", "dtype": "bfloat16", "shape": [size]}]
@@ -84,7 +86,7 @@ def test_initial_check(omit_zero):
     params = {"weight": torch.zeros(4, dtype=torch.bfloat16)}
     check = InitialCheck(params)
     check.reset(params, lambda _: None)
-    params["weight"][:3 if omit_zero else 4].zero_()
+    params["weight"][: 3 if omit_zero else 4].zero_()
     if omit_zero:
         with pytest.raises(RuntimeError, match="weight mismatch"):
             check.verify(params)
@@ -93,8 +95,18 @@ def test_initial_check(omit_zero):
         assert check.state == "passed"
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="GPU required"))])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="GPU required"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("codec", ["gap12d4", "compact"])
 def test_independent_escapes_and_wrapping(codec, device):
     n = (1 << 20) + 1
@@ -108,21 +120,43 @@ def test_independent_escapes_and_wrapping(codec, device):
     assert wire.numel() == 4 + 14 + 2 * 4 + 4 * 2
     assert torch.equal(decode(mode, wire, old.view(torch.uint8)).view(torch.int16), new)
     assert encode(new.view(torch.uint8), new.view(torch.uint8), codec)[0] == "skip"
-    assert encode((old + 1).view(torch.uint8), old.view(torch.uint8), codec)[0] == "full"
+    assert (
+        encode((old + 1).view(torch.uint8), old.view(torch.uint8), codec)[0] == "full"
+    )
 
 
-@pytest.mark.parametrize("words", [
-    [0, 0, 17], [1, 0, 24], [1, 0, 1], [1, 0, 16], [1, 0, 17, 0],
-    [1, 0, 1, -1, -1], [1, 0, 1, 20, 0], [1, 0, 16, 7], [1, 0, 1617],
-])
+@pytest.mark.parametrize(
+    "words",
+    [
+        [0, 0, 17],
+        [1, 0, 24],
+        [1, 0, 1],
+        [1, 0, 16],
+        [1, 0, 17, 0],
+        [1, 0, 1, -1, -1],
+        [1, 0, 1, 20, 0],
+        [1, 0, 16, 7],
+        [1, 0, 1617],
+    ],
+)
 def test_gap12d4_invalid_frame(words):
     wire = torch.tensor(words, dtype=torch.int16).view(torch.uint8)
     with pytest.raises(ValueError):
         decode("gap12d4", wire, torch.zeros(200, dtype=torch.uint8))
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="GPU required"))])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="GPU required"
+            ),
+        ),
+    ],
+)
 def test_compact_fallbacks(device):
     old = torch.zeros(1 << 20, dtype=torch.int16, device=device)
     for stride, change, expected in (
@@ -135,4 +169,6 @@ def test_compact_fallbacks(device):
         new[::stride] = change
         mode, data = encode(new.view(torch.uint8), old.view(torch.uint8), "compact")
         assert mode == expected
-        assert torch.equal(decode(mode, data, old.view(torch.uint8)).view(torch.int16), new)
+        assert torch.equal(
+            decode(mode, data, old.view(torch.uint8)).view(torch.int16), new
+        )

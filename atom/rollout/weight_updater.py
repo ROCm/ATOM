@@ -17,6 +17,7 @@ from atom.model_loader.weight_names import (
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
 from atom.rollout.checkpoint_sync import CheckpointFormatSync
+from atom.rollout.expert_batch import ExpertBatch, batches
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
@@ -24,7 +25,6 @@ from atom.rollout.reload_policy import (
     requantises_in_place,
     requantizes_synced_experts,
 )
-from atom.rollout.expert_batch import ExpertBatch, batches
 from atom.rollout.sparse_loader import BucketWrite, DirectWeights, SparseWrite
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord

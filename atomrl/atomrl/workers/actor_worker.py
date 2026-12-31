@@ -1588,14 +1588,27 @@ class AtomActorWorker(BaseWorker):
                 pass
             return {"writer": False}
         return self._broadcast_weights_rdma(
-            params, version, bucket_size_mb, fp8_quantize, integrity_check,
-            codec=codec, acknowledged_version=acknowledged_version,
+            params,
+            version,
+            bucket_size_mb,
+            fp8_quantize,
+            integrity_check,
+            codec=codec,
+            acknowledged_version=acknowledged_version,
             direct_sparse=direct_sparse,
         )
 
     def _broadcast_weights_rdma(
-        self, params, version, bucket_size_mb, fp8_quantize, integrity_check,
-        *, codec="full", acknowledged_version=None, direct_sparse=False
+        self,
+        params,
+        version,
+        bucket_size_mb,
+        fp8_quantize,
+        integrity_check,
+        *,
+        codec="full",
+        acknowledged_version=None,
+        direct_sparse=False,
     ) -> dict[str, Any]:
 
         group = getattr(self, "_rdma_weight_group", None)
@@ -1652,7 +1665,7 @@ class AtomActorWorker(BaseWorker):
             if previous is not None and previous.version != acknowledged_version:
                 previous = None
             publication = Publication(version, previous, direct=direct_sparse)
-            options = dict(publication=publication, codec=codec)
+            options = {"publication": publication, "codec": codec}
         stats = send_weight_stream(
             group,
             params,

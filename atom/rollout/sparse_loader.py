@@ -7,6 +7,7 @@ Only unsupported entries keep checkpoint copies. A direct entry keeps a layout
 signature instead, so it must reject a stale base rather than replay a patch.
 """
 
+import itertools
 from dataclasses import dataclass
 from math import prod
 
@@ -99,7 +100,9 @@ def _resolve(runner, entry, tied):
         ):
             return None
         if type(module) not in (
-            ColumnParallelLinear, RowParallelLinear, QKVParallelLinear,
+            ColumnParallelLinear,
+            RowParallelLinear,
+            QKVParallelLinear,
             MergedColumnParallelLinear,
         ):
             return None
@@ -126,8 +129,9 @@ def _resolve(runner, entry, tied):
             if rows * size != shape[0] or offset + rows > param.size(0):
                 return None
             width = rows * shape[1]
-            return Shard(name, part, address, prod(shape), rank * width, width,
-                         offset * shape[1])
+            return Shard(
+                name, part, address, prod(shape), rank * width, width, offset * shape[1]
+            )
         if type(module) not in (ColumnParallelLinear, RowParallelLinear):
             return None
         if getattr(module, "_k_padded", False):
@@ -228,9 +232,7 @@ def _build_table(entries, parts, wire, mapping):
         table.append((offset // 2, address))
         offset += entry["nbytes"]
     spans.sort()
-    if offset != wire.numel() or any(
-        a[1] > b[0] for a, b in zip(spans, spans[1:])
-    ):
+    if offset != wire.numel() or any(a[1] > b[0] for a, b in itertools.pairwise(spans)):
         return None
     return torch.tensor(table, dtype=torch.int64, device=wire.device)
 
@@ -320,7 +322,9 @@ class DirectLoader:
                 self.require_full
                 or not isinstance(previous, ResidentBucket)
                 or previous.epoch + 1 != epoch
-                or getattr(getattr(self.runner, "_initial_check", None), "state", "passed")
+                or getattr(
+                    getattr(self.runner, "_initial_check", None), "state", "passed"
+                )
                 != "passed"
             ):
                 raise ValueError("stale direct baseline, full resync required")
@@ -341,7 +345,9 @@ class DirectLoader:
                 return [(entries[0]["name"], batch)]
             # One host transfer for all entry boundaries, no dense bucket.
             bounds = [
-                x for e in entries for x in (e["offset"] // 2, (e["offset"] + e["nbytes"]) // 2)
+                x
+                for e in entries
+                for x in (e["offset"] // 2, (e["offset"] + e["nbytes"]) // 2)
             ]
             if not pos.numel():
                 cuts = [0] * len(bounds)

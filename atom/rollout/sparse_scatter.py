@@ -9,8 +9,16 @@ import triton.language as tl
 
 @triton.jit
 def _scatter(
-    dst, positions, values, count, stride, start, width, offset,
-    ADD: tl.constexpr, BLOCK: tl.constexpr,
+    dst,
+    positions,
+    values,
+    count,
+    stride,
+    start,
+    width,
+    offset,
+    ADD: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     lanes = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = lanes < count
@@ -31,15 +39,31 @@ def scatter(words, positions, values, shard, additive):
     # Caller has checked bounds and uniqueness, and fenced earlier readers.
     n = positions.numel()
     _scatter[(triton.cdiv(n, 256),)](
-        words, positions, values, n, shard.stride, shard.start, shard.width,
-        shard.offset, ADD=additive, BLOCK=256,
+        words,
+        positions,
+        values,
+        n,
+        shard.stride,
+        shard.start,
+        shard.width,
+        shard.offset,
+        ADD=additive,
+        BLOCK=256,
     )
 
 
 # Varying patch lengths must not trigger alignment-based JIT variants.
 @triton.jit(do_not_specialize=["count"])
-def _scatter_many(table, positions, values, count, entries,
-                  LEVELS: tl.constexpr, ADD: tl.constexpr, BLOCK: tl.constexpr):
+def _scatter_many(
+    table,
+    positions,
+    values,
+    count,
+    entries,
+    LEVELS: tl.constexpr,
+    ADD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
     lanes = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = lanes < count
     pos = tl.load(positions + lanes, valid, other=0)
@@ -63,6 +87,12 @@ def scatter_many(table, positions, values, additive):
     n = positions.numel()
     entries = table.size(0)
     _scatter_many[(triton.cdiv(n, 256),)](
-        table, positions, values, n, entries,
-        LEVELS=(entries - 1).bit_length(), ADD=additive, BLOCK=256,
+        table,
+        positions,
+        values,
+        n,
+        entries,
+        LEVELS=(entries - 1).bit_length(),
+        ADD=additive,
+        BLOCK=256,
     )

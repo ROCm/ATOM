@@ -1014,7 +1014,9 @@ def test_bucket_payload_and_metadata_are_independent():
         assert [f["name"] for f in frames] == [name for name, _ in weights]
         assert frames[0]["shape"] == [6, 4]
         assert frames[-1]["offset"] == (0 if len(weights) == 1 else view.nbytes)
-        ref = torch.cat([v.contiguous().reshape(-1).view(torch.uint8) for _, v in weights])
+        ref = torch.cat(
+            [v.contiguous().reshape(-1).view(torch.uint8) for _, v in weights]
+        )
         assert torch.equal(payload, ref)
         payload.zero_()
         assert scalar.item() == -3 and view[1, 0].item() == 1

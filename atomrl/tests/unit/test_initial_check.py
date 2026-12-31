@@ -4,7 +4,6 @@
 from types import SimpleNamespace
 
 import pytest
-
 from atomrl.engine.inference.initial_check import verify_initial_update
 
 
@@ -16,8 +15,15 @@ def test_gate(failure):
         arm = args == ("arm",)
         if not arm and failure == "missing":
             return [[]]
-        return [[dict(rank=0, worker=arm or failure != "replaced",
-                      state="armed" if arm else "passed")]]
+        return [
+            [
+                {
+                    "rank": 0,
+                    "worker": arm or failure != "replaced",
+                    "state": "armed" if arm else "passed",
+                }
+            ]
+        ]
 
     def sync():
         events.append("sync")
@@ -27,7 +33,10 @@ def test_gate(failure):
     manager = SimpleNamespace(
         pause_all=lambda: events.append("pause"),
         resume_all=lambda: events.append("resume"),
-        collective_rpc=rpc, num_replicas=1, tensor_parallel_size=1, data_parallel_size=1,
+        collective_rpc=rpc,
+        num_replicas=1,
+        tensor_parallel_size=1,
+        data_parallel_size=1,
     )
     if failure:
         with pytest.raises(RuntimeError):

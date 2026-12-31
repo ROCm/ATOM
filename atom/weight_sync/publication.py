@@ -48,7 +48,11 @@ class Publication:
             **({"direct": True} if self.direct and eligible else {}),
             "bucket": index,
             "mode": mode,
-            "base": self.base.version if previous is not None and mode not in ("full", "raw") else None,
+            "base": (
+                self.base.version
+                if previous is not None and mode not in ("full", "raw")
+                else None
+            ),
             "entries": entries,
         }, wire
 
@@ -63,9 +67,10 @@ class Publication:
         if mode != "raw" and any(e["dtype"] != "bfloat16" for e in entries):
             raise ValueError("non-BF16 delta")
         previous = self.base.consume(index, entries) if self.base else None
-        if mode not in ("raw", "full"):
-            if not self.base or frame["base"] != self.base.version:
-                raise ValueError("delta version mismatch, full resync required")
+        if mode not in ("raw", "full") and (
+            not self.base or frame["base"] != self.base.version
+        ):
+            raise ValueError("delta version mismatch, full resync required")
         return entries, previous
 
     def unpack(self, frame, wire):
