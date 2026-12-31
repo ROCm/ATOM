@@ -43,10 +43,9 @@ slot shares.
 Every builder reads the step's `batch_id_per_q_token` from the token inputs;
 `build()` hands it to the metadata unless the builder set its own. The map
 numbers only requests that own tokens: zero-token rows get none, and an idle
-DP rank's dummy decode step is all `-1`; its prefill runs its padding as one
-request, all `0`. TBO micro-batches stage their own maps with
-their own group; a capture, or the vLLM plugin, publishes its query prefix and
-map through `publish_query_metadata`.
+DP rank's dummy step is all `-1`, its prefill as its decode. TBO micro-batches
+stage their own maps with their own group; a capture, or the vLLM plugin,
+publishes its query prefix and map through `publish_query_metadata`.
 The shared table state records publication only after the upload succeeds.
 
 Engram tentative preparation writes cursor candidates together with its
