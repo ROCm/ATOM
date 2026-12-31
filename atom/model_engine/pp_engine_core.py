@@ -91,7 +91,8 @@ class PPEngineCoreProc(EngineCore):
             kv_status_addr=getattr(pc, "pp_kv_status_addr", ""),
         )
         self._in_flight: deque = deque()
-        self._lean_head = self.is_head and envs.ATOM_PP_HEAD_LEAN_LOOP
+        # Only over the IPC boundary: the one the loop was run on.
+        self._lean_head = self.is_head and ipc and envs.ATOM_PP_HEAD_LEAN_LOOP
         if self._lean_head:
             # Input and utility commands end the head's idle wait, and so do the
             # worker KV replies that report progress; an empty reply does not.
