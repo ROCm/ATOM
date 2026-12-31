@@ -56,6 +56,8 @@ class FakeL1:
         self.fetch_keeps = None
         # Set to make every copy into held slots raise.
         self.fail_fetch_into = False
+        # Set to make every probe raise, as an RPC past its deadline does.
+        self.fail_probe = False
         self.pools = {}
         self.holders = {}  # (group, key) -> [(pool_id, slot)]
         self.copies = []  # (src pool, src slot, dst pool, dst slot)
@@ -192,6 +194,8 @@ class FakeL1:
     def fetch(self, pool_id, keys, dst_slots=(), probe_only=False):
         pool = self.pools[pool_id]
         if probe_only:
+            if self.fail_probe:
+                raise RuntimeError("Deadline Exceeded")
             available = 0
             for key in keys:
                 if key not in pool["index"] and self._source(pool_id, key) is None:

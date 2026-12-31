@@ -212,6 +212,23 @@ class KVBlockPool(ABC):
         blocks are indexed by `poll_fetches` once it lands."""
         return False
 
+    def ask_async(
+        self,
+        owner: Hashable,
+        hashes: Sequence[int],
+        tokens_of: Callable[[int], array.array],
+        *,
+        reports_miss: bool = True,
+    ) -> bool:
+        """`fetch_async`, without the caller waiting to hear what other pools
+        hold: True, and `fetch_pending`, from the ask on. A later `poll_fetches`
+        takes in the answer and starts the copy. `reports_miss`: whether
+        `take_removals` may tell of what was asked here."""
+        return False
+
+    def drop_ask(self, owner: Hashable) -> None:
+        """`owner` is gone: an ask not answered yet starts no copy."""
+
     def fetch_pending(self, owner: Hashable) -> bool:
         """Whether a background copy for `owner` is still in flight."""
         return False
@@ -223,11 +240,14 @@ class KVBlockPool(ABC):
         backend with no such tier."""
         return []
 
-    def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
+    def poll_fetches(
+        self, *, wait_asks: bool = False
+    ) -> list[tuple[Hashable, list[int]]]:
         """Index what finished background copies brought in. Once per
         scheduling pass, before any prefix walk. For each owner whose copy
         finished: which of the hashes it asked for are now indexed, by their
-        position among them."""
+        position among them. `wait_asks`: wait for the answers still out
+        (`ask_async`), not for the copies."""
         return []
 
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:
