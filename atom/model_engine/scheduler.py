@@ -1106,7 +1106,10 @@ class Scheduler:
     _METRICS_ROLE = ""
     # A preempted sequence recomputes its prompt here, which a KV change relies
     # on to keep what was running (see `preempt_running`); an image decode leg
-    # whose media its prefill kept cannot, and is finished instead.
+    # whose media its prefill kept cannot, and is finished instead. False on an
+    # engine that prefills nothing (a split index cache): there a request that
+    # would recompute ends as a server abort, answered 503
+    # (`_local_prefill_refusal`).
     can_recompute_prompts = True
     # Whether admission runs through `_schedule`, which refreshes the waiting
     # window queue-aware eviction orders by (`WaitingRetention.refresh`). A
@@ -3369,7 +3372,7 @@ class Scheduler:
                 f"{self.max_num_batched_tokens}. {remedy}"
             )
         bm = self.block_manager
-        total_blocks = bm.kv.num_usable_blocks
+        total_blocks = bm.max_prompt_blocks
         # `num_pool_blocks`, not `seq.num_blocks`: the latter counts global
         # blocks, while the pool is sized and drawn per-rank. Under dcp>1 the
         # two differ by `dcp_world_size`.
@@ -3378,6 +3381,11 @@ class Scheduler:
             scope = (
                 f" (per-rank, dcp={bm.dcp_world_size})" if bm.dcp_world_size > 1 else ""
             )
+            if total_blocks < bm.kv.num_usable_blocks:
+                scope += (
+                    f" (of a pool of {bm.kv.num_usable_blocks}, one prompt can use "
+                    f"{total_blocks}: blocks are placed by residue class)"
+                )
             return (
                 f"needs {pool_blocks} KV blocks{scope} for {num_tokens} input "
                 f"tokens > total pool blocks={total_blocks}. Reduce prompt length "
@@ -4534,9 +4542,9 @@ class Scheduler:
 
         An engine that cannot recompute a prompt (`can_recompute_prompts`)
         admits only a request whose KV a producer sends. One that would
-        prefill here -- preempted, its transfer failed, or never routed
-        through a producer -- is finished with this reason instead of taking
-        the engine down at its forward.
+        prefill here -- preempted, or never routed through a producer -- is
+        finished with this reason instead of taking the engine down at its
+        forward. (A failed transfer ends in `_abort_failed_remote_receive`.)
 
         A server abort (`SERVER_ABORT_REASON`): a preempted request has already
         streamed part of its output, and ending it as an ordinary finish would
@@ -4549,8 +4557,8 @@ class Scheduler:
             return None
         return (
             f"{SERVER_ABORT_REASON}this engine cannot recompute a prompt "
-            "(can_recompute_prompts): a preempted request or a failed KV "
-            "transfer is not prefilled here; retry it"
+            "(can_recompute_prompts): a preempted request, or one no producer "
+            "prefilled, is not prefilled here; retry it"
         )
 
     def _resolve_waiting_remote_kv(
@@ -4752,6 +4760,10 @@ class Scheduler:
         (``ATOM_PD_FAILED_WRITE_HOLD_S``), unless every failed producer rank
         reported it never started writing (Mooncake), so the reservation can now be freed.
         Offload load failures (``failed_loading``) still resume local prefill.
+
+        On an engine that cannot recompute a prompt it ends as a server abort,
+        like every other request there whose KV is lost: the client is answered
+        503 and can retry it, not an empty completion.
         """
         seq = next(
             (
@@ -4772,7 +4784,12 @@ class Scheduler:
         logger.error("KV receive failed for request %s; aborting it", req_id)
         self.waiting.remove(seq)
         seq.status = SequenceStatus.ABORTED
-        self._finish_rejected_waiting(seq)
+        if self.can_recompute_prompts:
+            self._finish_rejected_waiting(seq)
+        else:
+            self._finish_rejected_waiting(
+                seq, reason=f"{SERVER_ABORT_REASON}its KV transfer failed; retry it"
+            )
         # This failure is the terminal report the abort waits for.
         self._finish_aborted_load_cleanup(seq.id)
 
@@ -6214,7 +6231,8 @@ class Scheduler:
 
     def release_held_kv(self) -> int:
         """Give back the KV blocks the waiting requests own, so that each recomputes once
-        it is admitted; return how many. A drain holds the requests whose tier load
+        it is admitted (or, where `can_recompute_prompts` is False, ends then as a server
+        abort, a 503); return how many. A drain holds the requests whose tier load
         landed (`_held_back`), and a capture that rewrites the pool would resume them
         against it. Raises, releasing none, while one's blocks are in use: a load into
         them in flight, or a KV connector holding the sequence."""

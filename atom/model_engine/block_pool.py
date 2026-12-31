@@ -1446,6 +1446,12 @@ class ResidueClassBlockPool(BlockPool):
         # The class `_trim_protected` demotes from next, round robin.
         self._trim_class = 0
 
+    def num_usable_in_class(self, residue: int) -> int:
+        """`num_usable_blocks` of one class: ids `residue` mod
+        ``residue_classes``, but for the reserved padding block."""
+        modulus, first = self.residue_classes, self._first_block
+        return len(range(first + (residue - first) % modulus, self.num_blocks, modulus))
+
     def num_free_in_class(self, residue: int) -> int:
         """Free ids ``i`` with ``i % residue_classes == residue``."""
         return self._free.counts[residue]

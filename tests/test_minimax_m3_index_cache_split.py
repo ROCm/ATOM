@@ -635,6 +635,91 @@ def test_schedule_ends_a_local_prefill_on_a_split_decode(monkeypatch, seq_factor
     assert server_abort(seq.leave_reason) is not None
 
 
+@pytest.mark.parametrize("splits", [1, P])
+def test_a_failed_transfer_is_a_server_abort_on_a_split_decode(seq_factory, splits):
+    # through the connector's report: the client of a split decode is answered
+    # 503 and can retry; elsewhere the request ends as it does on main
+    from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+    from atom.model_engine.sequence import SequenceStatus
+
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            max_model_len=256,
+            kv_block_residue_classes=splits,
+        )
+    )
+    seq = seq_factory([1, 2, 3, 4, 5], kv_transfer_params={"do_remote_prefill": False})
+    sched.extend([seq])
+    sched.block_manager.allocate(seq)
+    seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+    sched._update_from_kv_xfer_finished(KVConnectorOutput(failed_recving={seq.id}))
+    assert [s.id for s in sched.take_rejected()] == [seq.id]
+    if splits == 1:
+        assert seq.leave_reason == "aborted"
+        return
+    with pytest.raises(ServerAborted, match="KV transfer failed"):
+        raise_for_server_abort(seq.leave_reason)
+
+
+@pytest.mark.parametrize("null_block", [False, True])
+def test_a_prompt_no_class_can_hold_is_refused_not_parked(
+    monkeypatch, seq_factory, null_block
+):
+    # block 0 reserved, class 0 has 3 of 16 blocks: 12 blocks is the longest
+    # prompt, though 15 are usable, and a longer one is refused at once instead
+    # of heading the queue for good
+    if null_block:
+        from atom.model_engine import block_manager as bm_module
+
+        make = bm_module.make_block_pool
+        monkeypatch.setattr(
+            bm_module,
+            "make_block_pool",
+            lambda *a, **kw: make(*a, **{**kw, "reserve_null_block": True}),
+        )
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=16,
+            kv_cache_block_size=4,
+            max_model_len=256,
+            max_num_batched_tokens=256,
+            kv_block_residue_classes=P,
+        )
+    )
+    bm, longest = sched.block_manager, 12 if null_block else 16
+    assert bm.kv.num_usable_blocks == 16 - null_block
+    assert bm.max_prompt_blocks == longest and bm.max_pool_tokens == 4 * longest
+    for blocks in range(1, 18):
+        seq = seq_factory(list(range(4 * blocks)))
+        fits = bm.can_allocate(seq, record=False) >= 0
+        assert fits is (blocks <= longest)
+        # the static check and the allocator agree at every length
+        assert (sched._unschedulable_reason(seq) is None) is fits
+    if null_block:
+        reason = sched._unschedulable_reason(seq_factory(list(range(4 * 13))))
+        assert "of a pool of 15, one prompt can use 12" in reason
+
+
+def test_the_longest_prompt_follows_an_uneven_pool():
+    # a pool whose count is no multiple of P: the class that runs out first
+    bm = SimpleNamespace(residue_classes=P)
+    for blocks in range(P, 3 * P):
+        for null_block in (False, True):
+            bm.kv = ResidueClassBlockPool(
+                blocks, residue_classes=P, reserve_null_block=null_block
+            )
+            free = _counts(bm.kv)
+            assert [bm.kv.num_usable_in_class(r) for r in range(P)] == free
+            longest = max(
+                n
+                for n in range(blocks + 1)
+                if all(len(range(r, n, P)) <= free[r] for r in range(P))
+            )
+            assert ResidueClassBlockManager.max_prompt_blocks.fget(bm) == longest
+
+
 def test_a_refused_request_is_a_server_abort():
     # a preempted request already streamed part of its output: the client is
     # answered an error it can retry, not a completion cut short
@@ -645,6 +730,91 @@ def test_a_refused_request_is_a_server_abort():
 
 
 # ────────────────────────────────────────────────────────── addressing ──
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_the_flag_reaches_the_layer_and_its_index_cache(monkeypatch, flag):
+    # the production path, no hand-set split: a real `Config` with the flag on,
+    # the attention impl's own `__init__`, the builder's index cache geometry
+    from atom.config import DCPConfig
+    from tests.test_minimax_m3_mxfp4_cache import _m3, sparse_hf
+
+    monkeypatch.setenv("ATOM_M3_INDEXER_CP", "1")
+    monkeypatch.setenv("ATOM_M3_INDEX_CACHE_SPLIT", str(int(flag)))
+    with monkeypatch.context() as stubs:  # its chip probe, off before the layer's
+        config = _m3(
+            stubs,
+            tensor_parallel_size=P,
+            hf={**sparse_hf(sparse_index_dim=128), "num_key_value_heads": P},
+            dcp_config=DCPConfig(indexer_dcp_only=True),
+            kv_transfer_config=dict(CONSUMER),
+            index_cache_dtype="fp4",
+        )
+    splits = P if flag else 1
+    assert config.kv_block_residue_classes == splits
+    with atom_without_aiter() as load:
+        _check_split_wiring(load, monkeypatch, config, splits)
+
+
+def _check_split_wiring(load, monkeypatch, config, splits):
+    attention_mha = load("atom.model_ops.attention_mha")
+    aa = load("atom.model_ops.attentions.aiter_attention")
+    mha_kv_pool = load("atom.model_ops.attentions.mha_kv_pool")
+    cp = load("atom.distributed.indexer_cp")
+
+    def base_init(self, **kwargs):  # it allocates on the GPU
+        torch.nn.Module.__init__(self)
+        self.kv_cache_dtype = kwargs["kv_cache_dtype"]
+
+    monkeypatch.setattr(attention_mha.PagedAttentionImpl, "__init__", base_init)
+    monkeypatch.setattr(attention_mha, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(cp, "indexer_cp_enabled", lambda: True)
+    monkeypatch.setattr(cp, "get_indexer_cp_group", lambda: object())
+    monkeypatch.setattr(cp, "get_indexer_cp_rank", lambda: 1)
+    monkeypatch.setattr(cp, "get_indexer_cp_world_size", lambda: P)
+
+    def layer():
+        return attention_mha.SparseMHAPagedAttentionImpl(
+            num_heads=1,
+            head_dim=128,
+            scale=1.0,
+            num_kv_heads=1,
+            kv_cache_dtype="fp8",
+            index_head_dim=128,
+            topk=16,
+        )
+
+    assert layer().index_cache_splits == splits
+    if splits > 1:  # a split the group does not match is refused, not dropped
+        monkeypatch.setattr(cp, "get_indexer_cp_world_size", lambda: 2)
+        with pytest.raises(ValueError, match="index cache split 4 ways"):
+            layer()
+
+    layers, blocks, page = 3, 2 * P, 8704  # an MXFP4 page of 128 keys
+    builder = aa.AiterAttentionMetadataBuilder.__new__(aa.AiterAttentionMetadataBuilder)
+    builder.model_runner = SimpleNamespace(config=config)
+    builder._has_sparse_attention, builder.block_size = True, 128
+    builder.row_counts = lambda: {aa.INDEX_ROWS: layers}
+    builder._index_cache_splits = config.kv_block_residue_classes
+    spec = builder._index_cache_spec(128)
+    # 1/P of a page an entry, and P - 1 spare rows for the last layer's span
+    assert (spec.rows, spec.field_shape) == (layers + splits - 1, (page // splits,))
+    pool = mha_kv_pool.MhaKvPool(
+        layers=layers,
+        block_size=128,
+        num_kv_heads=1,
+        head_dim=128,
+        kv_dtype=torch.uint8,
+        extra_fields=builder._index_cache_fields(128),
+    )
+    pool.allocate(blocks, "cpu")
+    views = [builder._bind_index_cache(pool, spec, row) for row in range(layers)]
+    held = blocks // splits  # the pages this rank holds of each layer
+    for row, view in enumerate(views):
+        assert view.shape == (blocks, page)  # as many as aiter's writer checks for
+        view[:held] = row + 1
+    for row, view in enumerate(views):  # no layer's pages are another's
+        assert (view[:held] == row + 1).all()
 
 
 def test_index_slot_mapping():

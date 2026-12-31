@@ -1080,6 +1080,12 @@ class BlockManager:
         )
 
     @property
+    def max_prompt_blocks(self) -> int:
+        """Most blocks one sequence can hold of an otherwise empty pool: the
+        ceiling of `Scheduler._unschedulable_reason` and `max_pool_tokens`."""
+        return self.kv.num_usable_blocks
+
+    @property
     def max_pool_tokens(self) -> int:
         """Longest prompt, in global tokens, whose KV fits an entirely empty pool.
 
@@ -1095,10 +1101,10 @@ class BlockManager:
         error while it is still answering the client, instead of leaving the
         scheduler to discover it once the client is already waiting. The API
         server needs it published because the engine measures the physical
-        `num_kvcache_blocks`, while this limit uses `kv.num_usable_blocks`
+        `num_kvcache_blocks`, while this limit uses `max_prompt_blocks`
         after reserving padding; the frontend's Config knows neither value.
         """
-        capacity = self.kv.num_usable_blocks
+        capacity = self.max_prompt_blocks
         # A prompt this long needs more than `capacity` blocks on some rank, so
         # it bounds the search from above: each rank holds at least
         # `1 / dcp_world_size` of it, i.e. over `capacity` blocks' worth.
@@ -4991,6 +4997,18 @@ class ResidueClassBlockManager(BlockManager):
                 f"{self.residue_classes}"
             )
         super().__init__(config, **kwargs)
+
+    @property
+    def max_prompt_blocks(self) -> int:
+        """`BlockManager.max_prompt_blocks`, where a class can run out first: a
+        table of `n` blocks takes those at positions `r`, `r + P`, ... from
+        class `r`, so a class of `c` blocks holds `n` to `P * c + r`. Fewer than
+        the pool has when block 0 is reserved, one of class 0's."""
+        splits = self.residue_classes
+        return min(
+            splits * self.kv.num_usable_in_class(residue) + residue
+            for residue in range(splits)
+        )
 
     def _fresh_block(self, position: int | None = None) -> int:
         """`BlockManager._fresh_block`, of the class of table `position`."""
