@@ -67,7 +67,8 @@ def validate_pp_config(config: Any) -> None:
         raise ValueError(
             "kv_connector moriio requires pipeline_parallel_size=1, got "
             f"{config.pipeline_parallel_size}: a decode would receive the layers of "
-            "one stage only. mooncake moves the KV of a pipeline-parallel prefill"
+            "one stage only. Use one stage, or kv_connector mooncake if the model "
+            "supports pipeline stages over it"
         )
 
 
