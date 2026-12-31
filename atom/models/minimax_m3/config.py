@@ -137,6 +137,8 @@ def _nvfp4_pool_refusal(config) -> str | None:
 
     from atom.config import is_plugin_mode
     from atom.distributed.ulysses_sp import sp_head_shards
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
     from atom.models.minimax_m3.index_schedule import reuses_index_topk
 
     if is_plugin_mode():
@@ -149,6 +151,23 @@ def _nvfp4_pool_refusal(config) -> str | None:
         return (
             "it needs an fp8 or bf16 index cache, got --index-cache-dtype "
             f"{config.index_cache_dtype}"
+        )
+    if config.kv_cache_block_size != SPARSE_BLOCK_SIZE:
+        return (
+            f"it needs --block-size {SPARSE_BLOCK_SIZE}, got "
+            f"{config.kv_cache_block_size}"
+        )
+    if (
+        config.kv_transfer_config
+        and not KVConnectorFactory.topology_moves_nvfp4_planes(config)
+    ):
+        movers = KVConnectorFactory.nvfp4_plane_connectors()
+        leaves = KVConnectorFactory.leaf_connectors(config) or ()
+        others = sorted({name for name, _ in leaves} - set(movers))
+        return (
+            "it runs with KV offload or --kv-transfer-config only under "
+            + ", ".join(movers)
+            + (f", not under {', '.join(others)}" if others else "")
         )
     arch = get_gfx_runtime()  # the live GPU, as below
     if arch != "gfx1250":
@@ -185,9 +204,11 @@ def validate_runtime_config(config):
       every attention layer an indexed sparse one (M3.1), a bf16 model, no sequence parallelism, no KV offload
       or ``--kv-transfer-config`` (an NVFP4 KV excepted where every transport, ``multi`` expanded, is
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV;
-    - the NVFP4 K/V pool (``ATOM_M3_SPARSE_KV_NVFP4``): `_nvfp4_pool_refusal`'s rules. It
-      runs under fp8 dtypes, so the MoRIIO rule below admits it: its regions name its
-      layout, and a peer without the pool is refused at the handshake.
+    - the NVFP4 K/V pool (``ATOM_M3_SPARSE_KV_NVFP4``): `_nvfp4_pool_refusal`'s rules,
+      among them KV offload or ``--kv-transfer-config`` only where every transport is
+      registered with ``moves_nvfp4_planes``. It runs under fp8 dtypes, so the MoRIIO rule
+      below admits it: its regions name its layout, and a peer without the pool is refused
+      at the handshake.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
     with fp8 index keys and no speculative draft is admitted; any other dtype is
