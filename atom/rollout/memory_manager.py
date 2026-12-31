@@ -18,7 +18,8 @@ logger = logging.getLogger("atom")
 # Every name a binder may have set to a view of the KV pool. Not just the cache
 # ones: the pool is a single buffer now, so one surviving scale plane or
 # indexer slice pins all of it -- what used to leak a scale tensor leaks the
-# whole pool.
+# whole pool. The last two are the NVFP4 K/V pool's staging buffer, which the pool
+# owns beside that buffer.
 _POOL_VIEW_ATTRS = (
     "k_cache",
     "v_cache",
@@ -28,6 +29,8 @@ _POOL_VIEW_ATTRS = (
     "v_scale",
     "index_cache",
     "kv_cache_scale",
+    "kv_stage",
+    "kv_stage_slots",
 )
 
 

@@ -76,7 +76,7 @@ def bind(mods, make_impl, monkeypatch):
     fp8 = torch.float8_e4m3fn
     monkeypatch.setattr(mods.builder, "kv_cache_torch_dtype", lambda _dtype: fp8)
 
-    def run(blocks=16):
+    def run(blocks=16, tokens=600, dtype=torch.bfloat16):
         layers = torch.nn.ModuleList(torch.nn.Module() for _ in range(2))
         for n, layer in enumerate(layers):
             layer.base_attention, layer.use_mla = None, False
@@ -88,13 +88,13 @@ def bind(mods, make_impl, monkeypatch):
         builder.model_runner = SimpleNamespace(
             config=SimpleNamespace(
                 kv_cache_dtype="fp8",
-                torch_dtype=torch.bfloat16,
+                torch_dtype=dtype,
                 max_model_len=4096,
-                max_num_batched_tokens=600,
+                max_num_batched_tokens=tokens,
             )
         )
         builder.block_size, builder.block_ratio = BLOCK, 1
-        builder._pool_rows = builder._nvfp4_stage = None
+        builder._pool_rows = None
         builder._pooled_models = lambda: [layers]
         builder._index_cache_spec = lambda _entry_tokens: mods.builder._IndexCacheSpec(
             2, (BLOCK * D,), fp8, (-1, BLOCK, D)
@@ -126,26 +126,37 @@ def test_a_sparse_layer_is_bound_to_the_pools_planes_and_the_step_stage(bind):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_the_stage_holds_any_step_in_the_models_dtype(mods, dtype):
+def test_the_stage_holds_any_step_in_the_models_dtype(bind, dtype):
     """max_num_batched_tokens bounds every step, and graph capture with it: 512 requests
-    of 8 verify rows would be 32 pages, 1024 tokens are 8."""
+    of 8 verify rows would be 32 pages, 1024 tokens are 8, all the pool has."""
     from atom.model_engine.mixed_budget import max_schedulable_decode_bs
 
-    cls = mods.builder.AiterAttentionMetadataBuilder
-    builder = cls.__new__(cls)
-    builder.block_size, builder._nvfp4_stage = BLOCK, None
-    builder.model_runner = SimpleNamespace(
-        config=SimpleNamespace(max_num_batched_tokens=1024, torch_dtype=dtype)
-    )
-    geometry = mods.builder.KvGeometry(KV_HEADS, D, mods.pages.TOKEN_NVFP4)
-    stage, _ = builder._nvfp4_kv_stage(geometry, torch.device("cpu"))
+    stage = bind(blocks=8, tokens=1024, dtype=dtype).layers[0].impl.kv_stage
     assert stage.dtype == dtype and len(stage) == 8
     assert max_schedulable_decode_bs(512, 1024, 8) * 8 <= len(stage) * BLOCK
 
 
-def test_a_pool_smaller_than_a_step_is_refused_at_bind_time(bind):
-    with pytest.raises(ValueError, match="2 pages < 5 staging pages"):
-        bind(blocks=2)
+@pytest.mark.parametrize(
+    "blocks, tokens, stage", [(2, 600, 5), (7, 1024, 8), (1, 256, 2)]
+)
+def test_a_pool_smaller_than_a_step_is_refused_at_bind_time(
+    bind, blocks, tokens, stage
+):
+    with pytest.raises(ValueError, match=f"{blocks} pages < {stage} staging pages"):
+        bind(blocks=blocks, tokens=tokens)
+
+
+def test_the_pool_owns_the_stage_and_releases_it(bind):
+    b = bind()
+    (pool,) = b.builder.kv_pools.values()
+    old = b.layers[0].impl.kv_stage
+    b.builder.release_kv_pools()
+    assert pool.layout_state is None
+    pool.allocate(16, "cpu")
+    for layer in b.layers:
+        b.builder.build_kv_cache_tensor(layer)
+    first, second = (layer.impl.kv_stage for layer in b.layers)
+    assert first is second is not old and first.shape == old.shape
 
 
 def test_the_builder_publishes_the_pools_units_by_head(bind):

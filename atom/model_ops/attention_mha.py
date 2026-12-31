@@ -1395,7 +1395,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.kv_layout = TOKEN_NVFP4
             self._select_page_kwargs = {"pages_per_block": 1, "block_page_stride": 1}
             # The step's K/V in the model dtype, bound with the cache by
-            # AiterAttentionMetadataBuilder.build_kv_cache_tensor.
+            # TokenNvfp4Layout.bind.
             self.kv_stage: torch.Tensor | None = None
             self.kv_stage_slots: torch.Tensor | None = None
         elif self.kv_cache_dtype == "fp4":
