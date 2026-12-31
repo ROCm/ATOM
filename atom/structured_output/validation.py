@@ -569,7 +569,10 @@ def validate_execution_options(
     """Refuses a grammar the deployment or request cannot run. `custom_stops`: the
     request has stops of its own that `params` does not carry (given as ids).
     `tool_calls`: the grammar is the one `configure_tool_call_grammar` sets."""
-    from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+    from atom.kv_transfer.disaggregation.pd_producer import (
+        disaggregated_kv_role,
+        pd_roles,
+    )
 
     if getattr(config, "pipeline_parallel_size", 1) > 1:
         raise ValueError("Structured output does not support pipeline parallelism")
@@ -579,7 +582,8 @@ def validate_execution_options(
     # this engine, so its grammar state is never handed to another one.
     role = disaggregated_kv_role(config)
     p_d = bool(kv_transfer) or role is not None
-    if p_d and tool_calls and role == "kv_consumer":
+    roles = pd_roles(config)
+    if p_d and tool_calls and roles.consumer and not roles.producer:
         # Tool calls are held where they are written, on the decode server.
         # Prefill, which refuses the grammar here, samples the first token
         # without it, and the matcher takes that token as committed output

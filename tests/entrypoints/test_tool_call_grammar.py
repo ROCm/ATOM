@@ -814,6 +814,8 @@ PREFILL, DECODE = (
     NS(kv_transfer_config={"kv_connector": "mooncake", "kv_role": role})
     for role in ("kv_producer", "kv_consumer")
 )
+# A transport on "kv_both" runs as a decode server too.
+BOTH = NS(kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_both"})
 # What a router gives the two legs of a pair before the prefill hands off.
 PREFILL_LEG = {"do_remote_prefill": False, "do_remote_decode": True}
 DECODE_LEG = {"do_remote_prefill": True, "do_remote_decode": False}
@@ -827,10 +829,11 @@ def test_offload_admits_response_format_and_p_d_still_refuses(p_d):
         validation.validate_execution_options(p_d, params)
 
 
+@pytest.mark.parametrize("server", [DECODE, BOTH])
 @pytest.mark.parametrize("leg", [None, DECODE_LEG, {**DECODE_LEG, "first_token_id": 7}])
-def test_a_decode_server_holds_tool_calls(leg, grammar_on):
+def test_a_decode_server_holds_tool_calls(server, leg, grammar_on):
     calls, params = [], _params()
-    assert _configure(params, _recorder(calls), DECODE, kv_transfer=leg)
+    assert _configure(params, _recorder(calls), server, kv_transfer=leg)
     assert params.json_schema == validation.TOOL_CALL_GRAMMAR_SCHEMA
     assert params.required_channel is None and len(calls) == 1
 
@@ -841,6 +844,7 @@ def test_a_decode_server_holds_tool_calls(leg, grammar_on):
         (PREFILL, PREFILL_LEG),
         (PREFILL, None),
         (DECODE, PREFILL_LEG),
+        (BOTH, PREFILL_LEG),
         (OFFLOAD, DECODE_LEG),
     ],
 )
