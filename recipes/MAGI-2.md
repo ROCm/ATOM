@@ -12,10 +12,8 @@ Community License; read it before you use or publish anything made with them.
 ## Preparing environment
 
 Use the `rocm/atom-dev` image (tested with `nightly_202612281448`) with a
-version of ATOM that has `atom/diffusion/models/magi2`. The kernels need an aiter
-that includes ROCm/aiter#3190 (mHC), ROCm/aiter#4659 (fused QK norm and RoPE) and
-ROCm/aiter#4967 (attention with fewer key/value heads that returns the LSE); all
-three are in aiter main since 2026-08-29, and in this image. The image has no
+version of ATOM that has `atom/diffusion/models/magi2`. Attention needs an aiter
+with ROCm/aiter#5798, merged on 2026-09-28; the image has it. The image has no
 `av`, which writes the MP4:
 
 ```bash
@@ -46,8 +44,8 @@ python -m atom.diffusion.entrypoints.diffusion_server \
 
 The experts alone take 864 GiB, split over the GPUs, so fewer than 8 do not leave
 room for a clip. The server answers once every GPU has its weights and has run one
-warmup step of the largest clip. It stops there if that clip does not fit or a
-kernel is missing.
+warmup step of the largest clip. If that fails, the server stops with the error;
+`--no-warmup` skips it.
 The 10 s 720p clip peaks at about 190 GiB on the first GPU.
 
 ```bash
@@ -59,7 +57,8 @@ curl -s localhost:30010/v1/videos/<id>/content -o out.mp4   # when completed
 
 `"target": {"height": 1280, "width": 720}` changes the size. Height and width
 must be multiples of 16. A clip is at most 10 s long and may not have more
-latent rows than 10 s at 720p and 25 fps. The prompt limit is 16,384 tokens.
+latent rows than 10 s at 720p and 25 fps; a frame may not have more than 720p.
+The prompt limit is 16,384 tokens.
 
 ## Without a server
 

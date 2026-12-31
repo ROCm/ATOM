@@ -56,6 +56,7 @@ class StubVideoVAE:
     """Frame ``i`` of ``n`` is a flat ``i / n``, so frames can be told apart."""
 
     def decode(self, latent, ulysses):
+        self.shape = latent.shape
         _, frames, height, width = latent.shape
         n = 4 * frames - 3
         ramp = torch.arange(n) / n
@@ -64,11 +65,11 @@ class StubVideoVAE:
 
 class StubAudioVAE:
     def decode(self, latent):
+        self.shape = latent.shape
         return torch.zeros(2, 1024 * len(latent))
 
 
-@pytest.fixture
-def pipe(tmp_path):
+def make_pipeline(tmp_path, ulysses=None):
     config = DiffusionConfig(
         model_path="<test>",
         pipeline_class="atom.diffusion.models.magi2.pipeline.Magi2Pipeline",
@@ -77,7 +78,12 @@ def pipe(tmp_path):
         num_inference_steps=STEPS,
         output_dir=str(tmp_path),
     )
-    pipe = magi2.Magi2Pipeline(config)
+    return magi2.Magi2Pipeline(config, ulysses, model_root="/w")
+
+
+@pytest.fixture
+def pipe(tmp_path):
+    pipe = make_pipeline(tmp_path)
     pipe.register_component("transformer", StubDiT())
     pipe.register_component("video_vae", StubVideoVAE())
     pipe.register_component("audio_vae", StubAudioVAE())
@@ -146,3 +152,40 @@ def test_a_refused_request_runs_nothing(pipe):
     with pytest.raises(ValueError, match="not supported"):
         run(pipe, conditions=[{"type": "image"}])
     assert pipe.component("text_encoder").prompts == []
+
+
+def test_warmup_runs_every_component_at_the_largest_size(pipe):
+    assert pipe.warmup("cpu") is True
+    (step,) = pipe.component("transformer").calls
+    assert step.layout.grid == (63, 45, 80)
+    assert pipe.component("video_vae").shape == (48, 63, 45, 80)
+    assert pipe.component("audio_vae").shape == (431, 64)
+    assert pipe.component("text_encoder").prompts == ["warmup"]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_each_rank_loads_the_components_it_runs(tmp_path, monkeypatch, rank):
+    paths = {}
+
+    def loader(name):
+        def load(*args, **kwargs):
+            paths[name] = args
+            return SimpleNamespace(prime_host_cache=lambda: None)
+
+        return load
+
+    monkeypatch.setattr(magi2, "build_dit", loader("dit"))
+    for name in ("VideoDecoder", "AudioDecoder", "Magi2TextEncoder"):
+        stub = SimpleNamespace(from_pretrained=loader(name))
+        monkeypatch.setattr(magi2, name, stub)
+    ulysses = SimpleNamespace(rank=rank, world_size=2, is_main=rank == 0)
+    make_pipeline(tmp_path, ulysses).load_components()
+
+    want = {"dit": ("/w/base",), "VideoDecoder": ("/w/turbo_vae",)}
+    if rank == 0:
+        want["Magi2TextEncoder"] = ("/w/text_encoder",)
+        want["AudioDecoder"] = (
+            "/w/ear_vae/pretrained_weight/ear_vae_44k.pyt",
+            "/w/base/audio_latent_stats.safetensors",
+        )
+    assert paths == want

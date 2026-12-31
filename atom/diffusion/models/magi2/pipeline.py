@@ -91,9 +91,13 @@ class Clip:
                 f"duration_seconds {self.duration_seconds} is less than one frame "
                 f"at {self.fps} fps"
             )
-        rows, limit = math.prod(self.grid), math.prod(largest.grid)
-        if rows > limit:
-            raise ValueError(f"{self} is {rows} latent rows; the limit is {limit}")
+        # The whole clip bounds the DiT, one frame the video decoder.
+        for what, first in (("clip", 0), ("frame", 1)):
+            rows, limit = math.prod(self.grid[first:]), math.prod(largest.grid[first:])
+            if rows > limit:
+                raise ValueError(
+                    f"{self} is {rows} latent rows per {what}; the limit is {limit}"
+                )
 
     @property
     def frames(self) -> int:

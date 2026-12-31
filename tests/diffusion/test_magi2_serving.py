@@ -82,6 +82,11 @@ def test_accepted_targets(target):
         ({"target": {"height": 0}}, "positive"),
         ({"target": {"duration_seconds": 10.5}}, "limit"),
         ({"target": {"height": 1088, "width": 1920}}, "limit"),
+        # Few rows in all, but in one huge frame.
+        (
+            {"target": {"height": 5040, "width": 11520, "duration_seconds": 0.04}},
+            "per frame",
+        ),
         ({"target": {"duration_seconds": 0}}, "positive"),
         ({"target": {"duration_seconds": -1}}, "positive"),
         ({"target": {"duration_seconds": float("nan")}}, "positive"),

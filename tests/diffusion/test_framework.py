@@ -450,9 +450,7 @@ def test_runner_skips_warmup_without_a_device():
     assert PipelineRunner(cfg, pipe, device=None).warmup() is False
 
 
-def test_a_failing_warmup_does_not_kill_the_replica():
-    """The same work reruns on the first request, where the error is reportable
-    against a job rather than taking down a freshly loaded replica."""
+def test_a_failing_warmup_stops_the_replica():
     cfg = make_config()
     pipe = _Pipeline(cfg)
 
@@ -460,19 +458,7 @@ def test_a_failing_warmup_does_not_kill_the_replica():
         raise RuntimeError("aiter jit exploded")
 
     pipe.warmup = boom
-    assert PipelineRunner(cfg, pipe, device="cpu").warmup() is False
-
-
-@pytest.mark.parametrize("error", [torch.cuda.OutOfMemoryError, ModuleNotFoundError])
-def test_a_warmup_that_no_request_could_survive_stops_the_replica(error):
-    cfg = make_config()
-    pipe = _Pipeline(cfg)
-
-    def boom(device):
-        raise error("no")
-
-    pipe.warmup = boom
-    with pytest.raises(error):
+    with pytest.raises(RuntimeError, match="jit exploded"):
         PipelineRunner(cfg, pipe, device="cpu").warmup()
 
 

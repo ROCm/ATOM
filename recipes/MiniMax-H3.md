@@ -111,8 +111,8 @@ paying it inside the first generation is not. `--no-warmup` skips it.
 Warmup uses the released 1344×768 / 5.17 s geometry. A request at another
 canvas still benefits — aiter JIT, allocator growth and RCCL setup are
 shape-independent — but re-pays the shape-dependent part of GEMM selection.
-A warmup failure is logged, not fatal: the same work reruns on the first
-request, where the error is attributable to a job.
+If warmup fails, for example because this geometry does not fit in memory, the
+server stops with the error; `--no-warmup` starts it for smaller requests.
 
 **Ulysses degree must divide both the head count (56) and the 64-aligned packed
 sequence.** 1, 2, 4 and 8 all work. 7 divides the heads but not the sequence

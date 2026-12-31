@@ -224,10 +224,11 @@ class RoutedExperts(nn.Module):
     @torch.no_grad()
     def prepare_weights(self) -> None:
         """Put loaded expert weights in the kernel's layout. Call once."""
-        from atom.model_ops.utils import shuffle_weights
-
         if getattr(self.W_gate_up, "is_shuffled", False):
             raise RuntimeError("expert weights are already shuffled")
+
+        from atom.model_ops.utils import shuffle_weights
+
         shuffle_weights(self.W_gate_up, self.W_down)
 
     def _route(self, x: torch.Tensor, head: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -251,11 +252,12 @@ class RoutedExperts(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """``[rows, heads, dim]`` -> same shape."""
+        if not getattr(self.W_gate_up, "is_shuffled", False):
+            raise RuntimeError("call prepare_weights() after loading")
+
         from aiter import ActivationType, QuantType
         from aiter.fused_moe import fused_moe
 
-        if not getattr(self.W_gate_up, "is_shuffled", False):
-            raise RuntimeError("call prepare_weights() after loading")
         a, out = self.arch, torch.empty_like(x)
         row_bytes = a.experts_per_token * a.moe_intermediate * x.element_size()
         chunk = MOE_INTERMEDIATE_BYTES // row_bytes

@@ -5,9 +5,10 @@
 """MAGI-2 sizes come from the checkpoint's config."""
 
 import pytest
+import torch
 
 from atom.diffusion.models.magi2.arch import Magi2Arch
-from atom.diffusion.models.magi2.dit import Magi2DiT
+from atom.diffusion.models.magi2.dit import Magi2DiT, RoutedExperts
 
 CONFIG = {
     "num_layers": 6,
@@ -62,3 +63,20 @@ def test_an_attention_backend_without_the_lse_is_refused(monkeypatch):
     monkeypatch.setenv("ATOM_DIFFUSION_ATTN_BACKEND", "sdpa")
     with pytest.raises(ValueError, match="log-sum-exp"):
         Magi2DiT(Magi2Arch.from_config(CONFIG))
+
+
+def test_experts_are_prepared_exactly_once():
+    experts = RoutedExperts(Magi2Arch.from_config(CONFIG), heads=1)
+    with pytest.raises(RuntimeError, match="prepare_weights"):
+        experts(torch.zeros(1, 1, 16))
+    experts.W_gate_up.is_shuffled = True
+    with pytest.raises(RuntimeError, match="already"):
+        experts.prepare_weights()
+
+
+def test_rows_that_do_not_match_the_layout_are_refused():
+    dit = Magi2DiT(Magi2Arch.from_config(CONFIG))
+    layout = dit.layout((1, 2, 2), audio=3, text=5)
+    rows = torch.zeros(4, 4), torch.zeros(3, 5), torch.zeros(4, 7)
+    with pytest.raises(ValueError, match="layout"):
+        dit(*rows, video_t=1.0, audio_t=1.0, layout=layout, rope=None)
