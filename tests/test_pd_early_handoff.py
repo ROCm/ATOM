@@ -594,21 +594,27 @@ def test_blocks_changed_before_the_first_forward_are_named_again(
 
 
 def test_every_moved_source_in_a_batch_is_named_again(monkeypatch, seq_factory):
-    """Router-chunked sources have no early answer to keep the batch being read."""
+    """With early handoff off, so no early answer keeps the batch being read."""
     from atom.model_engine.sequence import new_block_table
 
-    p = make_scheduler_connector(monkeypatch, True, early=True)
-    first, second = (
+    p = make_scheduler_connector(monkeypatch, True, early=False)
+    p.enable_chunked_transfer = True
+    seqs = [
         seq_factory(_prompt(1), kv_transfer_params=p_params(name, early=False))
-        for name in ("first", "second")
-    )
-    for block, seq in enumerate((first, second)):
+        for name in ("kept", "moved", "moved-too")
+    ]
+    for block, seq in enumerate(seqs):
         seq.block_table = new_block_table([block])
         p.update_state_after_alloc(seq)
-    assert set(p.build_connector_meta().reqs_to_save) == {first.id, second.id}
-    second.block_table = new_block_table([3])
-    p.note_scheduled_tokens({s.id: s for s in (first, second)}, [1, 1])
-    assert p.build_connector_meta().reqs_to_save[second.id].local_block_ids == [3]
+    assert set(p.build_connector_meta().reqs_to_save) == {seq.id for seq in seqs}
+    for block, seq in enumerate(seqs[1:], start=3):
+        seq.block_table = new_block_table([block])
+    p.note_scheduled_tokens({seq.id: seq for seq in seqs}, [1] * len(seqs))
+    again = p.build_connector_meta().reqs_to_save
+    assert {i: save.local_block_ids for i, save in again.items()} == {
+        seqs[1].id: [3],
+        seqs[2].id: [4],
+    }
 
 
 def test_unchanged_blocks_are_not_named_again(monkeypatch, seq_factory):
