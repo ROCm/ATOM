@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import yaml
+from github_job_conditions import evaluate
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
@@ -120,6 +121,41 @@ class Workflow(unittest.TestCase):
         self.jobs = self.workflow["jobs"]
         self.job = self.jobs["gpu-unit-tests"]
 
+    def test_scheduled_handoff(self):
+        jobs = yaml.safe_load(
+            (ROOT / ".github/workflows/ci-evaluator.yaml").read_text()
+        )["jobs"]
+        caller = jobs["reconcile-fork-gpu"]
+        self.assertTrue(caller["uses"].endswith("/" + gate.WORKFLOW.name))
+        policy = self.jobs["fork-policy"]
+        check = next(s for s in policy["steps"] if s.get("id") == "check")
+        context = Mock()
+        values = {"github.event_name": "schedule"}
+        context.lookup.side_effect = values.get
+        for number in ("", "7"):
+            values["steps.resolve.outputs.gpu_pr"] = number
+            values["needs.resolve.outputs.gpu_pr"] = evaluate(
+                jobs["resolve"]["outputs"]["gpu_pr"], context
+            )
+            self.assertIs(evaluate(caller["if"], context), bool(number))
+        values["inputs.gpu_pr"] = evaluate(caller["with"]["gpu_pr"], context)
+        self.assertIs(evaluate(policy["if"], context), True)
+        env = {
+            "GPU_PR": evaluate(check["env"]["GPU_PR"], context),
+            "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_EVENT_PATH": os.devnull,
+            "GITHUB_RUN_ID": "1",
+            "GITHUB_REPOSITORY": "org/project",
+            "GH_TOKEN": "test",
+            "GITHUB_SERVER_URL": "https://github.com",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch.object(gate, "eligible", return_value=None) as eligible,
+        ):
+            gate.main()
+            self.assertEqual(eligible.call_args.args[1], 7)
+
     def test_fork_boundary(self):
         relay = yaml.safe_load(
             (ROOT / ".github/workflows/ci-review-relay.yaml").read_text()
@@ -197,11 +233,7 @@ docker() {
             for s in self.job["steps"]
             if s.get("uses", "").endswith("/setup-gpu-container")
         )
-        self.assertEqual(
-            self.job["env"]["FORK_MERGE"], "${{ needs.fork-policy.outputs.merge }}"
-        )
-        condition = setup["with"]["isolated"]
-        self.assertEqual(condition, "${{ env.FORK_MERGE != '' }}")
+        context = Mock()
         stub = """
 docker() { printf '%s\\0' "$@"; }
 getent() { echo render:x:777:; }
@@ -213,6 +245,13 @@ getent() { echo render:x:777:; }
                 ("sha", "--device /dev/dri/renderD131"),
                 ("sha", ""),
             ):
+                values = {"needs.fork-policy.outputs.merge": merge}
+                context.lookup.side_effect = values.__getitem__
+                values["env.FORK_MERGE"] = evaluate(
+                    self.job["env"]["FORK_MERGE"], context
+                )
+                isolated = evaluate(setup["with"]["isolated"], context)
+                self.assertIs(isolated, bool(merge))
                 if devices is not None:
                     (Path(d) / "allocation").write_text(devices)
                 result = subprocess.run(
@@ -224,7 +263,7 @@ getent() { echo render:x:777:; }
                     env={
                         "PATH": os.environ["PATH"],
                         "ENV_FILE": "/dev/null",
-                        "ISOLATED": str(merge != "").lower(),
+                        "ISOLATED": str(isolated).lower(),
                         "RUNNER_LABEL": "linux-atom-do-mi350x-8",
                         "CONTAINER_NAME": "test",
                         "ATOM_BASE_IMAGE": "test-image",

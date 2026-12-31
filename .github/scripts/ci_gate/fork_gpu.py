@@ -108,13 +108,13 @@ def main():
 
     import yaml
 
-    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     paths = yaml.load(WORKFLOW.read_text(), Loader=yaml.BaseLoader)["on"][
         "pull_request"
     ]["paths"]
     if env["GITHUB_EVENT_NAME"] == "schedule":
         numbers = [int(env["GPU_PR"])]
     else:
+        event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
         numbers = event_targets(gh, env["GITHUB_EVENT_NAME"], event, "") or []
     for number in numbers:
         pr = eligible(gh, number)

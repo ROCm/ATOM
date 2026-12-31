@@ -42,6 +42,19 @@ jobs:
       prs: ${{ steps.resolve.outputs.prs }}
       gpu_pr: ${{ steps.resolve.outputs.gpu_pr }}
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
+
       - name: Checkout the gate code from the default branch
         uses: actions/checkout@v6
         with:
@@ -111,4 +124,4 @@ jobs:
       statuses: write
     uses: ./.github/workflows/atom-gpu-unit-test.yaml
     with:
-      gpu_pr: ${{ fromJSON(needs.resolve.outputs.gpu_pr) }}
+      gpu_pr: ${{ needs.resolve.outputs.gpu_pr }}
