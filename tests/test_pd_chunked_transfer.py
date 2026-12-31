@@ -213,6 +213,24 @@ def test_a_source_named_again_before_its_first_forward_sends_the_new_blocks():
     assert bytes(dst[0][16:20]) == bytes(src[12:16])  # block 3, not the first 8
 
 
+def test_a_rejected_id_reuse_cannot_replace_the_owners_blocks():
+    """With early handoff a duplicate's admission and its allocation come together."""
+    c, state, req, src, dst = producer()
+    meta = ConnectorMetadata()
+    meta.chunked_admissions = {8: "xfer-a"}
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+    }
+    meta.add_new_req_to_save(8, [2, 6, 0], params)
+    c.start_load_kv(meta)
+    publish(state, 10)
+    state.finish({"first_token_id": 42, "draft_token_ids": []})
+    dispatch(c, req)
+    assert bytes(dst[0][16:20]) == bytes(src[32:36])  # still the owner's block 8
+
+
 def test_decode_prefix_is_skipped_even_before_source_blocks_are_available():
     c, state, req, src, dst = producer()
     req.update(num_computed_blocks=1, dst_block_ids=[9, 4])
@@ -261,6 +279,38 @@ def test_abort_does_not_release_a_source_while_rdma_is_reading():
     }
     with pytest.raises(RuntimeError, match="cancelled"):
         state.acquire(("late",), 1)
+
+
+def test_blocks_replaced_under_a_running_send_cancel_it():
+    c, state, req, _, _ = producer()
+    entered, release = threading.Event(), threading.Event()
+    engine_write = c.transfer_engine.batch_transfer_sync_write
+
+    def blocked_write(*args):
+        entered.set()
+        assert release.wait(5)
+        return engine_write(*args)
+
+    c.transfer_engine.batch_transfer_sync_write = blocked_write
+    publish(state, 4)
+    meta = ConnectorMetadata()
+    params = {
+        "transfer_id": "xfer-a",
+        "chunked_transfer": True,
+        "num_prompt_tokens": 10,
+    }
+    meta.add_new_req_to_save(7, [2, 6, 0], params)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(dispatch, c, req)
+        assert entered.wait(5)
+        c.start_load_kv(meta)
+        assert c.get_finished().is_empty()  # the write still reads the old blocks
+        release.set()
+        future.result(timeout=5)
+    c._notify_transfer_result.assert_called_once_with(req, success=False)
+    assert c.get_finished().connector_completions == {
+        ConnectorCompletion("pd_source_safe", 7, True)
+    }
 
 
 def test_fanout_and_duplicate_write_request_keep_independent_cursors():

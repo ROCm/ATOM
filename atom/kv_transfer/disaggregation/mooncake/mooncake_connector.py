@@ -2921,9 +2921,14 @@ class MooncakeConnector(KVConnectorBase):
                             )
                             self._chunked_prefills[meta.transfer_id] = state
                             self._chunked_local_ids[req_id] = meta.transfer_id
-                        elif meta.prefill_handoff is None and not meta.prefill_aborted:
+                        elif (
+                            state.req_id == req_id
+                            and meta.prefill_handoff is None
+                            and not meta.prefill_aborted
+                        ):
                             # The same source in other blocks (`_send_changed_table`),
-                            # or allocated anew after a failed tier load.
+                            # or allocated anew after a failed tier load. A rejected
+                            # ID reuse is not the owner and replaces no blocks.
                             state.replace_blocks(
                                 meta.local_block_ids,
                                 slot_index=meta.local_slot_index,
