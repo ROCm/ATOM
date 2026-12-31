@@ -947,6 +947,105 @@ def test_p_prefills_before_d_arrives_and_d_receives_every_page(
         )
 
 
+def test_after_a_failed_tier_load_d_gets_the_blocks_p_computed_into(
+    monkeypatch, seq_factory
+):
+    """`multi`, Mooncake P/D beside a state tier. P names its blocks to its worker
+    while they stand on an HBM prefix and the request waits for that prefix's state.
+    The load fails, the scheduler disowns the prefix and computes the prompt into
+    other blocks. D receives those and finishes its decode."""
+    from test_multi_connector import FakeSchedSub
+    from test_state_checkpoint import PAGED_COPY_RUNTIME, boundary_hash, ckpt_config
+
+    from atom.kv_transfer.disaggregation.multi import multi_connector as multi
+    from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+    from atom.model_engine.sequence import SequenceStatus
+    from atom.model_engine.state_offload import StateOffloadIndex
+
+    tier = FakeSchedSub(is_offload=True, offload_methods=True)  # carries no bytes
+    tier.admission_ready = lambda seq: True
+    tier.process_pd_completions = lambda output: output
+    tier.take_state_load_survived = set
+    tier.take_state_touch_verdicts = dict
+    tier.save_abandon_timeout_s = float
+    mooncake = make_scheduler_connector(monkeypatch, True, early=True)
+    monkeypatch.setattr(
+        multi, "_build_subconnectors", lambda config, role: [mooncake, tier]
+    )
+    # 12 blocks: what the fake workers' 48-byte buffers hold.
+    p = Scheduler(ckpt_config(num_kvcache_blocks=12), state_runtime=PAGED_COPY_RUNTIME)
+    p.kv_connector = multi.MultiConnectorScheduler(SimpleNamespace())
+    p.kv_connector.bind_block_manager(p.block_manager)  # as `Scheduler` does
+
+    # An earlier request still holds this prefix's KV; its state is in the tier only.
+    bm = p.block_manager
+    first = seq_factory(list(range(10)), has_per_req_cache=True)
+    assert bm.allocate(first, bm.can_allocate(first))
+    bm.hash_blocks(first, bm.checkpoint_limit(first))
+    prefix = boundary_hash(bm, first)
+    bm.take_state_maintenance_ops()
+    bm.complete_previous_state_batch()
+    bm.paged_state_checkpoints.unindex(prefix)
+    bm.state_offload = StateOffloadIndex()
+    bm.state_offload.note_stored(prefix)
+    bm.paged_state_checkpoints.attach_offload(bm.state_offload)
+
+    d = _d_scheduler(monkeypatch)
+    ps, ds = _pair(seq_factory, TRANSFER, list(range(10)))
+    ps.has_per_req_cache = True
+    pw, _, src, destinations = idle_producer()
+    dw = decode_worker(destinations[0])
+    _wire(pw, dw)
+    p.extend([ps])
+
+    batch, seqs = p.schedule()
+    assert not seqs and ps.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert tier.state_loads == [(ps.id, prefix, ps.state_slot)]
+    pw.start_load_kv(batch.connector_meta_output.metas[0])  # as `MultiConnector`
+    named = list(ps.block_table)
+    assert named[:2] == list(first.block_table[:2])  # on the HBM prefix
+    assert pw._chunked_prefills[TRANSFER].block_ids == tuple(named)
+    assert not mooncake._early_answer.sent
+
+    p._update_from_kv_xfer_finished(KVConnectorOutput(failed_loading={ps.id}))
+    for end in (8, 10):  # the forward is cut at the state checkpoint
+        batch, seqs = p.schedule()
+        assert list(seqs) == [ps.id] and batch.context_lens.tolist() == [end]
+        pw.start_load_kv(batch.connector_meta_output.metas[0])
+        publish(pw._chunked_prefills[TRANSFER], end)
+        p.postprocess(
+            list(seqs.values()),
+            ScheduledBatchOutput([ps.id], [(42,)], None, None, None),
+            batch=batch,
+        )
+        pw.start_load_kv(p.kv_connector.build_connector_meta().metas[0])
+    computed = list(ps.block_table)
+    # Disowned in place: the claimed prefix moved, the private tail stayed.
+    assert not set(computed[:2]) & set(first.block_table) and computed[2] == named[2]
+
+    assert mooncake._early_answer.sent == [TRANSFER]  # only now does D hear of it
+    d.extend([ds])
+    batch, seqs = d.schedule()
+    assert not seqs
+    pages = list(ds.block_table)
+    dw.start_load_kv(batch.connector_meta_output)
+    post_write_requests(dw, monkeypatch)  # D's write request: P's worker sends
+    p._update_from_kv_xfer_finished(pw.get_finished())
+    assert not ps.block_table  # P's source is released
+    d._update_from_kv_xfer_finished(dw.get_finished())
+    batch, seqs = d.schedule()
+    assert list(seqs) == [ds.id]
+    finished = d.postprocess(
+        list(seqs.values()),
+        ScheduledBatchOutput([ds.id], [(43,)], None, None, None),
+        batch=batch,
+    )
+    assert finished == [ds] and list(ds.token_ids[-2:]) == [42, 43]
+    for block, page in zip(computed, pages, strict=True):
+        got = bytes(destinations[0][4 * page : 4 * page + 4])
+        assert got == bytes(src[4 * block : 4 * block + 4])
+
+
 def _relay(p, d, pairs, reverse=False, log=None):
     """The router: each answer P sent since the last call reaches D (D admits
     those that arrive together in reverse with `reverse`). D learns of a
