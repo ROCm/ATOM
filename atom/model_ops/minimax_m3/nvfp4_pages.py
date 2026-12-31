@@ -200,7 +200,7 @@ class TokenNvfp4Layout:
         It holds the largest step a forward can run, ``max_num_batched_tokens`` rows:
         prefill chunks, decode steps and warmup are scheduled under it, and CUDA graph
         capture drops the decode buckets above it. The keys of an NVFP4 index wait
-        beside them, ``[rows // 128, 128, D]``.
+        beside them, ``[pages, 128, D]``.
 
         The pool must hold that step too: AITER's page-128 writer checks the index cache,
         which has the pool's pages, against the K/V pages it is given."""

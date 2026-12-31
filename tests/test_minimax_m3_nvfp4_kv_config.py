@@ -102,6 +102,7 @@ def test_the_pool_is_admitted(check, fields):
         ({"decode_context_parallel_size": 2}, "--decode-context-parallel-size > 1"),
         ({"prefill_context_parallel_size": 2}, "--prefill-context-parallel-size > 1"),
         ({"enable_tbo": True}, "does not run with --enable-tbo"),
+        ({"enable_tbo_decode": True}, "does not run with --enable-tbo"),
         ({"arch": "gfx950"}, "needs gfx1250, got gfx950"),
         ({"plugin_mode": True}, "vLLM/SGLang bridges"),
         ({"kv_cache_dtype": "nvfp4"}, "needs --kv-cache-dtype fp8, got nvfp4"),

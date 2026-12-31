@@ -216,12 +216,6 @@ def _nvfp4_pool_index_refusal(config, index_heads: int) -> str | None:
     index = "with --index-cache-dtype nvfp4 it"
     if config.torch_dtype != torch.bfloat16:  # their query's dtype
         return f"{index} needs a bfloat16 model, got {config.torch_dtype}"
-    if (
-        config.decode_context_parallel_size > 1
-        or config.prefill_context_parallel_size > 1
-    ):
-        # they read a rank's keys as the whole context, like the FP4 pages' on gfx950
-        return f"{index} does not run under decode or prefill context parallelism"
     spec = config.speculative_config
     queries = 1 + (spec.num_speculative_tokens if spec is not None else 0)
     if index_heads * queries > MAX_ROWS:
