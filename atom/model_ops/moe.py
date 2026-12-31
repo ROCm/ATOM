@@ -1983,6 +1983,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self._process_weight_layout_after_loading(layer)
 
+    def allows_concurrent_shared_stream(self, layer: torch.nn.Module) -> bool:
+        """Disable side-stream shared experts under the gfx1250 megakernel:
+        the megakernel occupies all CUs and waits on ``shared_ready`` before
+        dispatch, so a side stream adds no overlap while disabling
+        ``Block.hc_ffn_fuse_quant``."""
+        if self.is_gfx1250 and envs.ATOM_MORI_V2 and self.moe.use_mori_kernels:
+            from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import (
+                read_megakernel,
+            )
+
+            if read_megakernel():
+                return False
+        return True
+
     def _process_weight_layout_after_loading(self, layer) -> None:
         is_silu = (
             getattr(layer, "activation", ActivationType.Silu) == ActivationType.Silu

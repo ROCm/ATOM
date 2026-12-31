@@ -5589,6 +5589,21 @@ class ModelRunner:
                 full_q_len,
             )
 
+        if envs.ATOM_MORI_V2:
+            from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
+                warmup_mega_transports,
+            )
+
+            mega_tokens = [bs * q for q in q_buckets for bs in self.capture_sizes]
+            for q in q_buckets:
+                for bs in self.capture_sizes:
+                    ubatches = self._bucket_ubatches(bs, q)
+                    if ubatches is not None:
+                        mega_tokens.extend(
+                            u.token_slice.stop - u.token_slice.start for u in ubatches
+                        )
+            warmup_mega_transports(self.model, mega_tokens)
+
         self.prepare_capture_blank_targets()
 
         # Whether this backend's capture builder supports a dynamic (per-bucket)

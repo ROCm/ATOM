@@ -218,6 +218,54 @@ def _mega_communicator(
     return comm
 
 
+def warmup_mega_transports(model: torch.nn.Module, capture_sizes: list[int]) -> None:
+    """Warm every active ``MegaMoEGfx1250`` transport across ``capture_sizes``
+    before CUDA Graph capture so the megakernel compiles and lines up across
+    ranks ahead of capture rather than inside it."""
+    if not _MEGA_TRANSPORTS or not capture_sizes:
+        return
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.config import read_megakernel
+
+    if not read_megakernel():
+        return
+    from atom.model_ops.moe import FusedMoE
+
+    # Match each MegaMoE transport to a layer that runs on it so
+    # ``warmup_compact_plan`` inspects the exact weight placement forward sees.
+    weights_by_mega: dict[
+        Any, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = {}
+    for mod in model.modules():
+        if not isinstance(mod, FusedMoE):
+            continue
+        experts = mod.quant_method.fused_experts
+        if not isinstance(experts, MoriV2ModularKernel):
+            continue
+        mega = experts.prepare_finalize.mega
+        if mega is None or mega in weights_by_mega:
+            continue
+        weights_by_mega[mega] = (
+            mod.w13_weight,
+            mod.w2_weight,
+            mod.w13_weight_scale,
+            mod.w2_weight_scale,
+        )
+
+    for mega in _MEGA_TRANSPORTS.values():
+        ep_size = int(mega.geometry.world_size)
+        max_tok = int(mega.geometry.max_tokens_per_rank)
+        arena_rows = max_tok * ep_size
+        weights = weights_by_mega.get(mega)
+        for tok in sorted(
+            {min(int(bs), max_tok) for bs in capture_sizes if int(bs) > 0}
+        ):
+            mega.warmup_compact_plan(
+                _shrinking_bound(tok * ep_size, arena_rows),
+                tok,
+                weights=weights,
+            )
+
+
 def close_mega_transports() -> None:
     """Close every MegaMoE this process built, newest first, then destroy the
     communicators ATOM created for them.
