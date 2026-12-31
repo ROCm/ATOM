@@ -11,6 +11,8 @@ from typing import Literal
 
 from transformers import PretrainedConfig
 
+from .flash_profile import select_flash_runner
+
 
 class AttentionMode(str, Enum):
     WINDOW = "window"
@@ -541,6 +543,7 @@ def validate_runtime_config(config):
     if config.kv_cache_block_size % 2:
         raise ValueError("DeepSeek-V4.1 PAGE token count must be even")
     validate_speculative_config(config)
+    select_flash_runner(config)
 
 
 def validate_tbo_parallelism(config):

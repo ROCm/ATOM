@@ -262,15 +262,25 @@ def test_a_width_refused_at_startup_starts_no_watch_and_keeps_no_runner(monkeypa
     assert not started and refs[0]() is None
 
 
-@pytest.mark.parametrize("planned", [True, False])
-def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
-    monkeypatch, planned
+@pytest.mark.parametrize(
+    "compact_tp4,planned,dummy,layers",
+    [
+        (False, False, None, [1]),
+        (False, True, None, [1]),
+        (True, False, None, [1]),
+        (True, False, "empty", [1]),
+        (True, False, None, []),
+        (True, True, None, [1]),
+    ],
+)
+def test_engram_collective_at_builder_construction(
+    monkeypatch, compact_tp4, planned, dummy, layers
 ):
     from atom.model_ops.attentions.deepseek_v41 import backend
+    from atom.models.deepseek_v41.flash_runner import CompactBackend
+    from atom.models.deepseek_v41.flash_tp4 import FlashTp4RuntimeModel
 
-    got = {}
     preparer = mock.Mock()
-    preparer.from_checkpoint.side_effect = lambda *a, **k: got.update(k) or "engram"
     geometry = SimpleNamespace(
         index_fp4=False,
         compress_ratios=[],
@@ -279,11 +289,16 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
         layer_ratios=[],
         kv_dtype="fp4",
     )
+    model_stub = (
+        object.__new__(FlashTp4RuntimeModel) if compact_tp4 else SimpleNamespace()
+    )
     runner = SimpleNamespace(
+        attn_backend=CompactBackend if compact_tp4 else backend.DeepseekV41Backend,
+        model=model_stub,
         block_size=64,
         forward_vars={"positions": SimpleNamespace()},
         config=SimpleNamespace(
-            hf_config=SimpleNamespace(engram_layer_ids=[1]),
+            hf_config=SimpleNamespace(engram_layer_ids=layers),
             speculative_config=None,
             kv_cache_dtype="fp4",
             index_cache_dtype="bf16",
@@ -291,13 +306,14 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
             enable_tbo=False,
             plugin_config=None,
             disagg_is_decode=True,  # (no prefill here: no window fusion to decide)
-            load_dummy=False,
+            load_dummy=dummy,
             gpu_memory_utilization=0.9,
             model="m",
         ),
     )
 
     def common_init(self, model_runner):
+        self.model_runner = model_runner
         self.max_bs, self.max_num_batched_tokens = 2, 12
         self.device, self.block_table_cols = "cpu", 4
 
@@ -317,11 +333,37 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
         "ScoreWorkspace",
         lambda *a, **k: SimpleNamespace(packed=True, capacity=1),
     )
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0" if compact_tp4 else "1")
     monkeypatch.setattr(backend, "local_model_dir", lambda m: "dir")
     monkeypatch.setattr(backend, "EngramInputPreparer", preparer)
-    monkeypatch.setattr(backend, "_single_step_planned", lambda r: planned)
-    builder_cls(runner)
-    assert got == {"side_stream_collective": not planned}
+    planner = mock.Mock(return_value=planned)
+    monkeypatch.setattr(backend, "_single_step_planned", planner)
+    build = runner.attn_backend.get_builder_cls()
+    assert backend.DeepseekV41Backend.get_builder_cls() is builder_cls
+    if compact_tp4 and planned:
+        with pytest.raises(RuntimeError, match="single-launch"):
+            build(model_runner=runner)
+        preparer.from_checkpoint.assert_not_called()
+        return
+    builder = build(model_runner=runner)
+    planner.assert_called_once()
+    assert builder.single_step_planned is planned
+    assert builder.model_runner is runner
+    assert builder.config is runner.config.hf_config
+    assert runner.config.load_dummy == dummy
+    assert builder.dummy_weights is bool(dummy)
+    if dummy or not layers:
+        preparer.from_checkpoint.assert_not_called()
+        assert builder.engram is None
+    else:
+        preparer.from_checkpoint.assert_called_once_with(
+            "dir",
+            runner.config.hf_config,
+            12,
+            "cpu",
+            side_stream_collective=not (planned or compact_tp4),
+        )
+        assert builder.engram is preparer.from_checkpoint.return_value
 
 
 def _preparing_runner(monkeypatch):
@@ -429,3 +471,127 @@ def test_a_whole_gfx1250_admits_every_shipped_step_object(host):
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     refused = {d: config.step_objects_refusal(manifest, *d, props) for d in deployments}
     assert {d: why for d, why in refused.items() if why is not None} == {}
+
+
+@pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize("ep_mode", [1, 2])
+def test_ffn_fused_combine_mhc_epilogue_matches_unfused_state(monkeypatch, ep_mode):
+    """Numerical equivalence of Block._ffn_forward_fused_epilogue modes 1 and 2 against unfused mHC settle/collapse."""
+    import flydsl.expr as fx
+    import torch
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.combine_dep4 import (
+        DIRECT_BLOCK_THREADS,
+        _make_combine_direct_reduce,
+        _make_combine_direct_reduce_t2a,
+        combine_direct_reduce_blocks,
+    )
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages import combine_dep4
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    from atom.models.deepseek_v41.flash_dep4 import (
+        FlashDep4RuntimeBlock,
+        _CollapsedHCState,
+    )
+    from atom.models.deepseek_v41.model import Block
+
+    assert get_gfx_runtime() == "gfx1250"
+    monkeypatch.setenv("AITER_DSV41_PROFILE", "dep4")
+    torch.manual_seed(2026 + ep_mode)
+    tokens, topk, hidden, slot_stride = 6, 6, 5120, 8192
+    comb_inp = (
+        torch.randn(tokens * topk, slot_stride, device="cuda", dtype=torch.bfloat16)
+        * 0.25
+    )
+    shared_add = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16) * 0.25
+    residual = (
+        torch.randn(1, tokens, 4, hidden, device="cuda", dtype=torch.bfloat16) * 0.5
+    )
+    post_mix = torch.randn(1, tokens, 4, device="cuda", dtype=torch.float32) * 0.5
+    comb_mix = torch.softmax(
+        torch.randn(1, tokens, 4, 4, device="cuda", dtype=torch.float32), dim=-1
+    )
+    next_pre = torch.randn(1, tokens, 4, device="cuda", dtype=torch.float32) * 0.5
+    normed = torch.zeros(1, tokens, hidden, device="cuda", dtype=torch.bfloat16)
+
+    bt = DIRECT_BLOCK_THREADS
+    n_blks = combine_direct_reduce_blocks(hidden, tokens, bt)
+    t2a_fn = _make_combine_direct_reduce_t2a(
+        experts_per_token=topk,
+        hidden_dim=hidden,
+        slot_stride_nbytes=slot_stride * 2,
+        add_shared=True,
+        block_threads=bt,
+        ep_mode=ep_mode,
+    )
+    dir_fn = _make_combine_direct_reduce(
+        experts_per_token=topk,
+        hidden_dim=hidden,
+        slot_stride_nbytes=slot_stride * 2,
+        add_shared=True,
+        block_threads=bt,
+    )
+
+    class FakeMoE:
+        tp_size = 1
+        shared_experts = object()
+
+        @staticmethod
+        def decode_mono_eligible():
+            return False
+
+        def __call__(self, _x):
+            stream = fx.Stream(torch.cuda.current_stream())
+            slot = getattr(combine_dep4._T2A_TLS, "slot", None)
+            if slot is not None:
+                _run_compiled(
+                    t2a_fn,
+                    comb_inp.data_ptr(),
+                    slot.out_ptr,
+                    tokens,
+                    shared_add.data_ptr(),
+                    slot.res_ptr,
+                    slot.pm_ptr,
+                    slot.cm_ptr,
+                    slot.pre_ptr,
+                    n_blks,
+                    stream,
+                )
+                slot.consumed = True
+                return torch.zeros_like(normed)
+            out = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+            _run_compiled(
+                dir_fn,
+                comb_inp.data_ptr(),
+                out.data_ptr(),
+                tokens,
+                shared_add.data_ptr(),
+                n_blks,
+                stream,
+            )
+            return out.view(1, tokens, hidden)
+
+    blk = object.__new__(FlashDep4RuntimeBlock)
+    torch.nn.Module.__init__(blk)
+    blk._fuse_combine_ep_mode = ep_mode
+    blk.hc_ffn_fn_packed = None
+    blk.ffn = FakeMoE()
+    blk.prepare_ffn = lambda *a: (normed, residual, next_pre, post_mix, comb_mix)
+
+    with torch.inference_mode():
+        fused_state = blk.ffn_forward(normed, residual, next_pre, post_mix, comb_mix)
+        ref_state = Block.ffn_forward(
+            blk, normed, residual, next_pre, post_mix, comb_mix
+        )
+
+    assert getattr(combine_dep4._T2A_TLS, "slot", None) is None
+    if ep_mode == 1:
+        assert fused_state.pending is None
+        torch.testing.assert_close(
+            fused_state.residual, ref_state.settle().residual, rtol=1e-2, atol=1e-2
+        )
+    else:
+        assert isinstance(fused_state, _CollapsedHCState)
+        torch.testing.assert_close(
+            fused_state.collapse(), ref_state.collapse(), rtol=1e-2, atol=1e-2
+        )

@@ -169,6 +169,11 @@ the custom communicator is unusable — and
 SwiGLU + MXFP8 quant names the shared expert imports at construction; building
 V4.1 on gfx1250 against an older AITER fails with an `ImportError`).
 
+The optional `AITER_DSV41_PROFILE=tp4_c16` and `AITER_DSV41_PROFILE=dep4`
+recipes additionally require an AITER build containing
+[#10199](https://github.com/ROCm/aiter/pull/10199). The default runner does
+not require those extensions.
+
 What differs from gfx950:
 
 - **The per-layer mono kernels are gfx950-only** (wave64, `permlane32`). On
@@ -247,6 +252,87 @@ local-completions`, `num_concurrent=32`):
 
 The DEP4 gap to TP4 has not been investigated; its fp4 dispatch / combine wire
 is the first suspect.
+
+### Flash serving profile (`AITER_DSV41_PROFILE`)
+
+With `AITER_DSV41_PROFILE` set to `tp4_c16` or `dep4` on a native V4.1-Flash
+checkpoint, `admit` (`atom/models/deepseek_v41/flash_profile.py`) selects
+`FlashModelRunner` and binds the profile's model, block, attention, MoE, and
+DSpark subclasses once at construction (requiring FP4 KV, FP4 index, 128-token
+pages, 16384 prefill chunk / token budget, `--level 0`, `--method dspark
+--num-speculative-tokens 5`, `ATOM_MONO_ENABLE=0`, standard `moe_backend`, and
+static disk weights without `ATOM_PRELOAD`, `ATOM_ENABLE_RECAPTURE`, or
+`ATOM_KV_OFFLOAD`; any partial or unsupported configuration raises `ValueError`
+naming why). When `AITER_DSV41_PROFILE` is unset or `0` (the default), every
+V4.1 deployment runs the default runner and classes unchanged.
+
+TP4 compact (`tp4_c16`, `C16`, `--max-num-seqs 64`, reserves
+`c16_phase2.RESERVE_BYTES` = 118 GiB per GPU via `_kv_budget_extra_reserve`
+before KV pool sizing; `ATOM_DECODER_GRAPH_SIZES` controls decoder stages while
+`--cudagraph-capture-sizes` covers up to 64 concurrent sequences):
+
+```bash
+HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
+ATOM_MONO_ENABLE=0 AITER_DSV41_PROFILE=tp4_c16 \
+ATOM_SPEC_LOSSLESS_SAMPLING=0 ATOM_GC_THRESHOLD=20000,50,50 \
+ATOM_DECODER_GRAPH_SIZES=1,2,3,4,5,6,7,8,12,16 \
+AITER_PREFER_LAMPORT_PLAIN_AR=1 \
+AITER_CUSTOM_AR_MIN_SIZE=131072 AITER_CUSTOM_AR_MAX_SIZE=8388608 \
+FLYDSL_GPU_ARCH=gfx1250 HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1 HSA_XNACK=1 \
+HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0 \
+python3 -m atom.entrypoints.openai_server \
+  --model /models/deepseek-ai/DeepSeek-V4.1-Flash --trust-remote-code \
+  --host 0.0.0.0 --server-port 8000 -tp 4 \
+  --kv_cache_dtype fp4 --index-cache-dtype fp4 \
+  --gpu-memory-utilization 0.9 \
+  --max-num-batched-tokens 16384 --attn-prefill-chunk-size 16384 \
+  --level 0 --max-num-seqs 64 \
+  --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64]' \
+  --method dspark --num-speculative-tokens 5 \
+  --disable-uvicorn-access-log
+```
+
+DEP4 (`dep4`, `--max-num-seqs 64` for `C64` / `C128` or `--max-num-seqs 128` for
+`C32` / `C256` per DP rank, reserves `dep4.reserve_bytes` = 17.36 GiB at 64 seqs
+or 17.86 GiB at 128 seqs per GPU via `_kv_budget_extra_reserve` before KV pool
+sizing, including one aligned 26 MiB shared gate layout per layer). Keep
+`ATOM_MEGA_COMBINE_WIRE` at its `bf16` default for prefill numerics.
+`AITER_EPS_DIRECT=1` applies on eligible decode steps.
+This profile uses staged S1F dispatch with an external shared output and unit
+routed scale. Leave `AITER_MOE_LOC` unset: grouped IOD placement uses
+`AITER_IOD_PLACE`, not the separate megakernel layout. Keep `AITER_MEGAKERNEL`
+disabled; the persistent protocol uses different routing-weight rounding.
+
+```bash
+HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
+ATOM_MONO_ENABLE=0 AITER_DSV41_PROFILE=dep4 \
+ATOM_SPEC_LOSSLESS_SAMPLING=1 ATOM_ENGRAM_DP_IPC=1 ATOM_DP_SESSION_AFFINITY=1 \
+ATOM_DP_LM_HEAD_MODE=allgather ATOM_MORI_V2=1 MEGA_DISPATCH_WIRE=fp4 \
+MORI_SHMEM_HEAP_SIZE=17179869184 MORI_GPU_ARCHS=gfx1250 FLYDSL_GPU_ARCH=gfx1250 \
+AITER_MEGAKERNEL=0 AITER_MEGA_S1F=1 AITER_COMBINE_ADAPTIVE_BLOCK=1 \
+AITER_EPS_DIRECT=1 AITER_COMBINE_FUSE_SYNC=0 AITER_PREFILL_IOD=0 \
+ATOM_ENGRAM_UVA=1 ATOM_GC_THRESHOLD=20000,50,50 ATOM_DISABLE_MMAP=true \
+AITER_REUSE_IDENTICAL_COMM_GROUPS=1 HIP_FORCE_DEV_KERNARG=1 \
+HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=0 HSA_ENABLE_SDMA=1 HSA_USE_SVM=1 HSA_XNACK=1 \
+HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0 \
+python3 -m atom.entrypoints.openai_server \
+  --model /models/deepseek-ai/DeepSeek-V4.1-Flash --trust-remote-code \
+  --host 0.0.0.0 --server-port 8000 -tp 4 \
+  --kv_cache_dtype fp4 --index-cache-dtype fp4 \
+  --gpu-memory-utilization 0.9 \
+  --max-num-batched-tokens 16384 --attn-prefill-chunk-size 16384 \
+  --level 0 --max-num-seqs 64 \
+  --cudagraph-capture-sizes '[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64]' \
+  --method dspark --num-speculative-tokens 5 \
+  --disable-uvicorn-access-log \
+  --enable-expert-parallel --enable-dp-attention \
+  --all2all-backend high-throughput --api-server-count 4
+```
+
+For `C32` and `C256` (`--max-num-seqs 128`), extend `--cudagraph-capture-sizes`
+to `'[1,2,3,4,5,6,7,8,12,16,24,32,40,48,56,64,80,96,112,128]'`. If the image's
+mori loads only `/opt/rocm/lib/libamd_smi.so.27`, export
+`MORI_AMD_SMI_PATH=/opt/rocm/lib/libamd_smi.so.27`.
 
 ## gfx942 (MI308X)
 

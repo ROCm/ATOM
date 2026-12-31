@@ -47,7 +47,9 @@ CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
 # Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);
 # not ported on purpose: the plugin keeps the kernel's default tile.
-CORE_FORWARD_DIGEST = "1d670ac5ec1fc919"
+# Core's `_attend_h16` hook serves native Flash subclasses only (Flash admission
+# refuses plugin mode).
+CORE_FORWARD_DIGEST = "fe827fdfc89d55d9"
 
 
 @pytest.fixture
@@ -275,6 +277,7 @@ def core_attention():
     names = {
         "forward",
         "_attend",
+        "_attend_h16",
         "_fused_output_buffers",
         "_zero_mxfp8",
         "_a8w4_fusions",
@@ -347,6 +350,7 @@ def test_core_fused_output_scale_crosses_break_without_copy(
     attention._fused_output_buffers = MethodType(
         core_attention._fused_output_buffers, attention
     )
+    attention._attend_h16 = MethodType(core_attention._attend_h16, attention)
     attention._zero_mxfp8 = core_attention._zero_mxfp8
     addresses = []
 

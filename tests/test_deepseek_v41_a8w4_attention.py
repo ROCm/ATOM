@@ -379,6 +379,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
                 "_prepare_attention_live",
                 "_attention_inputs",
                 "_attend",
+                "_attend_h16",
             ],
             scope,
             class_name="Attention",
@@ -459,6 +460,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
             "_prepare_attention_live",
             "_attention_inputs",
             "_attend",
+            "_attend_h16",
         ):
             setattr(model, name, MethodType(scope[name], model))
         result = scope["forward"](model, None, None, cache, step, None, queries)
