@@ -414,12 +414,16 @@ class TestPartialReserveCount:
         its HBM hit after a failed one. The hit its lookup found in the tier
         stays above that and is no load to wait for."""
         sched = _reserve_sched(200)
+        # One seat for the partial, one each for the two: the settled load must
+        # not take a parked seat beside its running one.
+        sched.max_num_seqs = 3
         a, b = _partial_running(sched, seq_factory, 112 if is_loaded else 64, 64)
         tier = sched.kv_connector = FakeSchedSub(is_offload=True, offload_methods=True)
         tier.admission_ready = lambda seq: True
         bm = sched.block_manager
         assert bm.allocate(a, bm.can_allocate(a))
         a.num_cached_tokens = 48 if is_loaded else 0
+        sched._count_inflight_load(a)
         a.offload_loaded, a.offload_load_failed = is_loaded, not is_loaded
         a.offload_joint.kv_prefix_tokens = 56
         assert _reserve(sched, BUDGET) == 128
