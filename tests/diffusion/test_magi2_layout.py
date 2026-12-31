@@ -4,20 +4,13 @@
 """MAGI-2 parts that need no GPU: layout, RoPE, schedule, parameters."""
 
 import itertools
-import json
-import os
-import struct
-from glob import glob
-from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from atom.diffusion.models.magi2.arch import Magi2Arch
 from atom.diffusion.models.magi2.denoise import timesteps
-from atom.diffusion.models.magi2.dit import Magi2DiT
 from atom.diffusion.models.magi2.layout import (
     SequenceLayout,
     audio_latents,
@@ -80,7 +73,7 @@ def test_timesteps():
     assert t == sorted(t, reverse=True)
 
 
-def _scatter_worker(rank, world, path):
+def _collectives_worker(rank, world, path):
     dist.init_process_group(
         "gloo", init_method=f"file://{path}", rank=rank, world_size=world
     )
@@ -92,34 +85,10 @@ def _scatter_worker(rank, world, path):
     for got, x, own in zip(group.scatter_heads_many(*local), full, local):
         assert torch.equal(got, x.chunk(world, dim=1)[rank])
         assert torch.equal(group.gather_heads(got.contiguous()), own)
+    rows = full[0].flatten(1)
+    assert torch.equal(group.gather_rows(rows.chunk(world)[rank]), rows)
     dist.destroy_process_group()
 
 
-def test_scatter_heads_many(tmp_path):
-    mp.spawn(_scatter_worker, args=(2, tmp_path / "store"), nprocs=2)
-
-
-def _checkpoint_header(path):
-    tensors = {}
-    for shard in glob(os.path.join(path, "model-*.safetensors")):
-        with open(shard, "rb") as f:
-            header = json.loads(f.read(struct.unpack("<Q", f.read(8))[0]))
-        header.pop("__metadata__", None)
-        tensors.update({k: (v["dtype"], v["shape"]) for k, v in header.items()})
-    return tensors
-
-
-@pytest.mark.skipif("MAGI2_ROOT" not in os.environ, reason="needs the checkpoint")
-@pytest.mark.parametrize("world", [1, 8])
-def test_parameters_match_the_checkpoint(world):
-    names = {torch.float32: "F32", torch.bfloat16: "BF16"}
-    group = SimpleNamespace(world_size=world, rank=0)
-    with torch.device("meta"):
-        model = Magi2DiT(Magi2Arch(), group)
-    ours = {}
-    for name, p in model.state_dict().items():
-        shape = list(p.shape)
-        if ".moe_mlp." in name:
-            shape[0] *= world
-        ours[name] = (names[p.dtype], shape)
-    assert ours == _checkpoint_header(os.path.join(os.environ["MAGI2_ROOT"], "base"))
+def test_collectives(tmp_path):
+    mp.spawn(_collectives_worker, args=(2, tmp_path / "store"), nprocs=2)

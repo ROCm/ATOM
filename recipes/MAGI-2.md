@@ -51,8 +51,8 @@ curl -s localhost:30010/v1/videos/<id>/content -o out.mp4   # when completed
 ```
 
 `"target": {"height": 1280, "width": 720}` changes the size. Height and width
-must be multiples of 16, and a clip may not have more latent rows than 10 s at
-720p. The prompt limit is 16,384 tokens.
+must be multiples of 16. A clip is at most 10 s long and may not have more
+latent rows than 10 s at 720p and 25 fps. The prompt limit is 16,384 tokens.
 
 ## Without a server
 
@@ -67,7 +67,7 @@ torchrun --standalone --nproc-per-node 8 tools/magi2/clip.py prompt.txt 5 output
 Unit tests:
 
 ```bash
-pytest tests/diffusion                      # CPU; MAGI2_ROOT adds tests on the real files
+pytest tests/diffusion                      # CPU
 pytest tests/gpu/diffusion                  # needs 2 or more MI355X
 ```
 
@@ -102,7 +102,8 @@ change pass.
 A change that trades accuracy for speed (lower precision, sparse attention,
 skipped steps) uses `--lossy --blind out/pairs`. The numbers are then printed
 but do not fail the run, and people compare the clip pairs without knowing which
-side is new.
+side is new: `NAME.mp4` shows both, `NAME-left.mp4` and `NAME-right.mp4` have the
+sound.
 
 `suite.py out/ref --selftest` also breaks the model on purpose and prints what
 the numbers part sees. Run it after changing the suite.

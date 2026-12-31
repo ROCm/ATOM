@@ -4,11 +4,17 @@
 """Pass and fail rules of tools/magi2/judge.py."""
 
 import copy
+import json
 import sys
 from pathlib import Path
 
+import pytest
+import torch
+
+from atom.diffusion.mux import write_video_with_audio
+
 sys.path.insert(0, str(Path(__file__).parents[2] / "tools/magi2"))
-from judge import LIMITS, judge
+from judge import LIMITS, blind, judge
 
 CLIP = {
     "finite": True,
@@ -64,6 +70,38 @@ def test_each_fault_fails_its_own_row():
         (lambda n: n["clips"]["text"].update(jump=40.0), "clip text"),
     ):
         assert failed(change) == [row], row
+
+
+@pytest.mark.parametrize("lossy", [False, True])
+def test_an_incomplete_run_fails(lossy):
+    for change in (
+        lambda n: n["numbers"].pop("10"),
+        lambda n: n["numbers"].clear(),
+        lambda n: n["layers"].pop(),
+    ):
+        assert failed(change, lossy=lossy) == ["complete"]
+
+
+def test_blind_pairs_keep_their_sound(tmp_path):
+    av = pytest.importorskip("av")
+    for side, level in (("ref", 0.1), ("new", 0.4)):
+        (tmp_path / side).mkdir()
+        wave = level * torch.sin(torch.arange(44100) * 0.05).expand(2, -1)
+        write_video_with_audio(
+            str(tmp_path / side / "cat.mp4"),
+            torch.full((3, 30, 32, 64), level),
+            wave,
+            fps=30,
+            sample_rate=44100,
+        )
+    blind(tmp_path / "ref", tmp_path / "new", tmp_path / "out", ["cat"])
+    key = json.loads((tmp_path / "out/key.json").read_text())["cat"]
+    for side, source in key.items():
+        got = (tmp_path / f"out/cat-{side}.mp4").read_bytes()
+        assert got == (tmp_path / source / "cat.mp4").read_bytes()
+    with av.open(str(tmp_path / "out/cat.mp4")) as pair:
+        video = pair.streams.video[0]
+        assert (video.width, video.height, video.average_rate) == (128, 32, 30)
 
 
 def test_lossy_ignores_numbers_only():

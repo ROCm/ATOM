@@ -6,6 +6,8 @@
 Weights are random; shapes are the released model's, with fewer layers.
 """
 
+import math
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -192,9 +194,17 @@ def test_attention(modalities):
         layout.grid, layout.audio, layout.text + layout.total - layout.used
     )
     m = build(Attention, ARCH, modalities=modalities)
+    # Around the LSE of unit-scale scores, so that the gate is half open.
+    m.sinks.normal_(math.log(layout.used) + 0.5, 1)
     x, rope = randn(layout.total, ARCH.hidden_size), rope_for(layout)
     got = m(x, rope=rope, layout=layout, ulysses=UlyssesGroup())
     assert error(got, ref_attention(m, x, rope, layout)) < 2e-2
+    # The bound above would notice a gate that is missing or shifted.
+    for shift in (-1e4, 0.5):
+        sinks = m.sinks.clone()
+        m.sinks.add_(shift)
+        assert error(got, ref_attention(m, x, rope, layout)) > 1e-1
+        m.sinks.copy_(sinks)
 
 
 @torch.no_grad()

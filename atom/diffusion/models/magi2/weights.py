@@ -16,6 +16,9 @@ from atom.diffusion.ulysses import UlyssesGroup
 
 logger = logging.getLogger(__name__)
 
+AUDIO_STATS_FILE = "audio_latent_stats.safetensors"
+"""Belongs to the audio decoder, but is released next to the DiT shards."""
+
 
 @torch.no_grad()
 def load_weights(model: Magi2DiT, path: str, *, workers: int = 4) -> int:
@@ -30,7 +33,12 @@ def load_weights(model: Magi2DiT, path: str, *, workers: int = 4) -> int:
     from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
     path = local_model_dir(path)
-    weight_map = safetensors_weight_map(path)
+    # Without a shard index the map is every safetensors file in the directory.
+    weight_map = {
+        name: shard
+        for name, shard in safetensors_weight_map(path).items()
+        if shard != AUDIO_STATS_FILE
+    }
     own = model.state_dict()
     missing = sorted(own.keys() - weight_map.keys())
     unexpected = sorted(weight_map.keys() - own.keys())

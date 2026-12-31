@@ -14,13 +14,14 @@ The model root holds one directory per download::
 
 import math
 import os
+from dataclasses import dataclass, fields
 from typing import ClassVar
 
 import torch
 
 from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.models.magi2.decoders import AudioDecoder, VideoDecoder
-from atom.diffusion.models.magi2.denoise import denoise
+from atom.diffusion.models.magi2.denoise import NUM_STEPS, denoise
 from atom.diffusion.models.magi2.layout import (
     AUDIO_SAMPLE_RATE,
     VIDEO_STRIDE,
@@ -28,7 +29,7 @@ from atom.diffusion.models.magi2.layout import (
     latent_frames,
 )
 from atom.diffusion.models.magi2.text_encoder import Magi2TextEncoder
-from atom.diffusion.models.magi2.weights import build_dit
+from atom.diffusion.models.magi2.weights import AUDIO_STATS_FILE, build_dit
 from atom.diffusion.mux import write_video_with_audio
 from atom.diffusion.pipeline import (
     ComponentPlacement,
@@ -37,51 +38,84 @@ from atom.diffusion.pipeline import (
     PipelineStage,
     StageParallelism,
 )
+from atom.diffusion.request import DiffusionJob
 
 TASK = "t2va"
 DEFAULT_SEED = 42
-DEFAULT_TARGET = {"height": 720, "width": 1280, "duration_seconds": 10.0, "fps": 25}
 WARMUP_TEXT_ROWS = 128
 
 
-def _target(batch: DiffusionBatch) -> dict:
-    return {**DEFAULT_TARGET, **(batch.job.target or {})}
+@dataclass(frozen=True)
+class Clip:
+    """The clip a request asks for. The defaults are the largest one MAGI-2 makes."""
 
+    height: int = 720
+    width: int = 1280
+    duration_seconds: float = 10.0
+    fps: int = 25
 
-def _grid(target: dict) -> tuple[int, int, int]:
-    _, stride_h, stride_w = VIDEO_STRIDE
-    return (
-        latent_frames(round(target["duration_seconds"] * target["fps"])),
-        target["height"] // stride_h,
-        target["width"] // stride_w,
-    )
+    @classmethod
+    def of(cls, job: DiffusionJob) -> "Clip":
+        """From the request's target; ValueError for a clip that is not served."""
+        target = job.target or {}
+        unknown = sorted(target.keys() - {f.name for f in fields(cls)})
+        if unknown:
+            raise ValueError(f"unknown target fields {unknown}")
+        wrong = {k: v for k, v in target.items() if not isinstance(v, (int, float))}
+        if wrong:
+            raise ValueError(f"target fields must be numbers, got {wrong}")
+        clip = cls(**target)
+        clip.validate()
+        return clip
 
+    def validate(self) -> None:
+        for name in ("height", "width", "fps"):
+            value = getattr(self, name)
+            if value < 1 or not float(value).is_integer():
+                raise ValueError(f"{name} must be a positive integer, got {value}")
+        _, stride_h, stride_w = VIDEO_STRIDE
+        if self.height % stride_h or self.width % stride_w:
+            raise ValueError(
+                f"{self.width}x{self.height} is not a multiple of {stride_w}x{stride_h}"
+            )
+        largest = Clip()
+        # Also false for NaN. Bounds the audio, which the video rows do not.
+        if not 0 < self.duration_seconds <= largest.duration_seconds:
+            raise ValueError(
+                f"duration_seconds must be positive and at most the limit of "
+                f"{largest.duration_seconds}, got {self.duration_seconds}"
+            )
+        if self.frames < 1:
+            raise ValueError(
+                f"duration_seconds {self.duration_seconds} is less than one frame "
+                f"at {self.fps} fps"
+            )
+        rows, limit = math.prod(self.grid), math.prod(largest.grid)
+        if rows > limit:
+            raise ValueError(f"{self} is {rows} latent rows; the limit is {limit}")
 
-# The longest clip this pipeline has been run at.
-MAX_VIDEO_ROWS = math.prod(_grid(DEFAULT_TARGET))
+    @property
+    def frames(self) -> int:
+        return round(self.duration_seconds * self.fps)
 
-
-def _latent_grid(target: dict) -> tuple[int, int, int]:
-    """Latent ``(frames, height, width)``; ValueError for a size not served."""
-    height, width = int(target["height"]), int(target["width"])
-    fps, seconds = target["fps"], float(target["duration_seconds"])
-    _, stride_h, stride_w = VIDEO_STRIDE
-    if height < 1 or width < 1 or height % stride_h or width % stride_w:
-        raise ValueError(f"{width}x{height} is not a multiple of {stride_w}x{stride_h}")
-    if fps < 1 or fps != int(fps):
-        raise ValueError(f"fps must be a positive integer, got {fps}")
-    if not 0 < seconds * fps < float("inf"):
-        raise ValueError(f"duration_seconds must be positive, got {seconds}")
-    grid = _grid(
-        {"height": height, "width": width, "duration_seconds": seconds, "fps": fps}
-    )
-    rows = math.prod(grid)
-    if not 0 < rows <= MAX_VIDEO_ROWS:
-        raise ValueError(
-            f"{seconds} s of {width}x{height} at {fps} fps is {rows} latent rows; "
-            f"the limit is {MAX_VIDEO_ROWS}, reached by {DEFAULT_TARGET}"
+    @property
+    def grid(self) -> tuple[int, int, int]:
+        """Latent frames, height, width."""
+        _, stride_h, stride_w = VIDEO_STRIDE
+        return (
+            latent_frames(self.frames),
+            int(self.height) // stride_h,
+            int(self.width) // stride_w,
         )
-    return grid
+
+    @property
+    def audio_rows(self) -> int:
+        return audio_latents(self.duration_seconds)
+
+
+def _to_channels_first(rows: torch.Tensor, clip: Clip) -> torch.Tensor:
+    """Latent rows as the video decoder's ``[channels, frames, height, width]``."""
+    return rows.view(*clip.grid, -1).permute(3, 0, 1, 2)
 
 
 class _Stage(PipelineStage):
@@ -105,7 +139,7 @@ class ValidationStage(PipelineStage):
             raise ValueError("reference images, videos and audio are not supported")
         if not job.prompt.strip():
             raise ValueError("prompt must be non-empty")
-        _latent_grid(_target(batch))
+        Clip.of(job)
         return batch
 
 
@@ -127,9 +161,8 @@ class DenoiseStage(_Stage):
 
     def forward(self, batch: DiffusionBatch, config: DiffusionConfig):
         text = batch.require("text")
-        job, target, device = batch.job, _target(batch), self.pipeline.device
+        job, clip, device = batch.job, Clip.of(batch.job), self.pipeline.device
         dit = self.pipeline.component("transformer")
-        grid = _latent_grid(target)
 
         # Drawn on the CPU so every rank, and every world size, gets the same.
         seed = job.seed if job.seed is not None else config.seed
@@ -137,12 +170,10 @@ class DenoiseStage(_Stage):
             DEFAULT_SEED if seed is None else int(seed)
         )
         video = torch.randn(
-            math.prod(grid), dit.arch.video_channels, generator=generator
+            math.prod(clip.grid), dit.arch.video_channels, generator=generator
         )
         audio = torch.randn(
-            audio_latents(float(target["duration_seconds"])),
-            dit.arch.audio_channels,
-            generator=generator,
+            clip.audio_rows, dit.arch.audio_channels, generator=generator
         )
 
         video, audio = denoise(
@@ -150,12 +181,12 @@ class DenoiseStage(_Stage):
             video.to(device),
             audio.to(device),
             text.to(device),
-            grid=grid,
-            fps=target["fps"],
+            grid=clip.grid,
+            fps=clip.fps,
             steps=job.num_inference_steps,
             progress=batch.report_progress,
         )
-        batch.set("video_latent", video.view(*grid, -1).permute(3, 0, 1, 2))
+        batch.set("video_latent", _to_channels_first(video, clip))
         batch.set("audio_latent", audio)
         return batch
 
@@ -193,17 +224,16 @@ class PresentationStage(PipelineStage):
     requires = ("frames", "audio")
 
     def forward(self, batch: DiffusionBatch, config: DiffusionConfig):
-        target = _target(batch)
+        clip = Clip.of(batch.job)
         os.makedirs(config.output_dir, exist_ok=True)
         path = os.path.join(config.output_dir, f"{batch.job.job_id}.mp4")
         frames, audio = batch.require("frames"), batch.require("audio")
-        frames = frames[:, : round(target["duration_seconds"] * target["fps"])]
-        samples = round(target["duration_seconds"] * AUDIO_SAMPLE_RATE)
+        samples = round(clip.duration_seconds * AUDIO_SAMPLE_RATE)
         write_video_with_audio(
             path,
-            frames,
+            frames[:, : clip.frames],
             audio[:, :samples],
-            fps=int(target["fps"]),
+            fps=int(clip.fps),
             sample_rate=AUDIO_SAMPLE_RATE,
         )
         batch.job.output_path = path
@@ -212,7 +242,7 @@ class PresentationStage(PipelineStage):
 
 class Magi2Pipeline(ComposedPipeline):
     pipeline_name = "Magi2Pipeline"
-    default_inference_steps = 16
+    default_inference_steps = NUM_STEPS
     required_components = ("transformer", "video_vae", "audio_vae", "text_encoder")
     # 50 GB, used once per request.
     host_staged_components = ("text_encoder",)
@@ -248,40 +278,39 @@ class Magi2Pipeline(ComposedPipeline):
             "video_vae",
             VideoDecoder.from_pretrained(path("turbo_vae"), device=self.device),
         )
-        if not self.ulysses.is_main:
-            return
-        self.register_component(
-            "audio_vae",
-            AudioDecoder.from_pretrained(
-                path("ear_vae", "pretrained_weight", "ear_vae_44k.pyt"),
-                path("base", "audio_latent_stats.safetensors"),
-                device=self.device,
-            ),
-        )
-        encoder = Magi2TextEncoder.from_pretrained(path("text_encoder"))
-        encoder.prime_host_cache()
-        self.register_component("text_encoder", encoder)
+        if self.holds("audio_vae"):
+            self.register_component(
+                "audio_vae",
+                AudioDecoder.from_pretrained(
+                    path("ear_vae", "pretrained_weight", "ear_vae_44k.pyt"),
+                    path("base", AUDIO_STATS_FILE),
+                    device=self.device,
+                ),
+            )
+        if self.holds("text_encoder"):
+            encoder = Magi2TextEncoder.from_pretrained(path("text_encoder"))
+            encoder.prime_host_cache()
+            self.register_component("text_encoder", encoder)
 
     def warmup(self, device: object) -> bool:
-        """One step at the default size, and every decoder, on zeros."""
-        dit = self.component("transformer")
-        grid = _latent_grid(DEFAULT_TARGET)
-        audio_rows = audio_latents(DEFAULT_TARGET["duration_seconds"])
+        """One step at the largest size, and every decoder, on zeros."""
+        dit, clip = self.component("transformer"), Clip()
         video, audio = denoise(
             dit,
-            torch.zeros(math.prod(grid), dit.arch.video_channels, device=device),
-            torch.zeros(audio_rows, dit.arch.audio_channels, device=device),
+            torch.zeros(math.prod(clip.grid), dit.arch.video_channels, device=device),
+            torch.zeros(clip.audio_rows, dit.arch.audio_channels, device=device),
             torch.zeros(WARMUP_TEXT_ROWS, dit.arch.text_dim, device=device),
-            grid=grid,
-            fps=DEFAULT_TARGET["fps"],
+            grid=clip.grid,
+            fps=clip.fps,
             steps=1,
         )
         torch.cuda.empty_cache()
         self.component("video_vae").decode(
-            video.view(*grid, -1).permute(3, 0, 1, 2), self.ulysses
+            _to_channels_first(video, clip), self.ulysses
         )
-        if self.ulysses.is_main:
+        if self.holds("audio_vae"):
             self.component("audio_vae").decode(audio)
+        if self.holds("text_encoder"):
             with self.component("text_encoder").resident_on(device) as active:
                 active.encode("warmup")
         return True

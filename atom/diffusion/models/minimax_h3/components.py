@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 from atom.diffusion.host_staging import HostStagedModel
+from atom.diffusion.latents import denormalize_latents
 from atom.diffusion.models.minimax_h3.layout import (
     unpack_audio_tokens,
     unpatchify_video_tokens,
@@ -112,35 +113,6 @@ def latent_stats(path: str) -> tuple[list[float], list[float]] | None:
     if mean is None or std is None:
         return None
     return list(mean), list(std)
-
-
-def denormalize_latents(
-    latents: torch.Tensor,
-    *,
-    mean: list[float] | torch.Tensor,
-    std: list[float] | torch.Tensor,
-    name: str = "vae",
-) -> torch.Tensor:
-    """``z * std + mean`` over the channel axis (dim 1). Returns a new tensor."""
-    mean_t = torch.as_tensor(mean, device=latents.device, dtype=latents.dtype)
-    std_t = torch.as_tensor(std, device=latents.device, dtype=latents.dtype)
-    if mean_t.ndim != 1 or std_t.ndim != 1:
-        raise ValueError(f"{name} latents_mean/std must be 1-D")
-    if mean_t.shape != std_t.shape:
-        raise ValueError(
-            f"{name} mean/std shape mismatch: {tuple(mean_t.shape)} vs "
-            f"{tuple(std_t.shape)}"
-        )
-    if latents.ndim < 2:
-        raise ValueError(f"{name} latents need a channel dimension")
-    if int(latents.shape[1]) != int(mean_t.shape[0]):
-        raise ValueError(
-            f"{name} channel mismatch: latents.shape[1]="
-            f"{int(latents.shape[1])} vs {int(mean_t.shape[0])} stats"
-        )
-    view = [1] * latents.ndim
-    view[1] = int(mean_t.shape[0])
-    return latents * std_t.view(*view) + mean_t.view(*view)
 
 
 def crop_to_canvas(frames: torch.Tensor, *, height: int, width: int) -> torch.Tensor:

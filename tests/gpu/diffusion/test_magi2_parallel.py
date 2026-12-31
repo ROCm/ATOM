@@ -11,7 +11,7 @@ import torch.multiprocessing as mp
 from atom.diffusion.models.magi2.arch import Magi2Arch
 from atom.diffusion.models.magi2.denoise import denoise
 from atom.diffusion.models.magi2.dit import Magi2DiT, RoutedExperts
-from atom.diffusion.models.magi2.weights import load_weights
+from atom.diffusion.models.magi2.weights import AUDIO_STATS_FILE, load_weights
 
 # A short stack keeps the random checkpoint near 30 GB.
 ARCH = Magi2Arch(num_layers=3, multimodal_layers=(0, 2))
@@ -37,6 +37,8 @@ def _write_checkpoint(path):
             m.router.weight.normal_(0, 1)
     state = {k: v.cpu().contiguous() for k, v in model.state_dict().items()}
     save_file(state, str(path / "model.safetensors"))
+    # Released in the same directory, and not a DiT weight.
+    save_file({"mean": torch.zeros(64)}, str(path / AUDIO_STATS_FILE))
 
 
 def _worker(rank, world, path, name, scale):

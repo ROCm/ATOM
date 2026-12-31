@@ -3,7 +3,6 @@
 
 """Fixed test run: numbers, speed and clips. Judge the result with judge.py.
 
-
 torchrun --nproc-per-node 8 suite.py OUT_DIR [--ref REF_DIR] [--clips N] [--selftest]
 
 Without --ref this makes a reference. With --ref the DiT is fed the
@@ -14,19 +13,20 @@ numbers part sees.
 
 import argparse
 import json
+import math
 import os
 import time
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from common import start
 
-from atom.diffusion.config import DiffusionConfig
-from atom.diffusion.engine.pipeline_runner import PipelineRunner
 from atom.diffusion.models.magi2 import dit as D
-from atom.diffusion.models.magi2.pipeline import Magi2Pipeline
+from atom.diffusion.models.magi2.arch import Magi2Arch
+from atom.diffusion.models.magi2.pipeline import Clip
+from atom.diffusion.models.magi2.text_encoder import _PREAMBLE, prompt_tokens
 from atom.diffusion.request import DiffusionJob
-from atom.diffusion.ulysses import UlyssesGroup
 
 p = argparse.ArgumentParser()
 p.add_argument("out")
@@ -37,30 +37,16 @@ args = p.parse_args()
 PROMPTS = json.loads(
     Path(__file__).with_name("prompts.json").read_text(encoding="utf-8")
 )
-FULL, KEEP, CLIP_SECONDS, FPS = PROMPTS[1], (0, 5, 10, 15), 5.0, 25  # FULL runs at 10 s
+# FULL runs at the largest size, whose inputs are kept at the KEEP steps.
+FULL, KEEP, CLIP_SECONDS, LARGEST = PROMPTS[1], (0, 5, 10, 15), 5.0, Clip()
 
-rank = int(os.environ["LOCAL_RANK"])
-torch.cuda.set_device(rank)
-dev = torch.device("cuda", rank)
-dist.init_process_group("nccl")
-world = dist.get_world_size()
-say = (lambda *a: print(*a, flush=True)) if rank == 0 else (lambda *a: None)
 os.makedirs(args.out, exist_ok=True)
-cfg = DiffusionConfig(
-    model_path=os.environ["MAGI2_ROOT"],
-    pipeline_class="x.y",
-    num_gpus=world,
-    ulysses_degree=world,
-    num_inference_steps=16,
-    output_dir=args.out,
-)
-pipe = Magi2Pipeline(cfg, UlyssesGroup())
-pipe.load_components()
-dist.barrier()
-runner = PipelineRunner(cfg, pipe, device=dev)
-runner.place_components()
+runner, rank, world = start(args.out)
+dev, pipe = runner.device, runner.pipeline
+say = (lambda *a: print(*a, flush=True)) if rank == 0 else (lambda *a: None)
 dit = pipe.component("transformer")
-forward = dit.forward
+if dit.arch != Magi2Arch():
+    raise SystemExit(f"not the released model, whose limits these are: {dit.arch}")
 result = {
     "gpu": torch.cuda.get_device_name(0),
     "world": world,
@@ -84,9 +70,8 @@ def clip_stats(frames, wav):
         - luma[:, 1:-1, :-2]
         - luma[:, 1:-1, 2:]
     )
-    move = (luma[1:-1] - luma[:-2]).abs().mean(
-        (1, 2)
-    ) * 255  # the last frame repeats the one before it
+    # Without the last frame, which repeats the one before it.
+    move = (luma[1:-1] - luma[:-2]).abs().mean((1, 2)) * 255
     w = wav.float().cpu()
     level = w.pow(2).mean(0).unfold(0, 4410, 4410).mean(-1).sqrt()
     return {
@@ -114,7 +99,7 @@ def generate(item, seconds, name):
 
     job = DiffusionJob(
         prompt=item["prompt"],
-        num_inference_steps=16,
+        num_inference_steps=runner.config.num_inference_steps,
         seed=item["seed"],
         job_id=name,
         target={"duration_seconds": seconds},
@@ -143,8 +128,8 @@ def generate(item, seconds, name):
 kept, seen = [], [0]
 
 
-def keep(video, audio, text, **kw):
-    out = forward(video, audio, text, **kw)
+def keep(_module, inputs, kw, out):
+    video, audio, text = inputs
     if seen[0] in KEEP and rank == 0:
         kept.append(
             {
@@ -158,20 +143,19 @@ def keep(video, audio, text, **kw):
             }
         )
     seen[0] += 1
-    return out
 
 
 generate(FULL, 2.0, "warmup")
-if not args.ref:
-    dit.forward = keep
-result["speed"] = generate(FULL, 10.0, "full")
-dit.forward = forward
+hook = None if args.ref else dit.register_forward_hook(keep, with_kwargs=True)
+result["speed"] = generate(FULL, LARGEST.duration_seconds, "full")
+if hook is not None:
+    hook.remove()
 
 
 def gpu_speed():
     """Milliseconds of one attention call per GPU, while hot. One slow GPU slows every step."""
     a = dit.arch
-    rows = 227_000
+    rows = math.prod(LARGEST.grid)
     torch.cuda.empty_cache()
     q = torch.randn(
         rows, a.num_heads // world, a.head_dim, device=dev, dtype=torch.bfloat16
@@ -197,11 +181,10 @@ dist.barrier()
 
 # --- numbers: same inputs, one step ----------------------------------------
 steps = torch.load(steps_file, map_location="cpu", weights_only=True)
-GRID = (63, 45, 80)
 
 
-def one_step(s, fps=FPS):
-    lay = dit.layout(GRID, audio=len(s["audio"]), text=len(s["text"]))
+def one_step(s, fps=LARGEST.fps):
+    lay = dit.layout(LARGEST.grid, audio=len(s["audio"]), text=len(s["text"]))
     v, a = dit(
         s["video"].to(dev),
         s["audio"].to(dev),
@@ -217,7 +200,14 @@ def one_step(s, fps=FPS):
 result["numbers"] = {str(k): one_step(s) for k, s in zip(KEEP, steps)}
 say("numbers", result["numbers"])
 if rank == 0:
-    with pipe.component("text_encoder").resident_on(dev) as enc:
+    encoder = pipe.component("text_encoder")
+    ids, _ = prompt_tokens(encoder.tokenizer, FULL["prompt"])
+    turn = [{"role": "user", "content": f"{_PREAMBLE}\n{FULL['prompt']}"}]
+    if encoder.tokenizer.decode(ids) != encoder.tokenizer.apply_chat_template(
+        turn, tokenize=False
+    ):
+        raise SystemExit("prompt tokens differ from the encoder's chat template")
+    with encoder.resident_on(dev) as enc:
         result["text"] = rel(enc.encode(FULL["prompt"]), steps[0]["text"])
     say("text", result["text"])
 dist.barrier()
@@ -226,10 +216,10 @@ dist.barrier()
 layers_file = f"{args.ref or args.out}/layers_{rank}.pt"
 
 
-def layers(fps=FPS):
+def layers(fps=LARGEST.fps):
     """What each layer adds to its input, on a few rows of this rank."""
     s = steps[1]
-    lay = dit.layout(GRID, audio=len(s["audio"]), text=len(s["text"]))
+    lay = dit.layout(LARGEST.grid, audio=len(s["audio"]), text=len(s["text"]))
     rope = dit.rope_cache(lay, fps=fps, device=dev)
     with torch.no_grad():
         x = dit._embed(

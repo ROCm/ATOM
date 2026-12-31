@@ -129,6 +129,14 @@ class UlyssesGroup:
         # recv[i] is head-group i for our token slice -> concatenate on heads.
         return recv.permute(1, 0, 2, 3).reshape(s_local, h_local * w, dim)
 
+    def gather_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """[S_local, C] -> [S_total, C]: every rank's rows, on every rank."""
+        if self._world_size == 1:
+            return x
+        out = x.new_empty(self._world_size * x.shape[0], *x.shape[1:])
+        dist.all_gather_into_tensor(out, x.contiguous(), group=self._group)
+        return out
+
     def broadcast_object(self, obj, src: int = 0):
         """Share a Python object from ``src`` to the group.
 

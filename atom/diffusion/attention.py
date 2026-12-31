@@ -48,27 +48,22 @@ def resolve_attention_backend(
     ``lse``: the model needs :func:`dense_attention_with_lse`, which only the
     aiter ASM kernels implement. Another choice is refused, not ignored.
     """
-    if lse:
-        backend = resolve_attention_backend(backend)
-        if backend is not AttentionBackend.ASM:
+    if backend is None:
+        backend = os.environ.get(ATTENTION_BACKEND_ENV) or DEFAULT_ATTENTION_BACKEND
+    if not isinstance(backend, AttentionBackend):
+        try:
+            backend = AttentionBackend(str(backend).strip().lower())
+        except ValueError as exc:
+            names = ", ".join(b.value for b in AttentionBackend)
             raise ValueError(
-                f"attention backend {backend.value!r} does not return the "
-                f"log-sum-exp this model needs; use {AttentionBackend.ASM.value!r}"
-            )
-        return backend
-    if backend is None:
-        backend = os.environ.get(ATTENTION_BACKEND_ENV) or None
-    if backend is None:
-        return DEFAULT_ATTENTION_BACKEND
-    if isinstance(backend, AttentionBackend):
-        return backend
-    try:
-        return AttentionBackend(str(backend).strip().lower())
-    except ValueError as exc:
-        names = ", ".join(b.value for b in AttentionBackend)
+                f"unknown attention backend {backend!r}; expected one of {names}"
+            ) from exc
+    if lse and backend is not AttentionBackend.ASM:
         raise ValueError(
-            f"unknown attention backend {backend!r}; expected one of {names}"
-        ) from exc
+            f"attention backend {backend.value!r} does not return the "
+            f"log-sum-exp this model needs; use {AttentionBackend.ASM.value!r}"
+        )
+    return backend
 
 
 def _sdpa_varlen(

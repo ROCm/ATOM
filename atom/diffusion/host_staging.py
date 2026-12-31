@@ -57,10 +57,10 @@ class HostStagedModel:
     def resident_on(self, device: torch.device | str):
         """Hold the model on ``device`` for one use, then release it.
 
-        MiniMax-H3 encodes once per request and never touches its text encoder
-        again, but at 50 GiB it is the largest resident tensor on the main rank
-        -- leaving it beside the DiT overflows a 192 GB card during denoise
-        (measured: the first served request died with 182 GiB allocated).
+        For a component used once per request, such as a text encoder: at 50 GiB
+        it is the largest one on the main rank, and leaving it beside the DiT
+        overflows a 192 GB card during denoise (measured: the first served
+        request died with 182 GiB allocated).
 
         Weights are read-only under inference, so the host copy stays
         authoritative and releasing is just dropping the device copy: no
@@ -69,12 +69,14 @@ class HostStagedModel:
         """
         self.prime_host_cache()
 
-        for tensor, host in self._host_tensors:
-            tensor.data = host.to(device, non_blocking=True)
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        self.device = torch.device(device)
         try:
+            # Inside the try: an upload that runs out of memory halfway must
+            # give back what it already put on the device.
+            for tensor, host in self._host_tensors:
+                tensor.data = host.to(device, non_blocking=True)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            self.device = torch.device(device)
             yield self
         finally:
             for tensor, host in self._host_tensors:

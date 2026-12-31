@@ -288,19 +288,19 @@ class ComposedPipeline(ABC):
         A failure is broadcast like a result. The other ranks are already
         waiting, so rank 0 raising alone would leave them there.
         """
-        outputs = failure = error = None
-        if self.ulysses.is_main:
-            try:
-                batch = stage(batch, self.config)
-                outputs = {k: batch.tensors[k] for k in stage.produces}
-            except Exception as exc:  # noqa: BLE001 - raised below, on every rank
-                error, failure = exc, f"{type(exc).__name__}: {exc}"
-        outputs, failure = self.ulysses.broadcast_object((outputs, failure))
-        if error is not None:
-            raise error
-        if failure is not None:
-            raise RuntimeError(f"{stage.name} failed on rank 0: {failure}")
-        batch.tensors.update(outputs)
+        if not self.ulysses.is_main:
+            outputs, failure = self.ulysses.broadcast_object(None)
+            if failure is not None:
+                raise RuntimeError(f"{stage.name} failed on rank 0: {failure}")
+            batch.tensors.update(outputs)
+            return batch
+        try:
+            batch = stage(batch, self.config)
+            outputs = {k: batch.tensors[k] for k in stage.produces}
+        except Exception as exc:
+            self.ulysses.broadcast_object((None, f"{type(exc).__name__}: {exc}"))
+            raise
+        self.ulysses.broadcast_object((outputs, None))
         return batch
 
     def forward(self, batch: DiffusionBatch) -> DiffusionBatch:

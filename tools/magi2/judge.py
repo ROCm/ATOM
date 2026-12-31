@@ -8,7 +8,8 @@ judge.py REF_DIR NEW_DIR [--lossy] [--blind OUT_DIR]
 --lossy   for changes that trade accuracy for speed (FP8, sparse attention,
           skipped steps): the numbers are printed but do not fail the run, and
           the clips must be judged by people.
---blind   writes each clip pair side by side in random order, plus key.json.
+--blind   writes each clip pair side by side in random order, each side alone
+          with its sound, and key.json, which says which side is which.
 
 Exit code 0 = pass, 1 = fail.
 """
@@ -17,6 +18,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import sys
 from pathlib import Path
 
@@ -25,7 +27,18 @@ LIMITS = json.loads(Path(__file__).with_name("limits.json").read_text())
 
 def judge(ref, new, lossy=False):
     """Rows of (ok, name, text). ok is None for information only."""
-    rows = []
+    # A run that stopped early, or lost a layer, must not pass on what is left.
+    steps, layers = set(LIMITS["numbers"]), len(ref["layers"])
+    complete = set(new["numbers"]) == steps and len(new["layers"]) == layers
+    rows = [
+        (
+            complete,
+            "complete",
+            f"steps {', '.join(new['numbers'])}; {len(new['layers'])} of {layers} layers",
+        )
+    ]
+    if not complete:
+        return rows
     for step, d in new["numbers"].items():
         for kind in ("video", "audio"):
             limit = LIMITS["numbers"][step][kind]
@@ -121,7 +134,10 @@ def blind(ref_dir, new_dir, out_dir, names):
         random.shuffle(order)
         key[name] = {"left": order[0], "right": order[1]}
         dirs = {"ref": ref_dir, "new": new_dir}
-        left, right = (av.open(f"{dirs[o]}/{name}.mp4") for o in order)
+        paths = [f"{dirs[o]}/{name}.mp4" for o in order]
+        for path, side in zip(paths, ("left", "right")):
+            shutil.copyfile(path, f"{out_dir}/{name}-{side}.mp4")
+        left, right = map(av.open, paths)
         with av.open(f"{out_dir}/{name}.mp4", "w") as out:
             stream = None
             for x, y in zip(left.decode(video=0), right.decode(video=0)):
@@ -129,7 +145,11 @@ def blind(ref_dir, new_dir, out_dir, names):
                     [x.to_ndarray(format="rgb24"), y.to_ndarray(format="rgb24")], 1
                 )
                 if stream is None:
-                    stream = out.add_stream("libx264", rate=25, options={"crf": "16"})
+                    stream = out.add_stream(
+                        "libx264",
+                        rate=left.streams.video[0].average_rate,
+                        options={"crf": "16"},
+                    )
                     stream.height, stream.width = both.shape[:2]
                     stream.pix_fmt = "yuv420p"
                 out.mux(stream.encode(av.VideoFrame.from_ndarray(both, format="rgb24")))

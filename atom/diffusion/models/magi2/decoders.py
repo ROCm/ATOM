@@ -15,27 +15,27 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
+from atom.diffusion.latents import denormalize_latents
 from atom.diffusion.ulysses import UlyssesGroup
 
-# Channel statistics of the Wan2.2 VAE latents the DiT works in.
-# fmt: off
+# Channel statistics of the Wan2.2 VAE latents the DiT works in, eight channels a
+# row. The released video decoder's config does not carry them.
 VIDEO_MEAN = (
-    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557,
-    -0.1382, 0.0542, 0.2813, 0.0891, 0.1570, -0.0098, 0.0375, -0.1825,
-    -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
-    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230,
-    -0.0313, -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748,
-    0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+    (-0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557),
+    (-0.1382, 0.0542, 0.2813, 0.0891, 0.1570, -0.0098, 0.0375, -0.1825),
+    (-0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502),
+    (-0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230),
+    (-0.0313, -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748),
+    (0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667),
 )
 VIDEO_STD = (
-    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013,
-    0.8158, 1.0344, 0.5894, 1.0901, 0.6885, 0.6165, 0.8454, 0.4978,
-    0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
-    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093,
-    0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887,
-    0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+    (0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013),
+    (0.8158, 1.0344, 0.5894, 1.0901, 0.6885, 0.6165, 0.8454, 0.4978),
+    (0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659),
+    (0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093),
+    (0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887),
+    (0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744),
 )
-# fmt: on
 
 # --- video ----------------------------------------------------------------
 
@@ -220,15 +220,18 @@ class VideoDecoder(nn.Module):
         """
         ulysses = ulysses or UlyssesGroup()
         world, rank = ulysses.world_size, ulysses.rank
-        z = latent.float()
-        mean, std = z.new_tensor(VIDEO_MEAN), z.new_tensor(VIDEO_STD)
-        z = z * std.view(-1, 1, 1, 1) + mean.view(-1, 1, 1, 1)
-        frames = z.shape[1]
+        z = denormalize_latents(
+            latent[None].float(),
+            mean=torch.tensor(VIDEO_MEAN).flatten(),
+            std=torch.tensor(VIDEO_STD).flatten(),
+            name="video_vae",
+        )
+        frames = z.shape[2]
         windows = -(-frames // self.window)
         # A short last window repeats the last latent frame.
         extra = windows * self.window - frames
-        z = torch.cat((z, z[:, -1:].expand(-1, extra, -1, -1)), dim=1)
-        z = z[None].to(torch.bfloat16)
+        z = torch.cat((z, z[:, :, -1:].expand(-1, -1, extra, -1, -1)), dim=2)
+        z = z.to(torch.bfloat16)
 
         length = self.window * self.time_scale
         height, width = (size * self.space_scale for size in z.shape[3:])
@@ -376,20 +379,20 @@ def _fold_weight_norm(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]
 class AudioDecoder(nn.Module):
     """EAR-VAE decoder: 64-channel latents to 44.1 kHz stereo."""
 
-    def __init__(self) -> None:
+    WIDTHS = (16, 8, 4, 2, 1, 1)
+    STRIDES = (8, 4, 4, 4, 2)
+
+    def __init__(self, channels: int) -> None:
         super().__init__()
+        widths = [channels * width for width in self.WIDTHS]
         self.transformers = nn.Module()
         self.transformers.layers = nn.ModuleList(_AudioBlock(64) for _ in range(2))
         self.decoder = nn.Module()
         self.decoder.layers = nn.Sequential(
-            nn.Conv1d(64, 2048, 7, padding=3),
-            _AudioStage(2048, 1024, 8),
-            _AudioStage(1024, 512, 4),
-            _AudioStage(512, 256, 4),
-            _AudioStage(256, 128, 4),
-            _AudioStage(128, 128, 2),
-            _Snake(128),
-            nn.Conv1d(128, 2, 7, padding=3, bias=False),
+            nn.Conv1d(64, widths[0], 7, padding=3),
+            *map(_AudioStage, widths, widths[1:], self.STRIDES),
+            _Snake(channels),
+            nn.Conv1d(channels, 2, 7, padding=3, bias=False),
         )
         self.register_buffer("mean", torch.empty(64), persistent=False)
         self.register_buffer("std", torch.empty(64), persistent=False)
@@ -399,7 +402,6 @@ class AudioDecoder(nn.Module):
         """``path`` is the EAR-VAE file, ``stats`` the DiT's latent statistics."""
         from safetensors.torch import load_file
 
-        model = cls()
         state = torch.load(path, map_location="cpu", weights_only=True)
         # The encoder is unused, and RoPE frequencies are computed.
         state = {
@@ -407,6 +409,8 @@ class AudioDecoder(nn.Module):
             for name, value in _fold_weight_norm(state).items()
             if not name.startswith("encoder.") and not name.endswith("inv_freq")
         }
+        # The file has no config; its first layer gives the width.
+        model = cls(state["decoder.layers.0.weight"].shape[0] // cls.WIDTHS[0])
         model.load_state_dict(state)
         for name, value in load_file(stats).items():
             getattr(model, name).copy_(value)
@@ -415,7 +419,9 @@ class AudioDecoder(nn.Module):
     @torch.no_grad()
     def decode(self, latent: torch.Tensor) -> torch.Tensor:
         """``[A, 64]`` -> ``[2, 1024 * A]`` waveform."""
-        x = (latent.float() * self.std + self.mean)[None]
+        x = denormalize_latents(
+            latent.float(), mean=self.mean, std=self.std, name="audio_vae"
+        )[None]
         for block in self.transformers.layers:
             x = block(x)
         return self.decoder.layers(x.transpose(1, 2))[0]

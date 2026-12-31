@@ -15,7 +15,6 @@ FP32, the rest and the residual streams in BF16.
 """
 
 import torch
-import torch.distributed as dist
 from torch import nn
 from torch.nn import functional as F
 
@@ -223,34 +222,28 @@ class RoutedExperts(nn.Module):
     @torch.no_grad()
     def prepare_weights(self) -> None:
         """Put loaded expert weights in the kernel's layout. Call once."""
-        from aiter.ops.shuffle import shuffle_weight
+        from atom.model_ops.utils import shuffle_weights
 
-        for weight in (self.W_gate_up, self.W_down):
-            if getattr(weight, "is_shuffled", False):
-                raise RuntimeError("expert weights are already shuffled")
-            weight.copy_(shuffle_weight(weight.data, layout=(16, 16)))
-            weight.is_shuffled = True
+        if getattr(self.W_gate_up, "is_shuffled", False):
+            raise RuntimeError("expert weights are already shuffled")
+        shuffle_weights(self.W_gate_up, self.W_down)
 
     def _route(self, x: torch.Tensor, head: int) -> tuple[torch.Tensor, torch.Tensor]:
         """FP32 weights and pool-wide INT32 expert ids, both ``[rows, k]``."""
-        from aiter import biased_grouped_topk
+        from atom.model_ops.topK import rocm_aiter_biased_grouped_topk_impl
 
         a = self.arch
         pool = slice(head * a.experts_per_head, (head + 1) * a.experts_per_head)
         logits = F.linear(x.to(_FP32), self.router.weight[pool])
-        shape = (x.shape[0], a.experts_per_token)
-        weights = logits.new_empty(shape)
-        ids = torch.empty(shape, dtype=torch.int32, device=x.device)
         # Applies the sigmoid, picks by score + bias, and weighs by score.
-        biased_grouped_topk(
+        weights, ids = rocm_aiter_biased_grouped_topk_impl(
             logits,
             self.router.expert_bias[pool],
-            weights,
-            ids,
-            1,
-            1,
-            True,
-            a.route_scale,
+            num_expert_group=1,
+            topk_group=1,
+            need_renorm=True,
+            topk=a.experts_per_token,
+            routed_scaling_factor=a.route_scale,
         )
         return weights, ids.add_(pool.start)
 
@@ -269,8 +262,6 @@ class RoutedExperts(nn.Module):
                 rows = slice(start, start + chunk)
                 part = x[rows, head].contiguous()
                 weights, ids = self._route(part, head)
-                # The finite limit is also what selects the gfx950 BF16
-                # kernels instead of the untuned default.
                 out[rows, head] = fused_moe(
                     part,
                     self.W_gate_up,
@@ -497,14 +488,6 @@ class Magi2DiT(nn.Module):
             offset += count
         return out
 
-    def _gather_rows(self, x: torch.Tensor) -> torch.Tensor:
-        world = self.ulysses.world_size
-        if world == 1:
-            return x
-        out = x.new_empty(world * x.shape[0], x.shape[1])
-        dist.all_gather_into_tensor(out, x.contiguous(), group=self.ulysses.group)
-        return out
-
     @torch.no_grad()
     def forward(
         self,
@@ -543,7 +526,7 @@ class Magi2DiT(nn.Module):
             out[v0:v1, :channels] = post.final_linear_video(norm(flat[v0:v1]))
         if a1 > a0:
             out[a0:a1, channels:] = post.final_linear_audio(norm(flat[a0:a1]))
-        out = self._gather_rows(out)
+        out = self.ulysses.gather_rows(out)
         return (
             out[: layout.video, :channels],
             out[layout.video : layout.video + layout.audio, channels:],
