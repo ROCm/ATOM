@@ -1857,15 +1857,15 @@ def test_never_past_the_cap_or_the_state_slots(build):
     assert not sched.waiting and sched._num_parked_remote_kv == 0
 
 
-@pytest.mark.parametrize("blocks, ahead", [(14, 1), (13, 0)])
-def test_a_pull_ahead_keeps_the_running_requests_growth(build, blocks, ahead):
+@pytest.mark.parametrize("blocks, num_pulled", [(14, 1), (13, 0)])
+def test_a_pull_ahead_keeps_the_running_requests_growth(build, blocks, num_pulled):
     """Two running requests hold 3 blocks each, a receive takes 2, and each of
     the three needs 2 more to grow by 8 tokens: 14."""
     sched, request, running = full(build, 2, blocks=blocks)
     waiting = [request(), request()]
     sched.extend(waiting)
     batch, _ = sched.schedule()
-    assert pulls(batch) == {s.id for s in waiting[:ahead]}
+    assert pulls(batch) == {s.id for s in waiting[:num_pulled]}
     assert list(sched.running) == running
     assert sched.pd_admission.deferred["free_kv"] == 1
 
