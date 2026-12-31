@@ -4,6 +4,7 @@
 
 """The compile cache key must change with every value baked into the graph."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -190,63 +191,38 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     assert _hash() != base
 
 
-# -- pipeline parallel --------------------------------------------------------------
-# A PP stage traces only its own layers: another split must not load its graph.
+TEXT = SimpleNamespace(num_hidden_layers=8, num_attention_heads=1)
+PLUGIN = {
+    "parallel_config": SimpleNamespace(pipeline_parallel_size=2, compute_hash=str),
+    "plugin_config": PluginConfig(is_vllm=True),
+    "hf_config": SimpleNamespace(text_config=TEXT),
+}
+DRAFT = {**PLUGIN, "plugin_config": PluginConfig(vllm_standalone_draft=True)}
 
 
-def test_hash_changes_with_pp_size(monkeypatch):
+@pytest.mark.parametrize(
+    ("pp_a", "pp_b", "split", "same", "kw"),
+    [
+        (2, 4, None, False, {}),
+        (4, 4, "2,3,1,2", False, {}),  # only middle stages move
+        (2, 2, "4, 4", True, {}),  # the default, written out
+        (1, 1, "5,3", False, PLUGIN),  # vLLM plugin: own PP 1, vLLM's PP 2
+        (1, 1, "30,31", True, DRAFT),  # a draft is not split; 30,31 cannot fit it
+    ],
+)
+def test_hash_follows_the_pp_stage_spans(monkeypatch, pp_a, pp_b, split, same, kw):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
-    assert _hash(pipeline_parallel_size=2) != _hash(pipeline_parallel_size=4)
+    a = _hash(pipeline_parallel_size=pp_a, **kw)
+    if split:
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", split)
+    assert (_hash(pipeline_parallel_size=pp_b, **kw) == a) == same
 
 
-def test_hash_changes_when_the_partition_moves_layers(monkeypatch):
-    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
-    even = _hash(pipeline_parallel_size=4)
-    # Only the middle stages move, so a key on the first or last span misses it.
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "2,3,1,2")
-    assert _hash(pipeline_parallel_size=4) != even
-
-
-def test_one_split_written_two_ways_hashes_alike(monkeypatch):
-    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
-    default = _hash(pipeline_parallel_size=2)
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4")
-    assert _hash(pipeline_parallel_size=2) == default
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4, 4")
-    assert _hash(pipeline_parallel_size=2) == default
-
-
-def test_pp1_adds_nothing_to_the_hash(monkeypatch):
+def test_pp1_adds_no_pp_layers_factor(monkeypatch):
     assert "'pp_layers'" not in _hashed_factors(monkeypatch)
 
 
-def test_vllm_plugin_keys_the_split_on_vllms_pp_size(monkeypatch):
-    # The vLLM plugin leaves Config.pipeline_parallel_size at 1 and passes vLLM's
-    # ParallelConfig, whose hash has the PP size but not the partition; its
-    # multimodal hf_config keeps the layer count on text_config.
-    text = SimpleNamespace(num_hidden_layers=8, num_attention_heads=8)
-    plugin = {
-        "parallel_config": SimpleNamespace(
-            pipeline_parallel_size=2, compute_hash=lambda: "vllm-parallel"
-        ),
-        "hf_config": SimpleNamespace(text_config=text),
-        "plugin_config": PluginConfig(is_vllm=True),
-    }
-    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
-    even = _hash(**plugin)
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "5,3")
-    assert _hash(**plugin) != even
-
-
-def test_a_vllm_standalone_draft_is_not_split(monkeypatch):
-    # An EAGLE3 draft's Config: vLLM's PP, its own 1-layer hf_config, and the
-    # target's partition in the environment, which does not fit that one layer.
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "30,31")
-    draft = {
-        "parallel_config": SimpleNamespace(
-            pipeline_parallel_size=2, compute_hash=lambda: "vllm-parallel"
-        ),
-        "hf_config": SimpleNamespace(num_hidden_layers=1),
-        "plugin_config": PluginConfig(is_vllm=True, vllm_standalone_draft=True),
-    }
-    assert "'pp_layers'" not in _hashed_factors(monkeypatch, **draft)
+def test_the_vllm_wrapper_marks_a_standalone_draft_config():
+    src = (Path(__file__).parents[1] / "atom/plugin/vllm/model_wrapper.py").read_text()
+    branch = src.split("elif self._is_standalone_draft:")[1].split("else:\n")[0]
+    assert "plugin_config.vllm_standalone_draft = True" in branch
