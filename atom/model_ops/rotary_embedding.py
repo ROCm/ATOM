@@ -135,8 +135,7 @@ class NoPositionalRotaryEmbedding(RotaryEmbedding):
         super().__init__(*args, **kwargs)
         # The identity as one BF16 [cos | sin] row, the table AITER's fused MLA
         # decode op (`NopeQTail`) takes; positions past it clamp to row 0.
-        half = self.rotary_dim // 2
-        row = torch.cat((torch.ones(1, half), torch.zeros(1, half)), dim=-1)
+        row = torch.cat((self.cos_cache[0], self.sin_cache[0]), dim=-1).view(1, -1)
         self.cos_sin_row: torch.Tensor
         self.register_buffer("cos_sin_row", row.to(torch.bfloat16), persistent=False)
 
