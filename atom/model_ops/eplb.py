@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 from aiter.dist.parallel_state import get_tp_group
+from aiter.ops.flydsl.iod_locality import is_placed
 
 from atom.config import get_current_atom_config
 from atom.model_ops.eplb_comm import (
@@ -2723,6 +2724,14 @@ class EPLBManager:
     def expert_weight_views(layer: Any, num_local: int) -> list[torch.Tensor]:
         """``layer``'s live expert weights, expert-major ``[num_local, ...]``
         views a migration copies slots of in place."""
+        for name in ("w13_weight", "w2_weight"):
+            weight = getattr(layer, name, None)
+            if (
+                isinstance(weight, torch.Tensor)
+                and weight.is_cuda
+                and is_placed(weight)
+            ):
+                raise RuntimeError("EPLB cannot migrate IOD-placed MoE weights")
         # Specialized quant methods own their live weight layout. Ask the method
         # for expert-major views so EPLB never needs to know Mega-private fields
         # or shuffle details. Methods without this hook use the legacy collector.

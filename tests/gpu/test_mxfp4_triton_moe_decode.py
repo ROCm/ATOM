@@ -169,6 +169,7 @@ def _make_layer(num_experts, hidden, intermediate, seed=0):
     torch.manual_seed(seed)
     return SimpleNamespace(
         activation=moe_mod.ActivationType.Silu,
+        has_inplace_expert_reader=False,
         global_num_experts=num_experts,
         num_fused_shared_experts=0,
         w13_bias=None,
@@ -206,6 +207,8 @@ def _make_layer(num_experts, hidden, intermediate, seed=0):
 def test_decode_prep_takes_the_flydsl_branch(monkeypatch):
     """With the flag on, weight prep must land in branch C: same shapes as a
     plain FlyDSL run, and no swizzle layout published on the layer."""
+    config = SimpleNamespace(eplb_enable=False, enable_rapidserve=False)
+    monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
     E, HID, INTER = 3, 256, 128
 
     flydsl = _make_layer(E, HID, INTER)
