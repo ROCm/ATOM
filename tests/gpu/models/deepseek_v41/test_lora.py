@@ -14,10 +14,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter import QuantType
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
+from atom.config import QuantizationConfig, use_custom_atom_config
 from atom.model_ops.blockscale import quantize_fp8
 from atom.model_ops.lora import _on_gpu, add_grouped_lora, add_lora, dequantize_mxfp8
+from atom.models.deepseek_v4 import Expert
 from atom.models.deepseek_v41 import lora as v41_lora
+from atom.quant_spec import LayerQuantConfig
 
 RANK, SCALE, ROWS = 16, 2.0, 7
 HIDDEN, Q_RANK, HEAD_DIM, HEADS, GROUPS, O_RANK, INTER = (
@@ -304,3 +309,72 @@ def test_wqkv_a_reads_the_mxfp8_pair_of_its_input(ranks):
     out = torch.zeros(ROWS, Q_RANK + HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     out = add_lora(linear, out, values, scales)
     _close(out, torch.cat((_delta(rounded, aq, bq), _delta(rounded, akv, bkv)), -1))
+
+
+def _load_fp8(linear, seed):
+    """Random MXFP8 weights in ``linear``, one scale throughout, processed as a
+    load does; what they dequantize to."""
+    codes = _randn(*linear.weight.shape, seed=seed) / linear.weight.shape[1] ** 0.5
+    codes = (codes * 2**12).to(torch.float8_e4m3fn)
+    linear.weight.data.copy_(codes)
+    linear.weight_scale.data.view(torch.uint8).fill_(127 - 12)
+    linear.process_weights_after_loading()
+    return codes.float() / 2**12
+
+
+@pytest.mark.arch("gfx950", "gfx1250")
+@pytest.mark.parametrize("rows", [1, 7, 300])
+@pytest.mark.parametrize("pair", [False, True], ids=["bf16", "mxfp8"])
+def test_a_shared_expert_adds_its_adapters(linear_modules, monkeypatch, rows, pair):
+    """The whole `Expert` of one rank, on native FP8 weights. On gfx1250 it takes
+    a forward whose gate_up GEMM reads no adapter; gfx950 has no such GEMM, so
+    there the test takes that forward for it, and the adapters must undo it."""
+    if get_gfx_runtime() == "gfx950":
+        monkeypatch.setattr(Expert, "_gate_up_silu_applies", lambda self: True)
+    linear_modules[1].world_size = 1
+    quant = QuantizationConfig()
+    quant.global_spec = LayerQuantConfig(
+        quant_type=QuantType.per_1x32,
+        quant_dtype=torch.float8_e4m3fn,
+        weight_block_size=(32, 32),
+        activation_dtype=torch.float8_e4m3fn,
+    )
+    context = SimpleNamespace(static_forward_context={})
+    with (
+        torch.device("cuda"),
+        use_custom_atom_config(SimpleNamespace(compilation_config=context)),
+    ):
+        expert = Expert(HIDDEN, INTER, 10.0, quant, reduce_results=False, prefix="e")
+        assert "forward" in vars(expert)
+        targets = v41_lora.SHARED_EXPERT_TARGETS
+        v41_lora.attach_shared_expert_lora(expert, targets, RANK, SCALE)
+        # Checked here because an AITER that has the GEMM but no gfx950 tile for
+        # it runs the plain forward from that one, and the values agree.
+        assert "forward" not in vars(expert)
+        gate_up, w2 = _load_fp8(expert.gate_up_proj, 40), _load_fp8(expert.w2, 41)
+        (a1, b1), (a3, b3), (a2, b2) = (
+            (a, b * 10)
+            for a, b in (
+                _adapter(HIDDEN, INTER, seed=42),
+                _adapter(HIDDEN, INTER, seed=44),
+                _adapter(INTER, HIDDEN, seed=46),
+            )
+        )
+        _write(expert.gate_up_proj, a1, b1, 0)
+        _write(expert.gate_up_proj, a3, b3, 1)
+        _write(expert.w2, a2, b2)
+        x = _randn(rows, HIDDEN, seed=48).bfloat16()
+        out = expert(x, None, *(quantize_fp8(x) if pair else ()))
+
+    def rounded(y):
+        return quantize_fp8(y.bfloat16(), dequantize=True).float()
+
+    # An adapter reads what its GEMM is handed: x as it is, or its MXFP8 pair.
+    read = rounded(x) if pair else x
+    gate, up = (rounded(x) @ gate_up.t()).chunk(2, -1)
+    gate, up = gate + _delta(read, a1, b1), up + _delta(read, a3, b3)
+    y = rounded(torch.nn.functional.silu(gate.clamp(max=10)) * up.clamp(-10, 10))
+    expected = y @ w2.t() + _delta(y, a2, b2)
+    # Rounding on the way moves the output by about 2% of its norm; without any
+    # one of the three adapters it moves by more than half.
+    assert (out.float() - expected).norm() < 0.05 * expected.norm()

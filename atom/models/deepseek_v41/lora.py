@@ -177,6 +177,10 @@ def attach_shared_expert_lora(expert, targets, rank: int, scale: float) -> None:
         sent = list(gate_up._ckpt_output_sizes)
         slots = [size // gate_up.tp_size for size in gate_up.output_sizes]
         attach_lora(gate_up, *_fused(gate_up, rank, sent, slots, True), scale)
+        # On gfx1250 an expert may have chosen a forward that hands gate_up's
+        # weight to a fused GEMM (`Expert._forward_gate_up_silu`), which reads no
+        # adapter: back to the class's, which calls gate_up itself.
+        vars(expert).pop("forward", None)
     if "ffn.shared_experts.w2" in targets:
         inter = gate_up._ckpt_output_sizes[0]
         attach_lora(expert.w2, *_row_parallel(expert.w2, rank, inter), scale)

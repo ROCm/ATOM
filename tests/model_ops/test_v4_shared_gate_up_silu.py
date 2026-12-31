@@ -443,3 +443,76 @@ def test_op_fake_shapes_and_dtypes(atom_modules, m):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+class _Adaptable(torch.nn.Module):
+    """A linear as `attach_shared_expert_lora` and `Expert` read it, on one
+    rank. Its own output is zero, so all that comes out is its adapter's."""
+
+    native_a8_group_rows = 32
+    runs_bf16 = False
+    quant_type = SimpleNamespace(value="per_1x32")
+    tp_rank, tp_size, tp_dim, reduce_results = 0, 1, 0, False
+
+    def __init__(self, rows, cols):
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.zeros(rows, cols, dtype=torch.float8_e4m3fn), requires_grad=False
+        )
+        self.weight_scale = torch.zeros(4, 8, dtype=torch.float8_e8m0fnu)
+        self.input_size, self.output_size = cols, rows
+        self.output_sizes = self._ckpt_output_sizes = [rows // 2] * 2
+
+    def forward(self, x, x_scale=None):
+        return torch.zeros(x.shape[0], self.output_size, dtype=torch.bfloat16)
+
+
+W1, W2, W3 = (f"ffn.shared_experts.{w}" for w in ("w1", "w2", "w3"))
+
+
+@pytest.mark.parametrize("m", [3, 5000])  # the fused GEMM has a tile, or none
+@pytest.mark.parametrize("targets", [(W1, W3), (W1, W3, W2), (W2,)])
+def test_an_adapter_is_added_at_every_row_count(
+    monkeypatch, atom_modules, flydsl, unfused, atom_config, cpu_op, targets, m
+):
+    """The fused GEMM reads gate_up's weight and no adapter, so a LoRA adapter
+    on w1 / w3 takes the expert off it for every row count. One on w2 alone does
+    not: the expert calls w2 itself on either path."""
+    lora = importlib.import_module("atom.models.deepseek_v41.lora")
+    expert = _expert(monkeypatch, atom_modules)
+    assert "forward" in vars(expert)
+    expert.gate_up_proj = _Adaptable(2 * INTER, DIM)
+    expert.w2 = _Adaptable(DIM, INTER)
+    rank, scale = 4, 0.5
+    lora.attach_shared_expert_lora(expert, targets, rank, scale)
+    for linear in (expert.gate_up_proj, expert.w2):
+        if hasattr(linear, "lora_A"):
+            linear.lora_A.weight.fill_(1)
+            linear.lora_B.weight.fill_(1)
+    fused, activated = [], []
+
+    def ones_mxfp8(xq, wq, xs, ws, limit):
+        fused.append(xq.shape[0])
+        rows = (xq.shape[0], INTER)
+        unit = torch.full((rows[0], INTER // 32), 127, dtype=torch.uint8)
+        return torch.ones(rows).to(torch.float8_e4m3fn), unit.view(torch.float8_e8m0fnu)
+
+    def ones(out, x, limit):
+        activated.append(x.clone())
+        out.fill_(1)
+
+    op_module = sys.modules["aiter.ops.batched_gemm_op_a8w8"]
+    monkeypatch.setattr(op_module, "gate_up_silu_mxfp8_32", ones_mxfp8)
+    monkeypatch.setattr(atom_modules.deepseek_v4, "aiter_silu_and_mul", ones)
+
+    out = expert(torch.ones(m, DIM, dtype=torch.bfloat16))
+
+    if W1 in targets or m > 4096:
+        assert not fused and len(activated) == 1
+        # gate_up holds w1's and w3's factors, stacked: twice the rank.
+        gate_up = scale * DIM * 2 * rank if W1 in targets else 0
+        assert torch.all(activated[0] == gate_up)
+    else:
+        assert fused == [m] and not activated
+    assert out.shape == (m, DIM)
+    assert torch.all(out == (scale * INTER * rank if W2 in targets else 0))
