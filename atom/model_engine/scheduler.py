@@ -80,6 +80,7 @@ from atom.model_engine.sequence import (
     new_token_ids,
     resumes_offload_prefill,
 )
+from atom.model_engine.soft_seat_cap import choose_soft_seat_cap
 from atom.model_engine.state_runtime import (
     DEFAULT_STATE_RUNTIME,
     StateMaintenanceOps,
@@ -174,6 +175,8 @@ class AdmissionPass:
     num_running: int
     num_parked_remote_kv: int
     prefix_bypass_left: int
+    # Seats new requests may fill (`Scheduler._seat_limit`)
+    seat_cap: int
     # Phase 2's: where a receive still in flight is requeued; None in the walk
     skipped_waiting_requests: deque[Sequence] | None = None
     # A held tick: only requests the connector says run no prefill
@@ -1158,6 +1161,7 @@ class Scheduler:
             prefill_token_graphs and not config.enable_mixed_prefill_decode
         )
         self.max_num_seqs = config.max_num_seqs
+        self.soft_seat_cap = choose_soft_seat_cap(config, self.max_num_seqs)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.admission_policy = MuseAdmissionPolicy.for_max_num_seqs(self.max_num_seqs)
         # The Muse Spark admission policy applies to Muse Spark models only;
@@ -1878,6 +1882,7 @@ class Scheduler:
                     num_running=len(self.running),
                     num_parked_remote_kv=self._num_parked_remote_kv,
                     prefix_bypass_left=self._prefix_bypass_limit(),
+                    seat_cap=self._seat_limit(),
                     stop_when_uncertain=stop_when_uncertain,
                     is_lookup_detach_on=self._lookup_detach_on(),
                 )
@@ -1900,7 +1905,7 @@ class Scheduler:
                     if (
                         admission.num_batched_tokens >= budget
                         # Past here the decision only rejects, parks or stops.
-                        or admission.num_running >= self.max_num_seqs
+                        or admission.num_running >= admission.seat_cap
                     ):
                         break
                     if not admission.has_bypass_charge and (
@@ -2008,7 +2013,7 @@ class Scheduler:
                     return AdmissionDecision(AdmissionAction.STOP)
                 admission.prefix_bypass_left -= 1
             return _PARK_COUNTED
-        if admission.num_running >= self.max_num_seqs:
+        if admission.num_running >= admission.seat_cap:
             return AdmissionDecision(AdmissionAction.STOP)
         if seq.id in self._early_load.entries and self._still_loading(seq):
             # Its early load is in flight: nothing to prefill yet.
@@ -2601,6 +2606,12 @@ class Scheduler:
         applies), False to block the queue on it."""
         walk = self.blocked_head_walk
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
+
+    def _seat_limit(self) -> int:
+        """Seats new requests may fill this step: `max_num_seqs`, or the soft
+        seat cap's limit, fixed once per step (`SoftSeatCap.start_step`)."""
+        cap = self.soft_seat_cap
+        return self.max_num_seqs if cap is None else cap.limit
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads admission walks past once a request is parked that
@@ -3470,10 +3481,14 @@ class Scheduler:
         # before any walk of this one.
         self.block_manager.poll_shared_fetches()
         self._release_deferred_state()
+        if self.soft_seat_cap is not None:
+            self.soft_seat_cap.start_step(self)
         try:
             result = self._schedule()
         finally:
             self.block_manager.reserved_decode_blocks = 0
+        if self.soft_seat_cap is not None:
+            self.soft_seat_cap.end_step(self)
         if self.pd_admission is not None and result is not None:
             batch, seqs = result
             if not batch.is_dummy_run:
@@ -3668,7 +3683,7 @@ class Scheduler:
                 else len(self.waiting)
             )
             waiting_requests = admittable_waiting + self._partial_prefill_count
-            free_slots = max(0, self.max_num_seqs - len(self.running))
+            free_slots = max(0, self._seat_limit() - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -3789,6 +3804,7 @@ class Scheduler:
         # in arrival order. Each head's answer is `_admission_decision`'s, the
         # one the prefill probes' walk reads; this loop applies it.
         heads_left = self.prefill_order.phase2_heads
+        seat_cap = self._seat_limit()
         # Requests that keep their place, back at the head after the pass.
         prefix_waiters: deque[Sequence] = deque()
         admission = AdmissionPass(
@@ -3797,6 +3813,7 @@ class Scheduler:
             num_running=len(self.running),
             num_parked_remote_kv=self._num_parked_remote_kv,
             prefix_bypass_left=self._prefix_bypass_limit(),
+            seat_cap=seat_cap,
             skipped_waiting_requests=skipped_waiting_requests,
             is_no_prefill_only=no_prefill_only,
         )
@@ -3819,7 +3836,9 @@ class Scheduler:
             admission.num_running = len(self.running)
             admission.num_parked_remote_kv = self._num_parked_remote_kv
             if self._muse_admission:
-                if len(self.running) >= self.max_num_seqs:
+                # Stop before `take_shortest` pulls a request out of the middle
+                # of `waiting`: a held step must leave the order unchanged.
+                if len(self.running) >= seat_cap:
                     break
                 seq = self.admission_policy.take_shortest(self)
             else:

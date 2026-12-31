@@ -454,15 +454,17 @@ class ShortestFirstAdmission(ArrivalOrder):
         Phase 2 walks past this step are not counted: up to its bypass limit,
         one with a tier load coming or a pending lookup or shared prefix
         (P/D, whose admission gate Phase 2 also walks past, is refused at
-        startup). The count stops where
-        admission's probe stops (an allocation refusal, the remote-KV slots,
+        startup). The count stops where admission's probe stops (the seat
+        limit, an allocation refusal, the remote-KV slots of --max-num-seqs,
         an in-flight prefix wait). 0 when off, when no slot is free, or when
         the partials would be left less than one aligned chunk unit. Probes
         without recording."""
         cap = self.reserve_tokens
-        slots = sched.max_num_seqs - len(sched.running)
+        running = len(sched.running)
+        slots = sched._seat_limit() - running
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
+        counted = 0
         need = 0
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
@@ -482,7 +484,10 @@ class ShortestFirstAdmission(ArrivalOrder):
                         break
                     continue
                 cached_blocks = bm.can_allocate_memoized(seq)
-                if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
+                # Admission's remote-KV check reads --max-num-seqs, not the
+                # soft seat cap.
+                free = sched.max_num_seqs - running - counted
+                if cached_blocks < 0 or free <= sched._num_parked_remote_kv:
                     break
                 resume = cached_blocks * bm.hash_block_size
                 if seq.offload_joint.kv_prefix_tokens > resume:
@@ -501,11 +506,32 @@ class ShortestFirstAdmission(ArrivalOrder):
                 break
             need += tokens
             slots -= 1
+            counted += 1
         reserve = need
         # A partial's chunk is floored onto the grid: less room starves it.
         if budget - reserve < sched._chunk_alignment():
             return 0
         return reserve
+
+
+def dp_or_pd_refusal(config: Config) -> str | None:
+    """Why a scheduler switch measured only with DP=1 and without a P/D
+    transfer connector is refused here, None when neither applies."""
+    if config.parallel_config.data_parallel_size > 1:
+        return "data parallelism (DP > 1)"
+    from atom.kv_transfer.disaggregation.factory import (
+        PD_TRANSFER_BACKENDS,
+        KVConnectorFactory,
+    )
+
+    # The factory's own walk (any role, `multi` at any depth); a config it
+    # cannot walk (None) is the factory's error, raised building it.
+    if any(
+        name in PD_TRANSFER_BACKENDS
+        for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
+    ):
+        return "prefill/decode disaggregation (a P/D transfer connector)"
+    return None
 
 
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
@@ -544,24 +570,11 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1
         # and an offload connector (whose tier resumes and parked remote-KV
-        # requests the sort and the reserve handle).
-        from atom.kv_transfer.disaggregation.factory import (
-            PD_TRANSFER_BACKENDS,
-            KVConnectorFactory,
-        )
-
-        if config.parallel_config.data_parallel_size > 1:
-            # The sort runs before the delayer reads the queue, so it would
-            # change what a rank reports to the group.
-            refusal = "data parallelism (DP > 1)"
-        # The factory's own walk (any role, `multi` at any depth); a config it
-        # cannot walk (None) is the factory's error, raised building it.
-        elif any(
-            name in PD_TRANSFER_BACKENDS
-            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
-        ):
-            refusal = "prefill/decode disaggregation (a P/D transfer connector)"
-        else:
+        # requests the sort and the reserve handle). With DP > 1 the sort runs
+        # before the delayer reads the queue, so it would change what a rank
+        # reports to the group.
+        refusal = dp_or_pd_refusal(config)
+        if refusal is None:
             return ShortestFirstAdmission(age_s, reserve_tokens)
     else:
         if age_s > 0 or reserve_tokens > 0:

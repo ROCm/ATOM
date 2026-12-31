@@ -224,13 +224,16 @@ def load_wait_tradeoff(scheduler, loading: list) -> tuple[int, int]:
     forward no longer has to carry the loaded prefill, which hands them that
     capacity back; to first order the two cancel, so they are not counted.
 
-    Pure: no allocation, no collective, no state change. Best effort like the
-    delayer's fill signal; a wrong count costs at most the bounded wait or one
-    step of latency, never correctness.
+    Pure: no allocation, no collective, no state change. With the soft seat
+    cap on, free seats are what it would leave open now (`seat_cap`). Best
+    effort like the delayer's fill signal; a wrong count costs at most the
+    bounded wait or one step of latency, never correctness.
     """
     targets = {id(seq) for seq in loading if scheduler._still_loading(seq)}
     cost = len(scheduler.running)
-    slots = scheduler.max_num_seqs - len(scheduler.running)
+    soft = scheduler.soft_seat_cap
+    seats = scheduler.max_num_seqs if soft is None else soft.seat_cap(scheduler)[0]
+    slots = seats - len(scheduler.running)
     if not targets or slots <= 0:
         return 0, cost
     budget = scheduler.max_num_batched_tokens

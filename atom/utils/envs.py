@@ -1884,6 +1884,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
         0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
     ),
+    # Soft seat cap (0 = off): new requests take a seat only while fewer than
+    # ATOM_SCHED_SOFT_SEAT_CAP hold one, unless the waiting queue escapes it
+    # (oldest wait, queue depth, or every running request decoded far enough);
+    # then admission runs up to --max-num-seqs. ATOM_SCHED_SOFT_SEAT_TIER2 /
+    # ATOM_SCHED_SOFT_SEAT_TIER2_WAIT_MS add a second tier the first escape
+    # stops at. The 800 ms / depth 3 defaults are provisional, not tuned.
+    "ATOM_SCHED_SOFT_SEAT_CAP": lambda: int(os.getenv("ATOM_SCHED_SOFT_SEAT_CAP", "0")),
+    "ATOM_SCHED_SOFT_SEAT_ESCAPE_WAIT_MS": lambda: float(
+        os.getenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_WAIT_MS", "800")
+    ),
+    "ATOM_SCHED_SOFT_SEAT_ESCAPE_DEPTH": lambda: int(
+        os.getenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_DEPTH", "3")
+    ),
+    "ATOM_SCHED_SOFT_SEAT_ESCAPE_DECODED_TOKENS": lambda: int(
+        os.getenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_DECODED_TOKENS", "0")
+    ),
+    "ATOM_SCHED_SOFT_SEAT_TIER2": lambda: int(
+        os.getenv("ATOM_SCHED_SOFT_SEAT_TIER2", "0")
+    ),
+    "ATOM_SCHED_SOFT_SEAT_TIER2_WAIT_MS": lambda: float(
+        os.getenv("ATOM_SCHED_SOFT_SEAT_TIER2_WAIT_MS", "0")
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and

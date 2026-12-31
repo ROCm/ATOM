@@ -300,6 +300,18 @@ class TestPartialReserve:
         assert list(batch2.num_scheduled_tokens) == [BUDGET]
         assert short in sched.waiting
 
+    def test_no_reserve_while_the_soft_seat_cap_holds(self, seq_factory, monkeypatch):
+        # One seat under ATOM_SCHED_SOFT_SEAT_CAP=1, escapes off: the long prefill holds it,
+        # so no budget is left to a head Phase 2 would not admit.
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_CAP", "1")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_WAIT_MS", "0")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_DEPTH", "0")
+        sched = _reserve_sched(128)
+        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
+        assert list(batch2.req_ids) == [long_seq.id]
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+        assert short in sched.waiting
+
     def test_no_reserve_when_the_head_cannot_be_allocated(self, seq_factory):
         sched = _reserve_sched(128)
         sched.block_manager.can_allocate_memoized = lambda seq: -1
@@ -398,6 +410,19 @@ class TestPartialReserveCount:
     def test_stops_at_the_remote_kv_slots(self, seq_factory):
         sched = _reserve_sched(200)
         _partial_running(sched, seq_factory, 64)
+        sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
+        assert _reserve(sched, BUDGET) == 0
+
+    def test_parked_loads_take_no_soft_seat(self, seq_factory, monkeypatch):
+        # Admission checks parked loads against --max-num-seqs, not the soft
+        # cap: as many parked loads as free soft seats leave the head its own.
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_CAP", "4")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_WAIT_MS", "0")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_DEPTH", "0")
+        sched = _sched(BUDGET, reserve=200, blocks=800, max_len=2048, max_num_seqs=16)
+        _partial_running(sched, seq_factory, 64)
+        sched._num_parked_remote_kv = 3
+        assert _reserve(sched, BUDGET) == 64
         sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
         assert _reserve(sched, BUDGET) == 0
 
