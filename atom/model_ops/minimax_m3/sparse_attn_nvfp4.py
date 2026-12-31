@@ -32,8 +32,9 @@ kernel or the reducer. The top-k selection emits that table (``pages_per_block``
 step. Beside the BF16 output the attention can write o_proj's per-token FP8 input, as the
 FP8 path does, or its MXFP8 input. aiter decides which shapes it serves.
 
-Prefills of ``REUSE_PREFILL_MIN_ROWS`` tokens or more take aiter's reuse kernel
-instead where aiter has it (``pa_sparse_prefill_nvfp4``): a CTA walks the union of
+Prefills of ``REUSE_PREFILL_MIN_ROWS`` tokens or more take aiter's reuse kernel instead
+(``pa_sparse_prefill_nvfp4``) where aiter has it and serves the shape, but not with the
+per-token FP8 output: a CTA walks the union of
 the pages a tile of consecutive tokens selected once, over the same page table, with
 no work plan.
 """
@@ -147,7 +148,7 @@ def _flydsl_attention(
     scales through ``[rows * Hkv, group * D // 32]`` views.
 
     ``prefill``: the rows are a prefill's, which aiter's reuse kernel serves where it
-    can (`_prefill_reuse`)."""
+    can (`_prefill_reuse`), whole and without a plan: the plan owners are not used."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 

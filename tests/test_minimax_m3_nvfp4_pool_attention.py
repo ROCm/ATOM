@@ -511,12 +511,13 @@ def _prefill(mods, rows=256, kv_heads=1, scales=None, prefill=True):
 @pytest.mark.parametrize("kv_heads", [1, 4])
 def test_a_long_prefill_takes_the_reuse_kernel(mods, reuse, launches, scales, kv_heads):
     """With the arguments aiter names for MiniMax-M3.1, over the paged decode's views."""
+    named = dict(reuse.M31_PREFILL_CALL)
     _prefill(mods, kv_heads=kv_heads, scales=scales)
     assert launches == []
     args, kw = reuse.pa_sparse_prefill_nvfp4.call_args
     assert args[1].shape == (256 * kv_heads, 2, 8)
     assert kw["kv_heads"] == kv_heads
-    assert {name: kw[name] for name in reuse.M31_PREFILL_CALL} == reuse.M31_PREFILL_CALL
+    assert {name: kw[name] for name in named} == named == reuse.M31_PREFILL_CALL
     if scales:
         assert kw["quantized_pad_rows"] == 3 * kv_heads
         assert kw["quantized_output"].shape == (259 * kv_heads, 2, 8)
@@ -555,9 +556,10 @@ def test_an_aiter_without_the_kernel_is_logged_once(
 
 def test_a_broken_reuse_kernel_stops_the_start(mods, make_impl, reuse, monkeypatch):
     """Falling back would hide a broken aiter build behind a slower prefill."""
-    del reuse.pa_sparse_prefill_nvfp4_supported
-    with pytest.raises(AttributeError, match="pa_sparse_prefill_nvfp4_supported"):
-        make_impl()
+    for name in list(vars(reuse)):  # each name ATOM uses
+        with monkeypatch.context() as patch, pytest.raises(AttributeError, match=name):
+            patch.delattr(reuse, name)
+            make_impl()
     error = ModuleNotFoundError("No module named 'flydsl.new'", name="flydsl.new")
     monkeypatch.setattr(mods.attn.importlib, "import_module", Mock(side_effect=error))
     with pytest.raises(ModuleNotFoundError, match="flydsl.new"):
