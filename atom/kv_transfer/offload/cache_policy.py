@@ -1,7 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Opt-in scan-resistant eviction for LMCache's CPU tier."""
+"""Opt-in eviction policies for LMCache's CPU tier, chosen by its cache_policy.
+
+``ATOM_SLRU`` (:class:`SLRUCachePolicy`) keeps reused chunks over single-use ones.
+
+``ATOM_SLRU_PARK`` and ``ATOM_LRU_PARK`` (:class:`ParkingSLRUCachePolicy`) bound
+what a victim search costs while many chunks are pinned. LMCache searches once
+per chunk a full tier stores, under the tier's lock, and does not tell the policy
+when a pin goes. Loads that wait in a queue pin the oldest chunks, so a search
+from the cold end walks all of them again for every chunk stored.
+"""
 
 from collections import OrderedDict
 from typing import Any
@@ -13,6 +22,11 @@ LRUCachePolicy = import_inprocess(
     "lmcache.inprocess.v1.storage_backend.cache_policy.lru",
     "LRUCachePolicy",
 )
+
+# Victim searches between two looks at the parked chunks. A parked chunk that is
+# unpinned is a candidate again within this many searches, and one search pays
+# 1/this of the parked set on average.
+_RECHECK_EVERY = 64
 
 
 class SLRUCachePolicy(LRUCachePolicy):
@@ -82,8 +96,103 @@ class SLRUCachePolicy(LRUCachePolicy):
         return candidates
 
 
+class ParkingSLRUCachePolicy(SLRUCachePolicy):
+    """``SLRUCachePolicy`` that does not walk pinned chunks on every search.
+
+    A search moves each chunk it cannot evict from its queue to a parked set,
+    and looks at that set again every ``_RECHECK_EVERY`` searches, or at once
+    when the queues hold too few candidates. Parked chunks that are evictable by
+    then return to the cold end of their queue in the order they were parked.
+    While pins hold, the victims and their order are ``SLRUCachePolicy``'s. A
+    parked chunk does not count toward the protected half until it returns.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        # In park order; the value is whether the chunk was protected.
+        self._parked: OrderedDict[Any, bool] = OrderedDict()
+        self._searches = 0
+
+    def update_on_hit(self, key: Any, cache_dict: OrderedDict) -> None:
+        self._parked.pop(key, None)
+        super().update_on_hit(key, cache_dict)
+
+    def update_on_put(self, key: Any) -> None:
+        self._parked.pop(key, None)
+        super().update_on_put(key)
+
+    def update_on_force_evict(self, key: Any) -> None:
+        self._parked.pop(key, None)
+        super().update_on_force_evict(key)
+
+    def get_evict_candidates(
+        self, cache_dict: OrderedDict, num_candidates: int = 1
+    ) -> list:
+        """``SLRUCachePolicy``'s candidates, with the unevictable chunks parked."""
+        if num_candidates <= 0:
+            return []
+        self._searches += 1
+        if self._searches >= _RECHECK_EVERY:
+            self._unpark(cache_dict)
+        candidates = self._search(cache_dict, num_candidates)
+        if len(candidates) < num_candidates and self._parked:
+            self._unpark(cache_dict)
+            candidates = self._search(cache_dict, num_candidates)
+        return candidates
+
+    def _search(self, cache_dict: OrderedDict, num_candidates: int) -> list:
+        """Walk the queues from the cold end, parking what cannot be evicted."""
+        candidates = []
+        for protected, queue in ((False, self._probationary), (True, self._protected)):
+            stale, unevictable = [], []
+            for key in queue:
+                cache = cache_dict.get(key)
+                if cache is None:
+                    stale.append(key)
+                elif not cache.can_evict:
+                    unevictable.append(key)
+                else:
+                    candidates.append(key)
+                    if len(candidates) == num_candidates:
+                        break
+            for key in stale:
+                del queue[key]
+            for key in unevictable:
+                del queue[key]
+                self._parked[key] = protected
+            if len(candidates) == num_candidates:
+                break
+        return candidates
+
+    def _unpark(self, cache_dict: OrderedDict) -> None:
+        """Return the parked chunks that are evictable now to the cold end of
+        their queues, and drop those the backend removed."""
+        self._searches = 0
+        # Backwards, so that the first one parked ends up coldest.
+        for key, protected in reversed(list(self._parked.items())):
+            cache = cache_dict.get(key)
+            if cache is not None and not cache.can_evict:
+                continue
+            del self._parked[key]
+            if cache is not None:
+                queue = self._protected if protected else self._probationary
+                queue[key] = None
+                queue.move_to_end(key, last=False)
+
+
+class ParkingLRUCachePolicy(ParkingSLRUCachePolicy):
+    """LMCache's ``LRU`` order with parking: a hit protects nothing, it makes the
+    chunk the most recent one."""
+
+    def update_on_hit(self, key: Any, cache_dict: OrderedDict) -> None:
+        super().update_on_hit(key, cache_dict)
+        self._protected.pop(key, None)
+        self._probationary[key] = None
+        self._probationary.move_to_end(key)
+
+
 def register_slru_policy() -> None:
-    """Register ATOM_SLRU through LMCache's public policy registry."""
+    """Register ATOM's policies through LMCache's public policy registry."""
     POLICY_MAPPING = import_inprocess(
         "lmcache.v1.storage_backend.cache_policy",
         "lmcache.inprocess.v1.storage_backend.cache_policy",
@@ -91,3 +200,5 @@ def register_slru_policy() -> None:
     )
 
     POLICY_MAPPING["ATOM_SLRU"] = SLRUCachePolicy
+    POLICY_MAPPING["ATOM_SLRU_PARK"] = ParkingSLRUCachePolicy
+    POLICY_MAPPING["ATOM_LRU_PARK"] = ParkingLRUCachePolicy
