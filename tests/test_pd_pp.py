@@ -3172,6 +3172,44 @@ def test_slot_transfer_gathers_index_pages_onto_the_dcp_plan(_no_cuda_stream):
     assert not any(index_src <= src < 2 * index_src for src, _, _ in writes)
 
 
+def test_slot_transfer_stages_both_fp4_index_planes(_no_cuda_stream):
+    """The slot path stages an FP4 index layer's e8m0 scale region like its data
+    region; sent per token instead, `_dcp_token_unit` would refuse it."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.types import INDEX_SCALE_ROLE
+
+    scale_src = 2 << 20
+    connector, request, writes = _sparse_pp_stage(mc)
+    connector._block_regions.append((scale_src, 16 * 8))
+    connector._per_block_bytes_list.append(16 * 8)
+    connector._block_region_roles.append(INDEX_SCALE_ROLE)
+    connector._block_head_major_runs.append(None)
+    connector._block_region_consumer_indices.append(5)
+    request["consumer_block_base_addrs"] += [5 << 22, 6 << 22]
+    request["consumer_block_bpb"] += [16 * 8, 16 * 8]
+    request["consumer_region_roles"] += [INDEX_SCALE_ROLE] * 2
+
+    assert mc.MooncakeConnector._execute_block_slot_transfer(
+        connector,
+        request,
+        "consumer:1234",
+        [0, 1, 2, 3],
+        [1, 2],
+        {"slot_index": 5},
+        "req-1",
+        kv_cache_ready_event=object(),
+    )
+
+    staged = [
+        call.args[1:4]
+        for call in connector._execute_staged_index_layer_chunk.call_args_list
+    ]
+    assert staged == [(1, 4 << 22, 16 * 144), (2, 6 << 22, 16 * 8)]
+    assert not any(scale_src <= src < 2 * scale_src for src, _, _ in writes)
+
+
 def test_index_regions_without_staging_name_the_backend_opt_out():
     """A pooled index opts out of staging; the refusal says so, not misconfig."""
     mc = pytest.importorskip(
