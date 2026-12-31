@@ -40,7 +40,7 @@ def _builder(runner, dcp_world_size=8, kv_shuffled=True):
         aiter_mla.AiterMLAMetadataBuilder
     )
     builder.model_runner = runner
-    builder.dcp_world_size = dcp_world_size
+    builder.dcp_rank, builder.dcp_world_size = 0, dcp_world_size
     builder.kv_shuffled = kv_shuffled
     builder.attn_prefill_chunk_size = 16
     builder.block_ratio = 1
@@ -141,8 +141,8 @@ def test_the_layers_are_scanned_once():
 
     runner = _runner(Counted([_mla(True)]), drafter=_dspark())
     builder = _builder(runner)
-    assert builder._has_dense_prefill_layer is False
-    assert builder._has_dense_prefill_layer is False
+    assert builder._has_dense_mla_layer is False
+    assert builder._has_dense_mla_layer is False
     assert len(scans) == 1
 
 
@@ -162,7 +162,7 @@ def test_the_skip_comes_after_the_sparse_and_token_metadata(monkeypatch):
     builder._sparse_prefill_work_plan = lambda *a: done.append("plan")
     builder._finish_prefill_index_rows = lambda *a: done.append("rows")
     staged = SimpleNamespace(
-        index_rows=SimpleNamespace(passes=None),
+        index_rows=SimpleNamespace(rows=1, passes=None),
         sparse_counts=[1],
         pcp_split=False,
         total_kv=80,

@@ -163,3 +163,81 @@ def test_fp8_template_with_many_keys_per_row(heads, rows):
             rtol=0,
         )
         torch.testing.assert_close(lse[live], ref_lse[live], atol=0.02, rtol=0.01)
+
+
+@pytest.mark.parametrize("max_q", [1, 8])
+@pytest.mark.parametrize("dtype_name", ["bf16", "fp8"])
+@pytest.mark.parametrize("heads", [96, 128])
+def test_head_split_and_no_reduce_against_whole_rows(
+    heads, max_q, dtype_name, monkeypatch
+):
+    """On identical inputs: the whole-row template without AITER's reduce is
+    bit-identical to it with the reduce, and the head-split template
+    (ATOM_MLA_DCP_DECODE_HEAD_SPLIT, 16-head rows) matches the whole rows,
+    eager and in a replayed graph."""
+    dtype = dtypes.fp8 if dtype_name == "fp8" else torch.bfloat16
+    rows = 32  # at the BF16 floor; 32 x 8 groups still fit one wave at 128 heads
+    ns = {
+        "Builder": aiter_mla.AiterMLAMetadataBuilder,
+        "Attention": attention_mla.MLAAttention,
+        "DecodeHeadSplit": aiter_mla.DecodeHeadSplit,
+    }
+    _, whole, layer = setup(ns, rows, max_q, dtype, "cuda", heads=heads)
+    _, split, _ = setup(ns, rows, max_q, dtype, "cuda", heads=heads, head_split=True)
+    assert whole.sparse_dcp_decode_plan[5] is None
+    assert split.sparse_dcp_decode_plan[5].num_head_groups == heads // 16
+    prefix = "sparse_mtp_" if max_q > 1 else ""
+    assert int(getattr(split, prefix + "work_indptr")[-1]) == rows * heads // 16
+    torch.manual_seed(94)
+    q = (torch.randn(rows + 2, heads, 576, device="cuda") / 4).to(dtype)
+    kv = (torch.randn(97, 1, 576, device="cuda") / 4).to(dtype)
+    layer.scale = 576**-0.5
+
+    selection(whole, rows, 0, "cuda")
+    split.dcp_sparse_kv_indptr = whole.dcp_sparse_kv_indptr
+    split.sparse_kv_indices = whole.sparse_kv_indices
+
+    def select(owner):
+        # In place: a replayed graph reads the captured tensors.
+        picked = SimpleNamespace()
+        selection(picked, rows, owner, "cuda")
+        whole.dcp_sparse_kv_indptr.copy_(picked.dcp_sparse_kv_indptr)
+        whole.sparse_kv_indices.copy_(picked.sparse_kv_indices)
+        return whole.dcp_sparse_kv_indptr.diff() > 0
+
+    live = select(0)
+    no_reduce = layer._forward_decode(q, kv, whole, return_lse=True)
+    decode = attention_mla.mla_decode_fwd
+    with monkeypatch.context() as m:
+        m.setattr(
+            attention_mla,
+            "mla_decode_fwd",
+            lambda *a, **kw: decode(*a, **{**kw, "has_partials": True}),
+        )
+        reduced = layer._forward_decode(q, kv, whole, return_lse=True)
+    for a, b in zip(no_reduce, reduced, strict=True):
+        assert torch.equal(a[:rows][live].float(), b[:rows][live].float())
+
+    layer._forward_decode(q, kv, split, return_lse=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, lse = layer._forward_decode(q, kv, split, return_lse=True)
+    for owner in range(3):
+        live = select(owner)
+        graph.replay()
+        expected, expected_lse = layer._forward_decode(q, kv, whole, return_lse=True)
+        torch.testing.assert_close(
+            out[:rows][live].float(),
+            expected[:rows][live].float(),
+            atol=0.015,
+            rtol=0.03,
+        )
+        torch.testing.assert_close(
+            lse[:rows][live], expected_lse[:rows][live], atol=0.02, rtol=0.01
+        )
+        if dtype == torch.bfloat16:
+            ref, ref_lse = reference(q[:rows], kv, split, 512, layer.scale)
+            torch.testing.assert_close(
+                out[:rows][live].float(), ref[live], atol=0.015, rtol=0.03
+            )
+            torch.testing.assert_close(lse[:rows][live], ref_lse[live])

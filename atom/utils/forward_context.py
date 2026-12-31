@@ -25,6 +25,7 @@ from atom.utils.tbo.ubatching import sync_dp_metadata
 if TYPE_CHECKING:
     from atom.distributed.pcp_utils import PcpBalGroup
     from atom.model_ops.dcp_ops import DcpSparsePrefillKV
+    from atom.model_ops.dsa_row_parallel import DsaRowParallel
     from atom.model_ops.indexer import IndexRows
 
 
@@ -711,9 +712,11 @@ class AttentionMetaData:
     # Recorded when a "q" prefill's indexer writes the three above on a side
     # stream; the layer's sparse MLA waits on it and clears it.
     index_exchange_done: torch.cuda.Event | None = None
-    # A DCP sparse prefill taking the "kv" transport: the step's gathered-KV
-    # layout; None takes "q".
-    dcp_sparse_prefill_kv: "DcpSparsePrefillKV | None" = None
+    # A DCP sparse prefill's transport, picked by the attention builder each
+    # step: None takes "q"; the step's gathered-KV layout takes "kv"; a
+    # `DsaRowParallel` (atom/model_ops/dsa_row_parallel.py) runs the step
+    # row-parallel over that gathered KV.
+    dcp_sparse_prefill_kv: "DcpSparsePrefillKV | DsaRowParallel | None" = None
     # Whether this prefill runs sparse (DSA) MLA, decided once a step by the
     # attention builder: the indexer, MLA and PCP all follow it.
     run_sparse: bool = False
@@ -737,7 +740,9 @@ class AttentionMetaData:
     reduce_final_map: torch.Tensor | None = None
     reduce_partial_map: torch.Tensor | None = None
     # The step's native whole-row sparse DCP decode or verify template:
-    # (rows, heads, dtype_q, dtype_kv, fallback work buffers), else None.
+    # (rows, heads, dtype_q, dtype_kv, fallback work buffers, head split), else
+    # None. The head split is the `DecodeHeadSplit` whose 16-head rows the
+    # template planned, else None.
     sparse_dcp_decode_plan: tuple | None = None
 
     # The model's decode round's share of this step (`RoundService`): set once

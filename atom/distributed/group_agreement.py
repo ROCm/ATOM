@@ -42,6 +42,20 @@ def group_agree(ok: bool, group) -> bool:
     return not group_max(int(not ok), group)
 
 
+def kv_ready_barrier(world_cpu_group) -> None:
+    """Wait until every rank has built its KV cache: this rank's device work,
+    then a barrier on the world CPU group.
+
+    Not a device barrier on the default group: where this is that group's only
+    device collective (no mixed prefill-decode profile, no PP, TP on one node),
+    RCCL would build a whole communicator for it after the KV budget is set.
+    Where the default group has other device collectives it builds one anyway,
+    so the CPU wait is never worse.
+    """
+    torch.cuda.synchronize()
+    dist.barrier(group=world_cpu_group)
+
+
 def agree_kv_budget(
     free: int,
     available_for_kv_budget: int,

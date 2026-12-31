@@ -69,6 +69,26 @@ def _sole_owner_refcount() -> int:
 _SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
 
 
+def take_unshared(items: deque, limit: int | None) -> list[Any]:
+    """Up to ``limit`` (None: no limit) items of ``items`` that nothing else
+    holds, in one pass from the front that puts each shared item it passes
+    back at the end; the pass stops once it has ``limit``.
+
+    `_SOLE_OWNER_REFCOUNT` is calibrated for ``item``'s shape here (one local
+    variable), so this is its only reader.
+    """
+    unshared = []
+    for _ in range(len(items)):
+        if limit is not None and len(unshared) >= limit:
+            break
+        item = items.popleft()
+        if sys.getrefcount(item) <= _SOLE_OWNER_REFCOUNT:
+            unshared.append(item)
+        else:
+            items.append(item)
+    return unshared
+
+
 class _ProducerFences:
     """Interprocess producer events reused across steps (forward thread only).
 
@@ -100,9 +120,11 @@ class _ProducerFences:
         self._records[slot] += 1
         return event
 
-    def release_retired(self) -> None:
-        """Drop replaced events; pending transfers keep their own references."""
-        self._retired.clear()
+    def release_retired(self) -> list[Any]:
+        """Let go of replaced events and return them, for a caller that keeps
+        them longer; pending transfers keep their own references."""
+        retired, self._retired = self._retired, []
+        return retired
 
 
 class _TransferThread:
@@ -202,17 +224,8 @@ class _TransferThread:
         One LMCache still holds waits for its next submission rather than
         leave the drop to that submission, on this thread.
         """
-        unshared = []
         with self._spent_lock:
-            for _ in range(len(self._returned)):
-                if limit is not None and len(unshared) >= limit:
-                    break
-                future = self._returned.popleft()
-                if sys.getrefcount(future) <= _SOLE_OWNER_REFCOUNT:
-                    unshared.append(future)
-                else:
-                    self._returned.append(future)
-        return unshared
+            return take_unshared(self._returned, limit)
 
     def request_round(self) -> int:
         """Ask for a round after the submission in progress; its number."""

@@ -195,12 +195,14 @@ def _finisher(monkeypatch, mode, prefix=""):
     seen = []
     b = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
     b._dcp_sparse_prefill_mode = mode
-    b.dcp_world_size = 1
+    b.dcp_rank, b.dcp_world_size = 0, 1
     b.sparse_prefill_num_heads = 64
     b.attn_prefill_chunk_size = 0
     b.kv_shuffled = False
     b.model_runner = SimpleNamespace(forward_vars={})
-    staged = SimpleNamespace(index_rows=SimpleNamespace(passes=None), pcp_split=False)
+    staged = SimpleNamespace(
+        index_rows=SimpleNamespace(rows=3, passes=None), pcp_split=False
+    )
     staged.total_kv, staged.sparse_counts = None, np.ones(3)
     b._sparse_prefill_staged = {prefix: staged}
     b._sparse_prefill_work_plan = lambda md, prefix, heads, *a, **k: seen.append(
@@ -772,6 +774,7 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
         lambda: SimpleNamespace(
             attn_metadata=md,
             context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
+            tr_graph=None,
         ),
     )
     args = dict.fromkeys(inspect.signature(f.sparse_attn_indexer).parameters)

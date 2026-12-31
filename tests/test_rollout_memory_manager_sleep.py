@@ -773,7 +773,18 @@ def test_allocate_kv_cache_takes_its_barrier_only_when_asked(
     )
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: barriers.append(1))
+    # The barrier is the world's CPU group's; the TP group is a different one.
+    world = SimpleNamespace(cpu_group=object())
+    monkeypatch.setattr(model_runner, "get_world_group", lambda: world)
+    monkeypatch.setattr(
+        model_runner, "get_tp_group", lambda: SimpleNamespace(cpu_group=object())
+    )
+
+    def kv_ready_barrier(group):
+        assert group is model_runner.get_world_group().cpu_group
+        barriers.append(1)
+
+    monkeypatch.setattr(model_runner, "kv_ready_barrier", kv_ready_barrier)
 
     assert runner.allocate_kv_cache(7, barrier=barrier) is True
     assert runner.config.num_kvcache_blocks == 7
