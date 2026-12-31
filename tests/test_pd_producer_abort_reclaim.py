@@ -1102,6 +1102,17 @@ def _run_listener_on(worker, monkeypatch, messages):
         worker._write_listener()
 
 
+def test_the_write_listener_stamps_a_requests_receipt(rig, monkeypatch):
+    request = rig.write_request(rig.finish_prefill())
+    rig.advance(5.0)
+    submitted = []
+    submit = SimpleNamespace(submit=lambda _, data: submitted.append(data))
+    rig.worker._side_channel_port, rig.worker._send_executor = 0, submit
+    message = (mc.MSG_WRITE_REQUEST, mc.msgpack.dumps(request))
+    _run_listener_on(rig.worker, monkeypatch, [message])
+    assert [data["_received_at"] for data in submitted] == [mc.time.monotonic()]
+
+
 def test_pp_the_stages_hear_each_other_on_their_write_listeners(pp, monkeypatch):
     seq = pp.finish_prefill()
     pp.mail_held = True

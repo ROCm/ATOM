@@ -3,69 +3,44 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """`background_observer`: one thread a process observes what others queue."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from atom.metrics import background
 
 
-@pytest.fixture
-def started_threads(monkeypatch, tmp_path):
-    """A process with a metrics directory and no observer yet; the options of
-    each thread it starts."""
-    started = []
-
-    class _Thread:
-        def __init__(self, **options):
-            self.options = options
-
-        def start(self):
-            started.append(self.options)
-
-    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
-    monkeypatch.setattr(background.threading, "Thread", _Thread)
+def test_one_thread_observes_what_others_queued(monkeypatch, tmp_path, caplog):
+    """Once a second, and only with a metrics directory. A failure loses its own
+    observation, and only the first is logged."""
+    thread = MagicMock()
+    monkeypatch.setattr(background.threading, "Thread", thread)
     monkeypatch.setattr(background, "_observer", None)
-    return started
-
-
-def test_a_process_has_one_observer_and_only_with_a_metrics_directory(
-    started_threads, monkeypatch, tmp_path
-):
-    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR")
+    monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
     assert background.background_observer() is None
-    assert started_threads == []
     monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
     observer = background.background_observer()
     assert background.background_observer() is observer
-    [thread] = started_threads
-    assert thread["daemon"] is True
+    thread.return_value.start.assert_called_once_with()
+    assert thread.call_args.kwargs["daemon"] is True
 
-
-def test_the_thread_observes_each_second_and_warns_once_of_failures(
-    started_threads, monkeypatch, caplog
-):
-    observer = background.background_observer()
+    fail = MagicMock(side_effect=OSError("metrics directory removed"))
     observed, slept = [], []
 
-    class _Stop(Exception):
-        pass
-
-    def fail(value):
-        raise OSError("metrics directory removed")
+    def observe(n):
+        observed.append(n)
+        observer.later(fail)
+        observer.later(observe, n + 1)  # as a collection that starts here would
 
     def sleep(seconds):
-        """The first two rounds have a failing observation before a good one."""
-        assert len(observed) == len(slept), "observed outside the thread's round"
+        assert observed == list(range(len(slept)))
         slept.append(seconds)
         if len(slept) > 3:
-            raise _Stop
-        if len(slept) < 3:
-            observer.later(fail, "lost")
-        observer.later(observed.append, len(slept))
+            raise SystemExit
 
+    observer.later(observe, 0)
     monkeypatch.setattr(background.time, "sleep", sleep)
-    [thread] = started_threads
-    with pytest.raises(_Stop):
-        thread["target"]()
+    with pytest.raises(SystemExit):
+        thread.call_args.kwargs["target"]()
     assert slept == [1.0] * 4
-    assert observed == [1, 2, 3]
     assert caplog.text.count("A metric was not recorded") == 1

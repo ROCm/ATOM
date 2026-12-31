@@ -58,9 +58,8 @@ def _observe(rank):
             pass
         complete_event(gpu, milliseconds=8 * (rank + 1))
         gpu.poll()  # The last forward must be published without another forward.
-    send = SendTimer(0.0, clock=iter((0.01, 0.02, 0.05, 0.06)).__next__)
-    for _ in range(3):
-        send.mark()
+    send = SendTimer(0.0)
+    send.marks = [0.0, 0.125, 0.25, 0.375, 0.5 + rank]
     observer = background_observer()
     PDSendMetrics(observer, dp_rank=0, pp_rank=1, tp_rank=rank).record(send, ok=True)
     observer.flush()
@@ -129,26 +128,13 @@ def _run_node():
                 assert first[(name + "_sum", gpu_labels)] == pytest.approx(
                     0.008 * (rank + 1)
                 )
-        # Each send worker's process exports its own rank's series.
-        send_labels = (
-            ("dp_rank", "0"),
-            ("outcome", "ok"),
-            ("phase", "total"),
-            ("pp_rank", "1"),
-            ("tp_rank", str(rank)),
-        )
-        assert first[("atom:pd_send_phase_seconds_count", send_labels)] == 1
-        assert first[("atom:pd_send_phase_seconds_sum", send_labels)] == pytest.approx(
-            0.06
-        )
-    failed = {
-        (dict(labels)["tp_rank"], dict(labels)["phase"]): value
+    # Each send worker's process exports its own rank's sends, and failures from zero.
+    sends = {
+        dict(labels)["tp_rank"] + dict(labels)["outcome"]: value
         for (name, labels), value in first.items()
-        if name == "atom:pd_send_phase_seconds_count"
-        and ("outcome", "failed") in labels
+        if name == "atom:pd_send_phase_seconds_sum" and ("phase", "total") in labels
     }
-    # Each rank exports its failures from zero, and only those.
-    assert failed == {("0", "total"): 0, ("1", "total"): 0}
+    assert sends == {"0ok": 0.5, "1ok": 1.5, "0failed": 0, "1failed": 0}
 
     server, thread = start_metrics_server("127.0.0.1", 0)
     try:
