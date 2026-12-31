@@ -5,6 +5,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,50 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / ".github/scripts/atomesh"
+
+
+def nightly_cell(env, model, case):
+    with tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / "matrix.json"
+        subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "pd_matrix.py"),
+                "--suite=nightly",
+                f"--model={model}",
+                f"--case={case}",
+                f"--output={output}",
+            ],
+            cwd=ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        (cell,) = json.loads(output.read_text())["include"]
+        return cell
+
+
+def submit_exports(cell, env):
+    """Run pd_submit.sh's export block on a cell and return what it exports."""
+    source = (SCRIPTS / "pd_submit.sh").read_text()
+    marker = "python3 - <<'PY'\n"
+    start = source.index(marker) + len(marker)
+    result = subprocess.run(
+        [sys.executable, "-c", source[start : source.index("\nPY\n", start)]],
+        env=dict(env, CELL_JSON=json.dumps(cell)),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    exports = {}
+    for line in result.stdout.splitlines():
+        if line.startswith("export "):
+            key, _, value = shlex.split(line)[1].partition("=")
+            exports[key] = value
+    return exports
 
 
 class V4RoutingTest(unittest.TestCase):
@@ -27,6 +72,7 @@ class V4RoutingTest(unittest.TestCase):
             ATOMESH_LOG_ROOT="/logs",
             ATOMESH_NODE_POOL="pit2-p03-g13,pit2-p03-g27",
             ATOMESH_1P1D_NODES="",
+            ATOMESH_2P1D_NODES="",
             ATOMESH_PD_RANK_MAPPING_POLICY="none",
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -50,9 +96,22 @@ class V4RoutingTest(unittest.TestCase):
                 timeout=30,
             )
             cls.cells = json.loads(output.read_text())["include"]
+        cls.dpa_2p1d = nightly_cell(
+            cls.env, "MiniMax-M3-MXFP4", "minimax-m3-fp4-2p1d-dpa-tp4"
+        )
+        cls.agentic_2p1d = nightly_cell(
+            cls.env,
+            "Kimi-K3-MXFP4",
+            "kimi-k3-mxfp4-2p1d-tp8-dcp8-agentic-lmcache-1m-c72",
+        )
         source = (SCRIPTS / "pd_server_atom.sh").read_text()
         functions = []
-        for name in ("has_cli_flag", "is_agentic_dpa", "start_router"):
+        for name in (
+            "has_cli_flag",
+            "is_agentic_dpa",
+            "is_agentic_multi_prefill",
+            "start_router",
+        ):
             start = source.index(f"{name}() {{")
             functions.append(source[start : source.index("\n}\n", start) + 3])
         cls.script = "\n".join(functions) + """
@@ -63,23 +122,26 @@ decode_args=(--decode http://decode:8020)
 start_router
 """
 
-    def router_args(self, cell, policy=None, kind=None, role_policies=True):
-        service = cell["service"]
-        # As pd_submit.sh passes them; without them the harness picks its own.
-        roles = service["router"] if role_policies else {}
+    def router_args(
+        self, cell, policy=None, kind=None, role_policies=True, rank_mapping="none"
+    ):
+        exports = submit_exports(cell, self.env)
+        # Without the role policies the harness picks its own.
+        roles = exports if role_policies else {}
         result = subprocess.run(
             ["bash", "-eu", "-c", self.script],
             cwd=ROOT,
             env=dict(
                 self.env | cell["env"]["common"],
-                ROUTER_POLICY=policy or service["router"]["policy"],
-                ROUTER_PREFILL_POLICY=roles.get("prefill_policy", ""),
-                ROUTER_DECODE_POLICY=roles.get("decode_policy", ""),
+                ROUTER_POLICY=policy or exports["ROUTER_POLICY"],
+                ROUTER_PREFILL_POLICY=roles.get("ROUTER_PREFILL_POLICY", ""),
+                ROUTER_DECODE_POLICY=roles.get("ROUTER_DECODE_POLICY", ""),
                 ATOMESH_MESH_BINARY="/test/atomesh",
-                ATOM_PD_RANK_MAPPING_POLICY="none",
-                BENCHMARK_KIND=kind or cell["benchmark"]["kind"],
-                PREFILL_EXTRA_SERVER_ARGS=service["prefill"]["extra_args"],
-                DECODE_EXTRA_SERVER_ARGS=service["decode"]["extra_args"],
+                ATOM_PD_RANK_MAPPING_POLICY=rank_mapping,
+                BENCHMARK_KIND=kind or exports["BENCHMARK_KIND"],
+                PREFILL_EXTRA_SERVER_ARGS=exports["PREFILL_EXTRA_SERVER_ARGS"],
+                DECODE_EXTRA_SERVER_ARGS=exports["DECODE_EXTRA_SERVER_ARGS"],
+                xP=exports["PREFILL_WORKERS"],
                 ROUTER_PORT="8000",
                 PROMETHEUS_PORT="29100",
                 RUNTIME_LOG_DIR="/tmp",
@@ -185,9 +247,11 @@ start_router
         ]
         for policy, prefill, decode, want_prefill, want_decode in cases:
             with self.subTest(policy=policy, prefill=prefill, decode=decode):
-                cell["service"]["router"] = dict(
-                    policy=policy, prefill_policy=prefill, decode_policy=decode
-                )
+                cell["service"]["router"] = {
+                    "policy": policy,
+                    "prefill_policy": prefill,
+                    "decode_policy": decode,
+                }
                 args = self.router_args(cell)
                 # Without --prefill-policy, prefill falls back to --policy dp_sticky.
                 main = "dp_sticky" if policy == "random" else policy
@@ -195,11 +259,35 @@ start_router
                 if want_prefill is None:
                     self.assertNotIn("--prefill-policy", args)
                 else:
-                    self.assertEqual(args[args.index("--prefill-policy") + 1], want_prefill)
+                    self.assertEqual(
+                        args[args.index("--prefill-policy") + 1], want_prefill
+                    )
                 self.assertEqual(args[args.index("--decode-policy") + 1], want_decode)
                 self.assertIn("--dp-aware", args)
                 # cache_aware thresholds go out whenever one role still uses cache_aware.
                 self.assertEqual("--cache-threshold" in args, policy == "cache_aware")
+
+    def test_dpa_2p1d_case_names_both_role_policies(self):
+        for mapping in ("none", "idx2idx"):
+            with self.subTest(rank_mapping=mapping):
+                args = self.router_args(self.dpa_2p1d, rank_mapping=mapping)
+                self.assertEqual(args[args.index("--policy") + 1], "random")
+                self.assertEqual(args[args.index("--prefill-policy") + 1], "agentic")
+                self.assertEqual(args[args.index("--decode-policy") + 1], "least_load")
+                # The one decode server's DP ranks are routing targets only
+                # under idx2idx; with none, least_load has a single candidate.
+                self.assertEqual("--dp-aware" in args, mapping == "idx2idx")
+
+    def test_multi_prefill_agentic_case_keeps_or_replaces_sticky_prefill(self):
+        args = self.router_args(self.agentic_2p1d)
+        self.assertEqual(args[args.index("--policy") + 1], "random")
+        self.assertEqual(args[args.index("--prefill-policy") + 1], "dp_sticky")
+        self.assertNotIn("--decode-policy", args)
+        cell = json.loads(json.dumps(self.agentic_2p1d))
+        cell["service"]["router"]["prefill_policy"] = "agentic"
+        args = self.router_args(cell)
+        self.assertEqual(args.count("--prefill-policy"), 1)
+        self.assertEqual(args[args.index("--prefill-policy") + 1], "agentic")
 
     def test_non_agentic_policy_is_preserved(self):
         args = self.router_args(

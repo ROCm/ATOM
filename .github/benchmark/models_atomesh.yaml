@@ -1892,6 +1892,11 @@ models:
 
         - name: minimax-m3-fp4-2p1d-dpa-tp4
           # Drop these two keys to restore --policy random on both sides.
+          # least_load spreads decode over DP ranks only with --dp-aware, which this
+          # non-agentic case gets only under idx2idx rank mapping (atomesh-cicd-mi350,
+          # the nightly runner); elsewhere the one decode server is its only candidate.
+          # Prefix caching is off here, so agentic's prefix credit is not real reuse:
+          # the case measures its load term across the two prefill servers.
           router:
             prefill_policy: agentic
             decode_policy: least_load
