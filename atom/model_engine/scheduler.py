@@ -7570,6 +7570,10 @@ class Scheduler:
                 ready.append(seq)
             else:
                 blocked.append(seq)
+        if self._num_receives_ahead:
+            # Receives ahead: the ready group keeps request arrival order, so
+            # the order receives land in never reverses it.
+            ready = deque(sorted(ready, key=lambda seq: seq.id))
         self.waiting.clear()
         self.waiting.extend(ready)
         self.waiting.extend(blocked)

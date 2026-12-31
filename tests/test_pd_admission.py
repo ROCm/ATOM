@@ -1917,6 +1917,25 @@ def test_a_duplicate_completion_does_not_outlive_a_resumed_landed_receive(build)
     assert sched.finished_recving_kv_req_ids == []
 
 
+def test_completions_out_of_arrival_order_keep_arrival_order_for_a_slot(build):
+    """A is pulled before B; B lands first, then A. When one slot frees, A
+    takes it, as it arrived."""
+    sched, request, running = full(build, 2)
+    first, second = request(), request()
+    sched.add(first)
+    sched.schedule()
+    sched.add(second)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(receive_success(second))
+    sched.schedule()  # second lands first, every slot taken
+    sched._update_from_kv_xfer_finished(receive_success(first))
+    sched.schedule()  # first lands later, still no slot
+    finish(sched, running[0])
+    batch, _ = sched.schedule()
+    assert first.id in batch.req_ids
+    assert second.id not in batch.req_ids
+
+
 def test_a_landed_receive_waiting_for_a_slot_is_recorded_once(build):
     """Parked while every slot runs: the completion list drops it at once, so
     the ticks after see no completion; it resumes in the tick a slot frees."""
