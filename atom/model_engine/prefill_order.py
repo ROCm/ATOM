@@ -373,9 +373,10 @@ class ShortestFirstAdmission(ArrivalOrder):
         blocks longer), preemption victims (`Scheduler.preempt` put them back
         at the head after KV pressure freed their blocks: requests admitted
         ahead would take the KV they need) with the requests that have waited
-        at least the age cap or carry no arrival stamp (so no request
-        starves, with a cap below the P/D connector's own admission timeout:
-        `chunked_admission_timeout_s`), the rest by the prefill tokens they would compute -- the
+        at least the age cap or carry no arrival stamp (so the sort starves
+        no request, with a cap below the P/D connector's own admission timeout,
+        `chunked_admission_timeout_s`; what admission holds back is passed as in
+        arrival order), the rest by the prefill tokens they would compute -- the
         prompt from where Phase 2 starts past the memoised HBM prefix probe,
         as the reserve counts it, or the whole prompt when the probe refuses
         --, then requests parked for a remote/tier load, behind as Phase 2
