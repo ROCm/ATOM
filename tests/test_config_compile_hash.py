@@ -216,3 +216,20 @@ def test_one_split_written_two_ways_hashes_alike(monkeypatch):
 
 def test_pp1_adds_nothing_to_the_hash(monkeypatch):
     assert "'pp_layers'" not in _hashed_factors(monkeypatch)
+
+
+def test_vllm_plugin_keys_the_split_on_vllms_pp_size(monkeypatch):
+    # The vLLM plugin leaves Config.pipeline_parallel_size at 1 and passes vLLM's
+    # ParallelConfig, whose hash has the PP size but not the partition; its
+    # multimodal hf_config keeps the layer count on text_config.
+    text = SimpleNamespace(num_hidden_layers=8, num_attention_heads=8)
+    plugin = {
+        "parallel_config": SimpleNamespace(
+            pipeline_parallel_size=2, compute_hash=lambda: "vllm-parallel"
+        ),
+        "hf_config": SimpleNamespace(text_config=text),
+    }
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    even = _hash(**plugin)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "5,3")
+    assert _hash(**plugin) != even
