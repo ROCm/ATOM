@@ -220,19 +220,22 @@ class EngramStaging:
         """Publish a step's looked-up ``rows`` (`_rows`'s), on the current
         stream, ``stream``: reassembled over TP by one all-gather where the
         private collective serves, each layer's `done` recorded once its rows
-        are complete."""
+        are complete (skipped when `_inline` is set, where stream order orders
+        the consumer)."""
         host = self.host
         if self.collective is None:
             for i, layer in enumerate(host.layer_ids):
                 if host._tp_group is None:
                     host.buffers[layer].gpu[:width].copy_(rows[i])
-                self.done[layer].record(stream)
+                if not self._inline:
+                    self.done[layer].record(stream)
         if self.collective is not None:
             self.collective.all_gather_reg(
                 rows, out=self._gathered(width), dim=rows.dim() - 1
             )
-            for layer in host.layer_ids:
-                self.done[layer].record(stream)
+            if not self._inline:
+                for layer in host.layer_ids:
+                    self.done[layer].record(stream)
 
     def prepare(self, step, width):
         """Name the forward's inputs (`EngramStep`); `start` launches on them."""
@@ -339,7 +342,8 @@ class EngramStaging:
 
     def consume(self, layer, width):
         host = self.host
-        torch.cuda.current_stream(host.device).wait_event(self.done[layer])
+        if not self._inline:
+            torch.cuda.current_stream(host.device).wait_event(self.done[layer])
         if host._tp_group is not None and self.collective is None:
             out = self._rows(width)[host.layer_ids.index(layer)]
             out = host._tp_group.all_gather(out, use_custom=True, dim=1)

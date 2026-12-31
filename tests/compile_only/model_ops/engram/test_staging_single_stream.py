@@ -106,12 +106,18 @@ def test_the_rows_mark_each_layer_on_the_stream_publishing_them():
     s.collective = None
     s.stream = Mock(name="side")
     s.done = {2: Mock(), 5: Mock()}
+    s._inline = False
     compute = Mock(name="compute")
-    s._assemble(4, s._rows(4), compute)  # an inline step's, its snapshot's rows
+    s._assemble(4, s._rows(4), compute)
     for event in s.done.values():
         event.record.assert_called_once_with(compute)
     for event in s.done.values():
         event.reset_mock()
+    s._inline = True
+    s._assemble(4, s._rows(4), compute)  # inline: compute stream order suffices
+    for event in s.done.values():
+        event.record.assert_not_called()
+    s._inline = False
     s._lookup(4)  # a forked step's, on the side stream
     for event in s.done.values():
         event.record.assert_called_once_with(s.stream)
