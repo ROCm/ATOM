@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 from atom.kv_transfer.disaggregation.factory import (
     _DEFAULT_BACKEND,
@@ -109,13 +109,36 @@ def disaggregated_kv_role(config) -> str | None:
     return None
 
 
+class PDRoles(NamedTuple):
+    """The roles this config's P/D transports put the engine in (`pd_roles`)."""
+
+    #: A P/D transport leaf on ``kv_producer`` (the default role): a prefill
+    #: server.
+    producer: bool
+    #: A P/D transport leaf on any other role, ``kv_both`` included, as the
+    #: transports build themselves (``is_consumer = not is_producer``): a
+    #: decode instance.
+    consumer: bool
+
+
+def pd_roles(config) -> PDRoles:
+    """The P/D roles of `config`: its P/D transport leaves (`multi` expanded,
+    by canonical connector name) and their ``kv_role``. An offload tier's
+    ``kv_producer`` / ``kv_consumer`` is not a P/D role."""
+    producer = consumer = False
+    for name, leaf in KVConnectorFactory.leaf_connectors(config) or ():
+        if name not in PD_TRANSFER_BACKENDS:
+            continue
+        if leaf.kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer":
+            producer = True
+        else:
+            consumer = True
+    return PDRoles(producer, consumer)
+
+
 def pd_producer_configured(config) -> bool:
     """Whether any configured transport makes this a prefill-only producer."""
-    return any(
-        name in PD_TRANSFER_BACKENDS
-        and leaf.kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
-        for name, leaf in (KVConnectorFactory.leaf_connectors(config) or ())
-    )
+    return pd_roles(config).producer
 
 
 def mooncake_pd_producer_configured(config) -> bool:

@@ -139,6 +139,11 @@ class _AtomMetricsCollector:
                 "Physical KV blocks of finished or aborted requests held whole until every connector releases them: a P/D decode pull, a whole-request offload save, or a load still writing into their blocks. Early-release offload leases are excluded. Shared prefix blocks are counted once.",
                 snapshot.get("kv_blocks_deferred_free", 0),
             ),
+            (
+                "atom:state_slots_deferred_free",
+                "Per-request state slots held by finished or aborted requests that wait with their KV blocks (see atom:requests_deferred_free). Slots a connector lets go of early are not counted.",
+                snapshot.get("state_slots_deferred_free", 0),
+            ),
         )
         for name, documentation, value in gauges:
             metric = GaugeMetricFamily(name, documentation)
@@ -308,10 +313,13 @@ class _AtomMetricsCollector:
                 "atom:dp_queued_prefill_tokens",
                 (
                     "Current estimated uncached prefill-token debt per "
-                    "data-parallel rank; later sticky turns charge only positive "
-                    "prompt growth, plus, for a state resumed only at a "
-                    "checkpoint or replayed below the hit, the part of the "
-                    "previous prompt a resume cannot restore."
+                    "data-parallel rank. A later sticky turn on its owner is "
+                    "charged what no longer matches the session's previous "
+                    "prompt (all of a shorter prompt without hash chains); a "
+                    "session moved off a crowded owner, what its new rank "
+                    "neither holds nor loads. For a state resumed only at a "
+                    "checkpoint or replayed below the hit, also what a resume "
+                    "cannot restore."
                 ),
                 dp_router.get("queued_prefill_tokens_per_rank", []),
             ),

@@ -381,7 +381,7 @@ def test_head_that_bypasses_the_dispatch_has_no_bound(monkeypatch, bound):
     """A head whose own forward never takes the DP-sharded dispatch
     (`dp_sharded_dispatch = False`, e.g. MuseSparkLMHead) gets no bound and is
     not calibrated at warmup, even where the vocab would shard over DP."""
-    from atom.models.muse_spark import MuseSparkLMHead
+    from atom.models.muse_spark.model import MuseSparkLMHead
 
     _set_head_envs(monkeypatch, "all2all", bound)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
@@ -938,7 +938,7 @@ def _probe_runner(mr, *, pp_size, spec_k, head, drafter):
     runner.capture_sizes_np = np.asarray([0], dtype=np.int32)
     runner.running_tokens_per_dp_rank = np.zeros(_PROBE_DP, dtype=np.int32)
     runner.tbo_decode_graphs = False
-    runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
+    runner.prepare_sample = lambda batch, group, *_: (None, None, None, True, False)
     runner.h2d_groups = {"token_inputs": Mock()}
     runner.attn_metadata_builder = Mock(
         step_needs_eager=Mock(return_value=False),

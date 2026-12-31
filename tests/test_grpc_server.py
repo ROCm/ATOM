@@ -209,7 +209,8 @@ def test_generate_streams_each_step_a_client_keeps_up_with(serve):
     assert (complete.finish_reason, complete.completion_tokens) == ("eos", 3)
     prompt, params, kwargs = engine.preprocessed[0]
     # As /v1/completions admits ids: its default max_tokens, stops given as ids.
-    assert prompt == [1, 2, 3] and params.max_tokens == DEFAULT_MAX_TOKENS
+    assert isinstance(prompt, array.array) and list(prompt) == [1, 2, 3]
+    assert params.max_tokens == DEFAULT_MAX_TOKENS
     assert params.max_tokens_is_default and params.stop_strings is None
     assert kwargs["stop_token_sequences"] == [[9, 9]]
     assert engine.io_processor.requests == {} and engine.aborted == []
@@ -291,6 +292,24 @@ def test_n_above_1_answers_one_complete_per_sibling(serve):
     assert engine.io_processor.requests == {} and engine.aborted == []
 
 
+def test_n_above_1_completes_carry_each_sibling_s_cached_tokens(serve):
+    engine = FakeEngine()
+    add_request = engine.core_mgr.add_request
+
+    def answer(seqs):  # the engine reports a hit of its own with each sibling's output
+        add_request(seqs)
+        for hit, seq in enumerate(seqs, start=3):
+            seq.callback(RequestOutput(seq.id, [5], True, "eos", num_cached_tokens=hit))
+            engine.running.pop(seq.id, None)
+
+    engine.core_mgr.add_request = answer
+    sampling = pb.Sampling(n=2, temperature=1.0)
+    written = _generate(serve(engine), sampling=sampling)
+    assert [r.complete.index for r in written] == [0, 1]
+    assert [r.complete.cached_tokens for r in written] == [3, 4]
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_greedy_n_above_1_is_served_as_1_as_on_http(serve, stream):
     engine = FakeEngine([([5], "eos")])
@@ -307,6 +326,17 @@ def test_n_above_1_with_kv_transfer_params_is_a_400(serve):
     written = _generate(serve(engine), sampling=sampling, kv_transfer_params_json=kv)
     error = _error(written)
     assert error.http_status == 400 and "kv_transfer_params" in error.message
+    assert engine.preprocessed == []
+
+
+@pytest.mark.parametrize("echoed", [False, True])
+def test_an_id_an_int32_cannot_hold_is_a_400(serve, echoed):
+    engine, prompt = FakeEngine(), {"prompt_token_ids": [1, 2**31]}
+    if echoed:
+        kv = json.dumps(prompt)
+        prompt = {"prompt_token_ids": [], "kv_transfer_params_json": kv}
+    error = _error(_generate(serve(engine), **prompt))
+    assert error.http_status == 400 and "int32" in error.message
     assert engine.preprocessed == []
 
 
@@ -898,7 +928,7 @@ def test_a_prompt_only_in_kv_transfer_params_is_admitted(serve):
     written = _generate(serve(engine), prompt_token_ids=[], kv_transfer_params_json=kv)
     assert written[-1].HasField("complete")
     prompt, _, kwargs = engine.preprocessed[0]
-    assert prompt == [4, 5]
+    assert list(prompt) == [4, 5]
     assert kwargs["kv_transfer_params"] == {"do_remote_prefill": False}
 
 
@@ -1504,7 +1534,7 @@ def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(
     request = replace(
         _chained([7, 8, 9, 10, 11]), prompt_token_ids=None, kv_transfer_params=kv
     )
-    assert _preprocessed_prompt(serve, request) == [1, 2, 3]
+    assert list(_preprocessed_prompt(serve, request)) == [1, 2, 3]
 
 
 def _shipping(engine, size=2):
@@ -2672,7 +2702,7 @@ def test_a_session_admits_a_prompt_only_in_kv_transfer_params(serve):
     submit = replace(_submit(prompt=()), kv_transfer_params=kv)
     asyncio.run(_submitting(servicer, servicer.sessions.open(), submit, 0.0))
     prompt, _, kwargs = engine.preprocessed[0]
-    assert prompt == [4, 5]
+    assert list(prompt) == [4, 5]
     assert kwargs["kv_transfer_params"] == {"do_remote_prefill": False}
 
 
@@ -2979,6 +3009,19 @@ def test_prepare_refuses_what_the_chat_route_refuses_with_a_400(chat, fields, me
     error = _prepare(chat(engine), structured, **fields).error
     assert error.http_status == 400 and message in error.message
     assert engine.grammars == []
+
+
+def test_a_k3_response_format_is_refused_through_the_mesh(chat, monkeypatch):
+    # The mesh renders the reply text as it is, K3's channel frames included.
+    seen = {}
+
+    async def configure(*args, **kwargs):
+        seen.update(kwargs)
+
+    monkeypatch.setattr(api_server, "_configure_structured_output", configure)
+    structured = pb.StructuredOutput(response_format_json=RESPONSE_FORMAT)
+    _generate(chat(FakeEngine([([5], "eos")])), structured_output=structured)
+    assert "Rust frontend" in seen["framed_refusal"]
 
 
 # What atomesh's relay gives its decode leg while its prefill still runs

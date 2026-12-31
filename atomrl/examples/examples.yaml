@@ -6,15 +6,16 @@
 # See README.md for the format; `bash examples/run.sh list` for everything.
 
 images:
-  # The release image: pinned ROCm, PyTorch, aiter, ATOM, Megatron, Apex/TE and
-  # precompiled aiter kernels, built from this repository by the `build` steps
-  # and published. The checkout running the examples is mounted over the copy
-  # of AtomRL inside, so code changes need no rebuild.
+  # The examples use the published 261125 image by default. The local build
+  # uses the 261209b dependency pins, with AITER moved to 9afd8548, and has
+  # its own tag. Select it with --image release=atomrl:release. Both images
+  # mount the AtomRL checkout.
   release:
     ref: rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
     atomrl_mount: /opt/atomrl/ATOM/atomrl
     atom_mount: /opt/atomrl/ATOM
     env: {RL_ROOT: /opt/atomrl}
+    build_ref: atomrl:release
     build: >-
       TAG=atomrl:release-base bash atomrl/release/build_image.sh &&
       TAG=atomrl:release-base OUT_TAG=atomrl:release bash atomrl/release/precompile_kernels.sh

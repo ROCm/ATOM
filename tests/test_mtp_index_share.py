@@ -150,13 +150,17 @@ def _sharing_proposer(m, mtp, *, mtp_k=2):
     p.mtp_k = mtp_k
     p.step = None
     p._reuse_step_buffers = False
+    p._draft_returns_head_input = False
     p.runner = SimpleNamespace(
         forward_vars={"batch_info": SimpleNamespace(gpu=torch.zeros(2))},
         attn_metadata_builder=SimpleNamespace(compact_topk_indices=lambda rows: None),
     )
     p.aux_for = lambda hidden: None
     p._publish_draft_shape = lambda *args, **kwargs: None
-    p._enter_decode_metadata = lambda bs, running_bs, positions, *_: (1, positions)
+    p._enter_decode_metadata = lambda bs, running_bs, positions, *_, **__: (
+        1,
+        positions,
+    )
     p._advance_decode_metadata = lambda *args, **kwargs: {}
     return p
 

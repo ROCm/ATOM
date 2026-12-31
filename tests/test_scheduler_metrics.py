@@ -425,6 +425,8 @@ def test_pd_consumer_counts_its_own_prefix_once_after_transfer(
         is_producer=False,
         is_offload=False,
         build_connector_meta=lambda: None,
+        admission_ready=lambda seq: True,
+        take_aborted_waiting=list,
     )
     bm = scheduler.block_manager
     if dcp > 1:
@@ -636,6 +638,7 @@ def test_prefill_context_records_full_prompt_once_and_chunk_batch_totals(monkeyp
         waiting=deque(),
         _behind_settled_resumes=lambda: 0,
         pd_admission=None,
+        get_request_counts=lambda: (0, 1),
     )
     assert Scheduler.preempt(owner, first)
     metrics.enqueue(first)
@@ -709,6 +712,7 @@ def test_decode_request_context_gauge_records_first_dispatch_once(monkeypatch):
         waiting=deque(),
         _behind_settled_resumes=lambda: 0,
         pd_admission=None,
+        get_request_counts=lambda: (0, 1),
     )
     assert Scheduler.preempt(owner, seqs[1])
     metrics.enqueue(seqs[1])

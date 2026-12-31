@@ -84,8 +84,9 @@ the bottleneck.
 * **Output read as the OpenAI server reads it** (`ModelProfile::bridge`, its
   `ReplyDialect`).
   Stop strings go to the engine, which ends the output where their ids
-  match; as on the OpenAI server's other routes, the text is not cut at
-  them again (its `/v1/chat/completions` differs, see Known differences). The
+  match; as on the OpenAI server's `/v1/completions`, the text is not cut
+  at them again (its chat, Messages and Responses routes differ, see Known
+  differences). The
   model's end-of-sequence ids are left out of the text (the tiktoken
   decoder ignores `skip_special_tokens`).
 * **One model.** The router loads the model's tokenizer (`--model-path` is
@@ -128,7 +129,7 @@ the bottleneck.
 
 | Where | What |
 |---|---|
-| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit`, `abort`, `is_healthy`, the step flush; `ChatFormat` (the encoder's output cap, the tool-call format and its grammar check) |
+| `atom/entrypoints/atomesh/token_bridge.py` | `TokenBridge`: `submit`, `abort`, `is_healthy`, the step flush; `ChatFormat` (the message encoder, the tool-call format and its grammar check) |
 | `atom/mesh/src/routers/prepare/chat_render.rs` | `render_chat`: every chat's prompt and token ids; `ChatControls` (DeepSeek-V3.2, V4, V4.1, Kimi-K3 / K3.1) |
 | `atom/entrypoints/atomesh/server.py` | builds the bridge, picks the router's parsers, hands both to `launch_mesh` |
 | `atom/mesh/src/routers/atom_bridge/mod.rs` | `AtomBridgeRouter` (`RouterTrait`), `AtomBridgeRuntime`, the one-engine planner |
@@ -237,6 +238,8 @@ every endpoint, GSM8K, and a concurrency sweep.
   not.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
+* `ATOM_FIXED_SAMPLING_PARAMS` is not applied: the mesh serves the sampling
+  parameters the OpenAI server would refuse.
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
   these encoders (`preserve_tool_call_arguments`) hands them over undecoded.
@@ -257,9 +260,10 @@ every endpoint, GSM8K, and a concurrency sweep.
   `<|close|>response<|sep|>` in its content.
 * `/health` is the router's liveness, not the engine's (P1).
 * A chat's stop strings end the output where their ids match, in the
-  reasoning too, and stay in the text; the OpenAI server's chat matches them
-  on the answer's text before its first tool call, and cuts them off (a stop
-  holding a special token still goes to the engine).
+  reasoning too, and stay in the text; the OpenAI server's chat, Messages and
+  Responses routes match them on the answer's text before its first tool
+  call, and cut them off (a stop holding a special token still goes to the
+  engine).
 
 ## Moving to B
 

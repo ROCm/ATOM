@@ -16,6 +16,9 @@ A context's ``arg_fields`` is where its arguments lie in the segment
 (``arg_fields``); ``stage_args(c, table)`` is a stage's start: the names in
 ``table`` read afresh into its context's ``args``. A context without them (a
 kernel whose arguments stay its parameters) keeps its arguments as they are.
+A context's ``arg_views`` name values a stage reads as arguments that are
+made of one (a region at an offset the build fixes off a buffer argument):
+each made where the stage reads it, of its source read there.
 """
 
 import flydsl.expr as fx
@@ -67,20 +70,31 @@ def stage_args(c, table) -> None:
     names a stage's arguments whichever a build fixes; nor has one made from
     a parameter (no field, ``arg_fields``), which keeps its value. A view of some rows
     (``c["own_rows"]``: an argument -> its bytes a row, from row
-    ``c["own_lo"]`` on) moves those it reads as it moved its own."""
+    ``c["own_lo"]`` on) moves those it reads as it moved its own. A view
+    the table names (``c["arg_views"]``: a name -> (its source argument, the
+    function making it of the source's value)) is made here of its source,
+    read here once a table whatever its views."""
     fields = c.get("arg_fields")
     if fields is None:
         return
+    views = c.get("arg_views", {})
+    names = [n for n in table if n not in views]
+    sources = dict.fromkeys(views[n][0] for n in table if n in views)
+    names += [s for s in sources if s not in names]
     segment = kernarg_segment()
     loaded = {
         n: _typed(kernarg_load(segment, *fields[n]), c["args"][n])
-        for n in table
+        for n in names
         if not isinstance(c["args"][n], int) and n in fields
     }
     rows = c.get("own_rows", {})
     args = dict(c["args"])
     for n, value in loaded.items():
         args[n] = value + c["own_lo"] * rows[n] if n in rows else value
+    for n in table:
+        if n in views:
+            source, view = views[n]
+            args[n] = view(args[source])
     c["args"] = args
 
 

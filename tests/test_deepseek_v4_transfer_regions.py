@@ -133,7 +133,6 @@ def _stub_v4_runtime_imports():
     aiter_jit_utils = types.ModuleType("aiter.jit.utils")
     aiter_jit_utils.__path__ = []
     chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = lambda: "gfx950"
     chip_info.get_gfx_runtime = lambda: "gfx950"
     # Replaced, not reused: other test modules leave their own, narrower
     # parallel_state stub in sys.modules.
@@ -1587,14 +1586,20 @@ def test_the_split_world_follows_the_run(
     role, wherever it is listed (a role on `multi` alone reaches no
     sub-connector, which runs as a producer). Reading the world is no collective: the
     startup gather is the builder's `__init__`'s (`_warm_split_gather`)."""
-    module = v4_builder_cls._indexer_qsplit_world_size.__globals__
-    monkeypatch.setitem(module, "get_tensor_model_parallel_world_size", lambda: 8)
+    # `tp_indexer_qsplit_world` imports the TP and PCP reads at call time.
     monkeypatch.setitem(
-        module,
-        "get_tp_group",
-        lambda: SimpleNamespace(rank_in_group=3, device_group="tp"),
+        sys.modules,
+        "aiter.dist.parallel_state",
+        SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: 8,
+            get_tp_group=lambda: SimpleNamespace(rank_in_group=3, device_group="tp"),
+        ),
     )
-    monkeypatch.setitem(module, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.distributed.pcp_utils",
+        SimpleNamespace(get_pcp_world_size=lambda: 1),
+    )
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 8)
     gathers = []
     monkeypatch.setattr(

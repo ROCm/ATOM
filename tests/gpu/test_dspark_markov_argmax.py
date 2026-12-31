@@ -200,7 +200,7 @@ def test_argmax_gather_is_the_three_ops_it_replaces(num_j, rows, dtype):
     """`argmax_gather` against `argmax` over j, the id gather at the winner
     and the copy -- with ties across j and NaN values, written into a strided
     integer column."""
-    from atom.model_ops.dspark_markov_argmax import argmax_gather
+    from atom.model_ops.lm_head_argmax import argmax_gather
 
     g = torch.Generator(device="cuda").manual_seed(rows * num_j)
     vals = torch.randint(0, 4, (num_j, rows), device="cuda", generator=g).float()

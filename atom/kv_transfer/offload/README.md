@@ -132,9 +132,10 @@ Four rules carry the module:
 | `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
 | `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
-| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
+| `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks, worker metrics ports with prefill context parallelism or past 65535), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
-| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over pinned host lanes for TCP or HBM lanes for RDMA), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/superseded_images.py` | `SupersededImages`: which state images the engine retires from the Store because a newer one of the same conversation is in it. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -164,13 +165,18 @@ the connector statistic `state_touches_unrefreshed`.
 
 That paragraph is the LMCache tier's. On the Mooncake Store
 (`mooncake_store/state_tier.py`) a step's touches are one `exists` on a thread of
-their own, which neither reorders the Store's eviction nor blocks the step; its
-verdict arrives at a later `get_finished`, and a confirmed image is trusted for
-the fixed floor `_TIER_VERIFIED_MIN_S`. A state store or load stops at the window
-its KV saves stop at, counted from the scheduler's stamp (`state_dispatched_at`):
-past it the engine may have handed the store's units, or an aborted request's
-load slot, to another request. A joint park waits the Store's
-`save_abandon_timeout_s`, past every load's deadline.
+their own, which does not block the step. The read lease it grants also moves the
+image back in the Store's eviction order (oldest lease first), so only a touch
+that was not answered counts in `state_touches_unrefreshed`. Its verdict arrives
+at a later `get_finished`, and a confirmed image is trusted for the fixed floor
+`_TIER_VERIFIED_MIN_S`. The questions of `ATOM_STORE_STATE_DROP_SUPERSEDED` go the
+same way, but as one `probe`, which grants no lease. Touches and questions that
+wait at the same time take turns: a touch waits for one batch of questions at
+most, and a question for one batch of touches. A state store or load stops at the
+window its KV saves stop at, counted from the scheduler's stamp
+(`state_dispatched_at`): past it the engine may have handed the store's units, or
+an aborted request's load slot, to another request. A joint park waits the
+Store's `save_abandon_timeout_s`, past every load's deadline.
 
 ## LMCache Multiprocess (`lmcache_mp`)
 
@@ -270,10 +276,17 @@ python -m atom.entrypoints.openai_server \
     "kv_connector_extra_config": {
       "lmcache.mp.host": "tcp://127.0.0.1",
       "lmcache.mp.port": 5555,
-      "lmcache.mp.tp_rank_collapse": true
+      "lmcache.mp.tp_rank_collapse": true,
+      "lmcache.mp.client_chunk_hashes": true
     }
   }'
 ```
+
+Set `"lmcache.mp.client_chunk_hashes": true` (default `false`) to hash each
+prompt once on the scheduler with `lmcache_chunk_hashes` and pass chunk hashes
+across lookups, lock releases, saves, and loads instead of token prefixes. This
+requires LMCache >= 0.5.9 (`ACCEPTS_CALLER_CHUNK_HASHES`) and starting the MP
+server with `--kv-event-log-size 0`.
 
 `tp_rank_collapse: auto` decides from the config alone, before any backend is
 built, and leaves every state-owning layout (`kimi_k3`, `qwen`, `dsv41`) one
@@ -485,9 +498,11 @@ reverse).
   chunks -- at most a quarter of a region, so a transfer whose slots are
   quarantined (below) leaves the rest working. A save packs a window (highest chunks
   first, like the dense tail-to-head order), then puts it; a load gets a
-  window (lowest first), then unpacks it.
-  With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender thread puts each
-  batch while the save packs the next. A non-integer or a value outside
+  window (lowest first), then unpacks it. With the dense codec, slots in pinned
+  host memory (TCP) and `ATOM_STORE_SAVE_BATCH_CHUNKS` unset, a save packs up to
+  four windows ahead of their puts, fewer when it needs the slots of the oldest
+  for the next one. With `ATOM_STORE_SAVE_BATCH_CHUNKS` set (1-64), a sender
+  thread puts each batch while the save packs the next. A non-integer or a value outside
   0-64 raises at connector init, and so, with the flag at 1-64, does
   `OFFLOAD_COPY_WORKERS` > 1: the sender's one preparing flag serves a
   single save thread.
@@ -572,12 +587,18 @@ reverse).
   and only the lease keeps it from eviction; ATOM itself removes objects only
   with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
   and the state tier's retired images (`ATOM_STORE_STATE_DROP_SUPERSEDED`: a
-  state image a request resumed from, once its newer image is fresh in the
-  Store and no other request of this engine resumed from it; every holding
-  worker removes its part, non-force). The use counts are this engine's own, so
-  the switch is off with more than one DP rank; several servers of the same
-  model and layout on one Store master share the namespace too, and nothing
-  detects that. A request that waits for KV
+  state image a request resumed from, once the Store is known to have a newer
+  one and no other request of this engine resumed from it; every holding
+  worker removes its part, non-force, once and about 11 s later: until then a
+  read lease may be on the image, that request's own if it ran under 10 s or the
+  next turn's when its lookup asked for the image before it was retired, and the
+  Store would refuse; a refusal after it is another reader's lease, and the
+  image stays for the Store's eviction). The use counts are this engine's own, so
+  with more than one DP rank the switch is off, unless
+  `ATOM_DP_SESSION_AFFINITY=1` keeps a conversation on one, which it does only
+  for requests with a session id (see the settings table); several servers of
+  the same model and layout on one Store master share the namespace too, and
+  nothing detects that. A request that waits for KV
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
@@ -751,6 +772,8 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
+| `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
+| `mooncake_store.worker_metrics_port_base` | unset | Every worker serves its Mooncake client's own metrics over HTTP (`/metrics`), on port `base + dp_rank * W + rank`, where `W` is the workers of one DP replica (pipeline stages × TP) and `rank` the worker's place among them. Servers that share a host need ranges that do not overlap: Mooncake goes on without the endpoint when its port is taken, and says so only in its own log. The lookup clients serve none. The endpoint has no authentication, and Mooncake has to be new enough to offer it (v0.3.14 is). Refused with prefill context parallelism, whose workers share a Store rank. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
@@ -1085,13 +1108,16 @@ Runs in each TP-rank worker. It does the actual byte movement.
   requires complete SLOT geometry and creates its checkpoint codec/store,
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
-  save on `_save_executor`. Dense records one CUDA event per save-bearing step
-  on the dispatching stream and hands it to every save of that step; the save
-  thread forwards it through `engine.store(producer_event=...)` so
-  `batched_from_gpu` can order its pack stream after the producing forward
-  without a host sync. DSV4 first issues its source-safe D2D SLOT snapshot
-  on the current stream before returning; all subsequent D2H, PAGE transfer,
-  encoding, and publication work stays on the executors.
+  save on `_save_executor`. One CUDA event per step (`ProducerFence`), recorded on
+  the dispatching stream, goes to every load and save of that step that needs it
+  (`producer_event`); a Store or UMBP KV load does not. A dense save thread waits for
+  it on the host before it reads KV, and forwards it through
+  `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack stream
+  after the producing forward too. The load thread waits for it before it writes
+  (see [Producer fence for loads](#producer-fence-for-loads)). DSV4 also issues
+  its source-safe D2D SLOT snapshot on the current stream before returning, and
+  that save waits on the snapshot's own event; all subsequent D2H, PAGE
+  transfer, encoding, and publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
   `engine.retrieve()` / `engine.store()`, which flow through the ATOM GPU
   connector. Stateful save performs PAGE before sidecar put. Stateful load
@@ -1118,9 +1144,10 @@ Following one request end to end ties the pieces together:
    load actually dispatched) and emits an `LMCacheReqMeta`; the worker's
    `start_load_kv` submits the load to the load daemon and returns — the RPC
    thread stays free to run `forward`.
-4. **Move.** The daemon runs `engine.retrieve`, which drives
-   `BlockGPUConnector`: MemoryObj → staging buffer → HBM blocks (Triton
-   unpack), bit-identical.
+4. **Move.** The daemon waits for the forwards enqueued before the dispatch
+   ([Producer fence for loads](#producer-fence-for-loads)), then runs
+   `engine.retrieve`, which drives `BlockGPUConnector`: MemoryObj → staging
+   buffer → HBM blocks (Triton unpack), bit-identical.
 5. **Wake.** Post-forward, `get_finished` returns `finished_loading` (success) or
    `failed_loading` (recompute). The scheduler wakes the seq, which prefills only
    the still-uncached **suffix**.
@@ -1132,7 +1159,8 @@ For stateful DSV4, step 2 additionally requires a session-committed sidecar at
 the candidate boundary. The worker then loads in this order:
 
 ```text
-PAGE retrieve
+wait for the forwards enqueued before the dispatch
+-> PAGE retrieve
 -> AOS1 get
 -> header/boundary/fingerprint/TP/size/CRC validation
 -> SLOT H2D + scatter into destination group
@@ -1171,7 +1199,7 @@ rather than the P/D decode-jump in `Scheduler.schedule()`.
 ```mermaid
 flowchart LR
     A["seq.num_cached_tokens<br/>advances"] --> B["scheduler:<br/>SaveSpec(skip_leading_tokens)<br/>new chunk-aligned tokens only"]
-    B --> C["worker _do_save_req:<br/>engine.store(tokens, mask, block_ids,<br/>producer_event=step fence)"]
+    B --> C["worker _do_save_req:<br/>engine.store(tokens, mask, block_ids,<br/>producer_event=producer fence)"]
     C --> D["batched_from_gpu"]
     subgraph PIPE_S["BlockGPUConnector (2-stage)"]
         direction LR
@@ -1213,7 +1241,8 @@ producer event
 -> staging release/quarantine -> sidecar completion generation
 
 LOAD
-PAGE engine.retrieve
+producer fence (host wait)
+-> PAGE engine.retrieve
 -> borrow StorageManager tensor -> AOS1 validation + zero-copy payload view
 -> payload-view H2D to dedicated staging row before releasing the store object
 -> scatter full SLOT to destination request group
@@ -1396,7 +1425,10 @@ PAGE and SLOT have intentionally different cadences:
   `slot_interval = lcm(snapped_state_interval, resume_alignment)`. SLOT saves
   occur only at that interval. A terminal boundary is eligible only when it
   lands exactly on an interval rung; an off-interval terminal creates no extra
-  SLOT object, and a zero interval disables SLOT saves.
+  SLOT object, and a zero interval disables SLOT saves. A terminal SLOT is
+  copied before the request's first forward past the prompt, or not at all until
+  a preemption makes it prefill again: from then on the live row holds tokens
+  past the prompt.
 
 `DSV4PageSlotCodec` unifies geometry, typed copy plans, and gather/scatter; it
 does **not** unify persistence cadence or object identity. A normal 256-token
@@ -1405,12 +1437,14 @@ chunks, while a complete SLOT is stored only at its checkpoint interval as a
 separate AOS1 object. Together they form one logical reusable boundary after
 PAGE coverage and SLOT publication both succeed.
 
-The scheduler caps a prefill step at a pending SLOT boundary so the snapshot is
-of exactly that completion frontier. Boundaries at zero, beyond fully computed
-tokens, or without a valid request group are not emitted. If boundary B is
-still publishing when the forward reaches B+1, that partial prefill pauses; an
-empty metadata step keeps polling B, then snapshots B+1 before any later
-forward can mutate the request SLOT.
+A SLOT is saved only when a prefill chunk ends exactly on its boundary, so the
+snapshot is of that completion frontier. The scheduler ends a chunk there when
+it cuts one for an HBM state checkpoint at that position, which needs HBM prefix
+caching; otherwise a SLOT is saved only where a chunk happens to end there.
+Boundaries at zero, beyond fully computed tokens, or without a valid request
+group are not emitted. The prefill does not wait. A boundary reached while an
+earlier SLOT of the request is still being saved is stored only if that save is
+reported done before the request's next forward is scheduled.
 
 ## Correctness, fp8 & Failure Handling
 
@@ -1458,15 +1492,16 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
+| Loads off the forward's stream wait for the forwards enqueued before them (exceptions under [Producer fence for loads](#producer-fence-for-loads)) | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, the vLLM plugin's `_dispatch_kda_loads`, `wait_producer_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Producer fence for loads](#producer-fence-for-loads). |
 
 ### Async save contract
 
 The dense KV save and the Kimi-K3 state store share one contract, written out
-above `record_save_fence` in `_offload_common.py`:
+above `ProducerFence` in `_offload_common.py`:
 
 - **Fence.** One event per step, recorded on the current stream after the
-  writes the step's saves read are enqueued (`record_save_fence`), is handed to
-  every save of the step; the save thread host-waits on it (`wait_save_fence`)
+  writes the step's saves read are enqueued (`ProducerFence`), is handed to every
+  save of the step; the save thread host-waits on it (`wait_producer_fence`)
   before it reads the source, and the KV save also passes it to `store()` for
   the pack stream. A fence that cannot be recorded fails the step's saves, and
   one that raises while waited on fails that save.
@@ -1482,6 +1517,62 @@ above `record_save_fence` in `_offload_common.py`:
 KV chunk packing and state image packing stay separate, and both saves keep
 the host wait.
 
+### Producer fence for loads
+
+A load is dispatched before the step's forward (in vLLM 0.29.0 and later, after
+it unless the step also has synchronous loads) and writes on a stream of its
+own, so nothing on the device orders it after the forwards already queued. One of
+those may still write the load's destination. With deferred output (the default)
+the scheduler learns that a request sampled EOS one forward late: the request is
+freed while one more forward of it runs and writes its tail block, or its state
+slot. That block holds no full, hashed content, so it is among the first the pool
+hands out again. Parking the request that loads covers the new owner, not this
+one.
+
+Each such load is therefore handed the event the step's saves get, and the load
+thread host-waits on it (`wait_producer_fence`) before it writes KV or state. Two
+saves wait on an event of their own: a DSV4 save with a SLOT snapshot on the
+snapshot's, and the vLLM plugin's KDA state stores on one recorded after the
+step's forward. `start_load_kv` resets the connector's `ProducerFence`, and the first leg
+of the step that needs the event records it on the current stream. All the
+others get the same one: the dense KV loads and saves (MiniMax-M3, Kimi-K3 and
+Qwen inherit them), the state loads and stores (Kimi-K3, Qwen, and the draft
+windows of MiniMax-M3 and Muse Spark over the Mooncake Store), the SWA tails
+Muse Spark saves out of window images, DSV4's PAGE and SLOT loads and its saves
+without a SLOT snapshot, and the KDA state loads of the vLLM plugin's in-process
+backend, whose KV loads run the dense connector.
+
+- **Cost.** The load thread waits out the forwards queued at dispatch: at most
+  the rest of one with deferred output, more on a pipeline-parallel stage or
+  after a run of middle prefill chunks, which return at enqueue. vLLM 0.29.0 and
+  later starts its async loads once the step's own forward is launched, unless the
+  step also has synchronous loads, so in the plugin they then wait for that
+  forward too; a step with no scheduled tokens has none. The runner
+  thread never waits. One wait ahead of the whole load keeps it simple; the
+  price is that it does not overlap the tier read. `fence_ms` in
+  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
+  staging row through the wait. One row is still correct: a SLOT load that finds
+  it taken recomputes, and a save goes on without its sidecar.
+- **Failure.** A load whose wait raises reports `failed_loading` and its request
+  recomputes (under vLLM with `kv_load_failure_policy` `recompute`; its default,
+  `fail`, ends the request with an error). An event that cannot be recorded fails
+  every load and save of the step that needs it, of KV and of state, each through
+  its own path. It is logged once until a step records one again.
+- **On the host.** Wherever a forward kernel may need every CU co-resident, the
+  wait belongs on the host: a `wait_event` left pending on a side stream can
+  deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
+  so they always wait on the host.
+- **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
+  forward's stream, which orders them. So does Muse Spark's SWA tail load, or it
+  starts once the last unpack of the request's KV has run there. `lmcache_mp`
+  hands the server an event recorded at dispatch, and its native state restore
+  waits for the compute stream.
+- **Under vLLM.** vLLM (0.24.0 and later) itself gives a freed request's blocks
+  back only once the steps in flight have finished, but only if its top-level
+  `kv_role` consumes KV. Under a `MultiConnector` whose own role is `kv_producer`
+  it does not, though an offload child with `kv_both` still loads, and the child
+  cannot see the outer role. So the plugin's in-process loads always wait.
+
 ### Failure handling
 
 Every failure degrades to "lose this offload opportunity," never to a hang or a
@@ -1489,10 +1580,11 @@ corrupt write:
 
 - **Save fails** — `_guard` marks the request `done_save` (instead of leaving its
   blocks pinned forever); the request simply isn't persisted this time.
-- **Load fails / misses** — the worker reports `failed_loading`; the scheduler
-  wakes the seq to **recompute** into its already-allocated blocks, and
-  `load_failed` lowers the save floor so the recomputed `[hbm, lmc)` chunks get
-  stored again rather than being treated as already-persisted.
+- **Load fails / misses / cannot be fenced** — the worker reports
+  `failed_loading`; the scheduler wakes the seq to **recompute** into its
+  already-allocated blocks, and `load_failed` lowers the save floor so the
+  recomputed `[hbm, lmc)` chunks get stored again rather than being treated as
+  already-persisted.
 - **PAGE present, SLOT absent/corrupt/incompatible** — stateful load reports
   `failed_loading`; the PAGE prefix is not published. Missing AOS1, CRC failure,
   fingerprint/TP/boundary/size mismatch and malformed storage objects all take
@@ -1797,7 +1889,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
-| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
+| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once the Store is known to have a newer image of its prompt: a store or load of it landed in the last 5 s, or every worker found it when asked. A request that ran longer asks for the newest of its images when it is released, without a read lease (`batch_probe_key`), so that the Store's eviction order stays as it was; unanswered, or with that image gone, the old one stays. The Store may still evict the newer image between the answer and the next turn, which then resumes from an older one or recomputes. A next turn whose prompt no longer contains the newer image's prefix, because the client dropped or rewrote earlier turns, could have used only the old image, and recomputes. Shared prefixes stay. The removal goes out once, about 11 s after the image is retired, past the 10 s read lease its last reader may hold (`--default_kv_lease_ttl=10000`; under a longer one it is refused). With more than one DP rank on the namespace it needs `ATOM_DP_SESSION_AFFINITY=1` and is off, with a warning, without it. Affinity keeps a conversation on one rank only if its requests carry `X-Dynamo-Session-ID`, `X-Session-ID` or `X-Correlation-ID` (`dp_session_id` over gRPC); others are balanced as usual and may move between ranks. An image another rank still wants may go; its load then fails and the request recomputes, and never reads wrong bytes. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. Needs the `batch_probe_key` and `batch_remove` bindings. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per
@@ -2008,8 +2100,9 @@ visible through LMCache `contains` within the bounded policy; it does not claim
 a durable backend flush. PAGE transfer diagnostics remain opt-in with
 `OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`.
 These records report payload/group counts, whether batched IDs and asynchronous
-host copies actually ran, and outer store/retrieve wall time. Connector phase
-and GPU-event timings are not collected.
+host copies actually ran, and outer store/retrieve wall time; a dense load's also
+its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. Other
+connector phase and GPU-event timings are not collected.
 
 Common diagnostics:
 
@@ -2031,6 +2124,11 @@ Common diagnostics:
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.
+- **`SLOT sidecar save skipped ... reason=earlier_save_in_flight`:** the prompt
+  ends on a SLOT boundary, but an earlier SLOT of the request was still being
+  saved when the request's first forward past the prompt was scheduled, so this
+  one is not stored. A later request over that prompt restores an earlier
+  boundary.
 - **PAGE saved but no logical sidecar commit at TP>1:** inspect every rank's
   sidecar terminal log for the same boundary. One failed rank makes the global
   exact-generation result a failure.

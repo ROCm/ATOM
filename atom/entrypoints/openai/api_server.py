@@ -18,6 +18,7 @@ if __name__ == "__main__":
 
     setup_api_server_metrics()
 
+import array
 import asyncio
 import contextlib
 import contextvars
@@ -63,6 +64,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 )
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.muse_admission_policy import STREAM_INTERVAL, is_muse_spark
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.request import RequestOutput, server_abort
@@ -70,7 +72,7 @@ from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.processing import prepare_multimodal_inputs
-from atom.multimodal.registry import get_native_multimodal_processor
+from atom.multimodal.registry import get_native_multimodal_processor, keeps_alpha
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
@@ -81,6 +83,8 @@ from atom.structured_output.validation import (
     configure_request,
     configure_tool_call_grammar,
     declared_tool_names,
+    framed_reasoning,
+    raise_for_structured_error,
     schema_from_format,
     strict_tool_schemas,
     structured_response_channel,
@@ -108,10 +112,11 @@ from .chat_encoders import (
     render_probe_prompt,
     resolve_reasoning_toggle,
     template_needs_tool_call_argument_strings,
+    template_sorts_tool_results,
     template_takes_mid_system,
 )
 from .fim import FimFormat, resolve_fim_format
-from .images import check_chat_images, load_chat_images
+from .images import check_chat_images, load_chat_images, tool_images_in_render_order
 from .logprobs import LogprobCollector, TokenBytes, special_token_ids
 from .metrics_setup import create_metrics_exporter
 from .prefix_completion import continue_prompt, take_assistant_prefix
@@ -129,6 +134,7 @@ from .protocol import (
     ServerAborted,
     check_media_handoff,
     ended_by_stop,
+    pack_token_ids,
     raise_for_server_abort,
     validate_max_tokens,
 )
@@ -158,6 +164,7 @@ from .serving_anthropic import (
     AnthropicMessagesRequest,
     anthropic_context_length_message,
     anthropic_to_openai_messages,
+    anthropic_to_openai_tool_choice,
     anthropic_to_openai_tools,
     build_anthropic_response,
     completes_a_tool_call,
@@ -168,12 +175,14 @@ from .serving_anthropic import (
     stream_message_start,
     stream_message_stop,
     tool_event_frames,
+    validate_anthropic_tool_choice,
 )
 from .serving_chat import (
     MAX_STOP_CHARS,
     build_chat_response,
     build_chat_response_multi,
     normalize_chat_tools,
+    react_to_stop,
     request_tools,
     resolve_thinking,
     stream_chat_response,
@@ -271,6 +280,9 @@ reasoning_toggle: tuple[str, Any, Any] | None = None
 # Whether the chat template takes a system message inside the conversation
 # (`template_takes_mid_system`); resolved at startup.
 mid_system_supported: bool = True
+# Whether the chat template sorts a turn's tool results into call order
+# (`template_sorts_tool_results`); resolved at startup.
+tool_results_sorted: bool = False
 processor: Any | None = None
 model_name: str = ""
 default_chat_template_kwargs: dict[str, Any] = {}
@@ -768,14 +780,59 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     return n
 
 
+#: Model types whose generation routes (completions, chat, messages and
+#: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
+#: one choice, as the outputs would otherwise be identical siblings. Muse's
+#: verify head implements the greedy pick path (its temperature scaling at
+#: ``T > 0`` differs), so the routes pin greedy sampling instead, unless
+#: ``ATOM_SPEC_LOSSLESS_SAMPLING`` is set (`_serves_greedy_sampling`).
+_GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
+_greedy_sampling_logged = False
+
+
+def _serves_greedy_sampling() -> bool:
+    """Whether the served model runs its generation routes greedy.
+
+    With ``ATOM_SPEC_LOSSLESS_SAMPLING`` enabled, Muse's ``T > 0`` requests
+    run probabilistic DFlash2 drafting and probability-ratio verification over
+    softcapped target logits instead of pinning greedy sampling. The engine
+    decides this from the flag alone, so a DFlash2 draft that cannot arm the
+    sampled draft refuses to start (`DSparkLossless.arm`) rather than serve
+    those requests on the greedy pair.
+    """
+    if envs.ATOM_SPEC_LOSSLESS_SAMPLING:
+        return False
+    config = _get_engine_config()
+    hf_config = getattr(config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES
+
+
+def _admitted_temperature(requested: float | None) -> float | None:
+    """The temperature a generation route admits a request with: the one it
+    asked for, or 0.0 where the served model runs greedy. Every route that builds
+    SamplingParams takes its temperature through here."""
+    global _greedy_sampling_logged
+    if not _serves_greedy_sampling():
+        return requested
+    if not _greedy_sampling_logged:
+        logger.info(
+            "greedy sampling backend: completions, chat, messages and responses "
+            "run at temperature=0.0"
+        )
+        _greedy_sampling_logged = True
+    return 0.0
+
+
 def request_sampling_params(
     request: ChatCompletionRequest | CompletionRequest, **chat_fields
 ) -> SamplingParams:
     """The SamplingParams the completions and chat routes admit `request` with: its
     sampling fields, with the request model's defaults, and its effective n.
-    `chat_fields` are the ones only the chat route sets."""
+    A model in ``_GREEDY_MODEL_TYPES`` runs greedy (``temperature=0.0`` and one
+    choice). `chat_fields` are the ones only the chat route sets."""
+    temperature = _admitted_temperature(request.temperature)
     return _build_sampling_params(
-        temperature=request.temperature,
+        temperature=temperature,
         # 0 (only /beta/completions takes it) is answered without the engine.
         max_tokens=max(request.get_max_tokens(), 1),
         max_tokens_is_default=not any(
@@ -786,7 +843,7 @@ def request_sampling_params(
         ignore_eos=request.ignore_eos,
         top_k=request.top_k,
         top_p=request.top_p,
-        n=_coerce_n(request.n, request.temperature),
+        n=_coerce_n(request.n, temperature),
         **chat_fields,
     )
 
@@ -937,7 +994,28 @@ def _prepare_multimodal_inputs(
     messages: list[Any],
     chat_template_kwargs: dict[str, Any],
     tools: Any = None,
-) -> tuple[list[int], dict[str, Any]]:
+) -> tuple[list[int] | array.array, dict[str, Any]]:
+    if tool_results_sorted:
+        # The template moves tool results; the images are bound in order.
+        messages = tool_images_in_render_order(
+            messages,
+            partial(
+                apply_chat_template,
+                tokenizer,
+                custom_message_encoder,
+                **{
+                    # A client's kwarg named as a positional one would make the
+                    # call itself fail: the template does not read those.
+                    **{
+                        k: v
+                        for k, v in chat_template_kwargs.items()
+                        if k not in ("tokenizer", "custom_encoder", "messages")
+                    },
+                    "tools": tools,
+                    "preserve_tool_call_arguments": preserve_tool_call_arguments,
+                },
+            ),
+        )
     # The images arrive decoded: the processor's media loader reads any
     # source it is given, server paths included.
     conversation, media = parse_chat_messages(
@@ -950,10 +1028,11 @@ def _prepare_multimodal_inputs(
                     "content": message.content,
                 }
                 for message in messages
-            ]
+            ],
+            keep_alpha=keeps_alpha(_get_engine_config()),
         )
     )
-    return prepare_multimodal_inputs(
+    token_ids, multimodal_data = prepare_multimodal_inputs(
         _get_engine_config(),
         _get_multimodal_processor(),
         conversation,
@@ -961,6 +1040,7 @@ def _prepare_multimodal_inputs(
         chat_template_kwargs,
         tools=tools,
     )
+    return pack_token_ids(token_ids), multimodal_data
 
 
 # ── Batched stream dispatch ──────────────────────────────────────────────
@@ -975,11 +1055,11 @@ def _build_stream_chunk(request_output: RequestOutput, request_id: str) -> dict:
         "finish_reason": request_output.finish_reason,
         "finished_at": time.time(),
         "started_at": started_at,
-        "num_cached_tokens": getattr(request_output, "num_cached_tokens", 0),
+        "num_cached_tokens": request_output.num_cached_tokens,
     }
     if request_output.logprobs is not None:
         chunk_data["logprobs"] = request_output.logprobs
-    if getattr(request_output, "kv_transfer_params_output", None):
+    if request_output.kv_transfer_params_output:
         chunk_data["kv_transfer_params"] = request_output.kv_transfer_params_output
     return chunk_data
 
@@ -1372,8 +1452,11 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
         return JSONResponse(content=body)
 
     async def lines():
+        nonlocal body
         try:
-            yield json.dumps(body, separators=(",", ":")) + "\n"
+            line = json.dumps(body, separators=(",", ":")) + "\n"
+            body = None  # it may echo the prompt's ids, and the prefill still runs
+            yield line
             done = await asyncio.shield(early.task)
             yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
         except BaseException:
@@ -1390,7 +1473,7 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
 
 
 async def generate_async(
-    prompt_or_tokens: str | list[int] | PrefixEncoding,
+    prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -1419,18 +1502,14 @@ async def generate_async(
     all_token_ids = new_token_ids()
     all_logprobs = [] if sampling_params.logprobs else None
     finish_reason: str | None = None
-    seq = None
     kv_transfer_output_meta_info = None
     num_cached_tokens_seen = 0
 
     def completion_callback(request_output: RequestOutput):
         nonlocal kv_transfer_output_meta_info, num_cached_tokens_seen
-        kv_transfer_output_meta_info = getattr(
-            request_output, "kv_transfer_params_output", None
-        )
-        _ct = getattr(request_output, "num_cached_tokens", 0)
-        if _ct:
-            num_cached_tokens_seen = _ct
+        kv_transfer_output_meta_info = request_output.kv_transfer_params_output
+        if request_output.num_cached_tokens:
+            num_cached_tokens_seen = request_output.num_cached_tokens
         now = time.time()
         call_soon_unless_closed(
             loop,
@@ -1556,45 +1635,34 @@ async def generate_async(
         #      non-stream requests -- without an unconditional pop, every
         #      completed non-stream request leaks a Sequence (pending grows
         #      forever). Streaming pops via cleanup_stream instead.
-        if seq is not None:
-            if not _finished_ok:
-                with contextlib.suppress(Exception):
-                    engine.core_mgr.abort_request(seq.id)
-            engine.io_processor.requests.pop(seq.id, None)
+        if not _finished_ok:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
 
     raise_for_server_abort(finish_reason)
     decoded = decode and not sampling_params.logprobs
     text = delivered_text(all_token_ids) if decoded else ""
-    num_tokens_input = (
-        seq.num_prompt_tokens
-        if seq is not None
-        else len(
-            prompt_or_tokens
-            if isinstance(prompt_or_tokens, list)
-            else tokenizer.encode(prompt_or_tokens)
-        )
-    )
-
     response = {
         "text": text,
         "token_ids": all_token_ids,
         "logprobs": all_logprobs,
         "finish_reason": finish_reason,
-        "num_tokens_input": num_tokens_input,
+        "num_tokens_input": seq.num_prompt_tokens,
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
         "num_cached_tokens": num_cached_tokens_seen,
     }
     if kv_transfer_output_meta_info is not None:
         response["kv_transfer_output_meta_info"] = kv_transfer_output_meta_info
-    if return_token_ids and seq is not None:
+    if return_token_ids:
         # Convert the token array to a JSON-serializable list.
         response["prompt_token_ids"] = list(seq.prompt_token_ids)
     yield response
 
 
 async def generate_async_multimodal(
-    token_ids: list[int],
+    token_ids: list[int] | array.array,
     multimodal_data: dict[str, Any],
     sampling_params: SamplingParams,
     request_id: str,
@@ -1613,12 +1681,14 @@ async def generate_async_multimodal(
     timing = _TokenTiming(time.time())
     all_token_ids = new_token_ids()
     finish_reason: str | None = None
-    seq = None
     kv_transfer_output_meta_info = None
+    num_cached_tokens_seen = 0
 
     def completion_callback(request_output: RequestOutput):
-        nonlocal kv_transfer_output_meta_info
+        nonlocal kv_transfer_output_meta_info, num_cached_tokens_seen
         kv_transfer_output_meta_info = request_output.kv_transfer_params_output
+        if request_output.num_cached_tokens:
+            num_cached_tokens_seen = request_output.num_cached_tokens
         now = time.time()
         call_soon_unless_closed(
             loop,
@@ -1674,22 +1744,20 @@ async def generate_async_multimodal(
                 break
     finally:
         # See generate_async: abort on early exit, always pop to avoid leak.
-        if seq is not None:
-            if not _finished_ok:
-                with contextlib.suppress(Exception):
-                    engine.core_mgr.abort_request(seq.id)
-            engine.io_processor.requests.pop(seq.id, None)
+        if not _finished_ok:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
 
     raise_for_server_abort(finish_reason)
     response = {
         "text": delivered_text(all_token_ids),
         "token_ids": all_token_ids,
         "finish_reason": finish_reason,
-        "num_tokens_input": (
-            seq.num_prompt_tokens if seq is not None else len(token_ids)
-        ),
+        "num_tokens_input": seq.num_prompt_tokens,
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
+        "num_cached_tokens": num_cached_tokens_seen,
     }
     if kv_transfer_output_meta_info is not None:
         # Decode has no media: it seeds its prefix cache and positions with these.
@@ -1698,13 +1766,13 @@ async def generate_async_multimodal(
             "cache_seed": seq.cache_seed,
             "mrope_position_delta": seq.mrope_position_delta,
         }
-    if return_token_ids and seq is not None:
+    if return_token_ids:
         response["prompt_token_ids"] = list(seq.prompt_token_ids)
     yield response
 
 
 async def generate_async_fanout(
-    prompt_or_tokens: str | list[int],
+    prompt_or_tokens: str | list[int] | array.array,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -1738,6 +1806,7 @@ async def generate_async_fanout(
     per_logprobs = [[] for _ in range(n)] if sampling_params.logprobs else None
     per_timing = [_TokenTiming(started_at) for _ in range(n)]
     per_finish_reason: list[str | None] = [None] * n
+    per_cached_tokens = [0] * n  # each sibling's latest non-zero count
     finished = [False] * n
 
     def make_callback(idx: int):
@@ -1753,6 +1822,7 @@ async def generate_async_fanout(
                         "logprobs": request_output.logprobs,
                         "finished": request_output.finished,
                         "finish_reason": request_output.finish_reason,
+                        "num_cached_tokens": request_output.num_cached_tokens,
                         "ts": now,
                     },
                 ),
@@ -1801,6 +1871,9 @@ async def generate_async_fanout(
                 per_tokens[idx].extend(tokens)
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
+            # Before the stop check: the output a stop string ends on counts too.
+            if item.get("num_cached_tokens"):
+                per_cached_tokens[idx] = item["num_cached_tokens"]
             finished_now = item.get("finished", False)
             reason = item.get("finish_reason")
             if reached_stop[idx] is not None and reached_stop[idx](
@@ -1841,6 +1914,7 @@ async def generate_async_fanout(
                 "num_tokens_input": num_tokens_input,
                 "num_tokens_output": len(per_tokens[i]),
                 **per_timing[i].usage(finished_at),
+                "num_cached_tokens": per_cached_tokens[i],
             }
         )
     if return_token_ids and seqs:
@@ -1908,10 +1982,15 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
 def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """Refuse handoff metadata no leg can serve, before enqueue or SSE headers.
 
-    Every endpoint that takes `kv_transfer_params` calls this first.
+    Every endpoint that takes `kv_transfer_params` calls this first. A prompt
+    echoed in them is held packed from here on (`pack_token_ids`): the request
+    keeps the dict for as long as it runs. `/v1/messages` and `/v1/responses`,
+    which do not read the echo, drop it before this call.
     """
     if not params:
         return
+    if "prompt_token_ids" in params:
+        params["prompt_token_ids"] = pack_token_ids(params["prompt_token_ids"])
     _validate_chunked_receive(params)
     check_media_handoff(params, _get_engine_max_model_len())
 
@@ -1931,7 +2010,7 @@ def _prepare_prompt(
     *,
     tools,
     preserve_tool_call_arguments: bool,
-) -> tuple[PrefixEncoding | list[int], str]:
+) -> tuple[PrefixEncoding | list[int] | array.array, str]:
     """Render and tokenize the engine's way, in one executor step for
     ``/v1/messages`` and ``/v1/responses``.
 
@@ -1948,7 +2027,10 @@ def _prepare_prompt(
         preserve_tool_call_arguments=preserve_tool_call_arguments,
         **template_kwargs,
     )
-    return engine.io_processor.encode_prompt(prompt), prompt
+    encoded = engine.io_processor.encode_prompt(prompt)
+    if isinstance(encoded, PrefixEncoding):
+        return encoded._replace(token_ids=pack_token_ids(encoded.token_ids)), prompt
+    return pack_token_ids(encoded), prompt
 
 
 def _renders_without_mid_system(
@@ -1984,7 +2066,7 @@ async def _prepare_engine_input(
     *,
     tools,
     kv_transfer_params: dict[str, Any] | None,
-) -> tuple[PrefixEncoding | list[int], dict[str, Any] | None, bool]:
+) -> tuple[PrefixEncoding | list[int] | array.array, dict[str, Any] | None, bool]:
     """``(engine_input, multimodal_data, starts_in_reasoning)`` for
     ``/v1/messages`` and ``/v1/responses``: a request with images prepared as
     on the chat path, one without through ``_prepare_prompt``."""
@@ -2017,18 +2099,25 @@ def _generate_nonstream(
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None,
+    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """The engine call for what ``_prepare_engine_input`` returned."""
+    """The engine call for what ``_prepare_engine_input`` returned;
+    `answer_stops` as for `generate_async`."""
     if multimodal_data is None:
         return generate_async(
             engine_input,
             sampling_params,
             request_id,
             kv_transfer_params=kv_transfer_params,
+            answer_stops=answer_stops,
         )
     # No PD handoff: `_prepare_engine_input` refused one with images.
     return generate_async_multimodal(
-        engine_input, multimodal_data, sampling_params, request_id
+        engine_input,
+        multimodal_data,
+        sampling_params,
+        request_id,
+        answer_stops=answer_stops,
     )
 
 
@@ -2039,8 +2128,18 @@ def _with_kv_transfer_params(response: dict, final_output: dict) -> dict:
     return response
 
 
+def _stream_interval() -> int:
+    """Token ids a stream's collector buffers before it publishes a delta.
+
+    Muse Spark coalesces (``STREAM_INTERVAL``); every other model, and a server
+    whose engine is not up, publishes each delta as it arrives (0).
+    """
+    hf_config = getattr(getattr(engine, "config", None), "hf_config", None)
+    return STREAM_INTERVAL if is_muse_spark(hf_config) else 0
+
+
 async def setup_streaming_request(
-    prompt_or_tokens: str | list[int] | PrefixEncoding,
+    prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -2058,7 +2157,9 @@ async def setup_streaming_request(
     response generator does not have to re-tokenize the prompt on the event
     loop. ``decode=False`` leaves the chunks without text: token ids only.
     """
-    stream_collector = StreamOutputCollector(request_id)
+    stream_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2121,9 +2222,9 @@ def cleanup_stream(seq_id: int, aborted: bool = False) -> None:
     ``aborted`` says the stream did NOT reach its normal end (client disconnect
     or abnormal generator teardown), so the seq is likely still running in the
     engine and must be stopped. On normal completion pass False (the default):
-    the engine has already dropped the seq, so an abort would be a guaranteed
-    no-op that just floods the control path (one broadcast per engine core, per
-    request).
+    an abort would only flood the control path (one broadcast per engine core,
+    per request), and on a P/D prefill it can retire the KV that decode has
+    not pulled yet (`Scheduler.abort_request`).
     """
     _seq_id_to_request_id.pop(seq_id, None)
     if aborted:
@@ -2247,7 +2348,7 @@ async def _run_nonstream_with_disconnect(agen, raw_request, request_id):
 
 
 async def setup_streaming_request_fanout(
-    prompt_or_tokens: str | list[int],
+    prompt_or_tokens: str | list[int] | array.array,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -2269,7 +2370,9 @@ async def setup_streaming_request_fanout(
     n = int(sampling_params.n)
     assert n >= 1
 
-    shared_collector = StreamOutputCollector(request_id)
+    shared_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2608,7 +2711,7 @@ async def openai_http_error_handler(request: Request, exc: HTTPException):
 
 
 @app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
+async def value_error_handler(request: Request, exc: ValueError | TemplateError):
     return JSONResponse(
         status_code=400,
         content={
@@ -2673,9 +2776,18 @@ async def _configure_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    all_tools=None,
+    framed_refusal=None,
 ):
+    """``framed_refusal``: why this route cannot serve a response format on a
+    framed reasoning channel (Kimi-K3), or None when it can."""
     if schema is None and not strict_schemas:
         return
+    if schema is not None and framed_refusal and framed_reasoning(channel):
+        raise ValueError(
+            "Structured output does not yet support framed reasoning channels "
+            + framed_refusal
+        )
     try:
         await configure_request(
             engine,
@@ -2693,6 +2805,7 @@ async def _configure_structured_output(
             synthetic=synthetic_token_text is not None,
             strict_schemas=strict_schemas,
             custom_stops=custom_stops,
+            all_tools=all_tools,
         )
     except ValueError as exc:
         if schema is not None:
@@ -2714,10 +2827,14 @@ async def configure_chat_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    framed_refusal=None,
+    tool_grammar=True,
 ):
     """A chat's grammar: its response format or strict tools, else its tool calls
     held to `all_tools`, the top-level tools and those its messages declare.
-    `custom_stops`: stops given as ids, which `sampling_params` does not carry."""
+    `custom_stops`: stops given as ids, which `sampling_params` does not carry.
+    `tool_grammar=False`: the route sets the tool-call grammar itself, once its
+    stop strings are read on the answer (`configure_chat_tool_grammar`)."""
     await _configure_structured_output(
         sampling_params,
         schema,
@@ -2728,7 +2845,39 @@ async def configure_chat_structured_output(
         kv_transfer=kv_transfer,
         multimodal=multimodal,
         custom_stops=custom_stops,
+        all_tools=all_tools,
+        framed_refusal=framed_refusal,
     )
+    if tool_grammar:
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            channel,
+            all_tools=all_tools,
+            tool_choice=tool_choice,
+            strict_schemas=strict_schemas,
+            kv_transfer=kv_transfer,
+            multimodal=multimodal,
+            custom_stops=custom_stops,
+        )
+
+
+async def configure_chat_tool_grammar(
+    sampling_params,
+    schema,
+    channel,
+    *,
+    all_tools,
+    tool_choice,
+    strict_schemas=None,
+    kv_transfer=None,
+    multimodal=False,
+    custom_stops=False,
+):
+    """Tool calls held to `all_tools` (ATOM_TOOL_CALL_GRAMMAR), for a request
+    without a response format or strict tools. Run after `stops_on_the_answer`,
+    the stop strings it moved off `sampling_params` do not refuse the grammar:
+    they cut the answer, not the calls."""
     if schema is None and not strict_schemas and tool_call_parser_cls is not None:
         await configure_tool_call_grammar(
             engine,
@@ -2746,9 +2895,26 @@ async def configure_chat_structured_output(
         )
 
 
+def _release_parsed_body(raw_request: Request | None) -> None:
+    """Empty the parsed JSON body Starlette caches on ``raw_request``.
+
+    Starlette keeps the dict as ``Request._json`` for as long as the request
+    lives, and FastAPI, which validates a route's model from it, until the
+    handler returns: for the whole generation. A pre-tokenized prompt is a
+    JSON list there, one boxed int per prompt token (and a second one when the
+    router echoes the prefill's ids in ``kv_transfer_params``), and every gen-2
+    pass in this process visits each of them. The handler keeps the ids it
+    reads, packed. A later ``request.json()`` parses the still-cached raw body
+    anew.
+    """
+    if raw_request is not None:
+        raw_request.__dict__.pop("_json", {}).clear()
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: ChatCompletionRequest, raw_request: Request):
     """Handle chat completion requests (OpenAI-compatible)."""
+    _release_parsed_body(raw_request)
     return await _chat_completions(request, raw_request)
 
 
@@ -2757,6 +2923,7 @@ async def beta_chat_completions(
     request: BetaChatCompletionRequest, raw_request: Request
 ):
     """Chat completions plus DeepSeek's beta assistant-prefix completion."""
+    _release_parsed_body(raw_request)
     return await _chat_completions(request, raw_request)
 
 
@@ -2933,9 +3100,11 @@ async def _chat_completions(
 
         schema = schema_from_format(request.response_format)
         # Strict function tools are a beta feature; /v1 keeps ignoring `strict`.
+        # Decided here once, over every tool the request declares (its
+        # messages' too), for every check downstream.
         strict_schemas = {}
         if beta and request.tool_choice != "none":
-            tools = request.tools or ()
+            tools = request_tools(request)
             if any(tool["function"].get("strict") is True for tool in tools):
                 # Off the event loop: a new tool's meta-schema check takes
                 # milliseconds.
@@ -2943,6 +3112,16 @@ async def _chat_completions(
             else:
                 # Nothing to check but how `strict` is spelled.
                 strict_schemas = strict_tool_schemas(tools)
+            # A strict tool is held where the reply's calls are parsed and the
+            # prompt shows it: among the top-level tools. One a message declares
+            # (a namesake of a top-level tool too) is refused, not held where
+            # no parser reads its calls (DSML) or not held (K3).
+            declared = len(request.tools or ())
+            if any(tool["function"].get("strict") is True for tool in tools[declared:]):
+                raise ValueError(
+                    "strict function tools must be declared in the request's "
+                    "tools, not in a message's"
+                )
         if assistant_prefix is not None and (schema is not None or strict_schemas):
             # The grammar constrains the reply from its first token, and a
             # prefix has already written part of it.
@@ -3052,16 +3231,19 @@ async def _chat_completions(
                 prompt_or_tokens, assistant_prefix, _reasoning
             )
 
+        all_tools = request_tools(request)
+        multimodal = _has_multimodal_content(messages)
         await configure_chat_structured_output(
             sampling_params,
             schema,
             _reasoning,
             tools=request.tools,
-            all_tools=request_tools(request),
+            all_tools=all_tools,
             tool_choice=request.tool_choice,
             strict_schemas=strict_schemas,
             kv_transfer=request.kv_transfer_params,
-            multimodal=_has_multimodal_content(messages),
+            multimodal=multimodal,
+            tool_grammar=False,
         )
 
         _reasoning = structured_response_channel(
@@ -3072,6 +3254,16 @@ async def _chat_completions(
             _reasoning,
             sampling_params,
             tool_parser_for_request(tool_call_parser_cls, request.tools),
+        )
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            _reasoning,
+            all_tools=all_tools,
+            tool_choice=request.tool_choice,
+            strict_schemas=strict_schemas,
+            kv_transfer=request.kv_transfer_params,
+            multimodal=multimodal,
         )
 
         # Streaming
@@ -3118,7 +3310,10 @@ async def _chat_completions(
                 # Also a tool-call grammar: its decode error ends the stream
                 # with an error event, not a truncated success.
                 gen = validate_chat_stream(
-                    gen, schema, strict_schemas, declared_tool_names(request.tools)
+                    gen,
+                    schema,
+                    strict_schemas,
+                    declared_tool_names(request_tools(request)),
                 )
             return StreamingResponse(
                 _client_stream(gen, request_id),
@@ -3252,7 +3447,7 @@ async def _chat_completions(
                     strict_schemas,
                     choice["message"].get("tool_calls"),
                     choice.get("finish_reason"),
-                    declared_tool_names(request.tools),
+                    declared_tool_names(request_tools(request)),
                 )
         _log_request_model("response", request_id, resp)
         # Bypass FastAPI's recursive conversion of the token ID list.
@@ -3266,7 +3461,9 @@ async def _chat_completions(
         # The same 400 body as any other, but with OpenAI's
         # context_length_exceeded code, which Codex reads.
         return await value_error_handler(raw_request, e)
-    except ValueError as e:
+    except (ValueError, TemplateError) as e:
+        # A chat template that refuses the request (its raise_exception or
+        # Jinja's own errors) is a 400, as on vLLM.
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
     except ServerAborted:
@@ -3326,12 +3523,14 @@ async def _encoder_only_response(
 @app.post("/v1/completions")
 async def completions(request: CompletionRequest, raw_request: Request):
     """Handle text completion requests (OpenAI-compatible)."""
+    _release_parsed_body(raw_request)
     return await _completions(request, raw_request)
 
 
 @app.post("/beta/completions")
 async def beta_completions(request: BetaCompletionRequest, raw_request: Request):
     """Text completions plus DeepSeek's beta fill-in-the-middle (``suffix``)."""
+    _release_parsed_body(raw_request)
     return await _completions(request, raw_request)
 
 
@@ -3350,7 +3549,9 @@ def _fill_in_the_middle_prompt(request: BetaCompletionRequest) -> str:
     """Render a ``suffix`` request's prompt in the model's FIM format."""
     if fim_format is None:
         raise ValueError("this model has no fill-in-the-middle format")
-    if request.get_prompt_token_ids() is not None or isinstance(request.prompt, list):
+    if request.get_prompt_token_ids() is not None or not isinstance(
+        request.prompt, (str, type(None))
+    ):
         raise ValueError("fill-in-the-middle needs 'prompt' as text, not token IDs")
     if request.prompt is None:
         raise ValueError("fill-in-the-middle needs a 'prompt' as well as the 'suffix'")
@@ -3362,12 +3563,12 @@ async def _echo_text(request: CompletionRequest) -> str:
     prompt = request.get_prompt_or_tokens()
     if isinstance(prompt, str):
         return prompt
-    # A token prompt can be long: decode it off the event loop.
-    return await asyncio.to_thread(tokenizer.decode, prompt)
+    # A token prompt can be long: unpack and decode it off the event loop.
+    return await asyncio.to_thread(lambda: tokenizer.decode(list(prompt)))
 
 
 async def _zero_token_output(
-    request: BetaCompletionRequest, prompt_or_tokens: str | list[int]
+    request: BetaCompletionRequest, prompt_or_tokens: str | list[int] | array.array
 ) -> dict[str, Any]:
     """The output ``max_tokens: 0`` asks for, made without the engine.
 
@@ -3383,11 +3584,11 @@ async def _zero_token_output(
         encoded = await asyncio.to_thread(
             engine.io_processor.encode_prompt, prompt_or_tokens
         )
-        prompt_ids = list(
+        prompt_ids = (
             encoded.token_ids if isinstance(encoded, PrefixEncoding) else encoded
         )
     else:
-        prompt_ids = list(prompt_or_tokens)
+        prompt_ids = prompt_or_tokens
     _validate_context_length(len(prompt_ids), 0, _get_engine_max_model_len())
     output: dict[str, Any] = {
         "text": "",
@@ -3396,7 +3597,7 @@ async def _zero_token_output(
         "num_tokens_output": 0,
     }
     if request.return_token_ids:
-        output["prompt_token_ids"] = prompt_ids
+        output["prompt_token_ids"] = await asyncio.to_thread(list, prompt_ids)
     return output
 
 
@@ -3620,6 +3821,9 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     and returns Anthropic-formatted responses. Enables Claude Code and other
     Anthropic-compatible tools to use ATOM as a backend.
     """
+    _release_parsed_body(raw_request)
+    # This route does not read the ids echoed in kv_transfer_params.
+    request.kv_transfer_params = _engine_kv_transfer_params(request.kv_transfer_params)
     _validate_kv_transfer_params(request.kv_transfer_params)
     # One validator over the shape both endpoints share: this path already
     # converts, so validating the conversion leaves a single rule rather than
@@ -3631,6 +3835,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     try:
         validate_model(request.model)
         validate_tool_list(anthropic_to_openai_tools(request.tools))
+        validate_anthropic_tool_choice(request.tool_choice, request.tools)
         validate_max_tokens(request.max_tokens)
     except (ValueError, HTTPException) as exc:
         message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
@@ -3652,9 +3857,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # Apply chat template
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         # The request's `thinking` was dropped on the floor here, so the model
@@ -3698,7 +3901,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             model_top_k = DEFAULT_TOP_K
 
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -3713,7 +3916,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
 
         request_id = uuid.uuid4().hex[:24]
         set_request_id(request_id)
-        kv_transfer_params = _engine_kv_transfer_params(request.kv_transfer_params)
+        kv_transfer_params = request.kv_transfer_params
         try:
             engine_input, multimodal_data, starts_in_reasoning = (
                 await _prepare_engine_input(
@@ -3728,7 +3931,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             # startup probe let through (mid_system_supported), yet refused on
             # this request's shape. Claude Code answers this 400 by resending
             # with them folded into user turns -- so only when they are what
-            # the template refused.
+            # the template refused; otherwise the template's own error, as a
+            # 400 below.
             if await asyncio.to_thread(
                 _renders_without_mid_system,
                 messages,
@@ -3740,6 +3944,22 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     f"template rejected it ({exc})"
                 ) from exc
             raise
+        # Stop sequences end the answer, not the reasoning.
+        channel = stops_on_the_answer(
+            reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs),
+            sampling_params,
+            tool_call_parser_cls,  # the parser this route runs, tools or not
+        )
+        # Tool calls held to their schemas, as on chat (ATOM_TOOL_CALL_GRAMMAR).
+        await configure_chat_tool_grammar(
+            sampling_params,
+            None,
+            channel,
+            all_tools=anthropic_to_openai_tools(request.tools),
+            tool_choice=anthropic_to_openai_tool_choice(request.tool_choice),
+            kv_transfer=kv_transfer_params,
+            multimodal=multimodal_data is not None,
+        )
 
         if request.stream:
             # Streaming response
@@ -3766,10 +3986,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 # while claiming it did not start there. Which dialect closes
                 # it is the model's, resolved at startup -- the filter used to
                 # carry none and closed on any registered dialect's marker.
-                reasoning_filter = reasoning_channel(
-                    starts_in_reasoning,
-                    template_kwargs=merged_kwargs,
-                ).stream()
+                reasoning_filter = channel.stream()
                 tool_parser = ToolCallStreamParser(
                     parser_cls=tool_call_parser_cls,
                     suppress_calls=forbids_tool_calls(request.tool_choice),
@@ -3801,6 +4018,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 # the client disconnects, GeneratorExit unwinds through the
                 # yields and the finally runs with this still True -> abort.
                 aborted = True
+                cut = False  # ended at a stop sequence before the engine did
 
                 try:
                     while True:
@@ -3822,13 +4040,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                         # `ReasoningFilter`. Do not add a skip path back: it
                         # would feed an unseparated chain of thought straight
                         # into the tool parser.
-                        segments = reasoning_filter.process(new_text)
-                        if finished:
-                            segments.extend(
-                                reasoning_filter.flush(
-                                    stopped=ended_by_stop(engine_reason)
-                                )
-                            )
+                        # A cut seq is aborted below.
+                        segments, finished, engine_reason, cut = react_to_stop(
+                            reasoning_filter, new_text, finished, engine_reason
+                        )
 
                         for field, text in segments:
                             if not text:
@@ -3855,6 +4070,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                                     yield _frame
 
                         if finished:
+                            # A grammar's decode error is a failure, not an end.
+                            raise_for_structured_error(engine_reason)
                             # Flush remaining tool call events
                             events = tool_parser.flush()
                             has_tool_calls = has_tool_calls or (
@@ -3878,7 +4095,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                             # sequence that had already ended, which is the
                             # control-path flood the flag exists to prevent.
                             # `serving_chat` already sets it here.
-                            aborted = False
+                            aborted = cut
                             for _frame in blocks.close():
                                 yield _frame
                             stop_reason = anthropic_stop_reason_with_calls(
@@ -3932,6 +4149,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 sampling_params,
                 request_id,
                 kv_transfer_params,
+                answer_stops=channel,
             ),
             raw_request,
             request_id,
@@ -3939,6 +4157,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         if final_output is None:
             raise RuntimeError("No output generated")
         input_tokens = final_output["num_tokens_input"]
+        raise_for_structured_error(final_output.get("finish_reason"))
 
         raw_text = final_output["text"]
         # Separating is unconditional -- the same call the chat path makes,
@@ -3951,10 +4170,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # flattened the two into `(reasoning, content)` and lost the
         # interleaving at that line.
         events = read_whole_blocks(
-            reasoning_channel(
-                starts_in_reasoning,
-                template_kwargs=merged_kwargs,
-            ),
+            channel,
             tool_call_parser_cls,
             raw_text,
             anthropic_to_openai_tools(request.tools),
@@ -3987,7 +4203,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            # A broken server template refuses every request: leave a trace.
+            logger.warning("Chat template refused anthropic_messages: %s", exc)
         message = (
             anthropic_context_length_message(
                 exc.prompt_tokens, exc.max_tokens, exc.limit
@@ -4062,8 +4281,8 @@ async def responses_create(raw_request: Request):
                 }
             },
         )
-    _validate_kv_transfer_params(kv_transfer_params)
     kv_transfer_params = _engine_kv_transfer_params(kv_transfer_params)
+    _validate_kv_transfer_params(kv_transfer_params)
 
     compatibility = api_compatibility_for(custom_message_encoder)
     body = compatibility.responses_body(body)
@@ -4103,9 +4322,7 @@ async def responses_create(raw_request: Request):
         validate_history_tool_calls(openai_messages)
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         if isinstance(request.tool_choice, str):
@@ -4142,7 +4359,7 @@ async def responses_create(raw_request: Request):
             else DEFAULT_MAX_OUTPUT_TOKENS
         )
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -4182,9 +4399,26 @@ async def responses_create(raw_request: Request):
             tool_choice=request.tool_choice,
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
+            # K3 learns the format from its template's instruction.
+            framed_refusal="on /v1/responses, whose text.format does not reach "
+            "the prompt",
         )
 
         _reasoning = structured_response_channel(_reasoning, schema)
+        # Stop strings end the answer, not the reasoning.
+        _reasoning = stops_on_the_answer(
+            _reasoning, sampling_params, tool_call_parser_cls
+        )
+        # Tool calls held to their schemas, as on chat (ATOM_TOOL_CALL_GRAMMAR).
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            _reasoning,
+            all_tools=openai_tools,
+            tool_choice=request.tool_choice,
+            kv_transfer=kv_transfer_params,
+            multimodal=multimodal_data is not None,
+        )
 
         if request.stream:
             seq_id, stream_collector, input_tokens = await setup_streaming_request(
@@ -4213,6 +4447,7 @@ async def responses_create(raw_request: Request):
                 output_tokens = 0
                 opened = False
                 aborted = True
+                cut = False  # ended at a stop string before the engine did
                 structured_text = []
                 try:
                     while True:
@@ -4224,16 +4459,12 @@ async def responses_create(raw_request: Request):
                         new_text = chunk_data["text"]
                         output_tokens += len(chunk_data.get("token_ids", []))
                         finished = chunk_data.get("finished", False)
+                        reason = chunk_data.get("finish_reason")
 
-                        segments = reasoning_filter.process(new_text)
-                        if finished:
-                            segments.extend(
-                                reasoning_filter.flush(
-                                    stopped=ended_by_stop(
-                                        chunk_data.get("finish_reason")
-                                    )
-                                )
-                            )
+                        # A cut seq is aborted below.
+                        segments, finished, reason, cut = react_to_stop(
+                            reasoning_filter, new_text, finished, reason
+                        )
 
                         for field, text in segments:
                             if not text:
@@ -4258,6 +4489,9 @@ async def responses_create(raw_request: Request):
                                     yield _frame
 
                         if finished:
+                            # A grammar's decode error is a failure, not an end:
+                            # raised before the flush sends a cut call.
+                            raise_for_structured_error(reason)
                             events = tool_parser.flush()
                             if schema is not None:
                                 structured_text.extend(
@@ -4271,10 +4505,10 @@ async def responses_create(raw_request: Request):
                             validate_output(
                                 schema,
                                 "".join(structured_text),
-                                chunk_data.get("finish_reason"),
+                                reason,
                                 tool_calls=has_tool_calls,
                             )
-                            aborted = False
+                            aborted = cut
                             cache_read = chunk_data.get("num_cached_tokens", 0)
                             usage = {
                                 "input_tokens": input_tokens,
@@ -4285,7 +4519,7 @@ async def responses_create(raw_request: Request):
                             for _frame in emitter.finish_frames(
                                 usage=usage,
                                 has_tool_calls=has_tool_calls,
-                                finish_reason=chunk_data.get("finish_reason"),
+                                finish_reason=reason,
                             ):
                                 yield _frame
                             break
@@ -4315,6 +4549,7 @@ async def responses_create(raw_request: Request):
                 sampling_params,
                 request_id,
                 kv_transfer_params,
+                answer_stops=_reasoning,
             ),
             raw_request,
             request_id,
@@ -4322,6 +4557,7 @@ async def responses_create(raw_request: Request):
         if final_output is None:
             raise RuntimeError("No output generated")
         input_tokens = final_output["num_tokens_input"]
+        raise_for_structured_error(final_output.get("finish_reason"))
 
         raw_text = final_output["text"]
         events = read_whole_blocks(
@@ -4355,7 +4591,9 @@ async def responses_create(raw_request: Request):
 
     except _ClientDisconnected:
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            logger.warning("Chat template refused responses_create: %s", exc)
         return await value_error_handler(raw_request, exc)
     except ServerAborted as exc:
         return await openai_http_error_handler(raw_request, exc)
@@ -5010,7 +5248,7 @@ def _setup_reasoning_and_tools(args) -> None:
     global tool_call_parser_cls, required_tool_channel
     global preserve_tool_call_arguments
     global model_starts_in_reasoning, reasoning_toggle, reasoning_dialect
-    global mid_system_supported
+    global mid_system_supported, tool_results_sorted
     _template_source = chat_template_source(tokenizer, custom_message_encoder)
     _plain_probe = render_probe_prompt(tokenizer, custom_message_encoder, tools=False)
     reasoning_dialect, _dialect_stated = resolve_dialect(
@@ -5064,6 +5302,17 @@ def _setup_reasoning_and_tools(args) -> None:
             "passing them as sent."
         )
     preserve_tool_call_arguments = keeps or needs_strings
+    # Arguments as the server will send them, so the probe renders a real turn.
+    tool_results_sorted = template_sorts_tool_results(
+        tokenizer,
+        custom_message_encoder,
+        argument_strings=preserve_tool_call_arguments,
+    )
+    if tool_results_sorted:
+        logger.info(
+            "The chat template sorts tool results into call order; imaged "
+            "results are put in its render order before their images bind."
+        )
     required_tool_channel = required_call_channel(tool_call_parser_cls, tokenizer)
 
 

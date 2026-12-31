@@ -761,6 +761,7 @@ def test_a_vote_that_failed_puts_the_rank_out_of_step(monkeypatch):
 def _config(*, tp_world=1, pcp=1, pp=1, dp=1):
     return SimpleNamespace(
         kv_transfer_config=None,
+        model="",  # no checkpoint directory
         tp_world_size=tp_world,
         prefill_context_parallel_size=pcp,
         pipeline_parallel_size=pp,

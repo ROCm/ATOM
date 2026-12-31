@@ -296,5 +296,6 @@ bash examples/run.sh compare <结果 A> <结果 B>
 | [7. 训推分离双节点 RDMA](docs/07-disaggregated-rdma_cn.md) | 手工部署例子 8 |
 | [8. release 镜像](docs/08-release_cn.md) | 镜像、DAPO 表、参考值与判据 |
 
-延伸阅读：[异步训练](../atomrl-docs/docs/source/advance/async_training.md)、
+延伸阅读：[RL 草稿模型联合训练](rl-draft-cotraining/README_cn.md)、
+[异步训练](../atomrl-docs/docs/source/advance/async_training.md)、
 [rollout 校正](../docs/rollout_corr.md)、[插件集成](../docs/plugin-integration.md)。

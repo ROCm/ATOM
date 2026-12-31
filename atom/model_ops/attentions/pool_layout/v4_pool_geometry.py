@@ -68,6 +68,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+import numpy as np
+
 # Compress ratios, as they appear in the model config's per-layer list.
 DENSE_RATIO = 0
 CSA_RATIO = 4
@@ -231,6 +233,9 @@ class WindowParams:
     `pos` is an absolute token position and the wrap happens here, matching
     `pool_index.window_row` term for term — the two are transcriptions of one
     formula and `tests/gpu/test_pool_index.py` is where they meet.
+
+    `index` also takes integer arrays and broadcasts them, giving the row of
+    each `(slot, pos)` pair.
     """
 
     ring_start: int
@@ -239,7 +244,7 @@ class WindowParams:
     ring_stride: int
     run_rows: int
 
-    def index(self, slot: int, pos: int) -> int:
+    def index(self, slot: int | np.ndarray, pos: int | np.ndarray) -> int | np.ndarray:
         chunk, within = divmod(pos % self.ring_slots, self.ring_stride)
         return slot * self.slot_rows + self.ring_start + chunk * self.run_rows + within
 
