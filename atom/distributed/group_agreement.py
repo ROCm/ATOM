@@ -51,9 +51,9 @@ def world_cpu_group():
     return get_world_group().cpu_group
 
 
-def kv_ready_barrier(world_cpu_group) -> None:
+def kv_ready_barrier(group) -> None:
     """Wait until every rank has built its KV cache: this rank's device work,
-    then a barrier on the world CPU group (`world_cpu_group`).
+    then a barrier on ``group``, the world CPU group (`world_cpu_group`).
 
     Not a device barrier on the default group: where this is that group's only
     device collective (no mixed prefill-decode profile, no PP, TP on one node),
@@ -61,10 +61,10 @@ def kv_ready_barrier(world_cpu_group) -> None:
     Where the default group has other device collectives it builds one anyway,
     so the CPU wait is never worse.
     """
-    if world_cpu_group is None:
+    if group is None:
         return
     torch.cuda.synchronize()
-    dist.barrier(group=world_cpu_group)
+    dist.barrier(group=group)
 
 
 def agree_kv_budget(
