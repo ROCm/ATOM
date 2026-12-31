@@ -1937,7 +1937,7 @@ def test_the_delayer_sees_the_waiting_queue(seq_factory):
         sched.add(seq_factory(list(range(10 * i, 10 * i + 8))))
     sched.schedule()
     assert seen[-1]["waiting_requests"] == 4
-    assert seen[-1]["queued_requests"] == 3
+    assert seen[-1]["partial_requests"] == 1
 
 
 def test_a_request_waits_only_for_a_running_producer_short_of_its_anchor():
