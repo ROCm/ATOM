@@ -257,6 +257,35 @@ def test_config_validation_rejects_invalid_cap_and_rearm_target():
             Config(model="dummy", scheduler_max_num_seqs=0)
 
 
+def test_config_warns_when_prefill_rearm_target_prerequisites_unmet(caplog):
+    import logging
+
+    from atom.config import Config
+
+    with (
+        mock.patch("atom.config.os.path.isdir", return_value=False),
+        mock.patch("atom.config.AutoConfig.from_pretrained") as mock_ac,
+        mock.patch.object(Config, "_init_moe_backend", side_effect=StopIteration),
+        caplog.at_level(logging.WARNING),
+    ):
+        mock_ac.return_value = SimpleNamespace(
+            max_position_embeddings=4096,
+            model_type="llama",
+            architectures=["LlamaForCausalLM"],
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            hidden_size=512,
+        )
+        try:
+            Config(model="dummy", prefill_rearm_target=512)
+        except StopIteration:
+            pass
+    assert any(
+        "prefill_rearm_target=512 will be ignored" in r.message for r in caplog.records
+    )
+
+
 def test_rearm_warns_when_prerequisites_unmet_and_fires_on_zero_decode(caplog):
     import logging
 
