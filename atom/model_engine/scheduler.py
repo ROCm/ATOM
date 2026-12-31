@@ -71,7 +71,12 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.queue_retention import WaitingRetention
-from atom.model_engine.request import KV_LOST, SERVER_ABORT_REASON, RequestOutput
+from atom.model_engine.request import (
+    KV_LOST,
+    NO_KV_RECEIVER,
+    SERVER_ABORT_REASON,
+    RequestOutput,
+)
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -2085,7 +2090,9 @@ class Scheduler:
         ):
             # A decode leg whose media its prefill kept: its image
             # placeholders would run as text.
-            return AdmissionDecision(AdmissionAction.REJECT, reason=_NO_MEDIA_REJECTION)
+            return AdmissionDecision(
+                AdmissionAction.REJECT, reason=self._no_media_rejection()
+            )
 
         bm = self.block_manager
         seats_full = (
@@ -5005,8 +5012,20 @@ class Scheduler:
         text. True when it was finished."""
         if not seq.media_on_prefill_instance:
             return False
-        self._finish_rejected_waiting(seq, reason=_NO_MEDIA_REJECTION)
+        self._finish_rejected_waiting(seq, reason=self._no_media_rejection())
         return True
+
+    def _no_media_rejection(self) -> str:
+        """Why a decode leg whose media its prefill kept ends here: its KV is
+        lost, or this instance is no P/D decode and never receives any. An
+        offload tier runs beside a P/D producer only (`validate_multi_config`)."""
+        if (
+            self.kv_connector is None
+            or self._connector_flag("is_offload")
+            or self._connector_flag("is_producer")
+        ):
+            return SERVER_ABORT_REASON + NO_KV_RECEIVER
+        return _NO_MEDIA_REJECTION
 
     def _schedule_first_decode_after_remote_kv(self, seq: Sequence) -> None:
         """P/D path: a remote prefill completed, so schedule first decode."""

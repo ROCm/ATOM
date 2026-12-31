@@ -1953,8 +1953,8 @@ def _validate_return_token_ids(
 def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
     """Reject unroutable D requests before enqueue or successful SSE headers.
 
-    The router cancels the waiting P request on this HTTP error. A worker-only
-    receive failure would let D recover locally while P waits for ready forever.
+    The router cancels the waiting P request on this HTTP error. A receive that
+    failed in the worker would end D's request only, and P wait for ready forever.
     """
     if not params or not (
         params.get("chunked_transfer") and params.get("do_remote_prefill")

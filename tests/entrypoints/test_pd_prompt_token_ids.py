@@ -25,6 +25,7 @@ from atom.entrypoints.openai.protocol import (
     CompletionRequest,
 )
 from atom.model_engine.multimodal_runtime import multimodal_cache_seed
+from atom.model_engine.request import KV_LOST, NO_KV_RECEIVER, server_abort
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
 from tests.test_scheduler import _ConnectorNamespace
@@ -950,6 +951,12 @@ def _image_decode_on_way_in(way_in, scheduler, seq_factory):
         # Taken back after its receive was queued, which ends the connector's
         # remote-prefill answer: its next query finds nothing to load.
         _pd_connector(scheduler, get_num_new_matched_tokens=lambda _seq: (0, False))
+    elif way_in == "producer":
+        scheduler.kv_connector = _ConnectorNamespace(
+            is_producer=True,
+            is_offload=False,
+            get_num_new_matched_tokens=lambda _seq: (0, False),
+        )
     # The rest reach an instance whose connector is an offload tier alone
     # (a P/D consumer beside a tier does not start, `validate_multi_config`);
     # nothing stops a client from sending it a decode leg.
@@ -984,18 +991,23 @@ def _image_decode_on_way_in(way_in, scheduler, seq_factory):
 
 
 @pytest.mark.parametrize(
-    "way_in",
+    "way_in, why",
     [
-        "no_connector",
-        "failed_receive",
-        "requeued",
-        "preempted",
-        "tier_declined_after_alloc",
-        "tier_resume",
-        "tier_early_loaded",
+        ("no_connector", NO_KV_RECEIVER),
+        ("producer", NO_KV_RECEIVER),
+        ("failed_receive", KV_LOST),
+        ("requeued", KV_LOST),
+        ("preempted", KV_LOST),
+        ("tier_declined_after_alloc", NO_KV_RECEIVER),
+        ("tier_resume", NO_KV_RECEIVER),
+        ("tier_early_loaded", NO_KV_RECEIVER),
     ],
 )
-def test_media_dropped_leg_is_never_prefilled_locally(scheduler, seq_factory, way_in):
+def test_media_dropped_leg_is_never_prefilled_locally(
+    scheduler, seq_factory, way_in, why
+):
+    """It ends with an error that says whether its KV was lost or the server
+    receives none, which a router counts against the server."""
     seq = _image_decode_on_way_in(way_in, scheduler, seq_factory)
     assert seq.media_on_prefill_instance
 
@@ -1003,7 +1015,7 @@ def test_media_dropped_leg_is_never_prefilled_locally(scheduler, seq_factory, wa
 
     assert scheduled is None or seq.id not in scheduled[1]
     assert seq.status == SequenceStatus.FINISHED
-    assert seq.leave_reason.startswith("server_abort: kv_lost: ")
+    assert server_abort(seq.leave_reason).startswith(why)
     assert scheduler.take_rejected() == [seq]
     assert seq not in scheduler.waiting and seq not in scheduler.running
 

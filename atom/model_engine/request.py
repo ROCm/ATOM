@@ -8,9 +8,15 @@ from typing import Any
 # why after it: the client is answered an error, not a completion cut short.
 SERVER_ABORT_REASON = "server_abort: "
 # How the "why" starts when a P/D decode ended a request whose KV is not there: it
-# did not arrive from the prefill, or is gone again. The request failed, not the
-# decode, and a router is told so (`protocol.ServerAborted`).
+# did not arrive from the prefill, or is gone again. Either end can be the cause, so
+# a router counts it against neither (`protocol.ServerAborted`).
 KV_LOST = "kv_lost: "
+# The "why" of a decode leg whose image only its prefill has, on a server that
+# receives no KV: it can serve no such request, so the failure is the server's.
+NO_KV_RECEIVER = (
+    "this server receives no KV from a prefill (--kv-transfer-config), and the "
+    "request's image is with the prefill alone"
+)
 
 
 def server_abort(finish_reason) -> str | None:

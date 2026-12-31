@@ -34,8 +34,8 @@ REAL = {
 @pytest.fixture
 def decode(monkeypatch):
     """`api_server` over a decode that parks each request for its KV, whose receive
-    then fails; an image request finds no KV to wait for. Returns the seq ids the
-    server aborted in it."""
+    then fails; an image request finds no KV to wait for. Returns its scheduler, and
+    the seq ids the server aborted in it."""
     stub_engine(monkeypatch)
     for name, real in REAL.items():
         monkeypatch.setattr(api_server, name, real)
@@ -79,7 +79,7 @@ def decode(monkeypatch):
     api_server.engine.core_mgr = SimpleNamespace(
         add_request=add_request, abort_request=aborted.append
     )
-    return aborted
+    return SimpleNamespace(scheduler=sched, aborted=aborted)
 
 
 CASES = [(path, HANDOFF, "its KV did not arrive from the prefill") for path in ROUTES]
@@ -98,8 +98,22 @@ def test_a_request_without_its_kv_is_answered_an_error(
     assert "Request aborted: its KV" in reply.text and why in reply.text
     assert not stream or stream_error in reply.text
     assert '"finish_reason":"stop"' not in reply.text
-    # A router reads here that it is not the decode that failed.
+    # A router reads here that it cannot tell which end failed.
     assert ("x-atom-pd-kv-lost" in reply.headers) == (not stream)
     assert ('"kv_lost":true' in reply.text) == stream
-    assert decode == []  # the engine ended it: nothing left to abort
+    assert decode.aborted == []  # the engine ended it: nothing left to abort
     assert "returned without running: server_abort: kv_lost: its KV" in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_image_request_on_a_server_that_receives_no_kv_counts_against_it(
+    decode, caplog, stream
+):
+    decode.scheduler.kv_connector = None
+    path = "/v1/chat/completions"
+    body = {"model": "m", "stream": stream, "kv_transfer_params": IMAGE_HANDOFF}
+    reply = _post(path, {**body, **ROUTES[path][0]})
+    assert reply.status_code == (200 if stream else 503)
+    assert "Request aborted: this server receives no KV" in reply.text
+    assert "x-atom-pd-kv-lost" not in reply.headers and "kv_lost" not in reply.text
+    assert "returned without running: server_abort: this server" in caplog.text

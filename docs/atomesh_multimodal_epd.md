@@ -331,10 +331,10 @@ blocks would hash as text.
 - D cannot prefill that sequence locally, because it has no media to put in
   the placeholders. Whenever the scheduler would otherwise prefill it
   locally, `Scheduler._refuse_prefill_without_media` finishes it with an
-  error to its client (`request.KV_LOST`). That covers no connector, a
-  requeue, a preempted decode and an offload tier's resume or refusal; a
-  failed receive ends any request the same way. Recovering such a sequence is
-  future work.
+  error to its client: `request.KV_LOST` after a requeue or a preemption on a
+  P/D decode, `request.NO_KV_RECEIVER` on a server without a P/D decode's
+  connector (none, or an offload tier's). A failed receive ends any request
+  as `KV_LOST` too. Recovering such a sequence is future work.
 - `InputOutputProcessor` refuses such a leg under RapidServe, and checks
   that the delta is in `[1 - len(prompt), 0]`.
 - `protocol.py: check_media_handoff` range-checks both values.

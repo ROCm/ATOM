@@ -14,6 +14,7 @@ from test_scheduler_early_load import _Connector, _make
 
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine import scheduler as scheduler_mod
+from atom.model_engine.request import NO_KV_RECEIVER, server_abort
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
@@ -274,7 +275,7 @@ def test_a_decode_leg_whose_tier_declines_its_load_is_finished_without_its_media
     sched.schedule()
     assert not sched.waiting and seq not in sched.running
     assert seq in sched._rejected
-    assert seq.leave_reason == scheduler_mod._NO_MEDIA_REJECTION
+    assert server_abort(seq.leave_reason) == NO_KV_RECEIVER
     assert sched.block_manager.pool_occupancy()["free"] == free
 
 

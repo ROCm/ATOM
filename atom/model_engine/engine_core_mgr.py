@@ -79,7 +79,12 @@ from atom.model_engine.engine_utility import (
     weight_sync_feature,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
-from atom.model_engine.request import KV_LOST, RequestOutput, server_abort
+from atom.model_engine.request import (
+    KV_LOST,
+    NO_KV_RECEIVER,
+    RequestOutput,
+    server_abort,
+)
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
 from atom.structured_output import is_structured
@@ -2004,9 +2009,9 @@ class CoreManager:
             )
             return False
         # A weight stop counts the ones it ends; those a closed stop ends later,
-        # as they come, are not logged. One that lost its KV on a P/D decode is.
+        # as they come, are not logged. One without its KV is.
         why = server_abort(reason)
-        if why is None or why.startswith(KV_LOST):
+        if why is None or why.startswith((KV_LOST, NO_KV_RECEIVER)):
             logger.info(
                 "%s: seq %s returned without running: %s", self.label, seq.id, reason
             )
