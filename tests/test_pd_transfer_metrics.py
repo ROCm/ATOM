@@ -176,7 +176,11 @@ def test_a_failed_send_observes_only_the_time_to_its_failure(monkeypatch, fails)
     _assert_one_send(conn._send_phase_metrics, registry, "failed", {"total": 60.5})
 
 
-def test_a_send_process_connector_records_under_its_stages_ranks():
+def test_a_send_process_connector_records_under_its_stages_ranks(monkeypatch):
+    observer = BackgroundObserver()
+    monkeypatch.setattr(
+        importlib.import_module(MC), "background_observer", lambda: observer
+    )
     sp = importlib.import_module(
         "atom.kv_transfer.disaggregation.mooncake.send_process"
     )
@@ -186,5 +190,7 @@ def test_a_send_process_connector_records_under_its_stages_ranks():
 
     try:
         assert conn._send_phase_metrics.ranks == RANKS
+        conn._send_phase_metrics.record(SendTimer(0.0), ok=False)
+        assert len(observer._queued) == 1
     finally:
         conn.zmq_context.term()
