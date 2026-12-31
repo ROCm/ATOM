@@ -2667,15 +2667,15 @@ class ModelRunner:
         specs = self._sub_pool_specs()
         # A request the KV connector holds past `max_num_seqs` owns a state slot
         # from its allocation on.
-        requests_ahead = KVConnectorFactory.num_requests_ahead(config)
-        state_requests = config.max_num_seqs + requests_ahead
+        num_requests_ahead = KVConnectorFactory.num_requests_ahead(config)
+        num_state_requests = config.max_num_seqs + num_requests_ahead
         if config.enable_mixed_prefill_decode:
             torch.set_default_device(None)
             old_plan = self.pool_plan
             old_state = self.state_runtime
             try:
                 # Geometry only; the profiler backs a bounded scratch pool.
-                self.pool_plan = plan_pools(specs, total, state_requests)
+                self.pool_plan = plan_pools(specs, total, num_state_requests)
                 self.state_runtime = self._state_runtime_for_plan(self.pool_plan)
                 mixed_peak, mixed_non_torch = profile_mixed_memory(self)
             finally:
@@ -2736,7 +2736,7 @@ class ModelRunner:
         # publishes the counts, then every consumer looks up the class it
         # declared itself.
         try:
-            plan = plan_pools(specs, available_for_kv, state_requests)
+            plan = plan_pools(specs, available_for_kv, num_state_requests)
         except InsufficientPoolBudget as exc:
             # Minimum gpu_memory_utilization that makes the budget just cover the
             # per-request pools. Rounded UP to the next 0.01 so the printed value
@@ -2752,9 +2752,9 @@ class ModelRunner:
                 f"({available_for_kv / (1 << 30):.2f}GB) at "
                 f"--gpu-memory-utilization {config.gpu_memory_utilization:.2f}."
             )
-            max_num_seqs = str(config.max_num_seqs)
-            if requests_ahead:
-                max_num_seqs += f", plus {requests_ahead} the KV connector holds ahead"
+            limit = str(config.max_num_seqs)
+            if num_requests_ahead:
+                limit += f", plus {num_requests_ahead} the KV connector holds ahead"
             if (
                 available_for_kv_budget > free_for_kv
                 or free_for_kv <= exc.reserved_bytes
@@ -2771,20 +2771,20 @@ class ModelRunner:
                     f" Only {free / (1 << 30):.2f}GB is physically free on the GPU "
                     f"({connector_note}other processes may be holding memory); "
                     f"raising --gpu-memory-utilization will NOT help. Free GPU memory "
-                    f"or reduce --max-num-seqs (currently {max_num_seqs})."
+                    f"or reduce --max-num-seqs (currently {limit})."
                 )
             elif min_util_hint <= 1.0:
                 fix_msg = (
                     f" Set --gpu-memory-utilization >= {min_util_hint:.2f} "
                     f"(this only zeroes out the deficit; use a higher value for "
                     f"actual KV capacity) or reduce --max-num-seqs "
-                    f"(currently {max_num_seqs})."
+                    f"(currently {limit})."
                 )
             else:
                 fix_msg = (
                     f" Even --gpu-memory-utilization 1.0 is insufficient "
                     f"(would need {min_util:.2f}); reduce --max-num-seqs "
-                    f"(currently {max_num_seqs}) or free GPU memory."
+                    f"(currently {limit}) or free GPU memory."
                 )
             raise RuntimeError(base_msg + fix_msg) from exc
 
@@ -2877,7 +2877,7 @@ class ModelRunner:
         # KV in the pool. Per-req block usage = ceil(ctx_len/block_size).
         # Active Slots are reserved; PAGE checkpoints borrow from the paged pool.
         max_model_len = config.max_model_len
-        cap = state_requests
+        cap = num_state_requests
         dcp_w = max(1, getattr(config, "decode_context_parallel_size", 1) or 1)
         pct_lines = []
         for pct in (10, 30, 50, 70, 90, 100):

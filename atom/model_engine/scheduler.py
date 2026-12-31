@@ -2089,8 +2089,8 @@ class Scheduler:
             return AdmissionDecision(AdmissionAction.REJECT, reason=_NO_MEDIA_REJECTION)
 
         bm = self.block_manager
-        resident = admission.num_running + admission.num_parked_remote_kv
-        seats_full = resident >= self.max_num_seqs
+        num_resident = admission.num_running + admission.num_parked_remote_kv
+        seats_full = num_resident >= self.max_num_seqs
         if offload_resume:
             # It owns its blocks: nothing to allocate or probe. A replayed hit
             # resumes as one: the forward replays below where the load left
@@ -2109,7 +2109,7 @@ class Scheduler:
                 needs_remote_load = False
             elif (
                 needs_remote_load
-                and resident >= self.max_num_seqs + self._num_requests_ahead
+                and num_resident >= self.max_num_seqs + self._num_requests_ahead
             ):
                 return AdmissionDecision(AdmissionAction.STOP)
             # The cache hit first, so the budget sees the real remaining count.

@@ -12,6 +12,7 @@ from conftest import MockConfig
 
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.sequence import SequenceStatus
 
 BLOCK_BYTES = 1024
 
@@ -29,7 +30,9 @@ def build(monkeypatch, seq_factory):
     # As with MLA rows; the mode still decides (`_push_keeps_prefix`).
     monkeypatch.setattr(moriio_connector, "_layout_keeps_prefix", lambda _: True)
 
-    def make(*, role="kv_consumer", budget_blocks=2, mode="read", **overrides):
+    def make(
+        *, role="kv_consumer", budget_blocks=2, mode="read", policy=(), **overrides
+    ):
         config = MockConfig(
             num_kvcache_blocks=64,
             pool_entry_bytes={"kv": BLOCK_BYTES},
@@ -43,6 +46,7 @@ def build(monkeypatch, seq_factory):
                 "pd_admission": {
                     "enabled": True,
                     "max_pending_kv_bytes": budget_blocks * BLOCK_BYTES,
+                    **dict(policy),
                 },
             },
             **overrides,
@@ -131,6 +135,55 @@ def test_a_cached_prefix_is_charged_if_the_receive_rewrites_it(build, mode, kept
     held = [set(seq.block_table) & set(cached.block_table) for seq in (ahead, again)]
     assert tuple(map(len, held)) == kept
     assert sched.pd_admission.pending_bytes == (5 - sum(kept)) * BLOCK_BYTES
+
+
+def test_a_full_decode_pulls_the_next_receive_and_decodes_it_in_a_freed_slot(build):
+    sched, receive = build(
+        budget_blocks=8,
+        policy={"num_reserved_decode_tokens": 8, "num_receives_ahead": 1},
+        max_num_seqs=1,
+    )
+    first, second, third = (receive() for _ in range(3))
+    sched.add(first)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={first.id}))
+    sched.schedule()
+    assert list(sched.running) == [first]
+    sched.extend([second, third])
+    batch, _ = sched.schedule()
+    assert _received(batch) == {second.id} and not third.block_table
+    sched._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={second.id}))
+    batch, _ = sched.schedule()
+    assert set(batch.req_ids) == {first.id}
+
+    sched.running.remove(first)
+    first.status = SequenceStatus.FINISHED
+    sched.block_manager.deallocate(first)
+    batch, _ = sched.schedule()
+    assert set(batch.req_ids) == {second.id}
+    assert _received(batch) == {third.id}
+
+
+@pytest.mark.parametrize("report", ["finished_recving", "failed_recving"])
+def test_an_aborted_receive_ahead_keeps_its_place_until_its_report(build, report):
+    sched, receive = build(
+        budget_blocks=8,
+        policy={"num_reserved_decode_tokens": 8, "num_receives_ahead": 1},
+        max_num_seqs=1,
+    )
+    first, second, third = (receive() for _ in range(3))
+    sched.add(first)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={first.id}))
+    sched.schedule()
+    sched.extend([second, third])
+    sched.schedule()
+    assert sched.abort_request(second.id)
+    batch, _ = sched.schedule()
+    assert _received(batch) == set() and second.block_table
+    sched._update_from_kv_xfer_finished(KVConnectorOutput(**{report: {second.id}}))
+    batch, _ = sched.schedule()
+    assert _received(batch) == {third.id} and not second.block_table
 
 
 def test_a_producer_has_no_receives_to_admit(build):
