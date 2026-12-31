@@ -8,9 +8,11 @@
   padding is skipped;
 - a layer's write of a step (gfx1250), at scattered slots, against the fused kernel's
   own BF16 write;
-- the attention (gfx1250) against softmax attention over the dequantized cache.
+- the attention (gfx1250) against softmax attention over the dequantized cache, and its
+  FP8 output against its own BF16 output quantized.
 """
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +45,14 @@ def quantize_ref(x: torch.Tensor) -> torch.Tensor:
     return (grid[mag] * y.sign() * s[..., None]).flatten(-2)
 
 
+def empty_planes(pages, kv_heads):
+    """K payload, K scales, V payload, V scales."""
+    return [
+        torch.zeros(pages, kv_heads, PAGE, D // n, dtype=torch.uint8, device=DEV)
+        for n in (2, 16, 2, 16)
+    ]
+
+
 @pytest.mark.parametrize("heads", [1, 2])
 def test_kv_store_matches_torch_and_skips_padding(heads):
     from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
@@ -52,19 +62,14 @@ def test_kv_store_matches_torch_and_skips_padding(heads):
     stage = torch.randn(6, 2, PAGE, heads, D, device=DEV, dtype=torch.bfloat16) * 3
     slots = torch.randperm(blocks * PAGE, device=DEV)[:tokens].to(torch.int64)
     slots[3] = -1  # a graph pad row: must not be written
-    kp = torch.zeros(blocks, heads, PAGE, D // 2, dtype=torch.uint8, device=DEV)
-    ks = torch.zeros(blocks, heads, PAGE, D // 16, dtype=torch.uint8, device=DEV)
-    vp, vs = torch.zeros_like(kp), torch.zeros_like(ks)
-    kv_nvfp4_store(stage, slots, kp, ks, vp, vs)
-    ok = slots >= 0
-    written = torch.zeros(blocks * PAGE, dtype=torch.bool, device=DEV)
-    written[slots[ok]] = True
-    for which, (p, s) in enumerate(((kp, ks), (vp, vs))):
-        src = stage[:, which].reshape(-1, heads, D)[:tokens]
-        for h in range(heads):
-            got = dequant(p[:, h], s[:, h]).view(blocks * PAGE, D)
-            assert torch.equal(got[slots[ok]], quantize_ref(src[:, h])[ok])
-            assert int(p[:, h].reshape(blocks * PAGE, -1)[~written].sum()) == 0
+    planes = empty_planes(blocks, heads)
+    kv_nvfp4_store(stage, slots, *planes)
+    kept = slots[slots >= 0]
+    for side, (payload, scale) in enumerate((planes[:2], planes[2:])):
+        got = dequant(payload, scale).transpose(1, 2).flatten(0, 1)
+        want = torch.zeros_like(got)
+        want[kept] = quantize_ref(stage[:, side].flatten(0, 1)[:tokens][slots >= 0])
+        assert torch.equal(got, want)
 
 
 def norm():
@@ -79,9 +84,14 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     import aiter
 
     from atom.model_ops.attention_mha import SparseMHAPagedAttentionImpl
-    from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
 
     monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+    write, calls = aiter.fused_qknorm_idxrqknorm, []
+    monkeypatch.setattr(
+        aiter,
+        "fused_qknorm_idxrqknorm",
+        lambda *args, **kw: calls.append((args, kw)) or write(*args, **kw),
+    )
     # Reads the engine's config, which a layer on its own has not.
     monkeypatch.setattr("atom.distributed.indexer_cp.indexer_cp_enabled", lambda: False)
     torch.manual_seed(2)
@@ -111,18 +121,14 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     stage = torch.full((6, 2, PAGE, kv_heads, D), 99.0, device=DEV)
     impl.kv_stage = stage.bfloat16()
     impl.kv_stage_slots = torch.arange(6 * PAGE, device=DEV)
-    planes = [
-        torch.zeros(pages, kv_heads, PAGE, D // n, dtype=torch.uint8, device=DEV)
-        for n in (2, 16, 2, 16)
-    ]  # K payload, K scales, V payload, V scales
+    planes = empty_planes(pages, kv_heads)
     slots = torch.randperm(pages * PAGE, device=DEV)[:tokens]
     slots[[7, 299]] = -1  # padding
     width = (heads + 3 * kv_heads + 1) * D
     qkv = torch.randn(tokens, width, device=DEV).bfloat16()
     position = torch.arange(tokens, device=DEV) + 5
-    layer = SimpleNamespace(
-        k_cache=planes[0], k_scale=planes[1], v_cache=planes[2], v_scale=planes[3]
-    )
+    names = ("k_cache", "k_scale", "v_cache", "v_scale")
+    layer = SimpleNamespace(**dict(zip(names, planes)))
     ctx = SimpleNamespace(
         attn_metadata=SimpleNamespace(slot_mapping=slots),
         kv_cache_data={"layer_0": layer},
@@ -134,58 +140,37 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     want_v, want_index = torch.zeros_like(want_k), torch.zeros_like(impl.index_cache)
     want_q = torch.empty(tokens, heads * D, device=DEV, dtype=torch.bfloat16)
     want_index_q = torch.empty(tokens, kv_heads * D, device=DEV, dtype=torch.bfloat16)
-    aiter.fused_qknorm_idxrqknorm(
-        qkv,
-        impl.q_norm.weight,
-        impl.k_norm.weight,
-        _minimax_m3_cos_sin_cache(rope, qkv),
-        position,
-        heads,
-        kv_heads,
-        rotary_dim,
-        1e-6,
-        impl.index_q_norm.weight,
-        impl.index_k_norm.weight,
-        kv_heads,
-        slots,
-        want_k,
-        want_v,
-        want_index,
-        PAGE,
-        want_q,
-        want_index_q,
-        slots,
-        kv_cache_dtype="auto",
-        index_cache_dtype="fp8",
-        asm_layout=False,
+    ((args, kw),) = calls
+    args = (
+        *(qkv, *args[1:12], slots, want_k, want_v, want_index, PAGE),
+        *(want_q, want_index_q, slots),
     )
+    write(*args, **kw)
     torch.cuda.synchronize()
     kept = slots[slots >= 0]
-    page, row = kept // PAGE, kept % PAGE
-    written = torch.zeros(pages * PAGE, dtype=torch.bool, device=DEV)
-    written[kept] = True
     for (payload, scale), want in ((planes[:2], want_k), (planes[2:], want_v)):
-        got = dequant(payload, scale).transpose(1, 2)
-        assert torch.equal(got[page, row], quantize_ref(want[page, row]))
-        assert not payload.transpose(1, 2).flatten(0, 1)[~written].any()
+        got = dequant(payload, scale).transpose(1, 2).flatten(0, 1)
+        expected = torch.zeros_like(got)
+        expected[kept] = quantize_ref(want.flatten(0, 1)[kept])
+        assert torch.equal(got, expected)
     assert torch.equal(q.flatten(1), want_q)
     assert torch.equal(impl._index_q.flatten(1), want_index_q)
     assert torch.equal(impl.index_cache.view(torch.uint8), want_index.view(torch.uint8))
 
 
-def attention_case(kv_heads, rows=96, full_pages=48, topk=16):
+def attention_case(kv_heads, rows=96, first=0, full_pages=48, topk=16):
     """One step's rows over a random cache: ``nvfp4_sparse_attention``'s arguments up
     to the softmax scale, and the fp32 output over the dequantized cache.
 
     Every page has a K and a V direction of its own, so reading another page, head or
     length moves a row's output far beyond the tolerance. Each row has a tail page of
-    its own, whose V past the row's last token is large. The lengths include an empty
-    row, one token, page boundaries and a full top-k window."""
+    its own, whose V past the row's last token is large. The lengths include ``first`` (an
+    empty row), one token, page boundaries and a full top-k window."""
     from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
 
     g = torch.Generator().manual_seed(5)
     tokens = torch.randint(1, topk * PAGE + 1, (rows,), generator=g)
-    tokens[:5] = torch.tensor([0, 1, PAGE, PAGE + 1, topk * PAGE])
+    tokens[:5] = torch.tensor([first, 1, PAGE, PAGE + 1, topk * PAGE])
     pages = full_pages + rows
     stage = torch.randn(pages, 2, 1, kv_heads, D, generator=g)
     stage = stage + 0.5 * torch.randn(pages, 2, PAGE, kv_heads, D, generator=g)
@@ -199,10 +184,7 @@ def attention_case(kv_heads, rows=96, full_pages=48, topk=16):
             picks = torch.tensor(picks + [full_pages + row])
             table[row, head, :held] = picks * kv_heads + head
     stage = stage.to(DEV, torch.bfloat16)
-    planes = [
-        torch.zeros(pages, kv_heads, PAGE, D // n, dtype=torch.uint8, device=DEV)
-        for n in (2, 16, 2, 16)
-    ]  # K payload, K scales, V payload, V scales
+    planes = empty_planes(pages, kv_heads)
     kv_nvfp4_store(stage, torch.arange(pages * PAGE, device=DEV), *planes)
     q = torch.randn(rows, 16 * kv_heads, D, generator=g).to(DEV, torch.bfloat16)
     k, v = dequant(*planes[:2]).flatten(0, 1), dequant(*planes[2:]).flatten(0, 1)
@@ -239,4 +221,42 @@ def test_attention_matches_the_dequantized_reference(kv_heads, plan_rows, monkey
     out = nvfp4_sparse_attention(*args, D**-0.5)
     # aiter multiplies V by FP8 weights; a wrong page, head, length or scale is
     # an error of 0.1 or more here.
+    torch.testing.assert_close(out.float(), want, atol=5e-2, rtol=2e-2)
+
+
+@pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize("rows, pad", [(64, 0), (37, 11), (600, 0)])
+def test_the_fp8_output_is_the_bf16_output_quantized(rows, pad, monkeypatch):
+    """o_proj's per-token FP8 input, bit for bit, from the BF16 output the same call is
+    made to store; a padded bucket's rows are zeros with a unit descale."""
+    from aiter.ops.quant import dynamic_per_token_scaled_quant
+
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
+
+    # The module: aiter.ops.flydsl exports the function under the module's name.
+    flydsl_pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    pa_decode = flydsl_pa.pa_decode
+    monkeypatch.setattr(
+        flydsl_pa,
+        "pa_decode",
+        lambda *args, **kw: pa_decode(*args, **{**kw, "store_output": True}),
+    )
+    args, want = attention_case(1, rows, first=1)
+    fp8 = torch.full((rows + pad, 16 * D), 0x7F, dtype=torch.uint8, device=DEV)
+    scales = torch.full((rows + pad, 1), float("nan"), device=DEV)
+    out = nvfp4_sparse_attention(
+        *args,
+        D**-0.5,
+        quantized_output=fp8.view(torch.float8_e4m3fn),
+        output_scale=scales,
+    )
+    want_fp8 = torch.zeros_like(fp8)
+    want_scales = torch.ones_like(scales)
+    dynamic_per_token_scaled_quant(
+        want_fp8[:rows].view(torch.float8_e4m3fn),
+        out.view(rows, -1),
+        want_scales[:rows],
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(fp8, want_fp8) and torch.equal(scales, want_scales)
     torch.testing.assert_close(out.float(), want, atol=5e-2, rtol=2e-2)
