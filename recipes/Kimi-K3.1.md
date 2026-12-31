@@ -101,7 +101,6 @@ python -m atom.entrypoints.openai_server \
   then every 256 rows from 1024 to 1536. Past 1536 a graph saves a prefill
   little (4% to 9% at 2049 and 2304 new rows, TP8 + DCP8) for the KV it
   costs: each bucket's graphs, and a pool that grows with the largest.
-
 - Mono decode is on by default (`ATOM_MONO_ENABLE=1`; set it to 0 to run
   the original decode path). It serves decode steps of up to 64 rows, a plain
   decode or a speculative verify (16-row token groups past 16): the 69 KDA
