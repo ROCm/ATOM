@@ -508,9 +508,9 @@ def merge_candidate_keys(
 
     ``pages_per_block`` / ``block_page_stride`` shape the emitted sparse block
     table as for the native selector: the page-16 SHUFFLE cache by default, one
-    page-128 page a block (1, 1) for the MXFP4 KV. Without
-    ``emit_sparse_block_table`` (the NVFP4 KV, which reads the logical block
-    ids) only the indices are returned, as from the native selector.
+    page-128 page a block (1, 1) for the MXFP4 KV and the NVFP4 K/V pool. Without
+    ``emit_sparse_block_table`` (``--kv-cache-dtype nvfp4``, whose attention reads
+    the logical block ids) only the indices are returned, as from the native selector.
     """
     if keys.dtype != torch.int64 or keys.ndim not in (2, 3):
         raise ValueError(
