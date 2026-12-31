@@ -11,6 +11,7 @@ import os
 import pickle
 import queue
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -452,8 +453,10 @@ def test_abort_broadcasts_and_reports_whether_it_took():
     assert engine.abort("ghost") is False
 
 
-@pytest.mark.parametrize("terminal", [OutputType.RESULT, OutputType.ERROR, OutputType.DEAD])
-def test_abort_keeps_the_slot_until_worker_finishes(terminal):
+@pytest.mark.parametrize(
+    "terminal", [OutputType.RESULT, OutputType.ERROR, OutputType.DEAD]
+)
+def test_abort_keeps_the_slot_until_worker_finishes(terminal, monkeypatch):
     engine = make_engine(max_queued_jobs=2)
     job = engine.submit(make_job())
     engine._dispatch_next()
@@ -469,6 +472,8 @@ def test_abort_keeps_the_slot_until_worker_finishes(terminal):
         status=JobStatus.COMPLETED,
         output_path="/tmp/discard.mp4",
     )
+    retire = Mock(wraps=engine.scheduler.complete)
+    monkeypatch.setattr(engine.scheduler, "complete", retire)
     engine._apply(output)
     assert job.status is JobStatus.ABORTED
     assert job.output_path is None
@@ -478,9 +483,10 @@ def test_abort_keeps_the_slot_until_worker_finishes(terminal):
         assert next_job.status is JobStatus.FAILED
     else:
         engine._dispatch_next()
-        engine._apply(output)
         assert next_job.status is JobStatus.RUNNING
-        assert job.status is JobStatus.ABORTED
+    engine._apply(output)
+    assert job.status is JobStatus.ABORTED
+    assert sum(call.args[0] is job for call in retire.call_args_list) == 1
 
 
 def test_late_progress_cannot_revive_an_aborted_job():
@@ -633,6 +639,19 @@ def test_delete_aborts(client):
     job_id = http.post("/v1/videos", json=create_body()).json()["id"]
     assert http.delete(f"/v1/videos/{job_id}").status_code == 200
     assert engine.manager.sent[-1].type is RequestType.ABORT
+
+
+def test_dead_replica_rejects_jobs_after_retiring_an_aborted_job(client):
+    http, engine = client
+    engine.scheduler.config.max_queued_jobs = 1
+    job = engine.submit(make_job())
+    engine._dispatch_next()
+    assert engine.abort(job.job_id)
+    engine._apply(EngineOutput(type=OutputType.DEAD, rank=0, error="OOM"))
+    assert http.post("/v1/videos", json=create_body()).status_code == 503
+    engine._dispatch_next()
+    assert [r.type for r in engine.manager.sent] == [RequestType.ADD, RequestType.ABORT]
+    assert http.get(f"/v1/videos/{job.job_id}").json()["status"] == "aborted"
 
 
 def test_health_reports_queue_depth_not_just_ok(client):

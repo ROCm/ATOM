@@ -23,7 +23,11 @@ from atom.diffusion.request import DiffusionJob, JobStatus
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["AdmissionError", "DiffusionEngine"]
+__all__ = ["AdmissionError", "DiffusionEngine", "ReplicaUnavailable"]
+
+
+class ReplicaUnavailable(AdmissionError):
+    """A dead rank makes the whole collective group unusable."""
 
 
 class DiffusionEngine:
@@ -41,6 +45,7 @@ class DiffusionEngine:
         self._jobs: dict[str, DiffusionJob] = {}
         self._lock = threading.Lock()
         self._closed = False
+        self._replica_dead = False
         self._dispatch_thread = threading.Thread(
             target=self._dispatch_loop, name="diffusion-dispatch", daemon=True
         )
@@ -83,10 +88,11 @@ class DiffusionEngine:
     def submit(self, job: DiffusionJob) -> DiffusionJob:
         """Admit a job and return it immediately with a queued status.
 
-        Raises :class:`AdmissionError` when the queue is full -- backpressure a
-        caller can act on, rather than a wait it cannot see.
+        Raises AdmissionError for a full queue or ReplicaUnavailable after rank death.
         """
         with self._lock:
+            if self._replica_dead:
+                raise ReplicaUnavailable("diffusion worker died, restart the replica")
             self.scheduler.add_job(job)
             self._jobs[job.job_id] = job
         return job
@@ -222,6 +228,8 @@ class DiffusionEngine:
 
     def _fail_in_flight(self, reason: str) -> None:
         with self._lock:
+            # Reclaiming an aborted job's slot must not admit work on a dead replica.
+            self._replica_dead = True
             for job in self._jobs.values():
                 if not job.is_finished:
                     self.scheduler.complete(job, error=reason)

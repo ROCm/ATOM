@@ -20,7 +20,11 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from atom.diffusion.engine.diffusion_engine import AdmissionError, DiffusionEngine
+from atom.diffusion.engine.diffusion_engine import (
+    AdmissionError,
+    DiffusionEngine,
+    ReplicaUnavailable,
+)
 from atom.diffusion.request import DiffusionJob, JobStatus
 
 logger = logging.getLogger(__name__)
@@ -95,6 +99,8 @@ def create_video(body: VideoCreateRequest, request: Request) -> VideoResponse:
     )
     try:
         engine.submit(job)
+    except ReplicaUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except AdmissionError as exc:
         # 429, not 503: the replica is healthy, the caller is early. Queueing
         # instead would turn a visible rejection into an invisible multi-minute
