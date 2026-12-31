@@ -931,10 +931,10 @@ def test_fire_restarts_arrivals_and_keeps_the_reduced_backlog():
     d._adapt_backlog_prev = False
     d._hold_ticks = 0
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(PrefillDelayer, "_decide_inner", lambda self, r, s: False)
+        mp.setattr(PrefillDelayer, "_decide_inner", lambda self, r, s, h: False)
         assert not d._decide(list(red), 0.0)
         assert d._adapt_arr_since_fire == 7 and not d._adapt_backlog_prev
-        mp.setattr(PrefillDelayer, "_decide_inner", lambda self, r, s: True)
+        mp.setattr(PrefillDelayer, "_decide_inner", lambda self, r, s, h: True)
         assert d._decide(list(red), 0.0)
         assert d._adapt_arr_since_fire == 0 and d._adapt_backlog_prev
         red[at + 4] = 0

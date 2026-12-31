@@ -145,10 +145,10 @@ def layer_blocker(layer) -> str | None:
 @dataclass
 class DsaRowParallel:
     """A row-parallel prefill step, built by the metadata builder and carried
-    as the step's DCP sparse prefill transport (`dcp_sparse_prefill_kv`):
-    this rank's rows of ``num_tokens`` (``split``, the indexer's own
-    `RowSplit.of`), the gathered KV's layout (``kv``, a `DcpSparsePrefillKV`),
-    and the attention's arguments over this rank's rows. ``kv_indptr`` is the
+    as the step's `AttentionMetaData.dsa_row_parallel`: this rank's rows of
+    ``num_tokens`` (``split``, the indexer's own `RowSplit.of`), the gathered
+    KV's layout (``kv``, a `DcpSparsePrefillKV`), and the attention's
+    arguments over this rank's rows. ``kv_indptr`` is the
     rows' ``sparse_kv_indptr`` rebased to 0; their candidates start at
     ``kv_base`` of ``sparse_kv_indices``."""
 
@@ -185,27 +185,27 @@ def rows_to_heads(projected: torch.Tensor, num_rows: int, cp_group) -> torch.Ten
     rows are rows ``[r * stride, (r + 1) * stride)``. Rows past the step's
     tokens -- a rank's tail, or the layer input's padding -- are not
     defined."""
+    from atom.distributed.tp_rows import _pad_rows
+
     world = cp_group.world_size
     heads, stride, v = projected.shape
     send = projected.view(world, heads // world, stride, v)
     recv = torch.empty_like(send)
     torch.distributed.all_to_all_single(recv, send, group=cp_group.device_group)
     out = recv.permute(0, 2, 1, 3).reshape(world * stride, -1)
-    if out.shape[0] >= num_rows:
-        return out[:num_rows]
-    return torch.nn.functional.pad(out, (0, 0, 0, num_rows - out.shape[0]))
+    return _pad_rows(out[:num_rows], max(num_rows - out.shape[0], 0))
 
 
 def prefill(layer, q, k_nope, k_rope, positions, q_scale, kv_cache, attn_metadata):
     """``layer``'s row-parallel DSA prefill step (the step's
-    ``dcp_sparse_prefill_kv`` is a `DsaRowParallel`): this rank's rows, all
-    the group's heads, over each row's whole top-k of the gathered KV; then
-    each rank's heads of every row, by one all-to-all. Returns what the "q"
+    ``dsa_row_parallel``): this rank's rows, all the group's heads, over each
+    row's whole top-k of the gathered KV; then each rank's heads of every row,
+    by one all-to-all. Returns what the "q"
     sparse prefill does."""
     from atom.model_ops import attention_mla as mla
     from atom.model_ops.dcp_ops import dcp_gather_sparse_prefill_kv
 
-    plan = attn_metadata.dcp_sparse_prefill_kv
+    plan = attn_metadata.dsa_row_parallel
     if not is_on(layer):
         raise RuntimeError(
             f"layer {layer.layer_num}: a row-parallel prefill step reached a "

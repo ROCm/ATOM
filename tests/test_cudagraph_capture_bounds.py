@@ -206,12 +206,10 @@ def test_memory_guard_skips_a_bucket_any_peer_cannot_fit(
     assert reduced == [peer]
 
 
-def _bucket_runner(model_runner, own=None, limit=16384):
-    """A runner whose attention builder declares ``own`` prefill buckets and
-    whose warmup forward carries ``limit`` tokens."""
+def _bucket_runner(model_runner, limit=16384):
+    """A runner whose warmup forward carries ``limit`` tokens."""
     runner = SimpleNamespace(
-        attn_metadata_builder=SimpleNamespace(prefill_token_graph_sizes=own),
-        warmup_max_tokens=lambda: limit,
+        attn_metadata_builder=SimpleNamespace(), warmup_max_tokens=lambda: limit
     )
     runner.prefill_token_buckets = MethodType(
         model_runner.ModelRunner.prefill_token_buckets, runner
@@ -219,28 +217,24 @@ def _bucket_runner(model_runner, own=None, limit=16384):
     return runner
 
 
-def test_prefill_buckets_are_the_variable_then_the_backends_then_the_default(
-    monkeypatch, model_runner
-):
+def test_prefill_buckets_are_the_variables_up_to_the_warmup(monkeypatch, model_runner):
     monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
     default = _bucket_runner(model_runner).prefill_token_buckets()
     assert default == [3072, 2048, 1024, 512, 256]
     # Largest first, once each, none past what one warmup forward carries.
-    own = _bucket_runner(model_runner, (256, 2304, 4096, 2304, 0), limit=3000)
-    assert own.prefill_token_buckets() == [2304, 256]
-    # Set, even empty, the variable wins over the backend's own.
-    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "512,256")
-    assert own.prefill_token_buckets() == [512, 256]
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,2304,4096,2304,0")
+    capped = _bucket_runner(model_runner, limit=3000)
+    assert capped.prefill_token_buckets() == [2304, 256]
     monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "")
-    assert own.prefill_token_buckets() == []
+    assert _bucket_runner(model_runner).prefill_token_buckets() == []
 
 
 def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     monkeypatch, model_runner
 ):
     # Each bucket's buffers are leading slices of the first recording's.
-    monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
-    runner = _bucket_runner(model_runner, (1024, 3072, 2304))
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "1024,3072,2304")
+    runner = _bucket_runner(model_runner)
     passes, logged = [], []
     runner.rank = 0
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int64)
@@ -281,26 +275,25 @@ def _instance(role):
 
 
 @pytest.mark.parametrize(
-    "declared, supports, role, env, largest",
+    "supports, role, env, largest",
     [
-        ((256, 1024, 3072), True, None, None, 3072),  # scaled to 3072 rows
-        ((256, 1024, 3072), True, None, "512,256", 512),  # the variable's largest
-        ((256, 1024, 3072), True, None, "", 0),  # no bucket recorded
-        ((256, 1024, 3072), False, None, None, 0),  # a backend that records none
-        ((256, 1024, 3072), True, "rapidserve", None, 0),  # a decode instance
-        ((256, 1024, 3072), True, "kv_consumer", None, 0),  # a P/D decode one
-        ((256, 1024, 3072), True, "kv_producer", None, 3072),  # a P/D prefill one
-        (None, True, None, None, 0),  # the variable's default buckets: not measured
+        (True, None, None, 3072),  # the default buckets, scaled to 3072 rows
+        (True, None, "512,256", 512),  # the variable's largest
+        (True, None, "", 0),  # no bucket recorded
+        (False, None, None, 0),  # a backend that records none
+        (True, "rapidserve", None, 0),  # a decode instance
+        (True, "kv_consumer", None, 0),  # a P/D decode one
+        (True, "kv_producer", None, 3072),  # a P/D prefill one
     ],
 )
 def test_the_kv_budget_reserves_the_prefill_token_graphs(
-    monkeypatch, model_runner, declared, supports, role, env, largest
+    monkeypatch, model_runner, supports, role, env, largest
 ):
     if env is None:
         monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
     else:
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", env)
-    runner = _bucket_runner(model_runner, declared)
+    runner = _bucket_runner(model_runner)
     runner.attn_metadata_builder.supports_token_graph = supports
     runner.config = _instance(role)
     runner._records_prefill_graphs = MethodType(
@@ -312,7 +305,7 @@ def test_the_kv_budget_reserves_the_prefill_token_graphs(
     reserve = model_runner.ModelRunner._prefill_token_graph_overhead(runner, 8 * gib)
     # The pool (twice the activations, scaled to the largest bucket) and 0.2 GiB
     # a recorded bucket.
-    buckets = {3072: 3, 512: 2, 0: 0}[largest]
+    buckets = {3072: 5, 512: 2, 0: 0}[largest]
     assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
 
 

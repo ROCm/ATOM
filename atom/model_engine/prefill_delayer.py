@@ -520,7 +520,6 @@ class PrefillDelayer:
         "_prev_prefillable",
         "_prev_queued_prefill",
         "_prev_running_dec",
-        "_queued_requests",
         # buffer / episode state
         "_ramp_done",
         "_rank",
@@ -647,7 +646,6 @@ class PrefillDelayer:
             and self.is_local
             else None
         )
-        self._queued_requests = 0
         # Initial ramp: while admission's own probe on every rank counts a fresh
         # request into a free seq slot and fills target_fill of a prefill chunk
         # (or the batch budget cannot take the next request; partials alone never
@@ -892,7 +890,6 @@ class PrefillDelayer:
         probe: Callable[[], PrefillProbe] | None = None,
         read_kv_usage: Callable[[], float] | None = None,
         partial_requests: int | None = None,
-        queued_requests: int = 0,
         *,
         prefill_budget: int,
         queued_prefill_tokens: int | None = None,
@@ -953,13 +950,11 @@ class PrefillDelayer:
             read_kv_usage: reads the KV usage where the caller passed 0.0 for
                 its decode-protection window; the active ramp still ends on
                 high KV there.
-            partial_requests: (prefill_admit_policy adaptive) the resumable
-                mid-chunked-prefill seqs counted in `waiting_requests`; the
-                backlog flag counts only the fresh requests beyond them.
-                None falls back to 1 if `has_partial` else 0.
-            queued_requests: requests in this rank's `waiting`; picks the
-                when-queued interval (`prefill_decode_interval_when_queued`).
-                Local, not reduced.
+            partial_requests: the resumable mid-chunked-prefill seqs counted
+                in `waiting_requests`. The fresh requests beyond them feed the
+                backlog flag (prefill_admit_policy adaptive) and pick the
+                when-queued interval (`prefill_decode_interval_when_queued`;
+                local, not reduced). None falls back to 1 if `has_partial` else 0.
             prefill_budget: the prefill tokens one step can admit on this rank
                 after reserving decode work. Mixed scheduling leaves a 1/8 token
                 floor when decode pages fit, or zero under page pressure.
@@ -1014,7 +1009,6 @@ class PrefillDelayer:
         self._reduce_np[10] = 1 if unreachable else 0
         self._reduce_np[11] = 1 if self._prefill_only_since_last_decision else 0
         self._reduce_np[12] = int(prefill_budget) if prefillable else 0
-        self._queued_requests = int(queued_requests)
         if self.prefill_ramp:
             full = self._ramp_full_chunk(
                 prefillable, running_decode_batch, free_slots, probe, prefill_budget
@@ -1023,6 +1017,9 @@ class PrefillDelayer:
         if queued_prefill_tokens is None:
             queued_prefill_tokens = pending_tokens
         self._reduce_np[14] = int(queued_prefill_tokens) if prefillable else 0
+        if partial_requests is None:
+            partial_requests = 1 if has_partial else 0
+        heads = int(waiting_requests) - int(partial_requests)
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
             self._reduce_np[_FIXED_SLOTS + self._rank] = int(prefill_cost)
@@ -1070,9 +1067,6 @@ class PrefillDelayer:
             # pass could not take this rank's work. Resumable partials are not
             # counted: a long prompt spans passes without a queue behind it.
             self._adapt_arr_since_fire += int(arrived_requests)
-            if partial_requests is None:
-                partial_requests = 1 if has_partial else 0
-            heads = int(waiting_requests) - int(partial_requests)
             buf[at + 4] = 1 if prefillable and heads > self._adapt_arr_since_fire else 0
             buf[at + 5] = int(self._adapt_dec.mean()) if fitted else 0
             buf[at + _ADAPT_FIXED : at + _ADAPT_FIXED + self.dp_size] = 0
@@ -1101,11 +1095,12 @@ class PrefillDelayer:
             float(c) for c in reduced[_FIXED_SLOTS : self._gate_at]
         ]
         return PrefillDecision(
-            allow=self._decide(reduced, step_s), prefillable_ranks=int(reduced[0])
+            allow=self._decide(reduced, step_s, heads),
+            prefillable_ranks=int(reduced[0]),
         )
 
-    def _decide(self, reduced: list[int], step_s: float) -> bool:
-        allow = self._decide_inner(reduced, step_s)
+    def _decide(self, reduced: list[int], step_s: float, heads: int = 0) -> bool:
+        allow = self._decide_inner(reduced, step_s, heads)
         if allow and self.admit_policy == "adaptive":
             # every rank FIREs on the same decision: the arrival count restarts
             # and the backlog seen at this FIRE (left by the previous pass)
@@ -1114,8 +1109,9 @@ class PrefillDelayer:
             self._adapt_backlog_prev = reduced[self._adapt_at + 4] > 0
         return allow
 
-    def _decide_inner(self, reduced: list[int], step_s: float) -> bool:
-        """FIRE (True) or HOLD, from the group's reduced signals."""
+    def _decide_inner(self, reduced: list[int], step_s: float, heads: int) -> bool:
+        """FIRE (True) or HOLD, from the group's reduced signals; `heads` (this
+        rank's fresh waiting requests) picks the when-queued interval."""
         (
             n_prefillable,
             g_pending,
@@ -1156,7 +1152,7 @@ class PrefillDelayer:
         if prefill_only_n > 0:
             queued = (
                 self.prefill_decode_interval_when_queued is not None
-                and self._queued_requests >= _MIN_QUEUED_REQUESTS
+                and heads >= _MIN_QUEUED_REQUESTS
             )
             self._decode_interval_remaining = (
                 self.prefill_decode_interval_when_queued

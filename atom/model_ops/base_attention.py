@@ -22,8 +22,9 @@ from atom.utils import envs, mark_spliting_op
 from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import (
     eager_region,
-    live_prefill_rows,
+    on_scheduled_rows,
     prefill_token_graph_capture,
+    scheduled_rows,
 )
 from atom.utils.selector import Family, get_attn_backend
 
@@ -1246,32 +1247,35 @@ def _attention_live_rows(
     """`_attention` for an MLA layer's prefill recording that takes no split
     (a sparse one, `MLAAttention.records_prefill_split`). On a padded prefill
     replay it attends the scheduled rows alone, which is all the step's sparse
-    metadata covers; the pad rows come back zero."""
+    metadata covers; the pad rows come back zero (`on_scheduled_rows`)."""
     fwd_ctx = get_forward_context()
-    rows = live_prefill_rows(q.shape[0])
-    if rows is None:
+    # The capture's own forwards, a dummy run and a replay that fills its
+    # bucket attend every row.
+    if (
+        fwd_ctx.tr_graph != "replay"
+        or fwd_ctx.context.is_dummy_run
+        or scheduled_rows(q.shape[0]) == q.shape[0]
+    ):
         return _attention(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
     # The model opts only a layer with an unscaled query in
     # (`MLAAttention.split_prefill_recording`): a scale's layout may not cut.
     assert q_scale is None, f"{layer_name}: a padded MLA query must be unscaled"
-    metadata = fwd_ctx.attn_metadata
+    return on_scheduled_rows(
+        _attention_slots, q, k, v, layer_name, use_mla, qkv, positions=positions
+    )
+
+
+def _attention_slots(q, k, v, layer_name, use_mla, qkv, positions=None):
+    """`_attention` of an unscaled query over the rows `on_scheduled_rows`
+    hands it: the KV write takes their slots, later readers (the drafter) the
+    bucket's."""
+    metadata = get_forward_context().attn_metadata
     slots = metadata.slot_mapping
-    # The KV write takes the live slots; later readers (the drafter) the bucket's.
-    metadata.slot_mapping = slots[:rows]
+    metadata.slot_mapping = slots[: q.shape[0]]
     try:
-        out = _attention(
-            q[:rows],
-            None,
-            k[:rows],
-            v[:rows],
-            None if positions is None else positions[:rows],
-            layer_name,
-            use_mla,
-            qkv,
-        )
+        return _attention(q, None, k, v, positions, layer_name, use_mla, qkv)
     finally:
         metadata.slot_mapping = slots
-    return nn.functional.pad(out, (0, 0) * (out.dim() - 1) + (0, q.shape[0] - rows))
 
 
 # The attention as one break in a recorded forward.

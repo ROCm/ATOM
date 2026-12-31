@@ -873,9 +873,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS), and one all-to-all hands each
     # rank its heads back. Off by default. Changes numerics against the "q"
     # transport: one softmax a row, as the "kv" transport.
-    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: (
-        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "0") == "1"
-    ),
+    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: _flag_env("ATOM_DSA_ROW_PARALLEL_PREFILL"),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
@@ -886,12 +884,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL": lambda: os.getenv("ATOM_DCP_SPARSE_PREFILL", "auto"),
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
-    ),
-    # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
-    # layer decodes off it (no dense MLA layer in the target, nor in a drafter
-    # that decodes under the target's metadata). Off by default.
-    "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN": lambda: _flag_env(
-        "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "0"
     ),
     # DSA MTP verify decode under DCP: keep the target's native per-token MLA
     # template in its buffers while the step's geometry repeats, instead of
@@ -1054,8 +1046,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_MONO_INDEXER": lambda: os.getenv("ATOM_DSV41_MONO_INDEXER", "1") == "1",
     # Token-bucket TR graphs for prefill (`atom/utils/region_graph.py`): the
     # comma-separated token counts to record. A prefill longer than the largest
-    # runs eagerly; empty records none. Unset, a backend may record its own
-    # (`prefill_token_graph_sizes`) instead. The default tops out at 3072 because
+    # runs eagerly; empty records none. The default tops out at 3072 because
     # the pool grows with the largest bucket (16384 costs ~10 GB per GPU on
     # V4.1 TP4) while prefills that long are GPU-bound and gain little. Only
     # an attention backend with `supports_token_graph` takes them.
@@ -1897,8 +1888,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With an interval set and DP=1: the shorter interval armed instead after a
     # prefill-only forward while at least two requests wait (capped at the
     # interval), so a queue drains sooner. 0 (default) keeps one interval.
-    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: int(
-        os.getenv("ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", "0") or "0"
+    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", 0
     ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
@@ -2165,11 +2156,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # waits for the GPU) off the step path a save is submitted on. A worker
     # without a transfer thread reuses producer fences too (unless its adapter
     # records its own events); finished transfers' futures (the server's
-    # imported completion event, the fence) and replaced fences are dropped at
-    # step boundaries where the GPU is idle (up to 8 a boundary), and at any
-    # boundary once more than 8192 are held. The vLLM plugin's off-step worker
-    # holds only replaced fences; its finished futures go back to its transfer
-    # thread as without the switch.
+    # imported completion event, the fence) and replaced fences are held, on
+    # the transfer thread when one runs, and dropped by its rule for the
+    # futures its polls finish: at step boundaries where the GPU is idle, and
+    # 64 a boundary once more than 8192 are held.
     "OFFLOAD_MP_DEFER_EVENT_DESTROY": lambda: _flag_env(
         "OFFLOAD_MP_DEFER_EVENT_DESTROY"
     ),
@@ -2228,11 +2218,6 @@ def is_set(name: str) -> bool:
     """Return True if the env var *name* is set to a non-empty value."""
     val = os.getenv(name)
     return val is not None and val != ""
-
-
-def is_present(name: str) -> bool:
-    """Whether *name* is in the environment at all, an empty value included."""
-    return name in os.environ
 
 
 def __getattr__(name: str):

@@ -691,6 +691,7 @@ def test_a_kv_prefill_projects_only_this_ranks_heads(monkeypatch, kv, env, group
             attn_metadata=SimpleNamespace(
                 run_sparse=True,
                 dcp_sparse_prefill_kv=object() if kv else None,
+                dsa_row_parallel=None,
                 dtype_q=torch.float8_e4m3fn,
             ),
             context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
@@ -756,6 +757,7 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
         run_sparse=True,
         index_rows=SimpleNamespace(out_rows=2),
         dcp_sparse_prefill_kv=object() if kv else None,
+        dsa_row_parallel=None,
         sparse_kv_indptr=torch.zeros(3, dtype=torch.int32),
         **{
             n: object()

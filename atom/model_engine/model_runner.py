@@ -26,7 +26,6 @@ from aiter.dist.parallel_state import (
     get_dp_group,
     get_pp_group,
     get_tp_group,
-    get_world_group,
     graph_capture,
 )
 from torch.profiler import record_function
@@ -37,6 +36,7 @@ from atom.distributed.group_agreement import (
     agree_kv_budget,
     group_agree,
     kv_ready_barrier,
+    world_cpu_group,
 )
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -201,6 +201,7 @@ from atom.utils.region_graph import (
     FixedGraph,
     ReqGraph,
     TokenGraph,
+    prefill_token_buckets,
     release_eager_cache,
     retain_eager_cache,
 )
@@ -1848,15 +1849,9 @@ class ModelRunner:
         return bool(TokenGraph.captured_sizes("prefill"))
 
     def prefill_token_buckets(self) -> list[int]:
-        """The prefill buckets `_record_tr_graphs` records, largest first:
-        `ATOM_TOKEN_GRAPH_SIZES` when set (empty: none), else the attention
-        builder's own (`prefill_token_graph_sizes`), else that variable's
-        default; none past what one warmup forward carries."""
-        sizes = self.attn_metadata_builder.prefill_token_graph_sizes
-        if sizes is None or envs.is_present("ATOM_TOKEN_GRAPH_SIZES"):
-            sizes = envs.ATOM_TOKEN_GRAPH_SIZES
-        limit = self.warmup_max_tokens()
-        return sorted({n for n in sizes if 0 < n <= limit}, reverse=True)
+        """The prefill buckets `_record_tr_graphs` records: none past what one
+        warmup forward carries."""
+        return prefill_token_buckets(self.warmup_max_tokens())
 
     def _warmup_dp_size(self) -> int:
         """Engines that step together; a DWDP engine profiles alone."""
@@ -2499,17 +2494,17 @@ class ModelRunner:
         allocator. Kimi-K3.1 TP8 + DCP8, per GPU: its five buckets up to 1536
         rows held 1.75 GiB (pool 0.75, graphs 1.0) against 1.9 reserved;
         eleven up to 3072 held 3.7 (pool 1.6, 1.7 times the scaled
-        activations; graphs 2.1); BF16 KV and FP8 KV alike."""
-        builder = self.attn_metadata_builder
-        # shortcut: only a builder that declares its buckets (Kimi-K3.1's, where
-        # the factors were measured) reserves them; the variable's default
-        # buckets (DeepSeek-V4.1, MiniMax-M3, Kimi-K3) still come out of the
-        # headroom. Widen once measured there, or size it from the recording
-        # itself once that can run before the KV cache is sized.
+        activations; graphs 2.1); BF16 KV and FP8 KV alike.
+
+        Not the decode token graphs' per-token estimate
+        (`_token_graph_bytes_per_token`, hidden x layers x 2.8 a token): every
+        bucket shares one pool, the largest recording's (`TokenGraph`), and
+        that holds one forward's live activations, which the warmup measures
+        on this model, sharding and attention. The per-token one is 5.3 GiB
+        at Kimi-K3.1's 1536 rows against 0.75 held."""
         if (
             not self._records_prefill_graphs()
-            or not builder.supports_token_graph
-            or builder.prefill_token_graph_sizes is None
+            or not self.attn_metadata_builder.supports_token_graph
         ):
             return 0
         sizes = self.prefill_token_buckets()
@@ -3244,13 +3239,8 @@ class ModelRunner:
                 )
 
         self._reserve_post_forward_descriptors()
-        # Skip on single-rank: there is no other rank to wait for.
-        if (
-            barrier
-            and torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            kv_ready_barrier(get_world_group().cpu_group)
+        if barrier:
+            kv_ready_barrier(world_cpu_group())
         return True
 
     def _local_tbo_eligibility(

@@ -88,6 +88,7 @@ TP4 cannot hold the resident checkpoint; use TP8.
 
 ```bash
 export AITER_LOG_LEVEL=WARNING
+export ATOM_TOKEN_GRAPH_SIZES=256,512,1024,1280,1536
 
 python -m atom.entrypoints.openai_server \
   --model /data/Kimi-K3.1-Pro --trust-remote-code -tp 8 \
@@ -96,6 +97,10 @@ python -m atom.entrypoints.openai_server \
   --max-model-len 131072 --max-num-seqs 64 --block-size 128
 ```
 
+- `ATOM_TOKEN_GRAPH_SIZES` sets the prefill token-graph buckets: 256, 512,
+  then every 256 rows from 1024 to 1536. Past 1536 a graph saves a prefill
+  little (4% to 9% at 2049 and 2304 new rows, TP8 + DCP8) for the KV it
+  costs: each bucket's graphs, and a pool that grows with the largest.
 - Mono decode is on by default (`ATOM_MONO_ENABLE=1`; set it to 0 to run
   the original decode path). It serves decode steps of up to 64 rows, a plain
   decode or a speculative verify (16-row token groups past 16): the 69 KDA
@@ -131,10 +136,7 @@ python -m atom.entrypoints.openai_server \
   95.45% vs 95.53%.
 - With a speculative method (DSpark or MTP) under DCP, set
   `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step reuses its sparse plan
-  template (bit-identical). With DSpark, also set
-  `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1`: a verify step skips the dense MLA plan,
-  which no layer reads (DSpark's dense layer plans its own block). Their step
-  time is not measured on this code.
+  template (bit-identical). Its step time is not measured on this code.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.
