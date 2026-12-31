@@ -348,7 +348,8 @@ def write_v4_paged_decode_indices(
                                    >= 0`**, and only for `t < T`: these are
                                    persistent buffers, so everywhere else holds
                                    an earlier forward's rows. Every consumer
-                                   gates on the same batch id, which is what
+                                   gates on this batch id or `swa_batch_ids`,
+                                   -1 wherever this one is, which is what
                                    makes both stale ranges unreachable — a
                                    partial sentinel fill here would cover the
                                    first and not the second, and would read as

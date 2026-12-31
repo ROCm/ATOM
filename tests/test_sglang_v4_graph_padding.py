@@ -242,3 +242,19 @@ def test_a_repeated_write_map_is_not_built(monkeypatch, bridge):
     bufs = SimpleNamespace(swa_batch_ids=held, staged_swa_batch_ids=(4, 3))
     monkeypatch.setattr(bridge, "np", None)
     assert bridge._stage_swa_batch_ids(bufs, 4, 3).data_ptr() == held.gpu.data_ptr()
+
+
+@pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16", "fp8"])
+def test_a_fused_draft_extend_write_reads_the_write_map(load, kv_fp8):
+    """Its metadata names no destination rows today, so `swa_write` does the write;
+    with them it is fused, and the padding is masked in the same map."""
+    module = load("atom.plugin.sglang.models.deepseek_v4_attention")
+    attn = SimpleNamespace(compress_ratio=DENSE_RATIO, kv_fp8=kv_fp8)
+    metadata = SimpleNamespace(
+        batch_id_per_q_token=torch.arange(BATCH_SIZE),
+        swa_batch_ids=torch.tensor([0, 0, 0, -1]),
+    )
+    assert module._draft_extend_fused_swa_kwargs(attn, metadata) is None
+    metadata.swa_dest_rows = {DENSE_RATIO: torch.arange(BATCH_SIZE)}
+    kwargs = module._draft_extend_fused_swa_kwargs(attn, metadata)
+    assert kwargs["batch_id_per_q_token"] is metadata.swa_batch_ids
