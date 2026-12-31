@@ -1345,13 +1345,14 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         return frozenset(protected)
 
     def activate_block_leases(self, seq, block_ids: frozenset[int]) -> None:
-        """Record the refcount shares transferred at request deallocation."""
+        """Record the refcount shares the saves of ``seq`` hold of their own: taken
+        at request deallocation, or at dispatch (`_record_save_source`)."""
 
         if not self._early_release:
             return
-        # Only a partial deallocation reaches here. `protected_block_ids` runs
-        # before the scheduler decides, and a request deferred whole still owns
-        # its table, so only from now on must a final save reacquire its source.
+        # Not for a request deferred whole, which still owns its table
+        # (`protected_block_ids` runs before the scheduler decides): only from now
+        # on must a request's final save reacquire its source.
         seq._offload_released = True
         if not block_ids:
             return

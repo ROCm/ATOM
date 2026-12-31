@@ -79,6 +79,11 @@ class _ChunkPresenceLookup(_StoreLookup):
             self._keep_found_windows(lookup_id, presence)
         return super()._hit_chunks(merged, chunks, lookup_id)
 
+    def chunks_found(self, lookup_id: str) -> bytes | None:
+        """The row of `lookup_id`'s last answer, None before it."""
+        with self._found_lock:
+            return self._found_windows.get(lookup_id)
+
 
 class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
     """The Store scheduler with demotions instead of a request's own saves."""
@@ -260,7 +265,9 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
                 else:
                     if len(saves) >= max_saves:
                         self._blocks_taken_at_last_look = None  # the rest stays noted
-                        break
+                        if all(len(chunks) == _CHUNKS_PER_SAVE for chunks, _ in saves):
+                            break  # also when no save is free
+                        continue  # it shares a block with each save that has room
                     chunks, reads = [], set()
                     saves.append((chunks, reads))
                 chunks.append(entry)
@@ -374,7 +381,7 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
     def _hit_past_hbm(self, seq, sid: str) -> int | None:
         """The end, in tokens, of the run of chunks the Store holds from where HBM's
         ends; 0 if it holds none there, None before the Store answered."""
-        presence = self._lookup_client.backend._found_windows.get(sid)
+        presence = self._lookup_client.backend.chunks_found(sid)
         if presence is None:
             return None
         first = self._first_missing_chunk(seq)

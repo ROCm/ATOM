@@ -97,15 +97,16 @@ def _demotion(lazy):
     return request
 
 
-def _complete(lazy, *completions):
-    output = KVConnectorOutput(connector_completions=set(completions))
+def _complete(lazy, completion):
+    output = KVConnectorOutput(connector_completions={completion})
     lazy[0]._update_from_kv_xfer_finished(output)
 
 
 def _report(lazy, *requests, stored=True):
     """What the workers say of saves none of them reads for any more."""
     for save in [request.save_operation for request in requests]:
-        _complete(lazy, _store(save, stored), offload._quiescent(save))
+        _complete(lazy, _store(save, stored))
+        _complete(lazy, offload._quiescent(save))
 
 
 def _save(lazy, worker, *requests):
@@ -152,7 +153,6 @@ def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     _save(lazy, make_worker(**setup)[0], request)
     assert not scheduler.has_pending_work()
     assert list(pool.coldest()) == table[::-1]  # back where they were
-
     digests = prompt_chunk_hashes(first, CHUNK)
     assert set(cluster.objects[offload.MASTER]) == {
         offload._key(digests, c, namespace=scheduler._namespace) for c in (1, 2, 3)
@@ -163,7 +163,7 @@ def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     for rank, found in ((0, [0, 0, 0, 0]), (1, [0, 1, 1, 1])):
         make_worker(rank=rank, world=2, **setup)[0]._do_save_req(request)
         backend.lookup(first, lookup_id="x")
-        assert backend._found_windows["x"] == bytes(found)
+        assert backend.chunks_found("x") == bytes(found)
 
 
 def test_a_chunk_a_block_of_which_was_reused_is_not_stored(lazy):
@@ -238,18 +238,20 @@ def test_what_is_remembered_of_the_store_is_bounded(lazy, monkeypatch):
     assert list(backend._found_windows) == ["a", "c"]
 
 
-@pytest.mark.parametrize("slots", [6, 1])
+@pytest.mark.parametrize("slots, looks", [(6, [5]), (1, [4, 1])])
 def test_prompts_that_part_inside_a_chunk_are_stored_by_two_saves(
-    lazy, cluster, make_worker, slots
+    lazy, cluster, make_worker, slots, looks
 ):
-    """They share its first block, and a save cannot read one block twice."""
+    """They share its first block, and a save cannot read one block twice: the
+    chunks behind the one that has to wait go with the first look all the same."""
     _, scheduler, pool = lazy
     scheduler._max_pending_saves = slots
     seqs = [_released(lazy, p)[0] for p in (PROMPT, [*PROMPT[:-1], 99])]
     _fill(pool, vacant=8)  # room for every chunk
     scheduler._horizon, order = 32, list(pool.coldest())
-    worker, _ = make_worker(namespace=scheduler._namespace)
+    worker, stored = make_worker(namespace=scheduler._namespace)[0], []
     while requests := _step(scheduler):
+        stored.append(sum(len(r.block_ids) for r in requests) // SIZE)
         assert len(requests) <= slots
         assert all(len(set(r.block_ids)) == len(r.block_ids) for r in requests)
         _save(lazy, worker, *requests)
@@ -257,7 +259,7 @@ def test_prompts_that_part_inside_a_chunk_are_stored_by_two_saves(
         digests = prompt_chunk_hashes(seq, CHUNK)
         key = offload._key(digests, 3, namespace=scheduler._namespace)
         assert key in cluster.objects[offload.MASTER]
-    assert list(pool.coldest()) == order
+    assert stored == looks and list(pool.coldest()) == order
 
 
 def test_demotions_leave_free_blocks_to_the_requests(lazy):
@@ -434,7 +436,7 @@ def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
     assert scheduler._get_num_new_matched_tokens(waiting) == (4 * CHUNK, True)
     assert scheduler._counts["lookups_again"] == 1
     scheduler.request_finished(waiting)
-    assert sid not in client.backend._found_windows
+    assert client.backend.chunks_found(sid) is None
 
 
 @pytest.mark.parametrize("by", ["prefetch_lookups", "lookup_pending"])

@@ -588,9 +588,11 @@ reverse).
   prompt: the chunks closest to eviction are pinned, stored by an ordinary save
   of the workers, and given back where they were. HBM evicts a prompt tail first,
   so a hit is the run of chunks the Store holds from where HBM's ends. A failed
-  save pauses them all for 1 s, doubling to 30 s. Such a save holds its blocks and
-  is reclaimed as any other, and counts in the `save_pinned` and `save_inflight` of
-  `[KV-OCC]`; `[OFFLOAD-LAZY]` says what became of the chunks. An engine that
+  save pauses them all for 1 s, doubling to 30 s. The blocks of a lazy save go back
+  together, once all of it is stored or no rank reads it any more, not chunk by
+  chunk as those of a request's late save: that is one walk of the free blocks
+  instead of one per chunk. A lazy save is reclaimed, and counted by `[KV-OCC]`, as
+  any other; `[OFFLOAD-LAZY]` says what became of the chunks. An engine that
   stops, pauses, sleeps or changes its KV starts none: the rest of HBM is not
   stored. More may start while `POST /recapture` drains; it writes to KV blocks only
   once they have ended. Refused with pipeline parallelism; the other limits and
