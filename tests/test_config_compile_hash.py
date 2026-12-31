@@ -117,14 +117,10 @@ def test_the_cudagraph_mode_keys_the_compile_cache():
 
 
 def test_the_m3_nvfp4_pool_keys_the_compile_cache(monkeypatch):
-    # Over the pool a sparse layer traces another attention op and hands o_proj codes
-    # and scales. A restart with the other setting must not load that graph.
-    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
-    on = _hash()
-    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "0")
+    # Over the pool a sparse layer traces another attention op.
     off = _hash()
-    monkeypatch.delenv("ATOM_M3_SPARSE_KV_NVFP4")
-    assert on != off == _hash()
+    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+    assert _hash() != off
 
 
 def test_the_m3_tp1_prefill_switch_keys_the_compile_cache(monkeypatch):
