@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The P/D producer's claim on a finished request's source blocks.
 
@@ -17,24 +18,17 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from aiter_stub import stubbed_aiter
+from aiter_stub import importable, stubbed_aiter
 
-with stubbed_aiter():
-    # `importorskip`, not a plain import: `moriio_connector` reaches
-    # `disaggregation.utils`, which imports triton, and a CPU-only runner has
-    # none of it. A bare import there is a *collection* error, which takes the
-    # whole suite down rather than this module. Every test below is
-    # parametrized over both backends, so the module is the right granularity.
-    # Same guard as `test_transfer_engine.py` and `test_pd_pp.py`.
-    _SKIP = "P/D backend deps (triton, mooncake) are absent on a CPU-only runner"
-    MooncakeConnectorScheduler = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector",
-        reason=_SKIP,
-    ).MooncakeConnectorScheduler
-    MoRIIOConnectorScheduler = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.moriio.moriio_connector",
-        reason=_SKIP,
-    ).MoRIIOConnectorScheduler
+# `moriio_connector` reaches `disaggregation.utils`, which imports triton.
+_FAKE_TRITON = () if importable("triton") else ("triton", "triton.language")
+with stubbed_aiter(*_FAKE_TRITON):
+    from atom.kv_transfer.disaggregation.mooncake.mooncake_connector import (
+        MooncakeConnectorScheduler,
+    )
+    from atom.kv_transfer.disaggregation.moriio.moriio_connector import (
+        MoRIIOConnectorScheduler,
+    )
 
 
 def _build(cls, is_producer, **extra):
@@ -73,11 +67,18 @@ def _mooncake(is_producer=True):
         pp_size=1,
         # Early handoff off: no early-handoff state may be touched.
         _speculative=False,
+        _aborted_sends=set(),
     )
 
 
 def _moriio(is_producer=True):
-    return _build(MoRIIOConnectorScheduler, is_producer)
+    return _build(
+        MoRIIOConnectorScheduler,
+        is_producer,
+        block_size=16,
+        dcp_size=1,
+        _push_keeps_prefix=False,
+    )
 
 
 def _seq(seq_id=7, **params):
@@ -249,6 +250,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     with stubbed_aiter():
         from atom.kv_transfer.disaggregation.mooncake.mooncake_connector import (
             MooncakeConnector,
+            _UnpulledSends,
         )
 
     sched = _mooncake()
@@ -260,6 +262,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     worker.is_producer = True
     worker.pp_size = 1
     worker._completed_prefills = {}
+    worker._unpulled = _UnpulledSends()
     worker._completed_prefills_lock = threading.Lock()
     worker._completed_prefills_cv = threading.Condition(worker._completed_prefills_lock)
     # The input contains no chunked requests; isolate its unrelated dispatcher.

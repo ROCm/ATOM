@@ -226,11 +226,13 @@ size, host time past that threshold -- is weighed against whether it is "worth i
 - A test that greps / AST-scans the code it tests; a golden test that copies
   strings out of `.github/benchmark/*.json`; a reference that is a twin of the
   kernel; a self-comparison — none can catch a regression.
-- CI's unit runner has CPU torch and no aiter / triton / FlyDSL. A module-scope
-  import that reaches them aborts the whole CI run at collection (#2051); a file
-  behind `importorskip("aiter")` never runs in CI and rots, and a fixture import
-  from such a file skips the importer too (#2451, #2644). Logic that does not need
-  aiter belongs in a file that runs. The test script's `ci_sim.log` shows both.
+- CI's CPU suite has CPU torch and no aiter / triton / FlyDSL. A module-scope
+  import there that reaches them aborts the whole CI run at collection (#2051); a
+  file behind `importorskip("aiter")` never runs in CI and rots, and a fixture
+  import from such a file skips the importer too (#2451, #2644). A test that needs
+  the stack lives in `tests/compile_only/`, one that needs a GPU in `tests/gpu/`,
+  neither skipping (K13); logic that needs neither stays in the CPU suite. The test
+  script's `ci_sim.log` shows both.
 - A new property test must go red with the fix reverted — ask, or check it.
 - A test named "every format / every backend" must enumerate the registry.
 - Throwaway tests, benches and scripts do not belong in the PR (#1766, #2069).

@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import pcp_group_size_of
 
 logger = logging.getLogger("atom")
@@ -69,7 +70,7 @@ class PdAdmissionController:
         if unknown:
             raise ValueError(f"Unknown pd_admission options: {sorted(unknown)}")
         if connector is None or not connector.supports_pd_admission:
-            raise ValueError("pd_admission requires a Mooncake consumer")
+            raise ValueError("pd_admission requires a Mooncake or MoRIIO consumer")
         if (
             config.pipeline_parallel_size != 1
             or config.decode_context_parallel_size != 1
@@ -314,3 +315,32 @@ class PdAdmissionController:
                 self._block_refs[block] = refs
             else:
                 del self._block_refs[block]
+
+
+def receives_remote_prefill(seq) -> bool:
+    """A P/D decode request whose prompt was prefilled remotely: it carries
+    the P/D `do_remote_prefill` key (cleared, not removed, once its receive is
+    queued). A request without it (a local prefill fallback) is not one.
+    Admitting one allocates and parks, and a landed one goes to its first
+    decode: neither runs a prefill forward (a P/D consumer's
+    `runs_no_prefill`)."""
+    from atom.model_engine.sequence import SequenceStatus
+
+    params = seq.kv_transfer_params or {}
+    if "do_remote_prefill" not in params:
+        return False
+    return bool(params["do_remote_prefill"]) or (
+        seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    )
+
+
+def set_pd_admission_hooks(connector) -> None:
+    """A P/D transport's scheduler-side admission hooks, by its role
+    (`is_producer`): a prefill server walks past a head it cannot admit yet
+    (`blocked_head_walk`); a decode instance (`kv_both` included) has its
+    receives, which run no prefill forward here, admitted while the prefill
+    delayer holds (`runs_no_prefill`)."""
+    if connector.is_producer:
+        connector.blocked_head_walk = BlockedHeadWalk()
+    else:
+        connector.runs_no_prefill = receives_remote_prefill

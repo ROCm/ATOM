@@ -457,10 +457,10 @@ class Glm5NextMoE(nn.Module):
             e_score_correction_bias=self.gate.e_score_correction_bias,
             config=config,
             shared_expert_prefix=f"{prefix}.shared_experts",
+            # GLM clamps gate/up inside the expert SwiGLU; aiter bakes the limit
+            # into the GEMM1 kernel when the layer carries this attribute.
+            swiglu_limit=self.swiglu_limit,
         )
-        # GLM clamps gate/up inside the expert SwiGLU; aiter bakes the limit into
-        # the GEMM1 kernel when the layer carries this attribute.
-        self.experts.swiglu_limit = self.swiglu_limit
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
@@ -495,6 +495,9 @@ class Glm5NextKDAAttention(KimiKDAAttention):
     recurrent state cache, TP sharding and CUDA-graph handling all apply
     unchanged.
     """
+
+    # Past one wave the fused KDA kernel is unmeasured for GLM.
+    fused_kda_lean_measured = None
 
     def __init__(self, atom_config: Config, quant_config, prefix: str = "") -> None:
         super().__init__(atom_config, quant_config, prefix=prefix)

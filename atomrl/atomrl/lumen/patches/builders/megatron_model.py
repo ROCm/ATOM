@@ -11,9 +11,7 @@ import os
 import torch
 import torch.nn.functional as F
 
-from atomrl.lumen.modules.attention_megatron import LumenDotProductAttention
-from atomrl.lumen.modules.attention_mla import LumenDotProductAttentionMLA
-from atomrl.lumen.ops.mlp.fused_mlp import fused_gated_mlp
+from atomrl.lumen.patches.builders.moe import apply_moe_training
 from atomrl.lumen.patches.registry import PatchPhase, register_patch
 
 GPT_LOCAL_SPEC_PATCHES = frozenset({"core_attention_spec", "norms_in_spec"})
@@ -27,6 +25,8 @@ GPT_LUMEN_MODEL_PATCHES = frozenset({"fused_swiglu_mlp", "qk_rmsnorm"})
 def patch_core_attention(spec) -> None:
     """Recursively replace ``core_attention`` with :class:`LumenDotProductAttention`."""
     from megatron.core.transformer.spec_utils import ModuleSpec
+
+    from atomrl.lumen.modules.attention_megatron import LumenDotProductAttention
 
     if hasattr(spec, "submodules") and spec.submodules is not None:
         subs = spec.submodules
@@ -228,6 +228,8 @@ def patch_mla_attention(spec) -> None:
     """Replace ``core_attention`` with :class:`LumenDotProductAttentionMLA`."""
     from megatron.core.transformer.spec_utils import ModuleSpec
 
+    from atomrl.lumen.modules.attention_mla import LumenDotProductAttentionMLA
+
     if hasattr(spec, "submodules") and spec.submodules is not None:
         subs = spec.submodules
         if hasattr(subs, "self_attention") and subs.self_attention is not None:
@@ -247,6 +249,8 @@ def patch_fused_swiglu_mlp(model) -> None:
     """Patch Megatron MLP forward to use AITER fused SwiGLU when available."""
     from megatron.core.transformer.mlp import MLP
     from megatron.training import print_rank_0
+
+    from atomrl.lumen.ops.mlp.fused_mlp import fused_gated_mlp
 
     patched = 0
     for module in model.modules():
@@ -542,6 +546,14 @@ def apply_lora_layernorm_linear(
         return
     patch_lora_for_layernorm_linear(model)
 
+
+register_patch(
+    "moe_training",
+    PatchPhase.MODEL_BUILD,
+    description="Opt-in router freezing, expert probability precision and sorted no-grad top-k",
+    tags=frozenset({"megatron", "lumen", "builder", "model", "moe"}),
+    default=False,
+)(apply_moe_training)
 
 register_patch(
     "core_attention_spec",

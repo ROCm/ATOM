@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2025-2026 ATOM Project Contributors
 
 """Fused DSpark Markov block-sampling step: low-rank bias GEMV + argmax.
 
@@ -17,8 +18,10 @@ This op keeps ``W2`` bf16, adds the base logits in the GEMM epilogue and
 reduces to ids in registers, so per block position the only large read is
 ``W2`` itself, exactly once.
 
-The sampled lossless draft shares the stage-1 GEMV and its launch
-(`dspark_markov_stage1`); it is `dspark_markov_sample.dspark_markov_sample`.
+The sampled lossless draft (`spec_sampling.draft.dspark_markov_sample`) does
+not share this op's stage-1 GEMV (`dspark_markov_stage1`): its own FlyDSL
+kernel (`markov_logits_and_tile_stats`) sums the same terms in another order,
+so where two logits nearly tie the two ops may pick different ids.
 
 Numerics. The reference does the GEMV as an fp32 matmul over an fp32 copy of
 bf16 data. Here ``tl.dot`` takes the bf16 operands directly into MFMA with an
@@ -70,6 +73,7 @@ from atom.model_ops.dspark_markov_stage1 import (
     markov_logits_tile_of,
     publish_tile_argmax,
 )
+from atom.model_ops.lm_head_argmax import argmax_gather
 from atom.model_ops.packed_argmax import (
     EMPTY,
     EMPTY_K,
@@ -84,8 +88,13 @@ from atom.model_ops.tile_argmax import argmax_lowest_id, argmax_of_tiles
 # the pointer, so a tensor whose largest element offset does not fit is
 # handed to torch instead of silently wrapping.
 _MAX_INT32 = 2**31 - 1
+PREVIOUS_ID_BUFFER_BYTES = 2**32
 # An id block is one of these two; both ends of this op index with it.
 _ID_DTYPES = (torch.int32, torch.int64)
+#: The first previous-ID element offset whose last ID exceeds the buffer.
+_PREVIOUS_ID_SPAN_LIMITS = {
+    dtype: PREVIOUS_ID_BUFFER_BYTES // dtype.itemsize - 1 for dtype in _ID_DTYPES
+}
 
 
 @triton.jit
@@ -195,70 +204,6 @@ def _dspark_markov_argmax_stage2(
     tl.store(out_ptr + row * stride_out, winner.to(out_ptr.dtype.element_ty))
 
 
-@triton.jit
-def _argmax_gather_kernel(
-    pairs_ptr,
-    out_ptr,
-    num_rows,
-    stride_out,
-    NUM_J: tl.constexpr,
-    BLOCK_ROW: tl.constexpr,
-):
-    """``out[i] = ids[argmax_j vals[j, i], i]`` over ``pairs`` ``[J, N, 2]``
-    fp32 ``(val, id)``: ``torch.argmax`` over ``j``, the gather of the ids at
-    the winner and the copy into a strided, integer ``out`` in one launch.
-
-    The same pick as ``torch.argmax``: the lowest ``j`` among equal values,
-    and the first NaN if any (``torch.argmax`` takes NaN as the max).
-    """
-    rows = tl.program_id(0) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
-    mask = rows < num_rows
-    best = tl.load(pairs_ptr + rows * 2, mask=mask, other=0.0)
-    best_id = tl.load(pairs_ptr + rows * 2 + 1, mask=mask, other=0.0)
-    best_nan = best != best  # noqa: PLR0124 -- NaN test in Triton
-    for j in tl.static_range(1, NUM_J):
-        base = pairs_ptr + (j * num_rows + rows) * 2
-        val = tl.load(base, mask=mask, other=0.0)
-        idx = tl.load(base + 1, mask=mask, other=0.0)
-        val_nan = val != val  # noqa: PLR0124
-        # strict `>`: an equal value keeps the lower j
-        take = (~best_nan) & (val_nan | (val > best))
-        best = tl.where(take, val, best)
-        best_id = tl.where(take, idx, best_id)
-        best_nan = best_nan | val_nan
-    tl.store(
-        out_ptr + rows * stride_out,
-        best_id.to(out_ptr.dtype.element_ty),
-        mask=mask,
-    )
-
-
-def argmax_gather(pairs: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-    """``out[i] = pairs[argmax_j pairs[j, i, 0], i, 1]`` for fp32 ``pairs``
-    ``[J, N, 2]`` of ``(value, id)``, written into integer ``out`` ``[N]``
-    (strided is fine); see ``_argmax_gather_kernel``."""
-    num_j, num_rows = pairs.shape[0], pairs.shape[1]
-    if pairs.shape != (num_j, num_rows, 2) or pairs.dtype != torch.float32:
-        raise ValueError(
-            f"pairs {tuple(pairs.shape)} {pairs.dtype} is not [J, N, 2] fp32"
-        )
-    if out.shape != (num_rows,):
-        raise ValueError(f"out {tuple(out.shape)} is not [{num_rows}]")
-    if num_rows:
-        pairs = pairs if pairs.is_contiguous() else pairs.contiguous()
-        block_row = min(1024, triton.next_power_of_2(num_rows))
-        _argmax_gather_kernel[(triton.cdiv(num_rows, block_row),)](
-            pairs,
-            out,
-            num_rows,
-            out.stride(0),
-            NUM_J=num_j,
-            BLOCK_ROW=block_row,
-            num_warps=1 if block_row <= 64 else 4,
-        )
-    return out
-
-
 def _dspark_markov_argmax_fake(
     base_logits: torch.Tensor,
     prev_ids: torch.Tensor,
@@ -291,8 +236,9 @@ def _torch_dspark_markov_argmax(
 def markov_weights_unsupported(
     markov_w1: torch.Tensor, markov_w2: torch.Tensor
 ) -> str | None:
-    """Why the fused Markov kernels cannot run these weights, or None. The one
-    check both ops, and lossless sampling's arming, ask."""
+    """Why the fused Markov kernels cannot run these weights, or None. The
+    check both ops ask; the sampled op and lossless sampling's arming ask it
+    through `dspark_markov_sample.sampled_weights_unsupported`."""
     if not markov_w1.is_cuda:
         return "the markov head is not on a GPU"
     # tl.dot wants one dtype for both operands, and bf16/fp16 are the only ones
@@ -317,20 +263,31 @@ def check_markov_inputs(
     markov_w1: torch.Tensor,
     markov_w2: torch.Tensor,
     out: torch.Tensor,
+    *,
+    tp_size: int = 1,
+    sampled: bool = False,
 ) -> None:
     """Raise ``ValueError`` unless the inputs are a ``[B, V]`` logits block,
     ``[B]`` previous and output ids, and ``[V, r]`` W1 / W2 tables over the
-    same V. Both ops index W2 by the logits' column, so a table of another
-    vocab would read the wrong rows or past the end."""
+    same vocabulary. A sharded head supplies its local logits and whole
+    tables. The sampled op also requires the previous-ID view to fit in
+    its 32-bit byte-addressed buffer."""
     if base_logits.dim() != 2 or markov_w1.dim() != 2 or markov_w2.dim() != 2:
         raise ValueError(f"{op} expects 2-D base_logits/w1/w2")
     num_rows, vocab_size = base_logits.shape
+    vocab_size *= tp_size
     rank = markov_w2.shape[1]
     if prev_ids.shape != (num_rows,) or prev_ids.dtype not in _ID_DTYPES:
         raise ValueError(
             f"prev_ids {tuple(prev_ids.shape)} {prev_ids.dtype} is not the "
             f"[{num_rows}] int32 or int64 an id block is made of"
         )
+    if (
+        sampled
+        and (num_rows - 1) * prev_ids.stride(0)
+        >= _PREVIOUS_ID_SPAN_LIMITS[prev_ids.dtype]
+    ):
+        raise ValueError(f"{op}: prev_ids must span less than 4 GiB")
     if markov_w2.shape[0] != vocab_size:
         raise ValueError(
             f"markov_w2 covers {markov_w2.shape[0]} ids but base_logits has "

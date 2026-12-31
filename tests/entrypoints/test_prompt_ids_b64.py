@@ -7,6 +7,8 @@
 import array
 import asyncio
 import base64
+import gc
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -16,8 +18,13 @@ from pydantic import ValidationError
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.protocol import (
     PROMPT_TOKEN_IDS_B64,
+    BetaChatCompletionRequest,
+    BetaCompletionRequest,
     ChatCompletionRequest,
+    CompletionRequest,
     decode_prompt_token_ids_b64,
+    pack_token_ids,
+    resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import prompt_tokens_start_in_reasoning
 from atom.model_engine.sequence import Sequence
@@ -50,6 +57,17 @@ class TestDecode:
         assert isinstance(ids, array.array) and ids.typecode == "i"
         assert ids.tolist() == PROMPT_IDS
 
+    def test_canonical_prompt_skips_stdlib_decoder(self, monkeypatch):
+        text = encode(PROMPT_IDS)
+
+        def unexpected_fallback(*args, **kwargs):
+            pytest.fail("canonical prompt reached the stdlib decoder")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(base64, "b64decode", unexpected_fallback)
+            ids = decode_prompt_token_ids_b64(text)
+        assert ids.tolist() == PROMPT_IDS
+
     @pytest.mark.parametrize(
         "text",
         [
@@ -68,6 +86,30 @@ class TestDecode:
         with pytest.raises(ValueError):
             decode_prompt_token_ids_b64([1, 2])
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "AAAAAA==",  # one ID, two padding characters
+            "AAAAAAAAAAA=",  # two IDs, one padding character
+            "AAAAAAAAAAAAAAAA=",  # surplus padding after a complete quartet
+            "AAAAAA=A",  # embedded padding
+            "AAAAAA==AAAA",  # trailing data
+            "AAAAAA==\n",
+            "_AAAAA==",
+            "AAAAAA\ud800=",
+        ],
+    )
+    def test_matches_strict_base64_and_its_errors(self, text):
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError as exc:
+            with pytest.raises(ValueError) as caught:
+                decode_prompt_token_ids_b64(text)
+            expected = f"{PROMPT_TOKEN_IDS_B64} is not valid base64: {exc}"
+            assert str(caught.value) == expected
+        else:
+            assert decode_prompt_token_ids_b64(text).tolist() == [0] * (len(raw) // 4)
+
 
 class TestRequestModel:
     def test_default_is_on(self, monkeypatch):
@@ -84,7 +126,7 @@ class TestRequestModel:
             {"messages": MESSAGES, "prompt_token_ids": PROMPT_IDS}
         )
         assert not req.prompt_ids_from_b64()
-        assert req.get_prompt_token_ids() == PROMPT_IDS
+        assert list(req.get_prompt_token_ids()) == PROMPT_IDS
         bare = ChatCompletionRequest.model_validate({"messages": MESSAGES})
         assert bare.get_prompt_token_ids() is None
 
@@ -105,7 +147,7 @@ class TestRequestModel:
                 PROMPT_TOKEN_IDS_B64: junk,
             }
         )
-        assert req.get_prompt_token_ids() == PROMPT_IDS
+        assert list(req.get_prompt_token_ids()) == PROMPT_IDS
 
     def test_on_non_string_is_a_validation_error(self, b64_on):
         with pytest.raises(ValidationError, match="base64 string"):
@@ -195,7 +237,7 @@ class TestRequestModel:
                 },
             }
         )
-        assert req.get_prompt_token_ids(media_decode_leg=True) == expanded
+        assert list(req.get_prompt_token_ids(media_decode_leg=True)) == expanded
         with pytest.raises(ValueError, match="disagree"):
             req.get_prompt_token_ids()
 
@@ -410,3 +452,104 @@ class TestHandler:
         )
         assert response.status_code == 200, response.text
         assert server.generate[0][1]["return_token_ids"] is True
+
+
+PACKED_FIELDS = [
+    (ChatCompletionRequest, "prompt_token_ids"),
+    (BetaChatCompletionRequest, "prompt_token_ids"),
+    (CompletionRequest, "prompt_token_ids"),
+    (CompletionRequest, "prompt"),
+    (BetaCompletionRequest, "prompt_token_ids"),
+    (BetaCompletionRequest, "prompt"),
+]
+
+
+def _with_ids(model, field, ids):
+    base = {"messages": MESSAGES} if issubclass(model, ChatCompletionRequest) else {}
+    return model.model_validate({**base, field: ids})
+
+
+class TestPackedJsonIds:
+    """A JSON id list is held as array("i"), O(1) for the GC."""
+
+    @pytest.mark.parametrize("model, field", PACKED_FIELDS)
+    def test_json_list_is_packed_and_dumps_as_a_list(self, model, field):
+        req = _with_ids(model, field, PROMPT_IDS)
+        held = getattr(req, field)
+        assert isinstance(held, array.array)
+        # a collector pass visits its type at most, not one int per token
+        assert len(gc.get_referents(held)) <= 1
+        assert req.model_dump()[field] == PROMPT_IDS
+        assert json.loads(req.model_dump_json())[field] == PROMPT_IDS
+
+    @pytest.mark.parametrize("model, field", PACKED_FIELDS)
+    @pytest.mark.parametrize("ids", [[1, 2**31], [1.0, 2.0**31], [1, -2]])
+    def test_ids_an_int32_cannot_hold_and_negative_ids_are_refused(
+        self, model, field, ids
+    ):
+        with pytest.raises(ValidationError, match="int32|must be non-negative"):
+            _with_ids(model, field, ids)
+
+    @pytest.mark.parametrize("ids", [[1, -2], array.array("i", [1, -2])])
+    def test_a_negative_id_echoed_in_kv_is_refused_packed_or_not(self, ids):
+        with pytest.raises(ValueError, match="non-negative integers"):
+            resolve_prompt_token_ids(None, {"prompt_token_ids": ids})
+
+    @pytest.mark.parametrize("ids", [[5.0, 6.0], ["5", "6"]])
+    def test_ids_that_convert_are_packed_converted(self, ids):
+        assert pack_token_ids(ids) == array.array("i", [5, 6])
+
+    @pytest.mark.parametrize("ids", [["a"], [1.5], ["-1"]])
+    def test_ids_that_do_not_convert_stay_as_they_came(self, ids):
+        assert pack_token_ids(ids) is ids
+
+    @pytest.mark.parametrize("ids", [[2**31], [-(2**31) - 1], [str(2**31)]])
+    def test_an_id_an_int32_cannot_hold_is_not_packed(self, ids):
+        with pytest.raises(ValueError, match="does not fit in an int32"):
+            pack_token_ids(ids)
+
+    @pytest.mark.parametrize("model", [ChatCompletionRequest, CompletionRequest])
+    def test_packed_ids_echoed_in_kv_dump_as_a_list(self, model):
+        prompt = {"prompt": "hi"} if model is CompletionRequest else {}
+        req = model.model_validate(
+            {
+                "model": "m",
+                "max_tokens": 1,
+                "messages": MESSAGES,
+                "kv_transfer_params": {"prompt_token_ids": PROMPT_IDS},
+                **prompt,
+            }
+        )
+        api_server._validate_kv_transfer_params(req.kv_transfer_params)
+        assert isinstance(req.kv_transfer_params["prompt_token_ids"], array.array)
+        dumps = (req.model_dump(), json.loads(req.model_dump_json()))
+        for dump in dumps:
+            assert dump["kv_transfer_params"] == {"prompt_token_ids": PROMPT_IDS}
+
+    def test_a_malformed_prompt_is_refused_by_its_type_alone(self):
+        with pytest.raises(ValidationError) as refused:
+            CompletionRequest.model_validate({"prompt": [[1, 2]]})
+        locs = [error["loc"] for error in refused.value.errors()]
+        assert locs == [("prompt", "str"), ("prompt", "list[int]", 0)]
+
+    def test_packed_ids_are_not_copied(self):
+        ids = array.array("i", PROMPT_IDS)
+        assert pack_token_ids(ids) is ids
+
+    @pytest.mark.parametrize("kv_ids", [PROMPT_IDS, array.array("i", PROMPT_IDS)])
+    @pytest.mark.parametrize("top", [PROMPT_IDS, array.array("i", PROMPT_IDS)])
+    def test_lists_and_arrays_of_the_same_ids_agree(self, top, kv_ids):
+        assert resolve_prompt_token_ids(top, {"prompt_token_ids": kv_ids}) is top
+        with pytest.raises(ValueError, match="disagree"):
+            resolve_prompt_token_ids(top[:-1], {"prompt_token_ids": kv_ids})
+
+    def test_packed_ids_agree_with_kv_and_b64(self, b64_on):
+        req = ChatCompletionRequest.model_validate(
+            {
+                "messages": MESSAGES,
+                "prompt_token_ids": PROMPT_IDS,
+                PROMPT_TOKEN_IDS_B64: encode(PROMPT_IDS),
+                "kv_transfer_params": {"prompt_token_ids": PROMPT_IDS},
+            }
+        )
+        assert list(req.get_prompt_token_ids()) == PROMPT_IDS

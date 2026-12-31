@@ -14,7 +14,6 @@ import types
 
 import pytest
 import torch
-from conftest import gpu_stack_import
 
 from atom.config import DCPConfig, _check_fp4_kv, resolve_draft_kv_dtype
 from atom.kv_transfer.disaggregation.sharded_transfer import consumer_head_slices
@@ -201,30 +200,6 @@ def test_nvfp4_index_is_refused_off_minimax_m3(monkeypatch):
 def test_the_own_pool_draft_of_an_nvfp4_target_is_bf16_a_shared_one_keeps_nvfp4():
     assert resolve_draft_kv_dtype("nvfp4", own_pool=True) == "bf16"
     assert resolve_draft_kv_dtype("nvfp4", own_pool=False) == "nvfp4"
-
-
-def test_nvfp4_index_cache_is_one_9216_byte_uint8_page():
-    mod = gpu_stack_import("atom.model_ops.attentions.aiter_attention")
-
-    b = object.__new__(mod.AiterAttentionMetadataBuilder)
-    b.block_size = 128
-    b._has_sparse_attention = True
-    b.row_counts = lambda: {mod.INDEX_ROWS: 3}
-    cfg = types.SimpleNamespace(
-        index_cache_dtype="nvfp4",
-        hf_config=types.SimpleNamespace(
-            sparse_attention_config={"sparse_index_dim": 128}
-        ),
-    )
-    b.model_runner = types.SimpleNamespace(config=cfg)
-    assert b._index_cache_spec(128) == (
-        3,
-        (INDEX_PAGE_BYTES,),
-        torch.uint8,
-        (-1, INDEX_PAGE_BYTES),
-    )
-    with pytest.raises(ValueError, match="NVFP4 index cache is 128-wide"):
-        b._index_cache_spec(256)
 
 
 NV_WIDTHS = (8192, 1024, 8192, 1024)

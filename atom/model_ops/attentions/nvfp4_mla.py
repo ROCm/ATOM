@@ -787,6 +787,15 @@ class Nvfp4MlaFormat:
             prefill_plan=self.cache.upload_plan(plan)
         )
 
+    def for_decode(self, *, is_dummy_run: bool) -> Nvfp4MlaFormat | None:
+        """Skip cache-dependent work only for a dummy decode before KV sizing."""
+        if self.cache is not None:
+            # Even dummy rows need the scratch row after allocation.
+            return self
+        if is_dummy_run:
+            return None
+        raise RuntimeError("NVFP4 MLA decode requires an allocated KV cache")
+
     def decode_rows(self, req_ids, running_bs) -> np.ndarray:
         """Each batch row's tail row on the host; padding rows past the
         scheduled requests take the scratch row, so a captured graph runs the

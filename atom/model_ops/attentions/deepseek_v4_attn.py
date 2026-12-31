@@ -43,7 +43,7 @@ import math
 import os
 from collections.abc import Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
 
 import numpy as np
@@ -53,7 +53,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -137,7 +137,11 @@ from atom.model_ops.indexer import (
     fp4_rows,
     fp8_rows,
 )
-from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, indexer_qsplit_world
+from atom.model_ops.sparse_indexer_chunk import (
+    LogitsWorkspace,
+    tp_indexer_qsplit_world,
+    warm_qsplit_gather,
+)
 from atom.model_ops.v4_kernels import (
     build_v4_paged_decode_indptr,
     fp4_indexer_enabled,
@@ -168,16 +172,6 @@ def _uses_pd_staging(kv_transfer_config: dict | None) -> bool:
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
     return KVConnectorFactory.topology_uses_pd_staging(kv_transfer_config)
-
-
-def _is_pd_consumer(kv_transfer_config: dict | None) -> bool:
-    """A P/D decode instance: its P/D connector, `multi`'s sub-connector
-    included, is a `kv_consumer`. A load-only offload node, also
-    `kv_consumer`, has no P/D connector and is not one."""
-    from atom.kv_transfer.disaggregation.factory import pd_transfer_config
-
-    pd = pd_transfer_config(kv_transfer_config)
-    return pd is not None and pd.get("kv_role") == "kv_consumer"
 
 
 def _validate_fp4_indexer_transfer(kv_transfer_config: dict) -> None:
@@ -497,7 +491,12 @@ def _mixed_carrier(
     n_d_tokens: int,
     running_bs: int,
 ) -> "AttentionMetaData_DSV4":
-    """Assemble whole-batch spans, sample rows and segment metadata."""
+    """The top-level metadata of a mixed batch, or of a TBO ubatch of one.
+
+    The one place it is assembled: `prepare_mixed` builds it for the whole
+    batch and its straddling micro-batch, and a
+    field added to one and not the other is what a second copy invites.
+    """
     if (
         prefill_meta.state is AttnState.DECODE
         or decode_meta.state is not AttnState.DECODE
@@ -537,7 +536,7 @@ def _mixed_carrier(
     )
     # One QK-norm/RoPE launch for the whole batch. Negative row IDs mask
     # prefill's SWA stores: its prefix must survive until prefill attention
-    # finishes. Decode stores remain fused.
+    # finishes. Decode stores remain fused, including in the mixed TBO tail.
     if decode_meta.swa_dest_rows is not None:
         merged.batch_id_per_q_token = torch.cat(
             [
@@ -590,8 +589,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
     # instead of waiting for the compute queue to drain.
     tbo_comm_stream_priority = -1
 
-    # The prefill builder also publishes compressor/indexer metadata. Its
-    # bank needs input, state, indexer and plan groups, but never
+    # The prefill builder also publishes compressor/indexer metadata. TBO
+    # rebuilds need their own input, state, indexer and plan groups, but never
     # the decode-only destination/attention buffers or sampling/input-id groups.
     mixed_prefill_groups = frozenset(
         (
@@ -602,15 +601,12 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             "v4_indexer",
             "v4_prefill",
             "v4_plans",
+            "ub0_metadata",
+            "ub1_metadata",
         )
     )
 
     block_size = 256
-
-    # Set by a subclass that rotates an index key at its compression group's
-    # first token instead of at its own. V4's rotate at their own, so its
-    # plans carry no such positions and it declares no buffer for them.
-    _publishes_key_rope = False
 
     def __init__(self, model_runner):
         super().__init__(model_runner)
@@ -690,15 +686,15 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._classical_dtype,
             (self.rope_head_dim, torch.bfloat16) if self._kv_fp8 else None,
         )
-        # FP4 indexer cache (the native single-node default except on gfx942).
-        # When enabled, the CSA Indexer KV is
+        # FP4 indexer cache (the native single-node default except on
+        # `NO_FP4_INDEX_ARCHS`). When enabled, the CSA Indexer KV is
         # stored as packed FP4 E2M1 + per-group(32) e8m0 scale. The writer and
         # scorer use the same architecture/backend layout policy.
         # Explicit fp8 keeps the existing FP8 (+fp32 scale) path byte-identical.
         # `--index_cache_dtype` remains an explicit override. This is the
         # authoritative decision re-asserted onto every Indexer in
         # `build_kv_cache_tensor`.
-        # `warn=True`: the gfx942 fallback message is emitted here only, since the
+        # `warn=True`: the FP8 fallback message is emitted here only, since the
         # builder is constructed once while `Indexer.__init__` runs per CSA layer.
         # Shared predicate (see `fp4_indexer_enabled`) so the builder and
         # `Indexer.__init__` cannot drift apart.
@@ -1552,6 +1548,23 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         assert len(planes) == len(self._plane_row_widths())
         return planes
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        """The last state view is published only when all pools can be reset."""
+        return hasattr(self.model_runner, "v4_kv_plane")
+
+    def release_kv_pools(self) -> None:
+        """Drop the views published by both allocation hooks and cached addresses."""
+        self._invalidate_pool_caches()
+        self._page_unit_region_owners = ()
+        self._page_unit_region_cache = None
+        # Either publication can stop after any one of its assignments.
+        views = vars(self.model_runner)
+        for name in vars(self).pop("_state_pool_names", ()):
+            views.pop(name, None)
+        views.pop("v4_csa_idx_kv", None)
+        views.pop("v4_csa_idx_kv_scale", None)
+
     def reset_cache_after_capture(self) -> None:
         """Give back the cache the capture's warmups wrote, as allocation left it.
 
@@ -1641,7 +1654,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._page_unit_region_owners = ()
             for name, value in saved_runner.items():
                 if value is missing:
-                    delattr(runner, name)
+                    # A failed state allocation already removed the indexer.
+                    vars(runner).pop(name, None)
                 else:
                     setattr(runner, name, value)
             self.pool_geometry, self.num_blocks = old_geometry, old_blocks
@@ -1704,6 +1718,16 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         }
 
     def allocate_per_req_cache(self, entries: dict[str, int]) -> dict[str, object]:
+        try:
+            return self._allocate_state_pools(entries)
+        except BaseException:
+            # ModelRunner already published the indexer. A failed wake must
+            # give it back before retrying, even without a shared paged pool.
+            if not self.has_private_kv_pools:
+                self.release_kv_pools()
+            raise
+
+    def _allocate_state_pools(self, entries: dict[str, int]) -> dict[str, object]:
         """Carve the two KV planes + the compressor arena out of one allocation.
 
         One `torch.zeros` holds every per-request pool, in this order:
@@ -1872,9 +1896,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             pool_size = 0
             state_pool = torch.empty(0, dtype=self._state_dtype, device=device)
 
-        return {
+        pools = {
             "v4_state_arena": arena,
-            "v4_kv_plane": kv_plane,
             "v4_kv_plane_rope": kv_plane_rope,
             "v4_unified_kv": unified_kv,
             "v4_unified_kv_rope": unified_kv_rope,
@@ -1887,7 +1910,12 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             "v4_state_pool": state_pool,
             "v4_state_pool_size": pool_size,
             "v4_state_slot_stride": state_slot_stride,
+            "v4_kv_plane": kv_plane,  # Published last for has_private_kv_pools.
         }
+        # Keep names only: the runner publishes these on allocation and drops
+        # them on sleep. Even one surviving state view pins both KV planes.
+        self._state_pool_names = tuple(pools)
+        return pools
 
     def _compress_block_view(
         self, plane: torch.Tensor, layer_id: int, width: int
@@ -2446,37 +2474,18 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._warm_split_gather(self._indexer_qsplit_world)
 
     def _indexer_qsplit_world_size(self, config) -> int:
-        """See `indexer_qsplit_world`; read once, its inputs are fixed per run."""
-        tp = get_tensor_model_parallel_world_size()
-        if tp <= 1:
-            return 1
-        return indexer_qsplit_world(
-            tp,
-            physical_tp=torch.distributed.get_world_size(get_tp_group().device_group),
+        """See `tp_indexer_qsplit_world`; read once, its inputs are fixed per
+        run."""
+        return tp_indexer_qsplit_world(
+            config,
+            dcp=int(config.decode_context_parallel_size),
             enabled=envs.ATOM_V4_INDEXER_QSPLIT,
             gfx1250_opus=self.indexer_layout == FP4_GFX1250_NATURAL,
-            dp_attention=bool(config.enable_dp_attention),
-            # A TBO run's prefill does not split: its ubatches' rows do not take
-            # the split yet.
-            tbo=bool(config.enable_tbo),
-            pcp=get_pcp_world_size(),
-            dcp=int(config.decode_context_parallel_size),
-            kv_consumer=_is_pd_consumer(config.kv_transfer_config),
         )
 
     def _warm_split_gather(self, world: int) -> None:
-        """Gather once on the TP group's ProcessGroup before the memory
-        profile. Warmup's sampled-id broadcast would build its communicator
-        anyway, but RCCL also allocates on its first all-gather (hundreds of
-        MiB a GPU at TP 8): taken here it is counted, not left to the first
-        split prefill, past the KV budget."""
-        group = get_tp_group()
-        probe = torch.zeros(world, dtype=torch.int32, device=self.device)
-        torch.distributed.all_gather_into_tensor(
-            probe,
-            probe[group.rank_in_group : group.rank_in_group + 1],
-            group=group.device_group,
-        )
+        """The split's startup gather on the TP group (`warm_qsplit_gather`)."""
+        warm_qsplit_gather(get_tp_group(), world, self.device)
 
     def _index_rows(
         self,
@@ -2766,16 +2775,43 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             owner.finish()
 
     def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
-        """Build each segment once with independent metadata publication."""
+        """Build each segment once using the ordinary stage/publish/finish path.
+
+        Mixed TBO cuts inside prefill, leaving decode entirely in the last
+        micro-batch. Build the prefill children in their private bank and
+        attach that same decode metadata to the last child.
+        """
         n_p = batch.total_seqs_num_prefill
         n_d = batch.total_seqs_num_decode
         t_p = batch.total_tokens_num_prefill
         t_d = batch.total_tokens_num_decode
         prefill_batch = batch.slice_rows(0, n_p)
         decode_batch = batch.slice_rows(n_p, batch.total_seqs_num)
+        prefill_slices = None
+        if ubatch_slices:
+            if any(ub.token_slice.stop >= t_p for ub in ubatch_slices[:-1]):
+                raise ValueError("mixed TBO must keep decode in its final micro-batch")
+            prefill_slices = tuple(
+                replace(
+                    ub,
+                    request_slice=slice(
+                        ub.request_slice.start, min(ub.request_slice.stop, n_p)
+                    ),
+                    token_slice=slice(
+                        ub.token_slice.start, min(ub.token_slice.stop, t_p)
+                    ),
+                    scheduled_token_slice=slice(
+                        ub.token_slice.start, min(ub.token_slice.stop, t_p)
+                    ),
+                    running_bs=ub.num_prefill_seqs,
+                    num_prefill_tokens=None,
+                    num_prefill_seqs=None,
+                )
+                for ub in ubatch_slices
+            )
         with self.mixed_prefill_bank_active(prefill_batch):
             prefill_meta, prefill_positions = self.prepare_prefill(
-                prefill_batch, n_p, t_p, None, None
+                prefill_batch, n_p, t_p, prefill_slices, None
             )
 
         if decode_batch.block_table_rows != list(
@@ -2805,6 +2841,19 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         merged = _mixed_carrier(
             prefill_meta, decode_meta, n_p, n_d, t_p, t_d, running_bs
         )
+        if ubatch_slices:
+            children = list(prefill_meta.ubatches)
+            last = ubatch_slices[-1]
+            children[-1] = _mixed_carrier(
+                children[-1],
+                decode_meta,
+                last.num_prefill_seqs,
+                n_d,
+                last.num_prefill_tokens,
+                t_d,
+                last.running_bs,
+            )
+            merged.ubatches = children
         positions = torch.cat((prefill_positions[:t_p], decode_positions[:t_d]))
         return merged, positions
 
@@ -3724,7 +3773,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             hca_persist.prepare_if_usable(
                 kv_fp8=self._kv_fp8,
                 heads=self._local_heads,
-                gfx=get_gfx(),
+                gfx=get_gfx_runtime(),
                 device=self.device,
             )
 
@@ -4286,8 +4335,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         extend_lens_np,
         context_lens_np,
         *,
-        running_bs: int | None = None,
-        max_q_len: int | None = None,
         running_tokens: int | None = None,
         buf_prefix_ubatch: str = "",
         extra_write: int,
@@ -4314,10 +4361,7 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         stays under `running_tokens // ratio` plus one per sequence there can
         be.
 
-        `running_bs` / `max_q_len`, instead: V4.1's decode (which borrows this
-        method), its capacities `running_bs * per_seq_bound` per ratio.
-
-        Leave all None for eager prefill — the plans are sliced to the actual
+        Leave it None for eager prefill — the plans are sliced to the actual
         `n_compress` / `n_write` (smallest grid, no padding).
         """
         if not self._unique_compress_ratios_overlap:
@@ -4333,17 +4377,13 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             "— passing torch.Tensor here would trigger a hidden D2H sync"
         )
         var = self.model_runner.forward_vars
-        plan_buffers = {}
-        for ratio, _ in self._unique_compress_ratios_overlap:
-            ratio_buffers = {
+        plan_buffers = {
+            ratio: {
                 "compress": var[f"{buf_prefix_ubatch}v4_compress_plan_{ratio}"],
                 "write": var[f"{buf_prefix_ubatch}v4_write_plan_{ratio}"],
             }
-            if self._publishes_key_rope:
-                ratio_buffers["key_rope"] = var[
-                    f"{buf_prefix_ubatch}v41_key_rope_positions_{ratio}"
-                ]
-            plan_buffers[ratio] = ratio_buffers
+            for ratio, _ in self._unique_compress_ratios_overlap
+        }
         token_capacity = None
         if running_tokens is not None:
             sequences = min(running_tokens, self.model_runner.config.max_num_seqs)
@@ -4357,8 +4397,6 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             self._unique_compress_ratios_overlap,
             plan_buffers=plan_buffers,
             group=group,
-            running_bs=running_bs,
-            max_q_len=max_q_len,
             decode_capacity_per_ratio=token_capacity,
             decode_write_capacity=running_tokens,
             extra_write=extra_write,

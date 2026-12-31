@@ -11,8 +11,10 @@ same dict, so both sides agree on the chunk size and on the Store they address.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from numbers import Real
 from typing import Any, NamedTuple
 
 from atom.kv_transfer.offload import config as offcfg
@@ -53,6 +55,14 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
+    # With DP session affinity, a session moves off its owner once the owner
+    # holds max(1, margin x mean) requests above the per-rank mean and another
+    # rank is as far below it, and loads its history from the Store; None
+    # keeps sessions pinned.
+    session_migrate_margin: float | None = None
+    # First port of the workers' Mooncake HTTP metrics (`worker_metrics_port`);
+    # None serves none.
+    worker_metrics_port_base: int | None = None
 
     @property
     def load_pool_bytes(self) -> int:
@@ -181,7 +191,33 @@ def parse_mooncake_store_config(
             "mooncake_store.save_abandon_timeout_s",
             values.get("save_abandon_timeout_s", 300.0),
         ),
+        session_migrate_margin=_margin(
+            "mooncake_store.session_migrate_margin",
+            values.get("session_migrate_margin"),
+        ),
+        worker_metrics_port_base=(
+            None
+            if (port_base := values.get("worker_metrics_port_base")) is None
+            else offcfg._strict_integer(
+                "mooncake_store.worker_metrics_port_base", port_base, minimum=1
+            )
+        ),
     )
+
+
+def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """What DP routing may count on (`KVConnectorFactory.pool_sharing`): every
+    rank loads from the one Store, so a session may move off a crowded owner
+    once a margin is set. None without one, which leaves routing as it was.
+    The role and the shared pool are the factory's to check, as for any
+    offload tier it loads from (`KVConnectorFactory.offload_tier`)."""
+    margin = parse_mooncake_store_config(kv_transfer_config).session_migrate_margin
+    if margin is None:
+        return None
+    return {
+        "session_migrate_margin": margin,
+        "margin_key": "mooncake_store.session_migrate_margin",
+    }
 
 
 def store_state_tier(config: Any) -> bool:
@@ -195,7 +231,23 @@ def store_state_tier(config: Any) -> bool:
 
 def store_worker_class(config: Any) -> type:
     """The Store's worker connector class for `config`: the state tier's for a
-    layout whose state the Store keeps."""
+    layout whose state the Store keeps. Muse Spark's hybrid KV layout
+    (`model_engine/swa_window.py`) has its own, which also move the SWA tails
+    (`offload/muse_swa.py`), with the state tier's where the Store keeps the
+    draft's rings."""
+    from atom.model_engine.swa_window import swa_hybrid_enabled
+
+    if swa_hybrid_enabled(config):
+        from atom.kv_transfer.offload.muse_swa import (
+            MuseSwaMooncakeConnector,
+            MuseSwaStateConnector,
+        )
+
+        return (
+            MuseSwaStateConnector
+            if store_state_tier(config)
+            else MuseSwaMooncakeConnector
+        )
     if store_state_tier(config):
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateConnector,
@@ -211,6 +263,15 @@ def store_worker_class(config: Any) -> type:
 
 def store_scheduler_class(config: Any) -> type:
     """The Store's scheduler connector class for `config`, as `store_worker_class`."""
+    from atom.model_engine.swa_window import swa_hybrid_enabled
+
+    if swa_hybrid_enabled(config):
+        from atom.kv_transfer.offload.muse_swa import (
+            MuseSwaScheduler,
+            MuseSwaStateScheduler,
+        )
+
+        return MuseSwaStateScheduler if store_state_tier(config) else MuseSwaScheduler
     if store_state_tier(config):
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateScheduler,
@@ -225,20 +286,23 @@ def store_scheduler_class(config: Any) -> type:
 
 
 def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> None:
-    """Accept dense, M3 PAGE, V4.1 replay PAGEs and Kimi-K3; refuse other
-    layouts and DCP.
+    """Accept dense, M3 PAGE, V4.1 replay PAGEs, Kimi-K3 and Muse Spark's draft
+    ring; refuse other layouts and DCP.
 
     M3 uses complete PAGE regions, including its NSA index cache. V4.1's PAGE
     regions are stored the same way and its request state is rebuilt by replay.
     That V4.1 on the Store needs bounded replay is the model's own runtime gate
     (`deepseek_v41.config.validate_runtime_config`). Kimi-K3 stores its KDA
-    state images beside its dense KV (`mooncake_store.state_tier`). Other hybrid
+    state images beside its dense KV (`mooncake_store.state_tier`), and so does
+    a Muse Spark draft ring beside the target's PAGEs. Other hybrid
     layouts need a state tier this connector does not carry. A DCP rank's pages
     cover a virtual block that the chunk keys do not name.
 
     Raises:
-        ValueError: The model is not dense, M3, V4.1 or Kimi-K3, DCP > 1, or
-            the chunk is not a whole number of KV blocks.
+        ValueError: The model is not one of dense, M3, V4.1, Kimi-K3 or Muse
+            Spark, DCP > 1, the chunk is not a whole number of KV blocks, or
+            worker metrics ports are asked for with prefill context
+            parallelism or would lie past 65535.
     """
     require_mooncake_layout(offcfg.select_offload_layout(config))
     check_store_engine(
@@ -247,6 +311,37 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
         offload="the Mooncake Store offload",
         chunk_setting="mooncake_store.chunk_tokens",
     )
+    if cfg.worker_metrics_port_base is not None:
+        if config.prefill_context_parallel_size != 1:
+            raise ValueError(
+                "mooncake_store.worker_metrics_port_base does not support "
+                "--prefill-context-parallel-size > 1: its workers share a Store "
+                "rank, so they would ask for one port"
+            )
+        workers = (
+            config.parallel_config.data_parallel_size
+            * config.pipeline_parallel_size
+            * config.tensor_parallel_size
+        )
+        last = cfg.worker_metrics_port_base + workers - 1
+        if last > 65535:
+            raise ValueError(
+                f"mooncake_store.worker_metrics_port_base="
+                f"{cfg.worker_metrics_port_base} gives the last of {workers} "
+                f"workers port {last}, past 65535"
+            )
+
+
+def worker_metrics_port(
+    cfg: MooncakeStoreOffloadConfig, config: Any, rank: int, world: int
+) -> int | None:
+    """The port one worker serves its Mooncake client's metrics on. `rank` of
+    `world` is its Store rank, which the DP replicas share, so each replica
+    takes the next `world` ports."""
+    base = cfg.worker_metrics_port_base
+    if base is None:
+        return None
+    return base + config.parallel_config.data_parallel_rank * world + rank
 
 
 # Every bad setting is a ValueError, whatever is wrong with it, as
@@ -295,3 +390,15 @@ def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
     if value not in choices:
         raise ValueError(f"{name} must be one of {list(choices)}, got {value!r}")
     return value
+
+
+def _margin(name: str, value: Any) -> float | None:
+    if value is None:
+        return None
+    number = isinstance(value, Real) and not isinstance(value, bool)
+    if not number:
+        raise ValueError(f"{name} must be a number")
+    margin = float(value)
+    if not math.isfinite(margin) or margin < 0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return margin

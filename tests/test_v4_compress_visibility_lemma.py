@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The arithmetic behind dropping `min(per-token, ctx // ratio)`, exhausted.
 
@@ -20,7 +21,7 @@ kernel-vs-reference test in this repo skips itself.
 What enumeration CANNOT settle is the premise `pos < ctx`. That is a property
 of the code that BUILDS positions, not of the builders that consume them, and
 those live in the scheduler, in three metadata paths, and in two out-of-tree
-bridges. `test_decode_indptr_qlen_invariance.py` pins the consumer side; the
+bridges. `tests/gpu/test_decode_indptr_qlen_invariance.py` pins the consumer side; the
 premise itself is enforced by `require_step_within_full_q`, whose own tests are
 at the bottom of this file -- next to the lemma it exists to keep true.
 """

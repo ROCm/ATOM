@@ -1,21 +1,22 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Qwen3.8-Flash-Next mono: which deployments and steps it serves and its host-side contracts (CPU), the step prep
-launches and the PLE n-gram host table (the GPU tests skip without a GPU or Triton)."""
+"""Qwen3.8-Flash-Next mono: which deployments and steps it serves and its host-side contracts. The step prep
+launches, the programs' launches, the fallback draft attention's wiring and the PLE n-gram host table are
+tests/gpu/test_qwen38_mono.py."""
 
-import ctypes
 import sys
 import types
 from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import gpu_stack_import, require_gpu_stack
+from qwen38_mono_helpers import _config_json, _fwd, _qsa
 
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import dispatch, step_meta
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
+from atom.models.qwen38.mono.kernels.weights.layer import MXLinear
 from atom.models.qwen38.mono.kernels.weights.source import (
     LayoutError,
     WeightSpec,
@@ -118,6 +119,15 @@ def test_configuration_f_is_served_on_either_verify(native, monkeypatch, replays
     assert mono_config.config_refusal(_atom_config(kv_transfer_config=offload)) is None
 
 
+@pytest.mark.parametrize("value", ["fp16", "bf16"])
+def test_the_kda_state_switch_leaves_mono_on(native, monkeypatch, value):
+    """ATOM_GDN_SSM_DTYPE sets the Kimi / GLM KDA state pool; Qwen3.8's pool (and
+    Mono's state loads / stores) follow mamba_ssm_dtype, so the switch refuses nothing.
+    """
+    monkeypatch.setenv("ATOM_GDN_SSM_DTYPE", value)
+    assert mono_config.config_refusal(_atom_config()) is None
+
+
 @pytest.mark.parametrize(
     "name", ["LMCache_Offload", "LMCacheOffloadConnector", "LMCacheConnectorV1"]
 )
@@ -158,6 +168,20 @@ def test_other_deployments_are_refused(native, overrides, reason):
     assert not mono_config.refused_by_switch_only(config)
 
 
+@pytest.mark.parametrize("family", ["qwen_fp8block", None])
+def test_the_block_fp8_checkpoint_is_refused_under_the_weight_cache(
+    native, monkeypatch, family
+):
+    """The block-FP8 experts are extended in place: under ATOM_PRELOAD the daemon would keep every mapped original as
+    well. The Quark checkpoint is served there."""
+    monkeypatch.setenv("ATOM_PRELOAD", "1")
+    if family:
+        monkeypatch.setattr(mono_config, "checkpoint_family", lambda c: family)
+        assert "ATOM_PRELOAD" in mono_config.config_refusal(_atom_config())
+    else:
+        assert mono_config.config_refusal(_atom_config()) is None
+
+
 def test_a_compute_partition_is_refused(native, monkeypatch):
     monkeypatch.setattr(deployment, "_cu_count", lambda: 128)
     assert "128 CUs" in mono_config.config_refusal(_atom_config())
@@ -168,7 +192,6 @@ def test_a_compute_partition_is_refused(native, monkeypatch):
     [
         ("ATOM_MONO_ENABLE", "0", "ATOM_MONO_ENABLE"),
         ("ATOM_REPLAYSSM_CACHE_LEN", "128", "ATOM_REPLAYSSM_CACHE_LEN"),
-        ("ATOM_GDN_SSM_DTYPE", "fp16", "ATOM_GDN_SSM_DTYPE"),
         ("ATOM_QSA_DRAFT_KV_BF16", "0", "draft caches"),
     ],
 )
@@ -185,22 +208,37 @@ def test_engine_switches_are_checked(native, monkeypatch, env, value, reason):
     )
 
 
+@pytest.mark.parametrize("ssm", ["float32", "bfloat16"])
 def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
-    native, monkeypatch, tmp_path
+    native, monkeypatch, tmp_path, ssm
 ):
     """``--model`` may be a hub id: the installer resolves the directory once and hands it to every reader (the
-    geometry, the drafter's layer, the target's layers), and wraps the target and the drafter.
+    geometry, the drafter's layer, the target's layers), and wraps the target and the drafter. The geometry gets
+    the GDN state dtype ATOM's pool stores (``hf_config``'s, an --hf-overrides one included).
     """
 
-    hub_id, seen = "amd/Qwen3.8-Flash-Next-Quark-MXFP4", []
+    hub_id, seen, served, families = "amd/Qwen3.8-Flash-Next-Quark-MXFP4", [], [], []
     monkeypatch.setattr(
         dispatch, "local_model_dir", lambda m: str(tmp_path) if m == hub_id else m
     )
-    monkeypatch.setattr(dispatch, "load_geometry", lambda d: seen.append(d) or "geo")
+
+    def load_geometry(checkpoint, mamba_ssm_dtype):
+        seen.append(checkpoint)
+        served.append(mamba_ssm_dtype)
+        return "geo"
+
+    monkeypatch.setattr(dispatch, "load_geometry", load_geometry)
+    # the target's programs and weights follow the checkpoint family the configuration names
+    monkeypatch.setattr(dispatch, "checkpoint_family", lambda c: "family-of-config")
 
     class Runner:
         def __init__(self, *args, **kwargs):
             seen.append(args[-1])
+
+    class Target(Runner):
+        def __init__(self, *args, family, **kwargs):
+            super().__init__(*args, **kwargs)
+            families.append(family)
 
     class Wrapped:
         def __init__(self, draft, runner):
@@ -213,19 +251,22 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
         monkeypatch.setitem(sys.modules, name, m)
 
     mtp = type("Qwen4ExpMTP", (), {})
-    module("atom.models.qwen38.mono.runner", TargetRunner=Runner)
+    module("atom.models.qwen38.mono.runner", TargetRunner=Target)
     module("atom.models.qwen38.mono.draft_runner", DraftRunner=Runner)
     module("atom.models.qwen38.mono.draft_model", MonoDraftModel=Wrapped)
     module("atom.models.qwen4_exp_mtp", Qwen4ExpMTP=mtp)
     draft = mtp()
     draft.model = SimpleNamespace()
     drafter = SimpleNamespace(model=draft)
+    hf = SimpleNamespace(**{**_HF, "mamba_ssm_dtype": ssm})
     out = dispatch.install_mono_decode(
-        torch.nn.Module(), _atom_config(model=hub_id), drafter
+        torch.nn.Module(), _atom_config(model=hub_id, hf_config=hf), drafter
     )
     assert isinstance(out, dispatch.MonoTargetModel)
     assert isinstance(drafter.model, Wrapped) and drafter.model.draft is draft
     assert seen == [str(tmp_path)] * 3
+    assert served == [ssm]
+    assert families == ["family-of-config"]
 
 
 def test_install_refused_by_what_the_loaded_parts_show_leaves_both_models(
@@ -236,7 +277,7 @@ def test_install_refused_by_what_the_loaded_parts_show_leaves_both_models(
     """
 
     monkeypatch.setattr(dispatch, "local_model_dir", lambda m: m)
-    monkeypatch.setattr(dispatch, "load_geometry", lambda d: "geo")
+    monkeypatch.setattr(dispatch, "load_geometry", lambda d, *_: "geo")
 
     class Runner:
         def __init__(self, *args, **kwargs):
@@ -263,24 +304,6 @@ def test_install_refused_by_what_the_loaded_parts_show_leaves_both_models(
     config = _atom_config(model="/data/qwen38")
     assert dispatch.install_mono_decode(target, config, drafter) is target
     assert drafter.model is draft
-
-
-def _fwd(batch=2, spec=4, prefill=False, replayssm=False, decodes=0, idx_rows=None):
-    gdn = SimpleNamespace(
-        replayssm=replayssm,
-        num_prefills=0,
-        num_decodes=decodes,
-        num_spec_decodes=batch,
-        spec_state_indices_tensor=torch.zeros(
-            idx_rows or batch, spec, dtype=torch.int32
-        ),
-    )
-    md = SimpleNamespace(gdn_metadata=gdn, image_mask=None)
-    return SimpleNamespace(
-        context=SimpleNamespace(is_prefill=prefill),
-        ubatch_slices=None,
-        attn_metadata=md,
-    )
 
 
 @pytest.mark.parametrize(
@@ -362,22 +385,66 @@ def test_draft_rows_must_be_consecutive_block_table_slots():
 def test_pools_refuse_another_layout_or_dtype():
     from atom.models.qwen38.mono.kernels.geometry import G
 
-    blocks, bs = 3, 64
+    blocks, bs, raw_rows_per_page = 3, 64, 16
     kv = torch.zeros(blocks, bs, 2, 256, dtype=torch.bfloat16)
-    raw = torch.zeros(blocks, bs, 1, 128, dtype=torch.bfloat16)
+    raw = torch.zeros(blocks, raw_rows_per_page, 1, 128, dtype=torch.bfloat16)
     cmp = torch.zeros(blocks, bs // 4, 1, 128, dtype=torch.bfloat16)
-    step_meta.QSAPools(G, kv, kv.clone(), raw, cmp)
+    step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, raw_rows_per_page=raw_rows_per_page)
+    # The rows the kernels address (``Kernels.raw_rows_per_page``), not the environment: a raw cache of whole pages is not the
+    # windowed one they address, and the other way round.
+    whole = torch.zeros(blocks, bs, 1, 128, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="index_raw"):
+        step_meta.QSAPools(
+            G, kv, kv.clone(), whole, cmp, raw_rows_per_page=raw_rows_per_page
+        )
+    with pytest.raises(ValueError, match="index_raw"):
+        step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, raw_rows_per_page=bs)
+    step_meta.QSAPools(G, kv, kv.clone(), whole, cmp, raw_rows_per_page=bs)
     fp8 = kv.to(torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="fp32 k_scale"):
-        step_meta.QSAPools(G, fp8, fp8.clone(), raw, cmp)
+        step_meta.QSAPools(
+            G, fp8, fp8.clone(), raw, cmp, raw_rows_per_page=raw_rows_per_page
+        )
     scale = torch.ones(blocks, bs, 2)
-    step_meta.QSAPools(G, fp8, fp8.clone(), raw, cmp, scale, scale.clone())
+    step_meta.QSAPools(
+        G,
+        fp8,
+        fp8.clone(),
+        raw,
+        cmp,
+        scale,
+        scale.clone(),
+        raw_rows_per_page=raw_rows_per_page,
+    )
     with pytest.raises(ValueError, match="index_cmp"):
-        step_meta.QSAPools(G, kv, kv.clone(), raw, raw)
+        step_meta.QSAPools(
+            G,
+            kv,
+            kv.clone(),
+            raw,
+            cmp[:, :8].contiguous(),
+            raw_rows_per_page=raw_rows_per_page,
+        )
     rope = torch.zeros(blocks, bs, 1, 3, dtype=torch.int64)
-    step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, rope_positions=rope)
+    step_meta.QSAPools(
+        G,
+        kv,
+        kv.clone(),
+        raw,
+        cmp,
+        rope_positions=rope,
+        raw_rows_per_page=raw_rows_per_page,
+    )
     with pytest.raises(ValueError, match="rope_positions"):
-        step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, rope_positions=rope.int())
+        step_meta.QSAPools(
+            G,
+            kv,
+            kv.clone(),
+            raw,
+            cmp,
+            rope_positions=rope.int(),
+            raw_rows_per_page=raw_rows_per_page,
+        )
     conv = torch.zeros(5, 6, G.conv_dim, dtype=torch.bfloat16)
     pools = step_meta.GDNPools(G.gdn, conv, torch.zeros(5, 48, 128, 128))
     pools.check_window(4)
@@ -451,28 +518,266 @@ def test_expert_layout_checks_reject_dirty_padding(gate_up):
         check(scales, scale_spec)
 
 
-def test_a_shape_that_does_not_build_stops_startup(monkeypatch):
-    """An admitted deployment is served whole: a build failure is raised at startup, and a step never builds."""
-    require_gpu_stack("flydsl")
-    from atom.models.qwen38.mono import runner
-    from atom.models.qwen38.mono.kernels.geometry import G
-    from atom.models.qwen38.mono.kernels.program import PlanError
+def _row_major_experts(slots, inter, hidden, gen):
+    """Random row-major MXFP4 experts: gate / up [slots, inter, hidden / 2] (codes [.., hidden / 32]), down [slots,
+    hidden, inter / 2] (codes [.., inter / 32]); every byte nonzero."""
 
-    def no_room(*args, **kwargs):
-        raise PlanError("no room")
+    def rnd(*shape):
+        return torch.randint(1, 255, shape, generator=gen, dtype=torch.uint8)
 
-    monkeypatch.setattr(runner, "compose_layer", no_room)
-    kernels = runner.Kernels("Qwen mono", ("delta",), G)
-    with pytest.raises(RuntimeError, match="ATOM_MONO_ENABLE=0"):
-        kernels.build(1, 4, 4096)
-    assert not kernels.serves(1, 4, 4096)
+    return {
+        "gate": (rnd(slots, inter, hidden // 2), rnd(slots, inter, hidden // 32)),
+        "up": (rnd(slots, inter, hidden // 2), rnd(slots, inter, hidden // 32)),
+        "down": (rnd(slots, hidden, inter // 2), rnd(slots, hidden, inter // 32)),
+    }
+
+
+def _held(m, slots, inter, hidden, atom, modes):
+    """``m`` as Mono reads it: ATOM's own tensors (``atom``: intermediate unpadded, gate rows then up rows, scale K
+    padded to 256 with E8M0 1.0, as aiter's gfx950 ``shuffle_weight`` / ``shuffle_scale`` without GU interleave:
+    ``GateMode.SEPARATED``) or Mono's own padded copy (``atom_experts``: ``GateMode.INTERLEAVE``). ``modes``: aiter's
+    ``GateMode``. -> {part: (w, s, n_stored, k_stored, gate_mode)}.
+    """
+    (g, gs), (u, us), (d, ds) = m["gate"], m["up"], m["down"]
+    if not atom:
+        mx = [
+            MXLinear(w.reshape(-1, w.shape[-1]), s.reshape(-1, s.shape[-1]))
+            for w, s in m.values()
+        ]
+        t = aiter_moe.atom_experts(*mx, slots, None)
+        p_ = aiter_moe.padded(inter)
+        return {
+            "gate_up": (t["w13"], t["w13_scale"], 2 * p_, hidden, modes.INTERLEAVE),
+            "down": (t["w2"], t["w2_scale"], hidden, p_, None),
+        }
+    ks2 = aiter_moe.scale_k_stored(inter)
+    s2 = torch.full((slots, hidden, ks2 // 32), 127, dtype=torch.uint8)
+    s2[:, :, : inter // 32] = ds
+    return {
+        "gate_up": (
+            aiter_moe.shuffle_weight(torch.cat((g, u), 1), False),
+            aiter_moe.shuffle_scale(
+                torch.cat((gs, us), 1).reshape(-1, hidden // 32), slots, False
+            ),
+            2 * inter,
+            hidden,
+            modes.SEPARATED,
+        ),
+        "down": (
+            aiter_moe.shuffle_weight(d, False),
+            aiter_moe.shuffle_scale(s2.reshape(-1, ks2 // 32), slots, False),
+            hidden,
+            inter,
+            None,
+        ),
+    }
+
+
+@pytest.fixture
+def gate_modes():
+    """aiter's ``GateMode``, which ``aiter_moe.expert_address`` imports when called; on the CPU job AITER's stand-in,
+    as ``moe_mod`` loads ``atom.model_ops.moe``."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        yield load("aiter.ops.flydsl.moe_common").GateMode
+
+
+@pytest.mark.parametrize("atom", [True, False], ids=["atom_separated", "own_copy"])
+def test_expert_address_reads_every_used_unit_and_code(atom, gate_modes):
+    """``aiter_moe.expert_address``, the addressing ``LineMoE`` loads the experts through (``moe._w_issue``,
+    ``_s_issue``, ``_code``): for every slot, row group (gate_up: gate / up interleaved, ``2 j + half``), K step and
+    lane, the unit's 16 bytes and the code it names are the row-major expert's, in ATOM's own tensors (gate_up
+    ``GateMode.SEPARATED``; down K 640, its scale codes' K padded to 768) and in Mono's own padded copy
+    (``GateMode.INTERLEAVE``) alike. Also the dword sharing the line's gate_up issue relies on
+    (``shares_scale_dword``)."""
+    gen = torch.Generator().manual_seed(0)
+    slots, inter, hidden = 2, 640, 256
+    m = _row_major_experts(slots, inter, hidden, gen)
+    held = _held(m, slots, inter, hidden, atom, gate_modes)
+    lane = torch.arange(64)
+    row, kq = lane % 16, lane // 16
+    for part, (w, s, n_stored, k_stored, gate_mode) in held.items():
+        n, k = (2 * inter, hidden) if part == "gate_up" else (hidden, inter)
+        wb, sb = w.view(torch.uint8).reshape(-1), s.view(torch.uint8).reshape(-1)
+        # the slot strides the kernel uses (``moe._GPlan.s_bytes``: ``aiter_moe.scale_slot_bytes``)
+        w_slot = n_stored * k_stored // 2
+        s_slot = aiter_moe.scale_slot_bytes(n_stored, k_stored)
+        assert wb.numel() == slots * w_slot and sb.numel() == slots * s_slot
+        for rg in range(n // 16):
+            if (
+                part == "gate_up"
+            ):  # logical row group 2 j + half: rows 16 j .. of gate (0) or up (1)
+                src = m["up" if rg % 2 else "gate"]
+                rows = 16 * (rg // 2) + row
+            else:
+                src, rows = m["down"], 16 * rg + row
+            for st in range(k // 128):
+                unit, dword, byte = aiter_moe.expert_address(
+                    rg, st, n_stored, k_stored, gate_mode
+                )
+                cols = (128 * st + 32 * kq)[:, None] // 2 + torch.arange(16)
+                for e in range(slots):
+                    at = (
+                        e * w_slot + unit * 1024 + 16 * lane[:, None] + torch.arange(16)
+                    )
+                    assert torch.equal(wb[at], src[0][e, rows[:, None], cols]), (
+                        part,
+                        rg,
+                        st,
+                        e,
+                    )
+                    code = sb[e * s_slot + 4 * (dword + lane) + byte]
+                    assert torch.equal(code, src[1][e, rows, 4 * st + kq]), (
+                        part,
+                        rg,
+                        st,
+                        e,
+                    )
+                if rg % 2 == 0:
+                    pair = aiter_moe.expert_address(
+                        rg + 1, st, n_stored, k_stored, gate_mode
+                    )
+                    shared = pair[1] == dword
+                    assert shared == aiter_moe.shares_scale_dword(gate_mode), (
+                        part,
+                        rg,
+                        st,
+                    )
+
+
+@pytest.mark.parametrize(
+    "part, hidden",
+    [("gate_up", 256), ("gate_up", 384), ("down", 256)],
+    ids=["gate_up", "gate_up_k384", "down"],
+)
+def test_expert_layout_checks_of_atoms_own_tensors(part, hidden):
+    """Bind-time checks of ATOM's own experts with the params ``LineMoE`` binds them by (``Experts.weight_specs``):
+    gate_up ``GateMode.SEPARATED``, also with K = hidden a multiple of 128 but not of 256 (its scale codes' K padded to
+    512 by E8M0 1.0, ``k_weights``), down with K 640 weights and scale codes padded to 768: clean tensors pass, a
+    corrupted used unit or dirty weight padding fails."""
+    gen = torch.Generator().manual_seed(1)
+    slots, inter = 2, 640
+    gate_up = part == "gate_up"
+    n, k = (2 * inter, hidden) if gate_up else (hidden, inter)
+    ks = aiter_moe.scale_k_stored(k)
+    # the params ``Experts.weight_specs`` gives ATOM's own experts (``blocks.moe`` needs FlyDSL, not on the CPU job)
+    params = (("gate_up", gate_up), ("n", n), ("k", k))
+    if ks != k:
+        params += (("k_weights", k),)
+    w = torch.randint(1, 255, (slots, n, k // 2), generator=gen, dtype=torch.uint8)
+    s = torch.full((slots, n, ks // 32), 127, dtype=torch.uint8)
+    s[:, :, : k // 32] = torch.randint(
+        1, 255, (slots, n, k // 32), generator=gen, dtype=torch.uint8
+    )
+    w = aiter_moe.shuffle_weight(w, False)
+    s = aiter_moe.shuffle_scale(s.reshape(-1, ks // 32), slots, False)
+    params += (("experts", slots),)
+    w_spec = WeightSpec(
+        "w", "aiter.a8w4.moe", tuple(w.shape), (torch.uint8,), params=params
+    )
+    s_spec = WeightSpec(
+        "s", "aiter.e8m0.moe", tuple(s.shape), (torch.uint8,), params=params
+    )
+    check(w, w_spec)
+    check(s, s_spec)
+    w[-1, :16].zero_()  # a used unit of the last slot all zero
+    with pytest.raises(LayoutError):
+        check(w, w_spec)
+
+
+@pytest.fixture
+def moe_mod():
+    """``atom.model_ops.moe`` (its real ``Mxfp4MoEMethod``); on the CPU job, loaded against AITER's stand-ins, as
+    tests/test_mega_mxfp4_method.py does."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        yield load("atom.model_ops.moe")
+
+
+_GEO = SimpleNamespace(experts=3, moe_inter=640, hidden=256)
+_ARGS = SimpleNamespace(w13="w13", s13="s13", w2="w2", s2="s2")
+
+
+def _atom_layer(moe_mod, cls=None, inter=640, **flags):
+    """A layer whose experts are ATOM's TP1 gfx950 ``Mxfp4MoEMethod`` tensors (E + 1 slots), the method built
+    without its constructor (``object.__new__``), its layout fields as on the FlyDSL path unless ``flags``.
+    """
+    method = object.__new__(cls or moe_mod.Mxfp4MoEMethod)
+    fields = {"is_gfx1250": False, "is_guinterleave": False, "use_triton": False}
+    for name, value in {**fields, **flags}.items():
+        setattr(method, name, value)
+    slots, hidden = _GEO.experts + 1, _GEO.hidden
+    ks2 = aiter_moe.scale_k_stored(inter)
+    moe = SimpleNamespace(
+        quant_method=method,
+        w13_weight=torch.zeros(slots, 2 * inter, hidden // 2, dtype=torch.uint8),
+        w13_weight_scale=torch.zeros(
+            slots * 2 * inter, hidden // 32, dtype=torch.uint8
+        ),
+        w2_weight=torch.zeros(slots, hidden, inter // 2, dtype=torch.uint8),
+        w2_weight_scale=torch.zeros(slots * hidden, ks2 // 32, dtype=torch.uint8),
+    )
+    moe.w13_weight.is_shuffled = True
+    moe.w2_weight.is_shuffled = True
+    return SimpleNamespace(mlp=SimpleNamespace(experts=moe))
+
+
+def _unshuffled(layer, weight):
+    delattr(getattr(layer.mlp.experts, weight), "is_shuffled")
+    return layer
+
+
+def _bf16_scales(layer):
+    s = layer.mlp.experts.w13_weight_scale
+    layer.mlp.experts.w13_weight_scale = torch.zeros(s.shape, dtype=torch.bfloat16)
+    return layer
+
+
+def _strided_scales(layer):
+    s = layer.mlp.experts.w2_weight_scale
+    layer.mlp.experts.w2_weight_scale = torch.zeros(s.shape[::-1], dtype=s.dtype).t()
+    return layer
+
+
+def test_native_experts_binds_atoms_mxfp4_method_tensors(moe_mod):
+    from atom.models.qwen38.mono.weights import native_experts
+
+    layer = _atom_layer(moe_mod)
+    bound, why = native_experts(layer, 0, _GEO, _ARGS)
+    assert why == "" and set(bound) == {"w13", "s13", "w2", "s2"}
+    assert bound["w13"].is_shuffled and bound["w2"].is_shuffled
+    # views: ATOM's own storage, no copy
+    moe = layer.mlp.experts
+    assert bound["w13"].data_ptr() == moe.w13_weight.data_ptr()
+    assert bound["s2"].data_ptr() == moe.w2_weight_scale.data_ptr()
+
+
+# one case per refusal clause of ``native_experts``, in its order (``why`` names the part before any ``:``)
+_REFUSED = {
+    "MegaMxfp4MoEMethod": lambda mod: _atom_layer(mod, cls=mod.MegaMxfp4MoEMethod),
+    "is_gfx1250": lambda mod: _atom_layer(mod, is_gfx1250=True),
+    "is_guinterleave": lambda mod: _atom_layer(mod, is_guinterleave=True),
+    "use_triton": lambda mod: _atom_layer(mod, use_triton=True),
+    "not shuffled:w13": lambda mod: _unshuffled(_atom_layer(mod), "w13_weight"),
+    "not shuffled:w2": lambda mod: _unshuffled(_atom_layer(mod), "w2_weight"),
+    "Mono reads": lambda mod: _atom_layer(mod, inter=768),
+    "not bytes": lambda mod: _bf16_scales(_atom_layer(mod)),
+    "not contiguous": lambda mod: _strided_scales(_atom_layer(mod)),
+}
+
+
+@pytest.mark.parametrize("reason", list(_REFUSED))
+def test_native_experts_refuses_each_layout_it_cannot_read(moe_mod, reason):
+    from atom.models.qwen38.mono.weights import native_experts
+
+    layer = _REFUSED[reason](moe_mod)
+    bound, why = native_experts(layer, 0, _GEO, _ARGS)
+    assert bound is None and reason.split(":")[0] in why, why
 
 
 # ------------------------------------------------------------------ the fallback draft's QSA attention path
-
-
-def _qsa(requests):
-    return SimpleNamespace(block_tables=torch.zeros(requests, 4096, dtype=torch.int32))
 
 
 @pytest.mark.parametrize("requests", [1, 6])
@@ -521,670 +826,52 @@ def test_fallback_draft_attention_keeps_the_module_outside_its_arithmetic(
     assert not step_meta.draft_attention_fused(_qsa(1), False, is_draft, 4, module)
 
 
-def test_fallback_draft_attention_runs_the_module_without_a_position_cache(
-    monkeypatch,
-):
-    """The wiring: a text-only pool's step goes to ATOM's module before any fused preparation (GPU libraries)."""
-    require_gpu_stack()
-    from atom.models.qwen38.mono import draft_fallback
-
-    calls = []
-
-    class Module:  # ATOM's QSA module, without the position cache
-        rope_position_cache = None
-        compressed_key_scale = None
-        k_scale_cache = None
-        indexer = SimpleNamespace(compress_ratio=4, index_head_dim=128)
-
-        def __call__(self, positions, mixed):
-            calls.append(mixed)
-            return "native"
-
-    module = Module()
-    fwd = SimpleNamespace(
-        attn_metadata=SimpleNamespace(qsa_metadata=_qsa(6)),
-        context=SimpleNamespace(is_prefill=False, is_draft=True),
-    )
-    monkeypatch.setattr(draft_fallback, "get_forward_context", lambda: fwd)
-    mixed = torch.zeros(6, 8)
-    assert draft_fallback.attention(module, None, mixed) == "native" and calls == [
-        mixed
-    ]
-
-
-# ------------------------------------------------------------------ a program's launches (GPU)
-
-
-def test_a_launch_does_not_trace_the_program_again(monkeypatch):
-    """After the first launch, ``MonoKernel.launch`` calls the compiled function: later launches trace nothing and
-    still pass their own ``layer``. The program's one task stores its launch's tag
-    (``step * LAYER_SLOTS + layer + 1``)."""
-    pytest.importorskip("flydsl")
-    pytest.importorskip("aiter")
-    from atom.models.qwen38.mono.kernels.target import MI355X, device_arch
-
-    if device_arch() != MI355X.arch:
-        pytest.skip("an MI355X program")
-    from flydsl.compiler.kernel_function import KernelFunction
-
-    from atom.models.qwen38.mono.kernels.device import buffer_ops as bo
-    from atom.models.qwen38.mono.kernels.device.ops import rsrc
-    from atom.models.qwen38.mono.kernels.kernel import MonoKernel
-    from atom.models.qwen38.mono.kernels.program import Program, Scenario, Stage
-
-    def store_tag(k, t):
-        bo.buffer_store(k.tag, rsrc(k.args["out"]), 0)
-
-    stage = Stage("tag", 1, store_tag, args=("out",), base=0)
-    kernel = MonoKernel(Program("launch_tag", Scenario(1, 1), [stage]))
-    bufs, out = kernel.buffers(), torch.zeros(1, dtype=torch.int32, device="cuda")
-    table = kernel.table({"out": out})
-    kernel.launch(table, bufs)
-    torch.cuda.synchronize()
-    assert out.item() == 1
-    emitted = []
-    emit = KernelFunction._emit_kernel
-    monkeypatch.setattr(
-        KernelFunction,
-        "_emit_kernel",
-        lambda *a, **k: emitted.append(1) or emit(*a, **k),
-    )
-    for layer in (1, 2):
-        kernel.launch(table, bufs, layer=layer)
-        torch.cuda.synchronize()
-        assert out.item() == layer + 1
-    assert not emitted
-
-
-# ------------------------------------------------------------------ the step prep launches (GPU)
-
-
-@pytest.fixture
-def prep_ops():
-    """The step prep's Triton launches."""
-    pytest.importorskip("triton")
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    from atom.models.qwen38.mono.kernels import prep
-
-    return prep
-
-
-@pytest.mark.parametrize("batch", [1, 4])
-def test_verify_prep_graph_replay_selects_accepted_state(prep_ops, batch):
-    spec, hidden, streams = 4, 2560, 4
-    ids = torch.arange(batch * spec, device="cuda", dtype=torch.int32)
-    embedding = (
-        (torch.arange(32 * hidden, device="cuda") % 251)
-        .to(torch.bfloat16)
-        .reshape(32, hidden)
-    )
-    out = torch.empty(
-        batch * spec, hidden * streams, device="cuda", dtype=torch.bfloat16
-    )
-    # Strided slot tables and a permutation make request IDs different from slot IDs.
-    idx = torch.arange(100, 100 + batch * 8, device="cuda", dtype=torch.int32).reshape(
-        batch, 8
-    )[:, :4]
-    idx_in = torch.flip(idx.clone(), [0]) + 100
-    accepted = torch.ones(batch, device="cuda", dtype=torch.int32)
-    slots = torch.arange(batch * spec, device="cuda", dtype=torch.int64)
-    # MRoPE positions [3, rows]: request b's rows sit `delta` past its cache rows (an image request's offset)
-    context = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32) * 100
-    delta = torch.tensor([0, -900, 7, -3][:batch], device="cuda", dtype=torch.int64)
-    rows = (context.long() - spec)[:, None] + torch.arange(spec, device="cuda")
-    positions = (rows + delta[:, None]).reshape(1, -1).repeat(3, 1).contiguous()
-    prep = prep_ops.VerifyPrep(batch)
-
-    def launch():
-        return prep(ids, embedding, out, accepted, idx, idx_in, batch, streams, slots, spec,
-                    positions, context)  # fmt: skip
-
-    launch()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        launch()
-    for count in (1, 4, 2, 3):
-        accepted.fill_(count)
-        slots.fill_(1)
-        if batch > 1:
-            slots[-spec] = -1
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(out, embedding[ids.long()].repeat(1, streams))
-        assert torch.equal(prep.prev, accepted - 1)
-        assert torch.equal(prep.slot, idx[:, 0])
-        assert torch.equal(prep.ssm_read, idx_in[:, count - 1])
-        assert torch.equal(prep.valid, slots[::spec] >= 0)
-        assert torch.equal(
-            prep.rope_off, torch.where(prep.valid, delta, 0).to(torch.int32)
-        )
-
-
-@pytest.mark.parametrize("spec", [1, 4])
-@pytest.mark.parametrize("selected", [False, True])
-def test_draft_metadata_replay_padding_and_epoch(prep_ops, spec, selected):
-    batch, width = 4, 4096
-    pos = torch.arange(batch * spec, device="cuda", dtype=torch.int64) + 16384
-    slots = torch.ones_like(pos)
-    # A strided source checks that table row stride is respected.
-    table = torch.arange(batch * (width + 7), device="cuda", dtype=torch.int64).reshape(
-        batch, width + 7
-    )[:, :width]
-    select = (
-        torch.arange(batch, device="cuda", dtype=torch.int64) * spec
-        if selected
-        else None
-    )
-    # the drafter's MRoPE positions [3, rows]: one past the cache row, plus an image request's offset
-    delta = torch.tensor([-900, 7, 5, -3], device="cuda").repeat_interleave(spec)
-    positions = (pos + 1 + delta).repeat(3, 1)
-    metadata = {
-        "seq_lens": torch.zeros(batch, device="cuda", dtype=torch.int32),
-        "block_table": torch.zeros(batch, width, device="cuda", dtype=torch.int32),
-        "sel": torch.full((batch,), -7, device="cuda", dtype=torch.int32),
-        "rope_off": torch.full((batch,), -7, device="cuda", dtype=torch.int32),
-    }
-    epoch = torch.tensor(9, device="cuda", dtype=torch.int32)
-
-    def launch():
-        prep_ops.draft_meta(metadata, [epoch], pos, slots, table, select, positions, batch, spec)  # fmt: skip
-
-    launch()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        launch()
-    previous = epoch.item()
-    for step in range(3):
-        pos.add_(1)
-        positions.add_(1)
-        slots[spec] = -1
-        pos[2 * spec] = -1
-        graph.replay()
-        torch.cuda.synchronize()
-        assert epoch.item() == previous + step + 1
-        assert metadata["seq_lens"].tolist() == [
-            pos[0].item(),
-            0,
-            0,
-            pos[3 * spec].item(),
-        ]
-        assert torch.equal(
-            metadata["block_table"][[0, 3]], table[[0, 3]].to(torch.int32)
-        )
-        assert bool((metadata["block_table"][[1, 2]] == -1).all())
-        assert metadata["rope_off"].tolist() == [-900, 0, 0, -3]
-        expected = (
-            select.to(torch.int32) if selected else torch.full_like(metadata["sel"], -7)
-        )
-        assert torch.equal(metadata["sel"], expected)
-
-
-@pytest.mark.parametrize("batch", [1, 4])
-def test_target_metadata_puts_match_the_reference_fill(prep_ops, batch):
-    """The fused metadata launch writes what the reference ops would: a padded request gets slots -1 and a
-    context of 0 over a block-table row of -1 (no pool touched), every counter + 1."""
-    from atom.models.qwen38.mono.step_meta import StepMeta, meta_buffers, target_puts
-
-    fused_puts = prep_ops.fused_puts
-
-    spec, width, dev = 4, 4096, "cuda"
-    gen = torch.Generator().manual_seed(batch)
-
-    def ints(*shape):
-        return torch.randint(0, 1 << 20, shape, generator=gen, dtype=torch.int32).to(
-            dev
-        )
-
-    valid = torch.ones(batch, dtype=torch.bool)
-    valid[batch // 2] = batch == 1
-    table = ints(batch, width + 7)[:, :width]
-    meta = StepMeta(batch, valid.to(dev), table, ints(batch) + spec, ints(batch), ints(batch) % 4, ints(batch),
-                    ints(batch, spec), rope_off=ints(batch) - (1 << 19))  # fmt: skip
-    m = meta_buffers(batch, spec, width, 16, dev)
-    counters = [torch.full((1,), 5, dtype=torch.int32, device=dev) for _ in range(2)]
-    fused_puts(meta.valid, target_puts(m, meta), counters)
-    torch.cuda.synchronize()
-    v, rows = meta.valid, meta.valid.repeat_interleave(spec)
-    assert torch.equal(m["gdn.conv_slot"], torch.where(v, meta.conv_slot, -1))
-    assert torch.equal(m["gdn.conv_off"], meta.conv_off)
-    assert torch.equal(m["rope_off"], torch.where(v, meta.rope_off, 0))
-    assert torch.equal(m["gdn.ssm_read"], torch.where(v, meta.ssm_read, -1))
-    assert torch.equal(
-        m["gdn.ssm_write"], torch.where(rows, meta.ssm_write.reshape(-1), -1)
-    )
-    assert torch.equal(m["seq_lens"], torch.where(v, meta.context_lens - spec, 0))
-    assert torch.equal(m["block_table"], torch.where(v[:, None], table, -1))
-    assert all(c.item() == 6 for c in counters)
-
-
-# ------------------------------------------------------------------ ATOM's QSA RoPE position cache (GPU)
-# The target and draft programs, at a small table width, with zero weights (what a step writes to the position cache
-# does not depend on them): each must leave the cache as ATOM's ``Qwen4ExpAttention._select_tokens`` would, i.e.
-# ``qsa_store_rows`` of ``canonical_rope_positions(positions)`` at the step's slots and nothing elsewhere.
-
-BATCH, WIDTH, PAGES = 3, 16, 48
-TARGET_LAYER = 3  # a QSA layer
-UNWRITTEN = -7
-# request 0 text, 1 an image request (its MRoPE offset), 2 padding (slots -1) over real pages
-CONTEXT, DELTA, PADDED = [130, 515, 300], [0, -300, 0], 2
-
-
-@pytest.fixture(scope="module")
-def programs():
-    """The target's QSA kernels and the drafter's, built for ``BATCH`` requests."""
-    pytest.importorskip("flydsl")
-    pytest.importorskip("triton")
-    pytest.importorskip("aiter")
-    if not torch.cuda.is_available():
-        pytest.skip("requires a GPU")
-    from atom.models.qwen38.mono import runner
-    from atom.models.qwen38.mono.kernels.geometry import G
-
-    target = runner.Kernels("Qwen mono", ("qsa",), G)
-    target.build(BATCH, mono_config.SPEC, WIDTH)
-    draft = runner.Kernels("Qwen mono draft", ("mtp",), G)
-    for spec in (1, mono_config.SPEC):
-        draft.build(BATCH, spec, WIDTH)
-    # every weight arg's zeros: as large as the largest weight, the drafter's BF16 gate_up (routed + shared experts)
-    zeros = torch.zeros((G.experts + 1) * 2 * G.moe_inter * G.hidden, dtype=torch.bfloat16, device="cuda")  # fmt: skip
-    return target, draft, zeros
-
-
-def _zero_layer(programs, kernels, index, kind, spec):
-    from atom.models.qwen38.mono import runner
-
-    layer = runner.Layer(SimpleNamespace(index=index, kind=kind), kernels)
-    lk, _ = kernels.kernel(kind, BATCH, spec, WIDTH)
-    # (the step's runtime args replace their entries)
-    layer.bound = dict.fromkeys(lk.program.args, programs[2])
-    return layer
-
-
-def _pools(fp8, cached):
-    """A QSA layer's caches (``qsa_module``'s names); the position cache holds ``UNWRITTEN``."""
-    kv = torch.zeros(PAGES, 64, 2, 256, device="cuda").to(
-        torch.float8_e4m3fn if fp8 else torch.bfloat16
-    )
-    scale = torch.ones(PAGES, 64, 2, device="cuda") if fp8 else None
-    index = torch.zeros(PAGES, 64, 1, 128, dtype=torch.bfloat16, device="cuda")
-    rope = torch.full((PAGES, 64, 1, 3), UNWRITTEN, dtype=torch.int64, device="cuda")
-    return SimpleNamespace(k_cache=kv, v_cache=kv.clone(), k_scale_cache=scale, v_scale_cache=scale,
-                           raw_key_cache=index, compressed_key_cache=index[:, :16].contiguous(),
-                           rope_position_cache=rope if cached else None)  # fmt: skip
-
-
-def _addressing(spec):
-    """ATOM's addressing of the step: a permuted block table, each request's ``spec`` rows before ``CONTEXT``, their
-    slots (-1 for the padded request) and cache rows (-1 likewise, the drafter's logical positions).
-    """
-    table = torch.randperm(PAGES, generator=torch.Generator().manual_seed(spec))
-    table = table.view(BATCH, WIDTH).to(torch.int32)
-    rows = torch.tensor(CONTEXT)[:, None] - spec + torch.arange(spec)
-    slots = table.long().gather(1, rows // 64) * 64 + rows % 64
-    slots[PADDED], rows[PADDED] = -1, -1
-    return table.cuda(), slots.reshape(-1).cuda(), rows.reshape(-1).cuda()
-
-
-def _mrope(rows, shift):
-    """Decode rows' MRoPE positions [3, rows]: ``shift`` past the cache row, plus the request's offset."""
-    spec = rows.numel() // BATCH
-    delta = torch.tensor(DELTA, device="cuda").repeat_interleave(spec)
-    return (rows + shift + delta).repeat(3, 1)
-
-
-def _atom_writes(cache, slots, positions):
-    from atom.model_ops.qwen4_exp.ops.qsa import qsa_store_rows
-    from atom.model_ops.qwen4_exp.qsa_attention import canonical_rope_positions
-
-    want = cache.clone()
-    qsa_store_rows(want, slots, canonical_rope_positions(positions))
-    return want
-
-
-@pytest.mark.parametrize("cached", [True, False])
-def test_target_program_writes_the_rope_position_cache(programs, monkeypatch, cached):
-    """``TargetRunner``'s verify step (``prep.VerifyPrep``'s ``rope_off``, then the QSA program); a text-only pool has
-    no position cache (the program writes nothing: address 0)."""
-    from atom.models.qwen38.mono import runner
-    from atom.models.qwen38.mono.kernels.geometry import G
-    from atom.models.qwen38.mono.kernels.prep import VerifyPrep
-
-    kernels, spec = programs[0], mono_config.SPEC
-    t = runner.TargetRunner.__new__(runner.TargetRunner)
-    t.geo, t.kernels, t.ple_layers, t.prep = G, kernels, frozenset(), VerifyPrep(BATCH)
-    t.layers = {TARGET_LAYER: _zero_layer(programs, kernels, TARGET_LAYER, "qsa", spec)}
-    t.io = [torch.zeros(BATCH * spec, G.hc_width, dtype=torch.bfloat16, device="cuda") for _ in range(2)]  # fmt: skip
-    kernels.io.update(x.data_ptr() for x in t.io)
-    pools = _pools(fp8=True, cached=cached)
-    t._gdn_layers, t._qsa_layers = {}, {TARGET_LAYER: pools}
-    embedding = torch.zeros(8, G.hidden, dtype=torch.bfloat16, device="cuda")
-    t.model = SimpleNamespace(model=SimpleNamespace(
-        start_layer=TARGET_LAYER, end_layer=TARGET_LAYER + 1, hc_count=G.hc_count,
-        config=SimpleNamespace(hidden_size=G.hidden), embed_tokens=SimpleNamespace(weight=embedding)))  # fmt: skip
-    table, slots, rows = _addressing(spec)
-    positions = _mrope(rows, 0)
-    fwd = _fwd(BATCH)
-    fwd.kv_cache_data = {}
-    gdn = fwd.attn_metadata.gdn_metadata
-    gdn.spec_state_indices_tensor = gdn.spec_state_indices_tensor.cuda()
-    gdn.spec_state_indices_in_tensor = None
-    gdn.num_accepted_tokens = torch.ones(BATCH, dtype=torch.int32, device="cuda")
-    md = fwd.attn_metadata
-    md.block_tables, md.slot_mapping = table, slots
-    md.context_lens = torch.tensor(CONTEXT, dtype=torch.int32, device="cuda")
-    monkeypatch.setattr(runner, "get_forward_context", lambda: fwd)
-    ids = torch.zeros(BATCH * spec, dtype=torch.int32, device="cuda")
-    meta = t.step_meta(ids, positions, None, None)
-    assert meta is not None
-    if cached:
-        want = _atom_writes(pools.rope_position_cache, slots, positions)
-    t.forward(ids, meta)
-    torch.cuda.synchronize()
-    if cached:
-        assert torch.equal(pools.rope_position_cache, want)
-
-
-@pytest.mark.parametrize("spec", [1, mono_config.SPEC])
-def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spec):
-    """``DraftRunner.serve``'s step (``prep.draft_meta``'s ``rope_off``, then the MTP program; its RoPE table rows
-    start at position 1): ATOM's drafter positions are its cache rows + 1 (``EagleProposer``).
-    """
-    from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpQSAMetadata
-    from atom.models.qwen38.mono import draft_runner
-    from atom.models.qwen38.mono.kernels.geometry import G
-
-    kernels = programs[1]
-    d = draft_runner.DraftRunner.__new__(draft_runner.DraftRunner)
-    d.geo, d.idx, d.kernels, d.checked = G, G.layers, kernels, set()
-    d.layer = _zero_layer(programs, kernels, G.layers, "mtp", spec)
-    d.qsa = _pools(fp8=False, cached=True)
-    d.io = torch.zeros(BATCH, G.hc_width, dtype=torch.bfloat16, device="cuda")
-    table, slots, rows = _addressing(spec)
-    positions = _mrope(rows, 1)
-    qsa = Qwen4ExpQSAMetadata(
-        table, slots, slots.clone(), torch.arange(BATCH, device="cuda").repeat_interleave(spec).int(), rows,
-        torch.tensor(CONTEXT, dtype=torch.int32, device="cuda"), max(CONTEXT))  # fmt: skip
-    fwd = SimpleNamespace(
-        attn_metadata=SimpleNamespace(qsa_metadata=qsa),
-        context=SimpleNamespace(is_prefill=False),
-    )
-    monkeypatch.setattr(draft_runner, "get_forward_context", lambda: fwd)
-    model = SimpleNamespace(hc_count=G.hc_count, hidden_size=G.hidden, hyper_connection_mixer=SimpleNamespace(
-        mix_fused=lambda out, _: (out, (out, None))))  # fmt: skip
-    hidden = torch.zeros(BATCH * spec, G.hc_width, dtype=torch.bfloat16, device="cuda")
-    selected = None if spec == 1 else torch.arange(BATCH, device="cuda") * spec + 1
-    want = _atom_writes(d.qsa.rope_position_cache, slots, positions)
-    with torch.inference_mode():  # (as ATOM's drafter runs)
-        assert d.serve(model, positions, hidden, selected) is not None
-    torch.cuda.synchronize()
-    assert torch.equal(d.qsa.rope_position_cache, want)
-
-
-# ------------------------------------------------------------------ the PLE n-gram table in page-locked host memory
-# The CPU half checks the shard addresses by following them the way the kernel does; the GPU half checks the kernel
-# against the HBM embedding it replaces, bit for bit. The module holds the Triton lookup kernel.
-
-
-def _ple():
-    return gpu_stack_import("atom.models.qwen38.mono.ple")
-
-
-DIM = 160
-SHARD_ROWS = 37
-NUM_SHARDS = 6
-# The last shard is short, like a checkpoint whose padded table is not a
-# multiple of the shard width.
-TABLE_ROWS = SHARD_ROWS * NUM_SHARDS - 5
-
-
-def _table(dtype=torch.bfloat16, rows=TABLE_ROWS):
-    gen = torch.Generator().manual_seed(0)
-    return torch.randn(rows, DIM, generator=gen).to(dtype)
-
-
-def _shards(table):
-    return list(table.split(SHARD_ROWS))
-
-
-def _probe_ids(rows, count=512):
-    """Random ids plus every edge: first/last row, each side of every shard
-    boundary, and the padded tail."""
-    gen = torch.Generator().manual_seed(1)
-    edges = {0, rows - 1, rows - 2}
-    for shard in range(1, -(-rows // SHARD_ROWS)):
-        edges |= {shard * SHARD_ROWS - 1, shard * SHARD_ROWS}
-    ids = torch.cat(
-        [torch.tensor(sorted(edges)), torch.randint(0, rows, (count,), generator=gen)]
-    )
-    return ids.to(torch.int64)
-
-
-def _follow(bases, ids, start, end, dtype, shard_rows=SHARD_ROWS):
-    """The kernel's addressing on the host: row `i` is at
-    `bases[i // shard_rows] + (i % shard_rows) * row_bytes`; another rank's
-    rows are zeros."""
-    row_bytes = DIM * dtype.itemsize
-    out = torch.zeros(ids.numel(), DIM, dtype=dtype)
-    for n, i in enumerate(ids.tolist()):
-        if start <= i < end:
-            address = int(bases[i // shard_rows]) + (i % shard_rows) * row_bytes
-            raw = bytearray(ctypes.string_at(address, row_bytes))
-            out[n] = torch.frombuffer(raw, dtype=dtype)
-    return out
-
-
-def _bitwise_equal(a, b):
-    return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-
-
-def _gather_rows(table, ids):
-    """`table[ids]` through the bytes: CPU indexing has no FP8 kernel."""
-    return table.view(torch.uint8)[ids].view(table.dtype)
-
-
-@pytest.fixture
-def fake_pin(monkeypatch):
-    """`pin_rows` as copies into fresh host memory; `fail_at` refuses one
-    shard (by its first row), as a full page-locked pool would."""
-    state = SimpleNamespace(calls=0, fail_at=None)
-
-    def pin_rows(sources):
-        state.calls += 1
-        if state.fail_at is not None and state.calls == state.fail_at:
-            return None
-        return tuple(s.clone() for s in sources)
-
-    monkeypatch.setattr(_ple().host_memory, "pin_rows", pin_rows)
-    # Copies in plain memory: the device would see them where the host does.
-    monkeypatch.setattr(_ple(), "device_address", lambda address, **_: address)
-    return state
-
-
-def _load(table, host, start=0, end=TABLE_ROWS, shards=None):
-    """What the shard loader hands over: each shard's overlap with the rank."""
-    for index, shard in enumerate(_shards(table) if shards is None else shards):
-        first = index * SHARD_ROWS
-        lo, hi = max(first, start), min(first + shard.shape[0], end)
-        if lo < hi:
-            host.load_rows(index, lo, shard[lo - first : hi - first])
-
-
-def _host(start=0, end=TABLE_ROWS, dtype=torch.bfloat16, device="cpu"):
-    return _ple().MonoPleHostTable(
-        start, end, DIM, dtype, SHARD_ROWS, torch.device(device), "ple"
-    )
-
-
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
-def test_shard_addresses_find_every_row(fake_pin, dtype):
-    table = _table(dtype)
-    host = _host(dtype=dtype)
-    _load(table, host)
-    bases = host.shard_bases(NUM_SHARDS)
-    assert host.on_host
-    assert host.pinned_bytes == table.nbytes
-    ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(
-        _follow(bases, ids, 0, TABLE_ROWS, dtype), _gather_rows(table, ids)
-    )
-
-
-@pytest.mark.parametrize("fail_at", [1, 4])
-def test_refused_page_lock_moves_the_table_to_device_memory(fake_pin, fail_at):
-    fake_pin.fail_at = fail_at
-    table = _table()
-    host = _host()
-    _load(table, host)
-    bases = host.shard_bases(NUM_SHARDS)
-    assert not host.on_host
-    assert host.pinned_bytes == 0
-    # Shards after the refusal are not offered for page-locking at all.
-    assert fake_pin.calls == fail_at
-    ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(
-        _follow(bases, ids, 0, TABLE_ROWS, table.dtype), _gather_rows(table, ids)
-    )
-
-
-# ---- GPU: the kernel against the HBM embedding it replaces -----------------
-
-_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.version.hip is None,
-    reason="needs a ROCm GPU (UVA reads of page-locked host memory)",
+@pytest.mark.parametrize(
+    "ssm,refused", [("float32", False), ("bfloat16", False), ("float16", True)]
 )
+def test_the_gdn_state_dtypes_mono_serves(native, ssm, refused):
+    """The checkpoint's fp32 state, and a bf16 one (``--hf-overrides
+    '{"mamba_ssm_dtype": "bfloat16"}'``, as SGLang and TokenSpeed serve it)."""
+    hf = SimpleNamespace(**{**_HF, "mamba_ssm_dtype": ssm})
+    why = mono_config.config_refusal(_atom_config(hf_config=hf))
+    if refused:
+        assert why is not None and "GDN state dtype" in why
+    else:
+        assert why is None
 
 
-def _ops():
-    return _ple()
+@pytest.mark.parametrize(
+    "in_file,served,want",
+    [
+        ("float32", "float32", torch.float32),
+        ("float32", "bfloat16", torch.bfloat16),
+        ("bfloat16", "bfloat16", torch.bfloat16),
+        ("bfloat16", "float32", torch.float32),
+    ],
+)
+def test_geometry_takes_the_served_gdn_state_dtype(in_file, served, want):
+    """The served ``mamba_ssm_dtype`` (``hf_config``'s: the file's, or an
+    --hf-overrides one), not the file's, is the GDN geometry's state dtype: the
+    state pool ATOM allocates (the GDN core's slot size and state loads / stores
+    follow it: tests/compile_only/test_qwen38_mono_gdn_plan.py)."""
+    from atom.models.qwen38.mono.kernels.geometry import geometry
+
+    geo = geometry(_config_json(in_file), served)
+    assert geo.gdn.state_dtype == want
 
 
-def _checkpoint_shards(table, directory):
-    """The shards as the loader gets them: views of a safetensors mapping,
-    adjacent and not page-aligned."""
-    from safetensors import safe_open
-    from safetensors.torch import save_file
+def test_geometry_refuses_another_gdn_state_dtype():
+    from atom.models.qwen38.mono.kernels.geometry import geometry
 
-    path = directory / "ple.safetensors"
-    names = [f"shard_{i}" for i in range(-(-table.shape[0] // SHARD_ROWS))]
-    save_file({n: s.contiguous() for n, s in zip(names, _shards(table))}, path)
-    with safe_open(path, framework="pt", device="cpu") as f:
-        return [f.get_tensor(n) for n in names]
+    with pytest.raises(ValueError, match="mamba_ssm_dtype"):
+        geometry(_config_json("float32"), "float16")
 
 
-def _device_host(table, mode, monkeypatch, tmp_path, start=0, end=None):
-    """`PleHostTable` loaded with the real page-locking in `mode`."""
-    end = table.shape[0] if end is None else end
-    if mode == "hbm":
-        monkeypatch.setattr(_ple().host_memory, "pin_rows", lambda sources: None)
-    host = _host(start, end, table.dtype, "cuda")
-    _load(table, host, start, end, _checkpoint_shards(table, tmp_path))
-    bases = host.shard_bases(NUM_SHARDS).cuda()
-    assert host.on_host == (mode != "hbm")
-    return host, bases
+def test_mono_reads_the_state_pools_dtype_table():
+    """One table decides the served GDN state dtypes: the state pool's builder
+    allocates from it, and Mono's refusal and geometry read the same object."""
+    from atom.model_ops.qwen4_exp import qsa_cache_rules
+    from atom.models.qwen38.mono.kernels import geometry
 
-
-@_gpu
-def test_uva_lookup_replays_in_a_cuda_graph(monkeypatch, tmp_path):
-    ple = _ops()
-    table = _table()
-    host, bases = _device_host(table, "copy", monkeypatch, tmp_path)
-    ids = torch.zeros(256, dtype=torch.int64, device="cuda")
-
-    def lookup():
-        return ple.sharded_table_lookup(
-            ids, bases, 0, TABLE_ROWS, SHARD_ROWS, DIM, torch.bfloat16
-        )
-
-    lookup()  # compile outside the capture
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        out = lookup()
-    reference = table.cuda()
-    for seed in range(3):
-        gen = torch.Generator().manual_seed(seed)
-        ids.copy_(torch.randint(0, TABLE_ROWS, (256,), generator=gen))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert _bitwise_equal(out, torch.nn.functional.embedding(ids, reference))
-    del graph, host
-
-
-@_gpu
-def test_ngram_embedding_on_host_matches_hbm_embedding(monkeypatch):
-    """The model's n-gram embedding: built on the device under a deployment Mono
-    serves it goes to the host, otherwise it is the HBM `VocabParallelEmbedding`;
-    both load the same shards and return the same bytes."""
-    pytest.importorskip("aiter.dist.parallel_state", exc_type=ImportError)
-    from atom.model_ops import embed_head
-    from atom.model_ops.qwen4_exp import ple_layer
-
-    group = SimpleNamespace(world_size=1, rank_in_group=0)
-    monkeypatch.setattr(embed_head, "get_tp_group", lambda: group)
-    monkeypatch.setattr(ple_layer, "get_tp_group", lambda: group)
-    # Where Mono refuses, gfx950 and gfx942 would put the table on the host too.
-    monkeypatch.setattr(ple_layer, "_host_table_available", lambda: False)
-    config = SimpleNamespace(
-        ngram_size=3,
-        heads_per_ngram=8,
-        eos_token_id=0,
-        vocab_size=4096,
-        split_ngram_parts=16,
-        ngram_vocab_size_base=997,
-        make_ngram_vocab_size_divisible_by=128,
-    )
-
-    def build(uva):
-        monkeypatch.setattr(_ple(), "_mono_serves", lambda: uva)
-        with torch.device("cuda"):
-            layer = ple_layer.Qwen4ExpNGramEmbedding(
-                config, 16 * 32, 0, 1024, 8, prefix="ple"
-            )
-        return layer
-
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.bfloat16)
-    try:
-        host_layer, hbm_layer = build(True), build(False)
-        assert isinstance(host_layer.ngram_embedding, _ple().MonoPleEmbedding)
-        assert isinstance(hbm_layer.ngram_embedding, embed_head.VocabParallelEmbedding)
-        rows = host_layer.table_rows
-        gen = torch.Generator().manual_seed(2)
-        table = torch.randn(rows, host_layer.head_dim, generator=gen).bfloat16()
-        for layer in (host_layer, hbm_layer):
-            weight = layer.ngram_embedding.weight
-            for index, shard in enumerate(table.split(layer.checkpoint_shard_rows)):
-                weight.weight_loader(weight, shard, index)
-            if hasattr(layer.ngram_embedding, "process_weights_after_loading"):
-                layer.ngram_embedding.process_weights_after_loading()
-        assert host_layer.ngram_embedding.weight.numel() == 0
-        assert host_layer.ngram_embedding.table.on_host
-        tokens = torch.randint(0, config.vocab_size, (300,), generator=gen).cuda()
-        starts = torch.tensor([0, 7, 120, 300], dtype=torch.int32, device="cuda")
-        context = torch.randint(0, config.vocab_size, (3, 2), generator=gen).cuda()
-        got = host_layer(tokens, starts, context)
-        expected = hbm_layer(tokens, starts, context)
-        assert _bitwise_equal(got, expected)
-        # Padding rows of the table are reachable by id, and as checkpointed.
-        tail = torch.arange(rows - 130, rows, device="cuda")
-        assert _bitwise_equal(
-            host_layer.ngram_embedding(tail), hbm_layer.ngram_embedding(tail)
-        )
-    finally:
-        torch.set_default_dtype(previous)
-
-
-@_gpu
-@pytest.mark.parametrize("serves,fp8", [(False, False), (True, True)])
-def test_refused_deployment_and_fp8_table_never_allocate_host_table(
-    monkeypatch, serves, fp8
-):
-    monkeypatch.setattr(_ple(), "_mono_serves", lambda: serves)
-
-    def unexpected(*args, **kwargs):
-        raise AssertionError("disabled host path allocated a table")
-
-    monkeypatch.setattr(_ple(), "MonoPleEmbedding", unexpected)
-    with torch.device("cuda"):
-        assert _ple().make_host_embedding(128, DIM, 32, "ple", fp8) is None
+    assert geometry.GDN_STATE_DTYPES is qsa_cache_rules.GDN_STATE_DTYPES
+    assert mono_config.GDN_STATE_DTYPES is qsa_cache_rules.GDN_STATE_DTYPES

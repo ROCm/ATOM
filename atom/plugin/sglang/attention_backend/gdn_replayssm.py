@@ -27,6 +27,7 @@ from atom.model_ops.fla_ops.replayssm import (
     replayssm_commit,
     replayssm_flush_wait,
     replayssm_materialize,
+    resolve_replayssm_route,
 )
 from atom.utils import envs
 
@@ -44,6 +45,11 @@ class ReplaySSMRuntime:
             int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] = {}
         self.flush_wait: str | None = None
+        # `resolve_replayssm_route`, fixed with the ring like the window, for
+        # the checkpoint dtype it was resolved with ("mm" only when
+        # ATOM_REPLAYSSM_ROUTE asks for it).
+        self.route: str | None = None
+        self.ckpt_dtype: torch.dtype | None = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -55,6 +61,8 @@ class ReplaySSMRuntime:
         self.write_pos = None
         self.bufs.clear()
         self.flush_wait = None
+        self.route = None
+        self.ckpt_dtype = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
@@ -164,6 +172,20 @@ def prepare_layer(
                     "TARGET_VERIFY warmup, before CUDA graph capture."
                 )
             device, dtype = temporal.device, activation.dtype
+            # Resolved before allocating, so a refused route leaves no ring.
+            route = resolve_replayssm_route(
+                envs.ATOM_REPLAYSSM_ROUTE,
+                max_query_len=max_query_len,
+                num_v_heads=num_v_heads,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                ckpt_dtype=temporal.dtype,
+                record_dtype=dtype,
+                cache_len=cache_len,
+                # No SGLang serving run has been measured on "mm" yet: `auto`
+                # keeps the per-step choice; ATOM_REPLAYSSM_ROUTE=mm opts in.
+                auto_mm=False,
+            )
             _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
             _RUNTIME.layer_major_bufs = (
                 torch.zeros(*shape, head_k_dim, dtype=dtype, device=device),
@@ -174,6 +196,8 @@ def prepare_layer(
                 ),
             )
             _RUNTIME.flush_wait = replayssm_flush_wait()
+            _RUNTIME.route = route
+            _RUNTIME.ckpt_dtype = temporal.dtype
             _RUNTIME.cache_len = cache_len
             _RUNTIME.max_query_len = max_query_len
             _RUNTIME.engaged = True
@@ -181,9 +205,10 @@ def prepare_layer(
                 _LOGGED = True
                 logger.info(
                     "ReplaySSM enabled for SGLang GDN verify: cache_len=%d, "
-                    "route=%s, verify window=%d (1 state slot per request, "
-                    "no per-draft SSM snapshot).",
+                    "route=%s (ATOM_REPLAYSSM_ROUTE=%s), verify window=%d "
+                    "(1 state slot per request, no per-draft SSM snapshot).",
                     cache_len,
+                    _RUNTIME.route,
                     envs.ATOM_REPLAYSSM_ROUTE,
                     max_query_len,
                 )
@@ -192,6 +217,8 @@ def prepare_layer(
             or _RUNTIME.layer_major_bufs[1].shape != (*shape, head_v_dim)
             or _RUNTIME.layer_major_bufs[0].dtype != activation.dtype
             or _RUNTIME.layer_major_bufs[0].device != temporal.device
+            # The route was resolved for this checkpoint dtype.
+            or temporal.dtype != _RUNTIME.ckpt_dtype
         ):
             raise RuntimeError(
                 "ReplaySSM verify window or ring layout changed after allocation."
@@ -237,6 +264,39 @@ def install_sglang_replayssm_commit() -> None:
     if getattr(HybridLinearAttnBackend, "_atom_replayssm_commit", False):
         return
     original = HybridLinearAttnBackend.update_mamba_state_after_mtp_verify
+    original_ple = HybridLinearAttnBackend._update_ple_state_after_mtp_verify
+
+    def update_ple_state_after_mtp_verify(
+        self,
+        slot_idx,
+        last_correct_step_indices,
+        track_idx,
+        steps_to_track,
+        src_indices_raw=None,
+    ):
+        if src_indices_raw is None:
+            original_ple(
+                self, slot_idx, last_correct_step_indices, track_idx, steps_to_track
+            )
+        else:
+            original_ple(
+                self,
+                slot_idx,
+                last_correct_step_indices,
+                track_idx,
+                steps_to_track,
+                src_indices_raw,
+            )
+        # Native's fallback already resolved physical live/track slots. Reuse
+        # its post-scatter hook rather than translating the caller's IDs again.
+        _commit_ple_after_verify(
+            self._atom_ple_commit_model,
+            slot_idx,
+            last_correct_step_indices,
+            track_idx,
+            steps_to_track,
+            spec_src_idx=src_indices_raw,
+        )
 
     def update_mamba_state_after_mtp_verify(
         self,
@@ -247,25 +307,97 @@ def install_sglang_replayssm_commit() -> None:
         req_pool_indices: torch.Tensor | None = None,
     ) -> None:
         if not _RUNTIME.engaged or _RUNTIME.write_pos is None:
-            return original(
-                self,
-                last_correct_step_indices,
-                mamba_track_indices,
-                mamba_steps_to_track,
-                model,
-                req_pool_indices,
-            )
+            self._atom_ple_commit_model = model
+            try:
+                original(
+                    self,
+                    last_correct_step_indices,
+                    mamba_track_indices,
+                    mamba_steps_to_track,
+                    model,
+                    req_pool_indices,
+                )
+            finally:
+                self._atom_ple_commit_model = None
+            return
         _commit_accepted(
             self,
             last_correct_step_indices,
             mamba_track_indices,
             mamba_steps_to_track,
+            model=model,
+            req_pool_indices=req_pool_indices,
         )
 
     HybridLinearAttnBackend.update_mamba_state_after_mtp_verify = (
         update_mamba_state_after_mtp_verify
     )
+    HybridLinearAttnBackend._update_ple_state_after_mtp_verify = (
+        update_ple_state_after_mtp_verify
+    )
     HybridLinearAttnBackend._atom_replayssm_commit = True
+
+
+def _translate_mamba_indices(
+    linear: Any, indices: torch.Tensor | None
+) -> torch.Tensor | None:
+    if indices is None:
+        return None
+    translate = getattr(linear, "_translate_mamba_indices", None)
+    return translate(indices) if callable(translate) else indices
+
+
+def _pp_spec_stable_rows_enabled() -> bool:
+    try:
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            pp_spec_stable_rows_enabled,
+        )
+    except ImportError:
+        return False
+    return bool(pp_spec_stable_rows_enabled())
+
+
+def _resolve_live_slot_indices(
+    linear: Any,
+    request_number: int,
+    req_pool_indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if req_pool_indices is not None and _pp_spec_stable_rows_enabled():
+        slots = linear.req_to_token_pool.get_mamba_indices(
+            req_pool_indices[:request_number]
+        )
+        translated = _translate_mamba_indices(linear, slots)
+        assert translated is not None
+        return translated
+    return linear.forward_metadata.mamba_cache_indices[:request_number]
+
+
+def _commit_ple_after_verify(
+    model: Any,
+    slot_idx: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    track_idx: torch.Tensor | None,
+    steps_to_track: torch.Tensor | None,
+    *,
+    spec_src_idx: torch.Tensor | None = None,
+) -> None:
+    target = getattr(model, "_atom_lm", model)
+    if (
+        getattr(target, "_atom_ple_conv_state", None) is None
+        or getattr(target, "_atom_ple_ngram_state", None) is None
+    ):
+        return
+    from atom.plugin.sglang.qwen4_exp_bridge import commit_ple_state_after_mtp_verify
+
+    extra_kwargs = {"spec_src_idx": spec_src_idx} if spec_src_idx is not None else {}
+    commit_ple_state_after_mtp_verify(
+        model,
+        slot_idx,
+        last_correct_step_indices,
+        track_idx=track_idx,
+        steps_to_track=steps_to_track,
+        **extra_kwargs,
+    )
 
 
 def _commit_accepted(
@@ -273,6 +405,9 @@ def _commit_accepted(
     last_correct_step_indices: torch.Tensor,
     mamba_track_indices: torch.Tensor | None,
     mamba_steps_to_track: torch.Tensor | None,
+    *,
+    model: Any = None,
+    req_pool_indices: torch.Tensor | None = None,
 ) -> None:
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         fused_conv_window_scatter_with_mask,
@@ -282,18 +417,18 @@ def _commit_accepted(
     if request_number == 0:
         return
     linear = backend.linear_attn_backend
-    metadata = linear.forward_metadata
-    slot_idx = metadata.mamba_cache_indices[:request_number]
+    slot_idx = _resolve_live_slot_indices(linear, request_number, req_pool_indices)
     if slot_idx.dtype != torch.int32:
         slot_idx = slot_idx.to(torch.int32)
     track = mamba_track_indices is not None and mamba_steps_to_track is not None
+    phys_track_indices = _translate_mamba_indices(linear, mamba_track_indices)
     if track:
         # Before the commit: the rebuild re-derives this step's record offset
         # from the cursor the commit is about to advance.
         _materialize_track_states(
             linear,
             slot_idx,
-            mamba_track_indices[:request_number],
+            phys_track_indices[:request_number],
             mamba_steps_to_track[:request_number],
         )
     # Chain verify: step index of the last accepted token, plus one, is the
@@ -316,16 +451,33 @@ def _commit_accepted(
             slot_idx,
             last_correct_step_indices,
         )
-    if not track:
-        return
-    for conv_states, window in zip(
-        mamba_caches.conv, mamba_caches.intermediate_conv_window
+    if track:
+        for conv_states, window in zip(
+            mamba_caches.conv, mamba_caches.intermediate_conv_window
+        ):
+            fused_conv_window_scatter_with_mask(
+                conv_states,
+                window,
+                phys_track_indices,
+                mamba_steps_to_track,
+            )
+    target = getattr(model, "_atom_lm", model)
+    if (
+        getattr(target, "_atom_ple_conv_state", None) is not None
+        and getattr(target, "_atom_ple_ngram_state", None) is not None
     ):
-        fused_conv_window_scatter_with_mask(
-            conv_states,
-            window,
-            mamba_track_indices,
+        spec_src_idx = (
+            req_pool_indices[:request_number]
+            if req_pool_indices is not None and _pp_spec_stable_rows_enabled()
+            else None
+        )
+        _commit_ple_after_verify(
+            model,
+            slot_idx,
+            last_correct_step_indices,
+            phys_track_indices,
             mamba_steps_to_track,
+            spec_src_idx=spec_src_idx,
         )
 
 

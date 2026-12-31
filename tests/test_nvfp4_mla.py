@@ -501,7 +501,11 @@ def test_finish_decode_builds_the_step_csr_through_the_format(monkeypatch):
 
     builder.kv_format = SimpleNamespace(finish_decode=finish)
     metadata = SimpleNamespace(
-        block_tables=None, kv_indices=None, kv_indptr=None, max_seqlen_k=1
+        block_tables=None,
+        kv_indices=None,
+        kv_indptr=None,
+        max_seqlen_k=1,
+        kv_format_step=nvfp4_mla.Nvfp4Step(),
     )
     batch = SimpleNamespace(total_seqs_num_decode=2, total_tokens_num_decode=2)
     with pytest.raises(_Reached) as reached:
@@ -584,7 +588,7 @@ def test_the_warmup_of_an_unindexed_cuda_device_is_that_of_the_current_gpu(
         nvfp4_mla._warm_nvfp4_ops("cuda")
 
 
-class _TailFormat:
+class _TailFormat(Nvfp4MlaFormat):
     """The NVFP4 format's builder side: request r's tail row is 40 + r, a
     padding row the scratch row. Records what the builder hands it."""
 
@@ -636,12 +640,77 @@ def _staging_builder(bs=4):
     return builder, var, builder.kv_format
 
 
-@pytest.mark.parametrize("dummy", [False, True])
-def test_a_decode_stages_each_rows_tail_row_with_the_decode_metadata(dummy):
-    builder, var, fmt = _staging_builder()
+def _decode_group(counts):
+    return SimpleNamespace(
+        set_counts=counts.update,
+        set_count=lambda *a: None,
+        after_publish=lambda callback: None,
+        publish=lambda: None,
+    )
+
+
+def test_dp_decode_warmup_before_nvfp4_cache_allocation(monkeypatch):
+    """Only pre-KV warmup can skip the tail rows and the step's page CSR."""
+    dp_size = 4
+    runner = object.__new__(model_runner.ModelRunner)
+    runner.config = SimpleNamespace(
+        max_model_len=128,
+        max_num_seqs=3,
+        max_num_batched_tokens=128,
+        enable_dp_attention=True,
+        enable_dwdp=False,
+        enable_tbo_decode=False,
+        pipeline_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        prefill_context_parallel_size=1,
+        speculative_config=None,
+    )
+    runner.block_size, runner.label = 64, "test"
+    runner.model = torch.nn.Module()
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
+    batches = []
+    runner.forward = batches.append
+    monkeypatch.setattr(
+        model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=dp_size)
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    # The DP head probe imports the Triton-backed LM head lazily.
+    with atom_without_aiter():
+        runner.warmup_model()
+    _, batch = batches
+    assert batch.is_dummy_run and batch.total_seqs_num_decode == 3
+
+    builder, var, _ = _staging_builder()
+    fmt = builder.kv_format = Nvfp4MlaFormat(4, 1, DIM, 2, "cpu")
+    builder.block_ratio = 1
+    builder.indexes_by_token_table = False
+    builder.set_mla_persistent_worker_buffers = lambda *a, **kw: {}
+    monkeypatch.setattr(aiter_mla, "kv_indices_generate_triton", lambda *a: None)
+    finished = []
+    fmt.finish_decode = lambda md, bs: finished.append((md.kv_format_step, bs))
+    counts = {}
+    builder.model_runner.h2d_groups = {"decode_metadata": _decode_group(counts)}
+    var["cu_seqlens_q"].np[:4] = [0, 1, 2, 3]
+    md, _ = builder.prepare_decode(batch, 3, 3, 1)
+    assert counts["positions"] == 3 and "nvfp4_tail_slots" not in counts
+    assert builder.kv_format is fmt
+    assert md.kv_format_step is None and not finished
+
+    # With a pool the same dummy rows, including graph padding, need scratch.
+    cache = fmt.build_cache(1, 8, DIM, None, None, "cpu")
+    var["cu_seqlens_q"].np[4] = 3
+    md, _ = builder.prepare_decode(batch, 4, 4, 1)
+    assert counts["nvfp4_tail_slots"] == 4
+    assert var["nvfp4_tail_slots"].np.tolist() == [cache.pad_row] * 4
+    assert md.kv_format_step is not None
+    assert finished == [(md.kv_format_step, 4)]
+
+
+def _decode_batch(var, dummy):
     var["cu_seqlens_q"].np[:] = [0, 1, 2, 3, 3]
     lens = np.array([17, 20, 23], dtype=np.int32)
-    batch = SimpleNamespace(
+    return SimpleNamespace(
         req_ids=[0, 1, 2],
         total_seqs_num_decode=3,
         total_seqs_num_prefill=0,
@@ -653,13 +722,23 @@ def test_a_decode_stages_each_rows_tail_row_with_the_decode_metadata(dummy):
         is_first_decode_without_local_prefill=[False] * 3,
         is_dummy_run=dummy,
     )
+
+
+def test_live_nvfp4_decode_requires_a_cache():
+    builder, var, _ = _staging_builder()
+    builder.kv_format = Nvfp4MlaFormat(4, 1, DIM, 2, "cpu")
+    with pytest.raises(RuntimeError, match="allocated KV cache"):
+        builder.stage_decode(
+            _decode_batch(var, dummy=False), 4, 4, 1, _decode_group({})
+        )
+
+
+@pytest.mark.parametrize("dummy", [False, True])
+def test_a_decode_stages_each_rows_tail_row_with_the_decode_metadata(dummy):
+    builder, var, fmt = _staging_builder()
+    batch = _decode_batch(var, dummy)
     counts = {}
-    group = SimpleNamespace(
-        set_counts=counts.update,
-        set_count=lambda *a: None,
-        after_publish=lambda callback: None,
-    )
-    builder.stage_decode(batch, 4, 4, 1, group)
+    builder.stage_decode(batch, 4, 4, 1, _decode_group(counts))
     rows = [fmt.PAD] * 4 if dummy else [40, 41, 42, fmt.PAD]
     assert var["nvfp4_tail_slots"].np.tolist() == rows
     assert counts["nvfp4_tail_slots"] == 4

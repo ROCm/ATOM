@@ -84,7 +84,7 @@ def _class_methods(scope, class_name, names, source=SOURCE):
 
 
 def _loop_methods(scope):
-    return _class_methods(
+    return _class_methods(scope, "EngineCore", {"_is_engine_held"}) | _class_methods(
         scope,
         "DPEngineCoreProc",
         {
@@ -156,6 +156,7 @@ def _run(
             output_queue=queue.Queue(),  # where a failed dp_sync command answers
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
+            _is_rl_kv_offloaded=False,
             _weight_sync_fenced=False,
             _generation_paused=False,
             admission=[],
@@ -208,7 +209,12 @@ def _run(
                 hold_round=lambda: e.events.append(("held", e.tick))
             ),
         }
-        for name, method in {**_loop_methods(scope), **_drain_handler(scope)}.items():
+        for name, method in {
+            **_loop_methods(scope),
+            **_drain_handler(scope),
+            # The idle path completes the last batch's checkpoint copies here.
+            **_class_methods(scope, "EngineCore", {"_complete_last_checkpoint_copies"}),
+        }.items():
             setattr(engine, name, method.__get__(engine))
         # what the manager sends this rank: ``pause_generation(mode="drain")`` / ``resume_generation``
         engine.resume_generation = lambda e=engine: setattr(
@@ -220,9 +226,6 @@ def _run(
             else e._handle_resume_generation({"mode": "drain"})
         )
         engine.engine = engine
-        engine._is_engine_held = lambda e=engine: bool(
-            e._is_rl_weights_offloaded or e._weight_sync_fenced or e._generation_paused
-        )
 
         def pull(e=engine):
             if (e.rank, e.tick) in commands:
@@ -249,11 +252,7 @@ def _run(
             e.pending.clear()
 
         def step(dummy=False, e=engine):
-            assert not (
-                e._is_rl_weights_offloaded
-                or e._weight_sync_fenced
-                or e._generation_paused
-            )
+            assert not e._is_engine_held()
             group.exchange(e.rank, "step", e.tick, [1])
             e.events.append(("dummy" if dummy else "forward", e.tick))
 
@@ -341,7 +340,12 @@ def test_uneven_work_keeps_real_and_dummy_steps_paired(interval):
 
 @pytest.mark.parametrize(
     "attribute",
-    ["_generation_paused", "_is_rl_weights_offloaded", "_weight_sync_fenced"],
+    [
+        "_generation_paused",
+        "_is_rl_weights_offloaded",
+        "_is_rl_kv_offloaded",
+        "_weight_sync_fenced",
+    ],
 )
 def test_one_rank_hold_releases_and_rearms_on_a_sync_round(attribute):
     engines, failures = _run(

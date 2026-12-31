@@ -12,7 +12,9 @@ addressed, one too few is a write past the end, and the startup byte check
 sees neither -- both sides read the same inflated `entry_bytes`.
 
 Imports cleanly without aiter (the backend lookup is function-local), so this
-runs on CI, which is where such a regression would land.
+runs on CI, which is where such a regression would land. The cases that import
+aiter are tests/compile_only/test_draft_kv_builder.py (the backend refusal)
+and tests/gpu/test_draft_kv_builder.py.
 """
 
 from __future__ import annotations
@@ -23,7 +25,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import gpu_stack_import, require_gpu_stack
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -327,32 +328,6 @@ def test_each_tp4_rank_gets_its_head_in_the_pages_its_binding_views(page):
     assert _cut_into_tp4(binding, _paged(page)) == [{1.0}, {2.0}, {3.0}, {4.0}]
 
 
-def test_the_m31_dspark_draft_is_cut_as_its_attention_views_it(monkeypatch):
-    dspark = gpu_stack_import("atom.models.minimax_m3.dspark")
-    from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
-
-    monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 4)
-    for name in ("QKVParallelLinear", "RowParallelLinear", "GemmaRMSNorm", "get_rope"):
-        monkeypatch.setattr(dspark, name, lambda *a, **k: nn.Identity())
-    config = SimpleNamespace(
-        num_attention_heads=64,
-        num_key_value_heads=4,
-        head_dim=128,
-        hidden_size=6144,
-        rms_norm_eps=1e-6,
-        max_position_embeddings=4096,
-        rope_theta=5e6,
-    )
-    atom_config = SimpleNamespace(kv_transfer_config={}, kv_cache_dtype="fp8")
-    attn = dspark.M3DSparkAttention(atom_config, config, None, layer_num=60)
-
-    def views(pool, row):
-        return to_page16_shuffle(*pool.kv_views(row), *pool.scale_views(row))
-
-    received = _cut_into_tp4(attn.kv, views)
-    assert received == [{1.0}, {2.0}, {3.0}, {4.0}]
-
-
 def test_rows_are_the_pool_layers_the_modules_index():
     """The two answers this class is about, taken from one walk: every row
     index a module gets has to fall inside the pool built for them."""
@@ -470,50 +445,6 @@ def test_the_real_builder_builds_the_pool_at_the_drafts_dtype_not_the_targets(
     assert builder.kv_pool is not None  # builds the pool, through the backend
 
     assert seen == {"kv_dtype": d_dtypes[draft]}
-
-
-@pytest.mark.parametrize(
-    "target, asked, pool_dtype",
-    [
-        ("fp4", None, "bf16"),  # fp4 has no draft layout
-        ("fp8", None, "fp8"),
-        ("fp8", "bf16", "bf16"),  # --spec-decode-kv-cache-dtype, either way round
-        ("bf16", "fp8", "fp8"),
-    ],
-)
-def test_an_eagle3_draft_attention_is_built_at_the_dtype_of_its_pool(
-    target, asked, pool_dtype
-):
-    """The draft's attention reads its dtype off the config it is built with and its
-    pool is built at `draft_kv_dtype`: one value; the target's config keeps its own."""
-    # eagle_proposer pulls aiter in through atom.distributed.pcp_utils
-    require_gpu_stack(reason="the proposer imports aiter at module load")
-    import atom.spec_decode.eagle_proposer as mod
-    from atom.config import CompilationConfig, resolve_draft_kv_dtype
-
-    spec = SimpleNamespace(method="eagle3", draft_model_hf_config=SimpleNamespace())
-    spec.draft_kv_dtype = resolve_draft_kv_dtype(target, own_pool=True, requested=asked)
-    assert spec.draft_kv_dtype == pool_dtype
-    p = mod.EagleProposer.__new__(mod.EagleProposer)
-    p.speculative_config, p.runner = spec, SimpleNamespace()
-    p.config = SimpleNamespace(
-        kv_cache_dtype=target,
-        hf_config=SimpleNamespace(num_hidden_layers=3),
-        compilation_config=CompilationConfig(),
-    )
-    seen = {}
-
-    def model_class(cfg, layer_offset):
-        seen["dtype"] = cfg.kv_cache_dtype
-        return object()
-
-    orig, mod.draft_kv_builder = mod.draft_kv_builder, lambda runner, hf, model: None
-    try:
-        p._build_draft_model(model_class)
-    finally:
-        mod.draft_kv_builder = orig
-
-    assert seen == {"dtype": pool_dtype} and p.config.kv_cache_dtype == target
 
 
 def test_gqa_draft_layers_share_one_bound_unit_scale_tensor():
@@ -661,32 +592,6 @@ def test_a_layer_refuses_a_cache_its_reader_was_not_built_for():
         builder.build_kv_cache_tensor(module)
     assert seen == [((2, 256, 2, 64), (2, 256, 2, 64))]
     assert not hasattr(module, "k_cache")
-
-
-@pytest.mark.parametrize("declared", [True, False])
-def test_a_declared_pool_on_a_backend_that_cannot_own_one_is_refused(
-    monkeypatch, declared
-):
-    """A draft that declares a pool of its own on a backend that owns none is
-    refused here, not dropped: the target would still stage its slots and
-    fail later without a builder. A draft that declares none gets None."""
-    pytest.importorskip("aiter")
-    from atom.utils import selector
-
-    class _Backend:
-        pass
-
-    class _Draft:
-        kv_pool_spec = DraftKvPoolSpec() if declared else None
-
-    monkeypatch.setattr(selector, "get_attn_backend", lambda _family: _Backend)
-    monkeypatch.setattr(selector, "attn_family", lambda _cfg: selector.Family.MLA)
-    runner = SimpleNamespace(config=SimpleNamespace(kv_cache_dtype="bf16"))
-    if declared:
-        with pytest.raises(ValueError, match="cannot own a draft pool"):
-            draft_kv_builder(runner, None, _Draft())
-    else:
-        assert draft_kv_builder(runner, None, _Draft()) is None
 
 
 def test_a_declared_scale_other_than_unit_is_refused():

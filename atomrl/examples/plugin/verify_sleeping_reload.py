@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import ray
 from atomrl.engine.inference.atom_ray_server import ATOMReplicaManager
-from atomrl.plugin._megatron_hooks import update_weight_post_write
+from atomrl.plugin._megatron_hooks import _reload_full_checkpoint
 from atomrl.plugin.verl.register import ATOMRolloutAdapter
 from safetensors.torch import load_file
 from transformers import AutoTokenizer
@@ -63,10 +63,8 @@ def main() -> None:
         ray.get(manager.servers[0].generate.remote(prompt, sampling))
 
         manager.sleep_all(level=2)
-        update_weight_post_write(
-            SimpleNamespace(_atomrl_atom_manager=manager),
-            args.model,
-            manager.servers,
+        _reload_full_checkpoint(
+            SimpleNamespace(_atomrl_atom_manager=manager), args.model
         )
 
         output = ray.get(manager.servers[0].generate.remote(prompt, sampling))

@@ -42,6 +42,7 @@ Files:
 - `atomrl/atomrl/engine/inference/vllm_colocate_worker_ext.py`
 - `atomrl/atomrl/engine/training/base_engine.py`
 - `atomrl/atomrl/engine/training/fsdp_engine.py`
+- `atomrl/atomrl/engine/training/fsdp_initialization.py`
 - `atomrl/atomrl/engine/training/vllm_colocate_worker_ext.py`
 - `atomrl/atomrl/rewards/math_reward.py`
 - `atomrl/atomrl/trainer/metric_utils.py`
@@ -107,17 +108,33 @@ Files:
 AMD-authored behavioral compatibility test. It inspects local source behavior
 and does not copy MILES implementation code.
 
-## DeepSeek-derived activation quantization
+## Megatron-LM-derived FP8 fake quantization
 
-- Upstream:
-  <https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro>
-- Revision: `b5968e9190ef611bbf34a7229255be88a0e937c1`
-- License: MIT
-- Copyright: DeepSeek 2023
+- Upstream: <https://github.com/PeterYang12/Megatron-LM>
+- Revision: `5968896c17df62e9ee4b0abd30f83a2a17ef162c`
+- License: BSD-3-Clause
+- Copyright: NVIDIA CORPORATION 2026
 - Source:
-  `inference/kernel.py`
+  `megatron/core/fp8_fake_quant.py`
+- Local files:
+  - `atomrl/atomrl/lumen/ops/dsv4/fp8_fake_quant.py`
+  - `atomrl/tests/lumen/models/dsv4/test_fp8_rollout_format.py` (reference
+    copy)
+
+## Megatron-Bridge-derived FP8 weight export reference
+
+- Upstream: <https://github.com/PeterYang12/Megatron-Bridge>
+- Revision: `658c695c560b5cfcb6ccfedc35bf9d3f6f747ffe`
+- License: Apache-2.0
+- Copyright: NVIDIA CORPORATION 2026
+- Source:
+  `src/megatron/bridge/models/conversion/quantization_utils.py`
 - Local file:
-  `atomrl/atomrl/lumen/kernels/dsv4/quant/act_quant.py`
+  `atomrl/tests/lumen/models/dsv4/test_fp8_rollout_format.py` (reference
+  copy)
+
+The file headers reproduce the BSD-3-Clause conditions and disclaimer of the
+Megatron-LM notice.
 
 ## Lumen-RL plugin adapter updates
 

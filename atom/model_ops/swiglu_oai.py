@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """SwiGLU-OAI activation used by MiniMax-M3.
 
@@ -125,7 +126,7 @@ def _swiglu_oai_mxfp8_kernel(
 
 
 # Where the fused kernel's bytes were checked against the split route's
-# (tests/model_ops/test_swiglu_oai.py).
+# (tests/gpu/model_ops/test_swiglu_oai.py).
 _FUSED_ARCHS = ("gfx1250", "gfx950")
 # gfx950 serves it at the TP size it was measured at (MiniMax-M3.1 TP4).
 _GFX950_TP = 4

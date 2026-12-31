@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """vLLM-specific Kimi-K3 DSpark draft.
 
 :class:`KimiK3DSparkDraft` adds the plain backbone pass vLLM's speculator calls,
@@ -95,7 +98,8 @@ class KimiK3DSparkVllm(ATOMForCausalLM):
         self.model.write_combined_context_kv(hidden_states, positions, slot_mappings)
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.lm_head(hidden_states)
+        logits = self.lm_head(hidden_states)
+        return logits.reshape(logits.shape[0], -1)
 
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.markov_w1(token_ids)
