@@ -2257,6 +2257,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
     ),
+    # And only when num_tokens >= this: on a short step the syncs between the
+    # streams can cost more than the overlap saves. 0 (default): no lower bound.
+    "ATOM_DUAL_STREAM_MOE_MIN_TOKENS": lambda: int(
+        os.getenv("ATOM_DUAL_STREAM_MOE_MIN_TOKENS", "0") or "0"
+    ),
     # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
     # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
     # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP

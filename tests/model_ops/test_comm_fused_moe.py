@@ -1309,6 +1309,91 @@ def test_dsv4_widens_only_expert_parallel_decode(
     assert not dispatch._dual_stream_is_active(moe, 1537)
 
 
+@pytest.fixture
+def row_floor(monkeypatch, atom_modules):
+    """Set ATOM_DUAL_STREAM_MOE_MIN_TOKENS (None: unset), which is read once."""
+    dispatch = sys.modules["atom.model_ops.module_dispatch_ops"]
+    monkeypatch.setattr(dispatch, "plugin_graph_is_piecewise", lambda: False)
+    monkeypatch.setattr(
+        sys.modules["atom.utils.tbo.ubatching"], "tbo_active", lambda: False
+    )
+
+    def set_to(value):
+        if value is None:
+            monkeypatch.delenv("ATOM_DUAL_STREAM_MOE_MIN_TOKENS", raising=False)
+        else:
+            monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_MIN_TOKENS", value)
+        dispatch._dual_stream_row_floor.cache_clear()
+        return dispatch
+
+    yield set_to
+    dispatch._dual_stream_row_floor.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("floor", "phase", "forks"),
+    [
+        (None, "prefill", [1, 256, 511, 512, 1024]),
+        ("", "prefill", [1, 256, 511, 512, 1024]),
+        ("0", "decode", [1, 256, 511, 512, 1024, 1025, 1536]),
+        ("512", "prefill", [512, 1024]),
+        ("512", "decode", [512, 1024, 1025, 1536]),
+        ("512", None, [512, 1024]),
+        ("1024", "prefill", [1024]),
+        ("1025", "prefill", []),
+    ],
+)
+def test_dual_stream_gate_has_a_row_floor(
+    monkeypatch, atom_modules, row_floor, floor, phase, forks
+):
+    """A real V4 module forks from the floor up to its step's bound, both
+    included; without one, from the first row."""
+    monkeypatch.delenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", raising=False)
+    parallel = _moe_parallel(monkeypatch, atom_modules, **_DEP4)
+    moe, _ = _v4_moe_built(monkeypatch, atom_modules, parallel=parallel)
+    dispatch = row_floor(floor)
+    context = None if phase is None else SimpleNamespace(is_prefill=phase == "prefill")
+    monkeypatch.setattr(
+        dispatch, "get_forward_context", lambda: SimpleNamespace(context=context)
+    )
+    rows = (0, 1, 256, 511, 512, 1024, 1025, 1536, 1537)
+    assert [n for n in rows if dispatch._dual_stream_is_active(moe, n)] == forks
+
+
+def test_a_step_under_the_row_floor_takes_the_single_stream_forward(
+    monkeypatch, row_floor
+):
+    """Through both ops; and the variable is read once, not at every layer."""
+    dispatch, reads = row_floor("512"), []
+    monkeypatch.setitem(
+        dispatch.envs.environment_variables,
+        "ATOM_DUAL_STREAM_MOE_MIN_TOKENS",
+        lambda: reads.append(1) or 512,
+    )
+    monkeypatch.setattr(
+        dispatch, "get_forward_context", lambda: SimpleNamespace(context=None)
+    )
+    moe = SimpleNamespace(
+        _use_dual_stream=True,
+        _dual_stream_token_threshold=1024,
+        single_stream_moe_forward=lambda hidden: "one stream",
+        dual_stream_moe_forward=lambda hidden: "two streams",
+        single_stream_split_moe_forward=lambda hidden: "one stream",
+        dual_stream_split_moe_forward=lambda hidden: "two streams",
+    )
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={"moe": moe})
+    )
+    monkeypatch.setattr(dispatch, "get_current_atom_config", lambda: config)
+    for op in (
+        dispatch.maybe_dual_stream_forward,
+        dispatch.maybe_dual_stream_split_forward,
+    ):
+        ran = [op(torch.empty(rows, 8), "moe") for rows in (256, 511, 512, 1025)]
+        assert ran == ["one stream", "one stream", "two streams", "one stream"]
+    assert reads == [1]
+
+
 @pytest.mark.parametrize(
     ("env", "expected", "generic"),
     [(None, 1536, 1024), ("2048", 2048, 2048), ("0", 0, 0)],

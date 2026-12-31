@@ -31,6 +31,8 @@ and, taking no `layer_name`, the TBO-aware TP collectives that
   - torch.ops.aiter.tbo_fused_allreduce_rmsnorm[_quant]
 """
 
+from functools import cache
+
 import torch
 
 from atom.config import get_current_atom_config
@@ -57,7 +59,8 @@ from atom.utils.forward_context import (
 #   - `dual_stream_moe_forward(hidden_states) -> Tensor`
 #
 # Per-call row gating: a call with more rows than its step's bound
-# (`_dual_stream_row_bound`) stays single-stream.
+# (`_dual_stream_row_bound`), or with fewer than `_dual_stream_row_floor`, stays
+# single-stream.
 
 
 def _dual_stream_row_bound(self) -> int:
@@ -67,6 +70,13 @@ def _dual_stream_row_bound(self) -> int:
     if context is not None and not context.is_prefill:
         return self._dual_stream_decode_token_threshold
     return self._dual_stream_token_threshold
+
+
+@cache
+def _dual_stream_row_floor() -> int:
+    """The fewest rows that fork, on any step (ATOM_DUAL_STREAM_MOE_MIN_TOKENS).
+    Read once: an eager forward asks at every MoE layer."""
+    return max(1, envs.ATOM_DUAL_STREAM_MOE_MIN_TOKENS)
 
 
 def _dual_stream_is_active(self, num_tokens: int) -> bool:
@@ -84,7 +94,7 @@ def _dual_stream_is_active(self, num_tokens: int) -> bool:
     # forward included (`graph_records_single_stream`).
     return (
         self._use_dual_stream
-        and 0 < num_tokens <= _dual_stream_row_bound(self)
+        and _dual_stream_row_floor() <= num_tokens <= _dual_stream_row_bound(self)
         and not tbo_active()
         and not plugin_graph_is_piecewise()
         and not graph_records_single_stream()
