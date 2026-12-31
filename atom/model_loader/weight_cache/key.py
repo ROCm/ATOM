@@ -122,6 +122,13 @@ def _checkpoint_digest(model_path: str) -> str:
     return h.hexdigest() if weights else f"incomplete:{root}:{h.hexdigest()}"
 
 
+def expert_placement_identity() -> str | None:
+    """$ATOM_EXPERT_PLACEMENT as the key sees it: its file's identity (a small
+    .npz, by content), not its path, so a rewritten placement misses."""
+    path = os.environ.get("ATOM_EXPERT_PLACEMENT")
+    return file_identity(path) if path else None
+
+
 def _setting(config, name: str) -> str:
     for part in name.split("."):
         config = getattr(config, part)
@@ -170,6 +177,9 @@ def compute_key(config, rank: int) -> dict:
         "quant": quant.compute_hash() if quant else None,
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
+
+        # A static expert placement moves experts between ranks and rows.
+        "expert_placement": expert_placement_identity(),
     }
 
 
