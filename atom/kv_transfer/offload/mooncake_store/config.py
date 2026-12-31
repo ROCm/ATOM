@@ -60,6 +60,9 @@ class MooncakeStoreOffloadConfig:
     # rank is as far below it, and loads its history from the Store; None
     # keeps sessions pinned.
     session_migrate_margin: float | None = None
+    # First port of the workers' Mooncake HTTP metrics (`worker_metrics_port`);
+    # None serves none.
+    worker_metrics_port_base: int | None = None
 
     @property
     def load_pool_bytes(self) -> int:
@@ -192,6 +195,13 @@ def parse_mooncake_store_config(
             "mooncake_store.session_migrate_margin",
             values.get("session_migrate_margin"),
         ),
+        worker_metrics_port_base=(
+            None
+            if (port_base := values.get("worker_metrics_port_base")) is None
+            else offcfg._strict_integer(
+                "mooncake_store.worker_metrics_port_base", port_base, minimum=1
+            )
+        ),
     )
 
 
@@ -290,7 +300,9 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
 
     Raises:
         ValueError: The model is not one of dense, M3, V4.1, Kimi-K3 or Muse
-            Spark, DCP > 1, or the chunk is not a whole number of KV blocks.
+            Spark, DCP > 1, the chunk is not a whole number of KV blocks, or
+            worker metrics ports are asked for with prefill context
+            parallelism or would lie past 65535.
     """
     require_mooncake_layout(offcfg.select_offload_layout(config))
     check_store_engine(
@@ -299,6 +311,37 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
         offload="the Mooncake Store offload",
         chunk_setting="mooncake_store.chunk_tokens",
     )
+    if cfg.worker_metrics_port_base is not None:
+        if config.prefill_context_parallel_size != 1:
+            raise ValueError(
+                "mooncake_store.worker_metrics_port_base does not support "
+                "--prefill-context-parallel-size > 1: its workers share a Store "
+                "rank, so they would ask for one port"
+            )
+        workers = (
+            config.parallel_config.data_parallel_size
+            * config.pipeline_parallel_size
+            * config.tensor_parallel_size
+        )
+        last = cfg.worker_metrics_port_base + workers - 1
+        if last > 65535:
+            raise ValueError(
+                f"mooncake_store.worker_metrics_port_base="
+                f"{cfg.worker_metrics_port_base} gives the last of {workers} "
+                f"workers port {last}, past 65535"
+            )
+
+
+def worker_metrics_port(
+    cfg: MooncakeStoreOffloadConfig, config: Any, rank: int, world: int
+) -> int | None:
+    """The port one worker serves its Mooncake client's metrics on. `rank` of
+    `world` is its Store rank, which the DP replicas share, so each replica
+    takes the next `world` ports."""
+    base = cfg.worker_metrics_port_base
+    if base is None:
+        return None
+    return base + config.parallel_config.data_parallel_rank * world + rank
 
 
 # Every bad setting is a ValueError, whatever is wrong with it, as

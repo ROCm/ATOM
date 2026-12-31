@@ -656,7 +656,7 @@ def _prepared_runner(runner_module, monkeypatch, sync):
     runner.step_dp_sync = None  # as `__init__` leaves it
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: False,
-        query_lengths=lambda *a: None,
+        query_lengths=lambda *a: (None, False),
         prepare_query_metadata=lambda *a, is_prefill: {},
         consumes_device_verdict=lambda *a: False,
         settles_spec_status=lambda *a: False,

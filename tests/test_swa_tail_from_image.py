@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import threading
 import time
 from collections import Counter, OrderedDict
 from types import SimpleNamespace
@@ -41,9 +42,11 @@ from atom.kv_transfer.disaggregation.types import (
     StateStoreOperationId,
 )
 from atom.kv_transfer.offload import muse_swa
+from atom.kv_transfer.offload._offload_common import ProducerFence
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.kv_transfer.offload.metadata import LMCacheReqMeta, SaveSpec
 from atom.model_engine.swa_window import HOLD_SLOTS, swa_pool_plan
 from atom.model_engine.swa_window_checkpoint import WindowStoreOp
 from atom.model_ops.attentions.pool_layout.layer_major_page_unit_geometry import (
@@ -748,11 +751,19 @@ def worker_env(monkeypatch, flat):
     return flat
 
 
-def make_worker(flat, ppo=2, order=ORDERS[1], client=None, fail_at=None, window=3):
+def make_worker(
+    flat,
+    ppo=2,
+    order=ORDERS[1],
+    client=None,
+    fail_at=None,
+    window=3,
+    cls=muse_swa.MuseSwaMooncakeConnector,
+):
     export, copier, ptrs, sizes = make_export(flat, WINDOW, UNITS, order, ppo)
     export = CpuExport(copier, flat, fail_at)
     export.bind(ptrs, sizes, ppo)
-    w = muse_swa.MuseSwaMooncakeConnector.__new__(muse_swa.MuseSwaMooncakeConnector)
+    w = cls.__new__(cls)
     obj_bytes = ppo * sum(sizes)
     w._swa_export = export
     w._swa_on = w._swa_image = True
@@ -761,6 +772,7 @@ def make_worker(flat, ppo=2, order=ORDERS[1], client=None, fail_at=None, window=
     w._namespace, w._rank, w._world = "ns-test", 1, 4
     w.save_workers = 2
     w._do_save = True
+    w.producer_fence = ProducerFence()
     w._codec = SimpleNamespace(device=torch.device("cpu"))
     w._pool, w._client = FakePool(obj_bytes, window=window), client or FakeClient()
     w._registered = lambda: (w._pool, w._client, None)
@@ -939,10 +951,9 @@ def test_a_worker_that_cannot_read_images_fails_the_tails_it_is_handed_without_t
     ]
     # a fence that cannot be recorded does the same
     w2, *_ = make_worker(flat)
+    w2._swa_store_ex = SimpleNamespace(submit=lambda *a: pytest.fail("a job went out"))
     monkeypatch.setattr(
-        muse_swa,
-        "record_save_fence",
-        lambda: (_ for _ in ()).throw(RuntimeError("hip")),
+        torch.cuda, "Event", lambda: (_ for _ in ()).throw(RuntimeError("hip"))
     )
     w2._start_swa_tail_stores([st])
     assert [(c, ok) for c, _, ok in w2.reports] == [
@@ -951,20 +962,90 @@ def test_a_worker_that_cannot_read_images_fails_the_tails_it_is_handed_without_t
     ]
 
 
-def test_the_jobs_go_to_the_tail_executor_behind_one_fence(worker_env, monkeypatch):
+def test_a_tail_whose_submit_raised_reads_no_units(
+    worker_env, monkeypatch, refuse_next_thread
+):
+    """`ThreadPoolExecutor.submit` can raise with the job queued. The lease went back then: the units may hold another image by the time it runs."""
     flat = worker_env
-    w, *_ = make_worker(flat)
-    submitted = []
+    w, *_ = make_worker(flat, ppo=2)
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda stream: None)
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
+    refused = a_store(flat, PAGES, UNIT_IDS, ORDERS[1], 2)
+    later = muse_swa.SwaTailStore(
+        StateStoreOperationId(78, 2), b"\xd2" * DIGEST_BYTES, 8192, refused.unit_ids
+    )
+    w._swa_store_ex = None
+    refuse_next_thread()
+    w._start_swa_tail_stores([refused])
+    assert w.reports == [
+        (muse_swa.SWA_TAIL_SOURCE_CHANNEL, refused.operation, True),
+        (muse_swa.SWA_TAIL_STORED_CHANNEL, refused.operation, False),
+    ]
+    w.reports.clear()
+    w._start_swa_tail_stores([later])
+    w._swa_store_ex.shutdown(wait=True)
+    assert w.reports == [
+        (muse_swa.SWA_TAIL_SOURCE_CHANNEL, later.operation, True),
+        (muse_swa.SWA_TAIL_STORED_CHANNEL, later.operation, True),
+    ]
+    group = muse_swa.tail_group("ns-test", later.digest)
+    assert {g for _, groups, _ in w._client.puts for g in groups} == {group}
+
+
+def test_a_tail_load_whose_submit_raised_writes_no_page(
+    monkeypatch, refuse_next_thread
+):
+    """The load was reported failed, so its pages are written by the prefill or belong to another request."""
+    w = muse_swa.MuseSwaMooncakeConnector.__new__(muse_swa.MuseSwaMooncakeConnector)
+    w._swa_stats, w._swa_log_stats = Counter(), lambda: None
+    written, reports = [], []
+    w._swa_load_tail = lambda req, sl: written.append(req.req_id) or True
+    monkeypatch.setattr(
+        muse_swa.MooncakeStoreOffloadConnector,
+        "_report_load_terminal",
+        lambda self, req, ok: reports.append((req.req_id, ok)),
+    )
+
+    def reaper():
+        refuse_next_thread()
+        for name in ("refused", "later"):
+            sl = muse_swa.SwaLoadSpec(b"\xd1" * DIGEST_BYTES, 4096, (3, 4))
+            w._report_load_terminal(SimpleNamespace(req_id=name, swa_load=sl), True)
+
+    thread = threading.Thread(target=reaper, name="kv-load-slot-reaper")
+    thread.start()
+    thread.join(timeout=30)
+    w._swa_tail_ex.shutdown(wait=True)
+    assert reports == [("refused", False), ("later", True)]
+    assert written == ["later"]
+
+
+def test_a_steps_tails_and_saves_share_its_one_producer_fence(worker_env, monkeypatch):
+    flat = worker_env
+    w, *_ = make_worker(flat, cls=muse_swa.MuseSwaStateConnector)
+    submitted, others, fences = [], [], []
+
+    class Event:
+        def record(self, stream):
+            fences.append(self)
 
     class Inline:
         def submit(self, fn, *args):
             submitted.append(args)
             return fn(*args)
 
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
     w._swa_store_ex = Inline()
-    fences = []
-    monkeypatch.setattr(
-        muse_swa, "record_save_fence", lambda: fences.append(object()) or fences[-1]
+    w._do_load, w._source_read_window_s = False, 60.0
+    w._track_job, w._remove_queue = lambda *a: None, ()
+    w._save_executor = SimpleNamespace(
+        submit=lambda *a, producer_event: others.append(producer_event)
+    )
+    w._state_tier = SimpleNamespace(
+        submit_store=lambda op, units, event, deadline: others.append(event)
     )
     stores = [a_store(flat, PAGES, UNIT_IDS, ORDERS[1], 2)]
     stores.append(
@@ -972,13 +1053,19 @@ def test_the_jobs_go_to_the_tail_executor_behind_one_fence(worker_env, monkeypat
             StateStoreOperationId(78, 2), b"\xd2" * DIGEST_BYTES, 8192, tuple(UNIT_IDS)
         )
     )
-    w._start_swa_tail_stores(stores)
-    assert (
-        len(fences) == 1
-        and [a[0] for a in submitted] == stores
-        and all(a[1] is fences[0] for a in submitted)
-    )
-    assert len(w._client.puts) >= 2
+    for step in (0, 1):
+        meta = muse_swa.MuseSwaOffloadMetadata()
+        meta.swa_tail_stores = list(stores)
+        # a chunk save and the draft ring's image, in the same step
+        meta.requests.append(LMCacheReqMeta("r", [], [], save_spec=SaveSpec(0)))
+        meta.state_stores = [(StateStoreOperationId(79, step), (4, 5))]
+        w.start_load_kv(meta)
+        assert len(fences) == step + 1, "one event a step, and a new one each step"
+        assert [a[0] for a in submitted] == stores and len(others) == 2
+        assert {a[1] for a in submitted} == set(others) == {fences[step]}
+        submitted.clear()
+        others.clear()
+    assert len(w._client.puts) >= 4
 
 
 def test_the_metadata_carries_the_stores_as_work():

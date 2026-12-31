@@ -273,13 +273,20 @@ release cost while replacing a previous result.
 | `model_engine/model_runner.py` | Provide contiguous status counts and consume outputs at the existing scheduling boundaries |
 | `model_engine/scheduler.py` | Enforce the output object's storage-ownership contract |
 
-Each D2H slot has fixed capacity based on the server's `max_num_seqs`, with a
-floor of two requests for the existing block-drafter warmup. Draft capacity is
-that request limit times `num_speculative_tokens`; status capacity is twice
-the request limit. Slots are allocated on first use, and their number is bounded
-by peak outstanding outputs. Only the active batch region is copied. Changing
-batch size reuses the same allocation; exceeding capacity is an error. A dtype
-change replaces a free slot. No additional GPU staging buffer is allocated.
+Bounded queues (`capacity=int`, used for sampled token IDs, PP last-stage
+outputs, draft IDs, and speculative status) size each D2H slot from the
+server's `max_num_seqs` (`_output_request_capacity`, floored at two requests
+for block-drafter warmup): sampled-token capacity is that request limit times
+`num_speculative_tokens + 1` (shared by deferred last-stage PP outputs), draft
+capacity is that request limit times `num_speculative_tokens`, status capacity
+is twice the request limit, and exceeding capacity raises `ValueError`.
+Unbounded queues (`capacity=None`, used for `logprobs_cpu`) grow a slot's
+pinned buffer on demand to the largest shape seen. Slots are allocated on first
+use, and their number is bounded by peak outstanding outputs. Only the active
+batch region is copied. Changing batch size within capacity reuses the same
+allocation, and a dtype change reallocates the slot's pinned buffer in place
+while reusing its completion event. No additional GPU staging buffer is
+allocated.
 
 The queue keeps each pending slot until receiving it has waited for D2H and
 copied its active NumPy output. The slot and its completed event can then be
@@ -298,7 +305,13 @@ copy it a second time.
 
 Draft IDs use a separate queue. Their transfer waits on the producer stream;
 the next draft graph replay still follows a target forward, preserving the
-existing overlap. Ordinary sampled-token and logprob transfers are unchanged.
+existing overlap. Deferred sampled-token and PP last-stage transfers use the
+bounded `token_ids_cpu` queue (bypassing `_D2HSlot` allocation via
+`_MirroredSlot` for host-mirrored outputs), while paired logprob
+transfers use the unbounded `logprobs_cpu` queue (`D2HQueue(None, ...)`,
+aligned via `None` placeholders on non-logprob steps); when paired, both sends
+wait on the same producer `ready` event while each queue records and
+synchronizes its own `copy_done` completion event.
 
 `token_ids` contains accepted-token rows, not the runner's intermediate mapping:
 the runner extracts the deferred-output sentinel before constructing this object.
@@ -533,7 +546,7 @@ A P/D producer keeps a finished request's KV blocks until the decode takes them,
 - **Finish.** When a request finishes with a hand-off, `Scheduler._stage_state_for_send` moves it to a free transfer slot (`BlockManager.move_state_to_transfer_slot`) before `request_finished` advertises the slot to the decode. Its live slots go back to admission at once; its KV blocks stay deferred as before.
 - **Copy.** `MoRIIOConnectorMetadata.state_stages` carries the (live slot, transfer slot) pair to the workers on the next step or idle tick. `ModelRunner._process_kvconnector_output_relocating` (bound over `process_kvconnector_output` at sizing) copies it with the builder's `relocate_state_slots`, ahead of the next forward on the same stream, and hands the pairs to the connector (`note_state_stages`), which records a CUDA event after the copy and pushes from the transfer slot only once it has fired. Without transfer slots none of this runs: the metadata is a plain `ConnectorMetadata` and the runner never reads `state_stages`.
 - **Fallback.** A request keeps its live slot when every transfer slot is taken.
-- **Sizing.** Each transfer slot costs one state slot's bytes per rank, taken from the KV budget (Kimi-K3 TP8: 57.4 MB with an fp32 SSM state). A request uses one whatever its DSpark size. Size N for the finished prefills that wait for the decode at once; P's `max_num_seqs` is a reasonable start.
+- **Sizing.** Each transfer slot costs one state slot's bytes per rank, taken from the KV budget (Kimi-K3 TP8 at DSpark size 2, with an fp32 SSM state: 57.4 MB, or 71.0 MB under ReplaySSM, whose records are part of the slot). A request uses one whatever its DSpark size. Size N for the finished prefills that wait for the decode at once; P's `max_num_seqs` is a reasonable start.
 - **Scope.** The KDA/GDN builder sizes them only for MoRIIO as the producer's only connector. Set anywhere else (a consumer, Mooncake, `kv_connector: multi`, a model other than KDA/GDN), the key sizes nothing and the runner logs a warning. A value that is not a non-negative integer is refused at startup. The split is logged at startup, and a `[Transfer Slots]` line after `[Pool Pressure]` reports `used/total, moved, found full`.
 
 ### Can-allocate and can-append checks
@@ -575,6 +588,15 @@ when the shipped chain is adopted (`register_received_prefix` and
 gates, the bounded replay, the checkpoint demand/end, the count of hit blocks
 already in use, and the fit. `allocate` claims the block ids the seq's last
 walk found, unless the index changed under them.
+
+A P/D receive skips the state gate: its producer writes the per-request state
+whole (`supplies_state`). Admission then lowers its hit to the prefix the receive
+keeps (`pd_receive_block_offset`), and it gets private blocks for the rest. A
+Mooncake receive keeps the whole hit when the producer's paging allows it. So
+does a MoRIIO push over RDMA of an MLA model (dense, or Kimi-K3's hybrid) or of
+MiniMax-M3 to a decode without DCP, from a producer with the same `block_size` and
+`dcp_size`.
+Any other MoRIIO receive keeps none.
 
 The probes that run every tick (the delayer's head check and probe, the DP
 chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill

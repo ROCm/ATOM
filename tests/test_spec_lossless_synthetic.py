@@ -19,6 +19,7 @@ which rates. The verify's decisions themselves are
 reference).
 """
 
+import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -52,6 +53,8 @@ class _LosslessDraft:
 
     supports_lossless_draft = True
     lossless_block_verify = False
+    lossless_unpins_greedy_admission = False
+    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
 
     def __init__(self):
@@ -74,12 +77,16 @@ def load():
 
 def speculative_config(k, length=None, method="dspark"):
     """The `SpeculativeConfig` `EngineArgs` builds from ``--method`` /
-    ``--num-speculative-tokens`` / ``--spec-decode-acceptance-length``."""
+    ``--num-speculative-tokens`` / ``--spec-decode-acceptance-length``.
+    ``method`` "mtp <model_type>": an MTP draft of that target."""
+    method, _, model_type = method.partition(" ")
+    draft = LlamaConfig()
+    draft.model_type = model_type or draft.model_type
     return SpeculativeConfig(
         method=method,
         num_speculative_tokens=k,
         synthetic_acceptance_length=length,
-        draft_model_hf_config=LlamaConfig(),
+        draft_model_hf_config=draft,
     )
 
 
@@ -90,9 +97,21 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
     lossless = load("atom.spec_decode.dspark_lossless")
     # CPU stand-ins for the checks that ask the GPU build.
     monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: pcp)
-    monkeypatch.setattr(lossless, "sampled_weights_unsupported", lambda w1, w2: None)
+    monkeypatch.setattr(
+        load("atom.model_ops.spec_sampling.draft.dspark_markov_sample"),
+        "sampled_weights_unsupported",
+        lambda w1, w2: None,
+    )
     monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
+    model = _LosslessDraft()
+    base = load("atom.models.dspark_draft").DSparkDraftModel
+    for hook in (
+        "lossless_num_q_candidates",
+        "lossless_draft_unsupported",
+        "allocate_lossless_work",
+    ):
+        setattr(model, hook, types.MethodType(getattr(base, hook), model))
     drafter = SimpleNamespace(
         config=SimpleNamespace(
             max_num_seqs=MAX_BS,
@@ -107,7 +126,8 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
         speculative_config=spec,
         draft_tokens_per_seq=k,
         mtp_k=k,
-        model=_LosslessDraft(),
+        is_block_drafter=True,
+        model=model,
         uses_confidence_schedule=False,
         device=torch.device("cpu"),
         runner=SimpleNamespace(rank=0),
@@ -115,7 +135,11 @@ def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
     )
     armed = lossless.DSparkLossless.arm(drafter)
     if armed is not None:
-        monkeypatch.setattr(lossless, "dspark_markov_sample_work", lambda *args: ())
+        monkeypatch.setattr(
+            load("atom.model_ops.spec_sampling.draft.markov_sample_launch"),
+            "dspark_markov_sample_work",
+            lambda *args: (),
+        )
         filters = {
             k: SimpleNamespace(gpu=torch.ones(MAX_BS))
             for k in ("temperatures", "top_ks", "top_ps")
@@ -167,19 +191,21 @@ def test_the_flag_alone_decides_arming_whatever_the_acceptance(
         assert armed is None
 
 
+@pytest.mark.parametrize("method", ["dspark", "mtp deepseek_v4"])
 @pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
 def test_a_draft_that_cannot_sample_refuses_forced_acceptance(
-    load, monkeypatch, forced
+    load, monkeypatch, forced, method
 ):
     """The flag set on a draft without a sampled draft: with a real AL it
     falls back to the greedy pair as before; under forced acceptance, whose
     requests the engine admitted with their own sampling for the sampled
-    draft, it refuses at startup rather than verify them by exact match."""
+    draft, it refuses at startup rather than verify them by exact match. An
+    MTP draft's requests it admitted greedy, so that one starts."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(_LosslessDraft, "supports_lossless_draft", False)
     k = 3
-    spec = speculative_config(k, GOLDEN_AL[k] if forced else None)
-    if forced:
+    spec = speculative_config(k, GOLDEN_AL[k] if forced else None, method)
+    if forced and method == "dspark":
         with pytest.raises(ValueError, match="needs the sampled draft"):
             arm(load, monkeypatch, spec, k)
     else:
@@ -226,13 +252,18 @@ def test_a_producer_keeps_the_greedy_pair_under_forced_acceptance(
     [
         # Forced acceptance with a sampling draft: requests keep their sampling.
         ("dspark", True, True, False),
+        ("mtp glm_moe_dsa", True, True, False),
+        ("mtp glm5_next_text", True, True, False),
         # Forced acceptance with a greedy draft: admitted greedy, as before.
         ("dspark", False, True, True),
+        ("mtp glm_moe_dsa", False, True, True),
+        ("mtp deepseek_v4", True, True, True),
         ("mtp", True, True, True),
         ("mtp", False, True, True),
         # Real acceptance: nothing is overridden.
         ("dspark", True, False, False),
         ("dspark", False, False, False),
+        ("mtp glm_moe_dsa", True, False, False),
         ("mtp", True, False, False),
         ("mtp", False, False, False),
     ],
@@ -241,7 +272,7 @@ def test_forced_acceptance_forces_greedy_only_where_the_draft_is_greedy(
     load, monkeypatch, method, flag, forced, greedy
 ):
     """`SpeculativeConfig.synthetic_forces_greedy` over method x flag x forced
-    acceptance; a non-DSpark method (MTP) keeps its behavior."""
+    acceptance; an MTP draft without a sampled head keeps its behavior."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1" if flag else "0")
     spec = speculative_config(4, GOLDEN_AL[4] if forced else None, method)
     assert spec.synthetic_forces_greedy() is greedy
@@ -271,15 +302,16 @@ def _admitted(spec):
     return {"temperature": seq.temperature, "top_k": seq.top_k, "top_p": seq.top_p}
 
 
+@pytest.mark.parametrize("method", ["dspark", "mtp glm_moe_dsa"])
 @pytest.mark.parametrize("k", K)
 def test_the_engine_keeps_a_sampled_request_where_the_draft_samples(
-    load, monkeypatch, k
+    load, monkeypatch, k, method
 ):
     """The InferenceX run: `LLMEngine` no longer admits every request greedy,
     so the sampled draft and the ratio verify see the request's own
     temperature / top-k / top-p."""
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
-    assert _admitted(speculative_config(k, GOLDEN_AL[k])) == SAMPLED
+    assert _admitted(speculative_config(k, GOLDEN_AL[k], method)) == SAMPLED
 
 
 @pytest.mark.parametrize(

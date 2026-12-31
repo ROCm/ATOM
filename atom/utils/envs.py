@@ -91,14 +91,29 @@ def _runs_on_gfx950() -> bool:
         return False
 
 
+# The hardware queues HIP spreads a process's streams over by default.
+HIP_DEFAULT_HW_QUEUES = 4
+
+
+def gpu_max_hw_queues() -> int:
+    """The launcher's GPU_MAX_HW_QUEUES, or HIP's default when it is unset. A
+    value that is not all digits counts as 0, which is what HIP's `atoi` makes
+    of a blank one or a word: every stream then shares one queue."""
+    raw = os.getenv("GPU_MAX_HW_QUEUES")
+    if raw is None:
+        return HIP_DEFAULT_HW_QUEUES
+    raw = raw.strip()
+    return int(raw) if raw.isdigit() else 0
+
+
 def _graph_side_streams_default() -> str:
-    # Off where HIP's pool has more than four hardware queues (HIP's default
-    # is four) on MI355X: there the fifth queue is the first on the launch
-    # queue's command processor pipe (queue ids four apart), and a graph branch
-    # HIP binds to it runs several times slower (`graph_records_single_stream`).
+    # Off where HIP's pool has more than its default four hardware queues on
+    # MI355X: there the fifth queue is the first on the launch queue's command
+    # processor pipe (queue ids four apart), and a graph branch HIP binds to it
+    # runs several times slower (`graph_records_single_stream`).
     # Measured on gfx950 only, so other generations keep their side streams.
-    raw = os.getenv("GPU_MAX_HW_QUEUES", "").strip()
-    return "0" if raw.isdigit() and int(raw) > 4 and _runs_on_gfx950() else "1"
+    many = gpu_max_hw_queues() > HIP_DEFAULT_HW_QUEUES
+    return "0" if many and _runs_on_gfx950() else "1"
 
 
 def _strict_flag_env(name: str, default: bool) -> bool:
@@ -291,6 +306,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D producer (non-chunked): seconds a finished request's
+    # source may sit with no write of it running -- never pulled by decode, or
+    # its last write failed -- before the producer retires the send and frees
+    # the blocks and state slot. A write request arriving later is refused, so
+    # decode fails that receive rather than read reused pages. As vLLM's NIXL
+    # abort timeout. 0 = no idle timeout: only decode's write or an abort ends it.
+    "ATOM_PD_SEND_TIMEOUT_S": lambda: float(os.getenv("ATOM_PD_SEND_TIMEOUT_S", "480")),
     # Mooncake P/D consumer: order each receive's write request after the GPU
     # work pending on its destination memory (pages and staging row) with one
     # event on the compute stream per receive, recorded once that memory is
@@ -329,7 +351,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
-    # MoRIIO P/D: how long a request waits for the handshake with its peer.
+    # MoRIIO P/D: how long a request waits for the handshake with its peer
+    # (and, under moriio_backend fabric, how long an incompatible peer is
+    # cached before retrying).
     "ATOM_MORIIO_HANDSHAKE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_HANDSHAKE_TIMEOUT_S", "300")
     ),
@@ -338,8 +362,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
-    # MoRIIO P/D: log the layers a receive left unchanged (debugging).
+    # MoRIIO P/D: log the K/V planes a receive left unchanged, and a kept prefix
+    # it wrote into (debugging). With moriio_backend fabric (set on both prefill
+    # and decode): compare a digest of every PAGE region's blocks and every SLOT
+    # region's slot between the producer's source and the consumer's destination.
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
+    # MoRIIO P/D with moriio_backend fabric: one INFO line per request push on
+    # the prefill with its size and timings.
+    "ATOM_MORIIO_TRANSFER_STATS": lambda: _flag_env("ATOM_MORIIO_TRANSFER_STATS"),
     # Protect reused KV prefixes from one-off prefill scans. Opt-in.
     "ATOM_PREFIX_CACHE_POLICY": lambda: os.getenv("ATOM_PREFIX_CACHE_POLICY", "lru"),
     "ATOM_PREFIX_CACHE_PROTECTED_RATIO": lambda: float(
@@ -730,12 +760,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
     # Mooncake Store state tier: retire the state image a request resumed from
-    # once the newer image it left is fresh in the Store, and have every holder
+    # once the Store is known to have a newer one it left, and have every holder
     # remove it (non-force). An image more than one of this engine's requests
     # resumed from (HBM restores plus Store loads) is a shared prefix and
-    # stays. For a namespace one engine owns: off with more than one DP rank;
-    # servers of one model and layout on one Store master share it undetected.
-    # Off by default.
+    # stays. For a namespace one engine owns; servers of one model and layout on
+    # one Store master share it undetected. DP ranks share it too: with more
+    # than one it is on only under ATOM_DP_SESSION_AFFINITY, which keeps a
+    # conversation's turns on one rank when its requests carry a session id.
+    # Then only an image that ranks share (a common system prompt, a turn that
+    # children on other ranks fork from) can go while another rank wants it;
+    # without an id, an image another rank would resume from can go too. Either
+    # costs that rank a recompute. Needs the batch_probe_key and batch_remove
+    # bindings. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),
@@ -1109,10 +1145,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_MARKOV_PERSISTENT": lambda: (
         os.getenv("ATOM_DSPARK_MARKOV_PERSISTENT", "1") == "1"
     ),
-    # Lossless speculative sampling: the DSpark draft samples its block from q
+    # Lossless speculative sampling: the DSpark draft samples its block, or the
+    # MTP draft (`SampledMTPDraft`) each of its tokens, from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
-    # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
+    # ATOM_ENABLE_RELAXED_MTP is refused. Muse Spark then also admits each
+    # request's own sampling, and its draft refuses to start where it cannot
+    # arm. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
@@ -1240,6 +1279,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_METRICS_DEVICE_TIMER": lambda: (
         os.getenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0") == "1"
     ),
+    # One log line per target forward, from the device timer's events, so it needs
+    # ATOM_ENABLE_METRICS_DEVICE_TIMER=1. Off by default: a line per step.
+    "ATOM_FORWARD_LAUNCH_LOG": lambda: _flag_env("ATOM_FORWARD_LAUNCH_LOG"),
     # Unset reads as None, and so does empty: `ATOM_TORCH_PROFILER_DIR=` is
     # how a launcher clears the variable inline, and Config would otherwise
     # abort startup on os.makedirs("") for the empty path.
@@ -1985,8 +2027,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds nearly every CU for ~2.7 ms, starving the compute stream it is
     # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
     # The kernel strides over its rows, so the rows are the same at any cap.
-    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped,
-    # nor is the vLLM plugin's lookup (it forks on every step, decode too).
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) reads the rows in
+    # the snapshot's own launch, which this does not size; the vLLM plugin's
+    # lookup (it forks on every step, decode too) is never capped.
     # 0 removes the cap; a negative or non-integer value warns and keeps 32.
     "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(
         "ATOM_ENGRAM_UVA_SIDE_PROGRAMS", 32
@@ -2179,7 +2222,7 @@ def __getattr__(name: str):
 # HF_HUB_ENABLE_HF_TRANSFER      — HuggingFace fast transfers
 # NCCL_DEBUG, NCCL_TIMEOUT        — NCCL diagnostics
 # FLA_COMPILER_MODE, FLA_CI_ENV,
-#   FLA_GDN_FIX_BT, FLA_USE_CUDA_GRAPH,
+#   FLA_GDN_FIX_BT,
 #   FLA_TRIL_PRECISION             — FLA ops library
 # VLLM_PP_LAYER_PARTITION         — vLLM legacy (still active in models/utils.py)
 # VLLM_USE_MODELSCOPE             — vLLM legacy (benchmarks)

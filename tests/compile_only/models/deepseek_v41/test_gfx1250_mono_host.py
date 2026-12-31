@@ -892,12 +892,19 @@ def test_engram_uva_hands_its_flag_to_the_staging(monkeypatch, flag):
     monkeypatch.setenv("ATOM_ENGRAM_OVERLAP", "1")
     monkeypatch.setattr(runtime, "EngramStaging", Staging)
     monkeypatch.setattr(runtime.EngramHashTables, "from_mapping", lambda m, d: None)
-    monkeypatch.setattr(runtime, "UvaGather", lambda tables, device: None)
+    monkeypatch.setattr(
+        runtime,
+        "UvaGather",
+        lambda tables, device, *, head_start, local_heads, total_heads: None,
+    )
     host = SimpleNamespace(
         prefetcher=SimpleNamespace(_hash_mapping=None, _tables={1: None}),
         device=torch.device("cpu"),
         layer_ids=[1],
         max_num_tokens=4,
+        head_start=0,
+        local_heads=1,
+        total_heads=1,
     )
     uva = runtime.EngramUva(host, 2, side_stream_collective=flag)
     assert made == [(uva, flag)]

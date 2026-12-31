@@ -1301,9 +1301,10 @@ class PagedAttentionCache:
                 window,
                 # The bucket, not the batch: this is the kernel's grid, and a
                 # replay runs the one capture recorded. A padding request is
-                # zero-length in `cu_seqlens_q`, which is what keeps it from
-                # writing anything at all.
+                # zero-length in `cu_seqlens_q` and a padding token's batch id
+                # is -1: either keeps it from writing anything at all.
                 min(step.max_q_len, window.ring_slots),
+                batch_id_per_q_token=step.batch_ids,
                 cached_until=cached,
             )
 

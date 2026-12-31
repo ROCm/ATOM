@@ -1548,11 +1548,14 @@ def test_both_flavors_declare_one_block_pass_bound_to_the_same_halves(monkeypatc
     assert p.block.epilogue == p._block_head
 
 
-def _armed(samples_q):
-    """A lossless stand-in: only what `propose` and the declaration read."""
-    return types.SimpleNamespace(
-        staging=types.SimpleNamespace(samples_q=samples_q, consume=lambda: None)
-    )
+def _armed(p, samples_q):
+    """``p``'s lossless state, unallocated: what `propose` and the declaration read."""
+    from atom.spec_decode.dspark_lossless import DSparkLossless
+
+    lossless = DSparkLossless.__new__(DSparkLossless)
+    lossless._config = p.config
+    lossless.staging = types.SimpleNamespace(samples_q=samples_q, consume=lambda: None)
+    return lossless
 
 
 def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
@@ -1563,7 +1566,7 @@ def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
     would be per rank, so only ``block`` is declared."""
     p = _proposer_with_graph_bs(monkeypatch)
     assert p.block_greedy is None
-    p.lossless = _armed(True)
+    p.lossless = _armed(p, True)
     p._build_draft_graphs()
     assert p.draft_graphs == (p.block, p.block_greedy)
     assert p.block_greedy.forward == p.block.forward == p._block_backbone
@@ -1574,7 +1577,7 @@ def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
 
     p = _proposer_with_graph_bs(monkeypatch)
     _on_two_dp_ranks(p)
-    p.lossless = _armed(True)
+    p.lossless = _armed(p, True)
     p._build_draft_graphs()
     assert p.draft_graphs == (p.block,) and p.block_greedy is None
 
@@ -1587,7 +1590,7 @@ def test_a_step_that_samples_no_q_replays_the_greedy_block(monkeypatch, samples_
 
     seen, labels = {}, []
     p = _proposer_with_graph_bs(monkeypatch)
-    p.lossless = _armed(samples_q)
+    p.lossless = _armed(p, samples_q)
     p._build_draft_graphs()
     monkeypatch.setattr(
         mod, "record_function", lambda name: labels.append(name) or nullcontext()
@@ -2264,8 +2267,12 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
             lambda: _DRAFT_TP,
             raising=False,
         )
+    # The GQA drafts build their rope in the shared backbone (`dspark_gqa`).
+    rope_owner = importlib.import_module(
+        "atom.models.dspark_gqa" if hasattr(mod, "DSparkGQADraft") else module
+    )
     monkeypatch.setattr(
-        mod,
+        rope_owner,
         "get_rope",
         lambda *a, **k: types.SimpleNamespace(cos_cache=torch.zeros(max_model_len, 1)),
     )
@@ -2978,6 +2985,7 @@ def _compute_draft_kv(
     target_slots=True,
     publish_ctx_slots=True,
     dcp=8,
+    batched_positions=False,
 ):
     """Drive the real `compute_draft_kv`; return what reached the model."""
     import torch
@@ -3019,8 +3027,11 @@ def _compute_draft_kv(
     orig = proposer.get_forward_context
     proposer.get_forward_context = lambda: fwd
     try:
+        positions = torch.arange(n_tok)
+        if batched_positions:
+            positions = positions.unsqueeze(0)
         proposer.DSparkProposer.compute_draft_kv(
-            stub, torch.arange(n_tok), torch.zeros(n_rows or n_tok, 4), None
+            stub, positions, torch.zeros(n_rows or n_tok, 4), None
         )
     finally:
         proposer.get_forward_context = orig
@@ -3076,6 +3087,15 @@ def test_the_proposer_drops_padded_target_rows(pooled):
     zeros = torch.zeros(9, 4)
     first, second = seen["aux"]
     assert torch.equal(first, zeros) and torch.equal(second, zeros + 1)
+
+
+def test_the_proposer_flattens_batched_prefill_positions():
+    seen = _compute_draft_kv(None, 9, batched_positions=True)
+
+    assert seen["pos"] == 9
+    first, second = seen["aux"]
+    assert first.shape == (9, 4)
+    assert second.shape == (9, 4)
 
 
 # The two non-MLA block drafts: the K3 GQA draft under DCP 8, whose entry is

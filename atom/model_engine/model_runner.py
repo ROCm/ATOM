@@ -67,8 +67,10 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import (
+    captured_decode_sizes,
     max_schedulable_decode,
     max_schedulable_decode_bs,
+    num_tokens_per_req,
 )
 from atom.model_engine.mixed_profile import (
     dp_decode_probe_shapes,
@@ -406,52 +408,24 @@ class tokenIDProcessor:
     def send_to_cpu_async(
         self,
         gpu_tensor: torch.Tensor,
-        cpu_tensor_handle,
+        cpu_tensor_handle: D2HQueue,
         data_ready: torch.cuda.Event,
-        copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
-    ):
-        mirror = host_mirror(gpu_tensor)
-        if mirror is not None and gpu_logprobs is None:
-            # A whole-step kernel (e.g. the gfx1250 single-launch decode step) can write its
-            # output ids straight to a host-visible mirror; read them in place once the
-            # mirror's event completes instead of issuing a device-to-host copy per step.
-            cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
-            self.logprobs_cpu.append(None)
-            return
-        copy_done = copy_done or torch.cuda.Event()
-        with torch.cuda.stream(self.async_copy_stream):
-            data_ready.wait(stream=self.async_copy_stream)
-            cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
-            cpu_logprobs = (
-                gpu_logprobs.to("cpu", non_blocking=True)
-                if gpu_logprobs is not None
-                else None
-            )
-            copy_done.record(self.async_copy_stream)
-        # Keep the sources alive until recv_async_output waits on copy_done.
-        # In-place reuse also needs the ordering described at async_copy_stream.
-        cpu_tensor_handle.append((cpu_tensor, copy_done, (gpu_tensor, gpu_logprobs)))
-        self.logprobs_cpu.append(cpu_logprobs)
+    ) -> None:
+        cpu_tensor_handle.send(gpu_tensor, ready=data_ready)
+        if gpu_logprobs is None:
+            self.logprobs_cpu.send_none()
+        else:
+            self.logprobs_cpu.send(gpu_logprobs, ready=data_ready)
 
-    def recv_async_output(self, cpu_tensor_handle) -> torch.Tensor:
-        if not cpu_tensor_handle:
-            return torch.empty(0, dtype=torch.int32, device="cpu")
-        cpu_tensor, copy_done, _ = cpu_tensor_handle[0]
-        copy_done.synchronize()
-        # Pop only after the wait: the pop drops the GPU sources, and the
-        # allocator may reuse them once the copy has completed.
-        cpu_tensor_handle.pop(0)
-        return cpu_tensor
+    def recv_async_output(self, cpu_tensor_handle: D2HQueue) -> np.ndarray:
+        output = cpu_tensor_handle.receive()
+        return np.empty(0, dtype=np.int32) if output is None else output
 
     def recv_logprobs(self) -> torch.Tensor | None:
-        """Pop and return the earliest logprobs from the async copy queue.
-        Must be called after recv_async_output, which waits for the copy that
-        fills this tensor (the same copy_done covers both).
-        """
-        if not self.logprobs_cpu:
-            return None
-        return self.logprobs_cpu.pop(0)
+        """Pop and return the earliest logprobs from the async copy queue."""
+        output = self.logprobs_cpu.receive()
+        return None if output is None else torch.from_numpy(output)
 
     def await_draft_ids_copy(self, stream: torch.cuda.Stream) -> None:
         """``stream``'s next work after the last draft ids' D2H, on the GPU
@@ -501,17 +475,23 @@ class tokenIDProcessor:
 
     def _wait_for_pending_copies(self) -> None:
         """Wait for every queued D2H before its entry (and source) is dropped."""
-        for _, copy_done, _ in getattr(self, "token_ids_cpu", ()):
-            copy_done.synchronize()
-        for name in ("_draft_token_ids_queue", "spec_status_queue"):
+        for name in (
+            "token_ids_cpu",
+            "logprobs_cpu",
+            "_draft_token_ids_queue",
+            "spec_status_queue",
+        ):
             queue = getattr(self, name, None)
             if queue is not None:
                 queue.drain()
 
     def clean(self):
         self._wait_for_pending_copies()
-        self.token_ids_cpu: list[tuple] = []
-        self.logprobs_cpu: list[torch.Tensor | None] = []
+        self.token_ids_cpu = D2HQueue(
+            self._output_request_capacity * (self.num_spec_tokens + 1),
+            self.async_copy_stream,
+        )
+        self.logprobs_cpu = D2HQueue(None, self.async_copy_stream)
 
         self.prev_batch: ScheduledBatch | None = None
         self.prev_token_ids: torch.Tensor | None = None
@@ -562,25 +542,20 @@ class tokenIDProcessor:
         return context_lens - np.asarray(shift, dtype=context_lens.dtype)
 
     @staticmethod
-    def _batch_process_token_ids(token_ids: list) -> list[tuple[int, ...]]:
-        """Batch process token_ids: vectorized -1 truncation using numpy."""
-        arr = np.array(token_ids, dtype=np.int64)
-        mask = arr == -1
-        if not mask.any():
-            # No -1 sentinel in any row, convert each row to tuple directly
-            return [tuple(row) for row in arr.tolist()]
-        # Per-row: find first -1, truncate
-        # Use argmax on mask; rows without -1 get 0, disambiguate with ~mask.any(axis=1)
-        has_sentinel = mask.any(axis=1)
-        first_neg = mask.argmax(axis=1)
-        result = []
-        rows = arr.tolist()
-        for i, row in enumerate(rows):
-            if has_sentinel[i]:
-                result.append(tuple(row[: first_neg[i]]))
-            else:
-                result.append(tuple(row))
-        return result
+    def _batch_process_token_ids(
+        token_ids: np.ndarray | torch.Tensor,
+    ) -> list[tuple[int, ...]]:
+        """Convert CPU token IDs to tuples, truncating 2-D rows at -1."""
+        if token_ids.ndim == 1:
+            return [(tid,) for tid in token_ids.tolist()]
+        rows = (
+            token_ids.tolist()
+            if isinstance(token_ids, np.ndarray)
+            else token_ids.numpy().tolist()
+        )
+        return [
+            tuple(row[: row.index(-1)]) if -1 in row else tuple(row) for row in rows
+        ]
 
     def prepare_sampled_ids(
         self,
@@ -591,12 +566,8 @@ class tokenIDProcessor:
         channel_states: torch.Tensor | None = None,
     ) -> tuple[dict[int, tuple[int, ...]], dict[int, list[TokenLogprob]] | None]:
         if not self.is_deferred_out:
-            token_ids = sampled_token_ids.tolist()
             req_ids = batch.req_ids
-            if token_ids and isinstance(token_ids[0], list):
-                processed = self._batch_process_token_ids(token_ids)
-            else:
-                processed = [(tid,) for tid in token_ids]
+            processed = self._batch_process_token_ids(sampled_token_ids.to("cpu"))
             ret = dict(zip(req_ids, processed))
             payload = (
                 sampled_logprobs.to("cpu") if sampled_logprobs is not None else None
@@ -619,13 +590,7 @@ class tokenIDProcessor:
         self.prev_req_ids = None
         if self.prev_batch is not None:
             self.prev_req_ids = self.prev_batch.req_ids
-            token_ids_list = (
-                token_ids.tolist() if hasattr(token_ids, "tolist") else token_ids
-            )
-            if token_ids_list and isinstance(token_ids_list[0], list):
-                processed = self._batch_process_token_ids(token_ids_list)
-            else:
-                processed = [(tid,) for tid in token_ids_list]
+            processed = self._batch_process_token_ids(token_ids)
             token_id_dict = dict(zip(self.prev_req_ids, processed))
             if logprobs is not None:
                 logprobs_map = unpack_token_logprobs(
@@ -636,7 +601,6 @@ class tokenIDProcessor:
                 )
         else:
             # first time, no previous tokens
-            token_ids = {}
             logprobs_map = None
 
         self.prev_batch = batch
@@ -670,12 +634,9 @@ class tokenIDProcessor:
         if not self.owes_prev_output():
             return None
         prev = self.prev_batch
-        token_ids = self.recv_async_output(self.token_ids_cpu).tolist()
+        token_ids = self.recv_async_output(self.token_ids_cpu)
         logprobs = self.recv_logprobs()
-        if token_ids and isinstance(token_ids[0], list):
-            processed = self._batch_process_token_ids(token_ids)
-        else:
-            processed = [(tid,) for tid in token_ids]
+        processed = self._batch_process_token_ids(token_ids)
         req_ids = list(prev.req_ids)
         token_id_dict = dict(zip(req_ids, processed))
         logprobs_map = None
@@ -777,6 +738,18 @@ class tokenIDProcessor:
             bs * self.draft_tokens_per_seq,
         )
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
+        self.apply_carryover_status(batch, locs, defer_spec_status=defer_spec_status)
+        return input_ids
+
+    def apply_carryover_status(
+        self,
+        batch: ScheduledBatch,
+        locs: TokenLocations | None,
+        *,
+        defer_spec_status: bool,
+    ) -> None:
+        """Record carry-over state and drain/map the previous step's speculative
+        status for ``batch``."""
         self.carries_over = locs is not None
         # The speculative status queue is filled in postprocess but drained here, so a
         # step whose postprocess is skipped must not drain it: `forward()` bails
@@ -798,7 +771,6 @@ class tokenIDProcessor:
             self.num_rejected = batch.num_rejected
             self.num_bonus = batch.num_bonus
             self._map_spec_status()
-        return input_ids
 
     def _stage_input_ids(
         self, batch: ScheduledBatch, max_seqlen_q: int, publication_group
@@ -1041,6 +1013,34 @@ def _step_sampling(
     )
 
 
+def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] | None:
+    """Build ATOM's Triton greedy verify picks on ``lm_head`` for ``runner``,
+    returning ``(picks, max_num_tokens)`` or ``None`` when speculative
+    rejection sampling is inactive."""
+    if getattr(runner, "rejection_sampler", None) is None:
+        return None
+    config = runner.config
+    verifiers = IdVerifiers.from_spec(
+        config.speculative_config,
+        runner.device,
+        lambda: runner.forward_vars["temperatures"].gpu,
+        lambda: runner.forward_vars["top_ps"].gpu,
+    )
+    # a decode step's tokens at most: its widest batch's verify tokens
+    max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
+        config.max_num_seqs,
+        config.max_num_batched_tokens,
+        verifiers.num_tokens_per_req,
+    )
+    picks = ArgmaxVerifyHead(
+        lm_head,
+        verifiers,
+        lambda: runner.forward_vars["input_ids"].gpu,
+        max_num_tokens,
+    )
+    return picks, max_num_tokens
+
+
 class ModelRunner:
     # Post-forward state stores issued so far: picks their descriptor slot.
     _post_forward_steps = 0
@@ -1049,6 +1049,12 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
+    # safe: no step override, no step preparation hook, no served step, no output settle.
+    _step_override = None
+    _prepare_step = None
+    _served = None
+    _settle_outputs = None
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
@@ -1302,6 +1308,7 @@ class ModelRunner:
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
+        self._bind_step_override()
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
@@ -1637,11 +1644,11 @@ class ModelRunner:
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
-        # 0. Join any offload connector's copy threads. Its ThreadPoolExecutors
-        #    are non-daemon, so leaving them running wedges interpreter shutdown
-        #    or races an in-flight copy against atexit. Must run BEFORE the KV
-        #    pool it copies out of is dropped and before the dist env goes away.
-        #    Guarded: only offload workers define close() (moriio etc. do not).
+        # 0. Close any connector that owns worker threads or fabric sessions.
+        #    Their ThreadPoolExecutors are non-daemon, so leaving them running
+        #    wedges interpreter shutdown or races an in-flight copy against
+        #    atexit. Must run BEFORE the KV pool is dropped and before the dist
+        #    env goes away. Guarded: not every connector defines close().
         connector = get_kvconnector()
         close = getattr(connector, "close", None) if connector is not None else None
         if callable(close):
@@ -2112,7 +2119,7 @@ class ModelRunner:
         self.h2d_groups = self._h2d_groups[self._fv_idx]
 
     def _arm_lossless(self, config) -> None:
-        """Wire an armed lossless DSpark draft to this runner, after load and
+        """Wire an armed lossless draft to this runner, after load and
         before any warmup, capture or KV cache sizing: the draft gets the
         sampled op's work for the head it shares with the target and reads
         the target's own temperatures and filters
@@ -2133,17 +2140,11 @@ class ModelRunner:
                 self.device,
                 spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
+                # The draft q store's own width: a narrower candidate set
+                # (Muse Spark DFlash2's 16) is the scratch's and the warmup's
+                # build too.
+                num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
-        elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
-            # Without a drafter there is no draft to sample, and a DSpark
-            # drafter says why it did not arm (`DSparkLossless.arm`).
-            drafter = getattr(self, "drafter", None)
-            if drafter is not None and not getattr(drafter, "is_block_drafter", False):
-                logger.warning(
-                    "ATOM_SPEC_LOSSLESS_SAMPLING is set but only a DSpark drafter "
-                    "arms it; this engine (%s) samples and verifies as without it.",
-                    type(drafter).__name__,
-                )
 
     def build_h2d_slot(self, variables, event, *, partial=False):
         owner = PublicationOwner(self.device, event, registry=self.publication_registry)
@@ -3107,9 +3108,9 @@ class ModelRunner:
 
         transfer_tensors = self.attn_metadata_builder.get_kv_transfer_tensors()
         if transfer_tensors is not None:
-            # The tier is built inside `register_kv_caches` and needs
-            # `state_entry_views` to name the bytes it packs. This is the only
-            # place the builder and the connector are both in scope.
+            # The state tier (built inside `register_kv_caches`) needs the
+            # builder's `state_entry_views`, and MoRIIO its `replay_cursor()`.
+            # This is the only place the builder and the connector are both in scope.
             transfer_tensors.state_backend = self.state_builder
         if hasattr(self, "draft_kv_builder") and transfer_tensors is not None:
             transfer_tensors.merge_pages_and_slot_regions(
@@ -3655,6 +3656,17 @@ class ModelRunner:
         # The step's DP sync, identical on every rank, for readers after the
         # forward (the EPLB forward monitor: its prefill OR and token row).
         self.step_dp_sync = forward_mode.sync
+        # A model serving whole decode steps may prepare a decode step's inputs
+        # itself (no staging); prefills and dummy steps are never offered, and
+        # None keeps the production preparation below.
+        if (
+            not forward_mode.is_prefill
+            and self._prepare_step is not None
+            and not batch.is_dummy_run
+        ):
+            prepared = self._prepare_step(batch, forward_mode)
+            if prepared is not None:
+                return prepared
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
@@ -3665,12 +3677,13 @@ class ModelRunner:
             # Token assembly consumes decode-local spans. Prefill publishes
             # its independent query layout in the private metadata bank.
             lengths = batch.num_scheduled_tokens[batch.total_seqs_num_prefill :]
+            is_padding = False
             query_bs, query_tokens = (
                 batch.total_seqs_num_decode,
                 batch.total_tokens_num_decode,
             )
         else:
-            lengths = builder.query_lengths(
+            lengths, is_padding = builder.query_lengths(
                 batch, forward_mode.is_prefill, forward_mode.running_tokens
             )
             query_bs, query_tokens = (
@@ -3683,6 +3696,7 @@ class ModelRunner:
                 query_bs,
                 query_tokens,
                 forward_mode.decode_ubatch_slices,
+                is_padding,
                 is_prefill=forward_mode.is_prefill and not batch.is_mixed,
             )
         )
@@ -4169,6 +4183,16 @@ class ModelRunner:
 
         return hidden_states
 
+    def _bind_step_override(self) -> None:
+        """Bind a ``StepOverrideModel``'s runner and optional ``prepare_step`` hook once. The hook is kept only when
+        the model class overrides it; otherwise ``_prepare_step`` stays None (a class default keeps runners built
+        without ``__init__`` safe: no hook)."""
+        self._prepare_step = None
+        if isinstance(self.model, StepOverrideModel):
+            self.model.bind_runner(self)
+            if type(self.model).prepare_step is not StepOverrideModel.prepare_step:
+                self._prepare_step = self.model.prepare_step
+
     def _bind_verify_head(self) -> None:
         """The verify head (`VerifyHead`): the installed model's own
         (`verify_head`) where it has one, else, for a drafted model whose
@@ -4179,26 +4203,12 @@ class ModelRunner:
         if self.verify_head is not None:
             return
         lm_head = argmax_lm_head(self.model)
-        if lm_head is None or getattr(self, "rejection_sampler", None) is None:
+        if lm_head is None:
             return
-        verifiers = IdVerifiers.from_spec(
-            self.config.speculative_config,
-            self.device,
-            lambda: self.forward_vars["temperatures"].gpu,
-            lambda: self.forward_vars["top_ps"].gpu,
-        )
-        # a decode step's tokens at most: its widest batch's verify tokens
-        max_num_tokens = verifiers.num_tokens_per_req * max_schedulable_decode_bs(
-            self.config.max_num_seqs,
-            self.config.max_num_batched_tokens,
-            verifiers.num_tokens_per_req,
-        )
-        picks = ArgmaxVerifyHead(
-            lm_head,
-            verifiers,
-            lambda: self.forward_vars["input_ids"].gpu,
-            max_num_tokens,
-        )
+        built = build_argmax_verify_picks(lm_head, self)
+        if built is None:
+            return
+        picks, max_num_tokens = built
         # Resolve the head lazily so fallback skips its FlyDSL imports.
         # This local check assumes identical devices, masks and settings
         # on every TP rank. Binding then agrees on the local build results.
@@ -4683,13 +4693,10 @@ class ModelRunner:
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
         `pp_collect_output` takes them after the next forward is launched."""
-        # A non_blocking device-to-host copy lands in pinned memory
-        # (`_to_copy`), so this returns before the copy finishes.
-        cpu = sampled_tokens.to("cpu", non_blocking=True)
-        done = torch.cuda.Event()
-        done.record()
-        errors = constraint_errors(self)
-        self._pp_pending_out.append((list(batch.req_ids), cpu, done, errors))
+        self.tokenID_processor.token_ids_cpu.send(
+            sampled_tokens, ready=self.forward_done_event
+        )
+        self._pp_pending_out.append((list(batch.req_ids), constraint_errors(self)))
         return PP_OUTPUT_PENDING
 
     def set_pp_async_out(self) -> bool:
@@ -4699,12 +4706,14 @@ class ModelRunner:
 
     def pp_collect_output(self) -> ScheduledBatchOutput:
         """The oldest deferred last-stage output, once its copy has landed."""
-        req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
-        done.synchronize()
+        req_ids, errors = self._pp_pending_out.pop(0)
+        ids = self.tokenID_processor.recv_async_output(
+            self.tokenID_processor.token_ids_cpu
+        )
         bs = len(req_ids)
         return ScheduledBatchOutput(
             req_ids=req_ids,
-            token_ids=[(tid,) for tid in cpu.tolist()],
+            token_ids=[(tid,) for tid in ids.tolist()],
             draft_token_ids=None,
             num_rejected=np.zeros(bs, dtype=np.int32),
             num_bonus=np.zeros(bs, dtype=np.int32),
@@ -4862,7 +4871,11 @@ class ModelRunner:
             and not batch.is_dummy_run
             and not (will_align_draft and drafter.draft_kv_duplicates_propose)
         )
-        if run_compute_draft_kv:
+        served_drafts = (
+            self._served is not None
+            and getattr(self._served, "served_draft_ids", None) is not None
+        )
+        if run_compute_draft_kv and not served_drafts:
             drafter.compute_draft_kv(
                 get_forward_context().context.positions,
                 hidden_states,
@@ -5107,6 +5120,13 @@ class ModelRunner:
     ):
         """This step's drafts; a context-only producer only commits the target
         step and returns None."""
+        if (
+            self._served is not None
+            and getattr(self._served, "served_draft_ids", None) is not None
+        ):
+            # A served step that produced its next drafts itself (`StepOverrideModel`'s
+            # served handle): its result stands in for propose + prepare_draft_ids.
+            return self._served.served_draft_ids(batch.total_seqs_num)
         if self.drafter.context_kv_only:
             self._commit_target_step(batch, anchors)
             return None
@@ -5410,7 +5430,7 @@ class ModelRunner:
         # Set by this capture's priming; a capture failing before it must not
         # leave the last one's for the cap (a failed recapture sets it).
         self.primed_cache_bytes = 0
-        full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
+        full_q_len = num_tokens_per_req(self.config, hasattr(self, "drafter"))
         warmup_exchange(
             self.device, self.config.max_num_seqs * full_q_len, self.capture_vote
         )
@@ -5429,8 +5449,7 @@ class ModelRunner:
         start_time = time.time()
         # Config owns the declared ladder; the runner only narrows it to what
         # this deployment can actually schedule (see the bound below).
-        self.capture_sizes = self.config.capture_sizes
-        self.capture_sizes.sort(reverse=True)
+        ladder = sorted(self.config.capture_sizes, reverse=True)
 
         # Drop any capture size the scheduler could never produce. `schedule_decode`
         # bounds a decode batch two ways: at most `max_num_seqs` sequences, and at
@@ -5458,12 +5477,12 @@ class ModelRunner:
             max_seq_bs, self.config.max_num_batched_tokens, full_q_len
         )
         if tr_hybrid and sp_is_enabled():
-            self.capture_sizes = split_rows_graph_ladder(
-                self.capture_sizes, get_sp_world_size(), max_bs
-            )
-        oversized = [s for s in self.capture_sizes if s > max_bs]
+            ladder = split_rows_graph_ladder(ladder, get_sp_world_size(), max_bs)
+        # The one rule of which batch sizes get a graph, which the mono
+        # runners' AOT preloads read too (`aot_keys.graph_rows`).
+        self.capture_sizes = captured_decode_sizes(self.config, full_q_len, ladder)
+        oversized = [s for s in ladder if s not in self.capture_sizes]
         if oversized:
-            self.capture_sizes = [s for s in self.capture_sizes if s <= max_bs]
             logger.warning(
                 "cudagraph capture sizes %s exceed the schedulable batch size "
                 "min(max_num_seqs=%d, max_num_batched_tokens=%d // (mtp_k+1)=%d "
@@ -5572,23 +5591,7 @@ class ModelRunner:
                 full_q_len,
             )
 
-        self.h2d_owner.begin()
-        try:
-            self.attn_metadata_builder.blank_cache_write_targets()
-        except BaseException:
-            try:
-                self.h2d_owner.finish()
-            except Exception:
-                logger.exception(
-                    "failed to seal H2D owner after blank_cache_write_targets"
-                )
-                self.h2d_owner.fail()
-            raise
-        try:
-            self.h2d_owner.finish()
-        except BaseException:
-            self.h2d_owner.fail()
-            raise
+        self.prepare_capture_blank_targets()
 
         # Whether this backend's capture builder supports a dynamic (per-bucket)
         build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
@@ -5597,26 +5600,16 @@ class ModelRunner:
 
         raw_build_capture = build_capture
 
-        def stage_and_build(*args, **kwargs):
-            bs = kwargs.get("bs", args[0] if args else None)
-            q_len = kwargs.get("max_q_len", full_q_len)
-            tokens = bs * q_len
-            self.attn_metadata_builder.publish_query_metadata(
-                np.full(bs, q_len, dtype=np.int32),
-                bs,
-                tokens,
-                kwargs.get("decode_ubatch_slices"),
-            )
-            self.forward_vars["positions"].np[:tokens] = (
-                np.arange(tokens, dtype=np.int64) % q_len
-            )
-            return raw_build_capture(*args, **kwargs)
-
         @wraps(raw_build_capture)
         def build_capture(*args, **kwargs):
-            # Preparation is outside actual graph capture, including calls
-            # made by the drafter and ragged bucket builder.
-            return self._build_capture(stage_and_build, *args, **kwargs)
+            bs = kwargs.get("bs", args[0] if args else None)
+            ubatch = kwargs.get("decode_ubatch_slices")
+            return self.build_decode_capture_metadata(
+                bs,
+                kwargs.get("max_q_len"),
+                fallback_q_len=full_q_len,
+                decode_ubatch_slices=ubatch,
+            )
 
         # Remember the first decode capture batch's metadata: it is the sample input
         # handed to the model's `startup` hook after capture (see below).
@@ -5999,6 +5992,62 @@ class ModelRunner:
         if self.tbo_decode_graphs and decode_bucket_splits(bs):
             return cut_decode_ubatches(bs, bs * max_q_len, np.full(bs, max_q_len))
         return None
+
+    def prepare_capture_blank_targets(self) -> None:
+        """Blank attention cache write targets inside a sealed H2D window before
+        graph capture."""
+        self.h2d_owner.begin()
+        try:
+            self.attn_metadata_builder.blank_cache_write_targets()
+        except BaseException:
+            try:
+                self.h2d_owner.finish()
+            except Exception:
+                logger.exception(
+                    "failed to seal H2D owner after blank_cache_write_targets"
+                )
+                self.h2d_owner.fail()
+            raise
+        try:
+            self.h2d_owner.finish()
+        except BaseException:
+            self.h2d_owner.fail()
+            raise
+
+    def build_decode_capture_metadata(
+        self,
+        bs: int,
+        max_q_len: int | None = None,
+        *,
+        fallback_q_len: int,
+        decode_ubatch_slices=None,
+    ):
+        """Build synthetic decode attention metadata and context for capturing
+        a batch of ``bs`` sequences. Pass ``max_q_len`` when the backend's
+        ``build_for_cudagraph_capture`` takes a dynamic ``max_q_len``; pass
+        ``None`` (with ``fallback_q_len``) otherwise."""
+        raw_build_capture = self.attn_metadata_builder.build_for_cudagraph_capture
+        q_len = max_q_len if max_q_len is not None else fallback_q_len
+        capture_kwargs = {"bs": bs}
+        if decode_ubatch_slices is not None:
+            capture_kwargs["decode_ubatch_slices"] = decode_ubatch_slices
+        if max_q_len is not None:
+            capture_kwargs["max_q_len"] = max_q_len
+
+        def stage_and_build():
+            tokens = bs * q_len
+            self.attn_metadata_builder.publish_query_metadata(
+                np.full(bs, q_len, dtype=np.int32),
+                bs,
+                tokens,
+                decode_ubatch_slices,
+            )
+            self.forward_vars["positions"].np[:tokens] = (
+                np.arange(tokens, dtype=np.int64) % q_len
+            )
+            return raw_build_capture(**capture_kwargs)
+
+        return self._build_capture(stage_and_build)
 
     def _build_capture(self, build, *args, **kwargs):
         """The synthetic step ``build`` makes for a capture, staged in a

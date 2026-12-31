@@ -14,6 +14,7 @@ rather than block the rest of the suite.
 
 from __future__ import annotations
 
+import array
 import ast
 import asyncio
 import inspect
@@ -287,7 +288,8 @@ class TestMultimodalInputs:
         offline_ids, offline_data = prepare_multimodal_inputs(
             config, processor, offline, {"image": image}
         )
-        assert online_ids == offline_ids == [9, 42, 8]
+        assert isinstance(online_ids, array.array)
+        assert list(online_ids) == offline_ids == [9, 42, 8]
         assert online_data.keys() == offline_data.keys()
         for key in online_data:
             np.testing.assert_array_equal(online_data[key], offline_data[key])
@@ -703,6 +705,44 @@ class TestGreedyAdmission:
         assert len(backend) == 1
         for route in ("completions", "chat", "messages", "responses"):
             assert route in backend[0]
+
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_the_lossless_flag_lets_a_muse_model_admit_its_own_sampling(
+        self, monkeypatch, route
+    ):
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+        self._serve(monkeypatch, "muse_spark")
+        sampling = self._admit(monkeypatch, route, temperature=0.7)
+        assert sampling.temperature == 0.7
+
+    @pytest.mark.parametrize("route", ["completions", "chat"])
+    def test_the_lossless_flag_keeps_n_for_a_muse_model(self, monkeypatch, route):
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+        self._serve(monkeypatch, "muse_spark")
+        assert self._admit(monkeypatch, route, temperature=0.7, n=4).n == 4
+
+    @pytest.mark.parametrize("route", ROUTES)
+    def test_a_muse_model_stays_greedy_without_the_lossless_flag(
+        self, monkeypatch, route
+    ):
+        monkeypatch.delenv("ATOM_SPEC_LOSSLESS_SAMPLING", raising=False)
+        self._serve(monkeypatch, "muse_spark")
+        assert self._admit(monkeypatch, route, temperature=0.7).temperature == 0.0
+
+    def test_the_greedy_backend_is_not_logged_under_the_lossless_flag(
+        self, monkeypatch
+    ):
+        logged = []
+        monkeypatch.setattr(
+            api_server.logger,
+            "info",
+            lambda message, *args: logged.append(message % args),
+        )
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+        self._serve(monkeypatch, "muse_spark")
+        for route in self.ROUTES:
+            self._admit(monkeypatch, route, temperature=0.7)
+        assert not [line for line in logged if "greedy sampling backend" in line]
 
     @pytest.mark.parametrize("model_type", [None, "llama", "deepseek_v4", "kimi_k3"])
     @pytest.mark.parametrize("route", ["messages", "responses"])
@@ -1348,7 +1388,7 @@ def fake_aiter(monkeypatch):
     package = types.ModuleType("aiter")
     package.dtypes = SimpleNamespace(d_dtypes={"fp8": torch.float8_e4m3fn})
     chip_info = types.ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx = lambda: "gfx950"
+    chip_info.get_gfx_runtime = lambda: "gfx950"
     for name, module in (
         ("aiter", package),
         ("aiter.jit", types.ModuleType("aiter.jit")),
@@ -1772,14 +1812,15 @@ class TestPreparePrompt:
     def test_a_prompt_goes_to_the_engine_as_encoded(self, prepare):
         engine_input, text = prepare("x" * 50, chain=True)
         # The engine's own encoding, chain included, so preprocess reuses it.
-        assert engine_input.token_ids == list(range(50))
+        assert isinstance(engine_input.token_ids, array.array)
+        assert list(engine_input.token_ids) == list(range(50))
         assert engine_input.block_hashes == "chain"
         assert text == "x" * 50
 
     def test_an_over_long_prompt_is_not_cut(self, prepare):
         # 100-token context: the prompt is left whole for admission to refuse.
         engine_input, text = prepare("x" * 150)
-        assert engine_input == list(range(150))
+        assert list(engine_input) == list(range(150))
         assert text == "x" * 150
 
 

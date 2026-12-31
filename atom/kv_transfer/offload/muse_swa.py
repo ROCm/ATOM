@@ -49,7 +49,7 @@ from atom.kv_transfer.disaggregation.types import (
     StateStoreOperationId,
 )
 from atom.kv_transfer.offload import atom_lmcache_staging
-from atom.kv_transfer.offload._offload_common import record_save_fence
+from atom.kv_transfer.offload._offload_common import OffloadExecutor
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_digest
 from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
@@ -495,13 +495,13 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
         return True
 
     # -- tails read out of window images -----------------------------------------------------------------------------------------------
-    def start_load_kv(self, metadata) -> None:
+    def _start_legs(self, metadata) -> None:
         stores = getattr(metadata, "swa_tail_stores", None)
         try:
             if stores:
                 self._start_swa_tail_stores(stores)
         finally:
-            super().start_load_kv(metadata)
+            super()._start_legs(metadata)
 
     def close(self) -> None:
         ex, self._swa_store_ex = self._swa_store_ex, None
@@ -515,10 +515,8 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             with _SWA_TAIL_LOCK:
                 ex = self._swa_store_ex
                 if ex is None:
-                    from concurrent.futures import ThreadPoolExecutor
-
                     # not the save executor: a tail waits for no chunk save, and a backlog of those (a minute under load) must not hold an image's units leased
-                    ex = self._swa_store_ex = ThreadPoolExecutor(
+                    ex = self._swa_store_ex = OffloadExecutor(
                         max_workers=2, thread_name_prefix="swa-tail-store"
                     )
         return ex
@@ -536,7 +534,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             self._swa_tail_report(SWA_TAIL_STORED_CHANNEL, st.operation, False)
 
     def _start_swa_tail_stores(self, stores) -> None:
-        """Hand this step's leased images to the tail executor (RPC thread: enqueue only).  The fence is one event on the forward's stream, behind every copy
+        """Hand this step's leased images to the tail executor (RPC thread: enqueue only).  The fence is the step's `producer_fence`, behind every copy
         the scheduler's earlier batches issued: an image is READY only once the batch that carried its copy was issued, so a gather ordered after the fence
         reads bytes the copy wrote."""
         if self._swa_export is None or not self._do_save:
@@ -548,19 +546,14 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             )
             self._swa_tail_fail_unread(stores)
             return
-        try:
-            fence = record_save_fence()
-        except Exception:  # a failed fence reads nothing
-            logger.exception(
-                "[SWA-HYBRID] the tail fence could not be recorded; %d tail(s) failed",
-                len(stores),
-            )
+        fence = self.producer_fence.record()
+        if fence is None:  # a failed fence reads nothing
             self._swa_tail_fail_unread(stores)
             return
         for st in stores:
             try:
                 self._swa_store_executor().submit(self._swa_tail_job, st, fence)
-            except Exception:  # executor shut down: nothing was read
+            except Exception:  # shut down, or no thread: nothing was or will be read
                 logger.exception("[SWA-HYBRID] tail job could not be scheduled")
                 self._swa_tail_fail_unread([st])
 
@@ -715,7 +708,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
                 return
             except (
                 Exception
-            ):  # executor unavailable (shutdown): report the load as failed, the request is prefilled
+            ):  # executor shut down, or no thread for it: report the load as failed, the request is prefilled
                 logger.exception(
                     "[SWA-HYBRID] tail load could not be scheduled req=%s", req.req_id
                 )
@@ -729,9 +722,7 @@ class MuseSwaMooncakeConnector(MooncakeStoreOffloadConnector):
             with _SWA_TAIL_LOCK:
                 ex = getattr(self, "_swa_tail_ex", None)
                 if ex is None:
-                    from concurrent.futures import ThreadPoolExecutor
-
-                    ex = self._swa_tail_ex = ThreadPoolExecutor(
+                    ex = self._swa_tail_ex = OffloadExecutor(
                         max_workers=2, thread_name_prefix="swa-tail-load"
                     )
         return ex

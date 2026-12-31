@@ -78,7 +78,10 @@ from atom.kv_transfer.offload._block_gpu_connector import (
     _DEFAULT_GPU_STAGING_BYTES,
     BlockGPUConnector,
 )
-from atom.kv_transfer.offload._offload_common import pp_aware_rank_and_world
+from atom.kv_transfer.offload._offload_common import (
+    pp_aware_rank_and_world,
+    wait_producer_fence,
+)
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
 from atom.kv_transfer.offload.kv_store.client import CallRefused, KVStoreClient
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_keys
@@ -286,6 +289,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # stream: loads enqueue their unpacks and do not wait (`_LoadSlotReaper`).
     _host_unpack: bool = False
     _load_reaper: _LoadSlotReaper | None = None
+
+    @property
+    def _fences_kv_loads(self) -> bool:
+        """Loads that unpack on the forward's stream are ordered by it."""
+        return not self.STAGES_ON_FORWARD_STREAM
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -852,8 +860,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # Pack-ahead (write direction): with pinned slots a window is packed
         # by one kernel that writes them over PCIe, enqueued without a wait; the
         # put of an earlier window overlaps it, and the save waits for a pack only
-        # when `_SAVE_PACK_AHEAD` are in flight. Without the sender (it overlaps
-        # puts its own way).
+        # when `_SAVE_PACK_AHEAD` are in flight, or when it needs their slots.
+        # Without the sender (it overlaps puts its own way).
         ahead = sender is None and self._host_unpack
         pending: deque = deque()
 
@@ -897,9 +905,21 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     held_chunks += len(segment)
                     continue
                 try:
-                    slots = pool.acquire("save", len(segment))
+                    # Only this thread frees the windows it has packed. It puts
+                    # the oldest rather than wait for slots while it holds any,
+                    # so save threads never wait for each other in a circle.
+                    while (
+                        slots := pool.acquire(
+                            "save", len(segment), blocking=not pending
+                        )
+                    ) is None:
+                        drain_to(len(pending) - 1)
+                        if failure is not None:
+                            break
                 except SlotPoolExhausted as exc:
                     failure, detail = "pool_exhausted", str(exc)
+                    break
+                if slots is None:  # that put failed
                     break
                 # Checked after the wait for slots, right before the GPU read.
                 if deadline is not None and time.monotonic() >= deadline:
@@ -1126,7 +1146,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Whether this load's terminal may skip this stage's poll."""
         return True
 
-    def _do_load_req(self, req: LMCacheReqMeta) -> None:
+    def _do_load_req(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
         ls = req.load_spec
         assert ls is not None
         self._pin_in_place_stream()
@@ -1162,6 +1182,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._report_load_terminal(req, ok=False)
             return
 
+        if self._fences_kv_loads:
+            # On the host, ahead of the store read.
+            wait_producer_fence(producer_event, "load")
         pool, client, gpu_connector = self._registered()
         windows = _head_first_windows(
             first, end, pool.window("load", self.load_workers)

@@ -28,6 +28,46 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 
+def build_speculative_config(
+    *,
+    model: str,
+    method: str | None,
+    num_speculative_tokens: int | None,
+    draft_model: str | None = None,
+    kv_cache_dtype: str | None = None,
+    synthetic_acceptance_rate: float | None = None,
+    synthetic_acceptance_length: float | None = None,
+) -> SpeculativeConfig | None:
+    """The ``SpeculativeConfig`` the draft flags describe, or None for none.
+
+    Shared by ``EngineArgs`` and by embedders that take the same flags as
+    engine kwargs (AtomRL's Ray rollout server), so both validate them alike.
+    No method, or no positive token count, means no speculation.
+    """
+    if not method or not num_speculative_tokens or num_speculative_tokens <= 0:
+        if kv_cache_dtype is not None:
+            raise ValueError(
+                "--spec-decode-kv-cache-dtype needs --method and "
+                "--num-speculative-tokens > 0."
+            )
+        return None
+    if method == "eagle3" and not draft_model:
+        raise ValueError("--draft-model is required when --method eagle3.")
+    if draft_model and method == "mtp":
+        raise ValueError(
+            "--draft-model is not supported with --method mtp: the MTP "
+            "draft is loaded from the target checkpoint."
+        )
+    return SpeculativeConfig(
+        method=method,
+        model=draft_model or model,
+        num_speculative_tokens=num_speculative_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        synthetic_acceptance_rate=synthetic_acceptance_rate,
+        synthetic_acceptance_length=synthetic_acceptance_length,
+    )
+
+
 def parse_size_list(size_str: str) -> list[int]:
     """Parse a string representation of a list into a Python list."""
     import ast
@@ -407,7 +447,8 @@ class EngineArgs:
             type=str,
             default=None,
             help="Index cache type. Native single-node DeepSeek-V4 defaults to "
-            "'fp4' except on gfx942, which defaults to 'fp8'; other models "
+            "'fp4' except on gfx942 and MI450 A0 (gfx1250-strict), which default "
+            "to 'fp8'; DeepSeek-V4.1 defaults to 'fp8' on every GPU; other models "
             "default to --kv_cache_dtype. 'fp4' is MiniMax-M3's MXFP4 index "
             "cache or another model's own FP4 layout; 'nvfp4' is MiniMax-M3's NVFP4 index "
             "cache (e2m1 + e4m3 per 16); see the configuration guide.",
@@ -1073,6 +1114,13 @@ class EngineArgs:
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
                 "gains).\n"
+                '  - "slot_order": "none"|"remote_first" (default "none"), '
+                "the order of each GPU's slots on top of 'naive' or 'biased', "
+                "MegaMoE only; refused with 'swap' and on other MoE "
+                "backends: "
+                "'remote_first' puts them by load, an expert with a replica "
+                "on most GPUs counted for less, for MegaMoE's large-input "
+                "kernel (useful with redundant experts).\n"
                 '  - "include_draft_layers": bool (default false), also '
                 "place the drafter's MoE layers (DSpark / MTP) on their own "
                 "load, by the same schedule: a permutation of the draft's "
@@ -1127,39 +1175,15 @@ class EngineArgs:
                 else None
             ),
         )
-        if self.method and self.num_speculative_tokens > 0:
-            method = kwargs.pop("method")
-            num_spec_tokens = kwargs.pop("num_speculative_tokens")
-            draft_model = kwargs.pop("draft_model")
-            synthetic_acceptance_rate = kwargs.pop("spec_decode_acceptance_rate")
-            synthetic_acceptance_length = kwargs.pop("spec_decode_acceptance_length")
-            if method == "eagle3" and not draft_model:
-                raise ValueError("--draft-model is required when --method eagle3.")
-            if draft_model and method == "mtp":
-                raise ValueError(
-                    "--draft-model is not supported with --method mtp: the MTP "
-                    "draft is loaded from the target checkpoint."
-                )
-            kwargs["speculative_config"] = SpeculativeConfig(
-                method=method,
-                model=draft_model or self.model,
-                num_speculative_tokens=num_spec_tokens,
-                kv_cache_dtype=kwargs.pop("spec_decode_kv_cache_dtype"),
-                synthetic_acceptance_rate=synthetic_acceptance_rate,
-                synthetic_acceptance_length=synthetic_acceptance_length,
-            )
-        else:
-            kwargs.pop("method")
-            kwargs.pop("num_speculative_tokens")
-            kwargs.pop("draft_model")
-            kwargs.pop("spec_decode_acceptance_rate")
-            kwargs.pop("spec_decode_acceptance_length")
-            if kwargs.pop("spec_decode_kv_cache_dtype") is not None:
-                raise ValueError(
-                    "--spec-decode-kv-cache-dtype needs --method and "
-                    "--num-speculative-tokens > 0."
-                )
-            kwargs["speculative_config"] = None
+        kwargs["speculative_config"] = build_speculative_config(
+            model=self.model,
+            method=kwargs.pop("method"),
+            num_speculative_tokens=kwargs.pop("num_speculative_tokens"),
+            draft_model=kwargs.pop("draft_model"),
+            kv_cache_dtype=kwargs.pop("spec_decode_kv_cache_dtype"),
+            synthetic_acceptance_rate=kwargs.pop("spec_decode_acceptance_rate"),
+            synthetic_acceptance_length=kwargs.pop("spec_decode_acceptance_length"),
+        )
 
         # --enable-tbo [prefill|all] → enable_tbo + enable_tbo_decode
         tbo_mode = kwargs.pop("enable_tbo", None)

@@ -191,10 +191,10 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch, mixe
     metadata = _mixed_metadata()
 
     def prepare_query_metadata(
-        lengths, running_bs, running_tokens, slices, *, is_prefill
+        lengths, running_bs, running_tokens, slices, is_padding, *, is_prefill
     ):
         # A mixed step publishes only the decode region in the shared token bank.
-        assert is_prefill is (not mixed)
+        assert is_prefill is (not mixed) and not is_padding
         if mixed:
             assert lengths.tolist() == [K + 1, K + 1]
             assert (running_bs, running_tokens) == (N_D, N_D * (K + 1))
@@ -206,7 +206,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch, mixe
 
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: True,
-        query_lengths=lambda b, *_: b.num_scheduled_tokens,
+        query_lengths=lambda b, *_: (b.num_scheduled_tokens, False),
         prepare_query_metadata=prepare_query_metadata,
         consumes_device_verdict=lambda *a: False,
         settles_spec_status=lambda *a: False,
@@ -595,11 +595,13 @@ def _mixed_metadata():
     prefill = AttentionMetaData_DSV4(
         cu_seqlens_q=torch.tensor([0, 5, 8], dtype=torch.int32),
         state_slot_out=torch.tensor([0, 1]),
+        swa_batch_ids=torch.zeros(8, dtype=torch.int32),
         state=AttnState.PREFILL_PREFIX,
     )
     decode = AttentionMetaData_DSV4(
         cu_seqlens_q=torch.tensor([0, 4, 8], dtype=torch.int32),
         state_slot_out=torch.tensor([2, 3]),
+        swa_batch_ids=torch.zeros(8, dtype=torch.int32),
         state=AttnState.DECODE,
     )
     return _mixed_carrier(prefill, decode, 2, 2, 8, 8, 4)

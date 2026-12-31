@@ -18,11 +18,13 @@ from atom.config import Config
 def _resolve(monkeypatch, backend, dcp=4, plugin=False, tbo=False, gfx="gfx950"):
     monkeypatch.setattr(atom_config, "is_plugin_mode", lambda: plugin)
 
-    def get_gfx():
+    def get_gfx_runtime():
         return gfx
 
     monkeypatch.setitem(
-        sys.modules, "aiter.jit.utils.chip_info", SimpleNamespace(get_gfx=get_gfx)
+        sys.modules,
+        "aiter.jit.utils.chip_info",
+        SimpleNamespace(get_gfx_runtime=get_gfx_runtime),
     )
     cfg = SimpleNamespace(
         dcp_config=SimpleNamespace(comm_backend=backend),
