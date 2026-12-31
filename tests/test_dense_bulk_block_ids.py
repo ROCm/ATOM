@@ -227,6 +227,15 @@ def test_a_slot_run_of_unequal_chunks_is_refused_before_any_copy(staging, monkey
                 items_per_chunk=2,
                 chunk_stride_bytes=4,
             )
+    with pytest.raises(ValueError, match="out of range"):  # no such group
+        codec.gpu_to_chunk_major_strided_buffer_prepared(
+            _tensor(range(8), dtype=torch.uint8),
+            owner,
+            1,
+            stream=stream,
+            items_per_chunk=2,
+            chunk_stride_bytes=4,
+        )
     assert not staging.launches
 
 
