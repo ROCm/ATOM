@@ -187,3 +187,23 @@ def test_scheduler_max_num_seqs_caps_prefill_admission():
     assert batch.total_seqs_num_prefill == 2
     assert len(sched.running) == 2
     assert len(sched.waiting) == 2
+
+
+def test_prefill_scheduler_enforces_scheduler_max_num_seqs_cap():
+    from atom.model_engine.scheduler import PrefillScheduler
+
+    cfg = MockConfig(
+        max_num_seqs=2048,
+        scheduler_max_num_seqs=512,
+        max_num_batched_tokens=16384,
+    )
+    sched = PrefillScheduler(cfg)
+    assert sched.max_num_seqs == 512
+
+    cfg2 = MockConfig(
+        max_num_seqs=2048,
+        scheduler_max_num_seqs=4096,
+        max_num_batched_tokens=16384,
+    )
+    sched2 = PrefillScheduler(cfg2)
+    assert sched2.max_num_seqs == 2048

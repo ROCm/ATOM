@@ -126,8 +126,24 @@ slot and filling ``target_fill`` of a prefill chunk, or stopping because the
 batch budget cannot take the next request. One rank that cannot, e.g. a drained
 rank, a saturated one with no free seq slot, or one whose only work is a long
 prompt's partial, ends the ramp for the whole group once the group has decode.
-It stays off until the group has no decode
-(``G_running_dec == 0``), which re-arms it.
+It stays off until the group has no decode (``G_running_dec == 0``), which
+re-arms it.
+
+Target-based re-arming (``prefill_rearm_target``)
+-------------------------------------------------
+When ``prefill_rearm_target > 0`` alongside ``prefill_ramp``,
+``admit_policy == "interval"``, and ``dp_size > 1``, the delayer replaces the
+one-shot initial ramp with a continuous target check (``target =
+prefill_rearm_target * dp_size``): while KV is below the high watermark,
+``G_running_dec < target``, and at least 3/4 of ranks report a full chunk
+(``n_full * 4 >= dp_size * 3``), the state is ``"active"``. While ``"active"``,
+a prefill-only step still arms ``_decode_interval_remaining =
+prefill_decode_interval``, so the immediately following tick holds once to
+ensure at least one decode step runs; on the next tick (when
+``_decode_interval_remaining < prefill_decode_interval``), prefill fires again
+and clears the remaining interval. That single-tick hold is intentional so the
+group ramps quickly back to ``target`` without firing consecutive prefill-only
+steps back to back.
 
 Why SUM (not MAX)
 -----------------
