@@ -1936,6 +1936,23 @@ def test_completions_out_of_arrival_order_keep_arrival_order_for_a_slot(build):
     assert second.id not in batch.req_ids
 
 
+def test_mixed_mode_promotes_a_landed_receive_into_a_freed_slot(build, seq_factory):
+    """With mixed prefill-decode, a landed receive recorded while every slot ran
+    is promoted into the slot that frees, ahead of a local prefill."""
+    sched, request, running = full(build, 1, enable_mixed_prefill_decode=True)
+    landed = request()
+    sched.add(landed)
+    sched.schedule()  # pulled ahead of a free slot
+    sched._update_from_kv_xfer_finished(receive_success(landed))
+    sched.schedule()  # landed, every slot taken: recorded
+    assert sched.pd_admission.is_landed_waiting(landed)
+    sched.add(seq_factory(list(range(8))))
+    finish(sched, running[0])
+    batch, _ = sched.schedule()
+    assert landed.id in batch.req_ids
+    assert not sched.pd_admission.is_landed_waiting(landed)
+
+
 def test_a_landed_receive_waiting_for_a_slot_is_recorded_once(build):
     """Parked while every slot runs: the completion list drops it at once, so
     the ticks after see no completion; it resumes in the tick a slot frees."""
