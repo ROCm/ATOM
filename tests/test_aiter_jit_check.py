@@ -3,11 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """atom.utils.aiter_jit_check: a JIT module older than its sources' last commit is
-reported, a directory source dated by the files under it; one built after it, one
-whose sources are unknown or cannot be resolved, or a checkout that is not a git
-repository are not; a failed git call, or one the time budget cuts off, checks
-nothing; the check leaves the checkout's index as it was; a config without the
-pipeline or local rank fields skips the check quietly."""
+reported, a directory source dated by the files under it, a header by the sources
+that include it; one built after it, one built before its unchanged source was
+committed, one whose sources are unknown, cannot be resolved or that git cannot
+date, or a checkout that is not a git repository are not; a failed git call, or one
+the time budget cuts off, checks nothing; the check leaves the checkout's index as
+it was and trusts a checkout another user owns; a config without the pipeline or
+local rank fields skips the check quietly."""
 
 import logging
 import os
@@ -34,13 +36,15 @@ def _git(root, *args, when=1_000_000_000):
     subprocess.run(["git", "-C", root, *args], check=True, env=env, capture_output=True)
 
 
-def test_stale_modules(tmp_path):
+def test_stale_modules(tmp_path, caplog):
     root, jit = tmp_path / "aiter", tmp_path / "jit"
     (root / "csrc" / "op").mkdir(parents=True)
     jit.mkdir()
     src, hdr = root / "csrc" / "op" / "op.cu", root / "csrc" / "op" / "op.cuh"
-    src.write_text("a")
-    hdr.write_text("b")
+    deep = root / "csrc" / "op" / "deep.cuh"
+    src.write_text('#include "op.cuh"\n')
+    hdr.write_text("#include <deep.cuh>\n")
+    deep.write_text("b")
     _git(root, "init", "-q")
     _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
     _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "op")
@@ -53,29 +57,14 @@ def test_stale_modules(tmp_path):
     srcs = {"module_old": [str(src), str(outside)], "module_new": [str(src)]}
     found = stale_modules(str(jit), str(root), srcs.get)
     assert [(n, int(c)) for n, _, c in found] == [("module_old", 1_000_000_000)]
-    # a change to a header beside a source counts too
-    hdr.write_text("c")
-    env = dict(
-        os.environ,
-        GIT_AUTHOR_DATE="@1000002000 +0000",
-        GIT_COMMITTER_DATE="@1000002000 +0000",
-    )
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qam",
-            "hdr",
-        ],
-        check=True,
-        env=env,
-    )
+    # a new header beside the source that it does not include does not count
+    (root / "csrc" / "op" / "other.cuh").write_text("x")
+    _commit(root, when=1_000_001_500)
+    found = stale_modules(str(jit), str(root), srcs.get)
+    assert [n for n, _, _ in found] == ["module_old"]
+    # a change to a header it includes (here through another header) counts
+    deep.write_text("c")
+    _commit(root, when=1_000_002_000)
     assert [n for n, _, _ in stale_modules(str(jit), str(root), srcs.get)] == [
         "module_new",
         "module_old",
@@ -102,8 +91,10 @@ def test_stale_modules(tmp_path):
     asked = []
     assert _stale(str(jit), str(root), asked.append, budget=0) == ([], 0, 3)
     assert asked == []
-    # no git checkout: nothing reported
-    assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []
+    # no git checkout: nothing reported, and git's reason logged at debug
+    with caplog.at_level(logging.DEBUG, logger="atom"):
+        assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []
+    assert any("git rev-parse failed: fatal" in r.getMessage() for r in caplog.records)
 
 
 def _commit(root, when=1_000_000_000):
@@ -140,6 +131,68 @@ def test_a_directory_source_is_dated_by_the_files_under_it(tmp_path):
     (op / "a.cu").unlink()
     found = stale_modules(str(jit), str(root), srcs)
     assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_003_000)]
+    # a wholly untracked directory: by the files under it, edited in place after the
+    # build, not by the directory's own mtime
+    new = root / "csrc" / "new"
+    new.mkdir()
+    (new / "a.cu").write_text("a")
+    so = jit / "module_new.so"
+    so.write_text("")
+    os.utime(so, (1_000_004_000, 1_000_004_000))
+    os.utime(new / "a.cu", (1_000_005_000, 1_000_005_000))
+    os.utime(new, (1_000_003_000, 1_000_003_000))
+    found = stale_modules(str(jit), str(root), {"module_new": [str(new)]}.get)
+    assert [(n, int(c)) for n, _, c in found] == [("module_new", 1_000_005_000)]
+
+
+def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
+    # edited, built, then committed: the module holds what was committed
+    root, jit = tmp_path / "aiter", tmp_path / "jit"
+    root.mkdir()
+    jit.mkdir()
+    src = root / "op.cu"
+    src.write_text("a")
+    os.utime(src, (1_000_000_000, 1_000_000_000))
+    so = jit / "module_op.so"
+    so.write_text("")
+    os.utime(so, (1_000_001_000, 1_000_001_000))
+    _git(root, "init", "-q")
+    _commit(root, when=1_000_002_000)
+    srcs = {"module_op": [str(src)]}.get
+    assert _stale(str(jit), str(root), srcs) == ([], 1, 1)
+    # a later commit that changes it (a pull: its mtime is the pull's) still counts
+    src.write_text("b")
+    _commit(root, when=1_000_003_000)
+    found = stale_modules(str(jit), str(root), srcs)
+    assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_003_000)]
+
+
+def test_a_module_with_a_source_git_cannot_date_is_not_checked(tmp_path):
+    # a git-ignored source and one in a submodule: git has no date for either, and
+    # either may be newer than the module
+    root, jit = tmp_path / "aiter", tmp_path / "jit"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    jit.mkdir()
+    (root / ".gitignore").write_text("ignored.cu\n")
+    src, ignored, in_sub = root / "op.cu", root / "ignored.cu", sub / "op.cu"
+    for f in (src, ignored, in_sub):
+        f.write_text("a")
+    _git(sub, "init", "-q")
+    _commit(sub)
+    _git(root, "init", "-q")
+    _commit(root)  # `sub` is a gitlink, as a submodule is
+    srcs = {
+        "module_op": [str(src)],
+        "module_ignored": [str(ignored)],
+        "module_both": [str(src), str(ignored)],
+        "module_sub": [str(in_sub)],
+    }
+    for name in srcs:
+        so = jit / f"{name}.so"
+        so.write_text("")
+        os.utime(so, (1_000_001_000, 1_000_001_000))
+    assert _stale(str(jit), str(root), srcs.get) == ([], 1, 4)
 
 
 def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
@@ -252,6 +305,10 @@ def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, capl
         get_args_of_build=get_args_of_build,
     )
     monkeypatch.setitem(sys.modules, "aiter.jit", types.SimpleNamespace(core=core))
+    # a checkout another user owns (a bind mount), with no safe.directory configured
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
     config = types.SimpleNamespace(
         pipeline_parallel_size=1,
         tp_world_size=2,
