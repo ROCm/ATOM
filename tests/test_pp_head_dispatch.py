@@ -100,6 +100,17 @@ def test_only_a_kv_reply_with_progress_wakes_the_head():
     assert mgr.wakes == [True]
 
 
+def test_a_kv_reply_with_progress_is_a_no_op_without_a_lean_head():
+    """Every manager's KV output thread calls this; off the lean head it must
+    neither call anything nor start an aggregation's wake."""
+    mgr = _kv_manager(1)
+    del mgr.on_kv_progress  # the class default, None
+    _poll(mgr)
+    _reply(mgr, 0, KVConnectorOutput(finished_sending={"r"}))
+    assert not mgr._kv_progress_pending
+    assert _poll(mgr).finished_sending == {"r"}
+
+
 def test_the_reply_that_completes_an_aggregation_with_progress_wakes_it_too():
     mgr = _kv_manager(2)
     _poll(mgr)
@@ -235,6 +246,8 @@ def test_a_kv_status_that_ends_the_wait_reaches_the_next_schedule():
     head._pp_head_step()  # idle: the status lands during its wait
     head._pp_head_step()
     assert seen == [0, 1]
+    # After the idle wait the completion collect does not wait again.
+    assert head.pp_transport.polls == [0, 0]
 
 
 @pytest.mark.parametrize("ipc", [True, False])
@@ -344,7 +357,8 @@ def test_an_idle_head_schedules_once_a_wait_not_once_a_millisecond(wired):
 # -- new input wakes the head -------------------------------------------------
 
 
-def test_the_head_wakes_on_input_and_on_worker_kv_progress_alone(monkeypatch):
+def _init_head(monkeypatch, ipc=True):
+    """`PPEngineCoreProc.__init__` of a head with the switch on, its base stubbed."""
     before = threading.Event()
 
     def engine_core_init(self, config, input_address, output_address):
@@ -358,7 +372,7 @@ def test_the_head_wakes_on_input_and_on_worker_kv_progress_alone(monkeypatch):
     monkeypatch.setenv("ATOM_PP_HEAD_LEAN_LOOP", "1")
     globals_ = PPEngineCoreProc.__init__.__globals__
     monkeypatch.setitem(globals_, "PPStageTransport", MagicMock())
-    monkeypatch.setitem(globals_, "pp_ipc_enabled", lambda config: True)
+    monkeypatch.setitem(globals_, "pp_ipc_enabled", lambda config: ipc)
     monkeypatch.setitem(globals_, "stages_push_load_terminals", lambda config: False)
     monkeypatch.setattr(PPEngineCoreProc.__bases__[0], "__init__", engine_core_init)
     config = SimpleNamespace(
@@ -367,7 +381,17 @@ def test_the_head_wakes_on_input_and_on_worker_kv_progress_alone(monkeypatch):
             pipeline_parallel_rank=0, pp_meta_addrs=[], pp_token_addr=""
         ),
     )
-    head = PPEngineCoreProc(config, "in", "out")
+    return PPEngineCoreProc(config, "in", "out"), before
+
+
+def test_the_switch_leaves_a_head_without_the_ipc_boundary_alone(monkeypatch):
+    head, before = _init_head(monkeypatch, ipc=False)
+    assert not head._lean_head
+    assert head._wake_event is before and head.runner_mgr.kv_progress_event is before
+
+
+def test_the_head_wakes_on_input_and_on_worker_kv_progress_alone(monkeypatch):
+    head, _ = _init_head(monkeypatch)
     assert head._pp_ipc and head._lean_head
     head._wake_event.set()  # what the input thread sets
     head.pp_transport.wake.assert_called_once_with()

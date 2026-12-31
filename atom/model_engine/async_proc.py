@@ -1033,8 +1033,7 @@ class AsyncIOProcManager:
         wake = self.on_kv_progress
         if wake is None:
             return
-        is_empty = getattr(output, "is_empty", None)
-        if self._kv_progress_pending or not (callable(is_empty) and is_empty()):
+        if self._kv_progress_pending or not output.is_empty():
             self._kv_progress_pending = True
             wake()
 
