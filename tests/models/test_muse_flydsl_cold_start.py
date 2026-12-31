@@ -128,6 +128,55 @@ def test_router_post_load_respects_preload_and_opt_out(
         assert layer.router_preproj_weight is merged
 
 
+def test_prefill_routes_warm_each_local_layout_once(stub_stack, monkeypatch):
+    model = stub_stack("atom.models.muse_spark.model")
+    routing = stub_stack("atom.model_ops.fused_moe_triton")
+    calls = []
+
+    def record(kind):
+        def launch(x, ids, *args):
+            calls.append((kind, tuple(ids.shape)))
+
+        return launch
+
+    monkeypatch.setattr(routing, "routing_from_dispatched", record("sort"))
+    monkeypatch.setattr(model, "muse_native_slots_ep", record("grouped"))
+    monkeypatch.setattr(model, "muse_native_slots_ep_combine", record("combine"))
+    experts = SimpleNamespace(
+        use_ep=True,
+        local_num_experts=64,
+        expert_map=torch.arange(257),
+        expert_mask=None,
+        w13_weight=None,
+        w2_weight=None,
+        w13_weight_scale=None,
+        w2_weight_scale=None,
+    )
+
+    def layer(kind):
+        return SimpleNamespace(
+            mlp=SimpleNamespace(
+                experts=experts,
+                expert_dim=4,
+                ep_slots=kind,
+                top_k=8,
+                post_expert_norm=SimpleNamespace(effective_weight=None),
+                post_norm_eps=1e-5,
+            )
+        )
+
+    layers = [layer(k) for k in ("bf16", "bf16", "", "mxfp4", "mxfp4-rows")]
+    model._warmup_ep_routes(layers, 16384)
+    assert len(calls) == len(set(calls)) < 64
+    for size in (1, 15, 16, 543, 544, 1055, 1056, 2079, 2080, 16384):
+        assert ("sort", (size, 8)) in calls
+        assert ("sort", (size * 8, 1)) in calls
+    for kind in ("grouped", "combine"):
+        assert (kind, (128, 8)) in calls
+        assert (kind, (16384, 8)) in calls
+    assert model._prefill_route_sizes(1, 8, 256) == [1]
+
+
 @pytest.fixture(autouse=True)
 def _no_cuda_stream(monkeypatch):
     # CPU host: the kernel never runs, the stand-in launcher ignores the stream.

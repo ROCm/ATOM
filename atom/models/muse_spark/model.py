@@ -1354,6 +1354,81 @@ class _LanguageModelHolder(nn.Module):
         )
 
 
+def _prefill_route_sizes(num_tokens: int, top_k: int, num_experts: int) -> list[int]:
+    """Sample small, aligned and tail chunks, including the block_m changes.
+
+    The BF16 sort grows block_m when gates // num_experts exceeds 16, 32
+    or 64. Include both sides of those changes and of the peak chunk. AITER
+    can still specialize an unseen intermediate CTA count on first use.
+    """
+    sizes = {1, 2, 15, 16, 17, 31, 32, 33, 128, 256, 512, 1024, 2048, 4096}
+    for block_m in (16, 32, 64):
+        first = ((block_m + 1) * num_experts + top_k - 1) // top_k
+        sizes.update((first - 1, first, first + 1))
+    sizes.update((num_tokens - 1, num_tokens))
+    return sorted(size for size in sizes if 0 < size <= num_tokens)
+
+
+def _warmup_ep_routes(layers, num_tokens: int) -> None:
+    """Warm one local expert of each routing layout, before any all-reduce."""
+    from atom.model_ops.fused_moe_triton import routing_from_dispatched
+
+    seen = set()
+    for layer in layers:
+        moe = layer.mlp
+        ex = moe.experts
+        if not ex.use_ep or ex.expert_map is None:
+            continue
+        key = (moe.ep_slots, moe.top_k, ex.local_num_experts, ex.expert_map.numel())
+        if key in seen:
+            continue
+        seen.add(key)
+        device = ex.expert_map.device
+        sizes = _prefill_route_sizes(
+            num_tokens, moe.top_k, max(1, ex.expert_map.numel() - 1)
+        )
+        ids = torch.arange(num_tokens * moe.top_k, device=device, dtype=torch.int32)
+        ids = ids.remainder_(moe.top_k).view(num_tokens, moe.top_k)
+        if moe.ep_slots.startswith("mxfp4"):
+            # Grouped EP has its own sort. Exercise its actual local entry point
+            # with scratch activations, without calling the layer's collective.
+            for size in sorted({1, min(128, num_tokens), num_tokens}):
+                x = torch.zeros(
+                    (size, moe.expert_dim), device=device, dtype=torch.bfloat16
+                )
+                args = (
+                    ex.w13_weight,
+                    ex.w2_weight,
+                    ex.w13_weight_scale,
+                    ex.w2_weight_scale,
+                    ex.expert_mask,
+                )
+                if moe.ep_slots == "mxfp4-rows":
+                    muse_native_slots_ep_combine(
+                        x,
+                        ids[:size],
+                        torch.ones_like(ids[:size], dtype=torch.float32),
+                        *args,
+                        moe.post_expert_norm.effective_weight,
+                        moe.post_norm_eps,
+                    )
+                else:
+                    muse_native_slots_ep(x, ids[:size], *args)
+            continue
+        weights = torch.ones_like(ids, dtype=torch.float32)
+        # The expanded fallback routes one expert per row. Native BF16 keeps
+        # the original top-k dimension, a compile-time key in ep_sort_routing.
+        width = moe.top_k if moe.ep_slots == "bf16" else 1
+        for size in sizes:
+            routing_from_dispatched(
+                weights[:size].view(-1, width),
+                ids[:size].view(-1, width),
+                ex.expert_map,
+                ex.local_num_experts,
+                None,
+            )
+
+
 class MuseSparkForConditionalGeneration(nn.Module):
     packed_modules_mapping: ClassVar[dict[str, tuple[str, str]]] = {
         "q_proj": ("qkv_proj", "q"),
@@ -1391,17 +1466,15 @@ class MuseSparkForConditionalGeneration(nn.Module):
         return self.model.language_model
 
     @torch.inference_mode()
-    def warmup_prefill_kernels(self, rows: int) -> None:
-        if get_gfx_runtime() != "gfx1250":
-            return
+    def warmup_prefill_kernels(self, rows: int) -> bool:
+        if get_gfx_runtime() != "gfx1250" or rows <= 0:
+            return False
         # First-loading a HIP module while another rank is waiting in a GPU
         # collective can deadlock. Load the prefill projection kernels locally
         # on every rank before entering the target's first collective.
-        from aiter.dist.parallel_state import get_tp_group
-
         attn = self.language_model.layers[0].self_attn
         if attn.o_proj.weight.dtype != torch.bfloat16:
-            return
+            return False
         projections = [attn.o_proj.weight]
         if attn.qkvg_weight is not None:
             projections.append(attn.qkvg_weight)
@@ -1428,28 +1501,8 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     moe.multiplier,
                     moe.route_scale,
                 )
-        if moe.experts.use_ep and moe.experts.expert_map is not None:
-            # AITER specializes the EP histogram by gate-CTA count. Real
-            # chunked prefills occupy shapes outside the decode graph sweep.
-            # Warm with local scratch before any rank queues a collective.
-            from atom.model_ops.fused_moe_triton import routing_from_dispatched
-
-            gates = rows * moe.top_k
-            ids = torch.zeros(
-                (gates, 1), device=attn.o_proj.weight.device, dtype=torch.int32
-            )
-            weights = torch.ones_like(ids, dtype=torch.float32)
-            for n in range(1, rows + 1):
-                count = n * moe.top_k
-                routing_from_dispatched(
-                    weights[:count],
-                    ids[:count],
-                    moe.experts.expert_map,
-                    moe.experts.w13_weight.shape[0],
-                    None,
-                )
-        torch.cuda.synchronize()
-        torch.distributed.barrier(group=get_tp_group().cpu_group)
+        _warmup_ep_routes(self.language_model.layers, rows)
+        return True
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.language_model.get_input_embeddings(input_ids)

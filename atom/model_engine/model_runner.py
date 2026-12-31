@@ -1911,7 +1911,16 @@ class ModelRunner:
         model = getattr(self, "model", None)
         warmup_kernels = getattr(model, "warmup_prefill_kernels", None)
         if warmup_kernels is not None:
-            warmup_kernels(total_tokens_num)
+            kernel_start = time.perf_counter()
+            if warmup_kernels(total_tokens_num):
+                torch.cuda.synchronize()
+                for group in _forward_cpu_groups():
+                    torch.distributed.barrier(group=group)
+                logger.info(
+                    "Prefill kernel warmup including peer sync: %.3f s (%d tokens)",
+                    time.perf_counter() - kernel_start,
+                    total_tokens_num,
+                )
 
         dummy_batch = ScheduledBatch(
             seqs=seqs,
