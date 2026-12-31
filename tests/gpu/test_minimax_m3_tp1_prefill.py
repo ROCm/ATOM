@@ -3,11 +3,11 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """MiniMax-M3.1 TP1 prefill path (atom/model_ops/minimax_m3/tp1_prefill.py):
-the MoE layer's hand-off in the model; on a gfx950 GPU, each op (ATOM's
-Triton / Gluon build) against the generic path it replaces, byte for byte.
-Where it runs and the ops' fake shapes are in
-tests/test_minimax_m3_tp1_prefill.py."""
+on a gfx950 GPU, each op (ATOM's Triton / Gluon build) against the generic
+path it replaces, byte for byte. Where it runs, the ops' fake shapes and the
+MoE layer's hand-offs are in tests/test_minimax_m3_tp1_prefill.py."""
 
+import collections
 import copy
 import functools
 from types import SimpleNamespace
@@ -51,73 +51,6 @@ def test_a_moe_layer_defers_its_fold_only_to_a_fused_next_layer():
     assert [layer.tp1_defer for layer in layers] == [False, False, False, True, False]
 
 
-def _fake_ops(monkeypatch, seen):
-    def rec(name, out):
-        def op(*args):
-            seen.append((name, args))
-            return out(*args)
-
-        monkeypatch.setattr(T, name, op)
-
-    rec("linear_bf16", lambda x, w, ws: x.new_full((x.shape[0], w.shape[0]), 1.0))
-    rec("linear_q", lambda xq, xs, w, ws: xq.new_full((xq.shape[0], w.shape[0]), 1.0))
-    rec("norm_mxfp8", lambda x, s, res, w, eps: (res + 1, res, res))
-    rec("norm_moe_input", lambda x, res, w, eps: (x, res + 2, x, x, x, x))
-    rec("moe_ffn", lambda x, q8, s8, q4, s4, logits, name: (x + 3, x + 4))
-    rec("mlp", lambda q8, s8, name: q8 + 5)
-    rec("materialize", lambda r, s: r * 2 + s)
-
-
-def _moe_layer(defer: bool):
-    """A MoE layer of hidden 8 and 4 q columns, as `_forward_tp1` reads it."""
-
-    def linear(n, k):
-        return SimpleNamespace(weight=SimpleNamespace(shape=(n, k)), weight_scale=None)
-
-    norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
-    return SimpleNamespace(
-        self_attn=SimpleNamespace(
-            q_size=4,
-            qkv_proj=linear(12, 8),
-            o_proj=linear(8, 4),
-            attend=lambda positions, qkv: qkv[:, :4],
-        ),
-        input_layernorm=norm,
-        post_attention_layernorm=norm,
-        is_moe_layer=True,
-        block_sparse_moe=SimpleNamespace(gate=lambda x: x),
-        tp1_defer=defer,
-        tp1_ffn_name="model.layers.1.tp1_ffn",
-    )
-
-
-@pytest.mark.parametrize("defer", [True, False])
-def test_a_moe_layer_hands_on_its_pair_or_folds_it(monkeypatch, defer):
-    seen = []
-    _fake_ops(monkeypatch, seen)
-    layer = _moe_layer(defer)
-    pair = (torch.zeros(3, 8), torch.ones(3, 8))
-    out, residual = model.MiniMaxM3DecoderLayer._forward_tp1(
-        layer, None, pair, torch.zeros(3, 8), False
-    )
-    # the previous MoE layer's pair reaches the input norm unfolded
-    name, args = seen[0]
-    assert name == "norm_mxfp8" and args[0] is pair[0] and args[1] is pair[1]
-    assert [n for n, _ in seen] == [
-        "norm_mxfp8",
-        "linear_q",
-        "linear_bf16",
-        "norm_moe_input",
-        "moe_ffn",
-    ] + ([] if defer else ["materialize"])
-    # o_proj gives 1s, the MoE (1 + 3, 1 + 4): the pair, or 4 * 2 + 5 folded
-    if defer:
-        assert [float(t[0, 0]) for t in out] == [4.0, 5.0]
-    else:
-        assert torch.equal(out, torch.full((3, 8), 13.0))
-    assert torch.equal(residual, torch.full((3, 8), 3.0))
-
-
 def test_dspark_taps_fold_a_deferred_pair(monkeypatch):
     monkeypatch.setattr(T, "materialize", lambda r, s: r * 2 + s)
     monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -140,6 +73,12 @@ _MS = (1, 1000, 3001, 8192)
 @pytest.fixture
 def dev():
     return "cuda"
+
+
+@pytest.fixture
+def summed_routes(monkeypatch):
+    """Every bucket's MoE recorded as handing on the summed routed rows."""
+    monkeypatch.setattr(T, "_ROUTE_MODE", collections.defaultdict(bool))
 
 
 def _acts(m, h, seed, dev, scale=1.0):
@@ -165,7 +104,7 @@ def _generic_norm(h, residual):
 
 @gfx950
 @pytest.mark.parametrize("m", _MS)
-def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, m):
+def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, summed_routes, m):
     h = 6144
     x, s, res = (_acts(m, h, seed, dev) for seed in (0, 1, 2))
     for shared in (None, s):
@@ -365,7 +304,7 @@ def test_mlp_equals_the_generic_mlp(dev, inter, m):
 @pytest.fixture(scope="module")
 def moe_layer():
     """A MiniMax-M3.1 MoE layer's MXFP4 experts (128 x 6144 x 3072) as
-    Mxfp4MoEMethod holds them on gfx950, its raw w2, and the method's flags."""
+    Mxfp4MoEMethod holds them on gfx950, and the method's flags."""
     e, h, inter, dev = 128, 6144, 3072, "cuda"
     g = torch.Generator(device=dev).manual_seed(0)
 
@@ -417,7 +356,7 @@ def moe_layer():
     for name in ("fused_moe_extra_args", "activation_dtype"):
         fn = getattr(Mxfp4MoEMethod, name)
         setattr(method, name, functools.partial(fn, method))
-    return SimpleNamespace(layer=layer, method=method, w2_raw=(w2_q, w2_s))
+    return SimpleNamespace(layer=layer, method=method)
 
 
 @gfx950
@@ -446,33 +385,41 @@ def _routing(m, seed, two_hot):
     return weights, ids
 
 
-def _routes(moe_layer, x, weights, ids, prequant):
+def _routes(moe_layer, x, weights, ids, prequant, n):
     m, h = x.shape
     q4 = s4 = None
     if prequant:
         q4, s4 = per_1x32_f4_quant(x, quant_dtype=dtypes.fp4x2, shuffle=False)
         s4 = s4.view(torch.float8_e8m0fnu)
     routes = torch.full((m, 4, h), float("nan"), dtype=torch.bfloat16, device="cuda")
-    ntok = torch.tensor([m], dtype=torch.int32, device="cuda")
+    ntok = torch.tensor([n], dtype=torch.int32, device="cuda")
     used = Mxfp4MoEMethod.apply_route_rows(
-        moe_layer.method, moe_layer.layer, x, q4, s4, weights, ids, ntok, routes, True
+        moe_layer.method, moe_layer.layer, x, q4, s4, weights, ids, ntok, routes
     )
     return used, routes
 
 
 @gfx950
-@pytest.mark.parametrize("m", (1000, 3001, 5000, 8192, 16384, 20000))
-def test_moe_route_rows_fold_to_the_generic_moe_output(dev, moe_layer, m, monkeypatch):
+@pytest.mark.parametrize(
+    "m, n",
+    [(m, m) for m in (1000, 3001, 5000, 8192, 16384, 20000)] + [(3072, 2500)],
+)
+def test_moe_route_rows_fold_to_the_generic_moe_output(
+    dev, moe_layer, m, n, monkeypatch
+):
     """Route rows (the reduce GEMM2 in aiter's 4096+ buckets, its 128x128 tile in
-    the 32768 one) or the summed
-    output, with and without the post norm's MXFP4 input: folded with a shared
-    output they give the generic MoE's ``routed * 2 + shared``."""
+    the 32768 one) or the summed output, with and without the post norm's MXFP4
+    input: folded with a shared output, the first ``n`` (scheduled) rows give
+    the generic MoE's ``routed * 2 + shared``. A padded graph (3072 rows, 2500
+    scheduled, ids -1 after them) leaves the rows past the scheduled count
+    unwritten: they keep the caller's NaN and are not compared."""
     monkeypatch.setattr(T, "_ROUTE_MODE", {})
     lay = moe_layer.layer
     for seed in (0, 1):
         x, shared = _acts(m, 6144, seed, dev, 0.25), _acts(m, 6144, seed + 9, dev)
         two_hot = get_padded_M(m) < 4096
         weights, ids = _routing(m, seed, two_hot=two_hot)
+        ids[n:] = -1
         want = fused_moe(
             x,
             lay.w13_weight,
@@ -484,12 +431,12 @@ def test_moe_route_rows_fold_to_the_generic_moe_output(dev, moe_layer, m, monkey
             quant_type=QuantType.per_1x32,
             w1_scale=lay.w13_weight_scale,
             w2_scale=lay.w2_weight_scale,
-            num_local_tokens=torch.tensor([m], dtype=torch.int32, device=dev),
+            num_local_tokens=torch.tensor([n], dtype=torch.int32, device=dev),
             gate_mode=GateMode.SEPARATED.value,
             swiglu_limit=7.0,
         )
         for prequant in (False, True):
-            used, routes = _routes(moe_layer, x, weights, ids, prequant)
+            used, routes = _routes(moe_layer, x, weights, ids, prequant, n)
             # Four-hot routing compares bytes only on the reduce GEMM2's route
             # rows; its atomic-sum fallback adds them in any order.
             assert used or two_hot, (
@@ -497,13 +444,14 @@ def test_moe_route_rows_fold_to_the_generic_moe_output(dev, moe_layer, m, monkey
                 "this bucket (ROCm/aiter#9060)"
             )
             T._ROUTE_MODE[get_padded_M(m)] = used
-            assert _bytes_equal(T.materialize(routes, shared), want * 2 + shared)
+            got = T.materialize(routes, shared)[:n]
+            assert _bytes_equal(got, (want * 2 + shared)[:n])
             if used:
-                assert not torch.isnan(routes.float()).any()
+                assert not torch.isnan(routes[:n].float()).any()
 
 
 @gfx950
-def test_the_ops_compile_to_the_eager_bytes(dev):
+def test_the_ops_compile_to_the_eager_bytes(dev, summed_routes):
     """The fake impls under torch.compile (dynamic rows): the traced chain gives
     the eager bytes."""
     h = 6144

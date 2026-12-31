@@ -195,7 +195,7 @@ _ROUTE_MODE: dict[int, bool] = {}
 def _routed_input(routed: torch.Tensor, m: int, h: int):
     """``routed`` [m, 4, h] as norm_mx reads it: (whether the route rows are
     summed first, the rows or their sum in the first m * h elements)."""
-    if _ROUTE_MODE.get(get_padded_M(m), False):
+    if _ROUTE_MODE[get_padded_M(m)]:
         return True, routed
     return False, routed.view(-1)[: m * h].view(m, h)
 
@@ -394,15 +394,13 @@ def _moe_ffn(
     routes = torch.empty((m, _TOPK, h), dtype=_BF16, device=x.device)
     shared = mlp_forward(moe.shared_experts, q8, s8)
     bucket = get_padded_M(m)
-    fp4 = bucket >= _ROUTE_MIN_PADDED_M  # route_bucket(m), one lookup
-    _ROUTE_MODE[bucket] = moe.experts.forward_route_rows(
-        x,
-        router_logits,
-        q4.view(torch.float4_e2m1fn_x2) if fp4 else None,
-        s4.view(_E8M0) if fp4 else None,
-        routes,
-        allow_routes=fp4,
-    )
+    if bucket >= _ROUTE_MIN_PADDED_M:  # route_bucket(m), one lookup
+        _ROUTE_MODE[bucket] = moe.experts.forward_route_rows(
+            x, router_logits, q4.view(torch.float4_e2m1fn_x2), s4.view(_E8M0), routes
+        )
+    else:
+        moe.experts(x, router_logits, out=routes.view(-1)[: m * h].view(m, h))
+        _ROUTE_MODE[bucket] = False
     return routes, shared
 
 

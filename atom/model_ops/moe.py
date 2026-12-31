@@ -2397,21 +2397,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         topk_ids: torch.Tensor,
         scheduled_tokens_gpu: torch.Tensor | None,
         routes: torch.Tensor,
-        allow_routes: bool,
     ) -> bool:
         """The routed experts of ``x`` into ``routes`` [M, top_k, H], for a
-        caller that sums the routes itself. Where ``allow_routes`` and aiter's
-        stage 2 for these routes takes ``per_slot`` (``supports_stage2_overrides``),
-        it writes each route's weighted bf16 row: True. Summed in slot order they
-        give the bytes of a "reduce" GEMM2's output (aiter's moe_reduction order).
-        Otherwise the summed output fills the first M*H elements: False.
+        caller that sums the routes itself. Where aiter's stage 2 for these
+        routes takes ``per_slot`` (``supports_stage2_overrides``), it writes each
+        route's weighted bf16 row: True. Summed in slot order they give the bytes
+        of a "reduce" GEMM2's output (aiter's moe_reduction order). Otherwise the
+        summed output fills the first M*H elements: False. Rows past
+        ``scheduled_tokens_gpu`` are not written.
         ``x_fp4`` / ``x_fp4_scale``: ``x`` in aiter's per-1x32 MXFP4, used where
         aiter's activations for this layer and M are MXFP4 (`activation_dtype`)."""
         m, h = x.shape
         reduced = routes.view(-1)[: m * h].view(m, h)
         if (
-            not allow_routes
-            or self.fused_experts is not None
+            self.fused_experts is not None
             or self.use_triton
             or self.fp8_activations
             or layer.apply_router_weight_on_input
@@ -6388,20 +6387,13 @@ class FusedMoE(torch.nn.Module):
         x_fp4: torch.Tensor | None,
         x_fp4_scale: torch.Tensor | None,
         routes: torch.Tensor,
-        allow_routes: bool,
     ) -> bool:
         """`forward_impl`'s routing (`_route`), then
         `Mxfp4MoEMethod.apply_route_rows`, which says what lands in ``routes``.
         For MXFP4 experts that are the rank's whole MoE: no TP, DP, EP or PCP,
-        so nothing to gather, combine or reduce."""
-        parallel = self.moe_parallel_config
-        if (
-            self.tp_size > 1
-            or self.dp_size > 1
-            or self.use_ep
-            or parallel.pcp_merge
-            or parallel.dp_logical_ratio > 1
-        ):
+        so nothing to gather, combine or reduce (a PCP merge or a DP-logical
+        split implies TP > 1 or EP)."""
+        if self.tp_size > 1 or self.dp_size > 1 or self.use_ep:
             raise NotImplementedError(
                 "forward_route_rows runs one rank's whole MoE: no TP, DP, EP or PCP"
             )
@@ -6423,7 +6415,6 @@ class FusedMoE(torch.nn.Module):
             topk_ids,
             pass_scheduled_tokens_gpu(topk_ids.shape[0]),
             routes,
-            allow_routes,
         )
 
     def combine_accepts_shared(self, rows: int) -> bool:
