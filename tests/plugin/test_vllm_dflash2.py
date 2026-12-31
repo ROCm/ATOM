@@ -327,6 +327,7 @@ def test_plugin_draft_names_the_targets_it_serves_for_a_vllm_native_target(
     profile): building the draft refuses by name, not by a bare assertion.
     Built through the constructor, so it pins the constructor's use of the
     check."""
+    import atom.plugin.vllm.models.dflash2 as wrapper
 
     def current_atom_config():
         if atom_config == "unset":
@@ -342,9 +343,14 @@ def test_plugin_draft_names_the_targets_it_serves_for_a_vllm_native_target(
             torch.bfloat16,
             atom_config=current_atom_config,
         )
-    # Only the targets the plugin can serve are named: Kimi's profile has an
-    # MLA draft, which the plugin's Qwen3 GQA decoder cannot build.
-    assert "Kimi" not in str(refusal.value)
+    # Only the targets the plugin can serve are named, each once: Kimi's
+    # profile has an MLA draft, which the plugin's Qwen3 GQA decoder cannot
+    # build, and several profile identities share an architecture.
+    message = str(refusal.value)
+    assert "Kimi" not in message
+    for architecture in wrapper.PLUGIN_DRAFT_TARGETS:
+        assert message.count(architecture) == 1
+    assert "Qwen3_5ForConditionalGeneration" in wrapper.PLUGIN_DRAFT_TARGETS
 
 
 def test_plugin_draft_refuses_a_profile_with_an_mla_draft(monkeypatch):

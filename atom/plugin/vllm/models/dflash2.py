@@ -36,6 +36,20 @@ from atom.spec_decode.dflash2_contract import (
 
 logger = logging.getLogger("atom")
 
+# The targets this plugin drafts for: a GQA profile's architectures that the
+# plugin registers, once each, sorted.
+PLUGIN_DRAFT_TARGETS = tuple(
+    sorted(
+        {
+            architecture
+            for profile in DFLASH2_PROFILES
+            if not profile.is_mla
+            for architecture in profile.target_architectures
+            if architecture in _VLLM_MODEL_REGISTRY_OVERRIDES
+        }
+    )
+)
+
 
 def target_dflash2_profile():
     """The profile the ATOM-built target's ``Config`` admitted for this pair.
@@ -53,13 +67,6 @@ def target_dflash2_profile():
     speculative_config = atom_config.speculative_config if atom_config else None
     profile = speculative_config.dflash2_profile if speculative_config else None
     if profile is None or profile.is_mla:
-        targets = sorted(
-            architecture
-            for p in DFLASH2_PROFILES
-            if not p.is_mla
-            for architecture in p.target_architectures
-            if architecture in _VLLM_MODEL_REGISTRY_OVERRIDES
-        )
         reason = (
             f"profile {profile.profile_id} has an MLA draft"
             if profile is not None
@@ -68,7 +75,7 @@ def target_dflash2_profile():
         raise ValueError(
             f"The ATOM vLLM plugin's {DRAFT_ARCHITECTURE} drafts only for a "
             "target ATOM builds with a registered GQA DFlash2 profile, one of "
-            f"{', '.join(targets)}; {reason}. Set "
+            f"{', '.join(PLUGIN_DRAFT_TARGETS)}; {reason}. Set "
             "ATOM_DISABLE_VLLM_PLUGIN=1 to serve vLLM's own DFlash2 draft."
         )
     return profile
