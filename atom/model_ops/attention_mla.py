@@ -4052,9 +4052,7 @@ class MLAAttention(nn.Module):
             if (
                 qrep_enabled
                 and context.is_prefill
-                and isinstance(
-                    attn_metadata.dcp_sparse_prefill_kv, dsa_row_parallel.DsaRowParallel
-                )
+                and attn_metadata.dsa_row_parallel is not None
             ):
                 # The step's third DCP sparse prefill transport: it projects
                 # this rank's rows from q itself.

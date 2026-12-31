@@ -205,9 +205,10 @@ class NopeQTail:
     byte the same q_out and cache: the absorb rounds to BF16 first in both,
     and the rope is the identity (AITER ropes only owned rows, which NoPE
     makes moot). `select_decode_q_writer` picks it from the layer's absorb
-    decision; a step it cannot take (no QREP, an empty cache, a q dtype other
-    than the cache's, a row count off the step's) returns None and keeps the
-    default path."""
+    decision; a step it cannot take (no QREP, a step the absorb declines --
+    an empty cache, or a q_out that is not FP8, the dtype of the FP8 cache
+    `select_decode_q_writer` requires -- or a row count off the step's)
+    returns None and keeps the default path."""
 
     _logged = False
 
@@ -222,10 +223,7 @@ class NopeQTail:
     def eligible(layer, q, positions, kv_cache, attn_metadata, use_qrep) -> bool:
         return (
             use_qrep
-            # The per-step half of `MLAAttention._absorb_into_q_out`; over the
-            # FP8 cache, a dtype_q equal to its dtype is the FP8 q_out.
-            and kv_cache.numel() > 0
-            and kv_cache.dtype == attn_metadata.dtype_q
+            and layer._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
             and attn_metadata.slot_mapping.numel() == q.shape[0]
             and positions.numel() == q.shape[0]
         )

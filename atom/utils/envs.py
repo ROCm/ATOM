@@ -885,12 +885,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
-    # DSA MTP verify decode: skip the step's dense persistent MLA plan when no
-    # layer decodes off it (no dense MLA layer in the target, nor in a drafter
-    # that decodes under the target's metadata). Off by default.
-    "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN": lambda: _flag_env(
-        "ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "0"
-    ),
     # DSA MTP verify decode under DCP: keep the target's native per-token MLA
     # template in its buffers while the step's geometry repeats, instead of
     # planning it again; the layers rewrite only its items' KV ranges.

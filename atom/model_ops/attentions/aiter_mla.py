@@ -121,6 +121,7 @@ from atom.utils.forward_context import (
     Context,
     get_forward_context,
 )
+from atom.utils.region_graph import TokenGraph
 from atom.utils.tbo import NUM_TBO_UBATCHES, UBatchSlice
 
 from .backends import (
@@ -141,7 +142,6 @@ from .token_layout.slots import slot_mapping
 logger = logging.getLogger("atom")
 
 # Read once at import: fixed for the process, and the builder plans every step.
-SKIP_UNREAD_DENSE_PLAN = envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
 SPARSE_MTP_PLAN_REUSE = envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE
 
 
@@ -523,8 +523,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     _indexer_fp4 = False
     mtp_keeps_selection = False
     kv_format = None
-    # True or False once decided; None until the first prefill.
-    _dsa_row_parallel: bool | None = False
     _dsa_row_parallel_logged = False
 
     def _global_num_draft_layers(self) -> int:
@@ -823,8 +821,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     sparse_metadata_rebuild=self.sparse_dcp_metadata_rebuild,
                 ),
             )
-        # Decided at the first prefill (`_resolve_dsa_row_parallel`).
-        self._dsa_row_parallel = None
 
         max_seqlen_qo = getattr(model_runner, "num_spec_tokens", 0) + 1
         (
@@ -2716,14 +2712,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         ]
 
     @functools.cached_property
-    def _has_dense_mla_layer(self) -> bool:
-        """Whether a layer of `_target_mla_layers` is dense. A cached sparse
-        prefill then still builds the dense cached-prefix metadata (that layer
-        takes the dense branch even on a sparse step). With
-        ATOM_MLA_SKIP_UNREAD_DENSE_PLAN, a sparse MTP verify step that is not a
-        dummy run plans the dense persistent MLA work only when this and
-        `_sparse_verify_reads_dense_plan` both hold; dummy runs and capture
-        follow the latter alone. No MLA layer found answers yes."""
+    def _has_dense_prefill_layer(self) -> bool:
+        """Whether an MLA layer that forwards under a prefill's metadata
+        (`_target_mla_layers`) is dense, so takes the dense cached-prefix
+        branch even on a sparse step. No MLA layer found answers yes."""
         impls = self._target_mla_layers
         return not impls or any(not impl.is_sparse_mla for impl in impls)
 
@@ -2964,15 +2956,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             local_heads=kv_plan is not None,
         )
 
-    def _resolve_dsa_row_parallel(self) -> bool:
+    @functools.cached_property
+    def _dsa_row_parallel(self) -> bool:
         """Whether this builder plans row-parallel DSA prefill steps
-        (`ATOM_DSA_ROW_PARALLEL_PREFILL`), decided once at the first prefill:
-        the memory profile's dummy run, after the weights load and before any
-        live step. Every consumer reads this answer: the builder's steps, and
-        each sparse MLA layer, which it turns on (`dsa_row_parallel.turn_on`)
-        for the profile's hold. Warns when the switch is on and this
-        configuration or a layer cannot run it. Every DCP rank runs the same
-        model, so every rank answers alike."""
+        (`ATOM_DSA_ROW_PARALLEL_PREFILL`), decided once at the first prefill
+        (`_finish_prefill_batch` asks first): the memory profile's dummy run,
+        after the weights load and before any live step. Every consumer reads
+        this answer: the builder's steps, and each sparse MLA layer, which it
+        turns on (`dsa_row_parallel.turn_on`) for the profile's hold. Warns
+        when the switch is on and this configuration or a layer cannot run it.
+        Every DCP rank runs the same model, so every rank answers alike."""
         if not envs.ATOM_DSA_ROW_PARALLEL_PREFILL:
             return False
         why = dsa_row_parallel.builder_blocker(
@@ -3004,13 +2997,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         for impl in sparse:
             dsa_row_parallel.turn_on(impl)
         self._dsa_row_parallel_kv_max_rows = dcp_sparse_prefill_kv_max_tokens_env()
-        # A step a prefill token graph holds replays the recording, which runs
-        # the default path: the largest bucket the runner records.
-        self._dsa_row_parallel_graph_rows = (
-            max(self.model_runner.prefill_token_buckets(), default=0)
-            if self.supports_token_graph
-            else 0
-        )
         # The "kv" transport warms the same index kernel at init unless it is
         # off; dummy runs build no plan, so the first live step would JIT it.
         if self._dcp_sparse_prefill_mode == "q":
@@ -3022,9 +3008,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         logger.info(
             "Row-parallel DSA prefill: steps of >= %d new tokens, past the "
-            "prefill token-graph buckets (%d), and <= %d gathered KV rows",
+            "recorded prefill token-graph buckets, and <= %d gathered KV rows",
             dsa_row_parallel.MIN_TOKENS,
-            self._dsa_row_parallel_graph_rows,
             self._dsa_row_parallel_kv_max_rows,
         )
         return True
@@ -3048,7 +3033,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             or tokens < dsa_row_parallel.MIN_TOKENS
             # A prefill a token graph holds replays the recording, which runs
             # the default path.
-            or tokens <= self._dsa_row_parallel_graph_rows
+            or TokenGraph.bucket(tokens, "prefill") is not None
             or attn_metadata.ubatches
             or staged.pcp_split
             # The indexer scores the index rows' split: one row a token.
@@ -3111,8 +3096,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
         sparse_mtp_templates.forget()
         super()._finish_prefill_batch(batch, attn_metadata, prefix)
-        if self._dsa_row_parallel is None:
-            self._dsa_row_parallel = self._resolve_dsa_row_parallel()
+        # Asked at every prefill, a dummy one with no sparse step included, so
+        # the memory profile's decides it (`_dsa_row_parallel`).
+        row_parallel_on = self._dsa_row_parallel
         bs = batch.scheduled_bs
         var = self.model_runner.forward_vars
         staged = self._sparse_prefill_staged.pop(prefix)
@@ -3128,12 +3114,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
             row_parallel = (
                 self._dsa_row_parallel_step(batch, attn_metadata, staged, split)
-                if self._dsa_row_parallel and not prefix
+                if row_parallel_on and not prefix
                 else None
             )
             if row_parallel is not None:
                 # The step's DCP sparse prefill transport: rows.
-                attn_metadata.dcp_sparse_prefill_kv = row_parallel
+                attn_metadata.dsa_row_parallel = row_parallel
             elif self._dcp_sparse_prefill_mode == "q":
                 self._sparse_prefill_work_plan(
                     attn_metadata,
@@ -3173,7 +3159,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if (
             attn_metadata.has_cached
             and attn_metadata.run_sparse
-            and not self._has_dense_mla_layer
+            and not self._has_dense_prefill_layer
         ):
             return
 
@@ -4429,18 +4415,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             # layer decodes on the persistent kernel
             # (`_sparse_verify_reads_dense_plan`); otherwise its buffers are
             # attached unplanned, saving a planner launch over the full
-            # context every verify step. ATOM_MLA_SKIP_UNREAD_DENSE_PLAN also
-            # skips it when only a block drafter such as DSpark has a dense
-            # layer: it plans its own block.
+            # context every verify step.
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
-                running_bs,
-                max_seqlen_q,
-                build=self._sparse_verify_reads_dense_plan
-                and (
-                    not SKIP_UNREAD_DENSE_PLAN
-                    or batch.is_dummy_run
-                    or self._has_dense_mla_layer
-                ),
+                running_bs, max_seqlen_q, build=self._sparse_verify_reads_dense_plan
             )
             # Plan the sparse per-token work over the REAL tokens only, as the
             # cprr branch below does for its requests. This plan is not the
@@ -4498,14 +4475,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         attn_metadata.mtp_index_rows = self._mtp_index_rows(attn_metadata.index_rows)
 
-    def _decode_runs_persistent(self, *, dense_layers_only: bool = False) -> bool:
+    def _decode_runs_persistent(
+        self, *, dense_layers_only: bool = False, skip=()
+    ) -> bool:
         """Whether any MLA layer decodes on the persistent kernel over the
         step's dense work plan (`MLAAttention.decode_is_persistent`); with
-        ``dense_layers_only``, any such layer that is not sparse."""
+        ``dense_layers_only``, any such layer that is not sparse. Layers in
+        ``skip`` do not count."""
         sfc = self.model_runner.config.compilation_config.static_forward_context
         return any(
             isinstance(impl := getattr(module, "impl", None), MLAAttention)
             and not (dense_layers_only and impl.is_sparse_mla)
+            and impl not in skip
             and impl.decode_is_persistent()
             for module in sfc.values()
         )
@@ -4523,11 +4504,21 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         MTP drafter's step 0, which keeps the target's query width. The
         draft's later steps do not inherit the plan either:
         `prepare_mtp_decode` replans the same buffers from scratch
-        (`sparse_decode=True`) before they run. Every layer that runs a
-        forward is in `static_forward_context`, complete once the models are
-        built, so this is asked once, at the first verify capture or step;
-        both decide by it."""
-        return self._decode_runs_persistent(dense_layers_only=True)
+        (`sparse_decode=True`) before they run. A block drafter (DSpark) plans
+        its own block (`DSparkProposer._block_tail`), so its layers are not
+        readers either. A dummy run reads no plan (`MLAAttention.forward_impl`
+        returns first) and a capture records the reads a step replays, so both
+        take a step's answer. Every layer that runs a forward is in
+        `static_forward_context`, complete once the models are built, so this
+        is asked once, at the first verify capture or step; both decide by
+        it."""
+        drafter = getattr(self.model_runner, "drafter", None)
+        own_plan = (
+            set(drafter.model.modules())
+            if drafter is not None and drafter.is_block_drafter
+            else ()
+        )
+        return self._decode_runs_persistent(dense_layers_only=True, skip=own_plan)
 
     def _ubatch_decode_rows(self):
         return (*super()._ubatch_decode_rows(), "kv_last_page_lens")
@@ -4629,9 +4620,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             ]
         if is_sparse_mtp:
             # Two sets: sparse_mtp for sparse layers, and the dense set, planned
-            # by `_sparse_verify_reads_dense_plan` alone (a block drafter's dense
-            # layer counts); ATOM_MLA_SKIP_UNREAD_DENSE_PLAN narrows only
-            # `finish_decode`'s steps that are not dummy runs.
+            # only where a dense layer reads it, as `finish_decode` decides.
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
                 bs, max_q_len, build=self._sparse_verify_reads_dense_plan
             )

@@ -100,6 +100,7 @@ def runtime():
     ns.update(
         SPLIT_HEADS=stub_head_groups.SPLIT_HEADS,
         DECODE_TEMPLATE_MAX_ROWS=stub_head_groups.DECODE_TEMPLATE_MAX_ROWS,
+        head_group_rows=stub_head_groups.head_group_rows,
         _widest_work_buffers=stub_aiter_mla._widest_work_buffers,
         logger=stub_head_groups.logger,
     )
@@ -624,9 +625,7 @@ def test_finish_decode_plans_verify_at_the_captured_width(
     dense = []
     # Only a dense MLA layer on the persistent kernel reads the verify-width
     # dense plan; without one its buffers come unplanned.
-    builder = verify_builder(
-        layers, dense, sparse, block_ratio=1, _has_dense_mla_layer=True
-    )
+    builder = verify_builder(layers, dense, sparse, block_ratio=1)
     batch = SimpleNamespace(
         total_seqs_num_decode=3,
         total_tokens_num_decode=12,

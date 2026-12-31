@@ -2,12 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """A sparse MTP verify step plans the per-token `sparse_mtp_` work its sparse
-layers read; the dense plan next to it is read only by a dense MLA layer
-decoding under the target's metadata. #4794's rule leaves it unplanned
-when no dense MLA layer decodes on the persistent kernel; a block drafter's
-dense layer (DSpark) counts there. With ATOM_MLA_SKIP_UNREAD_DENSE_PLAN (off by
-default; the Kimi-K3.1 recipe sets it) the builder also leaves it unplanned when
-no target layer and no non-block drafter layer is dense.
+layers read; the dense plan next to it is read only by a dense MLA layer that
+decodes on the persistent kernel under the target's metadata
+(`_sparse_verify_reads_dense_plan`, #4794). A block drafter (DSpark) plans its
+own block, so its dense layer is no reader; a dummy run takes a step's answer.
 """
 
 import importlib.util
@@ -31,9 +29,11 @@ def _modules():
 
 
 def _mla(sparse: bool):
+    """An MLA layer that decodes on the persistent kernel."""
     impl = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(impl)
     impl.is_sparse_mla = sparse
+    impl.decode_is_persistent = lambda: True
     return impl
 
 
@@ -46,7 +46,21 @@ def _dspark():
 
 
 def _runner(model, drafter=None):
-    runner = SimpleNamespace(model=model)
+    """A runner whose `static_forward_context` holds every MLA layer of the
+    target and the drafter, as the models register them."""
+    models = [model] if drafter is None else [model, drafter.model]
+    layers = [
+        m for model in models for m in model.modules() if hasattr(m, "is_sparse_mla")
+    ]
+    sfc = {
+        f"layers.{i}.attn": SimpleNamespace(impl=impl) for i, impl in enumerate(layers)
+    }
+    runner = SimpleNamespace(
+        model=model,
+        config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=sfc)
+        ),
+    )
     if drafter is not None:
         runner.drafter = drafter
     return runner
@@ -65,10 +79,6 @@ def _finish(monkeypatch, runner, is_dummy_run=False):
     builder.block_ratio = 1
     built = []
     builder._attach_selection = lambda md: None
-    # #4794's rule (`_sparse_verify_reads_dense_plan`): whether a dense MLA
-    # layer decodes on the persistent kernel at all. DSpark's dense layer
-    # counts there, so it is True for every case below.
-    builder.__dict__["_sparse_verify_reads_dense_plan"] = True
     builder.set_mla_persistent_worker_buffers = lambda bs, q, build=True: (
         built.append(("dense" if build else "unplanned", bs, q))
         or {"work_indptr": "dense" if build else "unplanned"}
@@ -96,76 +106,46 @@ def _finish(monkeypatch, runner, is_dummy_run=False):
     return built, md
 
 
-def test_kimi_k3_dspark_skips_it(monkeypatch):
+@pytest.mark.parametrize("is_dummy_run", [False, True])
+def test_kimi_k3_dspark_skips_it(monkeypatch, is_dummy_run):
     """K3.1: every target MLA layer is sparse; DSpark plans its own block."""
-    monkeypatch.setattr(aiter_mla, "SKIP_UNREAD_DENSE_PLAN", True)
-    built, md = _finish(monkeypatch, _runner(_model(True, True), _dspark()))
+    runner = _runner(_model(True, True), _dspark())
+    built, md = _finish(monkeypatch, runner, is_dummy_run)
     assert built == [("unplanned", 4, 5), ("sparse", 15)]
     assert md.work_indptr == "unplanned"
     assert md.sparse_mtp_work_indptr == "sparse"
 
 
-@pytest.mark.parametrize("flag", [None, "0"])
-def test_switched_off_the_dense_plan_is_built(monkeypatch, flag):
-    """Off by default, as with the switch set to 0."""
-    if flag is None:
-        monkeypatch.delenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", raising=False)
-    else:
-        monkeypatch.setenv("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", flag)
-    from atom.utils import envs
-
-    monkeypatch.setattr(
-        aiter_mla, "SKIP_UNREAD_DENSE_PLAN", envs.ATOM_MLA_SKIP_UNREAD_DENSE_PLAN
-    )
-    built, md = _finish(monkeypatch, _runner(_model(True, True), _dspark()))
-    assert built == [("dense", 4, 5), ("sparse", 15)]
-    assert md.work_indptr == "dense"
-
-
-def test_a_dummy_run_still_builds_it(monkeypatch):
-    monkeypatch.setattr(aiter_mla, "SKIP_UNREAD_DENSE_PLAN", True)
-    runner = _runner(_model(True, True), _dspark())
-    built, _ = _finish(monkeypatch, runner, is_dummy_run=True)
-    assert built == [("dense", 4, 5), ("sparse", 15)]
-
-
 def _dense_reader(kind):
     if kind == "dense target layer":
         return _runner(_model(True, False), _dspark())
-    if kind == "dense non-block drafter":
-        drafter = SimpleNamespace(is_block_drafter=False, model=_model(False))
-        return _runner(_model(True), drafter)
-    return _runner(torch.nn.Linear(2, 2), _dspark())  # no MLA layer
+    drafter = SimpleNamespace(is_block_drafter=False, model=_model(False))
+    return _runner(_model(True), drafter)
 
 
-@pytest.mark.parametrize(
-    "kind", ["dense target layer", "dense non-block drafter", "no MLA layer"]
-)
+@pytest.mark.parametrize("kind", ["dense target layer", "dense non-block drafter"])
 def test_a_dense_reader_keeps_it(monkeypatch, kind):
-    monkeypatch.setattr(aiter_mla, "SKIP_UNREAD_DENSE_PLAN", True)
     built, md = _finish(monkeypatch, _dense_reader(kind))
     assert built == [("dense", 4, 5), ("sparse", 15)]
     assert md.work_indptr == "dense"
 
 
-def test_both_verify_plan_switches_default_off(monkeypatch):
-    """Generic switches: the Kimi-K3.1 recipe turns them on."""
+def test_the_plan_reuse_switch_defaults_off(monkeypatch):
+    """A generic switch: the Kimi-K3.1 recipe turns it on."""
     from atom.utils import envs
 
-    for name in ("ATOM_MLA_SKIP_UNREAD_DENSE_PLAN", "ATOM_MLA_SPARSE_MTP_PLAN_REUSE"):
-        monkeypatch.delenv(name, raising=False)
-        assert getattr(envs, name) is False
+    monkeypatch.delenv("ATOM_MLA_SPARSE_MTP_PLAN_REUSE", raising=False)
+    assert envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE is False
 
 
 @pytest.mark.parametrize("flag", ["0", "1"])
-@pytest.mark.parametrize("name", ["SKIP_UNREAD_DENSE_PLAN", "SPARSE_MTP_PLAN_REUSE"])
-def test_the_builder_module_reads_each_switch_at_import(monkeypatch, name, flag):
-    """The tests above set the module constants directly; this one imports the
+def test_the_builder_module_reads_the_switch_at_import(monkeypatch, flag):
+    """The other tests set the module constant directly; this one imports the
     builder's module afresh under the switch and reads the constant back."""
-    monkeypatch.setenv(f"ATOM_MLA_{name}", flag)
+    monkeypatch.setenv("ATOM_MLA_SPARSE_MTP_PLAN_REUSE", flag)
     probe = f"{aiter_mla.__package__}._aiter_mla_switch_probe"
     spec = importlib.util.spec_from_file_location(probe, aiter_mla.__file__)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, probe, module)
     spec.loader.exec_module(module)
-    assert getattr(module, name) is (flag == "1")
+    assert module.SPARSE_MTP_PLAN_REUSE is (flag == "1")

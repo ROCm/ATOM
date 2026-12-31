@@ -31,6 +31,8 @@ from atom.utils import forward_context
 with atom_without_aiter() as _load:
     mla = _load("atom.model_ops.attention_mla")
     base = _load("atom.model_ops.base_attention")
+    # What `on_scheduled_rows` pads with, which imports AITER when first asked.
+    _pad_rows = _load("atom.distributed.tp_rows")._pad_rows
 
 HEADS, NOPE, ROPE, V_DIM, LORA = 2, 8, 4, 8, 6
 
@@ -56,6 +58,7 @@ def step(monkeypatch):
     )
     monkeypatch.setattr(forward_context, "_forward_context", ctx)
     monkeypatch.setattr(mla, "pcp_is_enabled", lambda: False)
+    monkeypatch.setitem(base.on_scheduled_rows.__globals__, "_pad_rows", _pad_rows)
     return ctx
 
 
@@ -151,21 +154,17 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     assert not supports(1, sparse, kda_layer, pcp=2)
 
 
-def _replay(step, scheduled, prefill=True, token_graph=True, running=5):
+def _replay(step, scheduled, prefill=True, token_graph=True, running=5, dummy=False):
     """A live prefill step of ``scheduled`` rows; ``token_graph``: one padded
-    to a recorded bucket of ``running`` rows. Its metadata's KV slots are the
-    bucket's."""
+    to a recorded bucket of ``running`` rows, which replays it (the forward
+    context's `tr_graph`). Its metadata's KV slots are the bucket's."""
     step.context = SimpleNamespace(
         is_prefill=prefill,
-        is_dummy_run=False,
+        is_dummy_run=dummy,
         scheduled_tokens=scheduled,
         running_tokens=running,
-        forward_mode=(
-            None
-            if token_graph is None
-            else SimpleNamespace(prefill_token_graph=token_graph)
-        ),
     )
+    step.tr_graph = "replay" if token_graph else None
     step.attn_metadata = SimpleNamespace(slot_mapping=torch.tensor([4, 9, 7, -1, -1]))
     return step.attn_metadata
 
@@ -258,6 +257,7 @@ def _indexer_args():
     [
         (True, 3, 5, 3),  # a padded replay: the bucket's 5 rows cut to 3
         (False, 5, 5, 5),  # an eager prefill
+        (False, 3, 5, 5),  # rows past the scheduled ones, off a replay
         (True, 3, 8, 5),  # rows that are not the bucket's: another forward's
     ],
 )
@@ -338,41 +338,37 @@ def test_a_rope_indexer_ropes_a_padded_replays_live_positions(
 
 
 @pytest.mark.parametrize(
-    "prefill, dummy, token_graph, scheduled, running, rows, live",
+    "prefill, dummy, token_graph, scheduled, live",
     [
-        (True, False, True, 3, 5, 5, 3),  # a padded replay: the bucket cut to 3
-        (True, False, True, 5, 5, 5, None),  # a bucket the step fills
-        (True, False, True, 3, 8, 5, None),  # another forward's rows (a drafter's)
-        (True, True, True, 3, 5, 5, None),  # a dummy run
-        (False, False, True, 3, 5, 5, None),  # a decode
-        (True, False, False, 3, 5, 5, None),  # a prefill not padded to a bucket
-        (True, False, None, 3, 5, 5, None),  # no forward mode (a capture step)
-        (True, False, True, 0, 5, 5, None),  # none scheduled: `scheduled_rows`
+        (True, False, True, 3, 3),  # a padded replay: the bucket cut to 3
+        (True, False, True, 5, 5),  # a bucket the step fills
+        (True, True, True, 3, 5),  # a dummy run
+        (False, False, True, 3, 5),  # a decode
+        (True, False, False, 3, 5),  # a prefill not padded to a bucket
+        (True, False, None, 3, 5),  # no forward mode (a capture step)
+        (True, False, True, 0, 5),  # none scheduled: `scheduled_rows`
     ],
 )
-def test_one_test_decides_a_regions_live_rows(
-    step, prefill, dummy, token_graph, scheduled, running, rows, live
+def test_a_sparse_layers_region_attends_a_replays_scheduled_rows(
+    monkeypatch, step, prefill, dummy, token_graph, scheduled, live
 ):
-    # `sparse_attn_indexer` and `_attention_live_rows` both ask it.
-    from atom.utils.region_graph import live_prefill_rows
-
-    step.context = SimpleNamespace(
-        is_prefill=prefill,
-        is_dummy_run=dummy,
-        scheduled_tokens=scheduled,
-        running_tokens=running,
-        forward_mode=(
-            None
-            if token_graph is None
-            else SimpleNamespace(prefill_token_graph=token_graph)
-        ),
+    """`_attention_live_rows` cuts a replay of its bucket to `scheduled_rows`
+    and attends every row of any other forward. Only the recording's own rows
+    reach it: a drafter's step calls `_attention` itself
+    (`unified_attention_with_output_base`)."""
+    _replay(step, scheduled, prefill, token_graph, dummy=dummy)
+    attended = []
+    monkeypatch.setattr(
+        base, "_attention", lambda q, *args: attended.append(q.shape[0]) or q
     )
-    assert live_prefill_rows(rows) == live
+    q = torch.ones(5, 2)
+    out = base._attention_live_rows(q, None, q, q, None, "l", True, None)
+    assert attended == [live] and out.shape == q.shape
 
 
 def test_an_eager_indexer_call_runs_the_body_directly(monkeypatch, step):
-    """An eager call does the work in the op's own frame: no region wrapper
-    and no body it forwards its arguments to."""
+    """An eager call hands the op's arguments to its body directly: no region
+    wrapper between them."""
     import sys
 
     with atom_without_aiter() as load:
@@ -399,9 +395,7 @@ def test_an_eager_indexer_call_runs_the_body_directly(monkeypatch, step):
     monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
     step.tr_graph = None
     ix.sparse_attn_indexer(**_indexer_args())
-    assert callers == [
-        ("sparse_attn_indexer", "test_an_eager_indexer_call_runs_the_body_directly")
-    ]
+    assert callers == [("_sparse_attn_indexer", "sparse_attn_indexer")]
 
 
 @pytest.mark.parametrize(
@@ -443,9 +437,9 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=None)
     assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    # The region runs the op itself once: the inner call, with no recorder,
-    # does the work. The op's schema carries no flag for it.
-    assert breaks == (["sparse_attn_indexer"] if broken else [])
+    # The region runs the op's body once, with no recorder. The op's schema
+    # carries no flag for it.
+    assert breaks == (["_sparse_attn_indexer"] if broken else [])
     assert "breaks" not in inspect.signature(ix.sparse_attn_indexer).parameters
 
 
