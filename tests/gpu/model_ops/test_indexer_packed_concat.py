@@ -57,6 +57,9 @@ def _builder(rank, world, prefix, plane, keys):
     }
     var[prefix + "cu_seqlens_q"] = SimpleNamespace(np=CU_Q)
     var[prefix + "cu_seqlens_k"] = SimpleNamespace(np=CU_K)
+    var[prefix + "dcp_gather_index"] = mla.CpuGpuBuffer(
+        int(CU_K[-1]), dtype=torch.int32, device=torch.device("cuda")
+    )
     builder = mla.AiterMLAMetadataBuilder.__new__(mla.AiterMLAMetadataBuilder)
     builder.model_runner = SimpleNamespace(forward_vars=var)
     builder.is_sparse, builder._indexer_fp4, builder.index_kpool = True, False, 1

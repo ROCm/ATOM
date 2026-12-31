@@ -64,12 +64,6 @@ def _resources(kind, batch, family, gate_mode=None):
     return every, problems, blocks
 
 
-# The CPU (gfx950 AOT) build of delta B4 spills 1 VGPR to 8 B of scratch in both families and with either Quark
-# expert layout; the build on the device, which the startup gate checks, passes for all (every served deployment
-# builds B1-B4 before it serves)
-_CPU_AOT_SPILLS = {("delta", 4)}
-
-
 @pytest.mark.parametrize("layer_kind", ["qsa", "mtp"])
 def test_the_indexer_addresses_the_raw_rows_per_page_the_layer_is_built_with(
     layer_kind,
@@ -122,10 +116,7 @@ def test_block_fp8_programs_pass_the_startup_gate_with_no_more_spill_than_mxfp4(
     fp8, fp8_problems, _ = _resources(kind, batch, FP8BLOCK)
     mxfp4, mxfp4_problems, _ = _resources(kind, batch, QUARK)
     # (an SGPR spill goes to a VGPR lane, not to scratch, and the gate admits it where ``sgpr_spill_ok``)
-    if (kind, batch) in _CPU_AOT_SPILLS:
-        assert fp8_problems and fp8_problems == mxfp4_problems
-    else:
-        assert not fp8_problems and not mxfp4_problems
+    assert not fp8_problems and not mxfp4_problems
     for a, b in zip(fp8, mxfp4, strict=True):
         assert a["vgpr_spill"] <= b["vgpr_spill"] and a["scratch"] <= b["scratch"]
 
@@ -148,10 +139,7 @@ def test_atoms_own_experts_build_with_no_more_spill_than_the_copy(
     monkeypatch.setattr(dual, "available", lambda device=None: True)
     nat, nat_problems, blocks = _resources("delta", batch, QUARK, GateMode.SEPARATED)
     own, own_problems, _ = _resources("delta", batch, QUARK, GateMode.INTERLEAVE)
-    if ("delta", batch) in _CPU_AOT_SPILLS:
-        assert nat_problems == own_problems
-    else:
-        assert not nat_problems and not own_problems
+    assert not nat_problems and not own_problems
     for a, b in zip(nat, own, strict=True):
         assert a["vgpr_spill"] <= b["vgpr_spill"] and a["scratch"] <= b["scratch"]
     # the in-place build binds ATOM's layout: GateMode.SEPARATED, intermediate and down K unpadded

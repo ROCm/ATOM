@@ -294,6 +294,9 @@ def dispatch_module(monkeypatch):
     def plan(*args):
         return SimpleNamespace(tp=4, dp=1, max_rows=48)
 
+    def peer_embedding_fits(model, tp, dp):
+        return False
+
     runners = (
         ("runner", "V41MonoDecodeRunner", "target_plan"),
         ("draft_runner", "DraftMonoRunner", "draft_plan"),
@@ -310,6 +313,7 @@ def dispatch_module(monkeypatch):
         for _, cls, plan_name in runners:
             monkeypatch.setattr(dispatch, cls, object)
             monkeypatch.setattr(dispatch, plan_name, plan)
+        monkeypatch.setattr(dispatch, "peer_embedding_fits", peer_embedding_fits)
         yield dispatch
 
 
@@ -383,6 +387,16 @@ def test_workspace_is_shared_at_install_before_any_decode(
     import atom.models.deepseek_v41.mono.indexer_dispatch as fresh
 
     monkeypatch.setattr(fresh, "MonoIndexerModel", hook)
+    # the runners' preloader (``runner_aot``, imported at install): one,
+    # handed to the layers. The stand-in from sys.modules: the package's
+    # attribute, where an earlier import set it, dropped
+    preloader = object()
+    runner_aot = types.ModuleType("atom.models.deepseek_v41.mono.runner_aot")
+    runner_aot.start = Mock(return_value=preloader)
+    monkeypatch.setitem(sys.modules, runner_aot.__name__, runner_aot)
+    monkeypatch.delattr(
+        sys.modules["atom.models.deepseek_v41.mono"], "runner_aot", raising=False
+    )
     cfg = SimpleNamespace(
         max_model_len=163840,
         index_cache_dtype="fp4",
@@ -406,6 +420,9 @@ def test_workspace_is_shared_at_install_before_any_decode(
     create.assert_called_once_with(raw, plan)
     assert layer.call_args.kwargs["index_workspace"] is workspace
     assert hook.call_args.args[1:] == (raw, cfg, plan, workspace)
+    runner_aot.start.assert_called_once()
+    assert runner_aot.start.call_args.args[0] is cfg
+    assert layer.call_args.kwargs["preloader"] is preloader
 
 
 def test_preshuffle_index_cache_installs_no_indexer(monkeypatch, dispatch_module):
