@@ -155,13 +155,14 @@ def check_aiter_jit(config, rank):
                 return None
             try:
                 return core.get_args_of_build(name)["srcs"]
-            except Exception:  # noqa: BLE001 -- a config entry it cannot resolve
+            except Exception:  # a config entry it cannot resolve
+                logger.debug("AITER JIT check: no sources for %s", name, exc_info=True)
                 return None
 
         t0 = time.monotonic()
         stale, checked, total = stale_modules(jit_dir, root, srcs_of)
-    except Exception as e:  # noqa: BLE001 -- a check must never stop a server
-        logger.debug("AITER JIT check skipped: %r", e)
+    except Exception:  # a check must never stop a server
+        logger.debug("AITER JIT check skipped", exc_info=True)
         return []
     logger.info(
         "AITER JIT check of %s: %d of %d modules checked (%d not: unknown sources, no "
