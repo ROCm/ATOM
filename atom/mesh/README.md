@@ -338,10 +338,12 @@ starts, over either transport:
   sent.
 - `ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS` (off by default) fails a streamed
   request whose decode has sent nothing that long after its prefill finished,
-  and aborts decode: one deadline from the prefill's success to decode's first
-  body bytes, its response headers included (a 504 before any headers, an error
-  event after them). A non-streamed decode answers only with its whole reply,
-  so it is not limited.
+  and aborts decode. Over HTTP the deadline runs from the prefill's success to
+  decode's first body bytes, its response headers included, and the client
+  gets a 504 before any headers, an error event after them. Over gRPC it runs
+  to decode's response headers (a Python servicer sends them with its first
+  message), and the client gets a 500 `engine_decode_error`. A non-streamed
+  decode answers only with its whole reply, so it is not limited.
 - The variables are in `docs/environment_variables.md`.
 
 READ runs prefill non-streaming for one token, then validates and relays its

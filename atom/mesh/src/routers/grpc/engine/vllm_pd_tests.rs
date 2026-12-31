@@ -332,6 +332,12 @@ async fn spawn_bootstrap(ranks: &[(usize, &str)]) -> u16 {
     port
 }
 
+/// A `grpc://` URL nothing listens at: a port bound, then let go.
+async fn closed_url() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("grpc://{}", listener.local_addr().unwrap())
+}
+
 fn grpc_worker(url: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -1564,8 +1570,6 @@ async fn single_vllm_worker_refuses_several_completions_before_dispatch() {
     assert_eq!(w.request_count(), 0);
 }
 
-/// A vLLM Mooncake pair counts both its legs as sent, as every other pair
-/// does (`route_trace::record_dispatch`).
 /// A policy that records the dispatch hooks it is told of, by worker URL.
 #[derive(Debug, Default)]
 struct Hooks {
@@ -1620,9 +1624,11 @@ impl crate::policies::LoadBalancingPolicy for Hooks {
 }
 
 /// Each leg's policy is told as the leg goes out, and of a leg that fails
-/// the pair before it answers, as over HTTP (#4370): a prefill that fails
-/// before its Complete, a decode whose call ends with a server's status. A
-/// leg the request's own error refused (`InvalidArgument`) is not a failure.
+/// the pair before it answers, as over HTTP (#4370): a leg whose client
+/// cannot be had (nothing listens there), which sends neither leg, a prefill
+/// that fails before its Complete, a decode whose call ends with a server's
+/// status. A leg the request's own error refused (`InvalidArgument`) is not a
+/// failure.
 #[tokio::test]
 async fn a_vllm_pair_tells_each_leg_s_policy_of_its_send_and_its_failure() {
     use crate::core::placement::test_support::MockPolicySource;
@@ -1638,35 +1644,72 @@ async fn a_vllm_pair_tells_each_leg_s_policy_of_its_send_and_its_failure() {
         delay_ms: 20,
         then_hang: false,
     };
+    // What each leg's policy is told, in order.
+    const SENT: &[&str] = &["sent"];
+    const SENT_FAILED: &[&str] = &["sent", "failed"];
+    const FAILED_UNSENT: &[&str] = &["failed"];
+    const NOTHING: &[&str] = &[];
+    // Each leg's mock, or `None` for a leg nothing listens at.
     let cases = [
-        ("both answer", prefill_ok(), decode_ok(), false, false),
+        (
+            "both answer",
+            Some(prefill_ok()),
+            Some(decode_ok()),
+            SENT,
+            SENT,
+        ),
         (
             "prefill fails before its Complete",
-            Behavior::PrefillStatus { delay_ms: 20 },
-            Behavior::Hang,
-            true,
-            false,
+            Some(Behavior::PrefillStatus { delay_ms: 20 }),
+            Some(Behavior::Hang),
+            SENT_FAILED,
+            SENT,
         ),
         (
             "decode fails with a server's status",
-            prefill_ok(),
-            Behavior::DecodeStatus { delay_ms: 20 },
-            false,
-            true,
+            Some(prefill_ok()),
+            Some(Behavior::DecodeStatus { delay_ms: 20 }),
+            SENT,
+            SENT_FAILED,
         ),
         (
             "decode refuses the request",
-            prefill_ok(),
-            Behavior::DecodeRefused { delay_ms: 20 },
-            false,
-            false,
+            Some(prefill_ok()),
+            Some(Behavior::DecodeRefused { delay_ms: 20 }),
+            SENT,
+            SENT,
+        ),
+        (
+            "nothing listens at prefill",
+            None,
+            Some(decode_ok()),
+            FAILED_UNSENT,
+            NOTHING,
+        ),
+        (
+            "nothing listens at decode",
+            Some(prefill_ok()),
+            None,
+            NOTHING,
+            FAILED_UNSENT,
         ),
     ];
-    for (case, prefill_behavior, decode_behavior, prefill_failed, decode_failed) in cases {
-        let p = spawn_mock(prefill_behavior).await;
-        let d = spawn_mock(decode_behavior).await;
+    for (case, prefill_behavior, decode_behavior, prefill_told, decode_told) in cases {
+        let url = |behavior: Option<Behavior>| async move {
+            match behavior {
+                Some(behavior) => spawn_mock(behavior).await.url,
+                None => closed_url().await,
+            }
+        };
+        let (p_url, d_url) = (url(prefill_behavior).await, url(decode_behavior).await);
         let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
-        let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+        let pw = grpc_worker(
+            &p_url,
+            WorkerType::Prefill {
+                bootstrap_port: Some(bport),
+            },
+        );
+        let dw = grpc_worker(&d_url, WorkerType::Decode);
         let engine = engine_for(std::slice::from_ref(&pw)).await;
         let (prefill_hooks, decode_hooks) =
             (Arc::new(Hooks::default()), Arc::new(Hooks::default()));
@@ -1687,26 +1730,103 @@ async fn a_vllm_pair_tells_each_leg_s_policy_of_its_send_and_its_failure() {
         if let Ok(handle) = result {
             collect(handle).await;
         }
-        let told = |failed: bool, url: &str| {
-            let mut expected = vec![("sent", url.to_string())];
-            if failed {
-                expected.push(("failed", url.to_string()));
-            }
-            expected
+        let told = |hooks: &[&'static str], url: &str| {
+            hooks
+                .iter()
+                .map(|hook| (*hook, url.to_string()))
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             prefill_hooks.told(),
-            told(prefill_failed, pw.url()),
+            told(prefill_told, pw.url()),
             "{case}: prefill"
         );
         assert_eq!(
             decode_hooks.told(),
-            told(decode_failed, dw.url()),
+            told(decode_told, dw.url()),
             "{case}: decode"
         );
     }
 }
 
+/// A leg's call that fails before the pair answers is its failure, told to
+/// its policy, when the status is a server's or came from the connection,
+/// whatever its code: tonic reads a GOAWAY `ENHANCE_YOUR_CALM` as
+/// `ResourceExhausted`, with the transport's error as the status's source.
+/// Any other status the worker answered with is the request's own, a 400
+/// its policy is not told of. Prefill's error is told by the same rule
+/// (`DispatchContext::failed`).
+#[test]
+fn a_leg_s_status_is_its_failure_when_a_server_or_the_connection_gave_it() {
+    use crate::core::placement::test_support::MockPolicySource;
+
+    let goaway = || {
+        let mut status = Status::resource_exhausted("connection closed");
+        status.set_source(Arc::new(std::io::Error::other(
+            "GOAWAY ENHANCE_YOUR_CALM too_many_data_frames",
+        )));
+        status
+    };
+    let cases = [
+        ("GOAWAY ENHANCE_YOUR_CALM", goaway(), true),
+        ("a server's status", Status::internal("engine failed"), true),
+        (
+            "the worker's ResourceExhausted",
+            Status::resource_exhausted("queue full"),
+            false,
+        ),
+        (
+            "the worker's InvalidArgument",
+            Status::invalid_argument("prompt too long"),
+            false,
+        ),
+    ];
+    let tokenizer = MockTokenizer::new();
+    for (case, status, leg_failed) in cases {
+        let hooks = Arc::new(Hooks::default());
+        let policies = MockPolicySource::new().with_decode(hooks.clone());
+        let dispatch = DispatchContext {
+            tokenizer: &tokenizer,
+            headers: None,
+            model_id: None,
+            policies: Some(&policies),
+        };
+        let decode = grpc_worker("grpc://127.0.0.1:1", WorkerType::Decode);
+        let error = super::decode_call_failed(&dispatch, &decode, status.clone());
+        let expected = if leg_failed {
+            vec![("failed", decode.url().to_string())]
+        } else {
+            vec![]
+        };
+        assert_eq!(hooks.told(), expected, "{case}: decode's policy");
+        if leg_failed {
+            assert!(
+                matches!(error, EngineError::DecodeError(_)),
+                "{case}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, EngineError::RequestBuildFailed(_)),
+                "{case}: {error:?}"
+            );
+        }
+        let prefill_error = super::leg_error(super::ProtoErrorRole::Prefill, "p", status);
+        if leg_failed {
+            assert!(
+                matches!(prefill_error, EngineError::Prefill(_)),
+                "{case}: {prefill_error:?}"
+            );
+        } else {
+            assert!(
+                matches!(prefill_error, EngineError::RequestBuildFailed(_)),
+                "{case}: {prefill_error:?}"
+            );
+        }
+    }
+}
+
+/// A vLLM Mooncake pair counts both its legs as sent, as every other pair
+/// does (`route_trace::record_dispatch`).
 #[tokio::test]
 async fn a_vllm_pair_counts_both_legs_as_sent() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

@@ -125,16 +125,21 @@ impl Drop for VllmCall {
     }
 }
 
-/// A leg's error status as the request's error. A request the worker refused
-/// as invalid (the servicer's INVALID_ARGUMENT, HTTP 400 on vLLM's API server)
-/// is the client's error and not worth a retry; any other is the leg's.
+/// A leg's error status as the request's error, by `call_error`'s rule: a
+/// server's status ([`is_server_status`]) is the leg's failure, and so is any
+/// status a failed connection gave ([`is_transport_failure`]: tonic reads a
+/// GOAWAY `ENHANCE_YOUR_CALM` as `ResourceExhausted`). Any other status the
+/// worker answered with is the request's own (the servicer's
+/// `INVALID_ARGUMENT` is HTTP 400 on vLLM's API server): the client's error,
+/// not worth a retry, and not told to the leg's policy
+/// (`DispatchContext::failed`).
 fn leg_error(role: ProtoErrorRole, worker: &str, status: tonic::Status) -> EngineError {
     let (leg, text) = match role {
         ProtoErrorRole::Prefill => ("prefill", status_text(&status)),
         ProtoErrorRole::Decode => ("decode", status_text(&status)),
         ProtoErrorRole::Worker => return EngineError::Transport(status),
     };
-    if status.code() == tonic::Code::InvalidArgument {
+    if !is_server_status(status.code()) && !is_transport_failure(&status) {
         return EngineError::RequestBuildFailed(format!(
             "{leg} {worker} refused the request: {text}"
         ));
@@ -144,6 +149,19 @@ fn leg_error(role: ProtoErrorRole, worker: &str, status: tonic::Status) -> Engin
         ProtoErrorRole::Prefill => EngineError::Prefill(message),
         _ => EngineError::DecodeError(message),
     }
+}
+
+/// Decode's call ended with `status` before decode answered: the request's
+/// error ([`leg_error`]), told to decode's policy unless it is the request's
+/// own, as a prefill's failure is told to its own.
+fn decode_call_failed(
+    dispatch: &DispatchContext<'_>,
+    decode: &Arc<dyn Worker>,
+    status: tonic::Status,
+) -> EngineError {
+    let error = leg_error(ProtoErrorRole::Decode, decode.url(), status);
+    dispatch.failed(decode, &error);
+    error
 }
 
 fn status_text(status: &tonic::Status) -> String {
@@ -383,7 +401,8 @@ fn require_no_logprobs(payload: &GenerationPayload) -> Result<(), EngineError> {
 /// Send a vLLM Mooncake P/D pair as `adapter`'s pair policy says (see the
 /// module docs). `dispatch`'s policies are told of each leg as it goes out and of
 /// a leg that fails before the pair answers (`DispatchContext::sending`,
-/// `failed`), as the HTTP pair's are.
+/// `failed`), as the HTTP pair's are: a leg with no client, and a leg whose
+/// call fails other than by the request's own status ([`leg_error`]).
 pub(crate) async fn dispatch_vllm_mooncake(
     adapter: &VllmAdapter,
     prefill: &Arc<dyn Worker>,
@@ -471,14 +490,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
                     } else {
                         drop(prefill_task);
                     }
-                    // Decode failed before it answered: a server's status is
-                    // its failure, told to its policy; any other is the
-                    // request's own (`call_error`'s rule).
-                    let error = leg_error(ProtoErrorRole::Decode, decode.url(), status.clone());
-                    if is_server_status(status.code()) {
-                        dispatch.failed(decode, &error);
-                    }
-                    return Err(error);
+                    return Err(decode_call_failed(&dispatch, decode, status));
                 }
             },
             outcome = std::future::poll_fn(|cx| prefill_task.poll_outcome(cx)),
@@ -500,9 +512,10 @@ pub(crate) async fn dispatch_vllm_mooncake(
                             "vLLM prefill failed; aborting decode"
                         );
                         // Prefill failed before its Complete, its answer:
-                        // told to its policy. Dropping the decode call aborts
-                        // it (Abort RPC): it would otherwise wait for KV that
-                        // never comes.
+                        // told to its policy unless the error is the
+                        // request's own (`leg_error`). Dropping the decode
+                        // call aborts it (Abort RPC): it would otherwise wait
+                        // for KV that never comes.
                         dispatch.failed(prefill, &error);
                         return Err(error);
                     }
