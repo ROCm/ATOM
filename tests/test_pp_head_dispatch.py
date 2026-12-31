@@ -100,6 +100,17 @@ def test_only_a_kv_reply_with_progress_wakes_the_head():
     assert mgr.wakes == [True]
 
 
+def test_a_kv_reply_with_progress_is_a_no_op_without_a_lean_head():
+    """Every manager's KV output thread calls this; off the lean head it must
+    neither call anything nor start an aggregation's wake."""
+    mgr = _kv_manager(1)
+    del mgr.on_kv_progress  # the class default, None
+    _poll(mgr)
+    _reply(mgr, 0, KVConnectorOutput(finished_sending={"r"}))
+    assert not mgr._kv_progress_pending
+    assert _poll(mgr).finished_sending == {"r"}
+
+
 def test_the_reply_that_completes_an_aggregation_with_progress_wakes_it_too():
     mgr = _kv_manager(2)
     _poll(mgr)
