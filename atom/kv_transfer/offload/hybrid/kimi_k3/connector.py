@@ -887,8 +887,7 @@ class KimiK3StateScheduling(StateOffloadFace):
         prompt's keys. The save leaves once the load has reported; a request that
         ends before that has none pending.
         """
-        joint = getattr(seq, "offload_joint", None)
-        if joint is not None and joint.load_hash != -1:
+        if seq.offload_joint.load_hash != -1:
             return 0
         return super()._save_frontier(seq)
 
