@@ -1162,7 +1162,9 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     assert d.prefill_ramp is armed
 
 
-@pytest.mark.parametrize("raw, when_queued", [("3", 3), ("0", None), ("", None)])
+@pytest.mark.parametrize(
+    "raw, when_queued", [("3", 3), ("0", None), ("", None), ("-3", None), ("x", None)]
+)
 def test_engine_core_passes_the_when_queued_interval_env(monkeypatch, raw, when_queued):
     d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED=raw)
     assert d.prefill_decode_interval_when_queued == when_queued

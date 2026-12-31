@@ -873,9 +873,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS), and one all-to-all hands each
     # rank its heads back. Off by default. Changes numerics against the "q"
     # transport: one softmax a row, as the "kv" transport.
-    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: (
-        os.getenv("ATOM_DSA_ROW_PARALLEL_PREFILL", "0") == "1"
-    ),
+    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: _flag_env("ATOM_DSA_ROW_PARALLEL_PREFILL"),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
@@ -1897,8 +1895,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With an interval set and DP=1: the shorter interval armed instead after a
     # prefill-only forward while at least two requests wait (capped at the
     # interval), so a queue drains sooner. 0 (default) keeps one interval.
-    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: int(
-        os.getenv("ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", "0") or "0"
+    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", 0
     ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
