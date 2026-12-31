@@ -478,6 +478,25 @@ def test_a_settle_leaves_an_image_its_hash_no_longer_names():
     assert c.checkpoint_fates()["checkpoints_superseded_after_offload"] == 0
 
 
+def test_a_store_of_the_same_hash_in_flight_holds_the_image_back():
+    """`_hash_in_flight` answers by hash: an older image of the same boundary,
+    unindexed while its offload store runs, holds the newer one back until
+    that store settles."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    drop_superseded(c, lambda s: chain)
+    land(c, seq(), 11)
+    op, _ = c.store.acquire_checkpoint_source(11)
+    c.store.unindex(11)  # its boundary block evicted while the store runs
+    land(c, seq(), 11)  # stored again
+    land(c, seq(), 13)
+    assert c.store.contains(11)
+    c.store.release_offload_store_source(op)
+    c.store.settle_offload_store(op)
+    assert not c.store.contains(11)
+    assert c.checkpoint_fates()["checkpoints_superseded_after_offload"] == 1
+
+
 def test_a_reclaimed_offload_pin_drops_the_pending_supersede():
     c = coordinator()
     chain = [10, 11, 12, 13]

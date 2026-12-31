@@ -381,10 +381,6 @@ class PageUnitCheckpointStore:
         """The checkpoint a store begun at `prefix_hash` fills, -1 for none."""
         return self._pending_by_hash.get(prefix_hash, -1)
 
-    def offloading_ids(self) -> set[int]:
-        """The checkpoints an offload store is dispatched against."""
-        return {pin.checkpoint_id for pin in self._offload_pins.values()}
-
     def _new_identity(self) -> int:
         checkpoint_id = self._next_checkpoint_id
         self._next_checkpoint_id += 1
@@ -1047,7 +1043,7 @@ class PageUnitCheckpointStore:
         if not pin.source_released:
             self._release_offload_pin(pin.checkpoint_id)
         if self.policy is not None:
-            self.policy.on_offload_settled(pin.checkpoint_id)
+            self.policy.on_offload_settled(op.prefix_hash)
 
     def has_offload_pins(self) -> bool:
         """Whether any dispatched store is still awaiting its index report.

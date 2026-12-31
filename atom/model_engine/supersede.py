@@ -11,6 +11,19 @@ calls `on_queued` when it queues a store (`_note_queued`) and `on_store_begun`
 when it begins one (`_begin_store`); the store calls `on_ready`,
 `on_offload_settled`, `on_offload_reclaimed` and `on_release` at those points of
 a record's life. Releasing an image is the store's own `unindex`.
+
+Why the release is not the coordinator's supersede point (`begin_restore`'s
+predecessor demotion; SWA's `_supersede`) moved earlier, to READY:
+
+- That point demotes the one image the restored image's record names as its
+  predecessor, linked by `rerank_checkpoints` once the request that stored it
+  has ended. READY comes one batch after the store begins, while that request
+  still runs, so at READY there is no link yet. The anchors released here are
+  matched by their position on the prompt chain instead, which needs no link.
+- With the switch off (the default) that point must keep doing what it does
+  on main: demote, not release, and only once a successor is restored, so the
+  next turn can still fall back to the older image. What this switch adds is
+  the release at READY, for the turns whose successor is never restored.
 """
 
 from __future__ import annotations
@@ -19,6 +32,7 @@ from weakref import WeakKeyDictionary
 
 from atom.model_engine.page_unit_checkpoint import READY, PageUnitCheckpointStore
 from atom.model_engine.sequence import Sequence
+from atom.model_engine.state_pool import StateSlotPool
 from atom.utils import envs
 
 # `_positions`' value for a seq not cached yet: its list is no seq's chain.
@@ -103,7 +117,7 @@ class SupersedePolicy:
         grid position (`BlockManager.midstep_anchor`) or, without a midstep
         plan, `checkpoint_end_pos`. A kept position is at least one hash block
         (`BlockManager.checkpointers_at`), so `pos` is never 0 here."""
-        if pos == (seq.midstep_anchor_pos or seq.checkpoint_end_pos):
+        if pos == StateSlotPool._anchor_of(seq):
             self._anchor_hash[seq] = h
 
     def on_store_begun(self, seq, h: int) -> None:
@@ -180,15 +194,15 @@ class SupersedePolicy:
         turns need. `demote` reaches the same image only once its successor is
         restored, which a turn that never resumes never does.
 
-        One with an offload store dispatched (`_offload_pins`) is not touched at
-        all: it stays READY and indexed until that store settles, and only then
-        is it superseded (`on_offload_settled`), so no store ever runs against a
-        record this changed. One pinned only by a restore is unindexed now and
-        its units come back when the restore pin drops (as `unindex` does).
+        One with an offload store dispatched (`_hash_in_flight`) is not touched
+        at all: it stays READY and indexed until that store settles, and only
+        then is it superseded (`on_offload_settled`), so no store ever runs
+        against a record this changed. One pinned only by a restore is
+        unindexed now and its units come back when the restore pin drops (as
+        `unindex` does).
         """
         position_of, cut = superseded
         hit = False
-        offloading = self.store.offloading_ids()
         for prefix_hash, checkpoint_id in list(self.store.hash_to_checkpoint.items()):
             if (
                 checkpoint_id == keep
@@ -200,7 +214,7 @@ class SupersedePolicy:
             if record.state != READY:
                 continue
             hit = True
-            if checkpoint_id in offloading:
+            if self.store._hash_in_flight(prefix_hash):
                 self._supersede_after_offload.add(checkpoint_id)
                 continue
             self._supersede_one(prefix_hash, checkpoint_id)
@@ -213,21 +227,20 @@ class SupersedePolicy:
         self.superseded += 1
         self.store.unindex(prefix_hash)
 
-    def on_offload_settled(self, checkpoint_id: int) -> None:
-        """Supersede a checkpoint held back for its offload store, once no store
-        of it is dispatched any more."""
+    def on_offload_settled(self, prefix_hash: int) -> None:
+        """An offload store of `prefix_hash` settled: supersede the checkpoint
+        the index files there if it was held back for its offload store and no
+        store of that hash is dispatched any more."""
+        checkpoint_id = self.store.hash_to_checkpoint.get(prefix_hash, -1)
         if checkpoint_id not in self._supersede_after_offload:
             return
-        if checkpoint_id in self.store.offloading_ids():
+        if self.store._hash_in_flight(prefix_hash):
             return
         self._supersede_after_offload.discard(checkpoint_id)
-        record = self.store.records.get(checkpoint_id)
-        if record is None or record.state != READY:
-            return
-        if self.store.hash_to_checkpoint.get(record.prefix_hash) != checkpoint_id:
+        if self.store.records[checkpoint_id].state != READY:
             return
         self.superseded_after_offload += 1
-        self._supersede_one(record.prefix_hash, checkpoint_id)
+        self._supersede_one(prefix_hash, checkpoint_id)
 
     def on_offload_reclaimed(self, checkpoint_id: int) -> None:
         """The stale reclaimer took back an offload pin of `checkpoint_id`."""
