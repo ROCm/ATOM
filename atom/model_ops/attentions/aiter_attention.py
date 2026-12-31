@@ -193,9 +193,10 @@ def _muse_expand_pages_kernel(
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = col < cols
     block = tl.load(blocks_ptr + row * block_stride + col, mask=mask, other=0)
-    base = row * out_stride + col * RATIO
-    for j in tl.static_range(RATIO):
-        tl.store(out_ptr + base + j, block * RATIO + j, mask=mask)
+    if RATIO != 1:
+        base = row * out_stride + col * RATIO
+        for j in tl.static_range(RATIO):
+            tl.store(out_ptr + base + j, block * RATIO + j, mask=mask)
     if HAS_SWA:
         page = tl.load(smap_ptr + block, mask=mask, other=0)
         base_swa = row * swa_stride + col * RATIO
@@ -342,16 +343,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         # The gfx1250 PS11 cache pages at the scheduler block (ratio 1); it keeps the tables for the hybrid layout's
         # SWA pool, whose page tables and slots are derived from them through swa_map.
         self._muse_page_tables = None
-        if self._muse_fp8_cache() and (
-            self.block_ratio > 1 or self._muse_ps11_cache(model_runner)
-        ):
+        muse_fp8 = self._muse_fp8_cache()
+        if muse_fp8 and self.block_ratio > 1:
             self._muse_page_tables = torch.zeros(
                 (self.max_bs, self.block_table_cols * self.block_ratio),
                 dtype=torch.int32,
                 device=self.device,
-            )
-            self._muse_page_offsets = torch.arange(
-                self.block_ratio, dtype=torch.int32, device=self.device
             )
         # Hybrid KV (atom/model_engine/swa_window.py): the SWA layers read a second, small pool through swa_map, a per-block indirection the
         # scheduler's `ScheduledBatch.swa_assign` keeps current. Persistent like `_muse_page_tables`: refreshed outside the CUDA graph.
@@ -359,7 +356,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._swa_map = None
         self._muse_page_tables_swa = None
         self._swa_slots = None
-        if self._muse_page_tables is not None:
+        if muse_fp8 and (self.block_ratio > 1 or self._muse_ps11_cache(model_runner)):
             reason = swa_hybrid_reason(model_runner.config)
             self._swa_hybrid = reason is None
             if getattr(model_runner, "rank", 0) == 0:
@@ -375,7 +372,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     layout = f"off: {reason}"
                 logger.info("[SWA-HYBRID] hybrid KV layout %s", layout)
             if self._swa_hybrid:
-                self._muse_page_tables_swa = torch.zeros_like(self._muse_page_tables)
+                self._muse_page_tables_swa = torch.zeros(
+                    (self.max_bs, self.block_table_cols * self.block_ratio),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
                 # Persistent pinned staging for this step's (block id, SWA page)
                 # pairs: uploaded in the phase's packed H2D beside the rest of
                 # the metadata instead of a fresh pin_memory + copy every step.
@@ -1398,15 +1399,16 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         """
         table, pages_table = self._muse_page_table_buffers(prefix)
         blocks = getattr(attn_metadata, "block_tables", None)
-        if table is None or blocks is None:
+        if blocks is None or (table is None and pages_table is None):
             return
         rows, cols = blocks.shape
         ratio = self.block_ratio
-        out = table[:rows, : cols * ratio]
+        # Ratio-one PS11 already reads the scheduler's block table directly.
+        out = blocks if ratio == 1 else table[:rows, : cols * ratio]
         smap = getattr(self, "_swa_map", None)
         has_swa = smap is not None and pages_table is not None
         out_swa = pages_table[:rows, : cols * ratio] if has_swa else out
-        if rows > 0 and cols > 0:
+        if rows > 0 and cols > 0 and (ratio != 1 or has_swa):
             _muse_expand_pages_kernel[(rows, triton.cdiv(cols, 256))](
                 blocks,
                 out,
@@ -1422,7 +1424,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 BLOCK=256,
                 num_warps=4,
             )
-        attn_metadata.page_tables = table[:rows]
+        attn_metadata.page_tables = out if ratio == 1 else table[:rows]
         if not has_swa:
             return
         attn_metadata.page_tables_swa = pages_table[:rows]
@@ -1721,8 +1723,15 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._swa_apply_assign(batch)
         self._muse_expand_pages(attn_metadata)
         if ps11 is not None:
-            # The PS12 plans rewritten on the GPU from the lengths `stage_decode`
-            # published (a verify's rows included), zero past the step's requests.
+            # DP pads requests and tokens independently. Keep all complete query
+            # groups, including padded rows when replaying a rectangular graph.
+            num_requests = min(running_bs, running_tokens // max_seqlen_q)
+            if num_requests < batch.total_seqs_num_decode:
+                raise ValueError(
+                    f"PS12: {running_tokens} query rows of width {max_seqlen_q} "
+                    f"do not cover {batch.total_seqs_num_decode} scheduled requests"
+                )
+            attn_metadata.context_lens = attn_metadata.context_lens[:num_requests]
             ps11.update(attn_metadata.context_lens, max_seqlen_q)
             attn_metadata.muse_ps11_plans = ps11
         if dense_read:

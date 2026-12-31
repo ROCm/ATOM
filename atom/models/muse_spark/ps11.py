@@ -27,8 +27,7 @@ generation).
 * Prefill / extend reads the pages in place: AITER's paged mode of the gfx1250
   ``fmha_fwd_mxfp8_asm`` (FP8, d64, page 256, varlen Q, the sliding layers'
   out-of-window KV blocks skipped) through the step's block tables, then gates
-  the output. Without that mode (an older AITER, or
-  ``ATOM_MUSE_PS11_PREFILL=flydsl``) it gathers the KV the queries can see into
+  the output. With ``ATOM_MUSE_PS11_PREFILL=flydsl`` it gathers visible KV into
   token-major FP8 (`ps11_gather_kv`) and runs the FlyDSL a8w8 varlen prefill.
 * Q is FP8 too: Muse's Q is RMS-normed without weights and multiplied by
   ``qk_scale_factor`` before the cast (|q| <= 8 * 5.473), so the per-tensor scales
@@ -38,8 +37,6 @@ generation).
 
 from __future__ import annotations
 
-import functools
-import os
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -52,6 +49,7 @@ import triton.language as tl
 from atom.model_ops.attention_mha import PagedAttentionImpl
 from atom.model_ops.attentions.pool_layout.entry_arena import EntryField
 from atom.model_ops.base_attention import window_left
+from atom.utils import envs
 
 PS11_PAGE = 256  # tokens a page (the scheduler block)
 PS11_HEAD_DIM = 64
@@ -62,22 +60,21 @@ FP8 = torch.float8_e4m3fn
 FP8_MAX = 448.0
 
 
-@functools.cache
 def ps11_paged_prefill() -> bool:
-    """Whether prefill reads the pages in place through AITER's paged
-    ``fmha_fwd_mxfp8_asm`` (ROCm/aiter#9582) rather than the gather + FlyDSL
-    a8w8. ``ATOM_MUSE_PS11_PREFILL``: ``paged`` (the default, when AITER has the
-    mode) or ``flydsl``."""
-    choice = os.environ.get("ATOM_MUSE_PS11_PREFILL", "paged")
+    """Select the configured prefill implementation at layer construction."""
+    choice = envs.ATOM_MUSE_PS11_PREFILL
     if choice not in ("paged", "flydsl"):
         raise ValueError(f"ATOM_MUSE_PS11_PREFILL: paged or flydsl, got {choice!r}")
-    if choice == "flydsl":
-        return False
-    try:
-        from aiter.ops.mha import fmha_fwd_mxfp8_paged_split_kv  # noqa: F401
-    except ImportError:
-        return False
-    return True
+    return choice == "paged"
+
+
+def validate_ps11_capacity(max_num_seqs: int) -> None:
+    """AITER's head-major GPU metadata generator accepts up to 1024 requests."""
+    if not 1 <= max_num_seqs <= 1024:
+        raise ValueError(
+            "Muse Spark FP8 KV on gfx1250 requires --max-num-seqs in [1, 1024] "
+            f"for PS12 GPU metadata, got {max_num_seqs}"
+        )
 
 
 def use_muse_ps11(config) -> bool:
@@ -170,9 +167,9 @@ class Ps12DecodePlans:
     Built once per (q_len, window) for ``max_batch`` requests with the schedule
     of long contexts (worker count, objects and fuse mode are fixed at build
     time; every object gives the same rows, aiter ``pa_decode_bf16``
-    section 4), and rewritten in place by `update`: one GPU kernel on the current
-    stream from the step's device lengths, no host work and no sync, so a graph
-    captured over the metadata replays the step's schedule.
+    section 4). `update` launches once per window on the current stream: two
+    updates for q_len 1 and one for q_len 8. Captured graphs read the same
+    buffers after each refresh without a host read of the device lengths.
 
     Block-table mode: the launches read the step's block tables as they are,
     ``[requests, row_stride]`` rows of the builder's persistent table (a
@@ -184,6 +181,7 @@ class Ps12DecodePlans:
     def __init__(
         self, kv_heads: int, max_batch: int, device: torch.device, row_stride: int
     ):
+        validate_ps11_capacity(max_batch)
         if row_stride <= 0:
             raise ValueError(f"PS12 block tables need a row stride, got {row_stride}")
         self.kv_heads = int(kv_heads)
@@ -199,6 +197,8 @@ class Ps12DecodePlans:
     @staticmethod
     def windows(q_len: int) -> tuple[int, ...]:
         """The windows of the metadata a step of ``q_len`` launches with."""
+        if q_len not in (1, 8):
+            raise ValueError(f"PS12 expects 1 or 8 query rows per request, got {q_len}")
         return (-1,) if q_len == 8 else (-1, PS11_WINDOW_LEFT)
 
     def get(self, q_len: int, window: int):
@@ -226,6 +226,8 @@ class Ps12DecodePlans:
         """``context_lens``: the step's device int32 KV lengths incl. their new
         tokens, one per request of the launches, zero for a graph's padded
         requests (the first zero ends the batch)."""
+        if context_lens.numel() == 0:
+            return
         for window in self.windows(q_len):
             aiter.update_pa_decode_bf16_metadata_(self.get(q_len, window), context_lens)
 
@@ -407,6 +409,7 @@ def _ps12_qkv_write_kernel(
     cos_ptr,  # fp32 [positions, 32] (HAS_ROPE)
     sin_ptr,
     stride_cs,
+    num_positions,
     q8_ptr,  # float8_e4m3fn [n, HQ, 64]
     kv_ptr,  # the layer's PS11 pages (float8_e4m3fn)
     page_stride,  # elements between pages
@@ -434,7 +437,7 @@ def _ps12_qkv_write_kernel(
     # q heads then k heads: head h's 64 columns start at h * 64 either way.
     src = qkv_ptr + tok.to(tl.int64)[:, None] * stride_qkv + h * 64
     x = tl.load(src + d[None, :], mask=m, other=0.0).to(tl.float32)
-    inv = tl.rsqrt(tl.sum(x * x, axis=1) / 64.0 + eps)[:, None]
+    inv = tl.math.rsqrt(tl.sum(x * x, axis=1) / 64.0 + eps)[:, None]
     is_q = h < HQ
     scale = tl.where(is_q, q_scale, 1.0)  # K: x 1.0 leaves the bf16 as it is
     y = (x * inv).to(tl.bfloat16)
@@ -445,18 +448,24 @@ def _ps12_qkv_write_kernel(
         yr = (xr.to(tl.float32) * inv).to(tl.bfloat16)
         yr = (yr.to(tl.float32) * scale).to(tl.bfloat16)
         pos = tl.load(pos_ptr + tok, mask=live, other=0).to(tl.int64)
-        cs = pos[:, None] * stride_cs + (d % 32)[None, :]
-        cos = tl.load(cos_ptr + cs, mask=m, other=1.0)
-        sin = tl.load(sin_ptr + cs, mask=m, other=0.0)
+        # A final speculative verify can extend past the target's RoPE table.
+        # Discarded rows use identity rotation and never read those positions.
+        in_range = live & (pos >= 0) & (pos < num_positions)
+        safe_pos = tl.where(in_range, pos, 0)
+        cs = safe_pos[:, None] * stride_cs + (d % 32)[None, :]
+        cos = tl.load(cos_ptr + cs, mask=in_range[:, None], other=1.0)
+        sin = tl.load(sin_ptr + cs, mask=in_range[:, None], other=0.0)
         sign = tl.where(d < 32, -1.0, 1.0)[None, :]
         y = (y.to(tl.float32) * cos + (yr.to(tl.float32) * sign) * sin).to(tl.bfloat16)
-    y8 = tl.clamp(y.to(tl.float32), -448.0, 448.0).to(kv_ptr.dtype.element_ty)
+    y8 = tl.clamp(y.to(tl.float32), -448.0, 448.0).to(kv_ptr.type.element_ty)
     if is_q:
         dst = (tok.to(tl.int64)[:, None] * HQ + h) * 64 + d[None, :]
         tl.store(q8_ptr + dst, y8, mask=m)
     else:
         hk = h - HQ
-        slot = tl.load(slot_ptr + tok, mask=tok < n_slots, other=-1).to(tl.int64)
+        slot = tl.load(slot_ptr + tok, mask=live & (tok < n_slots), other=-1).to(
+            tl.int64
+        )
         valid = slot >= 0
         s = tl.where(valid, slot, 0)
         t = s % 256
@@ -490,7 +499,7 @@ def _ps12_qkv_write_kernel(
         )
         mk = valid[:, None]
         v = tl.load(src + (HKV * 64) + d[None, :], mask=mk, other=0.0)
-        v8 = tl.clamp(v.to(tl.float32), -448.0, 448.0).to(kv_ptr.dtype.element_ty)
+        v8 = tl.clamp(v.to(tl.float32), -448.0, 448.0).to(kv_ptr.type.element_ty)
         base = (s // 256) * page_stride + hk * 16384
         tl.store(kv_ptr + base[:, None] + k_off, y8, mask=mk)
         tl.store(kv_ptr + base[:, None] + HKV * 16384 + v_off, v8, mask=mk)
@@ -527,8 +536,18 @@ def ps12_write_qkv(
         positions = slot_mapping
     else:
         cos, sin = rope_tables
-        if cos.dtype != torch.float32 or cos.shape[-1] != PS11_HEAD_DIM // 2:
+        if (
+            cos.ndim != 2
+            or cos.dtype != torch.float32
+            or cos.shape[-1] != PS11_HEAD_DIM // 2
+            or cos.stride(-1) != 1
+            or sin.dtype != cos.dtype
+            or sin.shape != cos.shape
+            or sin.stride() != cos.stride()
+        ):
             raise ValueError("ps12_write_qkv: RoPE tables are fp32 [positions, 32]")
+        if positions is None or positions.numel() < n or not positions.is_contiguous():
+            raise ValueError("ps12_write_qkv: expected one position per query row")
     grid = (triton.cdiv(n, _QKV_BLOCK), num_heads + num_kv_heads)
     _ps12_qkv_write_kernel[grid](
         qkv,
@@ -537,6 +556,7 @@ def ps12_write_qkv(
         cos,
         sin,
         cos.stride(0),
+        cos.shape[0],
         q8,
         kv,
         kv.stride(0),
@@ -577,6 +597,18 @@ class MuseSparkPs11Attention(PagedAttentionImpl):
 
     def __init__(self, *args, muse_q_scale: float, muse_norm_eps: float, **kwargs):
         super().__init__(*args, **kwargs)
+        from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
+
+        self._output_gate = fused_sigmoid_mul
+        self.paged_prefill = ps11_paged_prefill()
+        if self.paged_prefill:
+            from aiter.ops.mha import fmha_fwd_mxfp8_asm
+
+            self._prefill_kernel = fmha_fwd_mxfp8_asm
+        else:
+            from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_varlen_fwd
+
+            self._prefill_kernel = flydsl_flash_attn_varlen_fwd
         # Hybrid KV: a sliding-window layer addresses its own small pool through
         # meta.slot_mapping_swa / meta.page_tables_swa (the builder's swa_map).
         self.swa_pool = False
@@ -682,19 +714,24 @@ class MuseSparkPs11Attention(PagedAttentionImpl):
         plans: Ps12DecodePlans = md.muse_ps11_plans
         tables = self._block_tables(md)
         plans.check_tables(tables)
-        if q.shape[0] < md.context_lens.shape[0] * q_len:
+        num_requests = md.context_lens.numel()
+        num_tokens = num_requests * q_len
+        if q.shape[0] < num_tokens:
             raise ValueError(
                 f"PS12 decode: {q.shape[0]} query rows for "
                 f"{md.context_lens.shape[0]} requests of {q_len}"
             )
+        out = torch.zeros(q.shape, dtype=torch.bfloat16, device=q.device)
+        if not num_requests:
+            return out
         common = {
             "mtp": q_len - 1,
             "key_scale": self.ps11_k_scale,
             "value_scale": self.ps11_v_scale,
-            "out": torch.zeros(q.shape, dtype=torch.bfloat16, device=q.device),
+            "out": out[:num_tokens],
             "kv_layout": "head_major",
             "window_left": self.ps11_window,
-            "gate": gate,
+            "gate": gate[:num_tokens],
             "gate_eps": self.muse_norm_eps,
         }
         k_pages, v_pages = kv[:, 0], kv[:, 1]
@@ -702,20 +739,21 @@ class MuseSparkPs11Attention(PagedAttentionImpl):
             # The window verify: no metadata, the window found from
             # `context_lens` in the kernel. Every request is computed: a graph's
             # padded ones have length 0 and read nothing.
-            return aiter.pa_decode_bf16(
-                q,
+            aiter.pa_decode_bf16(
+                q[:num_tokens],
                 k_pages,
                 v_pages,
                 tables.view(-1),
                 md.context_lens,
                 self.scale,
-                plans.page_indptr,
+                plans.page_indptr[: num_requests + 1],
                 **common,
             )
+            return out
         # Rows of padded requests (a graph's bucket) are not written: zero, so
         # they stay finite through the layers after this one.
-        return aiter.pa_decode_bf16(
-            q,
+        aiter.pa_decode_bf16(
+            q[:num_tokens],
             k_pages,
             v_pages,
             tables.view(-1),
@@ -725,10 +763,9 @@ class MuseSparkPs11Attention(PagedAttentionImpl):
             metadata=plans.get(q_len, self.ps11_window),
             **common,
         )
+        return out
 
     def ps11_prefill(self, q, gate, _v, kv, _kv, k_scale, v_scale, fwd_ctx):
-        from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
-
         md = fwd_ctx.attn_metadata
         if md.block_tables is None:
             # A padding prefill (an idle rank's): no tables were uploaded and
@@ -736,13 +773,11 @@ class MuseSparkPs11Attention(PagedAttentionImpl):
             return torch.zeros(q.shape, dtype=torch.bfloat16, device=q.device)
         plan: Ps11PrefillPlan = md.muse_ps11_prefill
         n = plan.full.num_reqs
-        if ps11_paged_prefill():
-            from aiter.ops.mha import fmha_fwd_mxfp8_asm
-
+        if self.paged_prefill:
             # Every request's queries are the last rows of its KV; a sliding
             # layer's table (the window pool's) names stale pages outside the
             # window, which the kernel skips.
-            out, _ = fmha_fwd_mxfp8_asm(
+            out, _ = self._prefill_kernel(
                 q,
                 kv[:, 0],
                 kv[:, 1],
@@ -763,7 +798,7 @@ class MuseSparkPs11Attention(PagedAttentionImpl):
             out = self._ps11_prefill_flydsl(q, kv, md, plan)
         # The output gate the model applies on the BF16 path (eager rounding).
         out = out.view(out.shape[0], -1)
-        return fused_sigmoid_mul(
+        return self._output_gate(
             out,
             gate,
             torch.empty_like(out),
@@ -775,15 +810,13 @@ class MuseSparkPs11Attention(PagedAttentionImpl):
     def _ps11_prefill_flydsl(self, q, kv, md, plan: Ps11PrefillPlan):
         """The KV the queries can see gathered into token-major FP8, then the
         FlyDSL a8w8 varlen prefill: ``[rows, heads, 64]`` BF16."""
-        from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_varlen_fwd
-
         span = plan.window if self.ps11_window >= 0 else plan.full
         k8, v8 = ps11_gather_kv(kv, self._block_tables(md), span)
         n = span.num_reqs
         # Scales of 1 are the descales the kernel defaults to; a calibrated cache
         # would pass them here (per-tensor fp32 tensors).
         assert self.ps11_k_scale == 1.0 and self.ps11_v_scale == 1.0
-        out = flydsl_flash_attn_varlen_fwd(
+        out = self._prefill_kernel(
             q,
             k8,
             v8,

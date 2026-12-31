@@ -904,8 +904,6 @@ class MuseSparkTextModel(nn.Module):
             if layer.self_attn.use_ps11
         ]
         if ps11:
-            from atom.models.muse_spark.ps11 import ps11_paged_prefill
-
             sliding = [impl for impl in ps11 if impl.ps11_window >= 0]
             logger.info(
                 "Muse PS11 FP8 attention: %d full + %d sliding layers "
@@ -916,7 +914,7 @@ class MuseSparkTextModel(nn.Module):
                 atom_config.kv_cache_block_size,
                 (
                     "paged fmha_fwd_mxfp8_asm"
-                    if ps11_paged_prefill()
+                    if ps11[0].paged_prefill
                     else "gather + FlyDSL a8w8"
                 ),
             )
@@ -948,7 +946,7 @@ class MuseSparkTextModel(nn.Module):
         if get_tensor_model_parallel_rank() == 0:
             own = list(self.layers[self.start_layer : self.end_layer])
             logger.info(
-                "attention prologue/out-gate fused on %d/%d layers (fused %s)",
+                "K1 attention prologue/out-gate fused on %d/%d layers (fused %s)",
                 sum(1 for layer in own if getattr(layer.self_attn, "k1", False)),
                 len(own),
                 "on" if self.k1 else "off",
