@@ -6,8 +6,6 @@ timed by `atom.utils.gc_utils.setup_process_gc`."""
 
 from collections.abc import Callable
 
-from prometheus_client import Histogram
-
 from atom.metrics.background import background_observer
 
 # From 100 us, for the young generations.
@@ -23,6 +21,11 @@ def gc_pause_recorder(
     observer = background_observer()
     if observer is None:
         return None
+    # Not at the top: `atom.utils.gc_utils` is imported by the SGLang plugin before
+    # SGLang points prometheus_client at its multiprocess storage, which the
+    # client reads once, when it is imported.
+    from prometheus_client import Histogram
+
     names = ("dp_rank", "pp_rank", "tp_rank", "engine_role")
     labels = {"process": process} | {n: str(ranks.get(n, "")) for n in names}
     pauses = Histogram(
