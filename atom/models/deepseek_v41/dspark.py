@@ -130,6 +130,15 @@ class DraftAttention(Attention):
                     self.spec.layer_id,
                 )
                 self._draft_attention_announced = True
+            if self.profile_split:
+                query_fp8 = quantize_fp8(
+                    rotate_rows(rope, query.contiguous(), step.positions)
+                )
+                keys = self.context_keys(kv_normed, step.positions, rope, packed=True)
+                output = draft_attention_fp8(
+                    query_fp8, context, keys, self.attn_sink, step, self.softmax_scale
+                )
+                return self._project_out(output, rope, step.positions)
             rows = kv_normed.shape[:-1].numel()
             keys = (
                 torch.empty_like(kv_normed, dtype=FP8_DTYPE),
@@ -545,7 +554,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
         GEMM) takes the joined taps unquantized.
         """
         main_proj = self.mtp[0].main_proj
-        if main_proj.runs_bf16:
+        if main_proj.runs_bf16 or envs.ATOM_DSV41_PROFILE_SPLIT:
             return main_proj(self.concat_taps(taps).unsqueeze(0))
         x, x_scale = quantize_fp8_taps(taps)
         return main_proj(x.unsqueeze(0), x_scale=x_scale.unsqueeze(0))
@@ -577,7 +586,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
         taps = [tap[:rows] for tap in taps]
         positions = step.positions[:rows][None]
         layers = self.context_layers
-        fused = self._context_kv_fusion()
+        fused = None if envs.ATOM_DSV41_PROFILE_SPLIT else self._context_kv_fusion()
         if fused is None:
             hidden = self.project_context(taps)
             for attention in layers:
@@ -796,7 +805,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
         # rebuilding a constant.
         ring = cache.geometry.ring_slots
         block_state = None
-        if self._fused_prologue_ok():
+        if not envs.ATOM_DSV41_PROFILE_SPLIT and self._fused_prologue_ok():
             # The index lists, the anchors' embedding rows and the block's
             # initial state in one launch: the same five tensors.
             step_positions, indices, context_positions, block_state = (

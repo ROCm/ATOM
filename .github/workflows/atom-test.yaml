@@ -179,6 +179,20 @@ jobs:
       - id: load
         env:
           EVENT_NAME: ${{ github.event_name }}
+          # The non-speculative control is normally a main-only accuracy test.
+          # Allow it alongside the PR's MTP case only for a requested, gated pair.
+          PROFILE_R1_PAIR: >-
+            ${{ github.event_name == 'pull_request'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-R1-0528-FP4]')
+                && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-R1-0528-FP4 MTP]') }}
+          # A same-repository PR can also add a main-only or nightly-only Qwen
+          # case, to profile it, by naming it with [kernel-shapes:MODEL_NAME]
+          # in the PR body.
+          SAME_REPO_PR: >-
+            ${{ github.event_name == 'pull_request'
+                && github.event.pull_request.head.repo.full_name == github.repository }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           python3 << 'PY'
           import json, os
@@ -188,7 +202,25 @@ jobs:
           current = level_map.get(event, "pr")
           allowed = {"pr": {"pr"}, "main": {"pr", "main"}, "nightly": {"pr", "main", "nightly"}}[current]
           models = json.load(open(".github/benchmark/models_accuracy.json", encoding="utf-8"))
-          filtered = [m for m in models if m.get("test_level", "nightly") in allowed]
+          r1_pair = os.environ.get("PROFILE_R1_PAIR") == "true" and event == "pull_request"
+          same_repo_pr = os.environ.get("SAME_REPO_PR") == "true" and event == "pull_request"
+          body = os.environ.get("PR_BODY") or ""
+
+          def qwen_shapes(m):
+              name = m["model_name"]
+              return (
+                  same_repo_pr
+                  and name.startswith("Qwen")
+                  and m.get("test_level", "nightly") in ("main", "nightly")
+                  and f"[kernel-shapes:{name}]" in body
+              )
+
+          filtered = [
+              m for m in models
+              if m.get("test_level", "nightly") in allowed
+              or (r1_pair and m["model_name"] == "DeepSeek-R1-0528-FP4")
+              or qwen_shapes(m)
+          ]
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"models_json={json.dumps(filtered)}\n")
           print(f"Event={event} level={current}: {len(filtered)}/{len(models)} models")
@@ -320,6 +352,21 @@ jobs:
       contents: read
 
     env:
+      # Request with [kernel-shapes:MODEL_NAME] in the PR body.
+      COLLECT_PR_SHAPES: >-
+        ${{ github.event.pull_request.head.repo.full_name == github.repository
+            && contains(github.event.pull_request.body, format('[kernel-shapes:{0}]', matrix.model_name)) }}
+      # Requires both markers on an already gated same-repository PR.
+      V41_B1_SPLIT: >-
+        ${{ github.event.pull_request.head.repo.full_name == github.repository
+            && matrix.model_name == 'DeepSeek-V4.1-Flash DSpark'
+            && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-V4.1-Flash DSpark]')
+            && contains(github.event.pull_request.body, '[v41-b1-split]') }}
+      # Concurrency waves for a profiled Qwen case, see probe_shapes.py.
+      ATOM_CONC_WAVES: >-
+        ${{ startsWith(matrix.model_name, 'Qwen')
+            && contains(github.event.pull_request.body, '[kernel-shapes-conc]')
+            && '8,64,256' || '' }}
       CONTAINER_NAME: atom_test_${{ strategy.job-index }}
 
     steps:
@@ -689,6 +736,7 @@ jobs:
           # (e.g. single-quoted JSON in --default-chat-template-kwargs) naturally.
           echo ".github/scripts/atom_test.sh launch $model_path $launch_args" | \
             docker exec \
+              -e ATOM_PR_SHAPES="${{ env.COLLECT_PR_SHAPES == 'true' && env.V41_B1_SPLIT != 'true' }}" \
               -e ATOM_DEBUG_DEVICE_MAPPING="${ATOM_DEBUG_DEVICE_MAPPING}" \
               -e ATOM_DIAG_DIR="${{ matrix.output_length_check && 'accuracy_test_results/diag' || '' }}" \
               -i "$CONTAINER_NAME" bash -l
@@ -871,6 +919,73 @@ jobs:
           name: diag-${{ matrix.model_name }}
           path: accuracy_test_results/diag/
           if-no-files-found: ignore
+
+      # Keep the accuracy and MTP checks on the stock server. Only once they
+      # pass, release its GPU allocations by restarting this job's container.
+      # Its installed wheel, editable checkout and model mount are retained.
+      - name: Launch isolated V4.1 B1 eager profiler
+        if: success() && env.V41_B1_SPLIT == 'true'
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          docker restart --timeout 30 "$CONTAINER_NAME"
+          model_path="${{ matrix.model_path }}"
+          if [ -n "${MODEL_HOST_ROOT:-}" ] && docker exec "$CONTAINER_NAME" test -d "/models/$model_path"; then
+            model_path="/models/$model_path"
+          fi
+          docker exec "$CONTAINER_NAME" bash -l .github/scripts/profile_v41_b1.sh "$model_path"
+
+      # [kernel-shapes-conc] in the PR body replaces a Qwen profile's B1 probe
+      # with 8k1k waves of 8, 64 and 256 concurrent requests, each in its own
+      # trace, on the same server launch (CUDA graphs on): the chunked prefill
+      # and mixed steps a single request never reaches.
+      - name: Profile a bounded synthetic workload
+        if: success() && env.COLLECT_PR_SHAPES == 'true'
+        timeout-minutes: ${{ (env.V41_B1_SPLIT == 'true' && 55) || (env.ATOM_CONC_WAVES != '' && 90) || 12 }}
+        env:
+          ATOM_8K1K_PROBE: >-
+            ${{ env.V41_B1_SPLIT == 'true' || matrix.model_name == 'DeepSeek-R1-0528-FP4'
+                || matrix.model_name == 'DeepSeek-R1-0528-FP4 MTP'
+                || startsWith(matrix.model_name, 'Qwen') }}
+        run: |
+          docker exec -e ATOM_8K1K_PROBE -e V41_B1_SPLIT -e ATOM_CONC_WAVES "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
+
+      - name: Copy profiler files before container cleanup
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        run: |
+          mkdir -p pr-traces
+          docker cp "$CONTAINER_NAME:/app/trace/." pr-traces/
+
+      - name: Upload raw profiler traces
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-traces-${{ matrix.model_name }}-${{ github.run_attempt }}
+          path: pr-traces/**/*.json.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Collect operator inputs, GPU launches and Linear shapes
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        timeout-minutes: ${{ env.V41_B1_SPLIT == 'true' && 60 || 15 }}
+        env:
+          PROFILE_MODEL: ${{ matrix.model_name }}
+        run: |
+          options=(--config "$PROFILE_MODEL" --require-profile)
+          if [[ "$V41_B1_SPLIT" == true ]]; then
+            options+=(--verify-v41-b1)
+          fi
+          python3 .github/scripts/extract_atom_shapes.py pr-traces pr-shapes "${options[@]}"
+
+      - name: Keep shape tables even when GPU capture is incomplete
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-shapes-${{ matrix.model_name }}-${{ github.run_attempt }}
+          path: pr-shapes/
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Clean Up
         if: always()
