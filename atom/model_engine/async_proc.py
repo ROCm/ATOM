@@ -267,8 +267,8 @@ class AsyncIOProc:
 
         With rank 0's reply a forward is launched for the engine, and a load it
         sends then may go into what that forward uses. A TP rank still launching
-        it finishes first: the load's producer fence, recorded on this thread as
-        the load starts, is then behind all of it."""
+        it finishes first, so that what orders the load behind it (the forward's
+        stream, or a fence recorded as the load starts) covers all of it."""
         with (
             zmq.Context() as ctx,
             make_zmq_socket(ctx, addr, zmq.PULL, bind=False, linger=0) as socket,
@@ -278,9 +278,14 @@ class AsyncIOProc:
                     continue
                 num_forwards, meta = pickle.loads(socket.recv())
                 while self._num_forwards < num_forwards:
+                    if not getattr(self, "still_running", True):
+                        return
                     time.sleep(1e-4)
                 try:
                     with self._kv_meta_lock:
+                        # Under the lock: a stop may arrive while this waits for it.
+                        if not getattr(self, "still_running", True):
+                            return
                         for runner in self.runners:
                             runner.process_kvconnector_output(meta)
                 except BaseException as exc:  # noqa: BLE001 - raised by busy_loop

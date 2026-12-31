@@ -540,6 +540,36 @@ def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
         ctx.term()
 
 
+class _WatchedProc(AsyncIOProc):
+    """Tells when its side channel thread looks how far the rank is."""
+
+    def __init__(self, label):
+        self.label, self.all_ranks_barrier = label, None
+        self.receiver, self.looked = None, threading.Event()
+
+    @property
+    def _num_forwards(self):
+        if threading.current_thread() is self.receiver:
+            self.looked.set()
+        return self.__dict__.get("forwards", 0)
+
+    @_num_forwards.setter
+    def _num_forwards(self, value):
+        self.__dict__["forwards"] = value
+
+
+def _side_channel(proc):
+    """``proc``'s receiver thread, and a manager that sends to it."""
+    addr = get_open_zmq_ipc_path()
+    # daemon: a receiver that fails to leave must fail the test, not hang the run
+    proc.receiver = threading.Thread(
+        target=proc.recv_side_kv, args=(addr,), daemon=True
+    )
+    mgr, ctx = _manager(), zmq.Context()
+    mgr.side_kv_sockets = (make_zmq_socket(ctx, addr, zmq.PUSH, bind=True, linger=0),)
+    return mgr, ctx
+
+
 def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
     """Rank 0 replies for its TP group. A load sent then may go into a block or a slot
     that the forward uses, and on a rank that still launches it nothing says so yet."""
@@ -550,28 +580,21 @@ def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
         assert go_on.wait(5)
         done.append("forward")
 
-    proc = object.__new__(AsyncIOProc)
-    proc.label, proc.all_ranks_barrier = "rank 1", None
+    proc = _WatchedProc("rank 1")
     proc.runners = [
         SimpleNamespace(forward=forward, process_kvconnector_output=done.append)
     ]
     proc.get_func = Mock(side_effect=[("forward", ["batch"]), ("exit", [])])
-    addr = get_open_zmq_ipc_path()
-    threads = [
-        threading.Thread(target=proc.recv_side_kv, args=(addr,)),
-        threading.Thread(target=proc.busy_loop),
-    ]
-    mgr = _manager()
-    ctx = zmq.Context()
-    mgr.side_kv_sockets = (make_zmq_socket(ctx, addr, zmq.PUSH, bind=True, linger=0),)
+    mgr, ctx = _side_channel(proc)
+    loop = threading.Thread(target=proc.busy_loop)
     try:
-        for thread in threads:
-            thread.start()
+        proc.receiver.start()
+        loop.start()
         assert inside.wait(5)
         mgr.outputs_queue.put_nowait("rank 0's reply")
         mgr.call_func("forward", "batch", wait_out=True)
         mgr.send_side_kv("load")
-        time.sleep(0.1)
+        assert proc.looked.wait(5)
         assert done == []
         go_on.set()
         deadline = time.monotonic() + 5
@@ -581,7 +604,61 @@ def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
     finally:
         go_on.set()
         proc.still_running = False
-        for thread in threads:
-            thread.join(timeout=5)
+        loop.join(timeout=5)
+        proc.receiver.join(timeout=5)
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()
+
+
+def test_a_receiver_waiting_for_a_forward_leaves_at_shutdown():
+    done = []
+    proc = _WatchedProc("rank 1")
+    proc.runners = [SimpleNamespace(process_kvconnector_output=done.append)]
+    mgr, ctx = _side_channel(proc)
+    mgr.outputs_queue.put_nowait("rank 0's reply")
+    mgr.call_func("forward", "batch", wait_out=True)  # replied for, never run here
+    try:
+        proc.receiver.start()
+        mgr.send_side_kv("load")
+        assert proc.looked.wait(5)
+        proc.still_running = False
+        proc.receiver.join(timeout=5)
+        assert not proc.receiver.is_alive() and done == []
+    finally:
+        proc.still_running = False
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()
+
+
+class _WatchedLock:
+    """Tells when a thread comes to take it."""
+
+    def __init__(self):
+        self.lock, self.wanted = threading.Lock(), threading.Event()
+
+    def __enter__(self):
+        self.wanted.set()
+        self.lock.acquire()
+
+    def __exit__(self, *exc):
+        self.lock.release()
+
+
+def test_a_load_waiting_for_the_lock_is_dropped_at_shutdown():
+    done = []
+    proc = _WatchedProc("rank 1")
+    proc.runners = [SimpleNamespace(process_kvconnector_output=done.append)]
+    proc._kv_meta_lock = lock = _WatchedLock()
+    mgr, ctx = _side_channel(proc)
+    try:
+        with lock.lock:  # as the RPC loop holds it
+            proc.receiver.start()
+            mgr.send_side_kv("load")
+            assert lock.wanted.wait(5)
+            proc.still_running = False
+        proc.receiver.join(timeout=5)
+        assert not proc.receiver.is_alive() and done == []
+    finally:
+        proc.still_running = False
         mgr.side_kv_sockets[0].close(linger=0)
         ctx.term()
