@@ -376,6 +376,7 @@ def test_mrope_draft_graph_declares_positions_with_the_batch_at_axis_1(opted_in)
         _step_forward=lambda *a, **kw: None,
         _step_head=lambda *a, **kw: None,
         _step_warmup_inputs=lambda *a, **kw: None,
+        lossless=None,
     )
     graphs = EagleProposer._declare_draft_graphs(proposer)
     if not opted_in:
