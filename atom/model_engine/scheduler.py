@@ -2119,6 +2119,8 @@ class Scheduler:
                 )
                 num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
+                if not admission.is_walk:
+                    bm.refuse_reserved(seq)
                 return AdmissionDecision(AdmissionAction.BLOCKED)
             if needs_remote_load and num_cached_blocks > 0:
                 # The walk's needs a load only for a receive, never a tier's.

@@ -12,7 +12,7 @@ from itertools import islice
 from math import inf, isinf
 from time import monotonic
 from typing import Any
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 
 import numpy as np
 
@@ -260,6 +260,16 @@ class _CachedWalk:
     boundary_id: int
 
 
+@dataclass(slots=True)
+class _Reservation:
+    """What a waiting request has of the pool (`BlockManager.reserve`)."""
+
+    seq: Sequence
+    num_blocks: int  # what its admission takes in all
+    held: list[int]  # of them, its prefix blocks here, claimed for it
+    falls_short: bool = False  # it needs more than that (`refuse_reserved`)
+
+
 class BlockManager:
     def __init__(
         self,
@@ -403,6 +413,14 @@ class BlockManager:
         # The background copies to tell the event stream of once they land:
         # by owner, the sequence, the first block it asked for and its chain.
         self._shared_fetches: dict[Any, tuple[Sequence, int, list[int]]] = {}
+        # ATOM_POOL_RESERVE_PASSES: waiting requests reserve what they need of
+        # such a pool before they are copied for (`reserve`), by request id.
+        self.reserves_for_waiting: bool = (
+            envs.ATOM_POOL_RESERVE_PASSES > 0 and self.fetches_shared_prefix
+        )
+        self._reservations: dict[Any, _Reservation] = {}
+        # Those that reserve without holding anything (`refuse_reserved`).
+        self._refused: WeakSet[Sequence] = WeakSet()
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -1725,6 +1743,7 @@ class BlockManager:
             protected_hash=protected_hash,
         )
         self._record_checkpoint_end(seq)
+        reserved += self._kept_from(seq, num_new_blocks)
         if not self._has_page_units(num_new_blocks + reserved, protected_hash):
             return -1
         # `record_allocation` re-checks a joint against this demand instead of
@@ -1818,7 +1837,11 @@ class BlockManager:
 
     def _walk_prefix(self, seq: Sequence) -> _PrefixWalk:
         """`seq`'s contiguous HBM prefix hit, the costly half of `can_allocate`."""
-        if self.kv.shares_content and self.enable_prefix_caching:
+        if (
+            self.kv.shares_content
+            and self.enable_prefix_caching
+            and not self.reserves_for_waiting  # only `reserve` asks
+        ):
             self._fetch_shared_prefix(seq)
         prompt = self._prompt_hashes(seq)
         if self.fast_prefix_walk:
@@ -1842,7 +1865,8 @@ class BlockManager:
         """Have the pool bring in `seq`'s prompt from the group's pools or the
         store under them.
 
-        Once per sequence and cache seed, before its first walk: the blocks
+        Once per sequence and cache seed, before its first walk (with
+        reservations, once per reservation): the blocks
         arrive free and indexed, so the walk that follows hits them like any
         local prefix and `allocate` claims them. Only the part of the chain
         past the local hit is asked for, and never the last hash block, which
@@ -1867,7 +1891,17 @@ class BlockManager:
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
-            started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
+            if self.reserves_for_waiting:
+                # Nothing of a media-seeded chain is told to the event stream
+                # (`_record_pool_removals`).
+                started = self.kv.ask_async(
+                    seq.id,
+                    chain[local:],
+                    tokens_of,
+                    reports_miss=seq.cache_seed == -1,
+                )
+            else:
+                started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
             if started and self._events_enabled:
                 self._shared_fetches[seq.id] = (seq, local, chain)
             self._record_pool_removals(seq.cache_seed)
@@ -1888,15 +1922,21 @@ class BlockManager:
         for medium, hashes in removals:
             self._event_log.append(_make_block_removed(hashes, medium))
 
-    def poll_shared_fetches(self) -> None:
+    def poll_shared_fetches(self, *, wait_asks: bool = False) -> None:
         """Index what finished background copies brought in, and report those
         blocks to the event stream. A consumer of the events otherwise never
         learns that this rank holds them, and cannot place the blocks the rank
-        then computes after them, whose parent it has not seen stored here."""
-        for owner, indexed in self.kv.poll_fetches():
+        then computes after them, whose parent it has not seen stored here.
+        `wait_asks`: hear first what other pools hold for every request asked
+        for (`KVBlockPool.ask_async`)."""
+        for owner, indexed in self.kv.poll_fetches(wait_asks=wait_asks):
             entry = self._shared_fetches.pop(owner, None)
             if entry is not None and indexed:
                 self._record_fetched(*entry, indexed)
+        if self.reserves_for_waiting:
+            self._record_pool_removals(-1)  # of the asks answered just now
+            for reservation in self._reservations.values():
+                self._hold_prefix(reservation)
 
     def _record_fetched(
         self, seq: Sequence, first: int, chain: list[int], indexed
@@ -1932,8 +1972,121 @@ class BlockManager:
         """
         if not self.fetches_shared_prefix:
             return False
+        if self.reserves_for_waiting:
+            # One with blocks was admitted before (parked for a tier load).
+            return not seq.block_table and (
+                not self.is_reserved(seq) or self.kv.fetch_pending(seq.id)
+            )
         self._fetch_shared_prefix(seq)
         return self.kv.fetch_pending(seq.id)
+
+    # ------------------ reservations of waiting requests ------------------- #
+    # A prefix copied in for a waiting request arrives as free cached blocks.
+    # With more requests waiting than the pool can hold prefixes for, the next
+    # copies evict it before the request runs, and it is computed again. So a
+    # request first reserves all it will need, or nothing: its prefix here is
+    # held, what is copied in is held as it lands, and the blocks of its new
+    # tokens stay free, counted (`_to_take`). It can then always run.
+
+    def reserve(self, seq: Sequence) -> bool:
+        """Reserve all `seq` needs and start copying what of its prefix other
+        pools hold. False, with nothing changed, when there is no room for it
+        beside what is free for the reservations made before."""
+        held = []
+        if seq not in self._refused:
+            held = list(self._memoised_walk_of()(seq).ids)
+        num_blocks = self._n_hash_blocks(seq) + self.draft_lookahead_blocks(len(seq))
+        need = num_blocks - self.kv.count_used(held, len(held))
+        kept = sum(map(self._to_take, self._reservations.values()))
+        if not self.kv.has_free(need + kept):
+            return False
+        self.kv.claim_many(held)
+        self._reservations[seq.id] = _Reservation(seq, num_blocks, held)
+        if seq not in self._refused:
+            self._shared_prefix_asked.pop(seq, None)
+            self._fetch_shared_prefix(seq)
+        return True
+
+    def is_reserved(self, seq: Sequence) -> bool:
+        return seq.id in self._reservations
+
+    def reserved_new_tokens(self, seq: Sequence) -> int:
+        """Tokens reserved `seq` has to compute, as far as is known: what may
+        still be copied for it counts until it has landed."""
+        reservation = self._reservations[seq.id]
+        return self._to_take(reservation) * self.hash_block_size
+
+    def missing_prompt_tokens(self, seq: Sequence) -> int:
+        """Tokens of `seq` no block here holds."""
+        here = len(self._memoised_walk_of()(seq).ids)
+        return len(seq) - here * self.hash_block_size
+
+    def _to_take(self, reservation: _Reservation) -> int:
+        """Blocks its admission has still to take from the free ones."""
+        copying = self.kv.fetch_size(reservation.seq.id)
+        return reservation.num_blocks - len(reservation.held) - copying
+
+    def _kept_from(self, seq: Sequence, num_new_blocks: int) -> int:
+        """Free blocks `seq` may not take: those kept for the reservations of
+        others, once it needs more than its own keeps for it."""
+        if not self._reservations:
+            return 0
+        own = self._reservations.get(seq.id)
+        if own is not None:
+            own.falls_short = num_new_blocks > self._to_take(own)
+            if not own.falls_short:
+                return 0
+        return sum(
+            self._to_take(other)
+            for other in self._reservations.values()
+            if other is not own
+        )
+
+    def _hold_prefix(self, reservation: _Reservation) -> None:
+        """Hold what is here of its prefix now, before anything can evict it:
+        a copy for it may have landed, or another request computed a block of it
+        anew, whose copy the index then names instead of the one held."""
+        if reservation.seq in self._refused:
+            return
+        if self.kv.fetch_size(reservation.seq.id):
+            return  # what is being copied is counted apart until it has landed
+        ids = self._memoised_walk_of()(reservation.seq).ids
+        if ids == reservation.held:
+            return
+        ids = list(ids)
+        self.kv.claim_many(ids)
+        self.kv.free_many(reversed(reservation.held))
+        reservation.held = ids
+
+    def reservation_stats(self) -> dict[str, int]:
+        """What waiting requests have of the pool now, for the pressure line."""
+        if not self.reserves_for_waiting:
+            return {}
+        reservations = self._reservations.values()
+        return {
+            "requests_reserved": len(reservations),
+            "blocks_held_for_waiting": sum(len(r.held) for r in reservations),
+            "blocks_kept_for_waiting": sum(map(self._to_take, reservations)),
+        }
+
+    def drop_reservation(self, seq: Sequence) -> None:
+        """Let go of all that is held for `seq`: its admission has taken it, or
+        it no longer waits for one."""
+        reservation = self._reservations.pop(seq.id, None)
+        if reservation is not None:
+            self.kv.drop_ask(seq.id)
+            self.kv.free_many(reversed(reservation.held))
+
+    def refuse_reserved(self, seq: Sequence) -> None:
+        """Reserved `seq` was not admitted for want of room. When it resumes from
+        less than it holds (no state for the whole hit), it needs new blocks
+        beside those, and several such requests would keep each other out for
+        good, each by what it holds. So from now on it holds nothing, and all
+        its blocks are kept free for it. Any other waits with what it has."""
+        reservation = self._reservations.get(seq.id)
+        if reservation is not None and reservation.falls_short:
+            self.drop_reservation(seq)
+            self._refused.add(seq)
 
     def _admission_walk(self, seq: Sequence) -> _PrefixWalk:
         """The exact probe's walk, kept on the fast walk for `seq`'s `allocate`
@@ -2583,6 +2736,9 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
+        # What it reserved is its own from here: claimed above, and taken below.
+        self.drop_reservation(seq)
+        self._refused.discard(seq)
         self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
@@ -4089,6 +4245,7 @@ class BlockManager:
             self.kv.eviction_stats()
             | self.state.occupancy()
             | self.state_checkpoint_fates()
+            | self.reservation_stats()
         )
 
     def checkpointers_at(
@@ -4636,6 +4793,7 @@ class BlockManager:
         return keep
 
     def deallocate(self, seq: Sequence):
+        self.drop_reservation(seq)  # aborted while it waited
         if self.swa is not None:
             table = seq.block_table
             prompt_blocks = self._swa_prompt_blocks(seq)
@@ -4882,6 +5040,8 @@ class BlockManager:
         admin APIs. Does NOT touch blocks currently held by live sequences —
         they remain valid via their block_table refs, just unhashable for
         future requests."""
+        for reservation in list(self._reservations.values()):
+            self.drop_reservation(reservation.seq)  # it holds the old content
         self.kv.clear_index()
         self._state_checkpoint_cache.clear_index()
         if self.swa is not None:

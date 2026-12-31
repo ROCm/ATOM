@@ -62,6 +62,7 @@ from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block import Block, pack_tokens
 from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
+from atom.utils import envs
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -668,7 +669,8 @@ class UmbpL1Pool(KVBlockPool):
     ) -> bool:
         """Copy the leading `available` of `hashes` into blocks UMBP grants for
         them. True when a copy started."""
-        room = self.num_free - len(self._stash) - len(self._granted)
+        # The stash is room too: granted already, and `prepare` asks for the rest.
+        room = self.num_free - len(self._granted)
         n = min(available, room)
         if n <= 0:
             return False
@@ -696,6 +698,10 @@ class UmbpL1Pool(KVBlockPool):
     def fetch_pending(self, owner: Hashable) -> bool:
         self._check_fetch_state()
         return owner in self._fetches or owner in self._asks
+
+    def fetch_size(self, owner: Hashable) -> int:
+        entry = self._fetches.get(owner)
+        return 0 if entry is None else len(entry[1])
 
     def take_removals(self) -> list[tuple[str, list[int]]]:
         """The first hash each probe since the last call did not count
@@ -1430,6 +1436,9 @@ class UmbpBlockPool(KVBlockPool):
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)
 
+    def fetch_size(self, owner: Hashable) -> int:
+        return self.umbp.fetch_size(owner)
+
     def take_removals(self) -> list[tuple[str, list[int]]]:
         return self.umbp.take_removals()
 
@@ -1462,6 +1471,10 @@ def make_umbp_block_pool(
             cache_policy,
         )
     offset = split_point(num_blocks, ratio)
+    if envs.ATOM_POOL_RESERVE_PASSES and offset:
+        # Copies land in UMBP's part only, and demotions take blocks of it that
+        # no reservation counts.
+        raise ValueError("ATOM_POOL_RESERVE_PASSES needs a share ratio of 1")
     if reserve_null_block and offset == 0:
         raise ValueError(
             "paged state checkpoints reserve block 0, which a share ratio of 1 "

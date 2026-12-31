@@ -389,6 +389,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
         "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
     ),
+    # A prefill engine whose KV pool copies prefixes from other ranks' pools: a
+    # waiting request reserves all it needs of the pool, or nothing, before it
+    # is copied for, and up to this many full steps of new tokens ahead
+    # (`prefill_order.ReservedOrder`). 0 (default): nothing is reserved.
+    "ATOM_POOL_RESERVE_PASSES": lambda: _nonnegative_int_env(
+        "ATOM_POOL_RESERVE_PASSES", 0
+    ),
     # Queue-aware eviction (off by default): a free cached KV block or a PAGE
     # state checkpoint whose hash is in a waiting request's prompt chain is spent only
     # after every other evictable one, and then from the request furthest back

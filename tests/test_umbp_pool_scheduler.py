@@ -29,12 +29,12 @@ PROMPT = list(range(100, 120))  # five blocks of four
 
 
 def _config(**overrides):
-    return MockConfig(
-        num_kvcache_blocks=16,
-        kv_cache_block_size=4,
-        enable_prefix_caching=True,
-        **overrides,
-    )
+    defaults = {
+        "num_kvcache_blocks": 16,
+        "kv_cache_block_size": 4,
+        "enable_prefix_caching": True,
+    }
+    return MockConfig(**defaults | overrides)
 
 
 @pytest.fixture

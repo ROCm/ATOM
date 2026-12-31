@@ -233,6 +233,10 @@ class KVBlockPool(ABC):
         """Whether a background copy for `owner` is still in flight."""
         return False
 
+    def fetch_size(self, owner: Hashable) -> int:
+        """Blocks the background copy in flight for `owner` writes into."""
+        return 0
+
     def take_removals(self) -> list[tuple[str, list[int]]]:
         """Blocks the backend found gone from a tier it does not evict itself,
         since the last call: `(medium, hashes)` pairs for the event stream.

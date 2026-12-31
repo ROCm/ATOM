@@ -561,7 +561,7 @@ What a server's Sessions did with each is in `GetServerInfo`'s
 
 ## KV pool backend
 
-No variables. The paged KV pool is the engine's own unless a KV connector
+The paged KV pool is the engine's own unless a KV connector
 provides it (`KVConnectorBase.kv_pool_memory`,
 `KVConnectorSchedulerBase.make_block_pool`). The `umbp_pool` connector hands it to
 a MORI-UMBP standalone server so DP ranks share cached prefixes. At
@@ -578,6 +578,10 @@ are documented in `atom/kv_transfer/pool/umbp/settings.py`. In pool
 mode it serves DeepSeek-V4.1 under data-parallel attention (one runner per engine rank) and
 needs a MORI build whose UMBP L1 client copies into held slots (`Fetch` with
 `dst_slots`); startup refuses other models and tensor-parallel attention.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_POOL_RESERVE_PASSES** | int | 0 (off) | For a prefill server that has more requests waiting than its `umbp_pool` can hold prefixes for. By default a prefix copied in from another rank's pool lands in free blocks, and the copies for the requests behind can evict it before its request runs, which then computes the whole prefix again. With this set, a waiting request first reserves all it needs of the pool, or nothing: the blocks of its prefix that are here are held, what is copied in is held as it lands, and the blocks of its new tokens stay free for it. It is admitted when its copy is here, and requests that can be admitted go ahead of those that still wait. The value is how far ahead: a request reserves while those reserved before it have less than this many full steps of `--max-num-batched-tokens` to compute (each counts for one step at most), or when no more than one step of its own prompt is missing here. Start with `3`. Reserved blocks are not there for the prefixes of later turns, so a large value costs hits: `24` held most of a pool and lowered throughput. The newest request reserves first, because its prefix is the most likely to be still in some pool's HBM; one that has waited 60 s goes before it, by arrival. So in a queue that does not drain, old requests wait longer (up to that bound) for later ones to start sooner. Leave it off when few requests wait: then it changes little and a request whose prefix is copied in may start a step later. Leave it off too on an engine with nobody to copy from: old requests then wait longer for no gain. Asking other pools runs off the scheduler's thread with it. Needs `umbp_pool` with a share ratio of 1 and prefix caching; refused on a P/D decode server and with the other prefill orders (`ATOM_PREFILL_SHORT_FIRST_ROWS`, `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`). |
 
 ## State checkpoints
 

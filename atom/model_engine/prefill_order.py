@@ -23,6 +23,10 @@ order below it runs with a KV connector.
 prefill left ahead of the long prompts, inside a step the DP group has already
 agreed on: the delayer's decision, the step's cost target and the long-prefill
 cap are not its to change.
+
+`ReservedOrder` (ATOM_POOL_RESERVE_PASSES) has the waiting requests reserve
+what they need of a pool the ranks share, a few steps ahead, and puts those
+that can be admitted first.
 """
 
 from __future__ import annotations
@@ -508,12 +512,133 @@ class ShortestFirstAdmission(ArrivalOrder):
         return reserve
 
 
+class ReservedOrder(ArrivalOrder):
+    """A waiting request reserves all it needs of a pool the ranks share, or
+    nothing, before its prefix is copied in (`BlockManager.reserve`), and is
+    admitted once the copy is here.
+
+    Only so far ahead (`passes`): what waiting requests hold is not there for
+    the prefixes of later turns. A request reserves while those before it,
+    reserved and not running yet, have less than that many full steps to
+    compute; or at any time when what is not here of its prompt is one step at
+    most. Each counts for one step at most: the rest of a longer one is computed
+    beside the others. The first that does not fit ends the walk, so nobody
+    behind it takes the room it waits for.
+
+    The newest request reserves first. Its prefix is the one most likely still
+    in some pool's HBM: by the turn of the oldest in a long queue it is often
+    gone from there, and comes from a slower tier or is computed again. Before
+    it go the requests that have waited `max_wait_s`, by arrival, so none waits
+    for good, and those reserved already.
+    """
+
+    max_wait_s = 60.0
+
+    def __init__(self, passes: int) -> None:
+        self.passes = passes
+
+    def arrange_waiting(self, sched: Scheduler) -> None:
+        if not sched.waiting:
+            return
+        bm = sched.block_manager
+        self._reserve(sched)
+        ready = [seq for seq in sched.waiting if not bm.shared_prefix_pending(seq)]
+        if self._leaves_room(sched, ready):
+            # The step has room for a request nothing has to be copied for:
+            # hear now what the other pools hold, not a step later.
+            bm.poll_shared_fetches(wait_asks=True)
+        # Admission walks past a few heads only (`_prefix_bypass_limit`). One
+        # reserved behind more of them would never run, and would hold for good
+        # the room they wait for.
+        ordered = sorted(sched.waiting, key=bm.shared_prefix_pending)
+        sched.waiting.clear()
+        sched.waiting.extend(ordered)
+
+    def _reserve(self, sched: Scheduler) -> None:
+        bm = sched.block_manager
+        for seq in sched.waiting:
+            # Decode took back its room for this one: it may have it for a
+            # later one first, which needs what is held here.
+            if (
+                bm.is_reserved(seq)
+                and not bm.shared_prefix_pending(seq)
+                and sched._held_at_admission_gate(seq)
+            ):
+                bm.drop_reservation(seq)
+        step = sched.max_num_batched_tokens
+        left = self.passes * step
+        waited = time.time() - self.max_wait_s
+
+        def turn(seq: Sequence) -> tuple[int, float]:
+            if seq.arrive_time <= waited:
+                return (0, seq.arrive_time)
+            if bm.is_reserved(seq):
+                return (1, seq.arrive_time)
+            return (2, -seq.arrive_time)
+
+        for seq in sorted(sched.waiting, key=turn):
+            if not bm.is_reserved(seq):
+                if seq.block_table or not sched._is_admittable_prefill(seq):
+                    continue
+                if left <= 0 and bm.missing_prompt_tokens(seq) > step:
+                    continue
+                if sched._held_at_admission_gate(seq):
+                    continue
+                if not bm.reserve(seq):
+                    break
+            left -= min(step, bm.reserved_new_tokens(seq))
+
+    @staticmethod
+    def _leaves_room(sched: Scheduler, ready: list[Sequence]) -> bool:
+        """Whether the prefills in progress and the `ready` requests leave a
+        seat and part of this step's token budget."""
+        if len(sched.running) >= sched.max_num_seqs:
+            return False
+        bm = sched.block_manager
+        left = sched.max_num_batched_tokens - sched._partial_prefill_remaining_tokens()
+        for seq in ready:
+            if left <= 0:
+                break
+            if bm.is_reserved(seq):
+                left -= bm.reserved_new_tokens(seq)
+        return left > 0
+
+
+def _reserved_order(sched: Scheduler, config: Config, others: list[str]):
+    """`ReservedOrder` for a server it works on; refuses another."""
+    from atom.kv_transfer.disaggregation.factory import (
+        KVConnectorFactory,
+        is_pd_consumer,
+    )
+
+    sharing = KVConnectorFactory.pool_sharing(config)
+    if others:
+        refusal = " and ".join(others)
+    elif config.enable_rapidserve:
+        refusal = "--enable-rapidserve"
+    elif config.scheduler_delay_factor > 0:
+        refusal = "--scheduler-delay-factor"
+    elif config.enable_mixed_prefill_decode:
+        refusal = "--enable-mixed-prefill-decode"
+    elif is_pd_consumer(config.kv_transfer_config):
+        # Its prompts are received, not computed: there is no step to be ahead of.
+        refusal = "a P/D decode server"
+    elif sharing is None or not sharing.copies:
+        refusal = "a KV pool that copies nothing from other ranks"
+    elif not config.enable_prefix_caching:
+        refusal = "prefix caching off"
+    else:
+        return ReservedOrder(envs.ATOM_POOL_RESERVE_PASSES)
+    raise ValueError(f"ATOM_POOL_RESERVE_PASSES does not apply with {refusal}")
+
+
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
     ATOM_SCHED_SHORTEST_FIRST_AGE_S or ATOM_SCHED_PARTIAL_RESERVE_TOKENS set,
-    `ARRIVAL_ORDER` otherwise. Refuses at startup a setting that cannot work,
-    and a server the order is not for."""
+    `ReservedOrder` with ATOM_POOL_RESERVE_PASSES set, `ARRIVAL_ORDER`
+    otherwise. Refuses at startup a setting that cannot work, and a server the
+    order is not for."""
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
     age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
     reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
@@ -526,6 +651,8 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         )
         if value
     ]
+    if envs.ATOM_POOL_RESERVE_PASSES:
+        return _reserved_order(sched, config, switches)
     if not switches:
         return ARRIVAL_ORDER
     if config.enable_rapidserve:
