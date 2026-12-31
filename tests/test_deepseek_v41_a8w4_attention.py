@@ -437,6 +437,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         _fork_select=Mock(),
         wq_b=Mock(return_value=query.flatten(-2)),
         _use_a8w4_attention=Mock(return_value=a8w4),
+        _decode_query_window_op=None,
         _use_fused_attention=Mock(return_value=False),
         _a8w4_fusions=Mock(return_value=(False, False)),
         _project_out=Mock(side_effect=lambda value, *args: value),
