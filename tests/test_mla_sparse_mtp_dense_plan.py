@@ -46,21 +46,7 @@ def _dspark():
 
 
 def _runner(model, drafter=None):
-    """A runner whose `static_forward_context` holds every MLA layer of the
-    target and the drafter, as the models register them."""
-    models = [model] if drafter is None else [model, drafter.model]
-    layers = [
-        m for model in models for m in model.modules() if hasattr(m, "is_sparse_mla")
-    ]
-    sfc = {
-        f"layers.{i}.attn": SimpleNamespace(impl=impl) for i, impl in enumerate(layers)
-    }
-    runner = SimpleNamespace(
-        model=model,
-        config=SimpleNamespace(
-            compilation_config=SimpleNamespace(static_forward_context=sfc)
-        ),
-    )
+    runner = SimpleNamespace(model=model)
     if drafter is not None:
         runner.drafter = drafter
     return runner

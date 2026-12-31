@@ -4514,18 +4514,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         attn_metadata.mtp_index_rows = self._mtp_index_rows(attn_metadata.index_rows)
 
-    def _decode_runs_persistent(
-        self, *, dense_layers_only: bool = False, skip=()
-    ) -> bool:
+    def _decode_runs_persistent(self) -> bool:
         """Whether any MLA layer decodes on the persistent kernel over the
-        step's dense work plan (`MLAAttention.decode_is_persistent`); with
-        ``dense_layers_only``, any such layer that is not sparse. Layers in
-        ``skip`` do not count."""
+        step's dense work plan (`MLAAttention.decode_is_persistent`)."""
         sfc = self.model_runner.config.compilation_config.static_forward_context
         return any(
             isinstance(impl := getattr(module, "impl", None), MLAAttention)
-            and not (dense_layers_only and impl.is_sparse_mla)
-            and impl not in skip
             and impl.decode_is_persistent()
             for module in sfc.values()
         )
@@ -4543,21 +4537,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         MTP drafter's step 0, which keeps the target's query width. The
         draft's later steps do not inherit the plan either:
         `prepare_mtp_decode` replans the same buffers from scratch
-        (`sparse_decode=True`) before they run. A block drafter (DSpark) plans
-        its own block (`DSparkProposer._block_tail`), so its layers are not
-        readers either. A dummy run reads no plan (`MLAAttention.forward_impl`
-        returns first) and a capture records the reads a step replays, so both
-        take a step's answer. Every layer that runs a forward is in
-        `static_forward_context`, complete once the models are built, so this
-        is asked once, at the first verify capture or step; both decide by
-        it."""
-        drafter = getattr(self.model_runner, "drafter", None)
-        own_plan = (
-            set(drafter.model.modules())
-            if drafter is not None and drafter.is_block_drafter
-            else ()
+        (`sparse_decode=True`) before they run. A block drafter's layers are
+        not readers (`_target_mla_layers`). A dummy run reads no plan
+        (`MLAAttention.forward_impl` returns first) and a capture records the
+        reads a step replays, so both take a step's answer. This is asked
+        once, at the first verify capture or step; both decide by it."""
+        return any(
+            not layer.is_sparse_mla and layer.decode_is_persistent()
+            for layer in self._target_mla_layers
         )
-        return self._decode_runs_persistent(dense_layers_only=True, skip=own_plan)
 
     def _ubatch_decode_rows(self):
         return (*super()._ubatch_decode_rows(), "kv_last_page_lens")

@@ -542,13 +542,12 @@ def test_verify_template_floor_reads_the_captured_width(runtime):
 
 
 def mla_layer(is_sparse, is_persistent):
-    """A `static_forward_context` entry whose ``impl`` is an MLA layer; only
-    what the persistent-decode scan reads is set."""
+    """An MLA layer with only what the persistent-decode scan reads set."""
     impl = object.__new__(stub_aiter_mla.MLAAttention)
     impl.__dict__.update(
         is_sparse_mla=is_sparse, decode_is_persistent=lambda: is_persistent
     )
-    return SimpleNamespace(impl=impl)
+    return impl
 
 
 SPARSE, DENSE = True, False
@@ -571,25 +570,13 @@ DENSE_PLAN_READERS = pytest.mark.parametrize(
 
 
 def layer_scan_runner(layers, **fields):
-    """A model runner whose `static_forward_context` holds the MLA ``layers``
-    (each ``(is_sparse, is_persistent)``) the real scan reads, beside a module
-    with no attention and an attention that is not MLA. The latter answers as
-    a dense layer on the persistent kernel would: only its type keeps it out."""
+    """A model runner whose model's `modules()` yield the MLA ``layers`` (each
+    ``(is_sparse, is_persistent)``) the real scan reads, beside an attention
+    that is not MLA. The latter answers as a dense layer on the persistent
+    kernel would: only its type keeps it out."""
     not_mla = SimpleNamespace(is_sparse_mla=False, decode_is_persistent=lambda: True)
-    forward_context = {
-        "model.embed_tokens": SimpleNamespace(impl=None),
-        "model.layers.0.linear_attn": SimpleNamespace(impl=not_mla),
-    }
-    for index, (is_sparse, is_persistent) in enumerate(layers, start=1):
-        forward_context[f"model.layers.{index}.self_attn.attn"] = mla_layer(
-            is_sparse, is_persistent
-        )
-    return SimpleNamespace(
-        config=SimpleNamespace(
-            compilation_config=SimpleNamespace(static_forward_context=forward_context)
-        ),
-        **fields,
-    )
+    modules = [not_mla, *(mla_layer(*layer) for layer in layers)]
+    return SimpleNamespace(model=SimpleNamespace(modules=lambda: modules), **fields)
 
 
 def verify_builder(layers, dense, sparse, forward_vars=None, **fields):
