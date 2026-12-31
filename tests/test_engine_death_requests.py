@@ -62,8 +62,8 @@ class _ControlSocket:
             self.commands.append(body["cmd"])
 
 
-def _manager(cls=CoreManager):
-    mgr = _bare_manager(cls, local_engine_count=RANKS)
+def _manager(cls=CoreManager, **kwargs):
+    mgr = _bare_manager(cls, local_engine_count=RANKS, **kwargs)
     mgr.pp_size = 1
     mgr.input_sockets = [_Socket() for _ in range(RANKS)]
     mgr.control_sockets = [_ControlSocket() for _ in range(RANKS)]
@@ -267,6 +267,22 @@ def test_one_failing_callback_does_not_keep_the_others_waiting(mgr):
     _die(mgr, rank=1)  # a second death ends nothing twice
     assert [o.request_id for o in ended] == [2] and flushed == [1]
     assert mgr._seq_id_to_callback == {}
+
+
+def test_a_failing_flush_keeps_neither_the_error_nor_the_shutdown_back():
+    mgr, stopped = _manager(keep_finished_outputs=True), []
+    mgr._shutdown_engine_core_rank = stopped.append
+
+    def flush():
+        raise RuntimeError("event loop closed")
+
+    mgr._flush_stream_batch_fn = flush
+    _die(mgr, rank=1)
+    assert stopped == [1]
+    mgr.outputs_queue.put([])  # a missing error fails the test, not hangs it
+    with pytest.raises(EngineDeadError):
+        mgr.get_output()
+    mgr.ctx.term()
 
 
 class _OfflineEngine:

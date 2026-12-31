@@ -62,7 +62,8 @@ class AsyncLLMEngine(LLMEngine):
         Replies come back in DP-major then TP-rank order, one per rank. A rank
         that failed carries its reason in ``RpcResult.error`` rather than
         raising, so a partial failure still reports the ranks that succeeded --
-        which is what a caller verifying weight coverage needs.
+        which is what a caller verifying weight coverage needs. Raises
+        ``EngineDeadError`` when an engine process has already stopped.
 
         This is synchronous and returns one ``RpcResult`` per DP/TP rank,
         including failed ranks; vLLM's similarly named coroutine raises on a
