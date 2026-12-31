@@ -45,7 +45,7 @@ from atom.kv_transfer.disaggregation.types import (
     StateStoreOperationId,
 )
 from atom.kv_transfer.offload import muse_swa
-from atom.kv_transfer.offload._offload_common import OffloadExecutor, ProducerFence
+from atom.kv_transfer.offload._offload_common import ProducerFence
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
 from atom.kv_transfer.offload.kv_store.pool import TransferSlotPool
@@ -999,35 +999,6 @@ def test_a_tail_whose_submit_raised_reads_no_units(
     assert {g for _, groups, _ in w._client.puts for g in groups} == {group}
 
 
-def test_a_tail_load_whose_submit_raised_writes_no_page(
-    monkeypatch, refuse_next_thread
-):
-    """The load was reported failed, so its pages are written by the prefill or belong to another request."""
-    w = muse_swa.MuseSwaMooncakeConnector.__new__(muse_swa.MuseSwaMooncakeConnector)
-    w._swa_tail_ex = OffloadExecutor(max_workers=2)
-    w._swa_stats, w._swa_log_stats = Counter(), lambda: None
-    written, reports = [], []
-    w._swa_load_tail = lambda req, sl: written.append(req.req_id) or True
-    monkeypatch.setattr(
-        muse_swa.MooncakeStoreOffloadConnector,
-        "_report_load_terminal",
-        lambda self, req, ok: reports.append((req.req_id, ok)),
-    )
-
-    def reaper():
-        refuse_next_thread()
-        for name in ("refused", "later"):
-            sl = muse_swa.SwaLoadSpec(b"\xd1" * DIGEST_BYTES, 4096, (3, 4))
-            w._report_load_terminal(SimpleNamespace(req_id=name, swa_load=sl), True)
-
-    thread = threading.Thread(target=reaper, name="kv-load-slot-reaper")
-    thread.start()
-    thread.join(timeout=30)
-    w._swa_tail_ex.shutdown(wait=True)
-    assert reports == [("refused", False), ("later", True)]
-    assert written == ["later"]
-
-
 class HeldGets:
     """A Store client whose gets stay inside until `go_on`, and which notes a close under one of them."""
 
@@ -1100,6 +1071,18 @@ def tcp_worker(request, worker_env, monkeypatch):
     yield w
     client.go_on.set()
     w.close()
+
+
+def test_a_tail_load_whose_submit_raised_writes_no_page(tcp_worker, refuse_next_thread):
+    """The load was reported failed, so its pages are written by the prefill or belong to another request."""
+    w, client = tcp_worker, tcp_worker._client
+    client.go_on.set()
+    refuse_next_thread()
+    for name in ("refused", "later"):
+        w.hand_over(name)
+    w.close()
+    assert w.terminals == [("refused", False), ("later", True)]
+    assert len(client.gets) == 1  # the refused tail is never read
 
 
 def _tail_load_threads():
