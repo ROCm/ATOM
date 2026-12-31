@@ -437,6 +437,7 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             q_fp8 = torch.ones((4, 64), dtype=torch.float8_e4m3fn)
             q_scale = torch.full((4, 2), 5, dtype=torch.uint8)
             with (
+                torch.inference_mode(),
                 mock.patch.object(v41_moe, "v41_record_tbo_expert_output"),
                 mock.patch.object(
                     v41_moe, "quantize_fp8", return_value=(q_fp8, q_scale)
@@ -449,12 +450,15 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             assert len(seen) == 2
             assert seen[0] is seen[1]
             old_w1 = layer._persistent_weights[0]
+            assert old_w1.is_inference()
             old_w1_ptr = old_w1.data_ptr()
             old_w1_s_ptr = layer._persistent_weights[1].data_ptr()
 
-            # Mutate source weights and verify post_load refreshes in place (same pointers).
-            layer.shared_experts.gate_up_proj.weight.fill_(1.0)
-            layer.shared_experts.gate_up_proj.weight_scale.fill_(42)
+            # Mutate source weights and verify post_load refreshes inference tensors
+            # in place even when called outside torch.inference_mode().
+            with torch.inference_mode():
+                layer.shared_experts.gate_up_proj.weight.fill_(1.0)
+                layer.shared_experts.gate_up_proj.weight_scale.fill_(42)
             layer.post_load()
             assert layer._persistent_weights is not None
             assert layer._persistent_weights[0].data_ptr() == old_w1_ptr

@@ -208,6 +208,7 @@ class MoE(V4MoE):
         v41_record_tbo_expert_output(routed)
         return routed
 
+    @torch.inference_mode()
     def post_load(self) -> None:
         """Refresh packed persistent shared weights in place after weight load.
 
@@ -220,6 +221,7 @@ class MoE(V4MoE):
             self._persistent_eager_handle = None
         self._persistent_capable = None
 
+    @torch.inference_mode()
     def after_weight_update(self) -> None:
         """Refresh packed persistent shared weights in place after rollout sync."""
         self.post_load()
