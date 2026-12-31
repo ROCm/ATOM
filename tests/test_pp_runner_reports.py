@@ -90,7 +90,7 @@ def test_init_gives_each_report_exactly_one_sender(
 # -- the stage loop -----------------------------------------------------------
 
 
-def _run_loop(batches, *, runner_reports=False, kv_push=False, is_last=True):
+def _run_loop(batches, *, runner_reports=False, kv_push=False, is_last=True, drop=None):
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
     proc.is_last = is_last
     # Only the last stage has an output to collect.
@@ -123,8 +123,18 @@ def _run_loop(batches, *, runner_reports=False, kv_push=False, is_last=True):
     proc.runner_mgr.call_func_with_aggregation.side_effect = lambda name: calls.append(
         name
     )
+    if drop:
+        delattr(proc, drop)
     proc._downstream_busy_loop()
     return proc, calls
+
+
+@pytest.mark.parametrize("flag", ["pp_runner_reports", "pp_kv_push"])
+def test_the_loop_reads_its_flags_plainly(flag):
+    # __init__ always sets both; a stand-in that skips it must fail, not
+    # silently run with the switch off.
+    with pytest.raises(AttributeError, match=flag):
+        _run_loop([_batch(1)], kv_push=True, drop=flag)
 
 
 def test_with_runner_reports_the_loop_sends_and_collects_nothing():

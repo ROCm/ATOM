@@ -592,13 +592,13 @@ class PPEngineCoreProc(EngineCore):
         next_metrics_push = 0.0
         # (batch, forward output) not reported yet, oldest first: over the IPC
         # boundary the last stage reports a batch after launching the next one.
-        runner_reports = getattr(self, "pp_runner_reports", False)
+        runner_reports = self.pp_runner_reports
         async_last = getattr(self, "pp_last_async_out", False) and not runner_reports
         if runner_reports:
             self.runner_mgr.call_func("start_pp_reporting", wait_out=True)
         elif async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
-        kv_push = self.kv_transfer_enabled and getattr(self, "pp_kv_push", False)
+        kv_push = self.kv_transfer_enabled and self.pp_kv_push
         if kv_push:
             self.runner_mgr.call_func("start_pp_kv_push", wait_out=True)
         unreported: deque = deque()

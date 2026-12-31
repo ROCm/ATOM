@@ -441,6 +441,7 @@ def test_downstream_reports_ready_without_waiting_for_a_forward(
     """D-ready arriving during metadata receive must promptly reach the head."""
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
     proc.kv_transfer_enabled = kv_enabled
+    proc.pp_runner_reports = proc.pp_kv_push = False
     proc.scheduler = MagicMock()
     proc.scheduler.kv_connector = SimpleNamespace(
         is_producer=is_producer,

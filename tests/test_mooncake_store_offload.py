@@ -4429,6 +4429,8 @@ def test_under_pp_each_stage_fences_a_save_after_the_forwards_it_reads(
     stage = SimpleNamespace(
         is_last=False,
         kv_transfer_enabled=True,
+        pp_runner_reports=False,
+        pp_kv_push=False,
         utility_queue=None,
         utility_handler=SimpleNamespace(
             process_queue=lambda *_: None, push_metrics=lambda **_: None

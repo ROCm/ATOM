@@ -2381,6 +2381,8 @@ def test_pp_downstream_skips_forward_for_request_less_batch():
     meta = _FakeMeta(["load-r1"])
     stage = SimpleNamespace(
         kv_transfer_enabled=True,
+        pp_runner_reports=False,
+        pp_kv_push=False,
         is_last=True,
         runner_mgr=MagicMock(),
         pp_transport=MagicMock(),
@@ -2407,6 +2409,8 @@ def test_pp_downstream_skips_forward_for_request_less_batch():
 def _downstream_stage(**overrides):
     stage = SimpleNamespace(
         kv_transfer_enabled=False,
+        pp_runner_reports=False,
+        pp_kv_push=False,
         is_last=True,
         runner_mgr=MagicMock(),
         pp_transport=MagicMock(),

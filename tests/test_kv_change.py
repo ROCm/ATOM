@@ -954,6 +954,7 @@ def _pipeline(sched, *, stage_runs=True):
     stage = _engine(_running(0)[0], PPEngineCoreProc)
     for engine, is_head in ((head, True), (stage, False)):
         engine.is_head, engine.is_last = is_head, not is_head
+        engine.pp_runner_reports = engine.pp_kv_push = False
         engine.pp_size = engine.pp_max_inflight = 2
         engine._stages_push_load_terminals = False
         engine.pp_transport = wire

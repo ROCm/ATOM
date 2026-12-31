@@ -4727,7 +4727,7 @@ class ModelRunner:
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
         `pp_collect_output` takes them after the next forward is launched;
         with a reporter, its thread does once the copy is done."""
-        reporter = getattr(self._pp_reports, "reporter", None)
+        reporter = self._pp_reports and self._pp_reports.reporter
         if reporter is not None:
             done = reporter.send_ids(sampled_tokens, self.forward_done_event)
             # None: a host-mirrored output, read after its own ready handle.
@@ -5161,7 +5161,7 @@ class ModelRunner:
         """Finished KV transfers; where the runner pushes the stage's own
         (`start_pp_kv_push`), pushed to the PP head and none returned."""
         output = self._finished_kv_transfers()
-        kv_push = getattr(self._pp_reports, "kv_push", None)
+        kv_push = self._pp_reports and self._pp_reports.kv_push
         if kv_push is None:
             return output
         kv_push.push(output)
