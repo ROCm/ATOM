@@ -301,11 +301,11 @@ class TestPartialReserve:
         assert short in sched.waiting
 
     def test_no_reserve_while_the_soft_seat_cap_holds(self, seq_factory, monkeypatch):
-        # One seat under ATOM_MNS_SOFT=1, escapes off: the long prefill holds it,
+        # One seat under ATOM_SCHED_SOFT_SEAT_CAP=1, escapes off: the long prefill holds it,
         # so no budget is left to a head Phase 2 would not admit.
-        monkeypatch.setenv("ATOM_MNS_SOFT", "1")
-        monkeypatch.setenv("ATOM_MNS_ESCAPE_WAIT_MS", "0")
-        monkeypatch.setenv("ATOM_MNS_ESCAPE_DEPTH", "0")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_CAP", "1")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_WAIT_MS", "0")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_DEPTH", "0")
         sched = _reserve_sched(128)
         long_seq, short, batch2 = _long_then_short(sched, seq_factory)
         assert list(batch2.req_ids) == [long_seq.id]
@@ -416,9 +416,9 @@ class TestPartialReserveCount:
     def test_parked_loads_take_no_soft_seat(self, seq_factory, monkeypatch):
         # Admission checks parked loads against --max-num-seqs, not the soft
         # cap: as many parked loads as free soft seats leave the head its own.
-        monkeypatch.setenv("ATOM_MNS_SOFT", "4")
-        monkeypatch.setenv("ATOM_MNS_ESCAPE_WAIT_MS", "0")
-        monkeypatch.setenv("ATOM_MNS_ESCAPE_DEPTH", "0")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_CAP", "4")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_WAIT_MS", "0")
+        monkeypatch.setenv("ATOM_SCHED_SOFT_SEAT_ESCAPE_DEPTH", "0")
         sched = _sched(BUDGET, reserve=200, blocks=800, max_len=2048, max_num_seqs=16)
         _partial_running(sched, seq_factory, 64)
         sched._num_parked_remote_kv = 3
