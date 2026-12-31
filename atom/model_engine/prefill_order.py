@@ -59,6 +59,10 @@ class ArrivalOrder:
     held = 0
     # Heads of `waiting` that Phase 2 may take in the step.
     phase2_heads: float = math.inf
+    # Whether seats and tokens are counted as Phase 2 gives them out: only a request
+    # that has to load needs a seat no load was promised, and what is left of a step
+    # is what its batch leaves.
+    exact = False
 
     def arrange_waiting(self, sched: Scheduler) -> None:
         """Order `waiting` for the step, before the remote-KV pass. Arrival
@@ -102,10 +106,16 @@ class ArrivalOrder:
         return num_seqs_prefill, num_batched_tokens
 
     def passes_over(
-        self, sched: Scheduler, seq: Sequence, needs_remote_load: bool
+        self,
+        sched: Scheduler,
+        seq: Sequence,
+        needs_remote_load: bool,
+        batched: int = 0,
+        budget: float = math.inf,
     ) -> bool:
         """Whether Phase 2 leaves `seq`, whose connector has just answered, for a
-        later step: never, in arrival order."""
+        later step: never, in arrival order. `batched` of the step's `budget` are
+        given out already."""
         return False
 
     def admission_room(
@@ -382,7 +392,15 @@ class ShortestFirstAdmission(ArrivalOrder):
     """Shortest prefill first in `waiting` (`age_s`, ATOM_SCHED_SHORTEST_FIRST_AGE_S)
     and a reserve of the budget running chunked prefills leave to the waiting
     requests (`reserve_tokens`, ATOM_SCHED_PARTIAL_RESERVE_TOKENS); 0 turns
-    either off. Partials still go first, in the order they run in."""
+    either off. Partials still go first, in the order they run in.
+
+    With `long_tokens` the reserve holds in Phase 2 as well: a waiting request with
+    more new tokens than that takes of the step what the requests behind it that
+    have no more, and fit the reserve, leave, however little. With `first_tokens` any
+    other request that a step would cut starts there with that many tokens at least,
+    or in a step of its own: a sliver finishes nobody sooner and keeps a seat for a
+    step more. Under either one waiting request a step is cut, no second one. A
+    request that a tier load has brought in goes first and is not asked."""
 
     # How far into `waiting` the sort looks; the rest keeps its order.
     depth = 64
@@ -393,7 +411,17 @@ class ShortestFirstAdmission(ArrivalOrder):
         reserve_tokens: int,
         tier_hits: bool = False,
         skip_long: bool = False,
+        first_tokens: int = 0,
+        long_tokens: int = 0,
+        early_loads: bool = False,
     ) -> None:
+        self.first_tokens = first_tokens
+        self.long_tokens = long_tokens
+        # With any of the three; a server without them decides as it did before them.
+        self.exact = bool(early_loads or first_tokens or long_tokens)
+        # The request `passes_over` let through to be cut, and the most it may take.
+        self._cut: Sequence | None = None
+        self._room: float = math.inf
         self.age_s = age_s
         self.reserve_tokens = reserve_tokens
         # ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG, and what a chunked prefill that
@@ -482,7 +510,7 @@ class ShortestFirstAdmission(ArrivalOrder):
         budget: int,
     ) -> tuple[int, int]:
         """As in arrival order, on the `budget` less the reserve."""
-        self._left = None
+        self._left = self._cut = None
         if sched._partial_prefill_count == 0:
             return num_seqs_prefill, num_batched_tokens
         counts = super().resume(
@@ -504,12 +532,24 @@ class ShortestFirstAdmission(ArrivalOrder):
         return counts
 
     def passes_over(
-        self, sched: Scheduler, seq: Sequence, needs_remote_load: bool
+        self,
+        sched: Scheduler,
+        seq: Sequence,
+        needs_remote_load: bool,
+        batched: int = 0,
+        budget: float = math.inf,
     ) -> bool:
         """With `skip_long`: beside a chunked prefill that goes on, a request that
         would not finish in what is left of the step waits for a later one, not
-        to become one more partial, and the shorter ones behind it run."""
-        if self._left is None:
+        to become one more partial, and the shorter ones behind it run.
+        `first_tokens` and `long_tokens` say whether a request that no chunked
+        prefill goes on beside is cut in this step (class docstring); once one is,
+        it goes on, and the rule above holds for those behind it."""
+        # One let through to be cut is left out all the same past the context cap.
+        goes_on = self._left is not None or (
+            self._cut is not None and self._cut.status == SequenceStatus.RUNNING
+        )
+        if not goes_on and not self.first_tokens and not self.long_tokens:
             return False
         bm = sched.block_manager
         cached_blocks = bm.can_allocate_memoized(seq)
@@ -519,10 +559,36 @@ class ShortestFirstAdmission(ArrivalOrder):
         if needs_remote_load and sched.kv_connector.loadable_tier_hit(seq, resume):
             return False  # it parks for that load; one HBM serves as far prefills
         tokens = _hit_prefill_tokens(bm, seq, resume)
-        if tokens > self._left:
+        left = budget - batched if self.exact else self._left
+        if goes_on and tokens > left:
             return True
-        self._left -= tokens
+        if (
+            self.long_tokens
+            and tokens > self.long_tokens
+            and not sched._requires_atomic_prefill(seq)  # it is never cut
+        ):
+            slots = sched.max_num_seqs - len(sched.running) - 1
+            room = left - self._fitting(sched, slots, self.long_tokens)[0]
+            if tokens > room:
+                room -= room % sched._chunk_alignment()
+                if batched and (goes_on or room < bm.hash_block_size):
+                    return True
+                if room >= bm.hash_block_size:
+                    self._cut, self._room = seq, room
+                    return False
+        if tokens > left:  # and none goes on: this one is cut, and will
+            if batched and left < self.first_tokens:
+                return True
+            self._cut, self._room = seq, math.inf
+        elif not self.exact:
+            self._left -= tokens
         return False
+
+    def admission_room(
+        self, sched: Scheduler, seq: Sequence, num_batched_tokens: int
+    ) -> float:
+        """What `passes_over` has just left of the step to `seq`."""
+        return self._room if seq is self._cut else math.inf
 
     def reserve(self, sched: Scheduler, budget: int) -> int:
         """Tokens of this step's prefill `budget` running chunked prefills leave
@@ -541,14 +607,35 @@ class ShortestFirstAdmission(ArrivalOrder):
         `skip_long`, one such unit where nothing is counted, a head has a tier
         load coming and the first partial would fill the step: Phase 2 starts
         the load, which computes nothing, only in a step with room left, and
-        `passes_over` keeps that room from a long prompt behind it. Probes
-        without recording."""
-        cap = self.reserve_tokens
+        `passes_over` keeps that room from a long prompt behind it. With `exact`
+        and the tier's answers only a head that has to load stops at the
+        remote-KV slots, as in Phase 2. Probes without recording."""
         slots = sched.max_num_seqs - len(sched.running)
-        if cap <= 0 or slots <= 0 or not sched.waiting:
+        if self.reserve_tokens <= 0 or slots <= 0 or not sched.waiting:
             return 0
+        need, loads = self._fitting(sched, slots)
+        if loads and not need and self.skip_long:
+            first = next(s for s in sched.running if s.is_partial_prefill)
+            if first.num_tokens - first.num_cached_tokens > budget:
+                need = sched._chunk_alignment()
+        reserve = need
+        # A partial's chunk is floored onto the grid: less room starves it.
+        if budget - reserve < sched._chunk_alignment():
+            return 0
+        return reserve
+
+    def _fitting(
+        self, sched: Scheduler, slots: int, longest: float = math.inf
+    ) -> tuple[int, bool]:
+        """Tokens of the waiting heads that fit the reserve (`reserve` says which
+        count), those with more than `longest` walked past, and whether one of the
+        heads has a tier load coming."""
+        cap = self.reserve_tokens
         need = 0
         loads = False
+        parked = sched._num_parked_remote_kv
+        # Without the tier's answers nobody knows which request has to load.
+        told = self.exact and self.tier_hits
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
         for seq in sched._waiting_prefills():
@@ -567,13 +654,16 @@ class ShortestFirstAdmission(ArrivalOrder):
                         break
                     continue
                 cached_blocks = bm.can_allocate_memoized(seq)
-                if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
+                if cached_blocks < 0 or (slots <= parked and not told):
                     break
                 resume = bm.hit_tokens(seq, cached_blocks)
                 if (
                     seq.offload_joint.kv_prefix_tokens > resume
                     or self._tier_hit(sched, seq, resume) > resume
                 ):
+                    if slots <= parked:
+                        break  # no seat for its load: Phase 2 ends at it
+                    parked += told
                     loads = True
                     continue  # Phase 2 loads it from the tier first
                 if (
@@ -585,6 +675,8 @@ class ShortestFirstAdmission(ArrivalOrder):
                 if sched._new_prefill_tokens(seq, resume) < seq.num_tokens - resume:
                     break
                 tokens = _hit_prefill_tokens(bm, seq, resume)
+            if tokens > longest:
+                continue
             # The whole prefill, not one long-prefill-capped chunk.
             if need + tokens > cap:
                 if self.skip_long and tier_waiter is None:
@@ -592,15 +684,9 @@ class ShortestFirstAdmission(ArrivalOrder):
                 break
             need += tokens
             slots -= 1
-        if loads and not need and self.skip_long:
-            first = next(s for s in sched.running if s.is_partial_prefill)
-            if first.num_tokens - first.num_cached_tokens > budget:
-                need = sched._chunk_alignment()
-        reserve = need
-        # A partial's chunk is floored onto the grid: less room starves it.
-        if budget - reserve < sched._chunk_alignment():
-            return 0
-        return reserve
+            if self.exact and getattr(seq, "_counted_as_inflight_load", False):
+                parked -= 1  # it takes the seat it was promised, not one more
+        return need, loads
 
 
 class _Room:
@@ -853,7 +939,12 @@ class ShortestFirstOrder(ArrivalOrder):
         return counts
 
     def passes_over(
-        self, sched: Scheduler, seq: Sequence, needs_remote_load: bool
+        self,
+        sched: Scheduler,
+        seq: Sequence,
+        needs_remote_load: bool,
+        batched: int = 0,
+        budget: float = math.inf,
     ) -> bool:
         self._answered[seq.id] = self._now
         if needs_remote_load or self._best is None or seq.id in self._placed:
@@ -1065,6 +1156,17 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             "ATOM_PREFILL_SHORTEST_FIRST_MAX_WAIT_S needs "
             "ATOM_PREFILL_SHORTEST_FIRST_CREDIT"
         )
+    first_tokens = envs.ATOM_SCHED_PARTIAL_FIRST_TOKENS
+    long_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS
+    if (first_tokens and not (age_s or reserve_tokens)) or (
+        long_tokens and not reserve_tokens
+    ):
+        # Each changes a rule that is off.
+        raise ValueError(
+            "ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS needs "
+            "ATOM_SCHED_PARTIAL_RESERVE_TOKENS, and ATOM_SCHED_PARTIAL_FIRST_TOKENS "
+            "needs that or ATOM_SCHED_SHORTEST_FIRST_AGE_S"
+        )
     switches = [
         name
         for name, value in (
@@ -1136,6 +1238,9 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
                 reserve_tokens,
                 envs.ATOM_SCHED_SHORTEST_FIRST_TIER_HIT,
                 envs.ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG,
+                first_tokens,
+                long_tokens,
+                envs.ATOM_OFFLOAD_EARLY_LOAD_MP,
             )
     else:
         if age_s > 0 or reserve_tokens > 0:

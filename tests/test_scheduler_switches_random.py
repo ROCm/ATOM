@@ -40,6 +40,9 @@ SWITCHES = {
     "ATOM_SCHED_SHORTEST_FIRST_TIER_HIT": "1",
     "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": "1",
     "ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS": str(CAP),
+    "ATOM_SCHED_PARTIAL_FIRST_TOKENS": "64",
+    "ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS": "48",
+    "ATOM_OFFLOAD_EARLY_LOAD_MP": "1",
 }
 
 
@@ -212,9 +215,9 @@ class _Run:
 
     def _expect(self, tokens, table, start, end, what):
         for i in range(start // BLOCK, end // BLOCK):
-            assert self.content.get(table[i]) == self._prefix(tokens, i), (
-                f"{what}: block {i} ({table[i]}) at tick {self.tick}"
-            )
+            assert self.content.get(table[i]) == self._prefix(
+                tokens, i
+            ), f"{what}: block {i} ({table[i]}) at tick {self.tick}"
 
     def _fill(self, tokens, table, start, end):
         for i in range(start // BLOCK, end // BLOCK):
@@ -243,10 +246,14 @@ class _Run:
             start = seq.offload_load_start_tokens
             self._expect(tokens, table, 0, start, "a load on top of")
             into = table[start // BLOCK : end // BLOCK]
-            held = {b for s in self.live.values() if s is not seq for b in s.block_table}
+            held = {
+                b for s in self.live.values() if s is not seq for b in s.block_table
+            }
             assert not held & set(into) and not self.filling & set(into)
             assert not {
-                b for s in self.stores for b in s["table"][s["start"] // BLOCK : s["end"] // BLOCK]
+                b
+                for s in self.stores
+                for b in s["table"][s["start"] // BLOCK : s["end"] // BLOCK]
             } & set(into), "a load into what a store still reads"
             key = _mp_session_id(self.impl._config, str(r.req_id))
             # The worker gives these back from here on.
@@ -292,9 +299,7 @@ class _Run:
         # Not the ones whose load was refused (a pool with no room for the image)
         # after the order and the cap had let them by.
         fresh = [
-            i
-            for i in range(n)
-            if batch.req_ids[i] not in self.partial | self.refused
+            i for i in range(n) if batch.req_ids[i] not in self.partial | self.refused
         ]
         if self.engine._prefill_context_cap and fresh and n > 1:
             others = sum(e for i, e in enumerate(ends[:n]) if i not in fresh)
@@ -312,9 +317,20 @@ class _Run:
         ):
             late = {i for i in going if batch.req_ids[i] not in self.failed}
             assert not late & set(fresh), "one more partial"
+        order = self.engine.prefill_order
+        if order.first_tokens or order.long_tokens:
+            cut = [
+                i for i in going if i in fresh and batch.req_ids[i] not in self.failed
+            ]
+            assert len(cut) <= 1, "two prompts cut in a step"
+            if order.first_tokens and not order.long_tokens and cut and n > 1:
+                # 8 tokens of a chunk unit may be left over, and an image's rung.
+                assert tokens[cut[0]] >= order.first_tokens - CHUNK or cut == [0]
         for i, seq in enumerate(scheduled.values()):
             if i < n:
-                self._expect(seq.token_ids, seq.block_table, 0, starts[i], "a prefill on")
+                self._expect(
+                    seq.token_ids, seq.block_table, 0, starts[i], "a prefill on"
+                )
                 self._fill(seq.token_ids, seq.block_table, starts[i], ends[i])
                 if seq.id not in self.partial and seq._came is not None:
                     self.waited.append(self.tick - seq._came)
@@ -357,11 +373,15 @@ class _Run:
                 known = min(seq.num_cached_tokens, len(seq.token_ids))
                 for i in range(seq.num_prompt_tokens // BLOCK, known // BLOCK):
                     if i < len(seq.block_table):
-                        self.content[seq.block_table[i]] = self._prefix(seq.token_ids, i)
+                        self.content[seq.block_table[i]] = self._prefix(
+                            seq.token_ids, i
+                        )
         self._complete()
         while self.engine._rejected:
             self.live.pop(self.engine._rejected.pop().id)
-        for rid in [r for r, s in self.live.items() if s.status == SequenceStatus.FINISHED]:
+        for rid in [
+            r for r, s in self.live.items() if s.status == SequenceStatus.FINISHED
+        ]:
             del self.live[rid]
 
     def run(self, limit):
@@ -389,6 +409,9 @@ class _Run:
 def test_random_traffic(monkeypatch, on, seed):
     run = _Run(monkeypatch, seed, {k: SWITCHES[k] for k in on}, turns=5)
     run.run(6000)
+    early = run.engine._early_load.submitted_total
+    assert ("ATOM_OFFLOAD_EARLY_LOAD_MP" in on) or not early
+    EARLY[on] = EARLY.get(on, 0) + early
     print(
         f"FUZZ {len(on)} {(on or ('none',))[0][:40]} seed {seed} ticks {run.tick} "
         f"loads {run.loaded} early {run.engine._early_load.submitted_total} "
@@ -397,12 +420,24 @@ def test_random_traffic(monkeypatch, on, seed):
     )
 
 
+EARLY: dict = {}  # loads started ahead of a turn, by the switches that were on
+
+
+def test_random_traffic_did_load_early():
+    """Behind the runs above: with the switch on they started loads early."""
+    if not EARLY:
+        pytest.skip("test_random_traffic has not run in this process")
+    assert all(
+        n > 0 for on, n in EARLY.items() if "ATOM_OFFLOAD_EARLY_LOAD_MP" in on
+    ), EARLY
+
+
 class _BesideOneInProgress:
     """Steps of 256 tokens with a reserve of 128, both queue switches on, and a
     prompt in progress with `left` tokens to go. `self.tier` answers with the
     longest prefix it holds with a state at its end."""
 
-    def __init__(self, monkeypatch, left):
+    def __init__(self, monkeypatch, left, **config):
         for name, value in {
             "ATOM_SCHED_SHORTEST_FIRST_AGE_S": "60",
             "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": "128",
@@ -421,6 +456,7 @@ class _BesideOneInProgress:
             max_model_len=1024,
             enable_rapidserve=False,
             parallel_config=SimpleNamespace(data_parallel_size=1),
+            **config,
         )
         self.engine.set_prefill_delayer(delayer := _EarlyDelayer())
         self.delayer, self.at, self.batch = delayer, 10_000, None
@@ -429,9 +465,7 @@ class _BesideOneInProgress:
 
     def prompt(self, n, held=0):
         self.at += 10_000
-        seq = Sequence(
-            list(range(self.at, self.at + n)), BLOCK, has_per_req_cache=True
-        )
+        seq = Sequence(list(range(self.at, self.at + n)), BLOCK, has_per_req_cache=True)
         if held:
             self.tier.held.add(tuple(seq.token_ids[:held]))
         return seq
@@ -444,13 +478,13 @@ class _BesideOneInProgress:
         for _ in range(ticks):  # the lookups answer while the delayer holds
             self.engine.schedule()
 
-    def step(self, *new):
+    def step(self, *new, ticks=8):
         """The tokens the next prefill step computes, by request."""
         if self.batch is not None:
             self.engine.postprocess(
                 list(self.engine.running), _deferred_out([]), batch=self.batch
             )
-        self.wait(*new)
+        self.wait(*new, ticks=ticks)
         self.delayer.allow = True
         self.batch, _ = self.engine.schedule()
         self.loads = {
@@ -502,7 +536,11 @@ def test_a_loaded_prompt_ends_beside_the_one_in_progress(monkeypatch):
 
 def test_every_load_starts_in_one_step_and_the_short_prompt_runs(monkeypatch):
     run = _BesideOneInProgress(monkeypatch, 562)
-    held, too, short = run.prompt(900, held=880), run.prompt(900, held=880), run.prompt(40)
+    held, too, short = (
+        run.prompt(900, held=880),
+        run.prompt(900, held=880),
+        run.prompt(40),
+    )
     assert run.step(held, too, short) == {run.running.id: 192, short.id: 40}
     assert _loading(held) and _loading(too)
 
@@ -539,3 +577,78 @@ def test_a_prompt_whose_load_failed_is_computed_and_not_loaded_again(monkeypatch
         done += tokens.get(held.id, 0)
         assert tokens and not _loading(held) and held.id not in run.loads
     assert done == 900
+
+
+def test_a_loaded_prompt_is_not_held_to_what_another_was_left(monkeypatch):
+    """ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS alone: 228 tokens start with 128 beside 80
+    that run whole; in the next step a loaded prompt of 150 runs whole too."""
+    monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "120")
+    run = _BesideOneInProgress(monkeypatch, 40)
+    whole, held, long = run.prompt(80), run.prompt(662, held=512), run.prompt(228)
+    first = run.step(whole, held, long)
+    assert first == {run.running.id: 40, whole.id: 80, long.id: 128}
+    run.end_load(held)
+    assert run.step() == {long.id: 100, held.id: 150}
+    cold = run.prompt(300)
+    assert run.step(cold) == {cold.id: 256}  # nobody goes on any more
+
+
+def test_a_loaded_prompt_takes_its_tokens_of_the_step(monkeypatch):
+    """ATOM_SCHED_PARTIAL_FIRST_TOKENS alone: the chunk of the one in progress ends at a
+    checkpoint, and a loaded prompt takes half of the 192 tokens left, up to its own. One
+    of 120 waits; it does not become a second one in progress on the rest."""
+    monkeypatch.setenv("ATOM_SCHED_PARTIAL_FIRST_TOKENS", "64")
+    run = _BesideOneInProgress(monkeypatch, 562, state_checkpoint_interval_tokens=512)
+    held, mid = run.prompt(612, held=512), run.prompt(120)
+    assert run.step(held) == {run.running.id: 192}
+    run.end_load(held)
+    assert run.step(mid) == {run.running.id: 64, held.id: 96}
+
+
+def _next_turn(monkeypatch, stored):
+    """100 tokens on from the end of the one in progress. HBM keeps 296 tokens of that
+    prefix with the state; the tier holds `stored` of the turn, and a load of fewer than
+    64 is not worth it."""
+    monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
+    run = _BesideOneInProgress(
+        monkeypatch,
+        44,
+        midstep=True,
+        state_checkpoint_interval_tokens=-1,
+        state_checkpoint_demand=True,
+        offload_min_load_tokens=64,
+    )
+    impl = run.engine.kv_connector._require_impl()
+    monkeypatch.setattr(impl, "_min_load_tokens", 64)
+    for _ in range(3):  # its last chunk, and the image of its state
+        run.step()
+    tokens = [*run.running.token_ids[:300], *range(900_000, 900_100)]
+    run.tier.held.add(tuple(tokens[:stored]))
+    return run, Sequence(tokens, BLOCK, has_per_req_cache=True)
+
+
+@pytest.mark.parametrize("stored", [296, 336])
+def test_a_prompt_hbm_serves_as_far_is_not_loaded_early(monkeypatch, stored):
+    """As far, or nearly: the early pass leaves it to its turn, and the tier's answer
+    with it. The tier is asked once, and the reserve counts its 104 tokens beside a
+    prompt in progress, as no load is to come."""
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MP", "1")
+    run, turn = _next_turn(monkeypatch, stored)
+    long = run.prompt(900)
+    run.step(long)
+    asked = []
+    ask = run.tier.lookup
+    monkeypatch.setattr(run.tier, "lookup", lambda *a: asked.append(a) or ask(*a))
+    assert run.step(turn) == {long.id: 128, turn.id: 104}
+    assert len(asked) == 1 and not run.engine._early_load.submitted_total
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_a_prompt_hbm_serves_as_far_needs_no_seat_for_a_load(monkeypatch, switch):
+    """Every free seat is promised to a load. The connector asks for one at every tier hit,
+    and the step ends there; with one of the three switches on, which would make that
+    common, only at a prompt that would load."""
+    monkeypatch.setenv("ATOM_SCHED_PARTIAL_FIRST_TOKENS", switch)
+    run, turn = _next_turn(monkeypatch, 296)
+    run.engine._num_parked_remote_kv = run.engine.max_num_seqs - 1
+    assert run.step(turn).get(turn.id) == (104 if switch == "1" else None)

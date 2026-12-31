@@ -460,6 +460,40 @@ class TestPartialReserveCount:
         sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
         assert _reserve(sched, BUDGET) == 0
 
+    @pytest.mark.parametrize(
+        "switch, told, parked, line, tokens",
+        [
+            ("0", True, 2, "cold cold", 0),
+            ("64", False, 2, "cold cold", 0),  # either may have to load
+            ("64", True, 2, "cold cold", 80),  # neither has to: any free seat will do
+            ("64", True, 2, "load cold", 0),  # Phase 2 ends at it
+            ("64", True, 1, "load load cold", 0),  # the first takes the last such seat
+            ("64", True, 1, "loaded load cold", 80),  # it runs in the seat it has
+        ],
+    )
+    def test_only_a_head_that_has_to_load_needs_a_seat_of_its_own(
+        self, seq_factory, monkeypatch, switch, told, parked, line, tokens
+    ):
+        """Two seats are free, and `parked` loads were promised one. With one of the
+        three switches on and the tier's answers known the count is Phase 2's."""
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_FIRST_TOKENS", switch)
+        sched = _reserve_sched(200, tier_hit=told)
+        line = line.split()
+        heads = _partial_running(sched, seq_factory, *(40 for _ in line))
+        kind = dict(zip(heads, line, strict=True))
+        sched.kv_connector = types.SimpleNamespace(
+            loadable_tier_hit=lambda seq, hbm: 32 * (kind[seq] == "load"),
+            lookup_would_defer=lambda seq: False,
+        )
+        sched._tier_waiter_resume = lambda seq: (
+            (0, 0) if kind[seq] == "loaded" else None
+        )
+        for seq in heads:
+            seq._counted_as_inflight_load = kind[seq] == "loaded"
+        sched.max_num_seqs = len(sched.running) + 2
+        sched._num_parked_remote_kv = parked
+        assert _reserve(sched, BUDGET) == tokens
+
     def test_a_small_mixed_budget_keeps_its_aligned_unit(self, seq_factory):
         sched = _reserve_sched(200)
         _partial_running(sched, seq_factory, 64)
@@ -525,6 +559,180 @@ class TestSkipLong:
         assert list(batch.req_ids)[1:] == [a.id, b.id]
         assert list(batch.num_scheduled_tokens) == [128, 64, 64]
         assert list(sched.waiting) == [c]
+
+
+class TestFirstTokens:
+    """ATOM_SCHED_PARTIAL_FIRST_TOKENS: a prompt that the step would cut starts with
+    that many tokens at least, or in a step that holds nothing before it."""
+
+    @pytest.mark.parametrize("first, second", [(0, 64), (64, 64), (128, 0)])
+    def test_a_sliver_waits_for_the_next_step(
+        self, seq_factory, monkeypatch, first, second
+    ):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_FIRST_TOKENS", str(first))
+        sched = _reserve_sched(128)
+        whole, cut = seq_factory(list(range(180))), seq_factory(list(range(900)))
+        cut.token_ids[0] = 7_000  # no shared prefix
+        _add(sched, (whole, cut))
+        batch, _ = sched.schedule()
+        got = dict(zip(list(batch.req_ids), list(batch.num_scheduled_tokens)))
+        assert got == ({whole.id: 180, cut.id: 64} if second else {whole.id: 180})
+        assert (cut in sched.waiting) is not bool(second)
+
+    def test_it_starts_in_a_step_of_its_own_whatever_the_budget(
+        self, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_FIRST_TOKENS", "4096")
+        sched = _reserve_sched(128)
+        cut = seq_factory(list(range(900)))
+        sched.add(cut)
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [BUDGET]
+
+    def test_the_shorter_one_behind_it_runs(self, seq_factory, monkeypatch):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_FIRST_TOKENS", "128")
+        sched = _reserve_sched(128)
+        whole = seq_factory(list(range(180)))
+        cut, short = (
+            seq_factory(list(range(at, at + n))) for at, n in ((5000, 900), (7000, 40))
+        )
+        _add(sched, (whole, cut, short))
+        batch, _ = sched.schedule()
+        assert list(batch.req_ids) == [whole.id, short.id]
+        assert list(sched.waiting) == [cut]
+
+    def test_one_the_context_cap_leaves_out_takes_nothing_of_the_step(
+        self, seq_factory, monkeypatch
+    ):
+        """600 tokens of the first long one are cached: with them it does not fit the cap.
+        The cold one behind it starts in its place, and a short one still runs."""
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_FIRST_TOKENS", "64")
+        monkeypatch.setenv("ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS", "300")
+        sched = _reserve_sched(128, enable_prefix_caching=True)
+        said = seq_factory(list(range(5000, 5600)))
+        bm = sched.block_manager
+        bm.allocate(said, 0)
+        bm.hash_blocks(said, 600)
+        bm.deallocate(said)
+        whole, cached, cold, short = (
+            seq_factory(list(range(at, at + n)))
+            for at, n in ((0, 180), (5000, 900), (7000, 900), (9000, 8))
+        )
+        _add(sched, (whole, cached, cold, short))
+        batch, _ = sched.schedule()
+        assert list(batch.req_ids) == [whole.id, cold.id, short.id]
+        assert list(batch.num_scheduled_tokens) == [180, 64, 8]
+        assert list(sched.waiting) == [cached]
+
+
+class TestReserveForShortOnes:
+    """ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS: a waiting prompt with more new tokens
+    leaves the shorter ones behind it what they need of the step."""
+
+    @staticmethod
+    def _step(sched, seq_factory, *lens):
+        seqs = [
+            seq_factory(list(range(5000 + 1000 * i, 5000 + 1000 * i + n)))
+            for i, n in enumerate(lens)
+        ]
+        _add(sched, seqs)
+        batch, _ = sched.schedule()
+        got = dict(zip(list(batch.req_ids), list(batch.num_scheduled_tokens)))
+        return [got.get(s.id, 0) for s in seqs]
+
+    def test_off_the_long_one_takes_the_step(self, seq_factory):
+        assert self._step(_reserve_sched(128), seq_factory, 900, 64, 40) == [
+            BUDGET,
+            0,
+            0,
+        ]
+
+    def test_on_the_short_ones_run_beside_its_first_chunk(
+        self, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "100")
+        # 256 - 104 floored to 64-token units; what the floor leaves is nobody's.
+        assert self._step(_reserve_sched(128), seq_factory, 900, 64, 40) == [
+            128,
+            64,
+            40,
+        ]
+
+    def test_one_that_does_not_fit_the_reserve_is_not_waited_for(
+        self, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "100")
+        assert self._step(_reserve_sched(80), seq_factory, 900, 64, 40) == [192, 64, 0]
+
+    def test_one_as_long_is_not_counted_and_not_cut_too(self, seq_factory, monkeypatch):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "100")
+        assert self._step(_reserve_sched(128), seq_factory, 900, 101, 40) == [
+            192,
+            0,
+            40,
+        ]
+
+    def test_once_one_is_cut_no_second_one_is(self, seq_factory, monkeypatch):
+        """90 tokens do not fit the 64 that the first one leaves for the 40."""
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "100")
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "1")
+        assert self._step(_reserve_sched(80), seq_factory, 900, 90, 40) == [192, 0, 40]
+
+    def test_one_that_must_run_whole_takes_what_it_needs(
+        self, seq_factory, monkeypatch
+    ):
+        """An image prompt that may not be split would not start in what the short ones
+        leave, and Phase 2 would end at it on every step."""
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "100")
+        sched = _reserve_sched(128)
+        whole, *short = (
+            seq_factory(list(range(at, at + n)))
+            for at, n in ((0, 200), (5000, 40), (7000, 40))
+        )
+        whole.multimodal_data = {"pixel_values": None}
+        _add(sched, (whole, *short))
+        batch, _ = sched.schedule()
+        assert list(batch.req_ids) == [whole.id, short[0].id]
+
+    def test_a_long_one_that_leaves_enough_runs_whole(self, seq_factory, monkeypatch):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "100")
+        assert self._step(_reserve_sched(128), seq_factory, 150, 64, 40) == [
+            150,
+            64,
+            40,
+        ]
+
+    def test_beside_a_chunked_prefill_that_goes_on_it_waits(
+        self, seq_factory, monkeypatch
+    ):
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", "100")
+        monkeypatch.setenv("ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "1")
+        sched = _reserve_sched(128)
+        mid, short = _partial_running(sched, seq_factory, 600, 64)
+        batch, _ = sched.schedule()
+        assert list(batch.req_ids)[1:] == [short.id]
+        assert list(batch.num_scheduled_tokens) == [192, 64]
+        assert list(sched.waiting) == [mid]
+
+
+@pytest.mark.parametrize(
+    "switch, age_s",
+    [
+        ("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", 60.0),
+        ("ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", 0.0),
+        ("ATOM_SCHED_PARTIAL_FIRST_TOKENS", 0.0),
+    ],
+)
+def test_a_switch_of_a_rule_that_is_off_is_refused(monkeypatch, switch, age_s):
+    monkeypatch.setenv(switch, "64")
+    with pytest.raises(ValueError, match=switch):
+        _sched(256, age_s=age_s, reserve=0)
+
+
+def test_the_new_rules_are_off_by_default():
+    order = _sched(4096, age_s=3.0, reserve=128).prefill_order
+    assert not (order.first_tokens or order.long_tokens or order.exact)
+    assert not ARRIVAL_ORDER.exact
 
 
 def test_skip_long_is_off_by_default():

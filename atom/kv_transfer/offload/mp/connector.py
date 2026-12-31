@@ -32,6 +32,7 @@ from atom.kv_transfer.offload.capabilities import (
 from atom.kv_transfer.offload.mp import deployment
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import worker as mp_worker
+from atom.utils import envs
 
 
 def _has_per_request_state(kv_caches: Any) -> bool:
@@ -185,6 +186,11 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
             bind(block_manager)
         self._impl = impl
         self._block_manager = block_manager
+        if envs.ATOM_OFFLOAD_EARLY_LOAD_MP:
+            # On the instance alone: the load wait asks the class
+            # (`KVConnectorFactory.loads_early`), and is the Mooncake Store's.
+            self.supports_early_load = True
+            self.chunk_size = int(impl.chunk_size)
 
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
         return self._require_impl().get_num_new_matched_tokens(seq)
@@ -211,6 +217,12 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
 
     # The base class defines these as defaults, which would shadow `__getattr__`
     # and leave the impl's own unreached: forward each explicitly.
+    def lookup_ready(self, seq: Any) -> bool:
+        return self._require_impl().lookup_ready(seq)
+
+    def held_tier_hit(self, seq: Any) -> int:
+        return self._require_impl().held_tier_hit(seq)
+
     def cancel_pending_load(self, seq: Any) -> None:
         self._require_impl().cancel_pending_load(seq)
 

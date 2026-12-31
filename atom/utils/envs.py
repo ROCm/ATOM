@@ -2294,6 +2294,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG": lambda: (
         os.getenv("ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG", "0") == "1"
     ),
+    # With one of the two orders above: a prompt that a prefill step would cut
+    # starts in it with at least this many tokens, or waits for a step with
+    # nothing before it; not one above the limit below, which takes what is left
+    # to it. 0 (default) starts it with whatever is left.
+    "ATOM_SCHED_PARTIAL_FIRST_TOKENS": lambda: _nonnegative_int_env(
+        "ATOM_SCHED_PARTIAL_FIRST_TOKENS", 0
+    ),
+    # With ATOM_SCHED_PARTIAL_RESERVE_TOKENS: a waiting prompt with more new
+    # tokens than this leaves the reserve to those behind it that have no more,
+    # as a chunked prefill in progress does. 0 (default): it takes the step.
+    "ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS": lambda: _nonnegative_int_env(
+        "ATOM_SCHED_PARTIAL_RESERVE_LONG_TOKENS", 0
+    ),
     # With an interval set and DP=1: the shorter interval armed instead after a
     # prefill-only forward while at least two requests wait (capped at the
     # interval), so a queue drains sooner. 0 (default) keeps one interval.
@@ -2579,6 +2592,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK": lambda: _finite_float_env(
         "ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK", 0.7, allow_zero=True
     ),
+    # lmcache_mp starts a waiting request's tier load once its lookup has
+    # answered, on any step, not at its turn to prefill. "0" (default) at its turn.
+    "ATOM_OFFLOAD_EARLY_LOAD_MP": lambda: _flag_env("ATOM_OFFLOAD_EARLY_LOAD_MP", "0"),
     # Cap on the blocks held by early-loaded requests, as a fraction of the pool.
     "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC": lambda: _finite_float_env(
         "ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", 0.15, allow_zero=True

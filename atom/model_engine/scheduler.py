@@ -38,6 +38,7 @@ from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
+from atom.kv_transfer.offload.load_math import tier_load_tokens
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
     AdmissionProbe,
@@ -3529,7 +3530,7 @@ class Scheduler:
                 continue
 
             if not offload_resume and self.prefill_order.passes_over(
-                self, seq, needs_remote_load
+                self, seq, needs_remote_load, num_batched_tokens, prefill_budget
             ):
                 order_waiters.append(seq)
                 continue
@@ -3634,7 +3635,11 @@ class Scheduler:
                 self._uncount_inflight_load(seq)
                 continue
 
-            if needs_remote_load and self._is_resident_full():
+            if (
+                needs_remote_load
+                and self._is_resident_full()
+                and (not self.prefill_order.exact or self._loads_first(seq))
+            ):
                 self.waiting.appendleft(seq)
                 break
 
@@ -4761,6 +4766,23 @@ class Scheduler:
         )
         return needs_remote_load
 
+    def _loads_first(self, seq: Sequence) -> bool:
+        """Whether a tier load would bring a waiting `seq` past what HBM holds of it.
+        The connector asks for one at every tier hit, and declines it after
+        `allocate`. By the tier's answer: as soon as it is in where the connector
+        tells it (`loadable_tier_hit`), else once the connector has been asked."""
+        conn, bm = self.kv_connector, self.block_manager
+        hbm = bm.hit_tokens(seq, max(0, bm.can_allocate_memoized(seq)))
+        return bool(
+            conn.loadable_tier_hit(seq, hbm)
+            or tier_load_tokens(
+                hbm,
+                conn.held_tier_hit(seq),
+                conn.chunk_size or bm.hash_block_size,
+                self.config.offload_min_load_tokens,
+            )
+        )
+
     def _refuse_prefill_without_media(self, seq: Sequence) -> bool:
         """Finish `seq` instead of prefilling it locally when it is a decode
         leg whose media its prefill kept: its image placeholders would run as
@@ -5658,6 +5680,16 @@ class Scheduler:
                 state.settled.add(seq.id)
                 continue  # no load possible: it prefills when a FIRE admits it
             needs_remote_load = self._query_connector_prefill_match(seq, skip=False)
+            if (
+                needs_remote_load
+                and envs.ATOM_OFFLOAD_EARLY_LOAD_MP
+                and not self._loads_first(seq)
+            ):
+                # HBM serves it as far, or nearly: admitted, it would be taken back
+                # and the tier asked once more. It waits for its turn, with no load
+                # to come.
+                needs_remote_load = False
+                seq.offload_joint.kv_prefix_tokens = 0
             hbm_probe = self._reprobe_after_tier_answer(seq, hbm_probe, probed_tier_kv)
             if hbm_probe.num_cached_blocks < 0:
                 state.skip(seq.id, "pool_full")

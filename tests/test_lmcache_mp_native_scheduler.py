@@ -1468,6 +1468,39 @@ def test_context_cap_counts_a_tier_hit_that_brings_no_load(monkeypatch, loads):
     assert bool(second.block_table) is loads
 
 
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_early_load_mp_starts_a_load_on_a_hold_tick(monkeypatch, switch):
+    """ATOM_OFFLOAD_EARLY_LOAD_MP, through the shell the engine holds: the load leaves
+    while the delayer holds, and the step hook of the load wait stays the Store's."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MP", switch)
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC", "0.9")
+    monkeypatch.setenv("ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK", "0.95")
+    engine, connector, _, delayer = _switched_engine(monkeypatch, chunks=2)
+    assert connector.supports_early_load is (switch == "1")
+    assert not type(connector).supports_early_load
+    assert not KVConnectorFactory._scheduler_class("lmcache_mp", {}).supports_early_load
+    seq = Sequence(list(range(24)), 4, has_per_req_cache=True)
+    engine.add(seq)
+    sent = []
+    for _ in range(5):
+        batch, scheduled = engine.schedule()
+        assert not scheduled and not delayer.allow
+        sent += getattr(batch.connector_meta_output, "requests", [])
+    if switch == "0":
+        assert seq.status == SequenceStatus.WAITING and not seq.block_table and not sent
+        return
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and len(sent) == 1
+    engine._update_from_kv_xfer_finished(
+        KVConnectorOutput(finished_loading={sent[0].load_operation})
+    )
+    delayer.allow = True
+    _, scheduled = engine.schedule()
+    assert list(scheduled.values()) == [seq] and seq.num_cached_tokens >= 16
+    assert engine._num_parked_remote_kv == 0 and not engine._early_load.entries
+
+
 def test_the_shell_forwards_a_taken_back_admission_to_the_scheduler(monkeypatch):
     """Phase 2 takes an admission back through the connector the engine holds;
     the shell must hand it to the implementation that armed it."""
