@@ -119,6 +119,11 @@ def _kda_route(kda_metadata) -> str:
     return getattr(kda_metadata, "kda_route", KDA_ROUTE_MAIN)
 
 
+def _kda_host_bounds(kda_metadata) -> torch.Tensor | None:
+    """A prefill's sequence bounds on the host; None: aiter reads them back."""
+    return getattr(kda_metadata, "non_spec_query_start_loc_cpu", None)
+
+
 @lru_cache(maxsize=32)
 def _log_fused_kda_route(
     tp_size, max_seqs, num_heads, capacity, one_wave=0, lean_min=0
@@ -1787,6 +1792,7 @@ class KimiKDAAttention(nn.Module):
         initial_state: torch.Tensor | None,
         cu_seqlens: torch.Tensor | None,
         output_final_state: bool,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ):
         return self._chunk_kda(
             q,
@@ -1797,6 +1803,7 @@ class KimiKDAAttention(nn.Module):
             initial_state=initial_state,
             cu_seqlens=cu_seqlens,
             output_final_state=output_final_state,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
     def _chunk_kda(
@@ -1849,7 +1856,11 @@ class KimiKDAAttention(nn.Module):
             state_cache=state_cache,
             state_indices=state_indices,
             has_initial_state=has_initial_state,
-            cu_seqlens_cpu=cu_seqlens_cpu,
+            # Passed only when the host has the bounds: with the switch off the
+            # call is exactly main's, whatever AITER's signature takes.
+            **(
+                {"cu_seqlens_cpu": cu_seqlens_cpu} if cu_seqlens_cpu is not None else {}
+            ),
         )
 
     def _run_kda_paged(self, q, k, v, g, beta, kda_metadata, ssm_state):
@@ -1867,6 +1878,7 @@ class KimiKDAAttention(nn.Module):
             state_cache=ssm_state,
             state_indices=kda_metadata.non_spec_state_indices_tensor,
             has_initial_state=kda_metadata.has_initial_state,
+            cu_seqlens_cpu=_kda_host_bounds(kda_metadata),
         )
         return out
 
@@ -1920,7 +1932,17 @@ class KimiKDAAttention(nn.Module):
         tokens, cu = ckpt["kda_tokens"], ckpt["kda_cu"]
         q, k, v, gate, beta = (x.index_select(1, tokens) for x in (q, k, v, gate, beta))
         initial = initial.index_select(0, ckpt["kda_rows"])
-        out, state = self._run_kda(q, k, v, gate, beta, initial, cu, True)
+        out, state = self._run_kda(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            initial,
+            cu,
+            True,
+            cu_seqlens_cpu=ckpt.get("kda_cu_cpu"),
+        )
         return out[:, :num_tokens], state[:num_rows], state[num_rows:]
 
     def _settle_prefill(
@@ -1970,7 +1992,15 @@ class KimiKDAAttention(nn.Module):
                 )
             else:
                 kda_out, last_state = self._run_kda(
-                    q, k, v, gate, beta, initial, query_start_loc, True
+                    q,
+                    k,
+                    v,
+                    gate,
+                    beta,
+                    initial,
+                    query_start_loc,
+                    True,
+                    cu_seqlens_cpu=_kda_host_bounds(kda_metadata),
                 )
                 head_states = last_state
             # last_state already has ssm_state's dtype (fla preserves the
@@ -2509,6 +2539,7 @@ class KimiKDAAttention(nn.Module):
             initial,
             query_start_loc,
             True,
+            cu_seqlens_cpu=_kda_host_bounds(kda_metadata),
         )
         # last_state already has ssm_state's dtype (fla preserves the
         # initial_state dtype; the gathered initial is allocated as such),

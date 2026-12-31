@@ -705,7 +705,9 @@ def _kda_layer(model, calls, fused=False):
     w_in = torch.randn(4 * width + KDA_HEADS + KDA_DIM, HIDDEN)
     w_f, w_o = torch.randn(width, KDA_DIM), torch.randn(HIDDEN, width)
 
-    def run_kda(q, k, v, gate, beta, initial, cu_seqlens, final_state):
+    def run_kda(
+        q, k, v, gate, beta, initial, cu_seqlens, final_state, cu_seqlens_cpu=None
+    ):
         arguments = _logged(
             q=q,
             k=k,
@@ -715,6 +717,7 @@ def _kda_layer(model, calls, fused=False):
             initial=initial,
             cu_seqlens=cu_seqlens,
             final_state=final_state,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
         calls.append(("kda", arguments))
         out = torch.cumsum((q + k) * v * gate.sigmoid() * beta[..., None], dim=1)
@@ -831,6 +834,7 @@ def _kda_metadata():
         non_spec_state_indices_tensor=torch.tensor([2, 0]),
         non_spec_state_indices_in_tensor=torch.tensor([1, 3]),
         non_spec_query_start_loc=torch.tensor([0, 3, 5]),
+        non_spec_query_start_loc_cpu=torch.tensor([0, 3, 5]),
         has_initial_state=torch.tensor([True, False]),
         kda_route="main",  # a forked step keeps main's path
     )
@@ -885,6 +889,8 @@ def test_a_padded_kda_split_makes_the_kernel_calls_forward_impl_makes(
     torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
     names = [[n for n, _ in calls] for calls in (split_calls, eager_calls)]
     assert names == [["conv", "kda"]] * 2
+    for _, kda in (split_calls[1], eager_calls[1]):
+        assert kda["cu_seqlens_cpu"].tolist() == [0, 3, 5]
     for (_, got), (_, want) in zip(split_calls, eager_calls):
         _assert_same_call(got, want, rows, bucket)
     # The state written where the eager step writes it, from what it read.
@@ -962,6 +968,7 @@ def test_a_prefills_conv_map_spans_the_rows_the_step_runs(monkeypatch):
         total_tokens_num=5,
         total_tokens_num_decode=0,
         total_tokens_num_prefill=5,
+        num_scheduled_tokens=[3, 2],
     )
     # Published out to a padding request (`stage_prefill`).
     attn_metadata = SimpleNamespace(
@@ -971,9 +978,14 @@ def test_a_prefills_conv_map_spans_the_rows_the_step_runs(monkeypatch):
         builder.finish_prefill(batch, attn_metadata, 3, running_tokens)
         built = attn_metadata.gdn_metadata
         assert built.non_spec_query_start_loc.tolist() == [0, 3, 5]
+        assert built.non_spec_query_start_loc_cpu is None
         assert built.nums_dict[8]["num_tokens"] == running_tokens
     # A caller that names no width sizes it by the scheduled rows.
     builder.prepare_gdn_metadata(
         batch, attn_metadata, is_prefill=True, prepare_block_tables=False
     )
     assert sized == [8, 5, 5]
+    monkeypatch.setenv("ATOM_GDN_PREFILL_NO_WAIT", "1")
+    builder.finish_prefill(batch, attn_metadata, 3, 8)
+    host = attn_metadata.gdn_metadata.non_spec_query_start_loc_cpu
+    assert host.dtype == torch.int32 and host.tolist() == [0, 3, 5]
