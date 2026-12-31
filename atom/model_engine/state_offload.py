@@ -122,8 +122,10 @@ class StateOffloadIndex:
         # is re-sent every `_TIER_TOUCH_INTERVAL_S`, so more than one can be
         # out. Apart from `_verified_at`: a store landing meanwhile does not
         # answer a touch, whose move the index still applies at its verdict.
-        # Verdicts that come back merged (one per hash) leave the count high,
-        # which only keeps the hash from being demoted until it is dropped.
+        # A verdict that settles several touches of one hash takes all of them
+        # off (`collect_touch_verdicts`). Kept when the hash is trimmed or
+        # forgotten: the verdicts of touches already sent still come back, and
+        # each must take off its own touch, not one sent after a re-store.
         self._touches_out: dict[int, int] = {}
         # hash -> monotonic of the first held admission; `defer_s` runs from
         # here, so re-sent touches cannot extend a hold.
@@ -202,8 +204,8 @@ class StateOffloadIndex:
         return self._eviction.use(h)
 
     def _drop_touch_state(self, h: int) -> None:
+        # `_touches_out` stays: each touch out still gets its verdict.
         self._touch_wanted.discard(h)
-        self._touches_out.pop(h, None)
         self._touch_sent_at.pop(h, None)
         self._verified_at.pop(h, None)
         self._end_hold(h)
@@ -314,10 +316,9 @@ class StateOffloadIndex:
         if take is None:
             return
         verdicts = take()
-        # How many touches each verdict settles; a connector without the count
-        # settles one per verdict.
-        take_settled = getattr(connector, "take_state_touches_settled", None)
-        settled = take_settled() if take_settled is not None else {}
+        # How many touches each verdict settles: every connector that returns
+        # verdicts also counts them.
+        settled = connector.take_state_touches_settled()
         for h, resident in verdicts.items():
             self.apply_touch_verdict(h, resident, settled.get(h, 1))
 

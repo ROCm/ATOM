@@ -158,11 +158,32 @@ class TestIndexTouches:
         for table in (
             idx._touch_wanted,
             idx._touch_sent_at,
-            idx._touches_out,
             idx._verified_at,
             idx._hold_started_at,
         ):
             assert set(table) <= idx.hashes
+        # The touches out wait for their verdicts, which then clear them.
+        assert set(idx._touches_out) == {1, 2, 3}
+        for h in (1, 2, 3):
+            idx.apply_touch_verdict(h, True)
+        assert not idx._touches_out
+
+    def test_a_touch_out_across_a_drop_keeps_its_own_count(self, offload_clock):
+        """A touch of 7 is out, 7 is forgotten and stored again, and a second
+        touch goes out at once: the first verdict takes off only its own
+        touch, so the second still reads as out until its verdict."""
+        idx = _index(7)
+        offload_clock[0] += 1
+        idx.want_touch(7)
+        assert idx.take_touches() == [7]
+        idx.forget(7)
+        idx.note_stored(7)
+        idx.want_touch(7)
+        assert idx.take_touches() == [7]
+        idx.apply_touch_verdict(7, True)
+        assert idx.is_touch_out(7), "the second touch is still out"
+        idx.apply_touch_verdict(7, True)
+        assert not idx.is_touch_out(7)
 
 
 class TestHoldAdmission:

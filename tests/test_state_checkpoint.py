@@ -5771,7 +5771,10 @@ def test_the_scheduler_applies_touch_verdicts(offload_clock):
     idx.want_touch(7)
     assert idx.take_touches() == [7]
     s = Scheduler.__new__(Scheduler)
-    s.kv_connector = SimpleNamespace(take_state_touch_verdicts=lambda: {7: False})
+    s.kv_connector = SimpleNamespace(
+        take_state_touch_verdicts=lambda: {7: False},
+        take_state_touches_settled=lambda: {7: 1},
+    )
     s.block_manager = SimpleNamespace(state_offload=idx)
     s.finished_recving_kv_req_ids = []
     s.failed_recving_kv_req_ids = []

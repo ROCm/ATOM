@@ -896,8 +896,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def take_state_touches_settled(self) -> dict:
         """`{hash: touches}` those verdicts settle, from the tier sub."""
         c = self._state_tier_sub()
-        take = getattr(c, "take_state_touches_settled", None)
-        return take() if take is not None else {}
+        if c is None:
+            return {}
+        return c.take_state_touches_settled()
 
     def take_state_reports(self):
         """`(indexed, failed)` from the tier sub, else two empty sets.
