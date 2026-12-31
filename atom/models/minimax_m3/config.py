@@ -173,9 +173,10 @@ def _nvfp4_pool_refusal(config) -> str | None:
     if arch != "gfx1250":
         return f"it needs gfx1250, got {arch}"
     text = getattr(config.hf_config, "text_config", None) or config.hf_config
+    if config.sequence_parallel_size > 1:
+        return "it does not run with --sequence-parallel-size > 1"
     # DP attention runs every rank at TP 1; the engine sets that after this check.
-    tp = 1 if config.enable_dp_attention else config.tensor_parallel_size
-    shards = tp * config.sequence_parallel_size
+    shards = 1 if config.enable_dp_attention else config.tensor_parallel_size
     q_heads, _ = sp_head_shards(text.num_attention_heads, shards)
     kv_heads, _ = sp_head_shards(text.num_key_value_heads, shards)
     if q_heads != 16 * kv_heads:

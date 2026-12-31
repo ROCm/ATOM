@@ -53,6 +53,23 @@ def prefill_row_positions(
     return req.to(torch.int32), kv_lens.to(torch.int32)
 
 
+def row_chunks(rows: int, num_kv_heads: int) -> list[tuple[int, int]]:
+    """Balanced query-row ranges ``[start, end)`` whose (row, kv head) sequences each fit
+    one FlyDSL plan (``_flydsl_plan_max_batch``: 81792 on gfx1250). One range, the whole
+    call, whenever it fits: a TP1 prefill keeps four KV heads, so its limit is 20448 rows.
+    """
+    from atom.model_ops.base_attention import (
+        _FLYDSL_PLAN_MAX_BATCH,
+        _flydsl_plan_max_batch,
+    )
+
+    if rows * num_kv_heads <= _FLYDSL_PLAN_MAX_BATCH:  # every plan's floor
+        return [(0, rows)]
+    per_chunk = _flydsl_plan_max_batch() // num_kv_heads
+    step = -(-rows // -(-rows // per_chunk))
+    return [(start, min(start + step, rows)) for start in range(0, rows, step)]
+
+
 def _flydsl_attention(
     q,
     k_payload,
@@ -66,77 +83,31 @@ def _flydsl_attention(
     plan_cache_owner,
     quantized_output=None,
     output_scale=None,
-    output=None,
 ):
     """aiter's FlyDSL paged decode over the NVFP4 cache, one length-1 sequence a
-    (row, kv head), planned and scratch-cached like the FP8 sparse path's.
+    (row, kv head), planned and scratch-cached like the FP8 sparse path's. Rows past one
+    plan's run in chunks of whole tokens, a plan segment each.
 
     ``quantized_output`` / ``output_scale``: o_proj's per-token FP8 input and
     descales, written by the attention's epilogue instead of the BF16 output
     (one kv head a rank; rows past q's are a padded token bucket's, written
-    inert). ``output``: a chunk's rows of the caller's BF16 output."""
+    inert)."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
     from atom.model_ops.base_attention import (
         _flydsl_plan_scratch,
         _flydsl_prepare_explicit_plan,
-        flydsl_row_chunks,
     )
     from atom.model_ops.minimax_m3.sparse_attn import _fp8_output_plan_budget
 
     rows, num_q_heads, head_dim = q.shape
     pages, num_kv_heads = k_payload.shape[:2]
     group = num_q_heads // num_kv_heads
-    seqs = rows * num_kv_heads
-    if output is None:  # else a chunk's rows of the caller's output
-        output = torch.empty_like(q)
-    quant_args = {}
-    if quantized_output is not None:
-        assert num_kv_heads == 1, "per-token o_proj quantization needs one kv head"
-        quantized_view = quantized_output.view(-1, group, head_dim)
-        pad_rows = quantized_view.shape[0] - seqs
-        assert pad_rows >= 0 and output_scale.shape[0] == quantized_view.shape[0]
-        quant_args = {
-            "quantized_output": quantized_view,
-            "output_scale": output_scale,
-            # Nothing reads the BF16 output.
-            "store_output": False,
-            "quantized_pad_rows": pad_rows,
-        }
-    if seqs == 0:
-        if quantized_output is not None:
-            quantized_output.zero_()
-            output_scale.fill_(1.0)
-        return output
-    chunks = flydsl_row_chunks(rows, num_kv_heads)
-    if len(chunks) > 1:
-        # Past one plan's sequences (a TP1 prefill keeps every KV head),
-        # whole-token chunks, one plan each. Equal chunks share a plan key, so
-        # none keeps the step's plan: it would hold another chunk's lengths.
-        for start, end in chunks:
-            tail = None if end == rows else end  # a padded bucket's rows
-            seq_slice = slice(start * num_kv_heads, end * num_kv_heads)
-            _flydsl_attention(
-                q[start:end],
-                k_payload,
-                k_scale,
-                v_payload,
-                v_scale,
-                table[seq_slice],
-                ctx[seq_slice],
-                sm_scale,
-                None,
-                plan_cache_owner,
-                None if quantized_output is None else quantized_output[start:tail],
-                None if output_scale is None else output_scale[start:tail],
-                output[start:end],
-            )
-        return output
+    output = torch.empty_like(q)
     # (row, kv head) -> sequence, as the FP8 path collapses them; zero-copy
     # (.view raises rather than copy, which would break the page encoding).
-    q_view = q.view(seqs, group, head_dim)
-    out_view = output.view(seqs, group, head_dim)
+    q_view, out_view = (t.view(-1, group, head_dim) for t in (q, output))
     caches = [
         t.view(pages * num_kv_heads, 1, *t.shape[2:])
         for t in (k_payload, v_payload, k_scale, v_scale)
@@ -147,42 +118,69 @@ def _flydsl_attention(
     # output the budget that path was measured with.
     workgroup_budget = None
     if quantized_output is not None:
+        assert num_kv_heads == 1, "per-token o_proj quantization needs one kv head"
+        quantized_view = quantized_output.view(-1, group, head_dim)
+        assert output_scale.shape[0] == quantized_view.shape[0] >= rows
         workgroup_budget = _fp8_output_plan_budget(q.device)
     context_bound = table.shape[1] * BLOCK
-    plan = _flydsl_prepare_explicit_plan(
-        q=q_view,
-        k_cache=k_view,
-        context_lens=ctx,
-        num_seqs=seqs,
-        query_length=1,
-        plan_partition_cap=get_recommended_splits(seqs, 1),
-        context_bound=context_bound,
-        existing_plan=None,
-        plan_step_owner=plan_step_owner,
-        plan_cache_owner=plan_cache_owner,
-        plan_workgroup_budget=workgroup_budget,
-    )
-    exp_sums, max_logits, partials = _flydsl_plan_scratch(
-        plan, 1, group, head_dim, q.dtype, q.device, plan_cache_owner=plan_cache_owner
-    )
-    pa_decode(
-        out_view,
-        q_view,
-        k_view,
-        v_view,
-        ctx,
-        table,
-        sm_scale,
-        1,
-        key_scale=ks_view,
-        value_scale=vs_view,
-        exp_sums=exp_sums,
-        max_logits=max_logits,
-        temporary_output=partials,
-        work_plan=plan,
-        max_context_length=context_bound,
-        **quant_args,
-    )
+    scratch_plans = {}
+    for segment, (start, end) in enumerate(row_chunks(rows, num_kv_heads)):
+        seqs = slice(start * num_kv_heads, end * num_kv_heads)
+        num_seqs = seqs.stop - seqs.start
+        plan = _flydsl_prepare_explicit_plan(
+            q=q_view[seqs],
+            k_cache=k_view,
+            context_lens=ctx[seqs],
+            num_seqs=num_seqs,
+            query_length=1,
+            plan_partition_cap=get_recommended_splits(num_seqs, 1),
+            context_bound=context_bound,
+            existing_plan=None,
+            plan_step_owner=plan_step_owner,
+            plan_cache_owner=plan_cache_owner,
+            plan_segment=segment,
+            plan_workgroup_budget=workgroup_budget,
+        )
+        # The chunks run one after another, so those whose plans have the same capacity
+        # share one set: at 65536 sequences it is over 250 MB.
+        exp_sums, max_logits, partials = _flydsl_plan_scratch(
+            scratch_plans.setdefault(plan.capacity, plan),
+            1,
+            group,
+            head_dim,
+            q.dtype,
+            q.device,
+            plan_cache_owner=plan_cache_owner,
+        )
+        quant_args = {}
+        if quantized_output is not None:
+            # The last chunk also writes the padded bucket's rows.
+            tail = slice(seqs.start, None if end == rows else seqs.stop)
+            quant_args = {
+                "quantized_output": quantized_view[tail],
+                "output_scale": output_scale[tail],
+                # Nothing reads the BF16 output.
+                "store_output": False,
+                "quantized_pad_rows": quantized_view[tail].shape[0] - num_seqs,
+            }
+        pa_decode(
+            out_view[seqs],
+            q_view[seqs],
+            k_view,
+            v_view,
+            ctx[seqs],
+            table[seqs],
+            sm_scale,
+            1,
+            key_scale=ks_view,
+            value_scale=vs_view,
+            exp_sums=exp_sums,
+            max_logits=max_logits,
+            temporary_output=partials,
+            work_plan=plan,
+            max_context_length=context_bound,
+            **quant_args,
+        )
     return output
 
 

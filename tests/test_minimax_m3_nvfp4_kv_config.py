@@ -72,7 +72,6 @@ def _multi(*subs):
         {"tensor_parallel_size": 4},
         # Every rank of a DP attention group runs TP 1, whatever -tp says.
         {"tensor_parallel_size": 8, "enable_dp_attention": True},
-        {"sequence_parallel_size": 4},
         {"index_cache_dtype": "bf16"},
         {"kv_transfer_config": FABRIC},
         {"kv_transfer_config": _multi(FABRIC)},
@@ -86,14 +85,9 @@ def test_the_pool_is_admitted(check, fields):
     "fields, why",
     [
         ({"tensor_parallel_size": 8}, "got 8 and 1 .* over 8 ranks"),
-        ({"sequence_parallel_size": 8}, "got 8 and 1 .* over 8 ranks"),
         (
-            {
-                "tensor_parallel_size": 4,
-                "enable_dp_attention": True,
-                "sequence_parallel_size": 8,
-            },
-            "got 8 and 1 .* over 8 ranks",
+            {"sequence_parallel_size": 2},
+            "does not run with --sequence-parallel-size > 1",
         ),
         ({"arch": "gfx950"}, "needs gfx1250, got gfx950"),
         ({"plugin_mode": True}, "vLLM/SGLang bridges"),
