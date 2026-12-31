@@ -170,10 +170,8 @@ def _flydsl_attention(
         }
     if seqs == 0:
         if quantized_output is not None:
-            from atom.model_ops.base_attention import fill_unit_scale
-
             quantized_output.zero_()
-            fill_unit_scale(output_scale)
+            output_scale.fill_(1.0)
         return output
     reuse_eligible = (
         prefill

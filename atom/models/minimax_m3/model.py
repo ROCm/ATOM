@@ -847,10 +847,6 @@ class MiniMaxM3Attention(nn.Module):
 class MiniMaxM3SparseAttention(nn.Module):
     """Native ATOM MiniMax-M3 lightning-indexer sparse attention."""
 
-    # Set at construction (`_sparse_attention_writes_mxfp8`); off for a layer built
-    # without __init__.
-    writes_mxfp8 = False
-
     def __init__(
         self,
         config: PretrainedConfig,

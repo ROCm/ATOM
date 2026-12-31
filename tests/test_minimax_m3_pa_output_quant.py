@@ -102,6 +102,45 @@ def test_the_fp8_op_returns_what_the_impl_wrote(monkeypatch, m, dummy):
     assert dummy or seen == {}
 
 
+def test_a_dummy_run_fills_mxfp8_scales_with_one(monkeypatch, m):
+    """1.0 is byte 127 of an E8M0 scale."""
+    impl = object.__new__(m.attention_mha.PagedAttentionImpl)
+    torch.nn.Module.__init__(impl)
+    ctx = SimpleNamespace(context=SimpleNamespace(is_dummy_run=True))
+    monkeypatch.setattr(m.attention_mha, "get_forward_context", lambda: ctx)
+    codes = torch.full((3, 64), 5, dtype=torch.uint8)
+    scale = torch.full((3, 2), 255, dtype=torch.uint8)
+    impl.forward_impl(
+        None,
+        None,
+        None,
+        quantized_output=codes,
+        output_scale=scale.view(torch.float8_e8m0fnu),
+    )
+    assert not codes.any() and (scale == 127).all()
+
+
+def test_forward_mxfp8_asks_for_one_e8m0_scale_per_32_values(monkeypatch, m):
+    from atom.model_ops.paged_attention import Attention
+
+    seen = []
+
+    def op(q, k, v, positions, layer_name, qkv, scale):
+        seen.append((q, k, v, positions, layer_name, qkv, scale))
+        return q.to(m.dtypes.fp8)
+
+    monkeypatch.setattr(torch.ops.aiter, "unified_attention_fp8", op)
+    attn = object.__new__(Attention)
+    torch.nn.Module.__init__(attn)
+    attn.layer_name = "L"
+    q, k, v, positions, qkv = (torch.ones(3, n) for n in (256, 32, 32, 1, 320))
+    codes, scale = attn.forward_mxfp8(q, k, v, positions, qkv=qkv)
+    ((*args, asked),) = seen
+    assert all(a is b for a, b in zip(args, (q, k, v, positions, "L", qkv)))
+    assert asked is scale and codes.dtype == m.dtypes.fp8 and codes.shape == q.shape
+    assert (scale.dtype, scale.shape) == (torch.float8_e8m0fnu, (3, 8))
+
+
 @pytest.mark.parametrize("sp", [False, True])
 def test_attention_hands_o_proj_the_fp8_pair(monkeypatch, m, sp):
     from atom.model_ops.paged_attention import Attention

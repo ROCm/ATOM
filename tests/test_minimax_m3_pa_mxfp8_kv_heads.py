@@ -81,6 +81,45 @@ def test_every_other_layer_keeps_the_bf16_output(mods, case):
     assert not _writes_mxfp8(mods, **case)
 
 
+@pytest.mark.parametrize("pool", [True, False])
+def test_the_constructor_decides_it(mods, monkeypatch, pool):
+    """The layer's own ``__init__``, its parts stand-ins."""
+    model = mods.model
+    layout = mods.load("atom.model_ops.minimax_m3.nvfp4_pages").TOKEN_NVFP4
+    part = lambda *_args, **_kw: SimpleNamespace(weight=None)
+    for name in ("GemmaRMSNorm", "get_rope"):
+        monkeypatch.setattr(model, name, part)
+    linear = lambda *_args, **_kw: torch.nn.Identity()
+    monkeypatch.setattr(model, "MinimaxM3QKVParallelLinearWithIndexer", linear)
+    monkeypatch.setattr(model, "_minimax_m3_cos_sin_cache", part)
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(model, "indexer_cp_enabled", lambda: False)
+    monkeypatch.setattr(model, "effective_layer_quant", lambda *_args: None)
+    o_proj = SimpleNamespace(native_a8_group_rows=1, runs_bf16=False)
+    monkeypatch.setattr(model, "RowParallelLinear", lambda *_args, **_kw: o_proj)
+    impl = SimpleNamespace(kv_layout=layout if pool else None)
+    attn = SimpleNamespace(impl=impl, sp_columns=None)
+    monkeypatch.setattr(model, "Attention", lambda *_args, **_kw: attn)
+    config = SimpleNamespace(
+        hidden_size=6144,
+        num_attention_heads=64,
+        num_key_value_heads=4,
+        head_dim=D,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=4096,
+        rope_theta=1e6,
+        sparse_attention_config={
+            "sparse_attention_freq": [1],
+            "sparse_block_size": 128,
+            "sparse_num_index_heads": 4,
+            "sparse_index_dim": D,
+            "sparse_topk_blocks": 16,
+        },
+    )
+    layer = model.MiniMaxM3SparseAttention(config, 0, cache_config="fp8")
+    assert layer.writes_mxfp8 is pool
+
+
 @pytest.fixture
 def layer(mods):
     """A sparse attention layer whose attention names the output it was asked for."""
@@ -216,6 +255,12 @@ def test_mxfp8_output_is_row_major_o_proj_input(mods, monkeypatch, kv_heads):
     assert torch.equal(r.out[:rows], codes)
     assert torch.equal(r.scale.view(torch.uint8)[:rows], scales)
     assert (r.out[rows:] == 0).all() and (r.scale.view(torch.uint8)[rows:] == 127).all()
+
+
+def test_a_step_without_rows_writes_inert_padding(mods, monkeypatch):
+    r = _call(mods, monkeypatch, rows=0, bucket=3, kv_heads=4, mxfp8=True)
+    assert r.seen == {}  # nothing launched
+    assert (r.out == 0).all() and (r.scale.view(torch.uint8) == 127).all()
 
 
 def test_per_token_fp8_output_still_needs_one_kv_head(mods, monkeypatch):

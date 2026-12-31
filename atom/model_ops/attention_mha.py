@@ -228,10 +228,8 @@ class PagedAttentionImpl(nn.Module):
         # dummy run will skip attention in cuda graph capture phase
         if fwd_ctx.context.is_dummy_run:
             if quantized_output is not None:
-                from atom.model_ops.base_attention import fill_unit_scale
-
                 quantized_output.zero_()
-                fill_unit_scale(output_scale)
+                output_scale.fill_(1.0)
                 return quantized_output
             o = torch.empty_like(q)
             return o
@@ -250,8 +248,9 @@ class PagedAttentionImpl(nn.Module):
         if quantized_output is None:
             o = attn_impl(q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx)
         else:
-            # The FP8 output (`unified_attention_fp8`): only an impl with
-            # `supports_output_quant` gets one, and hands it to its backends.
+            # `unified_attention_fp8`: o_proj's per-token FP8 input, asked of an impl
+            # with `supports_output_quant`, or its MXFP8 input (`forward_mxfp8`), asked
+            # of MiniMax-M3's NVFP4 K/V pool. The impl hands it to its backends.
             args = (q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx)
             out = quantized_output.view(-1, self.num_heads, self.head_dim)
             o = attn_impl(*args, quantized_output=out, output_scale=output_scale)
@@ -1261,8 +1260,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     Plugged into the standard ``Attention`` layer via ``impl_cls=`` so it reuses
     the generic per-layer custom op (``unified_attention_with_output_base``, or
-    ``unified_attention_fp8`` when ``supports_output_quant`` turns on the FP8
-    output) for its torch.compile boundary, and the standard
+    ``unified_attention_fp8`` when ``supports_output_quant`` turns on the per-token
+    FP8 output or the layer calls ``Attention.forward_mxfp8``) for its torch.compile boundary, and the standard
     ``AiterAttentionMetadataBuilder`` for KV-cache allocation/binding. Only two
     framework hooks are overridden:
 
