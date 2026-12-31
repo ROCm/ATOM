@@ -1840,19 +1840,20 @@ class Scheduler:
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
         own (`AdmissionPass.is_walk`: each question that has an effect is
         asked without it, but for the two `_admission_decision` names). The
-        one walk the prefill probes and the DP cost estimate read. What an
-        admission ahead takes is taken (`BlockManager.admission_walk`: blocks,
-        a shared prefix once, state slots), and it is a running request whose
-        prefix the ones behind can wait for. A receive parked for its load
-        takes a seat and blocks, not a row. It admits nothing; asking
-        admission's questions does what asking them does: a shared prefix
-        starts copying in, and the connector's admission gate (registered at
-        arrival, or by the walk's gate check) can notice an expired
-        admission. It does not foresee what Phase 2 learns only by admitting:
-        a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
-        `pd_admission`'s check, an allocation that fails, a tier load (only
-        the connector's match can tell; such a request counts as a local
-        prefill), an eviction (an earlier admission's blocks can evict a
+        one walk the prefill probes, the DP cost estimate and the
+        partial-prefill reserve (`ShortestFirstAdmission.reserve`) read. What an
+        admission ahead takes is taken (`BlockManager.admission_walk`: blocks, a
+        shared prefix once, state slots), and it is a running request whose
+        prefix the ones behind can wait for. A receive parked for its load takes
+        a seat and blocks, not a row. It admits nothing; asking admission's
+        questions does what asking them does: a shared prefix starts copying in,
+        and the connector's admission gate (registered at arrival, or by the
+        walk's gate check) can notice an expired admission. It does not foresee
+        what Phase 2 learns only by admitting: a prefill order's hold
+        (`PrefillOrder.resume`, decided in Phase 1), `pd_admission`'s check, an
+        allocation that fails, a tier load (only the connector's match can tell;
+        such a request counts as a local prefill, unless `parks_tier_loads`
+        estimates it), an eviction (an earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
         or does not fit), the prefix a receive landing this tick publishes
         (`register_received_prefix`), a prefill cut at the prompt-end anchor
