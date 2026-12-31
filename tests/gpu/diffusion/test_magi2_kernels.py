@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """MAGI-2 modules on aiter kernels against plain FP32 references.
 
@@ -229,7 +230,8 @@ def test_router(rows):
     )
 
 
-@pytest.mark.parametrize("rows", [77, 1319, 20000])
+# The last one is a full chunk (MOE_INTERMEDIATE_BYTES) and a short second one.
+@pytest.mark.parametrize("rows", [77, 1319, 20000, 65536 + 1000])
 @torch.no_grad()
 def test_experts(rows):
     m = build(RoutedExperts, ARCH, heads=2)

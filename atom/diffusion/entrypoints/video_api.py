@@ -91,8 +91,7 @@ def create_video(body: VideoCreateRequest, request: Request) -> VideoResponse:
         task=body.task,
         conditions=body.conditions,
         target=target,
-        num_inference_steps=body.num_inference_steps
-        or engine.config.num_inference_steps,
+        num_inference_steps=body.num_inference_steps,
         seed=body.seed,
     )
     try:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Start the MAGI-2 pipeline in a torchrun job, without the server."""
 
@@ -26,7 +27,6 @@ def start(output_dir: str) -> tuple[PipelineRunner, int, int]:
         pipeline_class=f"{cls.__module__}.{cls.__qualname__}",
         num_gpus=world,
         ulysses_degree=world,
-        num_inference_steps=cls.default_inference_steps,
         output_dir=output_dir,
     )
     pipeline = cls(config, UlyssesGroup())

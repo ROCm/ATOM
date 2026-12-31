@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """MAGI-2 behind the diffusion server: selection, defaults, bad requests."""
 
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from atom.diffusion.engine.job_scheduler import JobScheduler
 from atom.diffusion.entrypoints.diffusion_server import build_parser, config_from_args
 from atom.diffusion.models.magi2.pipeline import ValidationStage
 from atom.diffusion.pipeline import DiffusionBatch
@@ -41,13 +43,13 @@ def test_request_steps(tmp_path, asked, steps):
 
     from atom.diffusion.entrypoints.video_api import router
 
-    jobs = []
+    scheduler = JobScheduler(config(tmp_path))
     app = fastapi.FastAPI()
-    app.state.engine = SimpleNamespace(config=config(tmp_path), submit=jobs.append)
+    app.state.engine = SimpleNamespace(submit=scheduler.add_job)
     app.include_router(router)
     body = {"prompt": "a dog", "task": "t2va", **asked}
     assert TestClient(app).post("/v1/videos", json=body).status_code == 202
-    assert jobs[0].num_inference_steps == steps
+    assert scheduler.waiting[0].num_inference_steps == steps
     body["num_inference_steps"] = 0
     assert TestClient(app).post("/v1/videos", json=body).status_code == 422
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """MAGI-2 DiT weight loading: each rank reads only its own experts."""
 
@@ -84,6 +85,24 @@ def load_weights(model: Magi2DiT, path: str, *, workers: int = 4) -> int:
     return loaded
 
 
+def _check_fits(
+    arch: Magi2Arch, ulysses: UlyssesGroup | None, device: torch.device
+) -> None:
+    """Refuse a GPU count whose share of the experts is larger than a GPU."""
+    if device.type != "cuda":
+        return
+    with torch.device("meta"):
+        parameters = list(Magi2DiT(arch, ulysses).parameters())
+    need = sum(p.numel() * p.element_size() for p in parameters)
+    free, _ = torch.cuda.mem_get_info(device)
+    if need > free:
+        world = ulysses.world_size if ulysses else 1
+        raise ValueError(
+            f"the DiT takes {need / 2**30:.0f} GiB per GPU on {world} GPU(s) and "
+            f"{free / 2**30:.0f} GiB is free; use more GPUs"
+        )
+
+
 def build_dit(
     path: str, *, device: torch.device | str, ulysses: UlyssesGroup | None = None
 ) -> Magi2DiT:
@@ -93,6 +112,7 @@ def build_dit(
     path = local_model_dir(path)
     with open(os.path.join(path, "config.json"), encoding="utf-8") as f:
         arch = Magi2Arch.from_config(json.load(f))
+    _check_fits(arch, ulysses, torch.device(device))
     with torch.device(device):
         model = Magi2DiT(arch, ulysses)
     load_weights(model, path)

@@ -48,6 +48,8 @@ class JobScheduler:
                 f"queue full ({depth}/{self.config.max_queued_jobs}); " f"retry later"
             )
 
+        if job.num_inference_steps is None:
+            job.set_steps(self.config.num_inference_steps)
         job.arrive_time = time.monotonic()
         job.status = JobStatus.QUEUED
         self.waiting.append(job)

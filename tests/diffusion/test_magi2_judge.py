@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Pass and fail rules of tools/magi2/judge.py."""
 
@@ -110,6 +111,18 @@ def test_lossy_ignores_numbers_only():
         n["clips"]["cat"].update(loudness=0.0)
 
     assert failed(change, lossy=True) == ["clip cat"]
+
+
+def test_a_run_without_clips_fails():
+    assert failed(lambda n: n["clips"].clear()) == ["clips"]
+
+
+def test_speed_is_not_compared_with_an_unnamed_machine():
+    ref = {**REF, "node": ""}
+    new = copy.deepcopy(ref)
+    new["speed"]["step_s"] = 20.0
+    assert not [n for ok, n, _ in judge(ref, new) if ok is False]
+    assert ("step time", None) in [(n, ok) for ok, n, _ in judge(ref, new)]
 
 
 def test_speed_is_not_compared_across_machines():

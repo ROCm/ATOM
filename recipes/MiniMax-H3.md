@@ -38,6 +38,7 @@ overrides it, which is what an out-of-tree pipeline needs.
 ```
 atom/diffusion/
   config.py request.py pipeline.py attention.py ulysses.py mux.py registry.py
+  host_staging.py latents.py
   engine/        job scheduler, ZMQ workers, per-GPU runner
   entrypoints/   diffusion_server.py, video_api.py
   models/minimax_h3/
@@ -48,14 +49,14 @@ atom/diffusion/
       conditioning.py  keyframes, references, noise aug, presentation
       denoise.py       the loop and its rectified-flow sampler
       pipeline.py      the 8 stages and the pipeline
+  models/magi2/        see MAGI-2.md
 ```
 
-Seven files per model, grouped by role. Deliberately *not* split further: the
+A model's files are grouped by role. Deliberately *not* split further: the
 generic-looking pieces (weight sharding, patchify, seeded noise,
-rectified-flow Euler) each sit alongside H3 specifics in the same module, and
-promoting them to a shared layer today would mean inventing an API with one
-caller. A component graduates when a *second* model uses it, not in
-anticipation.
+rectified-flow Euler) each sit alongside H3 specifics in the same module. A
+component moves to the top level when a *second* model uses it, as
+`host_staging.py` and `latents.py` did, not in anticipation.
 
 ## Preparing environment
 

@@ -26,7 +26,6 @@ from atom.diffusion.registry import (
     MODEL_INDEX_FILENAME,
     checkpoint_architecture,
     pipeline_class_for_checkpoint,
-    resolve_pipeline_class,
     supported_architectures,
 )
 from atom.utils import envs, set_atom_log_level
@@ -116,17 +115,13 @@ def config_from_args(args: argparse.Namespace) -> DiffusionConfig:
         candidate = os.path.join(args.model, args.model_variant)
         if os.path.basename(os.path.normpath(args.model)) != args.model_variant:
             model_path = candidate
-    pipeline_class = args.pipeline or pipeline_class_for_model(model_path)
-    steps = args.num_inference_steps
-    if steps is None:
-        steps = resolve_pipeline_class(pipeline_class).default_inference_steps
     return DiffusionConfig(
         model_path=model_path,
-        pipeline_class=pipeline_class,
+        pipeline_class=args.pipeline or pipeline_class_for_model(model_path),
         model_variant=args.model_variant,
         num_gpus=args.num_gpus,
         ulysses_degree=args.ulysses_degree or args.num_gpus,
-        num_inference_steps=steps,
+        num_inference_steps=args.num_inference_steps,
         max_queued_jobs=args.max_queued_jobs,
         output_dir=args.output_dir,
         seed=args.seed,

@@ -11,9 +11,9 @@ from enum import Enum, auto
 class PerformanceMode(Enum):
     """Component placement policy.
 
-    Only ``SPEED`` (everything resident) is implemented: 192 GB per GPU against
-    a ~85 GB peak means offload and FSDP buy nothing, and omitting them is what
-    keeps this subsystem small.
+    Only ``SPEED`` is implemented: everything is resident except a pipeline's
+    ``host_staged_components``. The supported models fit that way, and omitting
+    offload and FSDP is what keeps this subsystem small.
     """
 
     SPEED = auto()
@@ -35,7 +35,9 @@ class DiffusionConfig:
     num_gpus: int = 1
     ulysses_degree: int = 1
 
-    num_inference_steps: int = 50
+    num_inference_steps: int | None = None
+    """Steps of a job that does not set its own; None: the pipeline class's
+    ``default_inference_steps``, filled in here."""
     performance_mode: PerformanceMode = PerformanceMode.SPEED
 
     max_queued_jobs: int = 32
@@ -86,6 +88,11 @@ class DiffusionConfig:
                 f"max_queued_jobs ({self.max_queued_jobs}) must be >= "
                 f"max_concurrent_jobs ({self.max_concurrent_jobs})"
             )
+        if self.num_inference_steps is None:
+            from atom.diffusion.registry import resolve_pipeline_class
+
+            pipeline = resolve_pipeline_class(self.pipeline_class)
+            self.num_inference_steps = pipeline.default_inference_steps
         if self.num_inference_steps < 1:
             raise ValueError(
                 f"num_inference_steps must be >= 1, got {self.num_inference_steps}"

@@ -852,15 +852,24 @@ def test_steps_come_from_the_request_then_the_flag_then_the_pipeline(
     args = build_parser().parse_args(
         ["--model", "/m", PIPELINE_ARG_NAME, pipeline, *flags]
     )
-    jobs = []
+    config = config_from_args(args)
+    engine = DiffusionEngine(config, manager=FakeManager(config))
     app = fastapi.FastAPI()
-    app.state.engine = SimpleNamespace(
-        config=config_from_args(args), submit=jobs.append
-    )
+    app.state.engine = engine
     app.include_router(router)
     client = TestClient(app)
     body = {"prompt": "a dog", "task": "t2va"}
-    assert client.post("/v1/videos", json={**body, **asked}).status_code == 202
-    assert jobs[0].num_inference_steps == steps
+    posted = client.post("/v1/videos", json={**body, **asked})
+    assert posted.status_code == 202
+    job = engine.get(posted.json()["id"])
+    assert (job.num_inference_steps, job.total_steps) == (steps, steps)
     bad = {**body, "num_inference_steps": 0}
     assert client.post("/v1/videos", json=bad).status_code == 422
+
+
+def test_an_offline_job_takes_the_pipelines_steps():
+    engine = make_engine(pipeline_class=f"{__name__}.ShortPipeline")
+    job = engine.submit(make_job())
+    assert (job.num_inference_steps, job.total_steps) == (7, 7)
+    with pytest.raises(ValueError, match="num_inference_steps"):
+        make_job(num_inference_steps=0)

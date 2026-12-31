@@ -11,8 +11,8 @@ Community License; read it before you use or publish anything made with them.
 
 ## Preparing environment
 
-Use the `rocm/atom-dev` image (tested with `nightly_202612281448`) with this
-branch on top. The image has no `av`, which writes the MP4:
+Use the `rocm/atom-dev` image (tested with `nightly_202612281448`) with a
+version of ATOM that has `atom/diffusion/models/magi2`. The image has no `av`, which writes the MP4:
 
 ```bash
 pip install av
@@ -40,7 +40,9 @@ python -m atom.diffusion.entrypoints.diffusion_server \
   --model $MAGI2_ROOT --num-gpus 8 --output-dir /data/outputs --port 30010
 ```
 
-The server answers once every GPU has its weights and has run one warmup step.
+The experts alone take 864 GiB, split over the GPUs, so fewer than 8 do not leave
+room for a clip. The server answers once every GPU has its weights and has run one
+warmup step.
 The 10 s 720p clip peaks at about 190 GiB on the first GPU.
 
 ```bash

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 #
 # The networks follow Turbo-VAED (https://github.com/hustvl/Turbo-VAED,
 # Apache-2.0) and EAR_VAE (https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE,

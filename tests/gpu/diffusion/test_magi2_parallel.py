@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """MAGI-2 gives the same answer on any number of GPUs."""
 
@@ -67,6 +68,7 @@ def _worker(rank, world, path, name, scale):
         dist.destroy_process_group()
 
 
+@pytest.mark.arch("gfx950")
 @pytest.mark.multi_gpu(2)
 def test_same_result_on_any_world_size(tmp_path):
     worlds = [w for w in (1, 2, 4, 8) if w <= torch.cuda.device_count()]

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Pass or fail for one suite run against the reference. CPU only.
 
@@ -81,12 +82,16 @@ def judge(ref, new, lossy=False):
                 f"GPU {ms.index(max(ms))}, {max(ms) / sorted(ms)[len(ms) // 2] - 1:+.0%} against the median",
             )
         )
-    same = a_node == b_node
+    same = a_node == b_node != ""
     rows.append(
         (
             ratio <= LIMITS["slower"] if same else None,
             "step time",
-            ("" if same else f"NOT COMPARABLE, {a_node} and {b_node}: ")
+            (
+                ""
+                if same
+                else f"NOT COMPARABLE, {a_node or 'unnamed'} and {b_node or 'unnamed'}: "
+            )
             + f"{a['step_s']:.3f} -> {b['step_s']:.3f} s ({ratio - 1:+.1%}, limit {LIMITS['slower'] - 1:+.0%})",
         )
     )
@@ -100,6 +105,8 @@ def judge(ref, new, lossy=False):
             f"{a['peak_gib']:.1f} -> {b['peak_gib']:.1f} GiB",
         )
     )
+    if not new["clips"]:
+        rows.append((False, "clips", "none in this run"))
     for name, c in new["clips"].items():
         if name not in ref["clips"]:
             rows.append((False, f"clip {name}", "not in the reference"))
