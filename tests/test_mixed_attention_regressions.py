@@ -371,6 +371,7 @@ def test_sparse_attention_passes_caller_slice_to_kernel(
         qo_indptr=torch.arange(4),
         empty_kv_indptr=torch.zeros(4, dtype=torch.int32),
         cu_seqlens_q=torch.arange(4),
+        swa_batch_ids=torch.arange(3),
         max_seqlen_q=1,
         kv_indices_extend=object(),
         kv_indptr_extend=object(),
@@ -405,6 +406,7 @@ def test_sparse_attention_passes_caller_slice_to_kernel(
         return out.fill_(7)
 
     def write(*args, **kwargs):
+        assert kwargs["batch_id_per_q_token"] is metadata.swa_batch_ids
         calls.append("swa_write")
 
     monkeypatch.setattr(model, "sparse_attn_v4_paged_decode", attend)
