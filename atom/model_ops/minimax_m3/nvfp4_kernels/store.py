@@ -12,7 +12,7 @@ the same page-128 block:
   elements, unit outer scale.
 
 This is the NVFP4 (MSA-v1) row layout aiter's paged decode reads, 72 bytes per head
-and token against 128 for FP8, quantized per 16 elements as
+and token against 132 for FP8 with its fp32 scale, quantized per 16 elements as
 ``scale = e4m3(amax / 6)`` with codes rounded half-to-even, saturating at 6.
 
 The fused qk-norm / rope / cache kernel (aiter ``fused_qknorm_idxrqknorm``) only

@@ -4,7 +4,8 @@
 
 """MiniMax-M3 NVFP4 sparse KV kernels, against torch:
 
-- the K/V store kernel against a torch quantizer (exact), padding skipped;
+- the values the K/V store kernel wrote, dequantized, equal a torch quantizer's;
+  padding is skipped;
 - the attention (gfx1250) against softmax attention over the dequantized cache;
 - the step staging the fused writer takes.
 """
