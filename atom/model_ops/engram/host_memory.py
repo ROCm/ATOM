@@ -65,6 +65,7 @@ _PROT_NONE = 0
 _MAP_FAILED = ctypes.c_void_p(-1).value
 _PR_SET_THP_DISABLE = 41
 _PR_GET_THP_DISABLE = 42
+_HIP_HOST_MALLOC_COHERENT = 0x40000000  # hipHostMallocCoherent
 # Copy policy, from `tools/engram/bench_host_copy.py` on MI355X (warm source,
 # OMP_NUM_THREADS=4; one copy_ against N memmove threads):
 #   256 MiB  copy_ 3.8 ms   2 thr 8.0   4 thr 4.4   8 thr 4.1
@@ -350,12 +351,12 @@ class _HipHostAllocator:
         self._free.argtypes = [ctypes.c_void_p]
         self._prctl = libc.prctl
 
-    def alloc(self, nbytes: int) -> int | None:
+    def alloc(self, nbytes: int, flags: int = 0) -> int | None:
         was = self._prctl(_PR_GET_THP_DISABLE, 0, 0, 0, 0)
         self._prctl(_PR_SET_THP_DISABLE, 1, 0, 0, 0)
         try:
             ptr = ctypes.c_void_p()
-            rc = self._malloc(ctypes.byref(ptr), max(nbytes, 1), 0)
+            rc = self._malloc(ctypes.byref(ptr), max(nbytes, 1), flags)
         finally:
             if was == 0:
                 self._prctl(_PR_SET_THP_DISABLE, 0, 0, 0, 0)
@@ -383,6 +384,27 @@ def _host_allocator():
     except (OSError, AttributeError):
         logger.warning("engram: hipHostMalloc unavailable", exc_info=True)
         return None
+
+
+def coherent_words(count: int, dtype=torch.int64) -> torch.Tensor | None:
+    """``count`` zeroed words of coherent page-locked host memory
+    (`hipHostMallocCoherent`) as a CPU tensor, or None without a HIP runtime
+    or when HIP refuses. A kernel reads such memory over the bus uncached, so
+    it sees what the host last wrote even where the device's caches still
+    hold an older copy; default pinned memory may be cached by the device.
+    Freed when the last tensor over it is collected (`_Lease`)."""
+    allocator = _host_allocator()
+    nbytes = torch.empty((), dtype=dtype).element_size() * count
+    ptr = (
+        None
+        if allocator is None
+        else allocator.alloc(nbytes, _HIP_HOST_MALLOC_COHERENT)
+    )
+    if ptr is None:
+        return None
+    ctypes.memset(ptr, 0, nbytes)
+    lease = _Lease(ptr, nbytes, allocator.free)
+    return _owning_bytes(lease, 0, nbytes).view(dtype)
 
 
 def _capturing() -> bool:

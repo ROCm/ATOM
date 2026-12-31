@@ -539,6 +539,13 @@ class _CpuTorch:
     def tensor(*args, device=None, **kwargs):
         return torch.tensor(*args, **kwargs)
 
+    class cuda:  # stands in for `torch.cuda`
+        synchronized = 0
+
+        @classmethod
+        def synchronize(cls):
+            cls.synchronized += 1
+
 
 class _PackedDevice:
     """The device `PackedCopy.create` packs for (it requires a GPU one)."""
@@ -601,16 +608,18 @@ class _ScatterEmulator:
                 target[row * pitch : row * pitch + row_bytes] = block
 
 
-@pytest.mark.parametrize("zero_copy", ["0", "1"])
+@pytest.mark.parametrize("zero_copy", ["0", "1", "1-no-coherent"])
 def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
     """The real `PublicationGroup` and `PackedCopy` (Triton stubbed, both
     scatter kernels emulated from the uploaded arena) under scheduler churn
     with the real changed-row rule: `set_row_plan`, `plan_rows`,
     `_submit_planned` with its header and row map, and the plain `submit`
     restored after each planned publish. The destination equals the host
-    after every publish. With ATOM_PACKED_H2D_ZEROCOPY=1 there is no device
-    arena and both kernels read the host arena at the device address HIP
-    reports for it, here one that differs from the host address."""
+    after every publish. With ATOM_PACKED_H2D_ZEROCOPY=1 the arena is
+    coherent host memory, there is no device arena and both kernels read the
+    host arena at the device address HIP reports for it, here one that
+    differs from the host address. Where no coherent memory is to be had, the
+    group takes the H2D path."""
     from aiter_stub import atom_under_stubs
 
     from atom.model_ops.engram import host_memory
@@ -618,8 +627,20 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
 
     with atom_under_stubs() as load:
         packed_h2d = load("atom.utils.packed_h2d")
-    monkeypatch.setattr(packed_h2d, "torch", _CpuTorch())
-    monkeypatch.setenv("ATOM_PACKED_H2D_ZEROCOPY", zero_copy)
+    cpu_torch = _CpuTorch()
+    monkeypatch.setattr(packed_h2d, "torch", cpu_torch)
+    monkeypatch.setattr(cpu_torch.cuda, "synchronized", 0)
+    monkeypatch.setenv("ATOM_PACKED_H2D_ZEROCOPY", zero_copy[0])
+    coherent = []
+    monkeypatch.setattr(
+        host_memory,
+        "coherent_words",
+        lambda n: (
+            None
+            if zero_copy == "1-no-coherent"
+            else coherent.append(torch.zeros(n, dtype=torch.int64)) or coherent[-1]
+        ),
+    )
     monkeypatch.setattr(
         host_memory, "device_address", lambda host, base, **_: host + (1 << 40)
     )
@@ -646,7 +667,11 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
     assert packed is not None, why
     assert packed.row_kernel is not None  # compiled when the group is created
     assert (packed.device is None) == (zero_copy == "1")
+    # The zero-copy arena is the coherent allocation; the compile launch read
+    # its header, so create waited for it before the host writes it again.
+    assert cpu_torch.cuda.synchronized == (zero_copy == "1")
     if zero_copy == "1":
+        assert packed.host.data_ptr() == coherent[0].data_ptr()
         scatter.mapped = packed.host.data_ptr() + (1 << 40)
     scatter.packed = packed
     group._backend, group.transport = packed, "packed"
@@ -685,6 +710,44 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
             table.gpu[:count].numpy(), table.np[:count], err_msg=str(step)
         )
     assert scatter.calls["planned"] and scatter.calls["plain"]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_coherent_words_asks_hip_for_coherent_memory(monkeypatch, refused):
+    """`coherent_words` allocates with `hipHostMallocCoherent` and returns the
+    zeroed words; None without a HIP runtime or when HIP refuses."""
+    import ctypes
+
+    from atom.model_ops.engram import host_memory
+
+    monkeypatch.setattr(host_memory, "_host_allocator", lambda: None)
+    assert host_memory.coherent_words(4) is None
+
+    calls, freed = [], []
+    backing = (ctypes.c_char * 32)()
+    backing[:] = b"\xff" * 32
+
+    class _Allocator:
+        def alloc(self, nbytes, flags=0):
+            calls.append((nbytes, flags))
+            return None if refused else ctypes.addressof(backing)
+
+        def free(self, ptr):
+            freed.append(ptr)
+
+    monkeypatch.setattr(host_memory, "_host_allocator", _Allocator)
+    words = host_memory.coherent_words(4)
+    assert calls == [(32, 0x40000000)]
+    if refused:
+        assert words is None
+        return
+    assert words.dtype == torch.int64 and words.tolist() == [0] * 4
+    assert words.data_ptr() == ctypes.addressof(backing)
+    del words
+    import gc
+
+    gc.collect()
+    assert freed == [ctypes.addressof(backing)]
 
 
 def test_a_pending_plan_is_withdrawn_when_the_tracking_stops():

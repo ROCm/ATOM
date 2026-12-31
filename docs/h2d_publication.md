@@ -84,7 +84,10 @@ before rewriting it. Enqueue failures invalidate the owner and retain storage.
 The packed arena contains int64 offset/count pairs and byte payloads in one DMA.
 With `ATOM_PACKED_H2D_ZEROCOPY=1` there is no DMA and no device arena: the
 scatter reads the pinned arena in place through its device address, and the
-arena stays borrowed until the owner's completion event, as for the DMA.
+arena stays borrowed until the owner's completion event, as for the DMA. That
+arena is coherent host memory (`hipHostMallocCoherent`): the GPU reads it
+uncached, so no step sees an earlier step's bytes from a device cache. Where
+HIP refuses it, the group keeps the DMA.
 A producer may also hand a packed group a row plan for a two-dimensional `rows`
 member (`set_row_plan(buffer, RowPlan(rows, row_bytes))`, after `set_count`).
 That one publish then takes a separate path (`PackedCopy._submit_planned`):

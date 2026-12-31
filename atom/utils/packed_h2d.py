@@ -155,14 +155,24 @@ class PackedCopy:
             + (_pad16(4 * b.row_capacity) if rows else 0)
             for b, rows in zip(members, result.row_members)
         )
-        result.host = torch.empty(
-            capacity, dtype=torch.uint8, device="cpu", pin_memory=True
-        )
         # ATOM_PACKED_H2D_ZEROCOPY: no H2D and no device arena, the scatter
         # reads the pinned arena in place. The arena stays borrowed until the
         # owner's completion event, for the scatter's read as for the H2D's, so
-        # its reuse is fenced alike.
-        result.zero_copy = envs.ATOM_PACKED_H2D_ZEROCOPY
+        # its reuse is fenced alike. The arena is coherent host memory: the GPU
+        # reads it directly every step and must not see an earlier step's
+        # bytes from its own caches. Without it, the H2D path.
+        result.host = None
+        if envs.ATOM_PACKED_H2D_ZEROCOPY:
+            from atom.model_ops.engram.host_memory import coherent_words
+
+            words = coherent_words(-(-capacity // 8))
+            if words is not None:
+                result.host = words.view(torch.uint8)[:capacity]
+        result.zero_copy = result.host is not None
+        if not result.zero_copy:
+            result.host = torch.empty(
+                capacity, dtype=torch.uint8, device="cpu", pin_memory=True
+            )
         if result.zero_copy:
             from atom.model_ops.engram.host_memory import device_address
 
@@ -247,6 +257,8 @@ class PackedCopy:
                 WORDS=_WORDS,
                 num_warps=8,
             )
+            if result.zero_copy:  # the host writes this header next, at submit
+                torch.cuda.synchronize()
         return result, None
 
     def submit(self, counts):
