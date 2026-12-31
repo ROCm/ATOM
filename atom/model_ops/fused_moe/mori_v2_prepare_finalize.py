@@ -88,6 +88,16 @@ def _import_mega_recipe() -> SimpleNamespace:
     )
 
 
+@lru_cache(maxsize=1)
+def _shared_experts_cls():
+    """Cached lookup of AITER's ``SharedExperts`` class, or ``None`` if absent."""
+    try:
+        from aiter.ops.flydsl.shared_expert import SharedExperts
+    except ImportError:
+        return None
+    return SharedExperts
+
+
 def _init_cco_comm(
     ep_size: int,
     ep_rank: int,
@@ -730,9 +740,12 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         triton_experts = (kwargs.get("moe_extra_args") or {}).get("triton_experts")
         persistent_shared = None
         if shared_add is not None and not isinstance(shared_add, torch.Tensor):
-            from aiter.ops.flydsl.shared_expert import SharedExperts
-
-            if not isinstance(shared_add, SharedExperts) or triton_experts is not None:
+            shared_cls = _shared_experts_cls()
+            if (
+                shared_cls is None
+                or not isinstance(shared_add, shared_cls)
+                or triton_experts is not None
+            ):
                 raise RuntimeError("Persistent shared expert requires FlyDSL MegaMoE")
             persistent_shared, shared_add = shared_add, None
 

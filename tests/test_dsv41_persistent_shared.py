@@ -275,9 +275,12 @@ def test_mori_v2_forwards_persistent_shared_to_mega(caplog):
         "aiter.ops.flydsl.shared_expert",
         *_FAKE_TRITON,
     ):
+        from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
         from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
             MoriV2ModularKernel,
         )
+
+    mv2._shared_experts_cls.cache_clear()
 
     fake_mod = types.ModuleType("aiter.ops.flydsl.shared_expert")
     fake_mod.SharedExperts = _FakeSharedExperts
@@ -342,32 +345,35 @@ def test_mori_v2_forwards_persistent_shared_to_mega(caplog):
     assert len(active_logs) == 1
 
     # Refuses non-SharedExperts object and triton_experts combination.
-    with (
-        mock.patch.dict(sys.modules, {"aiter.ops.flydsl.shared_expert": fake_mod}),
-        pytest.raises(RuntimeError, match="FlyDSL MegaMoE"),
-    ):
-        kernel.forward(
-            hidden_states=torch.zeros((4, 64), dtype=torch.bfloat16),
-            w1=torch.zeros((2, 64, 32), dtype=torch.uint8),
-            w2=torch.zeros((2, 64, 32), dtype=torch.uint8),
-            topk_weights=torch.ones((4, 2), dtype=torch.float32),
-            topk_ids=torch.zeros((4, 2), dtype=torch.int32),
-            shared_add=object(),
-        )
+    try:
+        with (
+            mock.patch.dict(sys.modules, {"aiter.ops.flydsl.shared_expert": fake_mod}),
+            pytest.raises(RuntimeError, match="FlyDSL MegaMoE"),
+        ):
+            kernel.forward(
+                hidden_states=torch.zeros((4, 64), dtype=torch.bfloat16),
+                w1=torch.zeros((2, 64, 32), dtype=torch.uint8),
+                w2=torch.zeros((2, 64, 32), dtype=torch.uint8),
+                topk_weights=torch.ones((4, 2), dtype=torch.float32),
+                topk_ids=torch.zeros((4, 2), dtype=torch.int32),
+                shared_add=object(),
+            )
 
-    with (
-        mock.patch.dict(sys.modules, {"aiter.ops.flydsl.shared_expert": fake_mod}),
-        pytest.raises(RuntimeError, match="FlyDSL MegaMoE"),
-    ):
-        kernel.forward(
-            hidden_states=torch.zeros((4, 64), dtype=torch.bfloat16),
-            w1=torch.zeros((2, 64, 32), dtype=torch.uint8),
-            w2=torch.zeros((2, 64, 32), dtype=torch.uint8),
-            topk_weights=torch.ones((4, 2), dtype=torch.float32),
-            topk_ids=torch.zeros((4, 2), dtype=torch.int32),
-            shared_add=shared,
-            moe_extra_args={"triton_experts": {"w13_weight": None}},
-        )
+        with (
+            mock.patch.dict(sys.modules, {"aiter.ops.flydsl.shared_expert": fake_mod}),
+            pytest.raises(RuntimeError, match="FlyDSL MegaMoE"),
+        ):
+            kernel.forward(
+                hidden_states=torch.zeros((4, 64), dtype=torch.bfloat16),
+                w1=torch.zeros((2, 64, 32), dtype=torch.uint8),
+                w2=torch.zeros((2, 64, 32), dtype=torch.uint8),
+                topk_weights=torch.ones((4, 2), dtype=torch.float32),
+                topk_ids=torch.zeros((4, 2), dtype=torch.int32),
+                shared_add=shared,
+                moe_extra_args={"triton_experts": {"w13_weight": None}},
+            )
+    finally:
+        mv2._shared_experts_cls.cache_clear()
 
 
 def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):

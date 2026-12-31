@@ -76,6 +76,9 @@ class MoE(V4MoE):
     """DeepSeek-V4.1 MoE with optional FP4/FP8 MegaMoE persistent shared experts."""
 
     post_load_in_place = True
+    _persistent_weights = None
+    _persistent_eager_handle = None
+    _persistent_capable: bool | None = None
 
     def __init__(
         self,
