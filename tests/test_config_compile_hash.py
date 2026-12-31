@@ -25,7 +25,7 @@ def _hash(**overrides):
         "enable_mixed_prefill_decode": False,
         "index_cache_dtype": None,
         "index_cache_layout": None,
-        "hf_config": SimpleNamespace(),
+        "hf_config": SimpleNamespace(num_hidden_layers=8),
         "max_model_len": 4096,
         "max_num_seqs": 256,
         "max_num_batched_tokens": 16384,
@@ -188,14 +188,31 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     assert _hash() != base
 
 
-def test_hash_changes_with_pp_layer_partition(monkeypatch):
-    # A stage traces only its own layers: another split must not load its graph.
+# -- pipeline parallel --------------------------------------------------------------
+# A PP stage traces only its own layers: another split must not load its graph.
+
+
+def test_hash_changes_with_pp_size(monkeypatch):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
-    tp_only = _hash()
-    default = _hash(pipeline_parallel_size=8)
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "11,12,12,12,12,12,12,10")
-    moved = _hash(pipeline_parallel_size=8)
-    assert len({tp_only, default, moved}) == 3
-    assert _hash(pipeline_parallel_size=4) != moved
-    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "11,12,12,12,12,12,12,10")
-    assert _hash() == tp_only  # PP1 ignores the variable
+    assert _hash(pipeline_parallel_size=2) != _hash(pipeline_parallel_size=4)
+
+
+def test_hash_changes_when_the_partition_moves_layers(monkeypatch):
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    even = _hash(pipeline_parallel_size=4)
+    # Only the middle stages move, so a key on the first or last span misses it.
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "2,3,1,2")
+    assert _hash(pipeline_parallel_size=4) != even
+
+
+def test_one_split_written_two_ways_hashes_alike(monkeypatch):
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    default = _hash(pipeline_parallel_size=2)
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4")
+    assert _hash(pipeline_parallel_size=2) == default
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4, 4")
+    assert _hash(pipeline_parallel_size=2) == default
+
+
+def test_pp1_adds_nothing_to_the_hash(monkeypatch):
+    assert "'pp_layers'" not in _hashed_factors(monkeypatch)
