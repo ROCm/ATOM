@@ -72,6 +72,16 @@ def test_the_m3_tp_small_moe_switch_keys_the_compile_cache(monkeypatch):
     assert _hash(moe_backend="mega") != on
 
 
+def test_the_mega_local_shared_expert_switch_keys_the_compile_cache(monkeypatch):
+    # Running the shared expert inside MegaMoE removes the separate shared FFN
+    # and its add from the traced graph, so toggling it must not reuse a cached
+    # artifact.
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "1")
+    on = _hash()
+    monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "0")
+    assert _hash() != on
+
+
 def test_the_moe_backend_keys_the_compile_cache(monkeypatch):
     # TP MegaMoE traces another MoE op and other norms' all-reduces, with the
     # small-M dispatch off too.

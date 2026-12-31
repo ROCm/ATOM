@@ -111,7 +111,9 @@ def env(modules, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "1")
     monkeypatch.setenv("ATOM_MORI_V2", "1")
+    monkeypatch.setenv("ATOM_MEGA_STAGE1_FUSED", "1")
     monkeypatch.setenv("ATOM_MEGA_STAGE2_FUSED", "1")
+    monkeypatch.setattr(modules.mv2, "MEGA_DISPATCH_WIRE", "fp4")
     caches = (
         modules.shared._aiter_runs_shared_experts,
         modules.shared._log_once,
@@ -231,9 +233,21 @@ _REFUSED = {
         {"layer": {"moe_config": SimpleNamespace(use_mori_kernels=False)}},
         "ATOM_MORI_V2",
     ),
+    "staged dispatch": (
+        {"environ": {"ATOM_MEGA_STAGE1_FUSED": "0"}},
+        "ATOM_MEGA_STAGE1_FUSED",
+    ),
     "staged combine": (
         {"environ": {"ATOM_MEGA_STAGE2_FUSED": "0"}},
         "ATOM_MEGA_STAGE2_FUSED",
+    ),
+    "fp8 wire": (
+        {"wire": "fp8"},
+        "MEGA_DISPATCH_WIRE",
+    ),
+    "bf16 wire": (
+        {"wire": "bf16"},
+        "MEGA_DISPATCH_WIRE",
     ),
     "triton": ({"method": {"use_triton": True}}, "Triton"),
     "triton ep": ({"method": {"use_triton_ep": True}}, "Triton"),
@@ -256,6 +270,8 @@ def test_refused_layers_keep_their_shared_expert_and_warn_once(
 ):
     for name, value in case.get("environ", {}).items():
         monkeypatch.setenv(name, value)
+    if "wire" in case:
+        monkeypatch.setattr(modules.mv2, "MEGA_DISPATCH_WIRE", case["wire"])
     env.gfx, env.sp = case.get("gfx", env.gfx), case.get("sp", False)
     env.aiter_mega.MegaMoEGfx1250 = case.get("mega", _Mega)
     with caplog.at_level(logging.WARNING, logger="atom"):

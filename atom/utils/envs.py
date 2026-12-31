@@ -677,8 +677,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MEGA_STAGE1_FUSED": lambda: (os.getenv("ATOM_MEGA_STAGE1_FUSED", "1") == "1"),
     # 1: under ATOM_MORI_V2, MegaMoE runs a target layer's separate MXFP8 shared
     # expert (DeepSeek-V4.1) inside its own call. Needs TP 1,
-    # ATOM_MEGA_STAGE2_FUSED=1 and an aiter with ROCm/aiter#7345; the shared
-    # expert stays apart, with a warning, where a layer cannot.
+    # ATOM_MEGA_STAGE1_FUSED=1, ATOM_MEGA_STAGE2_FUSED=1, MEGA_DISPATCH_WIRE=fp4,
+    # and an aiter with ROCm/aiter#7345; the shared expert stays apart, with a
+    # warning, where a layer cannot.
     "ATOM_MEGA_LOCAL_SHARED_EXPERT": lambda: (
         os.getenv("ATOM_MEGA_LOCAL_SHARED_EXPERT", "0") == "1"
     ),

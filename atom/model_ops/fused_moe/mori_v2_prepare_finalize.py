@@ -157,13 +157,13 @@ if os.environ.get("MEGA_WIRE") not in (None, os.environ.get("MEGA_DISPATCH_WIRE"
         "MEGA_WIRE was renamed to MEGA_DISPATCH_WIRE; update the launch script, "
         "the old name is no longer read"
     )
-_MEGA_DISPATCH_WIRE = os.environ.get("MEGA_DISPATCH_WIRE", "bf16")
+MEGA_DISPATCH_WIRE = os.environ.get("MEGA_DISPATCH_WIRE", "bf16")
 # aiter's stage1_fused requires a quantizing wire and stage2_fused; without
 # either, dispatch runs on mori.
 _MEGA_STAGE1_FUSED = (
     envs.ATOM_MEGA_STAGE1_FUSED
     and _MEGA_STAGE2_FUSED
-    and _MEGA_DISPATCH_WIRE in ("fp8", "fp4")
+    and MEGA_DISPATCH_WIRE in ("fp8", "fp4")
 )
 
 
@@ -269,7 +269,7 @@ def _launch_settings(gate_mode: Any) -> tuple:
     formats, each step's combine wire, whether MegaMoE runs the shared expert,
     and the gate mode ($ATOM_MOE_GU_ITLV)."""
     return (
-        _MEGA_DISPATCH_WIRE,
+        MEGA_DISPATCH_WIRE,
         _MEGA_STAGE1_FUSED,
         _MEGA_STAGE2_FUSED,
         _MEGA_COMBINE_WIRE,
@@ -354,7 +354,7 @@ def _mega_recipe(
             if _MEGA_STAGE2_FUSED
             else api.CombineKind.MORI
         ),
-        dispatch_wire=_MEGA_DISPATCH_WIRE,
+        dispatch_wire=MEGA_DISPATCH_WIRE,
         # bf16 is always built; a quantized wire is built alongside it.
         combine_wires=("bf16",) if combine_wire == "bf16" else ("bf16", combine_wire),
         compute=compute,
