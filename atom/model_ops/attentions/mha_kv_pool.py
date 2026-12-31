@@ -125,6 +125,12 @@ class KvLayout(Protocol):
         """`field`'s head runs for a P/D head cut, `(heads, widths)`; None for
         equal runs of one page each (`entry_tokens // page` of them)."""
 
+    def bind(self, module, pool: MhaKvPool, config) -> None:
+        """Give an attention module what it needs beside its views of the pool, which it
+        already has; once a layer, before any graph capture. Raises if `pool` cannot
+        serve `config`'s steps. What the layers share is kept in `pool.layout_state`.
+        Most layouts need nothing."""
+
 
 @dataclass(frozen=True)
 class ShuffleLayout:
@@ -194,6 +200,9 @@ class ShuffleLayout:
 
     def head_runs(self, field, num_kv_heads):
         return None
+
+    def bind(self, module, pool, config):
+        pass
 
 
 class MhaKvPool:
@@ -270,6 +279,8 @@ class MhaKvPool:
         self.scale: LayerMajorArena | None = None
         self.extra: LayerMajorArena | None = None
         self._views: dict[str, torch.Tensor] = {}
+        # What the layout's `bind` made for all layers of this pool.
+        self.layout_state = None
 
     @classmethod
     def from_hf_config(
@@ -352,6 +363,7 @@ class MhaKvPool:
         """
         self.cache = self.scale = self.extra = None
         self._views = {}
+        self.layout_state = None
 
     def field_view(self, name: str, layer: int, dtype, shape) -> torch.Tensor:
         """One layer's field, retyped and shaped by its owner.

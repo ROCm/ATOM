@@ -174,7 +174,8 @@ def validate_runtime_config(config):
     """Refuse MiniMax-M3's FP4 caches (``--kv-cache-dtype fp4|nvfp4`` and
     ``--index-cache-dtype fp4|nvfp4``) where they cannot run, at startup rather
     than in the first forward. The rules, stated here and in the configuration guide
-    and nowhere else; nothing falls back to FP8:
+    (the pool's in the environment variable table) and nowhere else; nothing falls
+    back to FP8:
 
     - both caches: native ATOM (not the vLLM/SGLang bridges), ``--block-size 128``,
       gfx950, no decode or prefill context parallelism (the writer stores a rank's own tokens
@@ -189,7 +190,7 @@ def validate_runtime_config(config):
       layout, and a peer without the pool is refused at the handshake.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
-    with fp8 index keys and no speculative draft is admitted; any other layout is
+    with fp8 index keys and no speculative draft is admitted; any other dtype is
     refused at startup.
     """
     if envs.ATOM_M3_SPARSE_KV_NVFP4:

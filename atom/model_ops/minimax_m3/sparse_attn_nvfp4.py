@@ -27,10 +27,10 @@ gfx1250) is another layout, per kv head:
 :func:`nvfp4_sparse_attention` runs aiter's FlyDSL paged decode over it, the operator
 the FP8 sparse path runs on gfx1250: every (row, kv head) is a length-1 sequence with
 its own compacted table of selected pages, and the plan's partitions merge in the
-kernel or the reducer. The top-k selectors emit that table in the launch that selects
-(``pages_per_block`` = ``block_page_stride`` = 1). Beside the BF16 output it can write
-o_proj's per-token FP8 input, as the FP8 path does, or its MXFP8 input. aiter decides
-which shapes it serves.
+kernel or the reducer. The top-k selection emits that table (``pages_per_block`` =
+``block_page_stride`` = 1), in the same launch except where aiter's selector serves the
+step. Beside the BF16 output the attention can write o_proj's per-token FP8 input, as the
+FP8 path does, or its MXFP8 input. aiter decides which shapes it serves.
 
 Prefills of ``REUSE_PREFILL_MIN_ROWS`` tokens or more take aiter's reuse kernel
 instead where aiter has it (``pa_sparse_prefill_nvfp4``): a CTA walks the union of
@@ -88,13 +88,6 @@ def _reuse_prefill_module():
         return None
 
 
-@functools.cache
-def _cluster_resident_rows(device) -> int:
-    """Sequences (one KV head each) whose workgroup clusters all stay resident:
-    gfx1250 keeps 15 clusters per 16 CUs, whatever their size."""
-    return torch.cuda.get_device_properties(device).multi_processor_count * 15 // 16
-
-
 def _flydsl_attention(
     q,
     k_payload,
@@ -108,7 +101,7 @@ def _flydsl_attention(
     plan_cache_owner,
     quantized_output=None,
     output_scale=None,
-    quantized_direct=True,
+    prefill=False,
     output=None,
 ):
     """aiter's FlyDSL paged decode over the NVFP4 cache, one length-1 sequence a
@@ -119,18 +112,17 @@ def _flydsl_attention(
     token bucket's, written inert). ``output``: a chunk's rows of the caller's BF16
     output.
 
-    FP32 ``[rows, 1]`` per-token descales (one kv head a rank: a token's scale spans
-    every head) have a split of the pool's own: prefill rows (``quantized_direct``)
-    one task a row, decode rows a cluster of eight, the two modes whose epilogue
-    quantizes in the attention's launch. The FP8 path
-    (``sparse_attn.sparse_pa_fp8_per_row``) takes the static split for both and a
-    larger workgroup budget instead.
+    FP32 ``[rows, 1]`` per-token descales need one kv head a rank: a token's scale
+    spans every head.
 
-    E8M0 ``[rows, heads * D // 32]`` MXFP8 scales keep the BF16 output's split: aiter
+    E8M0 ``[rows, heads * D // 32]`` MXFP8 scales keep the BF16 output's plan: aiter
     writes them in every output mode, bit for bit the BF16 output quantized as
     o_proj's ``quantize_fp8`` would. A group of 32 never spans two heads, so with
     several kv heads the (row, kv head) sequences write the row-major values and
-    scales through ``[rows * Hkv, group * D // 32]`` views."""
+    scales through ``[rows * Hkv, group * D // 32]`` views.
+
+    ``prefill``: the rows are a prefill's, which aiter's reuse kernel serves where it
+    can (`_prefill_reuse`)."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
@@ -139,6 +131,7 @@ def _flydsl_attention(
         _flydsl_prepare_explicit_plan,
         flydsl_row_chunks,
     )
+    from atom.model_ops.minimax_m3.sparse_attn import _fp8_output_plan_budget
 
     rows, num_q_heads, head_dim = q.shape
     pages, num_kv_heads = k_payload.shape[:2]
@@ -174,7 +167,7 @@ def _flydsl_attention(
             fill_unit_scale(output_scale)
         return output
     reuse_eligible = (
-        quantized_direct
+        prefill
         # The BF16 output or o_proj's MXFP8 input; the kernel has no per-token
         # FP8 output.
         and (quantized_output is None or mxfp8)
@@ -215,7 +208,7 @@ def _flydsl_attention(
                 plan_cache_owner,
                 None if quantized_output is None else quantized_output[start:tail],
                 None if output_scale is None else output_scale[start:tail],
-                quantized_direct,
+                prefill,
                 output[start:end],
             )
         return output
@@ -229,17 +222,11 @@ def _flydsl_attention(
     ]
     k_view, v_view = caches[0], caches[1]
     ks_view, vs_view = (t.view(torch.float8_e4m3fn) for t in caches[2:])
-    # The FP8 sparse path's split: a bounded top-k window per row.
-    partitions = get_recommended_splits(seqs, 1)
+    # The FP8 sparse path's plan: a bounded top-k window per row, and for a per-token
+    # FP8 output the budget that path was measured with.
     workgroup_budget = None
     if quantized_output is not None and not mxfp8:
-        # The FP8 epilogue is in the one-task (direct) and cluster-of-8 output
-        # modes; in any other mode aiter quantizes the BF16 output in another
-        # launch.
-        if quantized_direct:
-            partitions = 1
-        elif seqs <= _cluster_resident_rows(q.device):
-            partitions, workgroup_budget = 8, 8 * seqs
+        workgroup_budget = _fp8_output_plan_budget(q.device)
     context_bound = table.shape[1] * BLOCK
     plan = _flydsl_prepare_explicit_plan(
         q=q_view,
@@ -247,7 +234,7 @@ def _flydsl_attention(
         context_lens=ctx,
         num_seqs=seqs,
         query_length=1,
-        plan_partition_cap=partitions,
+        plan_partition_cap=get_recommended_splits(seqs, 1),
         context_bound=context_bound,
         existing_plan=None,
         plan_step_owner=plan_step_owner,
@@ -348,16 +335,16 @@ def nvfp4_sparse_attention(
     plan_cache_owner=None,
     quantized_output: torch.Tensor | None = None,
     output_scale: torch.Tensor | None = None,
-    quantized_direct: bool = True,
+    prefill: bool = False,
 ) -> torch.Tensor:
     """O ``[rows, num_heads, D]`` of every row over its top-k blocks.
 
     ``page_table`` / ``lengths``: the selector's emission, shared by the sparse
     layers that share its top-k.
     ``plan_step_owner`` / ``plan_cache_owner``: as for the FP8 sparse path's
-    ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale`` /
-    ``quantized_direct``: see ``_flydsl_attention``; the returned BF16 output is
-    then unspecified.
+    ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale`` / ``prefill``:
+    see ``_flydsl_attention``; with the first two the returned BF16 output is
+    unspecified.
     """
     return _flydsl_attention(
         q.contiguous(),
@@ -372,5 +359,5 @@ def nvfp4_sparse_attention(
         plan_cache_owner,
         quantized_output,
         output_scale,
-        quantized_direct,
+        prefill,
     )

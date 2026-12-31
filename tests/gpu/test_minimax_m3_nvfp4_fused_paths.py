@@ -14,7 +14,6 @@ against that work done on its own.
 """
 
 import importlib
-import sys
 
 import pytest
 import torch
@@ -26,20 +25,20 @@ NVFP4_PAGES_PER_BLOCK = 1
 
 @pytest.fixture
 def route_prefill(monkeypatch):
-    """Send every prefill to the ``paged`` decode, to aiter's ``reuse`` kernel as ATOM
-    calls it (aiter runs v2 on grids as small as these), or to that kernel's v3
-    (``reuse-v3``). Skips where aiter does not have the kernel."""
+    """The ``prefill`` flag that sends a call to the ``paged`` decode, to aiter's
+    ``reuse`` kernel as ATOM calls it (aiter runs v2 on grids as small as these), or to
+    that kernel's v3 (``reuse-v3``). Skips where aiter does not have the kernel."""
     from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
 
     def route(kernel):
-        min_rows = sys.maxsize if kernel == "paged" else 1
-        monkeypatch.setattr(sparse_attn_nvfp4, "REUSE_PREFILL_MIN_ROWS", min_rows)
         if kernel == "paged":
-            return
+            return False
         module = pytest.importorskip(sparse_attn_nvfp4.REUSE_PREFILL_MODULE)
+        monkeypatch.setattr(sparse_attn_nvfp4, "REUSE_PREFILL_MIN_ROWS", 1)
         if kernel == "reuse-v3":
             call = {"impl": "v3", "tile_rows": 8, "v3": {"min_ctas": 0}}
             monkeypatch.setattr(module, "M31_PREFILL_CALL", call)
+        return True
 
     return route
 
@@ -254,22 +253,17 @@ def test_cp_merge_emits_the_page_table(q_rows):
 
 
 @pytest.mark.arch("gfx1250")
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
 @pytest.mark.parametrize("rows, pad", [(64, 0), (37, 11), (600, 0)])
-def test_nvfp4_attention_fp8_output_is_bf16_then_quant(
-    phase, rows, pad, monkeypatch, route_prefill
-):
+def test_nvfp4_attention_fp8_output_is_bf16_then_quant(rows, pad, monkeypatch):
     """o_proj's FP8 input from the attention epilogue equals the BF16 output of the
     same split quantized per token, bit for bit (aiter's FP8 page16 test holds the
     epilogue to the same oracle); a padded bucket's extra rows are FP8 zeros with a
-    unit descale. Decode rows take the cluster-of-8 split, prefill rows one task
-    each, 600 rows aiter's fallback.
+    unit descale.
 
     The oracle is the BF16 output that call itself stores (store_output forced on):
-    the FP8 split differs from the BF16-only call's (prefill: one task a row instead
-    of get_recommended_splits), and a different split merges the softmax in another
-    order, so that output differs from it by BF16 rounding. It is checked against it
-    with a tolerance only."""
+    an FP8 output has a larger plan budget than the BF16-only call, and another plan
+    merges the softmax in another order, so the two differ by BF16 rounding. They are
+    checked against each other with a tolerance only."""
     from aiter import dtypes
     from aiter.ops.quant import dynamic_per_token_scaled_quant
 
@@ -279,8 +273,6 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(
     )
 
     torch.manual_seed(9)
-    # the paged decode's epilogue: its BF16 oracle stays on the paged decode too
-    route_prefill("paged")
     blocks, topk, maxb = 4096, 16, 48
     stage = torch.randn(blocks, 2, PAGE, 1, D, device=DEV).to(torch.bfloat16)
     kp = torch.zeros(blocks, 1, PAGE, D // 2, dtype=torch.uint8, device=DEV)
@@ -320,7 +312,6 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(
         *args,
         quantized_output=fp8,
         output_scale=scales,
-        quantized_direct=phase == "prefill",
     )
     ref_q = torch.empty(rows, 16 * D, dtype=dtypes.fp8, device=DEV)
     ref_s = torch.empty(rows, 1, dtype=torch.float32, device=DEV)
@@ -337,27 +328,17 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(
 
 @pytest.mark.arch("gfx1250")
 @pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
-@pytest.mark.parametrize(
-    "phase, kernel",
-    [
-        ("decode", "paged"),
-        ("prefill", "paged"),
-        ("prefill", "reuse"),
-        ("prefill", "reuse-v3"),
-    ],
-)
+@pytest.mark.parametrize("kernel", ["paged", "reuse", "reuse-v3"])
 @pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 0), (2048, 3)])
 def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
-    phase, kernel, rows, pad, hkv, route_prefill
+    kernel, rows, pad, hkv, route_prefill
 ):
-    """o_proj's MXFP8 input from the attention equals the split path it replaces
-    bit for bit: the BF16-only attention, then
-    o_proj's own ``quantize_fp8``. The MXFP8 output keeps the BF16 call's split
-    (aiter writes it in every output mode), so the oracle is the BF16-only call
-    itself, not a re-split one. A padded bucket's extra rows are FP8 zeros with
-    E8M0 1.0 scales. ``hkv`` 4: DP x TP1's 64 query heads over 4 KV heads a GPU,
-    the (row, kv head) sequences writing the row-major ``[rows, 64 * D]``
-    activation.
+    """o_proj's MXFP8 input from the attention equals the path it replaces bit for bit:
+    the BF16-only attention, then o_proj's own ``quantize_fp8``. The MXFP8 output keeps
+    the BF16 call's plan (aiter writes it in every output mode), so the oracle is the
+    BF16-only call itself. A padded bucket's extra rows are FP8 zeros with E8M0 1.0
+    scales. ``hkv`` 4: DP x TP1's 64 query heads over 4 KV heads a GPU, the (row, kv
+    head) sequences writing the row-major ``[rows, 64 * D]`` activation.
 
     The oracle runs the same kernel: the reuse kernel accumulates a token's pages
     in its tile's union order, so its BF16 rows equal the paged decode's to
@@ -371,7 +352,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     )
 
     torch.manual_seed(11)
-    route_prefill(kernel)
+    prefill = route_prefill(kernel)
     blocks, topk, maxb, heads = 4096 // hkv, 16, 48, 16 * hkv
     stage = torch.randn(blocks, 2, PAGE, hkv, D, device=DEV).to(torch.bfloat16)
     kp = torch.zeros(blocks, hkv, PAGE, D // 2, dtype=torch.uint8, device=DEV)
@@ -389,8 +370,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     q[:, ::5] *= 16  # heads of very different output magnitude
     table = page_table(idx, bt, row_req, row_seq)
     args = (q, kp, ks, vp, vs, *table, D**-0.5)
-    direct = phase != "decode"
-    bf16_only = nvfp4_sparse_attention(*args, quantized_direct=direct)
+    bf16_only = nvfp4_sparse_attention(*args, prefill=prefill)
     ref_q, ref_s = quantize_fp8(bf16_only.view(rows, -1))
 
     fp8 = torch.full((rows + pad, heads * D), 0x7F, dtype=torch.uint8, device=DEV)
@@ -399,10 +379,7 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
         (rows + pad, heads * D // 32), 0xFF, dtype=torch.uint8, device=DEV
     ).view(torch.float8_e8m0fnu)
     nvfp4_sparse_attention(
-        *args,
-        quantized_output=fp8,
-        output_scale=scales,
-        quantized_direct=direct,
+        *args, quantized_output=fp8, output_scale=scales, prefill=prefill
     )
     torch.cuda.synchronize()
     assert torch.equal(fp8[:rows].view(torch.uint8), ref_q.view(torch.uint8))
@@ -459,10 +436,8 @@ def test_nvfp4_prefill_reuse_bf16_matches_paged_decode(
     q[:, ::5] *= 16
     table = page_table(idx, bt, row_req, row_seq)
     args = (q, kp, ks, vp, vs, *table, D**-0.5)
-    route_prefill("paged")
-    paged = nvfp4_sparse_attention(*args, quantized_direct=True)
-    route_prefill(kernel)
-    reuse = nvfp4_sparse_attention(*args, quantized_direct=True)
+    paged = nvfp4_sparse_attention(*args)
+    reuse = nvfp4_sparse_attention(*args, prefill=route_prefill(kernel))
     torch.cuda.synchronize()
     assert reuse.isfinite().all()
     torch.testing.assert_close(reuse, paged, atol=3e-2, rtol=3e-2)

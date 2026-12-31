@@ -45,7 +45,7 @@ def _aiter_with_the_kernel(monkeypatch, supported=True, call=None):
     return launches
 
 
-def _attention(nvfp4, monkeypatch, *, rows=ROWS, kv_heads=1, direct=True, out=None):
+def _attention(nvfp4, monkeypatch, *, rows=ROWS, kv_heads=1, prefill=True, out=None):
     """One step's attention; returns the paged decode's launches."""
     launches = []
     # The modules, not the package attributes: aiter.ops.flydsl re-exports the
@@ -58,7 +58,8 @@ def _attention(nvfp4, monkeypatch, *, rows=ROWS, kv_heads=1, direct=True, out=No
     monkeypatch.setattr(base, "_flydsl_prepare_explicit_plan", lambda **_kw: None)
     monkeypatch.setattr(base, "_flydsl_plan_scratch", lambda *_a, **_kw: (None,) * 3)
     monkeypatch.setattr(base, "flydsl_row_chunks", lambda rows, _heads: [(0, rows)])
-    monkeypatch.setattr(nvfp4, "_cluster_resident_rows", lambda _device: 240)
+    sparse = importlib.import_module("atom.model_ops.minimax_m3.sparse_attn")
+    monkeypatch.setattr(sparse, "_fp8_output_plan_budget", lambda _device: None)
     heads, seqs = GROUP * kv_heads, rows * kv_heads
     payload = torch.zeros(4, kv_heads, 128, 64, dtype=torch.uint8)
     scales = torch.zeros(4, kv_heads, 128, 8, dtype=torch.uint8)
@@ -81,7 +82,7 @@ def _attention(nvfp4, monkeypatch, *, rows=ROWS, kv_heads=1, direct=True, out=No
         D**-0.5,
         quantized_output=codes,
         output_scale=output_scale,
-        quantized_direct=direct,
+        prefill=prefill,
     )
     return launches
 
@@ -116,7 +117,7 @@ def test_aiter_may_name_another_implementation(nvfp4, monkeypatch):
     "step, supported",
     [
         ({"rows": ROWS - 1}, True),
-        ({"direct": False}, True),
+        ({"prefill": False}, True),
         ({"out": "per-token"}, True),
         ({}, False),
     ],

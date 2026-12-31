@@ -166,7 +166,8 @@ def _call(mods, monkeypatch, *, rows, bucket, kv_heads, mxfp8):
     monkeypatch.setattr(
         mods.base, "_flydsl_plan_scratch", lambda *a, **kw: (None, None, None)
     )
-    monkeypatch.setattr(nvfp4, "_cluster_resident_rows", lambda _: 240)
+    sparse = mods.load("atom.model_ops.minimax_m3.sparse_attn")
+    monkeypatch.setattr(sparse, "_fp8_output_plan_budget", lambda _device: 1536)
     heads = GROUP * kv_heads
     q = torch.randn(rows, heads, D, dtype=torch.bfloat16)
     pages = 4
@@ -191,7 +192,6 @@ def _call(mods, monkeypatch, *, rows, bucket, kv_heads, mxfp8):
         None,
         quantized_output=out.view(torch.float8_e4m3fn),
         output_scale=out_scale,
-        quantized_direct=True,
     )
     return SimpleNamespace(q=q, out=out, scale=out_scale, seen=seen)
 
@@ -200,7 +200,7 @@ def _call(mods, monkeypatch, *, rows, bucket, kv_heads, mxfp8):
 def test_mxfp8_output_is_row_major_o_proj_input(mods, monkeypatch, kv_heads):
     """Per-(row, kv head) sequence writes through the views are bit for bit
     o_proj's own quant of the row-major ``[rows, heads * D]`` output, and the
-    padded bucket rows are inert. The MXFP8 output keeps the BF16 call's split."""
+    padded bucket rows are inert. The MXFP8 output keeps the BF16 call's plan."""
     rows, bucket = 6, 8
     r = _call(
         mods, monkeypatch, rows=rows, bucket=bucket, kv_heads=kv_heads, mxfp8=True
@@ -210,7 +210,8 @@ def test_mxfp8_output_is_row_major_o_proj_input(mods, monkeypatch, kv_heads):
     assert r.seen["scale"].shape == (bucket * kv_heads, GROUP * D // 32)
     assert r.seen["out"].data_ptr() == r.out.data_ptr()
     assert r.seen["scale"].data_ptr() == r.scale.data_ptr()
-    assert r.seen["plan"]["plan_partition_cap"] == 3  # the BF16 call's split
+    plan = r.seen["plan"]  # the BF16 call's
+    assert (plan["plan_partition_cap"], plan["plan_workgroup_budget"]) == (3, None)
     codes, scales = _mxfp8(r.q.reshape(rows, -1))
     assert torch.equal(r.out[:rows], codes)
     assert torch.equal(r.scale.view(torch.uint8)[:rows], scales)
@@ -224,8 +225,8 @@ def test_per_token_fp8_output_still_needs_one_kv_head(mods, monkeypatch):
         _call(mods, monkeypatch, rows=4, bucket=4, kv_heads=4, mxfp8=False)
 
 
-def test_per_token_fp8_prefill_is_one_task_a_row(mods, monkeypatch):
-    """The per-token FP8 epilogue's split: a prefill row is one task."""
+def test_a_per_token_fp8_output_keeps_the_fp8_paths_plan(mods, monkeypatch):
     r = _call(mods, monkeypatch, rows=4, bucket=6, kv_heads=1, mxfp8=False)
-    assert r.seen["plan"]["plan_partition_cap"] == 1
+    plan = r.seen["plan"]
+    assert (plan["plan_partition_cap"], plan["plan_workgroup_budget"]) == (3, 1536)
     assert r.seen["quantized_pad_rows"] == 2

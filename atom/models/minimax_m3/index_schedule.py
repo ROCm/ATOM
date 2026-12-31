@@ -2,7 +2,7 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """Which MiniMax-M3 layers are sparse and which of them reuse the previous
-layer's top-k. Pure config reads, so the startup checks in ``atom.config`` use
+layer's top-k. Pure config reads, so the startup checks in ``config.py`` beside it use
 the same rule as the model without importing it (and AITER)."""
 
 from transformers import PretrainedConfig

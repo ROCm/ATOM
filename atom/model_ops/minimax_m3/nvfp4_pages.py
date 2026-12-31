@@ -5,7 +5,8 @@
 
 NVFP4 here is e2m1 data with one e4m3 scale per 16 elements, and (K, V only) one
 fp32 *global* scale per layer that lives outside the page. A page is one buffer
-holding data and scales, 128 tokens of head_dim 128.
+holding data and scales, 128 tokens of head_dim 128. The K/V pool of
+``ATOM_M3_SPARSE_KV_NVFP4`` is another layout, with neither: :class:`TokenNvfp4Layout`.
 
 Index page, one per block (9216 B)::
 
@@ -137,6 +138,9 @@ class Nvfp4KvLayout:
             raise ValueError(f"an NVFP4 KV pool has no field {field!r}")
         return (num_kv_heads, (HEAD_DATA_BYTES, HEAD_SCALE_BYTES) * 2)
 
+    def bind(self, module, pool, config):
+        pass
+
 
 @dataclass(frozen=True)
 class TokenNvfp4Layout:
@@ -188,24 +192,34 @@ class TokenNvfp4Layout:
         scales = field in ("k_scale", "v_scale")
         return num_kv_heads, (HEAD_SCALE_BYTES if scales else HEAD_DATA_BYTES,)
 
+    def bind(self, module, pool, config):
+        """Where a step's K/V wait, in the model dtype, for the pool's store: token-major
+        ``[rows // 128, 2, 128, Hkv, D]`` and the identity slot mapping beside it. One for
+        every sparse layer, since each quantizes its rows out before the next one writes.
+        It holds the largest step a forward can run, ``max_num_batched_tokens`` rows:
+        prefill chunks, decode steps and warmup are scheduled under it, and CUDA graph
+        capture drops the decode buckets above it.
+
+        The pool must hold that step too: AITER's page-128 writer checks the index cache,
+        which has the pool's pages, against the K/V pages it is given."""
+        if pool.layout_state is None:
+            pages = -(-int(config.max_num_batched_tokens) // SPARSE_BLOCK_SIZE)
+            if pool.entries < pages:
+                raise ValueError(
+                    "ATOM_M3_SPARSE_KV_NVFP4 needs the KV pool to hold one full step: "
+                    f"{pool.entries} pages < {pages} staging pages. Lower "
+                    "--max-num-batched-tokens / --max-num-seqs, or give the KV cache "
+                    "more memory."
+                )
+            shape = (pages, 2, SPARSE_BLOCK_SIZE, pool.num_kv_heads, pool.head_dim)
+            device = module.k_cache.device
+            pool.layout_state = (
+                torch.zeros(shape, dtype=config.torch_dtype, device=device),
+                torch.arange(pages * SPARSE_BLOCK_SIZE, device=device),
+            )
+        module.impl.kv_stage, module.impl.kv_stage_slots = pool.layout_state
+
 
 # The one the sparse layers carry as ``kv_layout``: ``is`` tells them apart from every
 # other cache.
 TOKEN_NVFP4 = TokenNvfp4Layout()
-
-
-def nvfp4_stage_refusal(stage_pages: int, index_pages: int) -> str | None:
-    """Why the NVFP4 K/V pool cannot run beside this fp8 / bf16 index cache, or None.
-
-    Its K/V go through a staging buffer of ``stage_pages`` 128-token pages, sized for
-    the largest step. AITER's page-128 writer checks the index cache against the K/V
-    pages it is given, and a captured decode bucket can run more rows than the pool
-    holds, so the pool must hold the largest step.
-    """
-    if index_pages >= stage_pages:
-        return None
-    return (
-        "ATOM_M3_SPARSE_KV_NVFP4 with an fp8 / bf16 index cache needs the KV pool to "
-        f"hold one full step: {index_pages} pages < {stage_pages} staging pages. Lower "
-        "--max-num-batched-tokens / --max-num-seqs, or give the KV cache more memory."
-    )
