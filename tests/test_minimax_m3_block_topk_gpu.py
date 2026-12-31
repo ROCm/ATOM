@@ -22,8 +22,11 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 if get_gfx_runtime() != "gfx1250":
     pytest.skip("the one-wave selector is gfx1250's", allow_module_level=True)
 
+from atom.extensions import load_extensions
 from atom.model_ops.minimax_m3 import index_topk
 from atom.models.minimax_m3.mono.gfx1250 import block_topk as selector
+
+load_extensions()  # ATOM_EXTENSIONS names the extension, if one provides the scorer
 
 BlockTable, block_topk, writes_table = (
     selector.BlockTable,
