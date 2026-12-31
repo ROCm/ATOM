@@ -72,8 +72,7 @@ ports, not two branches of one load.
 
 ```bash
 export HF_HOME=/data/hf_home
-hf download MiniMaxAI/MiniMax-H3 --include "FL2VA/*" "tokenizer/*" "processor/*" \
-  "scheduler/*" "audio_scheduler/*" "*.json" --local-dir /data/models/MiniMax-H3
+hf download MiniMaxAI/MiniMax-H3 --include "FL2VA/*" --local-dir /data/models/MiniMax-H3
 # ref2va only:
 hf download MiniMaxAI/MiniMax-H3 --include "Ref2VA/*" --local-dir /data/models/MiniMax-H3
 ```
@@ -124,7 +123,8 @@ with no variant is equivalent. For `ref2va`, use `--model-variant Ref2VA` and a
 different port -- the two partitions are separate replicas.
 
 Install the extras once: `pip install -e ".[diffusion]"` (PyAV for the mux,
-Pillow for image conditioning, torchaudio for reference audio).
+Pillow for image conditioning, torchaudio for reference audio, diffusers for the
+VAE code in the checkpoint).
 
 ## Generating
 
