@@ -635,6 +635,8 @@ def test_pending_notice_does_not_answer_reused_id_without_its_allocation(
     p.update_state_after_alloc(replacement)
     p.note_scheduled_tokens({old.id: old}, [1])
     assert not p._early_answer.sent
+    save = p.build_connector_meta().reqs_to_save[replacement.id]
+    assert (save.transfer_id, save.local_block_ids) == ("new", [1])
     p.note_scheduled_tokens({replacement.id: replacement}, [1])
     assert p._early_answer.sent == ["new"] and not p._pending_early_answers
 

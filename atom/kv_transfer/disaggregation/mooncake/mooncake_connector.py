@@ -532,7 +532,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self._pending_early_answers: dict[ReqId, Sequence] = {}
         # A chunked source's blocks as its workers know them, until its first forward:
         # a tier load that fails meanwhile may change them (`_send_changed_table`).
-        self._source_tables: dict[ReqId, list[int]] = {}
+        self._source_tables: dict[ReqId, tuple[Sequence, list[int]]] = {}
         self._early_answer = (
             EarlyAnswerSender(early_answer_address(self.base_handshake_port))
             if early_handoff
@@ -876,7 +876,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # Producer side: queue block_ids for the write listener to look up
         if params.get("do_remote_decode") and params.get("chunked_transfer"):
             assert self.is_producer, "Only the producer side handles do_remote_decode"
-            table = self._source_tables[seq.id] = list(seq.block_table)
+            table = list(seq.block_table)
+            self._source_tables[seq.id] = (seq, table)
             self._reqs_need_save[seq.id] = (seq, table, slot_index)
             logger.debug(
                 "Queued req %s for KV save (%d blocks, slot=%d)",
@@ -1144,9 +1145,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         (`BlockManager.disown_claimed_prefix`, `retreat_joint_to_hbm`), and the prompt is
         computed into other blocks. No reader has started: a worker lets none begin
         before the request's first forward."""
-        told = self._source_tables.pop(seq.id, None)
-        if told is None:
+        owner, told = self._source_tables.get(seq.id, (None, None))
+        if owner is not seq:  # the id came round: not this sequence's snapshot
             return
+        del self._source_tables[seq.id]
         table = list(seq.block_table)
         if self._prompt_block_ids(seq, told) != self._prompt_block_ids(seq, table):
             self._reqs_need_save[seq.id] = (seq, table, seq.state_slot)
