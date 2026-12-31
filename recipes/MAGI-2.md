@@ -47,7 +47,7 @@ The experts alone take 864 GiB, split over the GPUs, so fewer than 8 do not leav
 room for a clip. The server answers once every GPU has its weights and has run one
 warmup step of the largest clip. If that fails, the server stops with the error;
 `--no-warmup` skips it.
-The 10 s 720p clip peaks at about 190 GiB on the first GPU.
+The 10 s 720p clip peaks at about 190 GiB on the fullest GPU, the warmup at about 206.
 
 ```bash
 curl -s localhost:30010/v1/videos -H 'Content-Type: application/json' \
