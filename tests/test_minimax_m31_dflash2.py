@@ -353,7 +353,6 @@ def test_minimax_plugin_one_based_aux_layers_materialize_six_states_and_off_is_p
         lambda captured, configured, start_layer: validated.append(
             (len(captured), configured, start_layer)
         ),
-        raising=False,
     )
     model = minimax.MiniMaxM3Model.__new__(minimax.MiniMaxM3Model)
     nn.Module.__init__(model)

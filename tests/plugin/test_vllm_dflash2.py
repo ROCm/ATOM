@@ -227,7 +227,7 @@ def test_plugin_checks_vllms_runtime_against_the_stored_profile_before_model_ini
         lambda self, **kwargs: nn.Module.__init__(self),
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=target),
+        model_config=SimpleNamespace(hf_config=target, dtype=torch.bfloat16),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=7,
             kv_cache_dtype=None,
@@ -267,10 +267,10 @@ def test_shared_admission_rejects_draft_mrope_and_multimodal():
             validate_dflash2_admission(draft, target, 7, **kwargs)
 
 
-@pytest.mark.parametrize("profile_id", ["minimax_m31_flash", "glm53_flash", "glm53"])
-def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
-    monkeypatch, profile_id
-):
+def _plugin_profile_draft(monkeypatch, profile_id, target_dtype):
+    """Build the plugin's draft for a registered profile on a TP4 host whose
+    resolved dtype is ``target_dtype``; returns the vLLM config and the
+    upstream ``__init__`` calls."""
     import atom.plugin.vllm.models.dflash2 as wrapper
     from tests.dflash2_profile_fixtures import dflash2_profile_configs
 
@@ -283,7 +283,7 @@ def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
         lambda self, **kwargs: (nn.Module.__init__(self), calls.append(kwargs))[-1],
     )
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=target),
+        model_config=SimpleNamespace(hf_config=target, dtype=target_dtype),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=7,
             kv_cache_dtype=None,
@@ -303,7 +303,22 @@ def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
         kv_transfer_config=None,
     )
     wrapper.DFlash2Qwen3ForCausalLM(vllm_config=config)
+    return config, calls
+
+
+@pytest.mark.parametrize("profile_id", ["minimax_m31_flash", "glm53_flash", "glm53"])
+def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
+    monkeypatch, profile_id
+):
+    config, calls = _plugin_profile_draft(monkeypatch, profile_id, torch.bfloat16)
     assert calls == [{"vllm_config": config, "prefix": ""}]
+
+
+def test_plugin_draft_refuses_glm53_flash_on_a_non_bf16_host(monkeypatch):
+    """The draft hands the host's resolved dtype to the profile's dtype rule:
+    GLM-5.3-Flash's taps are bf16 only."""
+    with pytest.raises(ValueError, match="requires a torch.bfloat16 target"):
+        _plugin_profile_draft(monkeypatch, "glm53_flash", torch.float16)
 
 
 def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):
@@ -704,7 +719,7 @@ def test_atom_qwen35_dflash2_aux_taps_are_post_layer_materialized(monkeypatch, q
         def __init__(self, layer_idx):
             super().__init__()
             self.layer_idx = layer_idx
-            self.fuse_allreduce_norm = False
+            self.mlp = SimpleNamespace(reduce_results=True)
 
         def forward(self, positions, hidden_states, residual):
             rows, width = hidden_states.shape
@@ -731,6 +746,12 @@ def test_atom_qwen35_dflash2_aux_taps_are_post_layer_materialized(monkeypatch, q
         qwen3_5,
         "get_pp_group",
         lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    # The tap is Qwen3-Next's (`Qwen3_5DecoderLayer` inherits it): TP1 here.
+    monkeypatch.setattr(
+        sys.modules[qwen3_5.Qwen3_5DecoderLayer.aux_hidden_state.__module__],
+        "get_tensor_model_parallel_world_size",
+        lambda: 1,
     )
 
     def make_model():

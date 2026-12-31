@@ -169,7 +169,6 @@ def test_gpu_block_write_preserves_context_anchor_and_matches_reference(num_draf
     nn.Module.__init__(attention)
     attention.num_kv_heads = 1
     attention.head_dim = head_dim
-    attention.block_size = query_rows
     ones = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
     attention.q_norm = types.SimpleNamespace(weight=ones)
     attention.k_norm = types.SimpleNamespace(weight=ones)

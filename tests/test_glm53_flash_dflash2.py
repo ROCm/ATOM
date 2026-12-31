@@ -295,8 +295,9 @@ def test_glm53_forward_accepts_non_indexable_layer_iterable(monkeypatch):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_glm53_deployment_refuses_a_non_bf16_host_target(dtype):
-    """The vLLM plugin's draft passes the host's resolved target dtype, and the
-    profile's `target_dtype` refuses a GLM-5.3-Flash target that is not bf16."""
+    """The profile's `target_dtype` refuses a GLM-5.3-Flash target that is not
+    bf16. The vLLM plugin draft's own path is tested in
+    `tests/plugin/test_vllm_dflash2.py`."""
     from atom.spec_decode.dflash2_contract import (
         DFLASH2_PROFILES,
         validate_dflash2_deployment,

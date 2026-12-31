@@ -69,15 +69,30 @@ def _head(embed_head, shard, *, rank, world, true_vocab, group):
     return head
 
 
-@pytest.mark.parametrize("world", [1, 2, 4])
+def _count_topk_select(monkeypatch, embed_head):
+    calls = []
+
+    def select(values, k, **kwargs):
+        calls.append(tuple(values.shape))
+        return _stable_topk_select(values, k, **kwargs)
+
+    monkeypatch.setattr(embed_head, "topk_select", select)
+    return calls
+
+
+# tp1_max=0 sends TP1 through ``topk_select``, the branch that serves TP1 once
+# rows x vocab passes ``_VOCAB_TOPK_TP1_MAX`` and owns the padding mask there.
+@pytest.mark.parametrize("world,tp1_max", [(1, None), (1, 0), (2, None), (4, None)])
 @pytest.mark.parametrize("top_k", [16, 32])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_tp_global_topk_matches_full_reference_with_padding_ties_and_rows(
-    monkeypatch, world, top_k, dtype
+    monkeypatch, world, tp1_max, top_k, dtype
 ):
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
-    monkeypatch.setattr(embed_head, "topk_select", _stable_topk_select)
+    selects = _count_topk_select(monkeypatch, embed_head)
+    if tp1_max is not None:
+        monkeypatch.setattr(embed_head, "_VOCAB_TOPK_TP1_MAX", tp1_max)
     monkeypatch.setattr(embed_head, "local_topk", local_topk)
     monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     monkeypatch.setattr(embed_head.envs, "ATOM_USE_CUSTOM_ALL_GATHER", True)
@@ -139,12 +154,12 @@ def test_tp_global_topk_matches_full_reference_with_padding_ties_and_rows(
         assert gathered_inputs == []
     else:
         assert gathered_inputs == [(rows, top_k, 2)] * world
+    assert selects == ([(rows, local_width)] if tp1_max == 0 else [])
 
 
 def test_minimax_shape_exchanges_candidates_not_full_vocab(monkeypatch):
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
-    monkeypatch.setattr(embed_head, "topk_select", _stable_topk_select)
     monkeypatch.setattr(embed_head, "local_topk", local_topk)
     monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     monkeypatch.setattr(embed_head.envs, "ATOM_USE_CUSTOM_ALL_GATHER", True)
@@ -178,10 +193,13 @@ def test_minimax_shape_exchanges_candidates_not_full_vocab(monkeypatch):
     assert gathered["elements"] < rows * vocab // 100
 
 
-def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch):
+@pytest.mark.parametrize("tp1_max", [None, 0])
+def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch, tp1_max):
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
-    monkeypatch.setattr(embed_head, "topk_select", _stable_topk_select)
+    selects = _count_topk_select(monkeypatch, embed_head)
+    if tp1_max is not None:
+        monkeypatch.setattr(embed_head, "_VOCAB_TOPK_TP1_MAX", tp1_max)
     monkeypatch.setattr(embed_head, "local_topk", local_topk)
     monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     shard = torch.zeros(7, 64, dtype=torch.bfloat16)
@@ -198,3 +216,4 @@ def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch):
     torch.testing.assert_close(ids, torch.arange(16).expand(7, -1))
     assert values.dtype == torch.float32
     assert torch.all(values == 5)
+    assert selects == ([(7, 64)] if tp1_max == 0 else [])

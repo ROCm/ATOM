@@ -222,7 +222,7 @@ class DFlash2Model(DSparkDraftModel):
     def _target_aux_extract(self, target_layers, layer_ids):
         for layer_id in layer_ids:
             layer = target_layers[layer_id]
-            if not callable(getattr(layer, "aux_hidden_state", None)):
+            if not callable(layer.aux_hidden_state):
                 raise TypeError(
                     f"DFlash2 {self.profile.profile_id} target layer "
                     f"{layer_id} does not expose its aux_hidden_state contract"
