@@ -22,6 +22,7 @@ from conftest import MockConfig
 with stubbed_aiter():
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
+from atom.entrypoints.openai import api_server
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.model_engine.collective_rpc import (
     DISCARD_WEIGHT_SYNC_CMD,
@@ -785,6 +786,14 @@ def test_an_engine_says_what_a_prefix_resume_needs_when_ready():
         "max_prompt_tokens": 60,
         "prefix_resume": "resume",
     }
+
+
+def test_the_api_takes_the_lowest_prompt_limit_any_engine_reported(monkeypatch):
+    mgr = _manager(3)
+    for limit in (60, 50, 70):
+        mgr._record_ready_payload({"max_prompt_tokens": limit})
+    monkeypatch.setattr(api_server, "engine", SimpleNamespace(core_mgr=mgr))
+    assert api_server._get_engine_max_prompt_tokens() == 50
 
 
 def test_a_refusal_the_engines_were_not_told_of_fences_no_engine():

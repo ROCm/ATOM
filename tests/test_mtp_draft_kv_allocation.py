@@ -42,7 +42,7 @@ def spec(k, dspark=False):
 
 def make_scheduler(k, block, dspark=False, **overrides):
     cfg = {
-        "speculative_config": spec(k, dspark),
+        "speculative_config": spec(k, dspark) if k else None,
         "kv_cache_block_size": block,
         "num_kvcache_blocks": 256,
         "max_model_len": 8192,

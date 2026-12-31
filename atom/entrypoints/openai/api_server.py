@@ -923,11 +923,11 @@ def _validate_prompt_limit(
 ) -> None:
     """Refuse a prompt the engine can never run (`Scheduler.max_prompt_tokens`).
 
-    `max_model_len` is a declared limit; this is a physical one, since the pool
-    is sized from whatever device memory is free once the weights are loaded, so
-    on a tight pool it binds first. The scheduler checks it too, but only once
-    the request reaches the engine — by then the client holds a response it will
-    never be answered on, so the request has to be turned away here instead.
+    It is below `max_model_len` where the KV pool, sized from the memory left once
+    the weights are loaded, is small, where the steps a prompt always runs draft past
+    it, or where the block table ends short of the context. The scheduler checks it
+    too, but only once the request reaches the engine — by then the client holds a
+    response it will never be answered on, so it has to be turned away here instead.
     """
     if max_prompt_tokens is None or int(num_prompt_tokens) <= int(max_prompt_tokens):
         return
