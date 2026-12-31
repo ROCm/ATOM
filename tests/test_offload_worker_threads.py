@@ -44,7 +44,7 @@ def _no_doorbell():
 
 
 # The load pool is `LoadExecutor` where the worker's engine serves a doorbell
-# and a plain pool otherwise: both.
+# and an `OffloadExecutor` otherwise: both.
 @pytest.mark.parametrize("doorbell_addr", [None, "ipc://engine-doorbell"])
 def test_offload_save_and_load_threads_run_one_omp_thread(monkeypatch, doorbell_addr):
     default = torch.get_num_threads()
