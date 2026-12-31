@@ -2431,6 +2431,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
+    @property
+    def supports_pd_admission(self) -> bool:
+        return not self.is_producer
+
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         """Check if this sequence needs remote KV prefill.
 
