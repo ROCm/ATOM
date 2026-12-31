@@ -147,8 +147,9 @@ CAPABILITY_CALLS: dict[str, dict[str, list[Call]]] = {
         "export_draft_state_dict_safetensors": [((), {"sync_dir": "<dir>"})],
     },
 }
-# What the built-in torch actor serves. It declares no capabilities; the trainer
-# checks its options from the training backend.
+# What the built-in torch actor can serve. It declares no capabilities; the
+# trainer checks its options from the training backend, under which it serves
+# ref_in_actor only with Megatron-native (``actor_capabilities``).
 BUILTIN_ACTOR_CAPABILITIES = frozenset(
     {
         "ref_in_actor",
@@ -160,9 +161,26 @@ BUILTIN_ACTOR_CAPABILITIES = frozenset(
 )
 
 
-def actor_capabilities(cls: type) -> frozenset[str]:
+def declared_capabilities(cls: type) -> frozenset[str] | None:
+    """What ``cls`` declares it serves, or None for a class that declares
+    nothing, as the built-in torch actor does."""
     declared = getattr(cls, "capabilities", None)
-    return BUILTIN_ACTOR_CAPABILITIES if declared is None else frozenset(declared)
+    return None if declared is None else frozenset(declared)
+
+
+def actor_capabilities(
+    cls: type, *, megatron_native: bool | None = None
+) -> frozenset[str]:
+    """What an actor of class ``cls`` serves: what it declares or, for the
+    built-in torch actor, what it can serve. Given whether its training backend
+    is Megatron-native, the built-in actor serves ``ref_in_actor`` only with it,
+    the one engine that holds the reference policy in its own model."""
+    declared = declared_capabilities(cls)
+    if declared is not None:
+        return declared
+    if megatron_native is False:
+        return BUILTIN_ACTOR_CAPABILITIES - {"ref_in_actor"}
+    return BUILTIN_ACTOR_CAPABILITIES
 
 
 def actor_calls(cls: type) -> dict[str, list[Call]]:

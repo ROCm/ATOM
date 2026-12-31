@@ -13,11 +13,15 @@ does not declare it serves (``ACTOR_NEEDS``).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from atomrl.architecture.config.assembly_config import DEFAULT_ACTOR_KEY, actor_key
 from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, AtomRLConfig
-from atomrl.core.types import GenerationBackend, TrainingBackend
+from atomrl.core.types import AlgorithmName, GenerationBackend, TrainingBackend
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -54,16 +58,10 @@ def _megatron_native(_cfg: AtomRLConfig, path: TrainerPath) -> bool:
     return path.trainer == "rl" and path.megatron_native
 
 
-def _actor_serves(capability: str) -> Callable[[AtomRLConfig, TrainerPath], bool]:
-    """Honoured by RLTrainer's built-in actor under megatron_native, or by an
-    actor class that declares ``capability``."""
-
-    def honoured(cfg: AtomRLConfig, path: TrainerPath) -> bool:
-        if path.actor_capabilities is None:
-            return _megatron_native(cfg, path)
-        return path.trainer == "rl" and capability in path.actor_capabilities
-
-    return honoured
+def _megatron_native_unless_declaring(cfg: AtomRLConfig, path: TrainerPath) -> bool:
+    """Honoured by RLTrainer's built-in actor under megatron_native; an actor
+    class that declares its capabilities is judged by ACTOR_NEEDS instead."""
+    return path.actor_capabilities is not None or _megatron_native(cfg, path)
 
 
 def _capped_prompts(cfg: AtomRLConfig, path: TrainerPath) -> bool:
@@ -144,15 +142,13 @@ OPTIONS: dict[str, Option] = {
     ),
     "policy.lr_warmup_init": Option(
         lambda cfg: cfg.policy.lr_warmup_init != 0.0,
-        _actor_serves("lr_warmup_init"),
-        "RLTrainer with policy.training_backend='megatron_native', or an actor "
-        "class that declares lr_warmup_init",
+        _megatron_native_unless_declaring,
+        "RLTrainer with policy.training_backend='megatron_native'",
     ),
     "policy.training.megatron_cfg.freeze_moe_router": Option(
         lambda cfg: cfg.policy.training.megatron_cfg.freeze_moe_router,
-        _actor_serves("freeze_moe_router"),
-        "RLTrainer with policy.training_backend='megatron_native', or an actor "
-        "class that declares freeze_moe_router",
+        _megatron_native_unless_declaring,
+        "RLTrainer with policy.training_backend='megatron_native'",
     ),
     "policy.max_prompt_length": Option(
         lambda cfg: cfg.policy.max_prompt_length > 0,
@@ -164,12 +160,10 @@ OPTIONS: dict[str, Option] = {
     ),
     "algorithm.force_on_policy_ratio": Option(
         lambda cfg: cfg.algorithm.force_on_policy_ratio,
-        lambda cfg, path: _actor_serves("force_on_policy_ratio")(cfg, path)
-        and path.on_ray,
+        lambda cfg, path: _megatron_native_unless_declaring(cfg, path) and path.on_ray,
         "RLTrainer's Ray controller path (controller.ray.enabled) with "
         "policy.training_backend='megatron_native', whose training forward "
-        "gives the old log-probs, or an actor class that declares "
-        "force_on_policy_ratio",
+        "gives the old log-probs",
     ),
     "rollout_correction.rollout_is": Option(
         lambda cfg: bool(cfg.quantization.rollout_correction.rollout_is),
@@ -244,7 +238,7 @@ OPTIONS: dict[str, Option] = {
         "does not have; set max_prompt_length below it",
     ),
     "assembly.role_impl_keys.actor": Option(
-        lambda cfg: _actor_key(cfg) != "actor.default",
+        lambda cfg: actor_key(cfg) != DEFAULT_ACTOR_KEY,
         lambda cfg, path: path.trainer == "rl" and path.on_ray,
         "RLTrainer's Ray controller path (controller.ray.enabled), which builds "
         "its actor group from the registry",
@@ -252,18 +246,14 @@ OPTIONS: dict[str, Option] = {
 }
 
 
-def _actor_key(cfg: AtomRLConfig) -> str:
-    keys = getattr(getattr(cfg, "assembly", None), "role_impl_keys", None) or {}
-    return str(keys.get("actor", "actor.default"))
-
-
 def _reference_kl(cfg: AtomRLConfig) -> bool:
     return cfg.algorithm.reference_kl_coeff > 0.0
 
 
 # For an actor class that declares its capabilities: what each option needs it
-# to declare, besides those OPTIONS keys on a capability (``_actor_serves``).
-# Its loss family (``loss:<algorithm.name>``), its weight-sync sender and, under
+# to declare. The built-in actor's rule for the same options, where it has one,
+# is OPTIONS'. Its loss family (``loss:<algorithm.name>``), its weight-sync
+# sender and, under
 # an ATOM rollout, the vocabulary it scores over are checked as well, and
 # policy.training_backend, which only the built-in actor reads, is refused
 # unless left at its default. Declaring ``loss:<name>`` commits the actor to
@@ -296,6 +286,18 @@ ACTOR_NEEDS: dict[str, tuple[Callable[[AtomRLConfig], bool], str]] = {
         lambda cfg: bool(cfg.policy.draft.enabled),
         "draft_training",
     ),
+    "policy.lr_warmup_init": (
+        lambda cfg: cfg.policy.lr_warmup_init != 0.0,
+        "lr_warmup_init",
+    ),
+    "policy.training.megatron_cfg.freeze_moe_router": (
+        lambda cfg: bool(cfg.policy.training.megatron_cfg.freeze_moe_router),
+        "freeze_moe_router",
+    ),
+    "algorithm.force_on_policy_ratio": (
+        lambda cfg: bool(cfg.algorithm.force_on_policy_ratio),
+        "force_on_policy_ratio",
+    ),
 }
 
 
@@ -310,6 +312,22 @@ def _weight_sync_senders(cfg: AtomRLConfig) -> set[str]:
         # CUDA IPC to a replica on each actor's GPU, or else files.
         return {"weight_sync:ipc", "weight_sync:shared_folder"}
     return {f"weight_sync:{backend}"}
+
+
+def known_capabilities() -> frozenset[str]:
+    """Every capability name AtomRL reads: those that bring in calls of the
+    trainer contract, the weight-sync senders among them; those an option needs;
+    the vocabulary an ATOM rollout needs; and each algorithm's loss family."""
+    from atomrl.architecture.abc.worker_roles import CAPABILITY_CALLS
+
+    return frozenset(
+        {
+            *CAPABILITY_CALLS,
+            *(capability for _, capability in ACTOR_NEEDS.values()),
+            "sampled_logprob_vocab_size",
+            *(f"loss:{name.value}" for name in AlgorithmName),
+        }
+    )
 
 
 def rollout_takes_weights(cfg: AtomRLConfig) -> bool:
@@ -335,6 +353,14 @@ def refuse_actor_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:
     capabilities = path.actor_capabilities
     if capabilities is None:
         return
+    unknown = sorted(capabilities - known_capabilities())
+    if unknown:
+        # Not refused: an actor may declare what a newer AtomRL reads.
+        logger.warning(
+            "the actor class %s declares capabilities that AtomRL does not read: %s",
+            path.actor or "(configured)",
+            unknown,
+        )
     gaps = [
         f"{name} needs {capability!r}"
         for name, (is_set, capability) in ACTOR_NEEDS.items()

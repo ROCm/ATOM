@@ -143,7 +143,7 @@ class RayWorkerGroup:
             return options
         return {**options, "runtime_env": apply_patch(runtime_env, patch)}
 
-    def _role_options(self) -> dict[str, Any]:
+    def _placement_options(self) -> dict[str, Any]:
         """The Ray actor options of the role's custom resources and runtime_env."""
         options: dict[str, Any] = {}
         if self.resources:
@@ -208,7 +208,7 @@ class RayWorkerGroup:
         for rank in range(self.num_workers):
             actor_name = f"{self.pool.name}:{self.worker_cls.__name__}:{rank}"
             options_kwargs: dict[str, Any] = self._launch_options(
-                rank, self._role_options()
+                rank, self._placement_options()
             )
             if self.detached:
                 options_kwargs["name"] = actor_name
@@ -286,7 +286,7 @@ class RayWorkerGroup:
                 options_kwargs: dict[str, Any] = self._launch_options(
                     rank,
                     {
-                        **self._role_options(),
+                        **self._placement_options(),
                         "num_gpus": gpus_per_worker,
                         "num_cpus": 1,
                         "scheduling_strategy": PlacementGroupSchedulingStrategy(

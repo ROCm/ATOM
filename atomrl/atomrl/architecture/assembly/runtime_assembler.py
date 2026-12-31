@@ -11,6 +11,7 @@ from typing import Any
 
 from atomrl.architecture.assembly.default_bindings import register_default_bindings
 from atomrl.architecture.assembly.policy_validator import validate_backend_policy
+from atomrl.architecture.config.assembly_config import actor_key as resolve_actor_key
 from atomrl.architecture.registry.component_registries import (
     inference_backend_registry,
     trainer_registry,
@@ -41,7 +42,7 @@ class RuntimeAssembler:
         if self.config.assembly.strict_policy:
             validate_backend_policy(self.config.assembly)
 
-        actor_key = self.config.assembly.role_impl_keys.get("actor", "actor.default")
+        actor_key = resolve_actor_key(self.config)
         rollout_key = self.config.assembly.role_impl_keys.get("rollout", "rollout.atom")
         trainer_key = self._resolve_trainer_key()
 

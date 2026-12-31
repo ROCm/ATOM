@@ -27,3 +27,13 @@ class RuntimeAssemblyConfig:
     # them from its config under assembly.role_options.<role>; an external
     # actor's model, checkpoint and the like.
     role_options: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+DEFAULT_ACTOR_KEY = "actor.default"
+
+
+def actor_key(config: Any) -> str:
+    """The worker-role key of the actor class, assembly.role_impl_keys.actor,
+    with an absent or empty one meaning the built-in actor's."""
+    keys = getattr(getattr(config, "assembly", None), "role_impl_keys", None) or {}
+    return str(keys.get("actor") or DEFAULT_ACTOR_KEY)

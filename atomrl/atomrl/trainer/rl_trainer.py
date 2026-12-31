@@ -34,6 +34,12 @@ import torch
 
 import atomrl.algorithms  # noqa: F401  — populate ALGORITHM_REGISTRY
 from atomrl.algorithms.advantage_estimators import _sequence_rewards
+from atomrl.architecture.abc.worker_roles import (
+    actor_capabilities,
+    actor_contract_gaps,
+    declared_capabilities,
+)
+from atomrl.architecture.config.assembly_config import DEFAULT_ACTOR_KEY, actor_key
 from atomrl.controller import (
     DispatchMode,
     RayCluster,
@@ -3011,8 +3017,7 @@ class RLTrainer:
                     "controller.ray.ref_in_actor runs the reference forward through "
                     "the actor's own model, which the built-in actor holds only "
                     "under Megatron; policy.training_backend="
-                    f"{self.config.policy.training_backend!r}, actor "
-                    f"{actor_cls.__name__}"
+                    f"{self.config.policy.training_backend!r}"
                 )
             if ray_cfg.fuse_actor_ref:
                 raise ValueError(
@@ -6891,9 +6896,8 @@ class RLTrainer:
         built-in torch actor by default, or one from the worker-role registry,
         which other packages extend through entry points. A trainer built by
         the runtime assembler is given the class the assembler resolved."""
-        assembly = getattr(self.config, "assembly", None)
-        key = str((getattr(assembly, "role_impl_keys", None) or {}).get("actor", ""))
-        if key in ("", "actor.default"):
+        key = actor_key(self.config)
+        if key == DEFAULT_ACTOR_KEY:
             return AtomActorWorker
         from atomrl.controller.worker_group_factory import resolve_worker_class
 
@@ -6903,8 +6907,7 @@ class RLTrainer:
     def _actor_capabilities(self) -> frozenset[str] | None:
         """What the actor class declares it serves, or None for the built-in
         torch actor, whose options follow from the training backend."""
-        declared = getattr(self._actor_cls, "capabilities", None)
-        return None if declared is None else frozenset(declared)
+        return declared_capabilities(self._actor_cls)
 
     def _check_actor_class(self) -> None:
         """Refuse, before any worker starts, an actor class other than the
@@ -6920,8 +6923,6 @@ class RLTrainer:
                 f"actor {name} declares no capabilities: a class other than "
                 "AtomActorWorker declares what it serves in its 'capabilities'"
             )
-        from atomrl.architecture.abc.worker_roles import actor_contract_gaps
-
         gaps = actor_contract_gaps(cls)
         if gaps:
             raise ValueError(
@@ -6930,20 +6931,18 @@ class RLTrainer:
 
     @property
     def _actor_holds_reference(self) -> bool:
-        capabilities = self._actor_capabilities
-        if capabilities is None:
-            return self._megatron_native
-        return "ref_in_actor" in capabilities
+        served = actor_capabilities(
+            self._actor_cls, megatron_native=self._megatron_native
+        )
+        return "ref_in_actor" in served
 
     @property
     def _actor_sends_ipc(self) -> bool:
-        capabilities = self._actor_capabilities
-        return capabilities is None or "weight_sync:ipc" in capabilities
+        return "weight_sync:ipc" in actor_capabilities(self._actor_cls)
 
     @property
     def _actor_exports_files(self) -> bool:
-        capabilities = self._actor_capabilities
-        return capabilities is None or "weight_sync:shared_folder" in capabilities
+        return "weight_sync:shared_folder" in actor_capabilities(self._actor_cls)
 
     @property
     def _actor_holds_own_weights(self) -> bool:

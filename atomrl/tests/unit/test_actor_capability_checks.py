@@ -9,13 +9,24 @@ none of the built-in actor's settings for it."""
 from __future__ import annotations
 
 import inspect
+import logging
 import re
 from types import SimpleNamespace
 
 import pytest
+from atomrl.architecture.abc.worker_roles import CAPABILITY_CALLS, actor_capabilities
+from atomrl.architecture.assembly.runtime_assembler import RuntimeAssembler
+from atomrl.architecture.config.assembly_config import DEFAULT_ACTOR_KEY, actor_key
 from atomrl.core.config import AtomRLConfig
-from atomrl.trainer.option_paths import TrainerPath, check_setup
+from atomrl.trainer.option_paths import (
+    ACTOR_NEEDS,
+    OPTIONS,
+    TrainerPath,
+    check_setup,
+    known_capabilities,
+)
 from atomrl.trainer.rl_trainer import RLTrainer
+from atomrl.workers import AtomActorWorker
 
 # A small declared set, not any real actor's: what the options below need of
 # a class that declares its capabilities.
@@ -126,13 +137,71 @@ def test_an_actor_that_scores_atoms_vocabulary_takes_an_atom_rollout(tmp_path) -
 def test_a_megatron_native_option_is_keyed_on_the_actors_capability(
     tmp_path, option, value
 ) -> None:
-    """The built-in actor honours these under megatron_native only; another
-    actor class honours each that it declares."""
+    """The built-in actor honours these under megatron_native only (OPTIONS);
+    another actor class honours each that it declares (ACTOR_NEEDS)."""
     cfg = _config(tmp_path, **{option: value})
-    with pytest.raises(ValueError, match=f"{option} needs .* or an actor class"):
-        check_setup(cfg, _path())
     capability = option.rsplit(".", 1)[1]
+    with pytest.raises(ValueError, match=f"{option} needs '{capability}'"):
+        check_setup(cfg, _path())
     check_setup(cfg, _path(DECLARED | {capability}))
+    with pytest.raises(ValueError, match=f"{option} needs RLTrainer.*megatron_native"):
+        check_setup(cfg, TrainerPath("rl", rollout="ray_http"))
+
+
+def test_a_capability_atomrl_does_not_read_is_logged_not_refused(
+    tmp_path, caplog
+) -> None:
+    """An actor may declare what a newer AtomRL reads, or what no AtomRL does."""
+    cfg = _config(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="atomrl.trainer.option_paths"):
+        check_setup(cfg, _path(DECLARED | {"checkpoint"}))
+    assert "does not read: ['checkpoint']" in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="atomrl.trainer.option_paths"):
+        check_setup(cfg, _path(DECLARED))
+    assert "does not read" not in caplog.text
+
+
+def test_every_capability_atomrl_reads_is_known() -> None:
+    known = known_capabilities()
+    assert set(CAPABILITY_CALLS) <= known
+    assert {capability for _, capability in ACTOR_NEEDS.values()} <= known
+    assert {"sampled_logprob_vocab_size", "loss:grpo", "loss:dapo", "loss:ppo"} <= known
+
+
+@pytest.mark.parametrize(
+    ("backend", "holds"), [("fsdp2", False), ("megatron_native", True)]
+)
+def test_the_built_in_actor_holds_the_reference_only_under_megatron_native(
+    backend, holds
+) -> None:
+    """worker_roles.actor_capabilities states the rule the trainer reads."""
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = backend
+    trainer = RLTrainer(cfg)
+    assert trainer._actor_holds_reference is holds
+    assert trainer._actor_sends_ipc and trainer._actor_exports_files
+    served = actor_capabilities(AtomActorWorker, megatron_native=holds)
+    assert ("ref_in_actor" in served) is holds
+
+
+def test_a_declaring_class_serves_what_it_declares_under_any_backend() -> None:
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    trainer = RLTrainer(cfg, actor_cls=_IpcOnly)
+    assert not trainer._actor_holds_reference
+    assert trainer._actor_sends_ipc
+    assert not trainer._actor_exports_files
+
+
+def test_an_empty_actor_key_is_the_built_in_actor() -> None:
+    """The assembler, the trainer and the setup check read the key alike."""
+    cfg = AtomRLConfig()
+    cfg.assembly.role_impl_keys = {"actor": ""}
+    assert actor_key(cfg) == DEFAULT_ACTOR_KEY
+    assert RLTrainer(cfg)._actor_cls is AtomActorWorker
+    assert RuntimeAssembler(cfg).build_graph()["actor_worker_cls"] is AtomActorWorker
+    assert not OPTIONS["assembly.role_impl_keys.actor"].is_set(cfg)
 
 
 def test_holding_the_reference_is_a_declared_capability(tmp_path) -> None:
