@@ -877,7 +877,7 @@ class VllmEngramStaging(EngramStaging):
     and the layers consuming it is the whole point of the side stream, and
     upstream's own V4.1 keeps it for the same reason; standing it down also
     works and costs exactly that. Under the private TP collective the
-    all-gather is not the fork's: as in core, `start` leaves it to the step's
+    all-gather is not the fork's: as in core, `_assemble` leaves it to the step's
     first `consume`, which issues it on the compute stream (`_all_gather`), in
     the same place among the forward's TP collectives on every rank.
     """
@@ -893,7 +893,6 @@ class VllmEngramStaging(EngramStaging):
     # `_start_prefetch` for the same reason.
     def start(self, width):
         self._vllm_prefetch_joined = False
-        self._gather_pending = self.collective is not None
         self._snapshot(width)
         # Past the fork on purpose: the side stream reads the snapshot, not
         # the cursor, so the cursor may be advanced before the gather runs.

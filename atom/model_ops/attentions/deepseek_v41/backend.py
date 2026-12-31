@@ -324,10 +324,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.config,
                 self.max_num_batched_tokens,
                 self.device,
-                # a persistent single-launch decode step (gfx1250 mono) builds
-                # no private TP collective: decided here, before the staging's
-                # storage and IPC registration
-                side_stream_collective=not self.single_step_planned,
+                # The gfx1250 single-launch decode step looks the rows up in its
+                # own launch (`EngramStaging.stage_without_lookup`) and would
+                # never use a private collective; the steps it does not serve
+                # (prefill, uncovered widths) gather with the TP group, on the
+                # compute stream.
+                private_tp_collective=not self.single_step_planned,
             )
 
     step_planners = ()

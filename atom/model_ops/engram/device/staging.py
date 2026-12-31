@@ -64,16 +64,15 @@ class EngramStep:
 
 
 class EngramStaging:
-    def __init__(self, uva, side_stream_collective=True):
-        # ``side_stream_collective``: reassemble over TP on a private
+    def __init__(self, uva, private_tp_collective=True):
+        # ``private_tp_collective``: reassemble over TP on a private
         # collective (default), its state apart from the model's, its
         # all-gather on the compute stream at the first `consume`. False
         # gathers with the TP group on the compute stream, a layer at a time.
-        # Fixed here, before any storage or IPC registration: a model
-        # whose decode step is one persistent launch (gfx1250 mono) passes
-        # False, as its attention builder decides. Only the lookup ever forks
-        # to the side stream; no collective runs there.
-        self.side_stream_collective = side_stream_collective
+        # Fixed here, before any storage or IPC registration; the attention
+        # builder decides it. Only the lookup ever forks to the side stream;
+        # no collective runs there.
+        self.private_tp_collective = private_tp_collective
         # The UVA gather's programs a layer when `start` forks a prefill's
         # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
         # CU). The gather is bound by host-memory latency and
@@ -101,7 +100,7 @@ class EngramStaging:
         self._served = False
         # the step `start` looked up on the compute stream (no fork to close)
         self._inline = False
-        # the private all-gather `start` left to the step's first `consume`
+        # the private all-gather `_assemble` left to the step's first `consume`
         self._gather_pending = False
         widths = {host.prefetcher._tables[layer].head_dim for layer in host.layer_ids}
         if len(widths) != 1:
@@ -136,7 +135,7 @@ class EngramStaging:
     def _init_collective(self):
         host = self.host
         group = host._tp_group
-        if group is None or not self.side_stream_collective:
+        if group is None or not self.private_tp_collective:
             return
         # The last-dimension kernel supports these TP sizes and 16-byte packs;
         # its output is a layer's rows in place only when the ranks' heads
@@ -241,6 +240,10 @@ class EngramStaging:
         host = self.host
         if self.collective is not None:
             self.looked_up.record(stream)
+            # Whichever stream looked the rows up, the all-gather is the first
+            # `consume`'s, on the compute stream (`_all_gather`): the one
+            # ordering point, on every path.
+            self._gather_pending = True
             return
         for i, layer in enumerate(host.layer_ids):
             if host._tp_group is None:
@@ -338,10 +341,6 @@ class EngramStaging:
         if self._served:
             self._advance_cursor(width)
             return
-        # Under the private TP collective, whichever stream looks the rows up,
-        # the all-gather is the step's first `consume`'s, on the compute stream
-        # (`_all_gather`): the one ordering point, on every path.
-        self._gather_pending = self.collective is not None
         context = get_forward_context().context
         if graph_records_single_stream() or (
             context is not None and not context.is_prefill
@@ -409,17 +408,6 @@ class EngramStagedRows(dict):
         self._fallback_ready = set()
 
     def stage(self, *, tbo=False):
-        if tbo and self.staging.collective is not None:
-            # The private all-gather is the first `consume`'s, inside a
-            # micro-batch; a TBO micro-batch's TP all-reduce runs on the comm
-            # stream (ATOM_TBO_TP_AR_MODE=overlap), so the two would have no
-            # order across ranks. Unreachable: V4.1 TBO needs DP attention
-            # (`validate_tbo_parallelism`), which makes every TP rank a DP rank
-            # of its own (`layout_engines`: tp 1), and a one-rank TP group
-            # builds no collective (`_init_collective`).
-            raise RuntimeError(
-                "Engram's private TP all-gather does not support TBO micro-batches"
-            )
         self._fallback_ready.clear()
         self.staging.start(self.width)
         # Only TBO must serialize shared-communicator gathers before workers

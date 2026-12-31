@@ -339,24 +339,24 @@ def private_collective(monkeypatch):
     return made
 
 
-def _tp_staging(side_stream_collective):
+def _tp_staging(private_tp_collective):
     s = _staging(0)
     s.host._tp_group = SimpleNamespace(world_size=2, cpu_group=object())
     s.host.embed_width = 8
     s.local_width = 4  # 4 x 4 B = a 16-byte pack, 2 ranks x 4 = the embedding
     s.lookup = torch.zeros(2 * 4 * 4)
-    s.side_stream_collective = side_stream_collective
+    s.private_tp_collective = private_tp_collective
     return s
 
 
-def test_a_main_stream_staging_builds_no_private_collective(private_collective):
+def test_a_staging_without_the_flag_builds_no_private_collective(private_collective):
     s = _tp_staging(False)
     s._init_collective()
     private_collective.assert_not_called()
     assert s.collective is None
 
 
-def test_a_side_stream_staging_keeps_the_private_collective_default(
+def test_a_staging_builds_the_private_collective_by_default(
     private_collective,
 ):
     s = _tp_staging(True)

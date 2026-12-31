@@ -1062,7 +1062,7 @@ class SingleStepRunner(StepInputs):
                 )
                 # join Engram's staging BEFORE the launch: the step kernel occupies every WGP and spins on its peers, so
                 # no Engram work may be left queued behind it; the launch also reads the embedding rows. No collective
-                # runs on Engram's side stream, and this model builds no private one (``side_stream_collective=False``)
+                # runs on Engram's side stream, and this model builds no private one (``private_tp_collective=False``)
                 self._blocked_call = (
                     time.perf_counter(),
                     "Engram's side-stream join",

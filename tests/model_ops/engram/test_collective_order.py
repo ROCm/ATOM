@@ -166,17 +166,6 @@ def tbo_ubatches(run):
         run.log.current = previous
 
 
-def test_tbo_issues_nothing_on_the_private_gather(run):
-    # The micro-batches would issue the all-gather on the compute stream while
-    # the partner's reduce is on the comm stream: no cross-rank order.
-    # Unreachable (V4.1 TBO needs DP attention, whose TP group is one rank and
-    # builds no collective), so the TBO stage refuses it before any work.
-    with pytest.raises(RuntimeError, match="does not support TBO"):
-        run.rows.stage(tbo=True)
-    assert run.log == []
-    assert not run.staging._gather_pending
-
-
 def test_tbo_without_the_private_gather_keeps_every_collective_off_the_step(run):
     # what V4.1 TBO runs: DP attention, a one-rank TP group, no collective
     run.staging.collective = None
