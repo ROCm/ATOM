@@ -3600,6 +3600,7 @@ class BlockManager:
             seq.checkpoint_demand_declined = True
             demand = 0
         seq.checkpoint_demand_pos = demand
+        seq.checkpoint_demand_from = hit_tokens
         # Counted when the demand first appears rather than once per attempt —
         # otherwise one deferred request inflates the denominator the
         # convergence check above is read against. A separate marker from the
@@ -3835,6 +3836,15 @@ class BlockManager:
             # A position past the chain is one `_extend_hash_chain` could not
             # name — nothing to file it under, so it cannot be found again.
             if nblocks > len(hashes):
+                continue
+            # The demand's minimum was held against `pos`; snapping moved it.
+            if (
+                self.state_checkpoint_demand_min_tokens
+                and pos == seq.checkpoint_demand_pos
+                and pos not in (rung, seq.checkpoint_end_pos)
+                and snapped - seq.checkpoint_demand_from
+                < self.state_checkpoint_demand_min_tokens
+            ):
                 continue
             out[snapped] = hashes[nblocks - 1]
         return sorted(out.items())

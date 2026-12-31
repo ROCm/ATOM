@@ -4925,6 +4925,38 @@ def forward_midstep(bm: BlockManager, seq: Sequence) -> list[int]:
     return kept
 
 
+@pytest.mark.parametrize(
+    "prompt, grid, least, demand, kept",
+    [
+        # `BRANCH`'s demand at 28 clears the minimum at admission, but a 16-token
+        # snapshot grid files it at 16.
+        (BRANCH, 16, 16, 28, [16, 32]),
+        (BRANCH, 16, 17, 28, [32]),
+        # Resumes at 32, so the image at the snapped 40 saves 8, not 40.
+        (CONTINUATION, 8, 8, 44, [40, 48]),
+        (CONTINUATION, 8, 9, 44, [48]),
+        # The interval's rung is at 16 too: its image stays, whatever the minimum.
+        (PROMPT[:16] + list(range(900, 916)), 12, 13, 16, [12, 24]),
+    ],
+)
+def test_the_demand_minimum_is_held_after_a_midstep_snap(
+    monkeypatch, prompt, grid, least, demand, kept
+):
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(least))
+    coarse = StateTransfer.fork(MIN_FORK, readable_midstep=True, midstep_grid=grid)
+    bm = make_block_manager(
+        demand_config(), state_runtime=StateRuntime(transfer=coarse)
+    )
+    first = stateful_seq(PROMPT)
+    bm.allocate(first, bm.can_allocate(first))
+    forward_midstep(bm, first)
+
+    seq = stateful_seq(prompt)
+    bm.allocate(seq, bm.can_allocate(seq))
+    assert seq.checkpoint_demand_pos == demand
+    assert forward_midstep(bm, seq) == kept
+
+
 class TestMidstepCheckpoints:
     """Every rung of the ladder, kept inside one full-length forward.
 

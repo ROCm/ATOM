@@ -412,6 +412,8 @@ class Sequence:
         # `BlockManager._record_checkpoint_demand` at admission; this one is
         # read by `checkpoint_cut` and `checkpointers_at`, which must agree.
         self.checkpoint_demand_pos = 0
+        # Where the prompt resumed when the position above was written.
+        self.checkpoint_demand_from = 0
         # Which of the three demand counters this seq has already been put
         # against. `can_allocate` re-runs for a sequence the queue keeps
         # deferring, and the position above cannot serve as the marker for any
