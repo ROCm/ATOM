@@ -670,10 +670,22 @@ def test_a_load_waiting_for_the_lock_is_dropped_at_shutdown():
 def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it():
     mgr, sent = _manager(), []
     mgr.side_kv_sockets = (SimpleNamespace(send=sent.append),)
-    mgr.outputs_queue.put_nowait("first reply")
-    mgr.call_func("forward", "batch", wait_out=True)
+    for func_name in ("dummy_execution", "forward"):
+        mgr.outputs_queue.put_nowait("an earlier reply")
+        mgr.call_func(func_name, "batch", wait_out=True)
     mgr.while_forward = lambda: mgr.send_side_kv("load")
-    mgr.wake()  # runs the pass before the second reply is read
-    mgr.outputs_queue.put_nowait("second reply")
+    mgr.wake()  # runs the pass before the third reply is read
+    mgr.outputs_queue.put_nowait("third reply")
     mgr.call_func("forward", "batch", wait_out=True)
-    assert [pickle.loads(payload) for payload in sent] == [(1, "load")]
+    assert [pickle.loads(payload) for payload in sent] == [(2, "load")]
+
+
+def test_a_rank_counts_every_forward_it_runs():
+    proc = object.__new__(AsyncIOProc)
+    proc.label, proc.all_ranks_barrier = "rank 1", None
+    proc.runners = [SimpleNamespace(dummy_execution=lambda: None, forward=lambda: None)]
+    proc.get_func = Mock(
+        side_effect=[("dummy_execution", []), ("forward", []), ("exit", [])]
+    )
+    proc.busy_loop()
+    assert proc._num_forwards == 2
