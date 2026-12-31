@@ -187,6 +187,7 @@ def test_a_transfer_notifies_from_the_notifier_after_the_writes_it_announces(
     c._notifier = sp.Notifier(send)  # what `serve` starts
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", ",".join(map(str, h.partition)))
     h.req.update(src_block_ids=list(SRC), _deadline=time.monotonic() + 60)
+    c._await_release({"xfer-a": "xfer-a"})  # the save: it holds the source
     c._ack_write_request(h.req)  # the listener's, before it hands the transfer over
     worker = threading.Thread(target=c._execute_transfer, args=(h.req,))
     worker.start()
