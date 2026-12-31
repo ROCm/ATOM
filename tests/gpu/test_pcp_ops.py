@@ -342,6 +342,9 @@ def test_v4_rank_paged_prefill_indices_match_the_whole_batch(monkeypatch, ws, pa
         pos_run = torch.from_numpy(np.r_[pos_l, np.zeros(pad, pos_l.dtype)])
         cls._apply_pcp_reindex(builder, local, pos_run, 3, 3, n, n + pad, cu_l, **kw_l)
         _assert_rank_segments(local, whole, n, ws, rank, running=n + pad)
+        # The window write's map stays whole, out to the gathered rows.
+        gathered = pu.pcp_pad_len(n + pad, ws)
+        assert local.swa_batch_ids.tolist() == bid.tolist() + [-1] * (gathered - n)
 
 
 def _v4_tbo_step(builder, v4):
