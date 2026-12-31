@@ -59,10 +59,13 @@ from atom.utils.distributed.utils import (
     stateless_destroy_torch_distributed_process_group,
 )
 from atom.utils.gc_utils import (
+    activate_worker_gc,
     freeze_gc_heap,
     maybe_attach_gc_debug_callback,
     tune_gc,
     unfreeze_gc_heap,
+    worker_gc_on_idle,
+    worker_gc_on_step,
 )
 
 logger = logging.getLogger("atom")
@@ -412,9 +415,12 @@ class EngineCore:
 
         The workers are driven from here because only the caller knows warmup
         is over -- weights, compile and capture all land via RPCs it sends, and
-        `--enforce-eager` skips the capture step entirely.
+        `--enforce-eager` skips the capture step entirely. When
+        `ATOM_DISABLE_WORKER_GC=1` and the heap freeze succeeds, also arms
+        `SyncWorkerGCController` in this engine and each worker.
         """
         freeze_gc_heap(self._process_name)
+        activate_worker_gc(self._process_name)
         try:
             self.runner_mgr.call_func("freeze_gc_heap", wait_out=True)
         except Exception as e:  # noqa: BLE001 - never fail startup over this
@@ -738,6 +744,7 @@ class EngineCore:
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
                     self.scheduler.engine_stats.note_idle(now)
+                    worker_gc_on_idle(now)
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -750,11 +757,14 @@ class EngineCore:
                     if self._process_engine_step():
                         self.scheduler.engine_stats.note_busy(now)
                         self.scheduler.engine_stats.bump_step()
+                        worker_gc_on_step()
                     else:
                         self.scheduler.engine_stats.note_idle(now)
+                        worker_gc_on_idle(now)
                         yield_gil()
                 else:
                     self.scheduler.engine_stats.note_idle(now)
+                    worker_gc_on_idle(now)
                     if self.has_pending_kv_work():
                         # As the DP idle path: the last batch's checkpoint
                         # copies complete in the next `schedule()`, which an
@@ -1550,6 +1560,7 @@ class DPEngineCoreProc(EngineCore):
                 if global_held:
                     # Already engine-wide, which is what `note_idle` wants.
                     self.scheduler.engine_stats.note_idle(now)
+                    worker_gc_on_idle(now)
                     self._report_held_kv_work()
                     time.sleep(0.01)
                     continue
@@ -1558,6 +1569,7 @@ class DPEngineCoreProc(EngineCore):
                     # Global, not local: a locally idle rank reaching the pair
                     # below is running a dummy for its peers, which is work.
                     self.scheduler.engine_stats.note_idle(now)
+                    worker_gc_on_idle(now)
                     if self.scheduler.prefill_delayer is not None:
                         self.scheduler.prefill_delayer.notify_idle()
                     # The PAGE checkpoint copies the last batch issued complete
@@ -1586,6 +1598,7 @@ class DPEngineCoreProc(EngineCore):
                 # After the pair, so the idle rank's dummy counts too: that is
                 # what keeps every rank's step number equal. See `bump_step`.
                 self.scheduler.engine_stats.bump_step()
+                worker_gc_on_step()
                 if gate is not None:
                     gate.busy_round_done()
         finally:

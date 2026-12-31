@@ -197,7 +197,13 @@ from atom.utils.forward_context import (
     set_forward_context,
     set_kv_cache_data,
 )
-from atom.utils.gc_utils import freeze_gc_heap, gc_paused
+from atom.utils.gc_utils import (
+    activate_worker_gc,
+    freeze_gc_heap,
+    gc_paused,
+    unfreeze_gc_heap,
+    worker_gc_on_step,
+)
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
 from atom.utils.region_graph import (
     FixedGraph,
@@ -1647,6 +1653,7 @@ class ModelRunner:
         if not self.still_running:
             return
         self.still_running = False
+        unfreeze_gc_heap()
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
@@ -2510,13 +2517,17 @@ class ModelRunner:
         return int(pool + len(sizes) * 0.2 * (1 << 30))
 
     def freeze_gc_heap(self) -> int:
-        """RPC target: freeze this worker's startup heap. Pauses here reached
-        979 ms, the largest of any process.
+        """RPC target: freeze this worker's startup heap and arm optional
+        synchronized worker GC (`ATOM_DISABLE_WORKER_GC=1`) when frozen. Pauses
+        here reached 979 ms, the largest of any process.
 
         The count is returned because `busy_loop` replies only `if out is not
         None` -- an RPC target returning None hangs its `wait_out=True` caller.
         """
-        return freeze_gc_heap(worker_process_name(self.config, self.rank))
+        name = worker_process_name(self.config, self.rank)
+        total = freeze_gc_heap(name)
+        activate_worker_gc(name)
+        return total
 
     def _local_checkpoint_spec(
         self, transfer, slot_bytes: int
@@ -4940,6 +4951,7 @@ class ModelRunner:
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
+            worker_gc_on_step()
             if not pp_non_last and batch.flush_prev:
                 # This step samples nothing and a held request's output is
                 # owed (`ScheduledBatch.flush_prev`): hand back the previous
@@ -4970,6 +4982,7 @@ class ModelRunner:
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
+        worker_gc_on_step()
         return fwd_output
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
@@ -6377,6 +6390,7 @@ class RapidServeModelRunner(ModelRunner):
 
         self._record_forward_vars_event()
         reset_forward_context()
+        worker_gc_on_step()
         return fwd_output
 
     # ------------------------------------------------------------------
@@ -6725,4 +6739,5 @@ class RapidServeModelRunner(ModelRunner):
         stream.synchronize()
         self._record_kv_cache_ready(batch)
         reset_forward_context()
+        worker_gc_on_step()
         return sampled_cpu
