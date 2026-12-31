@@ -35,7 +35,7 @@ from atom.models.deepseek_v4 import (
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
-from .attention import Attention
+from .attention import Attention, SplitProfileAttention
 from .config import build_attention_topology
 from .layers import converted_linear_config, converted_linear_spec
 from .moe import MoE
@@ -58,7 +58,10 @@ class Block(nn.Module):
     ):
         super().__init__()
         self.layer_name = f"v41.layers.{spec.layer_id}"
-        self.attn = self.attention_cls(
+        attention_cls = self.attention_cls
+        if attention_cls is Attention and envs.ATOM_DSV41_PROFILE_SPLIT:
+            attention_cls = SplitProfileAttention
+        self.attn = attention_cls(
             config, spec, compress_stream=compress_stream, index_stream=index_stream
         )
         # FusedMoE names its parameters from this prefix, so it has to match the

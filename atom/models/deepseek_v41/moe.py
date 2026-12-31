@@ -44,6 +44,7 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v4 import DeepseekV4Args
 from atom.models.deepseek_v4 import MoE as V4MoE
 from atom.models.deepseek_v41.config import FP4PTPC_RECIPE
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
 
@@ -90,6 +91,9 @@ class MoE(V4MoE):
         )
 
         self.experts.custom_routing_function = self._topk
+        if envs.ATOM_DSV41_PROFILE_SPLIT:
+            self.experts.fused_route = None
+            return
         # `_topk` on a text-only step (its bias and scaling factor), in one
         # launch with the placement: `FusedRoute` at decode widths, else, where
         # EPLB places the layer, aiter's top-k writing the physical slots.
