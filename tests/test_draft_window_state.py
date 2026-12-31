@@ -89,7 +89,7 @@ def _runner(max_bs=4, cols=12, tokens=64):
     )
 
 
-def _query(var, lengths, running_bs, running_tokens):
+def _query(var, lengths, running_bs, running_tokens, is_padding=False):
     """A step's query layout, as `prepare_query_metadata` stages it."""
     build_query_layout(
         np.asarray(lengths, dtype=np.int32),
@@ -97,6 +97,7 @@ def _query(var, lengths, running_bs, running_tokens):
         running_tokens,
         cu_seqlens_q=var["cu_seqlens_q"].np,
         batch_ids=var["batch_id_per_q_token"].np,
+        is_padding=is_padding,
     )
 
 
@@ -520,12 +521,13 @@ def _random_step(rng, var, max_bs, max_tokens):
     total = int(lengths.sum())
     running_tokens = min(total + int(rng.integers(0, 6)), max_tokens)
     query = lengths
-    if not scheduled_bs and not decode:
+    is_padding = not scheduled_bs and not decode
+    if is_padding:
         running_tokens = max(running_tokens, 1)
         query = np.array([running_tokens], dtype=np.int32)  # a padding request
     var["positions"].np[:] = rng.integers(0, 1 << 20, size=max_tokens)
     var["batch_id_per_q_token"].np[:] = rng.integers(-1, max_bs, size=max_tokens)
-    _query(var, query, running_bs, running_tokens)
+    _query(var, query, running_bs, running_tokens, is_padding)
     cu = var["cu_seqlens_q"].np
     if decode:
         context = lengths + rng.integers(0, 400, size=scheduled_bs)
