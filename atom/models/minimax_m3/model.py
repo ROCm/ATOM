@@ -57,6 +57,10 @@ from atom.models.utils import (
     pp_holds_embedding,
 )
 from atom.quant_spec import effective_layer_quant
+from atom.model_ops.fused_moe.expert_layout import (
+    load_expert_relabel,
+    relabel_rows_on_load,
+)
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
 from atom.utils.region_graph import token_graph
@@ -319,6 +323,16 @@ class MiniMaxM3MoE(nn.Module):
             quant_config=None,
             prefix=f"{prefix}.gate",
         )
+        # ATOM_EXPERT_PLACEMENT: new ids for this layer's routed experts, so the EP
+        # rank owning id // experts_per_rank serves each. The router's rows and
+        # the routing bias move with the experts; a fused shared expert does not.
+        relabel = load_expert_relabel(
+            envs.ATOM_EXPERT_PLACEMENT, prefix, config.num_local_experts
+        )
+        if relabel is not None:
+            relabel_rows_on_load(self.gate.weight, relabel)
+            if self.e_score_correction_bias is not None:
+                relabel_rows_on_load(self.e_score_correction_bias, relabel)
         # The checkpoint stores router weights as fp32, but routing tolerates bf16
         # logits. Let the weight loader cast once instead of casting every forward.
 
@@ -338,6 +352,7 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             config=config,
             shared_expert_prefix=f"{prefix}.shared_experts",
+            expert_relabel=relabel,
         )
         if hasattr(self.experts.quant_method, "intermediate_pad"):
             # MiniMax-M3 pads expert weights at load time; computing the full
