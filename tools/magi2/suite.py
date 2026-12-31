@@ -149,7 +149,9 @@ def keep(_module, inputs, kw, out):
     seen[0] += 1
 
 
-generate(FULL, 2.0, "warmup")
+# As the server does. A short clip would not reach every GPU: the first decode on
+# each one takes more memory than any later one.
+runner.warmup()
 hook = None if args.ref else dit.register_forward_hook(keep, with_kwargs=True)
 result["speed"] = generate(FULL, LARGEST.duration_seconds, "full")
 if hook is not None:
