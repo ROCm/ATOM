@@ -18,7 +18,7 @@ from test_umbp_pool_connector import transfer
 from test_umbp_pool_scheduler import _config, _scheduler, ranks
 
 from atom.config import KVEventsConfig
-from atom.distributed.kv_events import BlockRemoved
+from atom.distributed.kv_events import BlockRemoved, BlockStored
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.prefill_order import ReservedOrder, choose_prefill_order
@@ -38,7 +38,7 @@ class Job(Future):
         if not self.done():
             try:
                 self.set_result(self.call())
-            except RuntimeError as exc:
+            except (OSError, RuntimeError) as exc:
                 self.set_exception(exc)
         return super().result(timeout)
 
@@ -53,7 +53,7 @@ class Jobs(list):
 
     def run(self):
         while self:
-            with suppress(RuntimeError):
+            with suppress(OSError, RuntimeError):
                 self.pop(0).result()
 
 
@@ -193,9 +193,13 @@ def test_admission_reaches_one_reserved_behind_many(make, monkeypatch):
         b.sched.kv_connector, "admission_ready", lambda seq: seq.id in ready
     )
     b.sched.extend(seqs)
-    b.hold_admission()
+    b.sched.max_num_seqs = 0
+    b.sched.schedule()
     assert reserved(b, seqs) == [3]
     ready = {seqs[-1].id}
+    b.sched.schedule()
+    assert reserved(b, seqs) == [3, 19]  # what is under way for it goes on
+    b.sched.max_num_seqs = 8
     b.hold_admission()
     assert reserved(b, seqs) == [19]
     b.step()
@@ -230,7 +234,10 @@ def resumes_at(monkeypatch):
     return cut
 
 
-def test_two_that_cannot_resume_from_what_they_hold_do_not_deadlock(make, resumes_at):
+@pytest.mark.parametrize("cleared", [False, True])
+def test_two_that_cannot_resume_from_what_they_hold_do_not_deadlock(
+    make, resumes_at, cleared
+):
     """Each holds 24 of the 60 blocks and needs 25 others."""
     _, b = make()
     seqs = [request(i, 24, 2) for i in (1, 2)]
@@ -242,7 +249,11 @@ def test_two_that_cannot_resume_from_what_they_hold_do_not_deadlock(make, resume
     b.hold_admission()
     # One was refused. It reserves again, but holds nothing.
     assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 24
+    if cleared:  # what they could not resume from is gone
+        b.bm.clear_cache()
+        assert not b.bm.prefix_copies._refused
     b.run(*seqs)
+    assert not b.bm.prefix_copies._refused
 
 
 def test_one_that_lacks_only_a_state_slot_keeps_what_it_holds(make, monkeypatch):
@@ -270,6 +281,10 @@ def test_an_abort_or_a_cleared_cache_gives_everything_back(make, stage):
         b.bm.clear_cache()
     else:
         seq.status = SequenceStatus.ABORTED
+        if stage == "asked":
+            b.sched.max_num_seqs = 8
+            b.sched.schedule()
+            assert not b.asks[0].done()  # nobody waits for it
         b.step()
         b.step()
         b.sched.add(seq := request(1, 24, 2))
@@ -307,15 +322,34 @@ def test_an_answer_from_before_a_clear_starts_no_copy(make):
     assert b.kv.umbp.blocks_fetched == 0 and b.bm.prefix_copies.is_reserved(seq)
 
 
-def test_what_is_computed_here_meanwhile_is_held_too(make):
-    """The index names the other request's blocks then, which it lets go of."""
+def test_one_whose_copy_was_cleared_is_copied_for_again(make):
     store, b = make()
     put(store, 1, 24)
     b.sched.add(seq := request(1, 24, 2))
     b.hold_admission(steps=1)
+    assert b.kv.fetch_size(seq.id) == 24
+    b.bm.clear_cache()
+    assert b.run(seq) == [24]
+
+
+@pytest.mark.parametrize("asked, kept", [(True, 0), (False, 1)])
+def test_what_is_computed_here_meanwhile_is_held_too(make, asked, kept):
+    """While its ask is out, or its copy under way. The index names the other
+    request's blocks then, which it lets go of."""
+    store, b = make()
+    put(store, 1, 24)
+    b.sched.add(seq := request(1, 24, 2))
+    if asked:
+        b.sched.max_num_seqs = 0
+        b.sched.schedule()
+        b.sched.max_num_seqs = 8
+    else:
+        b.hold_admission(steps=1)
     put(b.bm, 1, 12)
     b.bm.poll_shared_fetches()
-    assert b.bm.prefix_copies.stats()["blocks_kept_for_waiting"] == 1
+    b.asks.run()
+    b.bm.poll_shared_fetches()
+    assert b.bm.prefix_copies.stats()["blocks_kept_for_waiting"] == kept
     b.copies.run()
     b.bm.poll_shared_fetches()
     put(b.bm, 1, 24)
@@ -326,7 +360,8 @@ def test_what_is_computed_here_meanwhile_is_held_too(make):
 
 def test_what_is_told_of_it(make, caplog):
     """The pressure line; and the first block nobody holds to the event stream,
-    but not of a media-seeded chain. An abort before the answer leaves nothing."""
+    but not of a media-seeded chain. After an abort a copy in flight is still told
+    when it lands, and an ask that has not answered leaves nothing."""
     store, b = make(kv_events_config=KVEventsConfig(True, "null"))
     b.kv.umbp.reports_misses = True
     put(store, 1, 24)
@@ -339,6 +374,7 @@ def test_what_is_told_of_it(make, caplog):
     assert "3 waiting requests: 0 blocks held, 14 kept free" in caplog.text
     removed = [e for e in b.bm.take_events() if isinstance(e, BlockRemoved)]
     assert [len(event.block_hashes) for event in removed] == [2]
+    b.sched.abort_request(seqs[0].id)
     b.sched.add(gone := request(4, 6))
     b.sched.max_num_seqs = 0
     b.sched.schedule()
@@ -346,15 +382,8 @@ def test_what_is_told_of_it(make, caplog):
     b.sched.max_num_seqs = 8
     b.run()
     assert not b.bm._shared_fetches
-
-
-def test_one_that_owns_its_blocks_needs_no_reservation(make):
-    _, b = make()
-    b.bm.allocate(seq := request(1, 6), 0)
-    b.sched.add(seq)
-    assert not b.bm.shared_prefix_pending(seq)
-    b.hold_admission()
-    assert reserved(b, [seq]) == []
+    stored = [e for e in b.bm.take_events() if isinstance(e, BlockStored)]
+    assert [len(event.block_hashes) for event in stored].count(24) == 1
 
 
 @pytest.mark.parametrize("seed", range(24))
@@ -383,13 +412,13 @@ def test_random_load_every_request_runs_on_all_the_pools_had(make, resumes_at, s
     assert all(hit >= n for hit, n in zip(b.run(*want), want.values(), strict=True))
 
 
-DECODE = {
-    "kv_connector": "multi",
-    "connectors": [
+DECODE, TIER = (
+    {"kv_connector": "multi", "connectors": [other, transfer()]}
+    for other in (
         {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
-        transfer(),
-    ],
-}
+        {"kv_connector": "lmcache_offload", "kv_role": "offload"},
+    )
+)
 
 
 @pytest.mark.parametrize(
@@ -399,6 +428,7 @@ DECODE = {
         ({"scheduler_delay_factor": 0.5}, "--scheduler-delay-factor"),
         ({"enable_mixed_prefill_decode": True}, "--enable-mixed-prefill-decode"),
         ({"kv_transfer_config": DECODE}, "P/D decode server"),
+        ({"kv_transfer_config": TIER}, "KV offload tier"),
         ({"kv_transfer_config": None}, "no KV pool that copies"),
         ({"kv_transfer_config": transfer(fetch=False)}, "fetch off"),
         ({"kv_transfer_config": transfer(share_ratio=0.5)}, "share ratio below 1"),
@@ -421,3 +451,11 @@ def test_a_server_it_is_not_for_runs_without_it_and_refuses_a_value(
     monkeypatch.setenv("ATOM_POOL_RESERVE_PASSES", "3")
     with pytest.raises(ValueError, match=message):
         choose_prefill_order(sched, config)
+
+
+def test_a_prefill_server_beside_a_decode_server_reserves(monkeypatch):
+    monkeypatch.delenv("ATOM_POOL_RESERVE_PASSES", raising=False)
+    producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    multi = {"kv_connector": "multi", "connectors": [producer, transfer()]}
+    config = _config(enable_rapidserve=False, kv_transfer_config=multi)
+    assert isinstance(choose_prefill_order(None, config), ReservedOrder)

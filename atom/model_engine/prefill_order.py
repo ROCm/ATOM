@@ -563,11 +563,11 @@ class ReservedOrder(ArrivalOrder):
     def _reserve(self, sched: Scheduler) -> None:
         reservations = sched.block_manager.prefix_copies
         for seq in sched.waiting:
-            # Decode took back its room for this one: it may have it for a
-            # later one first, which needs what is held here.
-            if (
-                reservations.is_reserved(seq)
-                and not reservations.is_pending(seq)
+            # Aborted in place; or decode took back its room for this one, and
+            # may have it for a later one first, which needs what is held here.
+            if reservations.is_reserved(seq) and (
+                seq.status == SequenceStatus.ABORTED
+                or not reservations.is_pending(seq)
                 and sched._held_at_admission_gate(seq)
             ):
                 reservations.drop(seq)
@@ -577,8 +577,10 @@ class ReservedOrder(ArrivalOrder):
             if left <= 0:
                 break
             if not reservations.is_reserved(seq):
-                if seq.block_table or not sched._is_admittable_prefill(seq):
+                if not sched._is_admittable_prefill(seq):
                     continue
+                if sched.block_manager.kv.fetch_pending(seq.id):
+                    continue  # asked for before the cache was cleared; ask anew
                 if sched._held_at_admission_gate(seq):
                     continue
                 if not reservations.reserve(seq):
@@ -593,25 +595,16 @@ class ReservedOrder(ArrivalOrder):
             return False
         reservations = sched.block_manager.prefix_copies
         left = sched.max_num_batched_tokens - sched._partial_prefill_remaining_tokens()
-        for seq in ready:
-            if reservations.is_reserved(seq):
-                left -= reservations.num_new_tokens(seq)
-        return left > 0
+        return left > sum(map(reservations.num_new_tokens, ready))
 
 
 def _reserved_order(config: Config, others: list[str]) -> ReservedOrder | None:
     """`ReservedOrder` on a server it is for, None on any other or with
     ATOM_POOL_RESERVE_PASSES=0. Refuses a value set on a server it is not for."""
-    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-
     passes = envs.ATOM_POOL_RESERVE_PASSES
     if passes == 0:
         return None
-    pool = dict(KVConnectorFactory.leaf_connectors(config) or ()).get("umbp_pool")
-    if pool is None:
-        refusal = "no KV pool that copies from other ranks (umbp_pool)"
-    else:
-        refusal = _reservation_refusal(config, pool.kv_transfer_config, others)
+    refusal = _reservation_refusal(config, others)
     if refusal is None:
         return ReservedOrder(_RESERVE_PASSES if passes is None else passes)
     if passes is None:
@@ -619,16 +612,25 @@ def _reserved_order(config: Config, others: list[str]) -> ReservedOrder | None:
     raise ValueError(f"ATOM_POOL_RESERVE_PASSES does not apply with {refusal}")
 
 
-def _reservation_refusal(config: Config, pool: dict, others: list[str]) -> str | None:
-    """Why waiting requests cannot reserve in the `umbp_pool` that `pool`
-    configures, or None."""
-    from atom.kv_transfer.disaggregation.factory import pd_transfer_config
+def _reservation_refusal(config: Config, others: list[str]) -> str | None:
+    """Why the waiting requests of this server do not reserve, or None."""
+    from atom.kv_transfer.disaggregation.factory import (
+        KVConnectorFactory,
+        pd_transfer_config,
+    )
     from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
 
-    settings = UmbpPoolSettings.from_transfer_config(pool)
+    leaves = dict(KVConnectorFactory.leaf_connectors(config) or ())
+    if "umbp_pool" not in leaves:
+        return "no KV pool that copies from other ranks (umbp_pool)"
+    settings = UmbpPoolSettings.from_transfer_config(
+        leaves["umbp_pool"].kv_transfer_config
+    )
     pd = pd_transfer_config(config.kv_transfer_config) or {}
-    # On a P/D decode server prompts are received: no step to be ahead of. Below a
-    # share ratio of 1 demotions take blocks that no reservation counts.
+    # On a P/D decode server prompts are received: no step to be ahead of. An
+    # offload tier gives blocks to waiting requests by rules of its own, and below
+    # a share ratio of 1 demotions take some: no reservation counts those.
+    has_tier = any(map(KVConnectorFactory.is_offload_backend, leaves))
     receives = pd.get("kv_role", "kv_producer") != "kv_producer"
     for applies, refusal in (
         (others, " and ".join(others)),
@@ -636,6 +638,7 @@ def _reservation_refusal(config: Config, pool: dict, others: list[str]) -> str |
         (config.scheduler_delay_factor > 0, "--scheduler-delay-factor"),
         (config.enable_mixed_prefill_decode, "--enable-mixed-prefill-decode"),
         (receives, "a P/D decode server"),
+        (has_tier, "a KV offload tier"),
         (not settings.fetch, "fetch off in the umbp_pool"),
         (settings.share_ratio < 1, "a umbp_pool share ratio below 1"),
         (not config.enable_prefix_caching, "prefix caching off"),

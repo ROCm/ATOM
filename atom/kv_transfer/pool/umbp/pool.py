@@ -627,10 +627,10 @@ class UmbpL1Pool(KVBlockPool):
         if no other pool held more; raising would end the engine."""
         try:
             return answer()
-        except RuntimeError as exc:
+        except Exception:
             self.probe_failures += 1
-            message = "UMBP pool %s: a probe of the other pools failed (%s; %d so far)"
-            logger.warning(message, self.pool_id, exc, self.probe_failures)
+            message = "UMBP pool %s: a probe of the other pools failed (%d so far)"
+            logger.warning(message, self.pool_id, self.probe_failures, exc_info=True)
             return None
 
     def _probe(self, keys: list[bytes]) -> int:

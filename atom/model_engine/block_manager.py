@@ -1844,9 +1844,9 @@ class BlockManager:
     ) -> None:
         """Have the pool bring in `seq`'s prompt from the group's pools or the
         store under them, with the pool's `fetch_async` or `ask_async` where it
-        copies in the background (`PrefixCopies` says when). The blocks
-        arrive free and indexed, so the walk that follows hits them like any
-        local prefix and `allocate` claims them. Only the part of the chain
+        copies in the background. `PrefixCopies` says when, and whether the blocks,
+        which arrive free and indexed, are held until `allocate` claims them like
+        any local prefix. Only the part of the chain
         past the local hit is asked for, and never the last hash block, which
         the walk does not match either.
         """

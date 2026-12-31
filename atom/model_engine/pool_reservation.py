@@ -9,8 +9,9 @@ What is copied in lands in free cached blocks. With more requests waiting than
 the pool can hold prefixes for, the next copies evict it before its request runs,
 which computes it again. With `PoolReservations` a request first reserves all it
 will need, or nothing: its prefix here is held, what is copied in is held as it
-lands, and the blocks of its new tokens stay free, counted. It can then always
-run.
+lands, and the blocks of its new tokens stay free, counted. No other waiting
+request takes them. A running one may, where the engine decodes too: it comes
+first, and the request waits, with what it holds, until there is room again.
 """
 
 from __future__ import annotations
@@ -85,10 +86,7 @@ class PoolReservations(PrefixCopies):
         pass
 
     def is_pending(self, seq: Sequence) -> bool:
-        # One with blocks was admitted before (parked for a tier load).
-        return not seq.block_table and (
-            not self.is_reserved(seq) or self.kv.fetch_pending(seq.id)
-        )
+        return not self.is_reserved(seq) or self.kv.fetch_pending(seq.id)
 
     def reserve(self, seq: Sequence) -> bool:
         """Reserve all `seq` needs and start copying what of its prefix other
@@ -115,15 +113,16 @@ class PoolReservations(PrefixCopies):
         return seq.id in self._reservations
 
     def num_new_tokens(self, seq: Sequence) -> int:
-        """Tokens reserved `seq` has to compute, as far as is known: what may
-        still be copied for it counts until it has landed."""
+        """Tokens reserved `seq` has to compute, as far as is known: what other
+        pools may hold counts until its copy is under way."""
         new_blocks = self._to_take(self._reservations[seq.id])
         return new_blocks * self.block_manager.hash_block_size
 
     def _to_take(self, reservation: _Reservation) -> int:
         """Blocks its admission has still to take from the free ones."""
         copying = self.kv.fetch_size(reservation.seq.id)
-        return reservation.num_blocks - len(reservation.held) - copying
+        # A block computed here since the ask is held and copied too.
+        return max(0, reservation.num_blocks - len(reservation.held) - copying)
 
     def kept_from(self, seq: Sequence, num_new_blocks: int) -> int:
         # Those kept for others, once it needs more than its own keeps for it.
@@ -168,13 +167,15 @@ class PoolReservations(PrefixCopies):
     def clear(self) -> None:
         for reservation in list(self._reservations.values()):
             self.drop(reservation.seq)  # it holds the old content
+        self._refused.clear()  # so did the hits they could not resume from
 
     def refuse(self, seq: Sequence) -> None:
         """Reserved `seq` was not admitted for want of room. When it resumes from
         less than it holds (no state for the whole hit), it needs new blocks
         beside those, and several such requests would keep each other out for
-        good, each by what it holds. So from now on it holds nothing, and all
-        its blocks are kept free for it. Any other waits with what it has."""
+        good, each by what it holds. So it lets go, and when it reserves again it
+        holds nothing and all its blocks are kept free for it. Any other waits
+        with what it has."""
         reservation = self._reservations.get(seq.id)
         if reservation is not None and reservation.falls_short:
             self.drop(seq)

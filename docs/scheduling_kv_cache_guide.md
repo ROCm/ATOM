@@ -124,16 +124,16 @@ A new prefill is scheduled only when the earliest waiting request has waited lon
 By default a prefill step goes to a rank's requests in arrival order: the next
 chunks of the long prompts in progress, then the waiting queue. Under a mixed
 load a short request then waits a step for every long prompt ahead of it.
-With a KV pool that copies prefixes from other ranks (`umbp_pool`) the requests
-whose copy is here go ahead of those that wait for theirs or for room.
+Where waiting requests reserve their place in a KV pool that copies prefixes from
+other ranks (`ReservedOrder`), those whose copy is here go ahead of the others.
 
 The scheduler asks one object for that order, chosen when it is built
 (`atom/model_engine/prefill_order.py`): `ArrivalOrder`; with
 `ATOM_PREFILL_SHORT_FIRST_ROWS=N` (0 = off) `ShortFirstOrder`, described here;
 or, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` or `ATOM_SCHED_PARTIAL_RESERVE_TOKENS`,
 `ShortestFirstAdmission` (see their rows in `environment_variables.md`). With
-`umbp_pool` at a share ratio of 1 and none of these set it is `ReservedOrder`
-(`ATOM_POOL_RESERVE_PASSES`, on by default there). It asks each
+none of these set and a `umbp_pool` it is `ReservedOrder`, on the servers the row
+of `ATOM_POOL_RESERVE_PASSES` names. It asks each
 step, before it admits from the waiting queue and after. `ShortFirstOrder` orders one
 rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched.
@@ -196,7 +196,7 @@ The scheduler fully deallocates the victim's blocks and re-prefills it from `wai
 
 **Parked partial prefills** follow the same rule. `_park_ready_offload_partial_prefills` moves a running sequence that the connector asks to park for a load (`should_park_partial_prefill_for_load`, e.g. a partial prefill that has reached a handoff boundary with a load pending) back to `waiting` as `WAITING_FOR_REMOTE_KVS`. It is inserted at `_behind_settled_resumes()` (parked requests keep their relative order), which is behind the leading settled resumes only when the connector is an offload tier and index 0 otherwise, instead of always at the front, so that they do not stand in front of a settled resume, as admission and its probes read the queue in order.
 
-Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting` (except `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs every tick, keeps parked loads behind and keeps a preemption victim ahead of the requests it sorts, and `ReservedOrder`, which every tick puts the requests that can be admitted ahead of those that wait for their place in the pool or their copy); `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
+Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting` (except `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs every tick, keeps parked loads behind and keeps a preemption victim ahead of the requests it sorts, and `ReservedOrder`, which every tick puts the requests whose place in the pool and copy are here ahead of those that wait for either); `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
 
 **Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, `--enable-dwdp`, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
 

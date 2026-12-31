@@ -251,7 +251,7 @@ class KVBlockPool(ABC):
     ) -> list[tuple[Hashable, list[int]]]:
         """Index what finished background copies brought in. Once per
         scheduling pass, before any prefix walk. For each owner whose copy
-        finished: which of the hashes it asked for are now indexed, by their
+        finished, or whose ask brought none: which of the hashes it asked for are now indexed, by their
         position among them. `wait_asks`: wait for the answers still out
         (`ask_async`), not for the copies."""
         return []

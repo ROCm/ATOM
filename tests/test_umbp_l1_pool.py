@@ -195,7 +195,7 @@ class FakeL1:
         pool = self.pools[pool_id]
         if probe_only:
             if self.fail_probe:
-                raise RuntimeError("Deadline Exceeded")
+                raise OSError("Deadline Exceeded")
             available = 0
             for key in keys:
                 if key not in pool["index"] and self._source(pool_id, key) is None:
