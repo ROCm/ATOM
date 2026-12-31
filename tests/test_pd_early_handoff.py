@@ -637,8 +637,11 @@ def test_pending_notice_does_not_answer_reused_id_without_its_allocation(
     assert not p._early_answer.sent
     save = p.build_connector_meta().reqs_to_save[replacement.id]
     assert (save.transfer_id, save.local_block_ids) == ("new", [1])
+    replacement.block_table = new_block_table([2])
     p.note_scheduled_tokens({replacement.id: replacement}, [1])
     assert p._early_answer.sent == ["new"] and not p._pending_early_answers
+    # The stale callback left the replacement's snapshot: its change is named.
+    assert p.build_connector_meta().reqs_to_save[replacement.id].local_block_ids == [2]
 
 
 def test_later_prefill_steps_do_not_iterate_the_batch(monkeypatch, seq_factory):
