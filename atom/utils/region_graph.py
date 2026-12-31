@@ -43,7 +43,7 @@ from typing import Any, ClassVar
 import torch
 
 from atom.distributed.nccl_watchdog import drain_nccl_works
-from atom.utils import forward_context, weak_ref_tensor, weak_ref_tensors
+from atom.utils import envs, forward_context, weak_ref_tensor, weak_ref_tensors
 from atom.utils.gc_utils import gc_paused
 from atom.utils.graph_holders import register_graph_holder
 
@@ -518,6 +518,15 @@ def _retire_pool(pool) -> None:
     a fresh one. The holders still alive keep theirs."""
     if TokenGraph._pool == pool:
         TokenGraph._pool = None
+
+
+def prefill_token_buckets(limit: int) -> list[int]:
+    """The prefill buckets to record: those of `ATOM_TOKEN_GRAPH_SIZES` a step
+    of ``limit`` tokens can fill, largest first (`TokenGraph`: the first
+    recording sizes every bucket's input)."""
+    return sorted(
+        {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
+    )
 
 
 class TokenGraph:

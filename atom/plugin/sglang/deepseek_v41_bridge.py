@@ -2675,8 +2675,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
     from aiter.dist.parallel_state import graph_capture
 
     from atom.plugin.sglang.runtime.context import plugin_runtime_scope
-    from atom.utils import envs
-    from atom.utils.region_graph import TokenGraph
+    from atom.utils.region_graph import TokenGraph, prefill_token_buckets
 
     builder = get_deepseek_v41_builder()
     wrapper = model_runner.model
@@ -2693,11 +2692,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
             "decoder bounded replay (its aux taps sit inside the recorded unit)"
         )
         return ()
-    limit = _prefill_chunk_budget(builder)
-    sizes = sorted(
-        {int(n) for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < int(n) <= limit},
-        reverse=True,
-    )
+    sizes = prefill_token_buckets(_prefill_chunk_budget(builder))
     if not sizes:
         return ()
     ids = _PREFILL_GRAPHS.ids_buffer(sizes[0], builder.cache.backing.device)
