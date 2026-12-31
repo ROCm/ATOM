@@ -162,6 +162,9 @@ class Twins:
             except AssertionError as error:
                 answer = str(error)
             kv = bm.kv
+            for order in (getattr(kv, half, ()) for half in ("_cached", "_protected")):
+                # what `_take_free` and `take_fresh` rely on
+                assert all(b in kv._free and kv.blocks[b].hash != -1 for b in order)
             blocks = map(kv.block, range(kv.num_blocks))
             images = getattr(bm.paged_state_checkpoints, "store", None)
             outcomes.append(
@@ -374,13 +377,12 @@ def test_an_image_that_is_not_ready_goes_with_its_hash(monkeypatch, filed):
 
 
 @pytest.mark.parametrize("image", ["waiting to be stored", "ready"])
-def test_a_run_of_evictions_is_refused_while_an_image_is_held(monkeypatch, image):
-    """An eviction gives up the image filed under its hash. A run does not look
-    for one, so it must not be told to the store while there is any."""
+def test_unindex_many_gives_up_the_images_of_its_hashes(monkeypatch, image):
+    """As `unindex` of each does; without an image it only tells the change log."""
     bm = _manager(monkeypatch, "page checkpoints", 40)
     images = bm.paged_state_checkpoints
     changes = images.store.generation
-    images.unindex_many([11, 12, 13])
+    images.unindex_many((11, 12, 13))
     assert images.store.changed_since(changes) == {11, 12, 13}
     assert images.store.changed_since(changes + 1) == {12, 13}
 
@@ -390,10 +392,11 @@ def test_a_run_of_evictions_is_refused_while_an_image_is_held(monkeypatch, image
     if image == "ready":
         _run_batch(bm)
     assert images.store.hash_to_checkpoint or image != "ready"
+    assert images.has_image
     changes = images.store.generation
-    with pytest.raises(AssertionError):
-        images.unindex_many([14])
-    assert images.store.generation == changes
+    images.unindex_many((14, *bm.prefix_hash_chain(seq, [], 8)))
+    assert not images.has_image and images.checkpoints_orphaned == 1
+    assert 14 in images.store.changed_since(changes)
 
 
 @pytest.mark.parametrize("shape", RUNS)

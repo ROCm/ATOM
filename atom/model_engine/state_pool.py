@@ -710,7 +710,7 @@ class StateSlotPool:
         self.invalidate(slot)
         self.checkpoints_orphaned += 1
 
-    def unindex_many(self, hashes: list[int]) -> None:
+    def unindex_many(self, hashes: tuple[int, ...]) -> None:
         """`unindex` of each of `hashes`, in order."""
         if self.hash_to_slot:
             for h in hashes:
