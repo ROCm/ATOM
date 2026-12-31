@@ -265,9 +265,8 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed, jit_check):
     # The stand-in config has no PP fields; keep the HIP IPC boundary
     # (ATOM_PP_IPC, on by default) out of this runner.
     monkeypatch.setenv("ATOM_PP_IPC", "0")
-    if jit_check is None:
-        monkeypatch.delenv("ATOM_CHECK_AITER_JIT", raising=False)
-    else:
+    monkeypatch.delenv("ATOM_CHECK_AITER_JIT", raising=False)
+    if jit_check:
         monkeypatch.setenv("ATOM_CHECK_AITER_JIT", jit_check)
 
     from atom.model_engine import model_runner as mr
@@ -335,11 +334,8 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed, jit_check):
     # the AITER JIT check (on by default) runs, and skips this stand-in config;
     # ATOM_CHECK_AITER_JIT=0 keeps the runner from calling it
     jit_checked, check = [], aiter_jit_check.check_aiter_jit
-    monkeypatch.setattr(
-        aiter_jit_check,
-        "check_aiter_jit",
-        lambda c, r: jit_checked.append((c is cfg, r, check(c, r))),
-    )
+    fake = lambda c, r: jit_checked.append((c is cfg, r, check(c, r)))
+    monkeypatch.setattr(aiter_jit_check, "check_aiter_jit", fake)
 
     class Runner(mr.ModelRunner):
         def _setup_device_and_distributed(self, *args):
