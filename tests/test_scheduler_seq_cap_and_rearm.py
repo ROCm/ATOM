@@ -207,3 +207,92 @@ def test_prefill_scheduler_enforces_scheduler_max_num_seqs_cap():
     )
     sched2 = PrefillScheduler(cfg2)
     assert sched2.max_num_seqs == 2048
+
+
+def test_config_validation_rejects_invalid_cap_and_rearm_target():
+    import pytest
+
+    from atom.config import Config, resolve_scheduler_max_num_seqs
+
+    assert (
+        resolve_scheduler_max_num_seqs(
+            SimpleNamespace(max_num_seqs=2048, scheduler_max_num_seqs=1024)
+        )
+        == 1024
+    )
+    assert (
+        resolve_scheduler_max_num_seqs(
+            SimpleNamespace(max_num_seqs=2048, scheduler_max_num_seqs=None)
+        )
+        == 2048
+    )
+
+    ea = EngineArgs(
+        model="dummy",
+        max_num_seqs=2048,
+        scheduler_max_num_seqs=1024,
+        prefill_rearm_target=512,
+    )
+    kwargs = ea._get_engine_kwargs()
+    assert kwargs["scheduler_max_num_seqs"] == 1024
+    assert kwargs["prefill_rearm_target"] == 512
+
+    # Real Config.__post_init__ rejection checks using monkeypatched model loading.
+    with (
+        mock.patch("atom.config.os.path.isdir", return_value=False),
+        mock.patch("atom.config.AutoConfig.from_pretrained") as mock_ac,
+    ):
+        mock_ac.return_value = SimpleNamespace(
+            max_position_embeddings=4096,
+            model_type="llama",
+            architectures=["LlamaForCausalLM"],
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=8,
+            hidden_size=512,
+        )
+        with pytest.raises(ValueError, match="prefill_rearm_target must be >= 0"):
+            Config(model="dummy", prefill_rearm_target=-1)
+        with pytest.raises(ValueError, match="scheduler_max_num_seqs must be >= 1"):
+            Config(model="dummy", scheduler_max_num_seqs=0)
+
+
+def test_rearm_warns_when_prerequisites_unmet_and_fires_on_zero_decode(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        d_off = _make_delayer(prefill_decode_interval=0, prefill_rearm_target=512)
+    assert d_off._rearm_target == 0
+    assert any("prefill_rearm_target=512 ignored" in r.message for r in caplog.records)
+
+    # After warmup with interval armed, g_running_dec==0 fires immediately while active.
+    d = _make_delayer(dp_size=4, prefill_rearm_target=1024, prefill_decode_interval=12)
+    assert _call(d, g_running_dec=0, n_full=4) is True  # warmup
+    assert _call(d, g_running_dec=0, n_full=4, prefill_only=4) is True
+    assert d._rearm_reason == "active"
+    assert d._decode_interval_remaining == 0
+
+
+def test_prefix_spread_router_uses_scheduler_max_num_seqs_cap(monkeypatch):
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.kv_transfer.offload.tier import OffloadTierProfile
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    monkeypatch.setenv("ATOM_FRONTEND_PREFIX_HASH", "1")
+    cfg = MockConfig(
+        max_num_seqs=2048,
+        scheduler_max_num_seqs=1024,
+        dp_load_balance="prefix_spread",
+        enable_prefix_caching=True,
+    )
+    tier = OffloadTierProfile(loads=False, min_load_tokens=0, load_chunk_tokens=1)
+    mgr = object.__new__(CoreManager)
+    mgr._dp_lb_strategy = "prefix_spread"
+    mgr.local_engine_count = 4
+    mgr._dp_session_affinity_enabled = False
+    with (
+        mock.patch.object(KVConnectorFactory, "offload_tier", return_value=tier),
+        mock.patch.object(KVConnectorFactory, "pool_sharing", return_value=None),
+    ):
+        router = mgr._build_prefix_router(cfg)
+    assert router.max_seqs == 1024

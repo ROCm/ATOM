@@ -2661,6 +2661,15 @@ def _muse_attn_backend_hash_factor(backend: str, hf_config):
     return ("muse_attn_backend", backend)
 
 
+def resolve_scheduler_max_num_seqs(config) -> int:
+    """Return effective scheduler sequence cap without shrinking allocations."""
+    cap = config.max_num_seqs
+    seq_cap = getattr(config, "scheduler_max_num_seqs", None)
+    if seq_cap is not None:
+        return min(cap, seq_cap)
+    return cap
+
+
 @dataclass
 class Config:
     model: str

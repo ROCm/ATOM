@@ -32,8 +32,8 @@ Defined in `atom/config.py`. The root dataclass that the engine consumes.
 | `max_num_batched_tokens` | `int` | `16384` | Maximum number of tokens batched together per scheduler step |
 | `scheduler_delay_factor` | `float` | `0.0` | Multiplicative delay (factor x previous prompt latency) before scheduling the next prompt |
 | `max_num_seqs` | `int` | `512` | Maximum number of sequences batched together (sizes block tables and CUDA graphs) |
-| `scheduler_max_num_seqs` | `int \| None` | `None` | Optional scheduler-only cap (`min(max_num_seqs, scheduler_max_num_seqs)`) applied by `Scheduler`, `DecodeScheduler`, and `PrefillScheduler` without shrinking `max_num_seqs` allocations |
-| `prefill_rearm_target` | `int` | `0` | Per-rank running decode target that re-arms `PrefillDelayer`'s initial ramp under `prefill_admit_policy="interval"`, `ATOM_PREFILL_INITIAL_RAMP=1`, and `DP > 1` (`0` disables). While active, holds a single decode tick after a prefill-only step before firing prefill again |
+| `scheduler_max_num_seqs` | `int \| None` | `None` | Optional scheduler-only cap (`min(max_num_seqs, scheduler_max_num_seqs)`) applied by `Scheduler`, `DecodeScheduler`, `PrefillScheduler`, and `PrefixSpreadRouter` without shrinking `max_num_seqs` allocations |
+| `prefill_rearm_target` | `int` | `0` | Per-rank running decode target that re-arms `PrefillDelayer`'s initial ramp under `prefill_admit_policy="interval"`, `ATOM_PREFILL_DECODE_INTERVAL > 0`, `ATOM_PREFILL_INITIAL_RAMP=1`, and `DP > 1` (`0` disables; logs a warning if set without those prerequisites). While active, holds a single decode tick after a prefill-only step before firing prefill again |
 | `max_model_len` | `int \| None` | `None` | Maximum context length; defaults to `hf_config.max_position_embeddings` (capped by it when set) |
 | `gpu_memory_utilization` | `float` | `0.9` | Fraction of GPU memory available for KV cache and weights (0.0 — 1.0) |
 | `tensor_parallel_size` | `int` | `1` | Number of tensor-parallel GPUs (1 — 8) |

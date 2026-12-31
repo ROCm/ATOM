@@ -800,16 +800,28 @@ class PrefillDelayer:
         self._first = True
         self._decode_interval_remaining = 0
         self._ramp_done = False
-        self._rearm_target = (
-            int(prefill_rearm_target) * dp_size
-            if (
-                int(prefill_rearm_target) > 0
-                and self.prefill_ramp
-                and admit_policy == "interval"
-                and dp_size > 1
-            )
-            else 0
-        )
+        req_rearm = int(prefill_rearm_target)
+        if (
+            req_rearm > 0
+            and self.prefill_ramp
+            and admit_policy == "interval"
+            and dp_size > 1
+        ):
+            self._rearm_target = req_rearm * dp_size
+        else:
+            if req_rearm > 0:
+                logger.warning(
+                    "prefill_rearm_target=%d ignored: requires "
+                    "ATOM_PREFILL_DECODE_INTERVAL > 0, ATOM_PREFILL_INITIAL_RAMP=1, "
+                    "prefill_admit_policy='interval', and dp_size > 1 "
+                    "(got interval=%d, ramp=%s, policy=%r, dp_size=%d)",
+                    req_rearm,
+                    self.prefill_decode_interval,
+                    self.prefill_ramp,
+                    admit_policy,
+                    dp_size,
+                )
+            self._rearm_target = 0
         self._rearm_reason = None
         self._prefill_executed_since_last_decision = False
         self._prefill_only_since_last_decision = False
@@ -846,6 +858,7 @@ class PrefillDelayer:
             f"token_usage_low_watermark={token_usage_low_watermark} "
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
+            f"rearm_target={self._rearm_target} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )

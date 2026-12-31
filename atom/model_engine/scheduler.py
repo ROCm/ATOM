@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from atom.config import Config
+from atom.config import Config, resolve_scheduler_max_num_seqs
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
@@ -1102,9 +1102,8 @@ def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
 
 def _resolve_scheduler_max_num_seqs(config: Config) -> int:
     """Resolve effective scheduler sequence cap without shrinking allocations."""
-    cap = config.max_num_seqs
+    cap = resolve_scheduler_max_num_seqs(config)
     if config.scheduler_max_num_seqs is not None:
-        cap = min(cap, config.scheduler_max_num_seqs)
         logger.info("Scheduler sequence cap: %d", cap)
     return cap
 

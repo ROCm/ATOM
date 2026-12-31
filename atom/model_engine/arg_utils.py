@@ -965,10 +965,11 @@ class EngineArgs:
             type=int,
             default=0,
             help="Per-rank running decode target for re-arming prefill_ramp "
-            "under --prefill-admit-policy interval with DP > 1 (0 disables). "
-            "While active (running decode < target, >= 3/4 ranks full, KV below "
-            "high watermark), holds only a single decode tick after a "
-            "prefill-only step before firing prefill again.",
+            "under --prefill-admit-policy interval with DP > 1, "
+            "ATOM_PREFILL_DECODE_INTERVAL > 0, and ATOM_PREFILL_INITIAL_RAMP=1 "
+            "(0 disables). While active (running decode < target, >= 3/4 ranks "
+            "full, KV below high watermark), holds only a single decode tick "
+            "after a prefill-only step before firing prefill again.",
         )
         parser.add_argument(
             "--scheduler-max-num-seqs",
