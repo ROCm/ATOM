@@ -1146,10 +1146,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def _send_changed_table(self, seq: Sequence) -> None:
         """At a chunked source's first forward: name its blocks to the workers anew where
         they are no longer those of its allocation. A tier load that fails, or is refused
-        once the blocks are there, gives back the prefix it stood on
-        (`BlockManager.disown_claimed_prefix`, `retreat_joint_to_hbm`), and the prompt is
-        computed into other blocks. No reader has started: a worker lets none begin
-        before the request's first forward."""
+        once the blocks are there, moves it to other blocks:
+        `BlockManager.disown_claimed_prefix` swaps the shared prefix for private blocks and
+        recomputes it, `retreat_joint_to_hbm` swaps the load's private blocks for the
+        shared HBM prefix and resumes after it. No reader has started: a worker lets none
+        begin before the request's first forward."""
         owner, told = self._source_tables.get(seq.id, (None, None))
         if owner is not seq:  # the id came round: not this sequence's snapshot
             return

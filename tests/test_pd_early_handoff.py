@@ -593,6 +593,24 @@ def test_blocks_changed_before_the_first_forward_are_named_again(
     assert p.build_connector_meta().reqs_to_save[seq.id].local_block_ids == [3]
 
 
+def test_every_moved_source_in_a_batch_is_named_again(monkeypatch, seq_factory):
+    """Router-chunked sources have no early answer to keep the batch being read."""
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    first, second = (
+        seq_factory(_prompt(1), kv_transfer_params=p_params(name, early=False))
+        for name in ("first", "second")
+    )
+    for block, seq in enumerate((first, second)):
+        seq.block_table = new_block_table([block])
+        p.update_state_after_alloc(seq)
+    assert set(p.build_connector_meta().reqs_to_save) == {first.id, second.id}
+    second.block_table = new_block_table([3])
+    p.note_scheduled_tokens({s.id: s for s in (first, second)}, [1, 1])
+    assert p.build_connector_meta().reqs_to_save[second.id].local_block_ids == [3]
+
+
 def test_unchanged_blocks_are_not_named_again(monkeypatch, seq_factory):
     from atom.model_engine.sequence import new_block_table
 
