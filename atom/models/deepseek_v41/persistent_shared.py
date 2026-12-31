@@ -32,21 +32,38 @@ def _load_aiter_shared_experts():
 
 
 def mega_supports_shared_experts(mega) -> bool:
-    """Return whether ``mega`` accepts a ``shared_experts`` keyword argument."""
+    """Return whether ``mega`` accepts ``shared_experts`` on S1F + fused-scatter."""
     if mega is None:
         return False
     cached = getattr(mega, "_atom_supports_shared_experts", None)
     if cached is not None:
         return cached
-    try:
-        supported = "shared_experts" in inspect.signature(mega.forward).parameters
-    except (TypeError, ValueError):
+    recipe = getattr(mega, "recipe", None)
+    dispatch = getattr(recipe, "dispatch", None)
+    combine = getattr(recipe, "combine", None)
+    dispatch_val = getattr(dispatch, "value", dispatch)
+    combine_val = getattr(combine, "value", combine)
+    if dispatch_val != "compact" or combine_val != "fused_scatter":
         supported = False
+    else:
+        try:
+            supported = "shared_experts" in inspect.signature(mega.forward).parameters
+        except (TypeError, ValueError):
+            supported = False
     try:
         mega._atom_supports_shared_experts = supported
     except AttributeError:
         pass
     return supported
+
+
+def _mega_swiglu_limit(mega) -> float | None:
+    """Read MegaMoE's configured SwiGLU clamp from ``mega.recipe.compute``."""
+    recipe = getattr(mega, "recipe", None)
+    compute = getattr(recipe, "compute", None)
+    if compute is None or not hasattr(compute, "swiglu_limit"):
+        return None
+    return float(compute.swiglu_limit)
 
 
 def has_mxfp8_group32_weights(expert) -> bool:
@@ -102,9 +119,9 @@ def persistent_shared_supported(experts, shared_experts) -> bool:
     """Return whether persistent shared-expert fusion is available for this layer.
 
     Requires ROCm/aiter#10339's ``SharedExperts`` (``gate_up_spec``), MXFP8
-    group-32 shared weights, FlyDSL MegaMoE (not Triton EP), and matching
-    ``swiglu_limit`` between the shared expert and MegaMoE (S1F applies the
-    MegaMoE ``f32_swiglu_limit`` to shared tiles).
+    group-32 shared weights, FlyDSL MegaMoE with compact S1F dispatch and
+    fused-scatter combine (not Triton EP), and matching ``swiglu_limit``
+    between the shared expert and ``mega.recipe.compute.swiglu_limit``.
     """
     if _load_aiter_shared_experts() is None or not has_mxfp8_group32_weights(
         shared_experts
@@ -117,8 +134,10 @@ def persistent_shared_supported(experts, shared_experts) -> bool:
     mega = getattr(getattr(fused, "prepare_finalize", None), "mega", None)
     if not mega_supports_shared_experts(mega):
         return False
+    mega_limit = _mega_swiglu_limit(mega)
+    if mega_limit is None:
+        return False
     shared_limit = float(getattr(shared_experts, "swiglu_limit", 0.0))
-    mega_limit = float(getattr(mega, "swiglu_limit", 0.0))
     return shared_limit == mega_limit
 
 
@@ -126,9 +145,20 @@ def build_persistent_shared(
     x_fp8: torch.Tensor,
     x_scale: torch.Tensor,
     weights: tuple[torch.Tensor, ...],
+    *,
+    cached_handle=None,
 ):
-    """Instantiate AITER's ``SharedExperts`` handle for one MegaMoE step."""
+    """Return a ``SharedExperts`` handle, reusing ``cached_handle`` in place when shape matches."""
     cls = _load_aiter_shared_experts()
     if cls is None:
         raise RuntimeError("AITER SharedExperts (ROCm/aiter#10339) is not available")
-    return cls(x_fp8, x_scale, *weights)
+    if (
+        cached_handle is not None
+        and cached_handle.x.shape == x_fp8.shape
+        and cached_handle.x.device == x_fp8.device
+        and cached_handle.w1 is weights[0]
+    ):
+        cached_handle.x.copy_(x_fp8)
+        cached_handle.x_scale.copy_(x_scale)
+        return cached_handle
+    return cls(x_fp8.clone(), x_scale.clone(), *weights)

@@ -62,6 +62,10 @@ def _text_only_step() -> bool:
 
 
 class MoE(V4MoE):
+    """DeepSeek-V4.1 MoE with optional FP4/FP8 MegaMoE persistent shared experts."""
+
+    post_load_in_place = True
+
     def __init__(
         self,
         config,
@@ -74,6 +78,8 @@ class MoE(V4MoE):
     ):
         args = DeepseekV4Args.from_hf_config(config)
         self._persistent_weights = None
+        self._persistent_handle = None
+        self._persistent_capable: bool | None = None
         args.quant_config = quant_config
         args.moe_fp8_activations = True
         super().__init__(
@@ -190,6 +196,16 @@ class MoE(V4MoE):
         v41_record_tbo_expert_output(routed)
         return routed
 
+    def post_load(self) -> None:
+        """Invalidate cached persistent shared weights/handles after weight load."""
+        self._persistent_weights = None
+        self._persistent_handle = None
+        self._persistent_capable = None
+
+    def after_weight_update(self) -> None:
+        """Invalidate cached persistent shared weights/handles after weight sync."""
+        self.post_load()
+
     def _use_persistent_shared(self, num_tokens: int) -> bool:
         if (
             not num_tokens
@@ -203,20 +219,21 @@ class MoE(V4MoE):
                 import logging
 
                 logging.getLogger("atom").info(
-                    "Persistent shared expert disabled while torch.compile is tracing "
-                    "(requires eager --level 0)"
+                    "Persistent shared expert skipped during torch.compile tracing"
                 )
                 MoE._persistent_shared_compile_logged = True
             return False
-        from atom.models.deepseek_v41.persistent_shared import (
-            persistent_shared_supported,
-        )
+        capable = self._persistent_capable
+        if capable is None:
+            from atom.models.deepseek_v41.persistent_shared import (
+                persistent_shared_supported,
+            )
 
-        return persistent_shared_supported(self.experts, self.shared_experts)
+            capable = persistent_shared_supported(self.experts, self.shared_experts)
+            self._persistent_capable = capable
+        return capable
 
-    def single_stream_moe_forward(self, x, x_fp8=None, x_scale=None):
-        if not self._use_persistent_shared(x.shape[0]):
-            return super().single_stream_moe_forward(x, x_fp8, x_scale)
+    def _run_persistent_shared(self, x, x_fp8=None, x_scale=None):
         from atom.models.deepseek_v41.persistent_shared import (
             build_persistent_shared,
             prepare_weights,
@@ -232,11 +249,18 @@ class MoE(V4MoE):
             x_fp8,
             x_scale.view(torch.uint8),
             self._persistent_weights,
+            cached_handle=self._persistent_handle,
         )
+        self._persistent_handle = shared
         logits = self.experts._routing_logits(x, self.router_logits(x))
         routed = self.experts.forward_impl(x, logits, shared_add=shared)
         v41_record_tbo_expert_output(routed)
         return routed
+
+    def single_stream_moe_forward(self, x, x_fp8=None, x_scale=None):
+        if not self._use_persistent_shared(x.shape[0]):
+            return super().single_stream_moe_forward(x, x_fp8, x_scale)
+        return self._run_persistent_shared(x, x_fp8, x_scale)
 
     def forward(self, hidden, hidden_fp8=None, hidden_scale=None):
         """``hidden_fp8`` / ``hidden_scale``: the MXFP8 pair of ``hidden`` that
@@ -246,7 +270,7 @@ class MoE(V4MoE):
         if hidden_fp8 is None:
             flat = hidden.reshape(-1, width)
             if self._use_persistent_shared(flat.shape[0]):
-                return self.single_stream_moe_forward(flat).view_as(hidden)
+                return self._run_persistent_shared(flat).view_as(hidden)
             return super().forward(flat).view_as(hidden)
         return self.single_stream_moe_forward(
             hidden.reshape(-1, width),

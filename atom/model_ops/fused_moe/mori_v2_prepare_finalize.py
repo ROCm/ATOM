@@ -713,17 +713,17 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         w2: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        shared_add: torch.Tensor | None = None,
+        shared_add: torch.Tensor | Any | None = None,
         shared_ready: torch.cuda.Event | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """``shared_add``, the shared expert's output handed down by
-        ``FusedMoE.forward_maybe_comm_fused``, is added to the routed result;
-        ``shared_ready``, recorded on the stream that produced it, comes with
-        it and is waited on before the add. MegaMoE's own forward does both
-        inside its combine. The ``triton_mega_moe`` branch drives MegaMoE's
-        internals rather than its forward, so there the wait and the add both
-        happen after the combine."""
+        """``shared_add``, handed down by ``FusedMoE.forward_maybe_comm_fused``,
+        is either the shared expert's BF16 output tensor (added inside combine
+        after waiting on ``shared_ready``) or an AITER ``SharedExperts`` handle
+        (forwarded to ``mega(..., shared_experts=...)`` for fused S1F + GEMM2
+        execution, with ``shared_ready=None``). The ``triton_mega_moe`` branch
+        drives MegaMoE's internals rather than its forward, so there the wait
+        and the add both happen after the combine."""
         # Bound in init_prepare_finalize; there is no path without it.
         mega = self.prepare_finalize.mega
         assert mega is not None, "MegaMoE was not bound"
@@ -827,12 +827,36 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         self._assert_recipe_matches(mega, kwargs)
 
         ids = topk_ids.to(torch.int32).contiguous()
-        mega_kwargs = (
-            {"shared_experts": persistent_shared}
-            if persistent_shared is not None
-            else {}
+        recv_bound = self._recv_bound(
+            self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank,
         )
-        result = mega(
+        if persistent_shared is not None:
+            result = mega(
+                hidden_states.contiguous(),
+                topk_weights.to(torch.float32).contiguous(),
+                ids,
+                w1=w1,
+                w2=w2,
+                w1_scale=kwargs.get("w1_scale"),
+                w2_scale=kwargs.get("w2_scale"),
+                bias1=kwargs.get("bias1"),
+                bias2=kwargs.get("bias2"),
+                a1_scale=kwargs.get("a1_scale"),
+                a2_scale=kwargs.get("a2_scale"),
+                recv_token_bound=recv_bound,
+                combine_wire=self.prepare_finalize.combine_wire_for_step(),
+                shared_add=None,
+                shared_ready=shared_ready,
+                shared_experts=persistent_shared,
+            )
+            if not getattr(self, "_shared_logged", False):
+                logger.info(
+                    "Persistent shared expert active: S1F + GEMM2, num_tokens=%d",
+                    ids.shape[0],
+                )
+                self._shared_logged = True
+            return result
+        return mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
             ids,
@@ -844,21 +868,11 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             bias2=kwargs.get("bias2"),
             a1_scale=kwargs.get("a1_scale"),
             a2_scale=kwargs.get("a2_scale"),
-            recv_token_bound=self._recv_bound(
-                self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank,
-            ),
+            recv_token_bound=recv_bound,
             combine_wire=self.prepare_finalize.combine_wire_for_step(),
             shared_add=shared_add,
             shared_ready=shared_ready,
-            **mega_kwargs,
         )
-        if persistent_shared is not None and not getattr(self, "_shared_logged", False):
-            logger.info(
-                "Persistent shared expert active: S1F + GEMM2, num_tokens=%d",
-                ids.shape[0],
-            )
-            self._shared_logged = True
-        return result
 
     @staticmethod
     def _assert_recipe_matches(mega, kwargs: dict) -> None:
