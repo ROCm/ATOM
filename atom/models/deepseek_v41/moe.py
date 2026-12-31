@@ -195,9 +195,18 @@ class MoE(V4MoE):
             not num_tokens
             or self.tp_size != 1
             or self.shared_experts is None
-            or torch.compiler.is_compiling()
             or not self.experts.combine_accepts_shared(num_tokens)
         ):
+            return False
+        if torch.compiler.is_compiling():
+            if not getattr(MoE, "_persistent_shared_compile_logged", False):
+                import logging
+
+                logging.getLogger("atom").info(
+                    "Persistent shared expert disabled while torch.compile is tracing "
+                    "(requires eager --level 0)"
+                )
+                MoE._persistent_shared_compile_logged = True
             return False
         from atom.models.deepseek_v41.persistent_shared import (
             persistent_shared_supported,

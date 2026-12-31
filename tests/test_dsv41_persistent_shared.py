@@ -10,7 +10,7 @@ from unittest import mock
 
 import pytest
 import torch
-from aiter_stub import importable, stubbed_aiter
+from aiter_stub import atom_without_aiter, importable, stubbed_aiter
 
 from atom.models.deepseek_v41 import persistent_shared as ps
 
@@ -34,7 +34,12 @@ class _FakeSharedExperts:
 
 
 def _make_fake_expert(
-    num_rows=64, hidden_size=64, *, group_rows=32, dtype=torch.float8_e4m3fn
+    num_rows=64,
+    hidden_size=64,
+    *,
+    group_rows=32,
+    dtype=torch.float8_e4m3fn,
+    swiglu_limit=10.0,
 ):
     gate_w = (
         torch.arange(2 * num_rows * hidden_size, dtype=torch.int32)
@@ -52,19 +57,29 @@ def _make_fake_expert(
     down = types.SimpleNamespace(
         native_a8_group_rows=group_rows, weight=down_w, weight_scale=down_s
     )
-    return types.SimpleNamespace(gate_up_proj=gate, w2=down)
+    return types.SimpleNamespace(gate_up_proj=gate, w2=down, swiglu_limit=swiglu_limit)
 
 
-def _make_fake_moe_experts(*, supports_shared=True, use_triton_ep=False):
+def _make_fake_moe_experts(
+    *, supports_shared=True, use_triton_ep=False, swiglu_limit=10.0
+):
     class _WithShared:
+        def __init__(self, limit):
+            self.swiglu_limit = limit
+
         def forward(self, x, shared_experts=None):
             return x
 
     class _WithoutShared:
+        def __init__(self, limit):
+            self.swiglu_limit = limit
+
         def forward(self, x, shared_add=None):
             return x
 
-    mega = _WithShared() if supports_shared else _WithoutShared()
+    mega = (
+        _WithShared(swiglu_limit) if supports_shared else _WithoutShared(swiglu_limit)
+    )
     prep = types.SimpleNamespace(mega=mega)
     fused = types.SimpleNamespace(prepare_finalize=prep)
     qm = types.SimpleNamespace(fused_experts=fused, use_triton_ep=use_triton_ep)
@@ -158,15 +173,26 @@ def test_build_persistent_shared_returns_aiter_handle_directly():
         assert handle.w1_scale.shape == (1, 4, 2)
 
 
-def test_persistent_shared_supported_rejects_triton_ep():
-    expert = _make_fake_expert(num_rows=64, hidden_size=64)
-    flydsl_experts = _make_fake_moe_experts(supports_shared=True, use_triton_ep=False)
-    triton_experts = _make_fake_moe_experts(supports_shared=True, use_triton_ep=True)
+def test_persistent_shared_supported_rejects_triton_ep_and_limit_mismatch():
+    expert = _make_fake_expert(num_rows=64, hidden_size=64, swiglu_limit=10.0)
+    flydsl_experts = _make_fake_moe_experts(
+        supports_shared=True, use_triton_ep=False, swiglu_limit=10.0
+    )
+    triton_experts = _make_fake_moe_experts(
+        supports_shared=True, use_triton_ep=True, swiglu_limit=10.0
+    )
+    mismatch_experts = _make_fake_moe_experts(
+        supports_shared=True, use_triton_ep=False, swiglu_limit=0.0
+    )
     with mock.patch.object(
         ps, "_load_aiter_shared_experts", return_value=_FakeSharedExperts
     ):
         assert ps.persistent_shared_supported(flydsl_experts, expert) is True
         assert ps.persistent_shared_supported(triton_experts, expert) is False
+        assert ps.persistent_shared_supported(mismatch_experts, expert) is False
+    # Older AITER without SharedExperts stays inert.
+    with mock.patch.object(ps, "_load_aiter_shared_experts", return_value=None):
+        assert ps.persistent_shared_supported(flydsl_experts, expert) is False
 
 
 def test_mega_supports_shared_experts_detection():
@@ -202,13 +228,21 @@ def test_mori_v2_forwards_persistent_shared_to_mega():
 
     class _FakeMega:
         max_tokens_per_rank = 16
+        swiglu_limit = 10.0
 
-        def __call__(self, *args, **kwargs):
+        def forward(self, *args, shared_experts=None, **kwargs):
+            captured["shared_experts"] = shared_experts
             captured.update(kwargs)
             return torch.zeros((4, 64), dtype=torch.bfloat16)
 
+        def __call__(self, *args, **kwargs):
+            return self.forward(*args, **kwargs)
+
+    mega = _FakeMega()
+    assert ps.mega_supports_shared_experts(mega) is True
+
     prep = types.SimpleNamespace(
-        mega=_FakeMega(),
+        mega=mega,
         num_dispatchers=lambda: 1,
         combine_wire_for_step=lambda: "bf16",
     )
@@ -240,3 +274,82 @@ def test_mori_v2_forwards_persistent_shared_to_mega():
     assert out.shape == (4, 64)
     assert captured["shared_experts"] is shared
     assert captured["shared_add"] is None
+
+    # Refuses persistent shared handle if triton_experts is also supplied.
+    with (
+        mock.patch.dict(sys.modules, {"aiter.ops.flydsl.shared_expert": fake_mod}),
+        pytest.raises(RuntimeError, match="FlyDSL MegaMoE"),
+    ):
+        kernel.forward(
+            hidden_states=torch.zeros((4, 64), dtype=torch.bfloat16),
+            w1=torch.zeros((2, 64, 32), dtype=torch.uint8),
+            w2=torch.zeros((2, 64, 32), dtype=torch.uint8),
+            topk_weights=torch.ones((4, 2), dtype=torch.float32),
+            topk_ids=torch.zeros((4, 2), dtype=torch.int32),
+            shared_add=shared,
+            moe_extra_args={"triton_experts": {"w13_weight": None}},
+        )
+
+
+def test_moe_use_persistent_shared_gates_and_single_stream_dispatch(caplog):
+    import logging
+
+    with atom_without_aiter() as load:
+        v41_moe = load("atom.models.deepseek_v41.moe")
+        ps_mod = load("atom.models.deepseek_v41.persistent_shared")
+
+        MoE = v41_moe.MoE
+        layer = object.__new__(MoE)
+        torch.nn.Module.__init__(layer)
+        layer.tp_size = 1
+        layer._persistent_weights = None
+        layer.shared_experts = _make_fake_expert(num_rows=64, hidden_size=64)
+        seen = {}
+
+        class _FakeExperts:
+            def __init__(self, inner):
+                self.quant_method = inner.quant_method
+
+            def combine_accepts_shared(self, n):
+                return n > 0
+
+            def _routing_logits(self, x, logits):
+                return logits
+
+            def forward_impl(self, x, logits, shared_add=None):
+                seen["shared_add"] = shared_add
+                return torch.full_like(x, 2.0)
+
+        layer.experts = _FakeExperts(_make_fake_moe_experts(supports_shared=True))
+        layer.router_logits = lambda x: torch.zeros((x.shape[0], 4))
+
+        with mock.patch.object(
+            ps_mod, "_load_aiter_shared_experts", return_value=_FakeSharedExperts
+        ):
+            assert layer._use_persistent_shared(0) is False
+            assert layer._use_persistent_shared(4) is True
+
+            # torch.compiler.is_compiling() disables fusion and logs once.
+            MoE._persistent_shared_compile_logged = False
+            with (
+                caplog.at_level(logging.INFO, logger="atom"),
+                mock.patch.object(torch.compiler, "is_compiling", return_value=True),
+            ):
+                assert layer._use_persistent_shared(4) is False
+                assert layer._use_persistent_shared(4) is False
+            compile_logs = [
+                r.message
+                for r in caplog.records
+                if "torch.compile is tracing" in r.message
+            ]
+            assert len(compile_logs) == 1
+
+            # single_stream_moe_forward packs weights lazily and passes SharedExperts.
+            x = torch.zeros((4, 64), dtype=torch.bfloat16)
+            x_fp8 = torch.zeros((4, 64), dtype=torch.float8_e4m3fn)
+            x_scale = torch.zeros((4, 2), dtype=torch.uint8)
+            with mock.patch.object(v41_moe, "v41_record_tbo_expert_output"):
+                out = layer.single_stream_moe_forward(x, x_fp8=x_fp8, x_scale=x_scale)
+            assert out.shape == (4, 64)
+            assert type(seen["shared_add"]) is _FakeSharedExperts
+            assert layer._persistent_weights is not None

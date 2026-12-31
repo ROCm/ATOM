@@ -99,7 +99,13 @@ def prepare_weights(expert) -> tuple[torch.Tensor, ...]:
 
 
 def persistent_shared_supported(experts, shared_experts) -> bool:
-    """Return whether persistent shared-expert fusion is available for this layer."""
+    """Return whether persistent shared-expert fusion is available for this layer.
+
+    Requires ROCm/aiter#10339's ``SharedExperts`` (``gate_up_spec``), MXFP8
+    group-32 shared weights, FlyDSL MegaMoE (not Triton EP), and matching
+    ``swiglu_limit`` between the shared expert and MegaMoE (S1F applies the
+    MegaMoE ``f32_swiglu_limit`` to shared tiles).
+    """
     if _load_aiter_shared_experts() is None or not has_mxfp8_group32_weights(
         shared_experts
     ):
@@ -109,7 +115,11 @@ def persistent_shared_supported(experts, shared_experts) -> bool:
         return False
     fused = getattr(quant_method, "fused_experts", None)
     mega = getattr(getattr(fused, "prepare_finalize", None), "mega", None)
-    return mega_supports_shared_experts(mega)
+    if not mega_supports_shared_experts(mega):
+        return False
+    shared_limit = float(getattr(shared_experts, "swiglu_limit", 0.0))
+    mega_limit = float(getattr(mega, "swiglu_limit", 0.0))
+    return shared_limit == mega_limit
 
 
 def build_persistent_shared(
