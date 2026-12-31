@@ -132,10 +132,10 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         # current request's deferred blocks.
         self._save_inflight: dict[str, SaveCompletionId] = {}
         # Early block-release bookkeeping. Operation maps retain the exact
-        # token-index -> block-id relationship frozen at save emission; the
-        # per-request lease set exists only after request teardown transfers a
-        # refcount share from the request to the save. Source-safe and
-        # store-terminal are separate connector completions.
+        # token-index -> block-id relationship frozen at save emission; an owner's
+        # lease set exists only once its saves hold a refcount share of their own:
+        # from request teardown on, or from dispatch for a late or lazy save.
+        # Source-safe and store-terminal are separate connector completions.
         self._early_release = bool(self._supports_early_block_release)
         self._save_operation_blocks: dict[SaveOperationId, dict[int, int]] = {}
         self._save_operation_safe: dict[SaveOperationId, set[int]] = {}
@@ -793,11 +793,11 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def pinned_save_blocks(self) -> int:
         """Distinct KV blocks an unfinished save still keeps out of the pool.
 
-        The union of the refcount leases (taken at request teardown, or by a
-        late save re-acquiring a finished request's prefix) and the source
-        blocks of every in-flight operation not yet known source-safe. A block several
-        saves read counts once. Owners that still run are included: their
-        blocks become leases the moment they finish.
+        The union of the refcount leases (taken at request teardown, by a late
+        save re-acquiring a finished request's prefix, or by a lazy save of
+        released chunks) and the source blocks of every in-flight operation not
+        yet known source-safe. A block several saves read counts once. Owners that
+        still run are included: their blocks become leases the moment they finish.
         """
         pinned: set[int] = set()
         for leased in self._save_lease_blocks.values():
