@@ -87,6 +87,21 @@ def test_init_gives_each_report_exactly_one_sender(
     assert proc.pp_kv_push == (runner_reports and rank > 0 and bool(status_addr))
 
 
+def test_a_later_stage_config_without_the_status_addr_fails(monkeypatch):
+    # The field is always on ParallelConfig; a config without it must fail,
+    # not silently keep the loop's KV poll with the switch on.
+    module = PPEngineCoreProc.__init__.__globals__
+    monkeypatch.setenv("ATOM_PP_RUNNER_REPORTS", "1")
+    monkeypatch.setitem(module, "pp_ipc_enabled", lambda config: True)
+    pc = SimpleNamespace(
+        pipeline_parallel_rank=1, pp_meta_addrs=["a", "b", "c"], pp_token_addr="t"
+    )
+    config = SimpleNamespace(parallel_config=pc, pipeline_parallel_size=3)
+    proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    with pytest.raises(AttributeError, match="pp_kv_status_addr"):
+        PPEngineCoreProc.__init__(proc, config, None, None)
+
+
 # -- the stage loop -----------------------------------------------------------
 
 

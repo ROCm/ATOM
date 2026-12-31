@@ -89,9 +89,7 @@ class PPEngineCoreProc(EngineCore):
         runner_reports = ipc and envs.ATOM_PP_RUNNER_REPORTS
         self.pp_runner_reports = self.is_last and runner_reports
         self.pp_kv_push = (
-            not self.is_head
-            and runner_reports
-            and bool(getattr(pc, "pp_kv_status_addr", ""))
+            not self.is_head and runner_reports and bool(pc.pp_kv_status_addr)
         )
         super().__init__(config, input_address, output_address)
         self.pp_transport = PPStageTransport(
