@@ -2823,6 +2823,7 @@ class DeepseekV4Attention(nn.Module):
                 # K source is the PCP all-gathered full extend K (k_*_full); off
                 # PCP it falls back to qkn.k_packed/k_rope (single-rank identical).
                 min(self.window_size, attn_md.max_seqlen_q),
+                batch_id_per_q_token=attn_md.swa_batch_ids,
                 k_packed=k_packed_full,
                 k_rope=k_rope_full,
                 pool_rope=self.swa_plane_rope,

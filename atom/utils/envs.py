@@ -1145,7 +1145,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_MARKOV_PERSISTENT": lambda: (
         os.getenv("ATOM_DSPARK_MARKOV_PERSISTENT", "1") == "1"
     ),
-    # Lossless speculative sampling: the DSpark draft samples its block from q
+    # Lossless speculative sampling: the DSpark draft samples its block, or the
+    # MTP draft (`SampledMTPDraft`) each of its tokens, from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. Muse Spark then also admits each
