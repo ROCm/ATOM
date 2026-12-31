@@ -587,7 +587,17 @@ def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
     proc.runners = [
         SimpleNamespace(forward=forward, process_kvconnector_output=done.append)
     ]
-    proc.get_func = Mock(side_effect=[("forward", ["batch"]), ("exit", [])])
+    calls = iter([("forward", ["batch"]), ("exit", [])])
+
+    def get_func():
+        call = next(calls)
+        if call[0] == "exit":  # told to exit only once the load has run
+            deadline = time.monotonic() + 5
+            while len(done) < 2 and time.monotonic() < deadline:
+                time.sleep(0.001)
+        return call
+
+    proc.get_func = get_func
     mgr, ctx = _side_channel(proc)
     loop = threading.Thread(target=proc.busy_loop)
     try:
@@ -689,3 +699,28 @@ def test_a_rank_counts_every_forward_it_runs():
     )
     proc.busy_loop()
     assert proc._num_forwards == 2
+
+
+def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
+    done = []
+    proc = _WatchedProc("rank 1")
+    proc.runners = [
+        SimpleNamespace(
+            process_kvconnector_output=done.append, exit=lambda: done.append("exit")
+        )
+    ]
+    proc.get_func = Mock(return_value=("exit", []))
+    mgr, ctx = _side_channel(proc)
+    mgr.outputs_queue.put_nowait("rank 0's reply")
+    mgr.call_func("forward", "batch", wait_out=True)  # replied for, never run here
+    try:
+        proc.receiver.start()
+        mgr.send_side_kv("load")
+        assert proc.waiting.wait(5)
+        proc.busy_loop()
+        proc.receiver.join(timeout=5)
+        assert not proc.receiver.is_alive() and done == ["exit"]
+    finally:
+        proc.still_running = False
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()

@@ -137,6 +137,8 @@ class AsyncIOProc:
     # apart from the RPC loop's, and the failure the RPC loop raises for it.
     _kv_meta_lock = nullcontext()
     _side_kv_error: BaseException | None = None
+    # Set by the "exit" RPC: no load runs once the runners start closing.
+    _side_kv_closed = False
 
     def __init__(
         self,
@@ -278,13 +280,15 @@ class AsyncIOProc:
                     continue
                 num_forwards, meta = pickle.loads(socket.recv())
                 while self._num_forwards < num_forwards:
-                    if not getattr(self, "still_running", True):
+                    if self._side_kv_closed or not getattr(self, "still_running", True):
                         return
                     time.sleep(1e-4)
                 try:
                     with self._kv_meta_lock:
                         # Under the lock: a stop may arrive while this waits for it.
-                        if not getattr(self, "still_running", True):
+                        if self._side_kv_closed or not getattr(
+                            self, "still_running", True
+                        ):
                             return
                         for runner in self.runners:
                             runner.process_kvconnector_output(meta)
@@ -317,6 +321,9 @@ class AsyncIOProc:
                 raise RuntimeError(
                     f"{self.label}: KV connector metadata sent beside a forward failed"
                 ) from self._side_kv_error
+            if func_name == "exit":
+                with self._kv_meta_lock:  # waits for a load that is running
+                    self._side_kv_closed = True
             payload = (
                 args[0] if len(args) == 1 and isinstance(args[0], RpcPayload) else None
             )
