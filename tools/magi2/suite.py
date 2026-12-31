@@ -110,10 +110,12 @@ def generate(item, seconds, name):
     batch = runner.run_job(job, on_progress=progress)
     torch.cuda.synchronize()
     took = time.time() - start
+    peak = torch.tensor(torch.cuda.max_memory_allocated() / 2**30, device="cuda")
+    dist.all_reduce(peak, op=dist.ReduceOp.MAX)
     out = {
         "total_s": took,
         "step_s": sorted(marks[1:])[len(marks[1:]) // 2],
-        "peak_gib": torch.cuda.max_memory_allocated() / 2**30,
+        "peak_gib": peak.item(),
     }
     if rank == 0:
         out.update(clip_stats(batch.require("frames"), batch.require("audio")))

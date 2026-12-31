@@ -17,10 +17,10 @@ from atom.diffusion.ulysses import UlyssesGroup
 
 def start(output_dir: str) -> tuple[PipelineRunner, int, int]:
     """The loaded pipeline's runner, this rank and the world size."""
-    rank = int(os.environ["LOCAL_RANK"])
-    torch.cuda.set_device(rank)
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
     dist.init_process_group("nccl")
-    world = dist.get_world_size()
+    rank, world = dist.get_rank(), dist.get_world_size()
     cls = Magi2Pipeline
     config = DiffusionConfig(
         model_path=os.environ["MAGI2_ROOT"],
@@ -32,6 +32,6 @@ def start(output_dir: str) -> tuple[PipelineRunner, int, int]:
     pipeline = cls(config, UlyssesGroup())
     pipeline.load_components()
     dist.barrier()
-    runner = PipelineRunner(config, pipeline, device=torch.device("cuda", rank))
+    runner = PipelineRunner(config, pipeline, device=device)
     runner.place_components()
     return runner, rank, world
