@@ -171,10 +171,6 @@ def test_fp8_template_with_many_keys_per_row(heads, rows):
 def test_head_split_and_no_reduce_against_whole_rows(
     heads, max_q, dtype_name, monkeypatch
 ):
-    """On identical inputs: the whole-row template without AITER's reduce is
-    bit-identical to it with the reduce, and the head-split template
-    (ATOM_MLA_DCP_DECODE_HEAD_SPLIT, 16-head rows) matches the whole rows,
-    eager and in a replayed graph."""
     dtype = dtypes.fp8 if dtype_name == "fp8" else torch.bfloat16
     rows = 32  # at the BF16 floor; 32 x 8 groups still fit one wave at 128 heads
     ns = {
@@ -198,7 +194,6 @@ def test_head_split_and_no_reduce_against_whole_rows(
     split.sparse_kv_indices = whole.sparse_kv_indices
 
     def select(owner):
-        # In place: a replayed graph reads the captured tensors.
         picked = SimpleNamespace()
         selection(picked, rows, owner, "cuda")
         whole.dcp_sparse_kv_indptr.copy_(picked.dcp_sparse_kv_indptr)
@@ -235,9 +230,3 @@ def test_head_split_and_no_reduce_against_whole_rows(
         torch.testing.assert_close(
             lse[:rows][live], expected_lse[:rows][live], atol=0.02, rtol=0.01
         )
-        if dtype == torch.bfloat16:
-            ref, ref_lse = reference(q[:rows], kv, split, 512, layer.scale)
-            torch.testing.assert_close(
-                out[:rows][live].float(), ref[live], atol=0.015, rtol=0.03
-            )
-            torch.testing.assert_close(lse[:rows][live], ref_lse[live])

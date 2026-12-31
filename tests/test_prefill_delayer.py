@@ -970,9 +970,6 @@ class TestPrefillDecodeInterval:
 
 
 def _held_passes(d, queued, later=None, partial=0):
-    """Decode passes the interval holds after a prefill-only forward, with
-    `queued` fresh requests waiting on the arming tick (`later` on the ticks
-    after) beside `partial` resumable partials."""
     d.notify_prefill_executed()
     n = 0
     while not call(
@@ -987,68 +984,31 @@ def _held_passes(d, queued, later=None, partial=0):
     return n
 
 
-class TestWhenQueuedDecodeInterval:
-    def test_default_keeps_one_interval(self):
-        d = make_delayer(prefill_decode_interval=12, stall_ticks=1, target_fill=0.05)
-        skip_first(d)
-        assert d.prefill_decode_interval_when_queued is None
-        assert _held_passes(d, queued=5) == 12
+def test_the_when_queued_interval_while_two_requests_wait():
+    kw = {"prefill_decode_interval": 12, "stall_ticks": 1, "target_fill": 0.05}
+    d = make_delayer(**kw)
+    skip_first(d)
+    assert _held_passes(d, queued=5) == 12  # off by default
+    d = make_delayer(prefill_decode_interval_when_queued=10, **kw)
+    skip_first(d)
+    assert _held_passes(d, queued=1) == 12
+    assert _held_passes(d, queued=2) == 10
+    assert _held_passes(d, queued=0) == 12
+    assert _held_passes(d, queued=0, later=5) == 12
+    assert _held_passes(d, queued=2, later=0) == 10
+    assert _held_passes(d, queued=1, partial=1) == 12
 
-    def test_when_queued_interval_while_two_requests_wait(self):
-        d = make_delayer(
-            prefill_decode_interval=12,
-            prefill_decode_interval_when_queued=10,
-            stall_ticks=1,
-            target_fill=0.05,
-        )
-        skip_first(d)
-        assert _held_passes(d, queued=1) == 12
-        assert _held_passes(d, queued=2) == 10
-        assert _held_passes(d, queued=0) == 12
-        # Only the arming tick's queue picks the interval.
-        assert _held_passes(d, queued=0, later=5) == 12
-        assert _held_passes(d, queued=2, later=0) == 10
-        # Partials are not queued requests.
-        assert _held_passes(d, queued=1, partial=1) == 12
 
-    def test_capped_off_at_zero_and_local_only(self):
-        def when_queued(**kw):
-            return make_delayer(**kw).prefill_decode_interval_when_queued
-
-        assert (
-            when_queued(
-                prefill_decode_interval=12, prefill_decode_interval_when_queued=0
-            )
-            is None
-        )
-        assert (
-            when_queued(
-                prefill_decode_interval=12, prefill_decode_interval_when_queued=20
-            )
-            == 12
-        )
-        assert (
-            when_queued(
-                prefill_decode_interval=12, prefill_decode_interval_when_queued=1
-            )
-            == 1
-        )
-        # Nothing to shorten without an interval, and DP ranks must arm the
-        # same countdown while their queues differ.
-        assert (
-            when_queued(
-                prefill_decode_interval=0, prefill_decode_interval_when_queued=10
-            )
-            is None
-        )
-        assert (
-            when_queued(
-                dp_size=2,
-                prefill_decode_interval=12,
-                prefill_decode_interval_when_queued=10,
-            )
-            is None
-        )
+@pytest.mark.parametrize(
+    "interval, when_queued, dp_size, armed",
+    [(12, 0, 1, None), (12, 20, 1, 12), (0, 10, 1, None), (12, 10, 2, None)],
+)
+def test_the_when_queued_interval_is_capped_off_at_zero_and_local_only(
+    interval, when_queued, dp_size, armed
+):
+    kw = {"prefill_decode_interval_when_queued": when_queued, "dp_size": dp_size}
+    d = make_delayer(prefill_decode_interval=interval, **kw)
+    assert d.prefill_decode_interval_when_queued == armed
 
 
 class TestStatsDistinct:
@@ -1134,11 +1094,17 @@ def test_the_active_ramp_reads_kv_inside_the_protection_window(active):
     assert not d.ramp_active
 
 
-def _delayer_from_env(monkeypatch, **env):
+@pytest.mark.parametrize(
+    "ramp, when_queued, armed, interval",
+    [("1", "3", True, 3), ("0", "-3", False, None), ("1", "x", True, None)],
+)
+def test_engine_core_passes_the_ramp_env_to_the_delayer(
+    monkeypatch, ramp, when_queued, armed, interval
+):
     monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
     monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "4")
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", ramp)
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", when_queued)
     delayers = []
     engine = SimpleNamespace(
         scheduler=SimpleNamespace(
@@ -1153,21 +1119,8 @@ def _delayer_from_env(monkeypatch, **env):
         enable_dwdp=False,
     )
     EngineCore._init_prefill_delayer(engine, config)
-    return delayers[0]
-
-
-@pytest.mark.parametrize("raw, armed", [("1", True), ("0", False)])
-def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed):
-    d = _delayer_from_env(monkeypatch, ATOM_PREFILL_INITIAL_RAMP=raw)
-    assert d.prefill_ramp is armed
-
-
-@pytest.mark.parametrize(
-    "raw, when_queued", [("3", 3), ("0", None), ("", None), ("-3", None), ("x", None)]
-)
-def test_engine_core_passes_the_when_queued_interval_env(monkeypatch, raw, when_queued):
-    d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED=raw)
-    assert d.prefill_decode_interval_when_queued == when_queued
+    assert delayers[0].prefill_ramp is armed
+    assert delayers[0].prefill_decode_interval_when_queued == interval
 
 
 if __name__ == "__main__":

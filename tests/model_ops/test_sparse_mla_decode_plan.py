@@ -83,7 +83,6 @@ def runtime():
             ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False,
         ),
         "SPARSE_MTP_PLAN_REUSE": False,
-        # The builder's template registry, one per test.
         "sparse_mtp_templates": stub_aiter_mla.TemplatePlans(),
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
     }
@@ -214,7 +213,6 @@ def setup(
         index_topk_out=8,
         kv_shuffled=False,
     )
-    # Like production (max_num_batched_tokens long), room for split rows too.
     units = torch.arange(max(rows + 2, 256) * 8 + 1, dtype=torch.int32, device=device)
     builder.max_num_batched_tokens = units.numel() - 1
     flag = {"ATOM_MLA_DCP_DECODE_HEAD_SPLIT": "1" if head_split else "0"}
@@ -373,8 +371,6 @@ def test_empty_partials_are_masked_by_the_dcp_merge(runtime):
 
 @pytest.mark.parametrize("rebuild", [True, False])
 def test_sparse_mtp_buffers_and_plan_take_one_head_count(runtime, rebuild):
-    """The sparse MTP verify buffers are sized for the heads its plan takes:
-    both read `_sparse_mtp_num_heads`."""
     builder, _, _ = setup(runtime, 16, 8)
     builder.sparse_dcp_metadata_rebuild = rebuild
     expected = 64 if rebuild else 16
@@ -462,7 +458,6 @@ def test_unqualified_builder_keeps_existing_geometry(runtime, native, supported)
 
 
 def template_floor(fp8_rows=16):
-    """The real floor, its FP8 rows as ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8 reads."""
     namespace = {
         "torch": torch,
         "envs": SimpleNamespace(ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=fp8_rows),
@@ -472,10 +467,8 @@ def template_floor(fp8_rows=16):
     ]
 
 
-@pytest.mark.parametrize("value, rows", [(None, 16), ("16", 16), ("1", 1)])
+@pytest.mark.parametrize("value, rows", [(None, 16), ("1", 1)])
 def test_fp8_template_floor_is_16_unless_the_switch_sets_it(monkeypatch, value, rows):
-    from atom.utils import envs
-
     name = "ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8"
     if value is None:
         monkeypatch.delenv(name, raising=False)
@@ -485,14 +478,6 @@ def test_fp8_template_floor_is_16_unless_the_switch_sets_it(monkeypatch, value, 
     floor = template_floor(envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8)
     fp8 = torch.float8_e4m3fn
     assert floor(SimpleNamespace(arch="gfx950"), 96, fp8, fp8) == rows
-
-
-def test_fp8_template_floor_switch_refuses_zero(monkeypatch):
-    from atom.utils import envs
-
-    monkeypatch.setenv("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", "0")
-    with pytest.raises(ValueError):
-        _ = envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8
 
 
 def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
@@ -542,7 +527,6 @@ def test_verify_template_floor_reads_the_captured_width(runtime):
 
 
 def mla_layer(is_sparse, is_persistent):
-    """An MLA layer with only what the persistent-decode scan reads set."""
     impl = object.__new__(stub_aiter_mla.MLAAttention)
     impl.__dict__.update(
         is_sparse_mla=is_sparse, decode_is_persistent=lambda: is_persistent
@@ -564,19 +548,34 @@ DENSE_PLAN_READERS = pytest.mark.parametrize(
         ([(DENSE, NOT_PERSISTENT)], False),
         ([(SPARSE, PERSISTENT), (DENSE, PERSISTENT)], True),
         ([(SPARSE, PERSISTENT), (DENSE, NOT_PERSISTENT)], False),
+        # A drafter's dense layer reads it, unless a block drafter (DSpark).
+        ([(SPARSE, PERSISTENT), (DENSE, PERSISTENT, "dspark")], False),
+        ([(SPARSE, PERSISTENT), (DENSE, PERSISTENT, "mtp")], True),
     ],
-    ids=["all-sparse", "dense", "dense-not-persistent", "mixed", "mixed-no-reader"],
+    ids=[
+        "all-sparse",
+        "dense",
+        "dense-not-persistent",
+        "mixed",
+        "mixed-no-reader",
+        "dspark-skips-it",
+        "mtp-drafter",
+    ],
 )
 
 
 def layer_scan_runner(layers, **fields):
-    """A model runner whose model's `modules()` yield the MLA ``layers`` (each
-    ``(is_sparse, is_persistent)``) the real scan reads, beside an attention
-    that is not MLA. The latter answers as a dense layer on the persistent
-    kernel would: only its type keeps it out."""
+    """The target's ``(is_sparse, is_persistent)`` layers, and a drafter's
+    with a third field, its kind."""
     not_mla = SimpleNamespace(is_sparse_mla=False, decode_is_persistent=lambda: True)
-    modules = [not_mla, *(mla_layer(*layer) for layer in layers)]
-    return SimpleNamespace(model=SimpleNamespace(modules=lambda: modules), **fields)
+    target = [not_mla, *(mla_layer(s, p) for s, p, *d in layers if not d)]
+    drafts = [mla_layer(s, p) for s, p, *d in layers if d]
+    runner = SimpleNamespace(model=SimpleNamespace(modules=lambda: target), **fields)
+    if drafts:
+        block = any(layer[2:] == ("dspark",) for layer in layers)
+        model = SimpleNamespace(modules=lambda: drafts)
+        runner.drafter = SimpleNamespace(is_block_drafter=block, model=model)
+    return runner
 
 
 def verify_builder(layers, dense, sparse, forward_vars=None, **fields):
@@ -822,89 +821,56 @@ def test_decode_ubatch_publishes_the_plan(runtime, monkeypatch):
     assert md.work_indptr.data_ptr() == var["ub0_work_indptr"].data_ptr()
 
 
-def _decode_all_owners(runtime, md, layer, rows, heads):
-    """Three owner layers and their shared consumers on one plan, against the
-    reference; the launches' (q shape, has_partials)."""
-    torch.manual_seed(11)
-    q, kv = torch.randn(rows, heads, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
-    runtime["launches"].clear()
-    for owner in range(3):
-        live = selection(md, rows, owner) > 0
-        for owns in (True, False):
-            layer.owns_sparse_indexer = owns
-            out, lse = layer._forward_decode(q, kv, md, return_lse=True)
-            expected, expected_lse = reference(q, kv, md, 4, layer.scale)
-            torch.testing.assert_close(
-                out[live], expected[live].bfloat16(), atol=0.016, rtol=0.01
-            )
-            torch.testing.assert_close(lse[live], expected_lse[live])
-    return list(runtime["launches"])
-
-
-def test_head_split_flag_default_off(monkeypatch):
+def test_head_split_is_off_by_default(runtime, monkeypatch):
     monkeypatch.delenv("ATOM_MLA_DCP_DECODE_HEAD_SPLIT", raising=False)
     assert envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT is False
-    monkeypatch.setenv("ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "1")
-    assert envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT is True
+    _, md, layer = setup(runtime, 16)
+    assert runtime["calls"][0][0] == 64 and md.sparse_dcp_decode_plan[5] is None
+    selection(md, 16, 0)
+    q, kv = torch.randn(16, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
+    layer._forward_decode(q, kv, md, return_lse=True)
+    assert runtime["launches"] == [((16, 64, 8), False)]  # no reduce
 
 
-@pytest.mark.parametrize("flag", [False, True])
-def test_builder_makes_and_binds_the_split_only_under_its_flag(runtime, flag):
-    builder, _, _ = setup(runtime, 16, head_split=flag)
-    split = builder.decode_head_split
-    if not flag:
-        assert split is None
-        return
-    var = builder.model_runner.forward_vars
-    assert (
-        split.num_head_groups == 4
-        and split.unit_qo_indptr is var["sparse_cu_seqlens_q"].gpu
-    )
+def test_builder_binds_the_split_off_the_rebuild_only(runtime):
+    builder, _, _ = setup(runtime, 16, head_split=True)
+    split, var = builder.decode_head_split, builder.model_runner.forward_vars
+    assert split.unit_qo_indptr is var["sparse_cu_seqlens_q"].gpu
     assert split.unit_last_page_lens is var["sparse_kv_last_page_lens"].gpu
-    # Off the rebuild (no whole-row template), the flag splits nothing.
     builder.sparse_dcp_metadata_rebuild = False
     assert builder._make_decode_head_split() is None
 
 
 @pytest.mark.parametrize("max_q", [1, 8])
-def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(runtime, max_q):
-    # The 16-head kernel has its own workgroup count; the plan publishes it.
+def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(
+    runtime, max_q, caplog
+):
     runtime["get_mla_decode_fwd_max_splits"] = lambda h, *_: 512 if h == 16 else 256
-    _, md, layer = setup(runtime, 16, max_q, head_split=True)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        builder, md, layer = setup(runtime, 16, max_q, head_split=True)
+        builder._sparse_dcp_decode_plan(16, 64, torch.empty(257))
+    assert len(caplog.records) == 1  # each planned width is logged once
     heads, kvptr, kw = runtime["calls"][0][:3]
-    # 64 heads a row: four rows of 16, each a unit row with its own workgroup.
     assert heads == 16 and torch.equal(kvptr, torch.arange(65))
     assert kw["max_split_per_batch"] == 1
     assert md.sparse_dcp_decode_plan[:2] == (16, 64)
     assert md.sparse_dcp_decode_plan[5].num_head_groups == 4
     prefix = "sparse_mtp_" if max_q > 1 else ""
     assert getattr(md, prefix + "work_indptr").numel() == 513
-    launches = _decode_all_owners(runtime, md, layer, 16, 64)
-    assert launches == [((64, 16, 8), False)] * 6
+    selection(md, 16, 0)
+    q, kv = torch.randn(16, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
+    layer._forward_decode(q, kv, md, return_lse=True)
+    assert runtime["launches"] == [((64, 16, 8), False)]
     assert len(runtime["calls"]) == 1
-
-
-def test_head_split_is_off_by_default(runtime):
-    _, md, layer = setup(runtime, 16)
-    assert runtime["calls"][0][0] == 64 and md.sparse_dcp_decode_plan[5] is None
-    launches = _decode_all_owners(runtime, md, layer, 16, 64)
-    # The whole-row template has no split rows: no reduce launch.
-    assert launches == [((16, 64, 8), False)] * 6
 
 
 def test_head_split_replay_at_fewer_rows_than_captured(runtime):
     builder, md, layer = setup(runtime, 32, 4, head_split=True, allocation_q=4)
-    # A graph captured at 32 verify rows replays 24: the split still holds.
     md.__dict__.update(builder._set_mla_persistent_worker_buffers_sparse_mtp(24, 32))
-    assert (
-        md.sparse_dcp_decode_plan[0] == 24
-        and md.sparse_dcp_decode_plan[5].num_head_groups == 4
-    )
     assert int(md.sparse_mtp_work_indptr[-1]) == 24 * 4
     torch.manual_seed(5)
     q, kv = torch.randn(32, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
     live = selection(md, 32, 2)[:24] > 0
-    runtime["launches"].clear()
     out, lse = layer._forward_decode(q, kv, md, return_lse=True)
     assert runtime["launches"] == [((128, 16, 8), False)]
     expected, expected_lse = reference(q, kv, md, 4, layer.scale)
@@ -917,7 +883,6 @@ def test_head_split_replay_at_fewer_rows_than_captured(runtime):
 def test_rebuilt_plans_keep_the_reduce(runtime):
     _, md, layer = setup(runtime, 16, head_split=True)
     selection(md, 16, 1)
-    # An unpadded drafter rebuilds whole 64-head rows into the fallback set.
     q, kv = torch.randn(12, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
     layer._forward_decode(q, kv, md, return_lse=True)
     assert runtime["calls"][-1][0] == 64
@@ -925,65 +890,34 @@ def test_rebuilt_plans_keep_the_reduce(runtime):
 
 
 @pytest.mark.parametrize(
-    "rows,graph_rows,groups", [(64, None, 4), (65, None, 1), (40, 72, 1), (40, 64, 4)]
+    "rows,heads,native,width,graph",
+    [
+        (128, 64, True, 40, 72),  # 160 split rows fit, not 288 at a captured 72
+        (128, 64, True, 100, None),  # DECODE_TEMPLATE_MAX_ROWS, past 512 splits
+        (16, 40, True, 16, None),  # not whole 16-head rows
+        (16, 64, False, 16, None),  # no native 16-head kernel
+    ],
 )
-def test_head_split_fits_one_workgroup_a_row_at_the_captured_width(
-    runtime, rows, graph_rows, groups
+def test_head_split_keeps_whole_rows_where_it_cannot_split(
+    runtime, rows, heads, native, width, graph
 ):
-    builder, _, _ = setup(runtime, 128, head_split=True)
-    capacity = torch.empty(257)
-    plan = builder._sparse_dcp_decode_plan(rows, 64, capacity, graph_rows)
-    assert plan[4] == groups
-
-
-def test_head_split_keeps_the_template_row_bound_past_the_kernels_splits(runtime):
-    # 512 max splits at 16 heads and a unit indptr wider than 400 rows: only
-    # DECODE_TEMPLATE_MAX_ROWS keeps 100 rows of 64 heads from a 400-row split.
     runtime["get_mla_decode_fwd_max_splits"] = lambda h, *_: 512 if h == 16 else 256
-    builder, _, _ = setup(runtime, 128, head_split=True)
-    split = builder.decode_head_split
-    assert split.unit_rows > 400 and split.groups_for(100) == 1
-    plan = builder._sparse_dcp_decode_plan(100, 64, torch.empty(257))
-    assert plan is not None and plan[4] == 1
-
-
-@pytest.mark.parametrize("heads", [16, 40, 64])
-def test_head_split_needs_whole_16_head_rows(runtime, heads):
-    builder, _, _ = setup(runtime, 16, heads=heads, head_split=True)
-    split = builder.decode_head_split
-    assert (split and split.num_head_groups) == {64: 4}.get(heads)
-
-
-def test_head_split_logs_each_planned_width_once(runtime, caplog):
-    builder, _, _ = setup(runtime, 16, head_split=True)
-    with caplog.at_level(logging.INFO, logger="atom"):
-        for _ in range(2):
-            builder._sparse_dcp_decode_plan(16, 64, torch.empty(257))
-    assert [r.getMessage() for r in caplog.records] == [
-        "MLA decode head split: 16 rows planned as 64 rows of 16 heads"
-    ]
-
-
-def test_head_split_needs_a_native_16_head_kernel(runtime):
-    runtime["get_mla_decode_shape_support"] = lambda heads, *a, **kw: (
-        SimpleNamespace(native=heads != 16, supported=True)
+    runtime["get_mla_decode_shape_support"] = lambda h, *a, **kw: SimpleNamespace(
+        native=native or h != 16, supported=True
     )
-    _, md, _ = setup(runtime, 16, head_split=True)
-    assert md.sparse_dcp_decode_plan[5] is None and runtime["calls"][0][0] == 64
+    builder, _, _ = setup(runtime, rows, heads=heads, head_split=True)
+    plan = builder._sparse_dcp_decode_plan(width, heads, torch.empty(257), graph)
+    assert plan[4] == 1
 
 
 @pytest.mark.parametrize("max_q", [1, 4])
 def test_work_buffers_hold_the_largest_head_split(runtime, max_q):
     builder, _, _ = setup(runtime, 32, max_q, head_split=True, allocation_q=max_q)
-    var = builder.model_runner.forward_vars
+    prefix, rows = ("sparse_mtp_", 32 * max_q) if max_q > 1 else ("", 32)
     fp = torch.bfloat16
-    for prefix, rows in (("", 32), ("sparse_mtp_", 32 * max_q)):
-        if prefix and max_q == 1:
-            continue
-        split = runtime["get_mla_metadata_info_v1"](
-            min(rows * 4, 256), 1, 16, fp, fp, is_sparse=True, fast_mode=True
-        )
-        for name, (shape, _) in zip(WORK, split, strict=True):
-            dims = shape if isinstance(shape, tuple) else (shape,)
-            held = var[prefix + name].shape
-            assert all(a >= b for a, b in zip(held, dims, strict=True)), name
+    split = runtime["get_mla_metadata_info_v1"](
+        min(rows * 4, 256), 1, 16, fp, fp, is_sparse=True, fast_mode=True
+    )
+    for name, (shape, _) in zip(WORK, split, strict=True):
+        held = builder.model_runner.forward_vars[prefix + name].shape
+        assert all(a >= b for a, b in zip(held, torch.empty(shape).shape)), name

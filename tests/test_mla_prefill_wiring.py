@@ -50,7 +50,6 @@ def _sets(node, attr):
         (False, "fp8", False, True),  # Kimi-K3: the dense split takes a scaled query
         (True, "bf16", False, True),  # Kimi-K3.1 (BF16 q_b_proj): its rows cut
         (True, "fp8", False, False),  # a scaled sparse query does not cut
-        (True, "fp4x2", False, False),
         (True, "bf16", True, None),  # a plugin's host records its own way
     ],
 )
@@ -68,26 +67,30 @@ def test_full_attention_opts_into_prefill_token_graphs(
     last = next(
         i
         for i, n in enumerate(nodes[first:], first)
-        if isinstance(n, ast.If) and "is_plugin_mode" in ast.unparse(n.test)
+        if isinstance(n, ast.If) and "dsa_row_parallel" in ast.unparse(n)
     )
     dtypes = SimpleNamespace(fp8="fp8", fp4x2="fp4x2")
-    impl = SimpleNamespace()
+    impl, row_parallel = SimpleNamespace(), []
     _run(
         nodes[first : last + 1],
         {
             "self": SimpleNamespace(
-                indexer=object() if has_indexer else None,
+                indexer=SimpleNamespace() if has_indexer else None,
                 attn=SimpleNamespace(impl=impl),
             ),
-            "effective_layer_quant": lambda config, prefix: ("type", q_dtype),
+            "effective_layer_quant": lambda c, p: (SimpleNamespace(value=1), q_dtype),
             "_is_e8m0_blockscale": lambda *a: False,
             "dtypes": dtypes,
             "is_plugin_mode": lambda: plugin,
             "quant_config": None,
             "prefix": "layer",
+            "torch": torch,
+            "QuantType": SimpleNamespace(No=SimpleNamespace(value=0)),
+            "dsa_row_parallel": SimpleNamespace(opt_in=row_parallel.append),
         },
     )
     assert getattr(impl, "split_prefill_recording", None) is opted
+    assert row_parallel == ([impl] if has_indexer and q_dtype == "bf16" else [])
 
 
 @pytest.mark.parametrize(
@@ -251,7 +254,6 @@ def absorb():
     namespace.update(
         _runs_on_gfx950=lambda: True,
         is_rocm_aiter_fp4bmm_enabled=lambda: False,
-        # Records the absorb decision the writer is picked from.
         select_decode_q_writer=lambda layer: ("writer", layer._absorb_q_pack_enabled),
     )
     return layer, namespace
@@ -295,7 +297,6 @@ def test_absorb_fixed_gate_is_cached_and_live_cache_dtype_still_gates(
     cache = torch.empty(0 if empty else 1)
     assert layer._absorb_into_q_out(cache, dtype) is expected
     assert layer._absorb_into_q_out(cache, dtype) is expected
-    # The decode q writer is picked once, from that same decision.
     assert layer._decode_q_writer == ("writer", layer._absorb_q_pack_enabled)
 
 

@@ -880,9 +880,6 @@ def test_native_transfers_are_submitted_and_polled_on_the_step_thread():
 def test_a_finished_native_transfer_keeps_its_future_with_the_switch(
     monkeypatch, loading
 ):
-    """OFFLOAD_MP_DEFER_EVENT_DESTROY: the report is the same; the future,
-    which holds the server's imported event, waits in `_ReturnedFutures` for
-    `_settle_transfers`."""
     from atom.kv_transfer.offload.mp import worker as mp_worker
 
     monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)

@@ -15,29 +15,18 @@ import torch
 from atom.distributed import group_agreement
 
 
-def _record(monkeypatch):
+@pytest.mark.parametrize(
+    "group, expected",
+    [("world_cpu", [("sync", None), ("barrier", "world_cpu")]), (None, [])],
+)
+def test_syncs_the_device_then_waits_on_the_cpu_group(monkeypatch, group, expected):
     calls = []
     monkeypatch.setattr(
-        group_agreement.dist,
-        "barrier",
-        lambda group=None: calls.append(("barrier", group)),
+        group_agreement.dist, "barrier", lambda group: calls.append(("barrier", group))
     )
-    monkeypatch.setattr(
-        torch.cuda, "synchronize", lambda device=None: calls.append(("sync", None))
-    )
-    return calls
-
-
-def test_syncs_the_device_then_waits_on_the_cpu_group(monkeypatch):
-    calls = _record(monkeypatch)
-    group_agreement.kv_ready_barrier("world_cpu")
-    assert calls == [("sync", None), ("barrier", "world_cpu")]
-
-
-def test_a_single_rank_does_not_wait(monkeypatch):
-    calls = _record(monkeypatch)
-    group_agreement.kv_ready_barrier(None)
-    assert calls == []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: calls.append(("sync", None)))
+    group_agreement.kv_ready_barrier(group)
+    assert calls == expected
 
 
 @pytest.mark.parametrize(

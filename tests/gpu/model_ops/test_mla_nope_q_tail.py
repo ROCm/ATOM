@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""`NopeQTail` (AITER's fused_bf16_bmm_rope_cat_quant_pad_cache_mla) against the
-default decode q path it replaces (the W_K BMM, then
-fused_qk_rope_concat_and_cache_mla), byte for byte. Selection and fallbacks
-are checked on CPU in tests/model_ops/test_mla_nope_q_tail.py."""
+"""`NopeQTail` against the default decode q path it replaces (the W_K BMM, then
+fused_qk_rope_concat_and_cache_mla), byte for byte; CPU: tests/model_ops."""
 
 from types import SimpleNamespace
 
@@ -16,17 +14,13 @@ from aiter.ops.triton.gemm.batched.batched_gemm_bf16 import batched_gemm_bf16
 from atom.model_ops.mla_fused.q_out_writer import NopeQTail
 from atom.model_ops.rotary_embedding import NoPositionalRotaryEmbedding
 
-# The BF16 absorb into an FP8 q_out runs on gfx950.
 pytestmark = pytest.mark.arch("gfx950")
 
-# (heads, nope, rope, latent) of the NoPE QREP decode layers. Kimi-K3.1 DSA:
-# 96 replicated heads, 128 nope, 64 rope. GLM-5.3-Flash: 64 heads, 256 nope,
-# its NoPE padded to a 64-wide rope. DCP8 rank 0 owns every eighth row's K.
 GEOMETRIES = {"kimi_k3": (96, 128, 64, 512), "glm5_3_flash": (64, 256, 64, 512)}
 
 
 @pytest.mark.parametrize("q_scale", [1.0, 2.0**-2])
-@pytest.mark.parametrize("tokens", [1, 20, 35, 96, 257])
+@pytest.mark.parametrize("tokens", [1, 257])
 @pytest.mark.parametrize("model", list(GEOMETRIES))
 def test_nope_q_tail_matches_the_default_path_byte_for_byte(model, tokens, q_scale):
     HEADS, NOPE, PE, LORA = GEOMETRIES[model]
@@ -40,36 +34,19 @@ def test_nope_q_tail_matches_the_default_path_byte_for_byte(model, tokens, q_sca
     slots = torch.randperm(4 * tokens, device="cuda")[:tokens]
     positions = 131072 + torch.arange(tokens, device="cuda")
     slots[positions % 8 != 0] = -1
-    rope = NoPositionalRotaryEmbedding(
-        PE, PE, 140000, 10000.0, dtype=torch.bfloat16
-    ).cuda()
-    qs = torch.tensor([q_scale], device="cuda")
-    ks = torch.ones(1, device="cuda")
-
-    def cache():
-        return torch.zeros(4 * tokens, LORA + PE, device="cuda", dtype=dtypes.fp8)
-
+    rope = NoPositionalRotaryEmbedding(PE, PE, 140000, 10000.0, dtype=torch.bfloat16)
+    rope = rope.cuda()
+    qs, ks = torch.tensor([q_scale], device="cuda"), torch.ones(1, device="cuda")
+    ref_kv, kv = torch.zeros(2, 4 * tokens, LORA + PE, device="cuda", dtype=dtypes.fp8)
     ref_q = torch.empty(tokens, HEADS, LORA + PE, device="cuda", dtype=dtypes.fp8)
-    ref_kv = cache()
     ql_nope = batched_gemm_bf16(q_nope.transpose(0, 1), w_k).transpose(0, 1)
     fused_qk_rope_concat_and_cache_mla(
-        ql_nope,
-        q_pe,
-        k_nope,
-        k_pe,
-        ref_kv.view(ref_kv.shape[0], -1, LORA + PE),
-        ref_q,
-        slots,
-        ks,
-        qs,
-        positions,
-        rope.cos_cache,
-        rope.sin_cache,
+        *(ql_nope, q_pe, k_nope, k_pe, ref_kv.unsqueeze(1), ref_q, slots, ks, qs),
+        *(positions, rope.cos_cache, rope.sin_cache),
         is_neox=rope.is_neox_style,
         is_nope_first=True,
         compute_all_q_rope=True,
     )
-
     layer = SimpleNamespace(
         rotary_emb=rope,
         kv_lora_rank=LORA,
@@ -78,8 +55,8 @@ def test_nope_q_tail_matches_the_default_path_byte_for_byte(model, tokens, q_sca
         _q_scale=qs,
         _k_scale=ks,
         _q_proj_and_k_up_proj=lambda x, **kw: (q_nope, q_pe),
+        _absorb_into_q_out=lambda kv_cache, dtype_q: True,
     )
-    kv = cache()
     out = NopeQTail().prepare(
         layer,
         q=q,

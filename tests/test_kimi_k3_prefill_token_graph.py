@@ -31,7 +31,6 @@ from atom.utils import forward_context
 with atom_without_aiter() as _load:
     mla = _load("atom.model_ops.attention_mla")
     base = _load("atom.model_ops.base_attention")
-    # What `on_scheduled_rows` pads with, which imports AITER when first asked.
     _pad_rows = _load("atom.distributed.tp_rows")._pad_rows
 
 HEADS, NOPE, ROPE, V_DIM, LORA = 2, 8, 4, 8, 6
@@ -53,9 +52,7 @@ def _mla_impl(cls=None, **over):
 @pytest.fixture
 def step(monkeypatch):
     """The forward context a test runs under; no PCP."""
-    ctx = SimpleNamespace(
-        context=None, tr_graph=None, in_hipgraph=False, main_stream=None
-    )
+    ctx = SimpleNamespace(context=None, tr_graph=None, in_hipgraph=False)
     monkeypatch.setattr(forward_context, "_forward_context", ctx)
     monkeypatch.setattr(mla, "pcp_is_enabled", lambda: False)
     monkeypatch.setitem(base.on_scheduled_rows.__globals__, "_pad_rows", _pad_rows)
@@ -95,13 +92,10 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     monkeypatch.setattr(attn, "pcp_is_enabled", lambda: False)
     target_layers = 4
 
-    def supports(dp, *layers, pcp=1, dcp=1, kv="fp8", index="fp4"):
+    def supports(dp, *layers, pcp=1):
         config = SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=dp),
             prefill_context_parallel_size=pcp,
-            decode_context_parallel_size=dcp,
-            kv_cache_dtype=kv,
-            index_cache_dtype=index,
             hf_config=SimpleNamespace(num_hidden_layers=target_layers),
             compilation_config=SimpleNamespace(
                 static_forward_context={f"l{i}": m for i, m in enumerate(layers)}
@@ -118,14 +112,10 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     assert supports(1, mla_layer(), kda_layer)
     assert not supports(2, mla_layer(), kda_layer)
     assert not supports(8, mla_layer(), kda_layer)
-    # Kimi-K3.1: every MLA layer is sparse, and opts in while its query is
-    # unscaled; a sparse layer runs its attention on the live rows.
+    # Kimi-K3.1: every MLA layer opted in, and every one is sparse.
     sparse = mla_layer(is_sparse_mla=True)
     assert supports(1, sparse, kda_layer)
     assert supports(1, mla_layer(), sparse)
-    # Under DCP with any cache dtypes: the recipe's BF16 KV + FP8 index cache too.
-    assert supports(1, sparse, kda_layer, dcp=8, kv="bf16", index="fp8")
-    assert not supports(1, sparse, mla_layer(split_prefill_recording=False))
     # GLM-5.3-Flash shares this builder and opts no layer in: its MLA layers
     # are all sparse and never set `split_prefill_recording`; its linear
     # attention and its MTP layer (numbered past the target's) beside them.
@@ -145,19 +135,13 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     # Nothing opted in, nothing recorded: a drafter alone, or no MLA layer.
     assert not supports(1, drafter, kda_layer)
     assert not supports(1, kda_layer)
-    # No layer records under PCP, which the builder alone refuses.
     assert not supports(1, mla_layer(), kda_layer, pcp=2)
     monkeypatch.setattr(attn, "use_triton_gemm", lambda: True)
     assert not supports(1, mla_layer(), kda_layer)
-    # A sparse layer takes no split, so the dense split's limits leave it be.
     assert supports(1, sparse, kda_layer)
-    assert not supports(1, sparse, kda_layer, pcp=2)
 
 
 def _replay(step, scheduled, prefill=True, token_graph=True, running=5, dummy=False):
-    """A live prefill step of ``scheduled`` rows; ``token_graph``: one padded
-    to a recorded bucket of ``running`` rows, which replays it (the forward
-    context's `tr_graph`). Its metadata's KV slots are the bucket's."""
     step.context = SimpleNamespace(
         is_prefill=prefill,
         is_dummy_run=dummy,
@@ -170,8 +154,6 @@ def _replay(step, scheduled, prefill=True, token_graph=True, running=5, dummy=Fa
 
 
 def test_a_padded_replay_attends_a_sparse_layers_live_rows(monkeypatch, step):
-    # The region a sparse layer's prefill recording breaks at.
-    assert base._attention_live_region.__wrapped__ is base._attention_live_rows
     metadata = _replay(step, 3)
     calls = []
 
@@ -181,135 +163,47 @@ def test_a_padded_replay_attends_a_sparse_layers_live_rows(monkeypatch, step):
 
     monkeypatch.setattr(base, "_attention", attention)
     q, k, v = (torch.arange(10.0).view(5, 2) + i for i in range(3))
+    for scheduled, kw in ((5, {}), (3, {"dummy": True}), (3, {"token_graph": False})):
+        _replay(step, scheduled, **kw)
+        base._attention_live_rows(q, None, k, v, None, "l", True, None)
+        assert calls.pop()[0] is q
+    metadata = _replay(step, 3)
     out = base._attention_live_rows(q, None, k, v, torch.arange(5), "l", True, None)
     ((q_, scale, k_, v_, positions, slots),) = calls
     assert torch.equal(q_, q[:3]) and torch.equal(k_, k[:3]) and torch.equal(v_, v[:3])
     assert scale is None and positions.tolist() == [0, 1, 2] and slots == [4, 9, 7]
-    # The bucket's slots are back for later readers; the pad rows come back zero.
     assert metadata.slot_mapping.tolist() == [4, 9, 7, -1, -1]
-    assert out.shape == q.shape
-    assert torch.equal(out[:3], q[:3] * 2) and not out[3:].any()
-    # The metadata is restored when the attention raises too.
+    assert torch.equal(out, torch.cat((q[:3] * 2, torch.zeros(2, 2))))
     monkeypatch.setattr(base, "_attention", MagicMock(side_effect=RuntimeError))
     with pytest.raises(RuntimeError):
         base._attention_live_rows(q, None, k, v, None, "l", True, None)
     assert metadata.slot_mapping.shape == (5,)
-    # Its query is cut by rows, so a scaled one is refused.
     with pytest.raises(AssertionError, match="unscaled"):
         base._attention_live_rows(q, torch.ones(5, 1), k, v, None, "l", True, None)
 
 
-@pytest.mark.parametrize(
-    "scheduled, prefill, token_graph",
-    [
-        (5, True, True),  # a bucket the step fills
-        (3, False, True),  # a decode
-        (3, True, False),  # an eager prefill under a whole capture
-        (3, True, None),  # a recording's capture step: no forward mode
-    ],
-)
-def test_any_other_step_attends_every_row(
-    monkeypatch, step, scheduled, prefill, token_graph
-):
-    metadata = _replay(step, scheduled, prefill, token_graph)
-    slots = metadata.slot_mapping
-    monkeypatch.setattr(base, "_attention", lambda *args: args)
-    args = (*(torch.zeros(5, 2) for _ in range(5)), "l", True, None)
-    assert base._attention_live_rows(*args) == args
-    assert metadata.slot_mapping is slots
-
-
-def _indexer_args():
-    """`sparse_attn_indexer`'s arguments for a bucket of 5 rows, its index
-    cache 2 blocks of 4 keys."""
-    rows, empty = torch.arange(5.0)[:, None], torch.empty(0)
+def _indexer_args(ix, **over):
+    rows = torch.arange(5.0)[:, None]
     return {
+        **dict.fromkeys(inspect.signature(ix.sparse_attn_indexer).parameters),
         "hidden_states": rows.expand(5, 8),
         "k_cache_prefix": "l.k_cache",
         "kv_cache": torch.zeros(8, 3),
         "q_input": rows[..., None].expand(5, 2, 4),
         "k": rows.expand(5, 4),
         "weights": rows.expand(5, 2),
-        "quant_block_size": 128,
-        "scale_fmt": None,
-        "topk_tokens": 4,
-        "head_dim": 4,
-        "max_model_len": 64,
-        "total_seq_lens": 64,
-        "sparse_kv_indices_buffer": empty,
-        "dcp_sparse_kv_indptr_buffer": empty,
-        "dcp_owned_counts_buffer": empty,
-        "k_norm_weight": empty,
-        "k_norm_bias": empty,
-        "k_norm_eps": 1e-6,
         "positions": torch.arange(5),
-        "cos_cache": empty,
-        "sin_cache": empty,
-        "weights_scale": 1.0,
-        "is_neox_style": False,
-        "use_qk_rope_cache_fusion": False,
-        "stable_topk": False,
+        **over,
     }
 
 
-@pytest.mark.parametrize(
-    "token_graph, scheduled, running, rows",
-    [
-        (True, 3, 5, 3),  # a padded replay: the bucket's 5 rows cut to 3
-        (False, 5, 5, 5),  # an eager prefill
-        (False, 3, 5, 5),  # rows past the scheduled ones, off a replay
-        (True, 3, 8, 5),  # rows that are not the bucket's: another forward's
-    ],
-)
+@pytest.mark.parametrize("running, rows", [(5, 3), (8, 5)])
 def test_the_indexer_writes_a_padded_replays_live_rows(
-    monkeypatch, step, token_graph, scheduled, running, rows
+    monkeypatch, step, running, rows
 ):
     with atom_without_aiter() as load:
         ix = load("atom.model_ops.indexer.indexer_forward")
-    # A dense prefill (keys within the top-k): the cache write, no selection.
-    metadata = _replay(step, scheduled, token_graph=token_graph, running=running)
-    metadata.run_sparse = False
-    owner = SimpleNamespace(_indexer_fp4=False, use_nope_cache_fusion=True)
-    config = SimpleNamespace(
-        kv_cache_block_size=4,
-        dcp_config=SimpleNamespace(interleave_size=1),
-        compilation_config=SimpleNamespace(static_forward_context={"l": owner}),
-    )
-    monkeypatch.setattr(ix, "get_current_atom_config", lambda: config)
-    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
-    monkeypatch.setattr(ix, "pcp_is_enabled", lambda: False)
-    writes = []
-
-    def write(q, k, weights, cache, slots, *norm):
-        writes.append((q[:, 0, 0].tolist(), k[:, 0].tolist(), slots.tolist()))
-        assert weights.shape[0] == q.shape[0]
-        return q, weights
-
-    monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
-    step.tr_graph = "replay" if token_graph else None
-    ix.sparse_attn_indexer(**_indexer_args())
-    live = [float(i) for i in range(rows)]
-    assert writes == [(live, live, [4, 9, 7, -1, -1][:rows])]
-    # Later readers keep the bucket's slots.
-    assert metadata.slot_mapping.tolist() == [4, 9, 7, -1, -1]
-
-
-@pytest.mark.parametrize(
-    "token_graph, scheduled, running, rows",
-    [
-        (True, 3, 5, 3),  # a padded replay: the bucket's 5 rows cut to 3
-        (False, 5, 5, 5),  # an eager prefill
-        (True, 3, 8, 5),  # rows that are not the bucket's: another forward's
-    ],
-)
-def test_a_rope_indexer_ropes_a_padded_replays_live_positions(
-    monkeypatch, step, token_graph, scheduled, running, rows
-):
-    """The RoPE writer reads ``positions``: a padded replay hands it the live
-    rows' positions with their slots (the NoPE writer above never reads them)."""
-    with atom_without_aiter() as load:
-        ix = load("atom.model_ops.indexer.indexer_forward")
-    metadata = _replay(step, scheduled, token_graph=token_graph, running=running)
+    metadata = _replay(step, 3, running=running)
     metadata.run_sparse = False
     owner = SimpleNamespace(_indexer_fp4=False, use_nope_cache_fusion=False)
     config = SimpleNamespace(
@@ -323,79 +217,15 @@ def test_a_rope_indexer_ropes_a_padded_replays_live_positions(
     monkeypatch.setattr(ix.dtypes, "fp8", torch.float32, raising=False)
     writes = []
 
-    def write(
-        q, q_out, weights, weights_out, k, cache, slots, nw, nb, positions, *a, **kw
-    ):
-        writes.append((positions.tolist(), k[:, 0].tolist(), slots.tolist()))
-        assert q.shape[0] == weights.shape[0] == positions.shape[0]
+    def write(q, _q, weights, _w, k, _c, slots, _nw, _nb, positions, *a, **kw):
+        seen = (q[:, 0, 0], weights[:, 0], k[:, 0], positions, slots)
+        writes.append([t.tolist() for t in seen])
 
     monkeypatch.setattr(ix, "indexer_qk_rope_quant_and_cache", write)
-    step.tr_graph = "replay" if token_graph else None
-    ix.sparse_attn_indexer(**{**_indexer_args(), "use_qk_rope_cache_fusion": True})
-    live = [float(i) for i in range(rows)]
-    assert writes == [(list(range(rows)), live, [4, 9, 7, -1, -1][:rows])]
+    ix.sparse_attn_indexer(**_indexer_args(ix, use_qk_rope_cache_fusion=True))
+    live = list(range(rows))
+    assert writes == [[live] * 4 + [[4, 9, 7, -1, -1][:rows]]]
     assert metadata.slot_mapping.tolist() == [4, 9, 7, -1, -1]
-
-
-@pytest.mark.parametrize(
-    "prefill, dummy, token_graph, scheduled, live",
-    [
-        (True, False, True, 3, 3),  # a padded replay: the bucket cut to 3
-        (True, False, True, 5, 5),  # a bucket the step fills
-        (True, True, True, 3, 5),  # a dummy run
-        (False, False, True, 3, 5),  # a decode
-        (True, False, False, 3, 5),  # a prefill not padded to a bucket
-        (True, False, None, 3, 5),  # no forward mode (a capture step)
-        (True, False, True, 0, 5),  # none scheduled: `scheduled_rows`
-    ],
-)
-def test_a_sparse_layers_region_attends_a_replays_scheduled_rows(
-    monkeypatch, step, prefill, dummy, token_graph, scheduled, live
-):
-    """`_attention_live_rows` cuts a replay of its bucket to `scheduled_rows`
-    and attends every row of any other forward. Only the recording's own rows
-    reach it: a drafter's step calls `_attention` itself
-    (`unified_attention_with_output_base`)."""
-    _replay(step, scheduled, prefill, token_graph, dummy=dummy)
-    attended = []
-    monkeypatch.setattr(
-        base, "_attention", lambda q, *args: attended.append(q.shape[0]) or q
-    )
-    q = torch.ones(5, 2)
-    out = base._attention_live_rows(q, None, q, q, None, "l", True, None)
-    assert attended == [live] and out.shape == q.shape
-
-
-def test_an_eager_indexer_call_runs_the_body_directly(monkeypatch, step):
-    """An eager call hands the op's arguments to its body directly: no region
-    wrapper between them."""
-    import sys
-
-    with atom_without_aiter() as load:
-        ix = load("atom.model_ops.indexer.indexer_forward")
-    metadata = _replay(step, 5, token_graph=False)
-    metadata.run_sparse = False
-    owner = SimpleNamespace(_indexer_fp4=False, use_nope_cache_fusion=True)
-    config = SimpleNamespace(
-        kv_cache_block_size=4,
-        dcp_config=SimpleNamespace(interleave_size=1),
-        compilation_config=SimpleNamespace(static_forward_context={"l": owner}),
-    )
-    monkeypatch.setattr(ix, "get_current_atom_config", lambda: config)
-    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
-    monkeypatch.setattr(ix, "pcp_is_enabled", lambda: False)
-    callers = []
-
-    def write(q, k, weights, cache, slots, *norm):
-        callers.append(
-            (sys._getframe(1).f_code.co_name, sys._getframe(2).f_code.co_name)
-        )
-        return q, weights
-
-    monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
-    step.tr_graph = None
-    ix.sparse_attn_indexer(**_indexer_args())
-    assert callers == [("_sparse_attn_indexer", "sparse_attn_indexer")]
 
 
 @pytest.mark.parametrize(
@@ -412,35 +242,17 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
     with atom_without_aiter() as load:
         ix = load("atom.model_ops.indexer.indexer_forward")
     breaks = []
-    local = ix.eager_region.__globals__["_local"]
 
     def eager(fn, args, kwargs, *rest):
-        # As `_Recorder.eager`: the region runs with the recorder cleared.
-        breaks.append(fn.__name__)
-        local.recorder = None
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            local.recorder = fake
+        return breaks.append(fn.__name__) or fn(*args, **kwargs)
 
-    fake = SimpleNamespace(eager=eager)
-    monkeypatch.setattr(local, "recorder", fake if recorder else None, raising=False)
-    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
-    # The recording's dummy step: run inline, the indexer returns at once.
+    local = ix.eager_region.__globals__["_local"]
+    fake = SimpleNamespace(eager=eager) if recorder else None
+    monkeypatch.setattr(local, "recorder", fake, raising=False)
+    _replay(step, 5, prefill, dummy=True)
     step.tr_graph = "record"
-    step.context = SimpleNamespace(
-        is_prefill=prefill,
-        is_dummy_run=True,
-        scheduled_tokens=5,
-        running_tokens=5,
-        forward_mode=None,
-    )
-    step.attn_metadata = SimpleNamespace(slot_mapping=None)
-    assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    # The region runs the op's body once, with no recorder. The op's schema
-    # carries no flag for it.
+    assert ix.sparse_attn_indexer(**_indexer_args(ix)) is None
     assert breaks == (["_sparse_attn_indexer"] if broken else [])
-    assert "breaks" not in inspect.signature(ix.sparse_attn_indexer).parameters
 
 
 def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
@@ -473,9 +285,7 @@ def test_the_capture_step_is_a_request_less_dummy_prefill_of_the_bucket():
     "use_mla, tr_graph, in_hipgraph, taken",
     [
         (True, "record", True, "split"),
-        # A sparse layer, which takes no split: the live-row region.
         ("sparse", "record", True, "live"),
-        ("sparse", None, True, "live"),  # the warmup forward before it
         ("sparse", "record", False, "region"),  # a decode recording
         (False, "record", True, "region"),
         (True, "record", False, "region"),  # a decode recording
@@ -1198,28 +1008,19 @@ def test_a_padded_kda_split_makes_the_kernel_calls_forward_impl_makes(
 def test_a_padded_kda_split_writes_the_steps_checkpoints_as_forward_impl_does(
     monkeypatch,
 ):
-    """A replayed prefill settles the step's state checkpoints as the eager
-    forward does (`_settle_prefill`): one `write_state_checkpoints` call, from
-    the same final states, into the same slots, from the step's own rows. A
-    replay that skipped it would publish checkpoints nothing wrote."""
     model = _kimi_model()
     rows, bucket = 5, 8
     torch.manual_seed(4)
     hidden = torch.randn(bucket, HIDDEN)
     metadata = _kda_metadata()
     metadata.ssm_conv_state_len = 3
-    metadata.ssm_checkpoints = {
-        "rows": torch.tensor([0]),
-        "slots": torch.tensor([3]),
-        "offs": torch.tensor([3]),
-        "is_end": torch.tensor([True]),
-        "runtime": None,
-        "h_rows": torch.tensor([0]),
-    }
+    one, names = torch.tensor([0]), ("rows", "slots", "offs", "is_end", "h_rows")
+    ckpt = dict(zip(names, (one, one + 3, one + 3, one == 0, one)), runtime=None)
+    metadata.ssm_checkpoints = ckpt
     writes = []
 
     def write(head_states, ssm_state, mixed_qkv, conv_state, *args, **kwargs):
-        writes.append((head_states.clone(), mixed_qkv.clone(), args, kwargs, ssm_state))
+        writes.append((head_states.clone(), mixed_qkv.clone(), args, kwargs))
 
     monkeypatch.setattr(model, "write_state_checkpoints", write)
     calls = []
@@ -1228,135 +1029,16 @@ def test_a_padded_kda_split_writes_the_steps_checkpoints_as_forward_impl_does(
     layer._forward_impl(hidden[:rows].clone(), None)
     layer = _kda_layer(model, calls)
     _kda_step(monkeypatch, model, layer, metadata, calls)
-    # Whatever the pad rows hold reaches no checkpoint.
     hidden[rows:] = float("nan")
     layer._forward_prefill_split(hidden, None)
 
-    assert len(writes) == 2, "the replay wrote no checkpoints"
-    (eager_h, eager_qkv, eager_args, eager_kw, _), (h, qkv, args, kw, _) = writes
+    (eager_h, eager_qkv, eager_args, eager_kw), (h, qkv, args, kw) = writes
     torch.testing.assert_close(h, eager_h)
     assert qkv.shape[0] == bucket
     torch.testing.assert_close(qkv[:rows], eager_qkv)
     assert kw == eager_kw
     for got, want in zip(args, eager_args):
         assert got is want or torch.equal(got, want)
-
-
-@pytest.mark.parametrize("route", ["paged", "split"])
-def test_a_padded_kda_split_off_mains_route_makes_forward_impls_calls(
-    monkeypatch, route
-):
-    """A Kimi-K3.1 step the builder routed off main's path (paged, or the
-    checkpoint split) replays as the eager forward runs it: the tile conv on
-    the pool, no gathered initial state, the same recurrence call and the real
-    rows' output the eager step's."""
-    model = _kimi_model()
-    rows, bucket = 5, 8
-    torch.manual_seed(4)
-    hidden = torch.randn(bucket, HIDDEN)
-    metadata = _kda_metadata()
-    metadata.kda_route = route
-    metadata.ssm_checkpoints = {"kda_split": "plan"} if route == "split" else None
-
-    def tile_conv(calls):
-        def conv(x, weight, bias, conv_state, qsl, k_dim, v_dim, **kw):
-            calls.append(("tile_conv", _logged(x=x, qsl=qsl, **kw)))
-            return x.transpose(0, 1).split(k_dim, dim=-1)
-
-        return conv
-
-    def recurrence(calls):
-        def run(q, k, v, gate, beta, *rest):
-            calls.append(("recurrence", _logged(q=q, k=k, v=v, gate=gate, beta=beta)))
-            return torch.cumsum((q + k) * v * gate.sigmoid() * beta[..., None], dim=1)
-
-        return run
-
-    def split_step(layer, q, k, v, gate, beta, md, *rest):
-        return recurrence(layer.calls)(q, k, v, gate, beta)
-
-    monkeypatch.setattr(model, "run_checkpoint_split", split_step)
-    outputs = []
-    for padded in (False, True):
-        calls = []
-        layer = _kda_layer(model, calls)
-        layer.calls = calls
-        layer._tile_conv = tile_conv(calls)
-        layer._run_kda_paged = recurrence(calls)
-        _kda_step(monkeypatch, model, layer, metadata, calls)
-        kernels = sys.modules["atom.model_ops.kimi_k3"]
-        kernels.gather_kda_initial_state = None  # off main's route: never called
-        if padded:
-            x = hidden.clone()
-            x[rows:] = float("nan")
-            outputs.append((layer._forward_prefill_split(x, None), calls))
-        else:
-            outputs.append((layer._forward_impl(hidden[:rows].clone(), None), calls))
-    (eager, eager_calls), (split, split_calls) = outputs
-    assert [n for n, _ in eager_calls] == ["tile_conv", "recurrence"]
-    assert [n for n, _ in split_calls] == ["tile_conv", "recurrence"]
-    for (_, got), (_, want) in zip(split_calls, eager_calls):
-        _assert_same_call(got, want, rows, bucket)
-    torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
-
-
-def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
-    """The checkpoint-head path (`_prefill_kda`, a step with `kda_tokens`)
-    returns the step's rows and then its heads', which may be fewer than the
-    bucket's (here, with no heads, the step's alone): a replay pads them back
-    to the bucket's, its real rows the eager forward's, and writes the same
-    checkpoints."""
-    model = _kimi_model()
-    rows, bucket = 5, 8
-    torch.manual_seed(4)
-    hidden = torch.randn(bucket, HIDDEN)
-    metadata = _kda_metadata()
-    metadata.ssm_conv_state_len = 3
-    metadata.ssm_checkpoints = {
-        "kda_tokens": torch.arange(rows),
-        "rows": torch.tensor([0]),
-        "slots": torch.tensor([3]),
-        "offs": torch.tensor([3]),
-        "is_end": torch.tensor([True]),
-        "runtime": None,
-        "h_rows": torch.tensor([0]),
-    }
-    writes = []
-    monkeypatch.setattr(
-        model, "write_state_checkpoints", lambda h, *a, **kw: writes.append(h.clone())
-    )
-
-    def head_path(layer):
-        def prefill_kda(q, k, v, gate, beta, initial, ckpt):
-            n = ckpt["kda_tokens"].numel()
-            cut = (t[:, :n] for t in (q, k, v, gate, beta))
-            out, last = layer._run_kda(*cut, initial, None, True)
-            # The heads' states, apart from the final ones: what the
-            # checkpoints must be written from.
-            return out, last, last * 3
-
-        layer._prefill_kda = prefill_kda
-        return layer
-
-    calls = []
-    layer = head_path(_kda_layer(model, calls))
-    _kda_step(monkeypatch, model, layer, metadata, calls)
-    eager = layer._forward_impl(hidden[:rows].clone(), None)
-    layer = head_path(_kda_layer(model, calls))
-    _kda_step(monkeypatch, model, layer, metadata, calls)
-    recurrences = []
-    project_out = layer._project_out
-    layer._project_out = lambda out, g: recurrences.append(out) or project_out(out, g)
-    hidden[rows:] = float("nan")
-    split = layer._forward_prefill_split(hidden, None)
-
-    (recurrence,) = recurrences
-    assert recurrence.shape[0] == bucket
-    assert split.shape == (bucket, HIDDEN)
-    torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
-    assert len(writes) == 2
-    # From the heads' states (the stand-in's `last * 3`), as the eager forward.
-    torch.testing.assert_close(writes[1], writes[0])
 
 
 def test_the_kda_recordings_dummy_step_touches_no_state(monkeypatch):

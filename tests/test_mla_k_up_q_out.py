@@ -81,7 +81,6 @@ def test_forward_selects_prestored_only_for_supported_decode(
     # Shuffled KV already rules out segmented MLA, head padding and DCP>1.
     layer.kv_shuffled = case not in ("unshuffled", "prefill")
     layer._decode_q_writer = writers["select_decode_q_writer"](layer)
-    # Chosen once after the weights load; forward does not decide it again.
     writers["select_decode_q_writer"] = lambda layer: pytest.fail("chosen twice")
 
     # Observe the real dispatch independently from projection arithmetic.
@@ -157,7 +156,6 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
 
 
 def test_weight_load_binds_the_selected_writer(native, monkeypatch):
-    """Chosen after the weights load, from the absorb decision, not at init."""
     writer = object()
     seen = []
 

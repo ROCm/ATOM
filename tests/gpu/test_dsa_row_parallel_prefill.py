@@ -21,8 +21,6 @@ def test_the_one_head_kv_write_writes_the_q_transports_codes(tokens):
     kv_c = torch.randn(tokens, L, device=dev, generator=g).to(bf16) * 30
     k_pe = torch.randn(tokens, R, device=dev, generator=g).to(bf16) * 30
     blocks = 2 * tokens + 8
-    # This rank owns one token in four, the first among them; the others
-    # carry -1.
     slots = torch.randperm(blocks, device=dev, generator=g)[:tokens]
     slots = torch.where(torch.arange(tokens, device=dev) % 4 == 0, slots, -1)
     positions = torch.arange(tokens, device=dev)

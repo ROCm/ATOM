@@ -716,10 +716,12 @@ def test_a_kv_prefill_projects_only_this_ranks_heads(monkeypatch, kv, env, group
     assert seen == {"group": group}
 
 
-@pytest.mark.parametrize("kv", [True, False])
+@pytest.mark.parametrize("kv", [True, False, "row-parallel"])
 def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
     """A "kv" step's top-k goes to rows of the gathered KV, not through the
-    owned-slot filter."""
+    owned-slot filter; a row-parallel step scores and maps its own rows."""
+    from atom.model_ops.indexer import RowSplit
+
     f = indexer_forward
     called = []
     for name in (
@@ -735,8 +737,10 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
     monkeypatch.setattr(f, "pcp_is_enabled", lambda: False)
     monkeypatch.setattr(f, "indexer_k_quant_and_cache", lambda *a, **kw: None)
     monkeypatch.setattr(f, "_index_cache", lambda *a: None)
-    topk = object()
-    monkeypatch.setattr(f, "score_topk", lambda *a, out, **kw: topk)
+    topk, scored = torch.arange(4).view(2, 2), []
+    monkeypatch.setattr(
+        f, "score_topk", lambda *a, out, **kw: scored.append(a[3]) or topk
+    )
     indexer = SimpleNamespace(
         _indexer_fp4=False,
         use_nope_cache_fusion=False,
@@ -752,17 +756,18 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
             compilation_config=SimpleNamespace(static_forward_context={"idx": indexer}),
         ),
     )
+    rows = SimpleNamespace(split=RowSplit.of(2, 1, 4), kv=object())
     md = SimpleNamespace(
         slot_mapping=None,
         run_sparse=True,
-        index_rows=SimpleNamespace(out_rows=2),
-        dcp_sparse_prefill_kv=object() if kv else None,
-        dsa_row_parallel=None,
-        sparse_kv_indptr=torch.zeros(3, dtype=torch.int32),
+        index_rows=SimpleNamespace(out_rows=2, _replace=lambda **kw: kw),
+        dcp_sparse_prefill_kv=object() if kv is True else None,
+        dsa_row_parallel=rows if kv == "row-parallel" else None,
+        sparse_kv_indptr=torch.arange(3, dtype=torch.int32),
+        batch_id_per_q_token=torch.arange(2),
         **{
             n: object()
             for n in (
-                "batch_id_per_q_token",
                 "sparse_kv_indices",
                 "block_tables",
                 "dcp_sparse_kv_indptr",
@@ -790,7 +795,11 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
     f.sparse_attn_indexer(**args)
     (name, a, kw), *rest = called
     assert rest == []
-    if kv:
+    if kv == "row-parallel":
+        assert scored == [{"split": rows.split._replace(world=1)}]
+        assert [t.tolist() for t in a[:3]] == [[1, 2], [1], [[2, 3]]]
+        assert a[3:] == (rows.kv, 4) and kw["out"] is md.sparse_kv_indices
+    elif kv:
         assert name == "triton_dcp_sparse_prefill_kv_index"
         assert a == (
             md.sparse_kv_indptr,

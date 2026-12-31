@@ -213,10 +213,6 @@ def test_late_anchor_runs_the_prompt_in_one_forward_and_keeps_the_anchor(schedul
 def test_a_late_anchor_is_the_policys_anchor_and_a_deeper_turn_supersedes_it(
     monkeypatch,
 ):
-    """`file_late_anchor` hands the store policy (`ATOM_SCHED_DROP_SUPERSEDED_CKPT`)
-    the anchor's position in tokens, so the late anchor is filed as the
-    request's prompt-end anchor, and the next turn's deeper anchor on the same
-    chain releases it."""
     monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
     bm = _bm(16)
     paged = bm.paged_state_checkpoints

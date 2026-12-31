@@ -10,7 +10,7 @@ forward buffers (sized `max_num_batched_tokens`) and surfaced as a bare
 `could not broadcast input array from shape (1024,) into shape (512,)`.
 """
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -372,42 +372,27 @@ def test_memory_guard_skips_a_bucket_any_peer_cannot_fit(
     assert reduced == [peer]
 
 
-def _bucket_runner(model_runner, limit=16384):
-    """A runner whose warmup forward carries ``limit`` tokens."""
-    runner = SimpleNamespace(
-        attn_metadata_builder=SimpleNamespace(), warmup_max_tokens=lambda: limit
-    )
-    runner.prefill_token_buckets = MethodType(
-        model_runner.ModelRunner.prefill_token_buckets, runner
-    )
+def _runner(model_runner, limit=16384, **fields):
+    runner = model_runner.ModelRunner.__new__(model_runner.ModelRunner)
+    runner.__dict__.update(warmup_max_tokens=lambda: limit, **fields)
     return runner
-
-
-def test_prefill_buckets_are_the_variables_up_to_the_warmup(monkeypatch, model_runner):
-    monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
-    default = _bucket_runner(model_runner).prefill_token_buckets()
-    assert default == [3072, 2048, 1024, 512, 256]
-    # Largest first, once each, none past what one warmup forward carries.
-    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,2304,4096,2304,0")
-    capped = _bucket_runner(model_runner, limit=3000)
-    assert capped.prefill_token_buckets() == [2304, 256]
-    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "")
-    assert _bucket_runner(model_runner).prefill_token_buckets() == []
 
 
 def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     monkeypatch, model_runner
 ):
-    # Each bucket's buffers are leading slices of the first recording's.
-    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "1024,3072,2304")
-    runner = _bucket_runner(model_runner)
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "1024,3072,2304,4096,2304,0")
     passes, logged = [], []
-    runner.rank = 0
-    runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int64)
-    runner.attn_metadata_builder.build_for_token_graph_capture = lambda n: ("md", n)
-    runner._build_capture = lambda build, n: build(n)
-    runner.capture_vote = lambda: None
-    runner._run_capture_prefill = lambda md, n, mode: passes.append(
+    runner = _runner(
+        model_runner,
+        limit=3500,
+        rank=0,
+        running_tokens_per_dp_rank=np.zeros(1, dtype=np.int64),
+        attn_metadata_builder=SimpleNamespace(build_for_token_graph_capture=None),
+        _build_capture=lambda build, n: (n,),
+        capture_vote=lambda: None,
+    )
+    runner._run_capture_prefill = lambda n, mode: passes.append(
         (n, int(runner.running_tokens_per_dp_rank[0]), mode)
     )
     free = iter([10 << 30, 9 << 30])
@@ -417,88 +402,53 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     monkeypatch.setattr(
         model_runner, "logger", SimpleNamespace(info=lambda f, *a: logged.append(f % a))
     )
-    model_runner.ModelRunner._record_tr_graphs(runner)
+    runner._record_tr_graphs()
     assert passes == [(n, n, m) for n in (3072, 2304, 1024) for m in (None, "record")]
     assert len(logged) == 1
     assert "free memory -1.00 GiB, torch reserved +0.00 GiB" in logged[0]
-    # Nothing to record: no pass, no log line.
     monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "")
     passes.clear()
-    model_runner.ModelRunner._record_tr_graphs(runner)
+    runner._record_tr_graphs()
     assert passes == [] and len(logged) == 1
-
-
-def _instance(role):
-    """The config of an instance: serving (None), a RapidServe decode one, or
-    a P/D one in ``role``."""
-    pd = role in ("kv_producer", "kv_consumer")
-    return SimpleNamespace(
-        disagg_is_decode=role == "rapidserve",
-        kv_transfer_config=(
-            {"kv_connector": "mooncake", "kv_role": role} if pd else None
-        ),
-    )
 
 
 @pytest.mark.parametrize(
     "supports, role, env, largest",
     [
         (True, None, None, 3072),  # the default buckets, scaled to 3072 rows
-        (True, None, "512,256", 512),  # the variable's largest
-        (True, None, "", 0),  # no bucket recorded
+        (True, "kv_producer", "512,256", 512),  # a P/D prefill one, the variable's
+        (True, None, "", 0),  # no bucket
         (False, None, None, 0),  # a backend that records none
-        (True, "rapidserve", None, 0),  # a decode instance
-        (True, "kv_consumer", None, 0),  # a P/D decode one
-        (True, "kv_producer", None, 3072),  # a P/D prefill one
+        (True, "rapidserve", None, 0),  # a decode instance records nothing
+        (True, "kv_consumer", None, 0),  # nor does a P/D decode one
     ],
 )
-def test_the_kv_budget_reserves_the_prefill_token_graphs(
+def test_the_kv_budget_reserves_the_prefill_token_graphs_a_runner_records(
     monkeypatch, model_runner, supports, role, env, largest
 ):
-    if env is None:
-        monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
-    else:
+    monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
+    if env is not None:
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", env)
-    runner = _bucket_runner(model_runner)
-    runner.attn_metadata_builder.supports_token_graph = supports
-    runner.config = _instance(role)
-    runner._records_prefill_graphs = MethodType(
-        model_runner.ModelRunner._records_prefill_graphs, runner
-    )
-    runner.warmup_max_tokens = lambda: 16384
-    runner.warmup_tokens = 12000  # the rows the warmup ran, under the budget
-    gib = 1 << 30
-    reserve = model_runner.ModelRunner._prefill_token_graph_overhead(runner, 8 * gib)
-    # The pool (twice the activations, scaled to the largest bucket) and 0.2 GiB
-    # a recorded bucket.
-    buckets = {3072: 5, 512: 2, 0: 0}[largest]
-    assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
-
-
-@pytest.mark.parametrize(
-    "role, records",
-    [
-        (None, True),
-        ("kv_producer", True),
-        ("kv_consumer", False),
-        ("rapidserve", False),
-    ],
-)
-def test_a_decode_instance_records_no_prefill_graphs(
-    monkeypatch, model_runner, role, records
-):
-    # Whatever the model: DeepSeek-V4.1 and MiniMax-M3 record too.
-    runner = model_runner.ModelRunner.__new__(model_runner.ModelRunner)
-    runner.config = _instance(role)
-    runner.attn_metadata_builder = SimpleNamespace(supports_token_graph=True)
     events = []
-    runner._record_tr_graphs = lambda: events.append("token")
-    runner._record_prefill_req_graphs = lambda: events.append("request")
+    runner = _runner(
+        model_runner,
+        config=SimpleNamespace(
+            disagg_is_decode=role == "rapidserve",
+            kv_transfer_config={"kv_connector": "mooncake", "kv_role": role},
+        ),
+        attn_metadata_builder=SimpleNamespace(supports_token_graph=supports),
+        warmup_tokens=12000,  # the rows the warmup ran, under the budget
+        _record_tr_graphs=lambda: events.append("token"),
+        _record_prefill_req_graphs=lambda: events.append("request"),
+    )
+    gib, buckets = 1 << 30, {3072: 5, 512: 2, 0: 0}[largest]
+    reserve = runner._prefill_token_graph_overhead(8 * gib)
+    assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
     runner._record_prefill_graphs()
-    # Either way the eager cache is released; main skipped that on a RapidServe
-    # decode instance.
-    assert events == (["token", "request"] if records else []) + ["empty"]
+    records = role not in ("rapidserve", "kv_consumer")
+    want = ["token"] * (records and supports) + ["request"] * records
+    assert events == [*want, "empty"]
 
 
 @pytest.mark.parametrize("tr_hybrid", [False, True])
@@ -524,7 +474,5 @@ def test_the_graph_estimate_adds_the_prefill_token_graphs(
         _prefill_token_graph_overhead=lambda act: act // 5,
     )
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 80 * gib))
-    # The decode graphs' estimate (FULL: 0.2 of the warmup's activations; here
-    # TR_HYBRID's is 0), the prefill buckets on top.
     estimate = model_runner.ModelRunner._estimate_cudagraph_overhead(runner)
     assert estimate == (0 if tr_hybrid else int(5 * gib * 0.2)) + gib
