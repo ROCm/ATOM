@@ -23,6 +23,7 @@ assert something the write cannot provide.
 
 import pytest
 import torch
+from aiter import dtypes
 
 from atom.model_ops.attentions.pool_layout.v4_pool_geometry import (
     CSA_RATIO,
@@ -37,6 +38,7 @@ from atom.model_ops.v4_kernels.state_writes import (
     swa_write,
     swa_write_reference,
 )
+from atom.model_ops.v4_kernels.v4_quant import V4_DIM_QK_PACKED, V4_DIM_ROPE
 
 DEV = "cuda"
 BS = 3
@@ -83,6 +85,9 @@ def batch():
         "positions": positions,
         "kv": torch.randn(total, HEAD_DIM, dtype=torch.bfloat16, device=DEV),
         "slots": torch.tensor(SLOTS, dtype=torch.int32, device=DEV),
+        "batch_ids": torch.arange(BS, dtype=torch.int32, device=DEV).repeat_interleave(
+            torch.tensor(TOK_COUNTS, device=DEV)
+        ),
     }
 
 
@@ -97,8 +102,9 @@ def written(geometry, batch):
         got = torch.zeros(*plane, dtype=torch.bfloat16, device=DEV)
         # Capped at the ring: beyond it a seq's own tokens collide (see swa_write).
         args = (batch["kv"], batch["positions"], batch["cu"], batch["slots"])
-        swa_write_reference(*args, ref, params, RING_SLOTS)
-        swa_write(*args, got, params, RING_SLOTS)
+        mask = {"batch_id_per_q_token": batch["batch_ids"]}
+        swa_write_reference(*args, ref, params, RING_SLOTS, **mask)
+        swa_write(*args, got, params, RING_SLOTS, **mask)
         out[ratio] = {"got": got, "ref": ref, "params": params}
     torch.cuda.synchronize()
     return out
@@ -113,6 +119,18 @@ def test_kernel_matches_reference(written, ratio):
     assert torch.equal(
         got, ref
     ), f"kernel != reference; max|diff|={(got.float() - ref.float()).abs().max()}"
+
+
+@pytest.mark.parametrize("ratio", RATIO_IDS)
+def test_batch_ids_past_the_rows_are_not_read(written, batch, ratio):
+    """A plugin's padded step hands the write its real rows and the whole map."""
+    got = torch.zeros_like(written[ratio]["got"])
+    args = (batch["kv"], batch["positions"], batch["cu"], batch["slots"])
+    longer = torch.nn.functional.pad(batch["batch_ids"], (0, 5), value=-1)
+    params = written[ratio]["params"]
+    swa_write(*args, got, params, RING_SLOTS, batch_id_per_q_token=longer)
+    torch.cuda.synchronize()
+    assert torch.equal(got, written[ratio]["got"])
 
 
 @pytest.mark.parametrize("ratio", RATIO_IDS)
@@ -164,6 +182,7 @@ def test_write_widths_reuse_kernel_with_padding(
         [SLOTS[0], -1, SLOTS[1], SLOTS[2]], dtype=torch.int32, device=DEV
     )
     args = (kv, positions, cu, slots)
+    mask = {"batch_id_per_q_token": batch["batch_ids"]}
     got = torch.zeros(geometry.plane_rows, head_dim, dtype=kv.dtype, device=DEV)
     ref = torch.empty_like(got)
     kernels = []
@@ -177,21 +196,21 @@ def test_write_widths_reuse_kernel_with_padding(
     monkeypatch.setattr(_swa_write_kernel, "run", record_kernel)
     for width in (1, 2, 6, RING_SLOTS - 1, RING_SLOTS, 3):
         # Warm the launch before capture, as the engine does.
-        swa_write(*args, got, params, width)
+        swa_write(*args, got, params, width, **mask)
         graph = None
         if capture:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                swa_write(*args, got, params, width)
+                swa_write(*args, got, params, width, **mask)
         for _ in range(2):
             # Replay must use the current device inputs at the captured addresses.
             kv.add_(1)
             positions.add_(RING_SLOTS + 3)
             got.fill_(-1)
             ref.fill_(-1)
-            swa_write_reference(*args, ref, params, width)
+            swa_write_reference(*args, ref, params, width, **mask)
             if graph is None:
-                swa_write(*args, got, params, width)
+                swa_write(*args, got, params, width, **mask)
             else:
                 graph.replay()
             torch.cuda.synchronize()
@@ -212,7 +231,85 @@ def test_over_wide_write_is_rejected(written, batch):
             written[CSA_RATIO]["got"],
             written[CSA_RATIO]["params"],
             RING_SLOTS + 1,
+            batch_id_per_q_token=batch["batch_ids"],
         )
+
+
+@pytest.mark.parametrize("kv_fp8", [False, True], ids=["bf16", "2buff"])
+@pytest.mark.parametrize("ratio", RATIO_IDS)
+def test_a_recorded_write_masks_the_tokens_of_no_request(
+    geometry, batch, ratio, kv_fp8
+):
+    """One recorded write, replayed on new buffer contents: a token's batch id
+    decides its row, so tokens of -1 write nothing, one by one or a whole step
+    of them -- an idle DP rank's padding, one span of nonzero length on slot 0,
+    replayed on a write recorded with requests."""
+    params = geometry.window_params(ratio)
+    num_tokens = batch["kv"].shape[0]
+    head_dims = [V4_DIM_QK_PACKED, V4_DIM_ROPE] if kv_fp8 else [HEAD_DIM]
+    kv_dtypes = [dtypes.fp8, torch.bfloat16] if kv_fp8 else [torch.bfloat16]
+    rows, got = [], []
+    for dim, dtype in zip(head_dims, kv_dtypes):
+        rows.append(torch.randint(1, 9, (num_tokens, dim), device=DEV).to(dtype))
+        got.append(torch.zeros(geometry.plane_rows, dim, dtype=dtype, device=DEV))
+    positions, cu, slots, batch_ids = (
+        batch[name].clone() for name in ("positions", "cu", "slots", "batch_ids")
+    )
+    planes = (
+        {"k_packed": rows[0], "k_rope": rows[1], "pool_rope": got[1]} if kv_fp8 else {}
+    )
+
+    def write():
+        swa_write(
+            None if kv_fp8 else rows[0],
+            positions,
+            cu,
+            slots,
+            got[0],
+            params,
+            RING_SLOTS,
+            batch_id_per_q_token=batch_ids,
+            **planes,
+        )
+
+    write()  # warm the launch before capture, as the engine does
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        write()
+
+    def replay():
+        """The rows the graph and the reference write on the buffers' contents."""
+        ref = [torch.zeros_like(plane) for plane in got]
+        for plane in got:
+            plane.zero_()
+        graph.replay()
+        for row, plane in zip(rows, ref):
+            swa_write_reference(
+                row,
+                positions,
+                cu,
+                slots,
+                plane,
+                params,
+                RING_SLOTS,
+                batch_id_per_q_token=batch_ids,
+            )
+        torch.cuda.synchronize()
+        for plane, want in zip(got, ref):
+            assert torch.equal(plane.float(), want.float())
+        return int((got[0].float() != 0).any(1).sum())
+
+    num_written = replay()
+    assert num_written == sum(min(n, RING_SLOTS) for n in TOK_COUNTS)
+    # The last token of seq 0 and the whole of seq 1.
+    batch_ids[int(cu[1]) - 1 : int(cu[2])] = -1
+    assert replay() == num_written - 1 - TOK_COUNTS[1]
+    # A prefill with no request: its padding is one span on slot 0, at position 0.
+    batch_ids.fill_(-1)
+    cu[1:] = num_tokens
+    slots.zero_()
+    positions.zero_()
+    assert replay() == 0
 
 
 @pytest.mark.parametrize("ratio", RATIO_IDS)
@@ -284,7 +381,7 @@ def test_a_slot_past_the_plane_writes_nothing(geometry, batch):
         (BS,), geometry.plane_rows // params.slot_rows, dtype=torch.int32, device=DEV
     )
     args = (batch["kv"], batch["positions"], batch["cu"], bad)
-    swa_write(*args, plane, params, RING_SLOTS)
+    swa_write(*args, plane, params, RING_SLOTS, batch_id_per_q_token=batch["batch_ids"])
     torch.cuda.synchronize()
     assert not plane.any(), "an out-of-plane slot still wrote into the pool"
 
@@ -309,7 +406,8 @@ def test_rows_below_cached_until_stay_as_the_ring_holds_them(geometry, batch, ra
     plane = (geometry.plane_rows, HEAD_DIM)
     args = (batch["kv"], batch["positions"], batch["cu"], batch["slots"])
     whole = torch.zeros(*plane, dtype=torch.bfloat16, device=DEV)
-    swa_write(*args, whole, params, RING_SLOTS)
+    mask = {"batch_id_per_q_token": batch["batch_ids"]}
+    swa_write(*args, whole, params, RING_SLOTS, **mask)
     # seq 1 keeps everything below its fourth row; the others nothing
     cached = [0, START_POS[1] + 3, 0]
     got = torch.full(plane, 7.0, dtype=torch.bfloat16, device=DEV)
@@ -319,6 +417,7 @@ def test_rows_below_cached_until_stay_as_the_ring_holds_them(geometry, batch, ra
         params,
         RING_SLOTS,
         cached_until=torch.tensor(cached, dtype=torch.int32, device=DEV),
+        **mask,
     )
     torch.cuda.synchronize()
     for b in range(BS):
