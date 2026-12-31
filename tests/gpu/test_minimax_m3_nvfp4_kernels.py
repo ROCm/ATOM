@@ -229,7 +229,7 @@ def route_prefill(monkeypatch, kernel):
     )
     monkeypatch.setattr(sparse_attn_nvfp4, "REUSE_PREFILL_MIN_ROWS", 1)
     if kernel == "v3":
-        call = {"impl": "v3", "tile_rows": 8, "v3": {"min_ctas": 0}}
+        call = {"impl": "v3", "tile_rows": 8, "v3": {"min_ctas": 0, "mxfp8": True}}
         monkeypatch.setattr(module, "M31_PREFILL_CALL", call)
     return launches
 

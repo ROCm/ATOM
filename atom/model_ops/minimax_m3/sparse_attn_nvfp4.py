@@ -294,8 +294,6 @@ def _prefill_reuse(
     if quantized is not None:
         call["quantized_output"], call["output_scale"] = quantized
         call["quantized_pad_rows"] = quantized[0].shape[0] - q_view.shape[0]
-        if call["impl"] == "v3":  # its own MXFP8 store; else aiter runs v2 for it
-            call["v3"] = {**call.get("v3", {}), "mxfp8": True}
     aiter_prefill.pa_sparse_prefill_nvfp4(
         out_view,
         q_view,

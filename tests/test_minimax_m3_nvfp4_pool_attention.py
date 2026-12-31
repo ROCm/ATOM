@@ -484,7 +484,7 @@ def test_an_fp8_output_is_planned_as_the_fp8_caches(
 def reuse(mods, monkeypatch):
     """aiter's module of the reuse kernel, a stand-in; the kernel is looked up once."""
     module = SimpleNamespace(
-        M31_PREFILL_CALL={"impl": "v3", "tile_rows": 8},
+        M31_PREFILL_CALL={"impl": "v3", "tile_rows": 8, "v3": {"mxfp8": True}},
         pa_sparse_prefill_nvfp4=Mock(),
         pa_sparse_prefill_nvfp4_supported=Mock(return_value=True),
     )
@@ -505,26 +505,16 @@ def _prefill(mods, rows=256, kv_heads=1, scales=None, prefill=True):
     )
 
 
-@pytest.mark.parametrize(
-    "impl, scales, options",
-    [
-        ("v3", None, None),
-        ("v3", torch.uint8, {"mxfp8": True}),  # its own MXFP8 store
-        ("v2", torch.uint8, None),  # aiter may name another implementation
-    ],
-)
+@pytest.mark.parametrize("scales", [None, torch.uint8])  # BF16, MXFP8
 @pytest.mark.parametrize("kv_heads", [1, 4])
-def test_a_long_prefill_takes_the_reuse_kernel(
-    mods, reuse, launches, impl, scales, options, kv_heads
-):
-    """As aiter calls it for MiniMax-M3.1, over the paged decode's views."""
-    reuse.M31_PREFILL_CALL["impl"] = impl
+def test_a_long_prefill_takes_the_reuse_kernel(mods, reuse, launches, scales, kv_heads):
+    """With the arguments aiter names for MiniMax-M3.1, over the paged decode's views."""
     _prefill(mods, kv_heads=kv_heads, scales=scales)
     assert launches == []
     args, kw = reuse.pa_sparse_prefill_nvfp4.call_args
     assert args[1].shape == (256 * kv_heads, 2, 8)
-    assert (kw["kv_heads"], kw["impl"], kw["tile_rows"]) == (kv_heads, impl, 8)
-    assert kw.get("v3") == options
+    assert kw["kv_heads"] == kv_heads
+    assert {name: kw[name] for name in reuse.M31_PREFILL_CALL} == reuse.M31_PREFILL_CALL
     if scales:
         assert kw["quantized_pad_rows"] == 3 * kv_heads
         assert kw["quantized_output"].shape == (259 * kv_heads, 2, 8)
