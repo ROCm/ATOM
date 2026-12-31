@@ -157,8 +157,6 @@ def test_a_failed_report_stops_the_stage_at_once(logged):
     bad.release()
     assert stopped.wait(5)
     with pytest.raises(RuntimeError, match="reporter failed"):
-        reporter.check()
-    with pytest.raises(RuntimeError, match="reporter failed"):
         reporter.complete([2])
     reporter.close(5)
     assert log == [] and sockets[0].closed

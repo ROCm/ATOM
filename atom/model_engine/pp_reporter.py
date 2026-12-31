@@ -110,11 +110,6 @@ class PPReporter:
 
         self.complete_after(done, req_ids, output)
 
-    def check(self) -> None:
-        """Raise if a report failed."""
-        with self._cond:
-            self._raise_error()
-
     def drain(self, timeout: float) -> bool:
         """Shutdown: wait up to `timeout` s for every queued report to go out;
         False, logged, if some are left or one failed."""
@@ -193,11 +188,6 @@ class PPRunnerReports:
     def __init__(self) -> None:
         self.reporter: PPReporter | None = None
         self.kv_push: PPKVStatusPush | None = None
-
-    def check(self) -> None:
-        """Raise if a completion report failed."""
-        if self.reporter is not None:
-            self.reporter.check()
 
     def drain(self, timeout: float) -> bool:
         """Wait up to `timeout` s for the queued completions; False if some are left."""

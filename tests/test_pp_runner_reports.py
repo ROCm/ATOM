@@ -328,7 +328,7 @@ def test_exit_closes_the_reporter_and_the_kv_push(monkeypatch):
 @pytest.mark.usefixtures("_runner_module")
 def test_a_last_stage_that_also_pushes_keeps_both_in_one_reports_object(monkeypatch):
     """`start_pp_reporting` and `start_pp_kv_push` on one runner fill the
-    same `PPRunnerReports`; a middle stage's has no reporter to drain or check."""
+    same `PPRunnerReports`; a middle stage's has no reporter to drain."""
     monkeypatch.setattr(runner_module, "PPReporter", lambda addr, stream: "reporter")
     monkeypatch.setattr(runner_module, "PPKVStatusPush", lambda rank, addr: "push")
     pc = SimpleNamespace(
@@ -342,7 +342,6 @@ def test_a_last_stage_that_also_pushes_keeps_both_in_one_reports_object(monkeypa
     reports = runner._pp_reports
     assert (reports.reporter, reports.kv_push) == (None, "push")
     assert model_runner.pp_drain_outputs(runner)  # nothing to drain
-    reports.check()
     assert model_runner.start_pp_reporting(runner)
     assert runner._pp_reports is reports
     assert (reports.reporter, reports.kv_push) == ("reporter", "push")
