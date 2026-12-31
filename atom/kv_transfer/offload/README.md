@@ -1062,7 +1062,7 @@ Active SLOT directly and later native checkpoints again use PAGE units.
 Runs in the EngineCore process. It decides **what** to load/save; it never
 touches GPU memory.
 
-- **`get_num_new_matched_tokens(seq)`** — on a new request, queries the worker's
+- **`get_num_new_matched_tokens(seq)`** — on a new request, queries every rank's
   `LookupServer` over ZMQ for how many prompt tokens LMCache holds. The query is
   the expensive part (prompt copy, chunk hashing, blocking round trip on the
   scheduler thread) and the call runs *before* allocation, so a request that
@@ -2119,10 +2119,12 @@ Common diagnostics:
 - **Fingerprint, TP, boundary, payload-size, or CRC failure:** the object is
   stale, from different geometry/rank, truncated, or corrupt. Start a fresh
   cache generation; do not bypass validation.
-- **`SLOT ... staging exhausted`:** all full-SLOT rows are reserved. PAGE save
-  can still succeed, but no sidecar commit occurs; load recomputes. Increase
-  `OFFLOAD_SLOT_STAGING_SLOTS` only after accounting for
-  `slot_bytes × staging_slots` HBM.
+- **`SLOT sidecar load failed` with `reason=staging_or_submission`, or `SLOT
+  sidecar save failed` with `reason=operation error_type=RuntimeError`:** most
+  often no full-SLOT row was free. PAGE save can still succeed, but no sidecar
+  commit occurs; load recomputes. Increase `OFFLOAD_SLOT_STAGING_SLOTS` only
+  after accounting for `slot_bytes × staging_slots` HBM. The load line also comes
+  when the load's executor refused the load (`failed to submit load`).
 - **`reason=stateful_nonzero_hbm_floor` in debug load-skip logs:** version 1
   intentionally skips a stateful LMCache load when allocation found a partial
   HBM prefix. This is a correctness guard, not a storage miss.

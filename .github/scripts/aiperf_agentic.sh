@@ -87,15 +87,17 @@ agentic_prepare() {
 
   if [[ "${SERVER_ARGS:-}" == *"--enable-dp-attention"* ]]; then
     export DISPLAY_TOPOLOGY="${DISPLAY_TOPOLOGY:-single-node-dpa}"
-    # Session affinity. ATOM's DPA router reads `x-dynamo-session-id` (falling
-    # back to `x-session-id`, then to `x-correlation-id`, which AIPerf always
-    # sends) and `x-dynamo-parent-session-id` -- see
+    # Session affinity. ATOM's DPA router takes the session ID from
+    # `X-Dynamo-Session-ID`, else from `X-Session-ID`, else from
+    # `X-Correlation-ID`, and the parent from `X-Dynamo-Parent-Session-ID` -- see
     # `_get_dp_session_affinity_ids` in atom/entrypoints/openai/api_server.py.
-    # Only the Dynamo option sends the PARENT id, which carries a forked agent
-    # tree's lineage. The generic one sends the same ID as `X-Session-ID`; with
-    # the Dynamo header ATOM does not need it, kept in case a router is ever put
-    # in front.
+    # AIPerf always sends its correlation ID as `X-Correlation-ID`.
+    #
+    # Sends the correlation ID as `X-Dynamo-Session-ID` too, and with it the
+    # parent ID, which carries a forked agent tree's lineage:
     export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
+    # Sends the correlation ID as `X-Session-ID` too. ATOM takes the header above
+    # first; this one is for a router in front:
     export AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true
   else
     export DISPLAY_TOPOLOGY="${DISPLAY_TOPOLOGY:-single-node}"
