@@ -827,10 +827,20 @@ def request_sampling_params(
     request: ChatCompletionRequest | CompletionRequest, **chat_fields
 ) -> SamplingParams:
     """The SamplingParams the completions and chat routes admit `request` with: its
-    sampling fields, with the request model's defaults, and its effective n.
+    sampling fields and its effective n.
     A model in ``_GREEDY_MODEL_TYPES`` runs greedy (``temperature=0.0`` and one
-    choice). `chat_fields` are the ones only the chat route sets."""
-    temperature = _admitted_temperature(request.temperature)
+    choice). A temperature, top_k or top_p the request leaves out comes from the
+    model's generation_config, as on the Anthropic route. `chat_fields` are the
+    ones only the chat route sets."""
+    model_defaults = getattr(_get_engine_config(), "generation_config", None)
+
+    def sampled(name: str, default):
+        value = getattr(request, name) if name in request.model_fields_set else None
+        if value is None:
+            value = getattr(model_defaults, name, None)
+        return default if value is None else value
+
+    temperature = _admitted_temperature(sampled("temperature", DEFAULT_TEMPERATURE))
     return _build_sampling_params(
         temperature=temperature,
         # 0 (only /beta/completions takes it) is answered without the engine.
@@ -841,8 +851,8 @@ def request_sampling_params(
         ),
         stop_strings=request.stop,
         ignore_eos=request.ignore_eos,
-        top_k=request.top_k,
-        top_p=request.top_p,
+        top_k=sampled("top_k", DEFAULT_TOP_K),
+        top_p=sampled("top_p", DEFAULT_TOP_P),
         n=_coerce_n(request.n, temperature),
         **chat_fields,
     )
