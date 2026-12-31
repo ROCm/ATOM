@@ -728,6 +728,13 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         mega = self.prepare_finalize.mega
         assert mega is not None, "MegaMoE was not bound"
         triton_experts = (kwargs.get("moe_extra_args") or {}).get("triton_experts")
+        persistent_shared = None
+        if shared_add is not None and not isinstance(shared_add, torch.Tensor):
+            from aiter.ops.flydsl.shared_expert import SharedExperts
+
+            if not isinstance(shared_add, SharedExperts) or triton_experts is not None:
+                raise RuntimeError("Persistent shared expert requires FlyDSL MegaMoE")
+            persistent_shared, shared_add = shared_add, None
 
         # MegaMoE as transport, with OUR experts, driven from one place.
         #
@@ -820,7 +827,12 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         self._assert_recipe_matches(mega, kwargs)
 
         ids = topk_ids.to(torch.int32).contiguous()
-        return mega(
+        mega_kwargs = (
+            {"shared_experts": persistent_shared}
+            if persistent_shared is not None
+            else {}
+        )
+        result = mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
             ids,
@@ -838,7 +850,15 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             combine_wire=self.prepare_finalize.combine_wire_for_step(),
             shared_add=shared_add,
             shared_ready=shared_ready,
+            **mega_kwargs,
         )
+        if persistent_shared is not None and not getattr(self, "_shared_logged", False):
+            logger.info(
+                "Persistent shared expert active: S1F + GEMM2, num_tokens=%d",
+                ids.shape[0],
+            )
+            self._shared_logged = True
+        return result
 
     @staticmethod
     def _assert_recipe_matches(mega, kwargs: dict) -> None:
