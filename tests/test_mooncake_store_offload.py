@@ -5449,6 +5449,19 @@ def test_a_save_fills_padded_slots_in_place_if_the_codec_can(
     assert worker.get_finished().finished_saving == {request.save_operation}
 
 
+def test_the_dense_codec_takes_padded_slots_in_place(cluster, make_in_place_worker):
+    """The worker's choice read from the real class's flags, for a save and a load."""
+    worker, _, _, _ = make_in_place_worker(
+        chunk_bytes=2 * FakeStridedCodec.block_bytes, codec=FakeStridedCodec()
+    )
+    worker._codec = DenseKVByteCodec(_kv_caches(), num_blocks=8)
+    for region, save in (("save", True), ("load", False)):
+        slots = worker._pool.acquire(region, 2)
+        run, stride = worker._slot_run(worker._pool, slots, save=save)
+        assert run is not None and stride == 4096, region
+        worker._pool.release(slots)
+
+
 def test_in_place_load_restores_padded_slots_without_staging(
     cluster, make_in_place_worker
 ):

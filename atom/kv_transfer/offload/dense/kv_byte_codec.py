@@ -506,11 +506,10 @@ class DenseKVByteCodec:
             if pack
             else staging.fused_unpack_chunk_major_prepared
         )
-        padded = {"chunk_pad": pad} if pad else {}
         with self._device_ctx():
             stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullctx()
             with stream_ctx:
-                copy(owner._triton_metadata, index, device_buf, **padded)
+                copy(owner._triton_metadata, index, device_buf, chunk_pad=pad)
 
     def _host_segment_meta(self):
         meta = getattr(self, "_host_seg_meta", None)
