@@ -15,6 +15,7 @@ channel (`AsyncIOProc.recv_side_kv`).
 import logging
 import queue
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -535,5 +536,52 @@ def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
     finally:
         proc.still_running = False
         thread.join(timeout=5)
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()
+
+
+def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
+    """Rank 0 replies for its TP group. A load sent then may go into a block or a slot
+    that the forward uses, and on a rank that still launches it nothing says so yet."""
+    done, inside, go_on = [], threading.Event(), threading.Event()
+
+    def forward(_batch):
+        inside.set()
+        assert go_on.wait(5)
+        done.append("forward")
+
+    proc = object.__new__(AsyncIOProc)
+    proc.label, proc.all_ranks_barrier = "rank 1", None
+    proc.runners = [
+        SimpleNamespace(forward=forward, process_kvconnector_output=done.append)
+    ]
+    proc.get_func = Mock(side_effect=[("forward", ["batch"]), ("exit", [])])
+    addr = get_open_zmq_ipc_path()
+    threads = [
+        threading.Thread(target=proc.recv_side_kv, args=(addr,)),
+        threading.Thread(target=proc.busy_loop),
+    ]
+    mgr = _manager()
+    ctx = zmq.Context()
+    mgr.side_kv_sockets = (make_zmq_socket(ctx, addr, zmq.PUSH, bind=True, linger=0),)
+    try:
+        for thread in threads:
+            thread.start()
+        assert inside.wait(5)
+        mgr.outputs_queue.put_nowait("rank 0's reply")
+        mgr.call_func("forward", "batch", wait_out=True)
+        mgr.send_side_kv("load")
+        time.sleep(0.1)
+        assert done == []
+        go_on.set()
+        deadline = time.monotonic() + 5
+        while len(done) < 2 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert done == ["forward", "load"]
+    finally:
+        go_on.set()
+        proc.still_running = False
+        for thread in threads:
+            thread.join(timeout=5)
         mgr.side_kv_sockets[0].close(linger=0)
         ctx.term()
