@@ -292,7 +292,7 @@ def test_the_greedy_pair_stays_when_not_armed(monkeypatch, kwargs):
 
 def test_a_block_narrower_than_the_verify_keeps_the_greedy_pair(monkeypatch, caplog):
     """A window caps the drafted rows below `mtp_k`, which the verify walks;
-    q rows that short would let the verify read into the next slot."""
+    the verify would read q rows the block never wrote."""
     model = FakeDraftModel()
     model.window_size = MTP_K - 1
     with caplog.at_level("WARNING", logger="atom"):
@@ -598,8 +598,8 @@ def test_dspark_arms_lossless_sampling_under_synthetic_acceptance(
 
 
 def test_a_plain_drafter_starts_with_both_flags_set(monkeypatch):
-    """Only DSpark reads ATOM_SPEC_LOSSLESS_SAMPLING to arm, so an MTP/EAGLE
-    relaxed deployment that inherits it is not refused."""
+    """A drafter whose model has no sampled draft never arms, so its relaxed
+    deployment that inherits ATOM_SPEC_LOSSLESS_SAMPLING is not refused."""
     from atom.spec_decode import drafter as drafter_mod
 
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")

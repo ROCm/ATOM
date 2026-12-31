@@ -113,7 +113,7 @@ def _prepare_runner(mod, *, prepare_step):
     )
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: False,
-        query_lengths=lambda *a: None,
+        query_lengths=lambda *a: (None, False),
         prepare_query_metadata=mock.Mock(return_value={}),
         consumes_device_verdict=mock.Mock(return_value=False),
         settles_spec_status=lambda *a: False,
@@ -165,10 +165,7 @@ def test_prepare_model_never_offers_prefill_or_dummy_to_override(monkeypatch, mo
     mode.is_prefill = True
     monkeypatch.setattr(mod, "ForwardMode", SimpleNamespace(decide=lambda **_: mode))
     mod.ModelRunner.prepare_model(
-        runner,
-        SimpleNamespace(
-            num_spec_step=7, is_mixed=False, is_dummy_run=False, total_seqs_num=1
-        ),
+        runner, SimpleNamespace(num_spec_step=7, is_mixed=False, is_dummy_run=False)
     )
     mode.is_prefill = False
     mod.ModelRunner.prepare_model(

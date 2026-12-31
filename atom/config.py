@@ -1612,6 +1612,11 @@ class SpeculativeConfig:
     # attention, the calibration identity, the compile hash) reads this one.
     draft_kv_dtype: str | None = field(default=None, init=False)
 
+    #: The draft architectures whose model is a `SampledMTPDraft`: requests are
+    #: admitted by it, in a process that builds no model.
+    _SAMPLED_MTP_ARCHS: ClassVar[frozenset[str]] = frozenset(
+        {"DeepSeekMTPModel", "Glm5NextMTPModel"}
+    )
     # model_type → mtp_model_type mapping
     _MTP_TYPE_MAP: ClassVar[dict[str, str]] = {
         "deepseek_v3": "deepseek_mtp",
@@ -1687,18 +1692,26 @@ class SpeculativeConfig:
 
         It does wherever the draft is greedy: the forced verify then emits the
         target argmax at a rejection, whatever the request's sampling. A DSpark
-        draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
+        or MTP draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
         request's sampling instead, as vLLM's and SGLang's forced acceptance
         do: the draft samples from it and the probability-ratio verify runs in
         full, only its accept decision following the configured rates
         (`chain_speculative_sampling_from_renorm`'s ``synthetic_rates``). A
-        drafter that cannot arm the sampled draft refuses to start under
-        forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
+        DSpark draft, or an MTP one that samples, that cannot arm refuses to start
+        under forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
         nothing, still starts): unset the flag to force the greedy pair.
         """
         if self.synthetic_acceptance_rates is None:
             return False
-        return not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and self.use_dspark())
+        return not (
+            envs.ATOM_SPEC_LOSSLESS_SAMPLING
+            and (self.use_dspark() or self._use_sampled_mtp())
+        )
+
+    def _use_sampled_mtp(self) -> bool:
+        """An MTP draft whose model samples (`_SAMPLED_MTP_ARCHS`)."""
+        archs = self.draft_model_hf_config.architectures or ()
+        return not self._SAMPLED_MTP_ARCHS.isdisjoint(archs)
 
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
@@ -3032,11 +3045,10 @@ class Config:
     def capture_sizes(self) -> list[int]:
         """The declared CUDAGraph capture ladder, in batch sizes.
 
-        Declared, not schedulable -- `ModelRunner` drops what its own token
-        budget can never produce, a bound needing the drafter's resolved
-        `mtp_k` that config cannot see. Returns a copy: the runner sorts and
-        filters in place. Under decode TBO a bucket past 2 is even, as
-        `max_num_seqs` is (`decode_bucket_splits`).
+        Declared, not schedulable -- `mixed_budget.captured_decode_sizes`
+        drops what the scheduler's bounds can never produce at a request's
+        tokens on the rank (`num_tokens_per_req`). Under decode TBO a bucket
+        past 2 is even, as `max_num_seqs` is (`decode_bucket_splits`).
         """
         declared = self.compilation_config.cudagraph_capture_sizes
         if declared:

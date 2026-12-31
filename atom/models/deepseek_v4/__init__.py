@@ -2826,9 +2826,6 @@ class DeepseekV4Attention(nn.Module):
                 # K source is the PCP all-gathered full extend K (k_*_full); off
                 # PCP it falls back to qkn.k_packed/k_rope (single-rank identical).
                 min(self.window_size, attn_md.max_seqlen_q),
-                # Row for row with `positions_full`. -1 is a padding token, all
-                # an idle DP rank has: the write masks it in the kernel, not by
-                # a branch here, which a recorded prefill would fix.
                 batch_id_per_q_token=attn_md.swa_batch_ids,
                 k_packed=k_packed_full,
                 k_rope=k_rope_full,
@@ -3286,8 +3283,8 @@ class MoE(nn.Module):
             enable_comm_fused=True,
             mxfp4_fp8_activations=args.moe_fp8_activations,
             enable_eplb=enable_eplb,
+            swiglu_limit=args.swiglu_limit,
         )
-        self.experts.swiglu_limit = args.swiglu_limit
         self._fuse_shared_into_routed = self.experts.num_fused_shared_experts > 0
 
         if not self._fuse_shared_into_routed:

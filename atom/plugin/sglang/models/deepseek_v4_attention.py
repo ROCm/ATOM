@@ -295,7 +295,6 @@ def patch_deepseek_v4_attention_for_sglang(attn: nn.Module) -> None:
 
                 for name in (
                     "batch_id_per_q_token",
-                    "swa_batch_ids",
                     "skip_prefix_len_csa",
                 ):
                     slice_attr(name, num_real)

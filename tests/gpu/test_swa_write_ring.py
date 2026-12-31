@@ -122,6 +122,18 @@ def test_kernel_matches_reference(written, ratio):
 
 
 @pytest.mark.parametrize("ratio", RATIO_IDS)
+def test_batch_ids_past_the_rows_are_not_read(written, batch, ratio):
+    """A plugin's padded step hands the write its real rows and the whole map."""
+    got = torch.zeros_like(written[ratio]["got"])
+    args = (batch["kv"], batch["positions"], batch["cu"], batch["slots"])
+    longer = torch.nn.functional.pad(batch["batch_ids"], (0, 5), value=-1)
+    params = written[ratio]["params"]
+    swa_write(*args, got, params, RING_SLOTS, batch_id_per_q_token=longer)
+    torch.cuda.synchronize()
+    assert torch.equal(got, written[ratio]["got"])
+
+
+@pytest.mark.parametrize("ratio", RATIO_IDS)
 def test_last_token_lands_where_the_geometry_says(written, batch, ratio):
     """Spot-check a known mapping: seq 2's last token, several laps in."""
     b = 2

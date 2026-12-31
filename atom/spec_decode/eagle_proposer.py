@@ -20,6 +20,7 @@ from atom.model_ops.embed_head import empty_token_ids
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.draft_kv import draft_kv_builder
 from atom.spec_decode.drafter import Drafter
+from atom.spec_decode.serial_lossless import SerialDraftLossless
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
@@ -110,6 +111,9 @@ class EagleProposer(Drafter):
     def _resolve_mtp_k(self) -> int:
         return self.speculative_config.num_speculative_tokens or 0
 
+    def _arm_lossless_draft(self) -> SerialDraftLossless | None:
+        return SerialDraftLossless.arm(self)
+
     def _declare_draft_graphs(self):
         """The mid-step pass: draft steps 1..k-1, one row per sequence.
 
@@ -179,14 +183,36 @@ class EagleProposer(Drafter):
         self._reuse_step_buffers = getattr(
             self.model, "reuse_draft_graph_step_buffers", False
         )
-        self.step = DraftGraph(
+        step = DraftGraph(
             forward=self._step_forward,
             epilogue=self._step_head,
             capture_epilogue=True,
             inputs=inputs,
             warmup_inputs=self._step_warmup_inputs,
         )
-        return (self.step,)
+        passes = (step,) if self.lossless is None else self.lossless.step_passes(step)
+        self.step = passes[0]  # the others stage into its buffers
+        return passes
+
+    def _step_choice(self, i: int):
+        """What draft step ``i`` runs: its recorded pass from step 1 on (None:
+        none is declared) and the ``id_head`` of a step that runs without one."""
+        sampled = None if self.lossless is None else self.lossless.step_choice(i)
+        return sampled or (self.step, None)
+
+    def _draft_ids(self, hidden_states, head_input, id_head, *, out):
+        """A draft step's ids, recorded or eager: ``id_head``'s of the hidden
+        states (a sampled step), else the model's greedy ones, of the head's
+        input where its step returns one (`_step_forward`)."""
+        if id_head is not None:
+            return id_head(hidden_states, out=out)
+        if head_input is not None:
+            return self.model.compute_draft_ids_from_head(head_input, out=out)
+        # Every draft model EagleProposer can build implements this (DSpark's
+        # do not, but they never reach here), and it is token-identical to
+        # compute_logits().argmax(-1) because is_draft suppresses the LM head's
+        # prefill last-token slice.
+        return self.model.compute_draft_ids(hidden_states, out=out)
 
     def _step_forward(self, running_bs, *, input_ids, positions, hidden_states):
         """One mid-step draft forward at ``running_bs`` rows.
@@ -216,7 +242,9 @@ class EagleProposer(Drafter):
             input_ids=input_ids, positions=positions, hidden_states=hidden_states
         )
 
-    def _step_head(self, fwd_out, running_bs, *, input_ids, hidden_states, **_):
+    def _step_head(
+        self, fwd_out, running_bs, *, input_ids, hidden_states, id_head=None, **_
+    ):
         """The mid-step's draft ids, recorded with the backbone that made them.
 
         Both come back because the next mid-step reads the hidden states and
@@ -224,20 +252,18 @@ class EagleProposer(Drafter):
         `[:scheduled_bs]`: a capture bakes the length it was made at. Slicing
         is the caller's, on the way out.
         """
+        head_input = None
         if self._draft_returns_head_input:
-            state, head_input = fwd_out
+            fwd_out, head_input = fwd_out
             assert self._reuse_step_buffers
-            hidden_states.copy_(state[:running_bs])
-            self.model.compute_draft_ids_from_head(head_input, out=input_ids)
-            return hidden_states, input_ids
         if self._reuse_step_buffers:
             hidden_states.copy_(fwd_out[:running_bs])
-            self.model.compute_draft_ids(hidden_states, out=input_ids)
+            self._draft_ids(hidden_states, head_input, id_head, out=input_ids)
             return hidden_states, input_ids
         # No fixed storage on this flavor, so the ids land in the graph's own
         # pool -- where `argmax`'s result landed before.
         ids = empty_token_ids(fwd_out)
-        return fwd_out, self.model.compute_draft_ids(fwd_out, out=ids)
+        return fwd_out, self._draft_ids(fwd_out, None, id_head, out=ids)
 
     def _build_draft_model(self, model_class) -> nn.Module:
         draft_model_hf_config = self.speculative_config.draft_model_hf_config
@@ -476,6 +502,8 @@ class EagleProposer(Drafter):
                 # Only the recorded steps 1+ skip; every later draft forward
                 # (step 0, compute_draft_kv) runs the indexer.
                 self.model.set_skip_topk(False)
+        if self.lossless is not None:
+            self.lossless.warmup_heads(self.runner.capture_sizes)
 
     def _step_warmup_inputs(self, running_bs, **staged):
         """Put the warmup context into the shape a mid-step sees.
@@ -534,6 +562,7 @@ class EagleProposer(Drafter):
         positions,
         last_token_indices,
         num_reject_tokens,
+        positions_out=None,
     ):
         """Rewrite the target's attn_metadata to one row per sequence.
 
@@ -546,6 +575,11 @@ class EagleProposer(Drafter):
         ``prepare_mtp_decode`` still wants) and the per-sequence positions. Every
         buffer below is installed, so the loop reads it back from there rather
         than holding a second name for it.
+
+        ``positions_out``: where 1-D positions are selected to (the mid-step's
+        staged buffer, which the stage after step 0 then has nothing to copy
+        into); None allocates, as warmup needs, whose ``positions`` already is
+        that buffer.
         """
         fc = get_forward_context()
         attn_metadata, context = fc.attn_metadata, fc.context
@@ -598,11 +632,13 @@ class EagleProposer(Drafter):
             # Per REAL request: `num_reject_tokens` is scheduled_bs-long, a pad
             # row rejected nothing. That leaves the tail holding whatever batch
             # last occupied those rows, which no longer continues the rows just
-            # rebased here -- `prepare_mtp_decode` closes it, per backend.
-            # Their WRITES are neutralized below.
+            # rebased here -- `prepare_mtp_decode` closes it, per backend, and
+            # gives those rows draft write slot -1.
             kv_indptr[1 : scheduled_bs + 1] -= torch.cumsum(num_reject_tokens, dim=0)
         if positions.ndim == 1:
-            positions = torch.index_select(positions, 0, last_token_indices)
+            positions = torch.index_select(
+                positions, 0, last_token_indices, out=positions_out
+            )
         else:
             # MRoPE positions keep the token axis last (e.g.
             # [3, num_tokens] for Qwen3.5), so select columns
@@ -742,21 +778,15 @@ class EagleProposer(Drafter):
             # size, so skip instead of subscripting None.
             attn_metadata.slot_mapping = attn_metadata.slot_mapping[: len(input_ids)]
 
-        # Backends that expose flat per-seq kv_indices/kv_indptr (MLA, MHA)
-        # wire them through eagle's mid-step block; V4 has block_tables +
-        # context_lens instead (its v4_kv_indices_{swa,csa,hca} are per-token
-        # non-equivalent). Hoisted out of the loop so the value is bound for
-        # every iteration (used at i>=1 too, even though i==0 sets it).
-        has_flat_kv = "kv_indices" in var
-
         # Mid-steps run padded and may replay; step 0 does neither, so it is
         # labelled as the plain batch it is.
-        step0_label = f"bs={scheduled_bs}"
-        mid_label = (
-            self.step.label(scheduled_bs, running_bs) if self.step else step0_label
-        )
+        label, labelled = f"bs={scheduled_bs}", None
         try:
             for i in range(self.mtp_k):
+                step_pass, id_head = self._step_choice(i)
+                if i and step_pass is not labelled:  # once for a pass steps share
+                    label = step_pass.label(scheduled_bs, running_bs)
+                    labelled = step_pass
                 # `tok` is this step's real row count, NOT `scheduled_bs`: step 0
                 # runs the target's whole token stream (a prefill chunk, or
                 # scheduled_bs*(mtp_k+1) on decode) and only steps 1+ run one row
@@ -765,7 +795,7 @@ class EagleProposer(Drafter):
                 # count is a rank-local detail.
                 with record_function(
                     f"propose_eagle[{i}/{self.mtp_k} tok={input_ids.shape[0]} "
-                    f"{mid_label if i else step0_label}]"
+                    f"{label}]"
                 ):
                     self._publish_draft_shape(
                         forward_context,
@@ -813,11 +843,11 @@ class EagleProposer(Drafter):
                         if i == 0 and self._reuse_step_buffers
                         else None
                     )
-                    if i and self.step is not None:
+                    if i and step_pass is not None:
                         # Steps 1+ are the declared pass: one row per sequence, at
                         # a batch the startup sweep already warmed. The head rides
                         # in the recording, so this hands back both of its outputs.
-                        ret_hidden_states, graphed_ids = self.step.run(
+                        ret_hidden_states, graphed_ids = step_pass.run(
                             running_bs,
                             **self._stage_step_inputs(
                                 running_bs, d_input_ids, d_positions, d_hidden
@@ -877,17 +907,9 @@ class EagleProposer(Drafter):
                     if graphed_ids is not None:
                         next_input_ids = graphed_ids[:running_bs]
                         exported.copy_(next_input_ids)
-                    elif head_input is not None:
-                        next_input_ids = self.model.compute_draft_ids_from_head(
-                            head_input, out=exported
-                        )
                     else:
-                        # Every draft model EagleProposer can build implements this
-                        # (DSpark's do not, but they never reach here), and it is
-                        # token-identical to compute_logits().argmax(-1) because
-                        # is_draft suppresses the LM head's prefill last-token slice.
-                        next_input_ids = self.model.compute_draft_ids(
-                            sample_hidden_states, out=exported
+                        next_input_ids = self._draft_ids(
+                            sample_hidden_states, head_input, id_head, out=exported
                         )
 
                     if i < self.mtp_k - 1:
@@ -900,6 +922,15 @@ class EagleProposer(Drafter):
                                 positions,
                                 last_token_indices,
                                 num_reject_tokens,
+                                # Straight into the pass's buffer: the stage
+                                # below skips a source that already is it.
+                                # Only 1-D positions are selected into one;
+                                # MRoPE's keep their own layout.
+                                positions_out=(
+                                    self.step.buffer("positions", running_bs)
+                                    if self.step is not None and positions.ndim == 1
+                                    else None
+                                ),
                             )
                             # From here the loop owns the pass's positions buffer.
                             # `prepare_mtp_decode` derives each step's SWA extents
@@ -910,7 +941,7 @@ class EagleProposer(Drafter):
                                     running_bs, {"positions": positions}
                                 )["positions"]
 
-                        workinfos = self._advance_decode_metadata(
+                        self._advance_decode_metadata(
                             scheduled_bs,
                             running_bs,
                             positions,
@@ -918,43 +949,6 @@ class EagleProposer(Drafter):
                             num_reject_tokens=num_reject_tokens if i == 0 else None,
                             from_prefill=from_prefill,
                         )
-                        builder = self.runner.attn_metadata_builder
-                        if has_flat_kv and "slot_mapping" not in workinfos:
-                            # MLA/MHA path: slot derived from flat kv_indices. Both,
-                            # and the slot_mapping written below, are the ones
-                            # `_enter_decode_metadata` installed -- no backend
-                            # returns them, so this branch is exactly the case where
-                            # `attn_metadata` still holds them.
-                            raw_slots = attn_metadata.kv_indices[
-                                attn_metadata.kv_indptr[1 : running_bs + 1] - 1
-                            ]
-                            if getattr(builder, "dcp_world_size", 1) > 1:
-                                # DCP interleave-S: only rank ((ctx-1)//S) % W owns this
-                                # draft token; other ranks' kv_indptr didn't grow, so
-                                # raw_slots would point at a stale slot. Emit -1. S=1 is
-                                # the original round-robin ``(ctx-1) % W``.
-                                S = getattr(builder, "cp_kv_cache_interleave_size", 1)
-                                ctx = attn_metadata.context_lens[:running_bs]
-                                owned = (
-                                    ((ctx - 1) // S) % builder.dcp_world_size
-                                ) == builder.dcp_rank
-                                attn_metadata.slot_mapping[:] = torch.where(
-                                    owned, raw_slots, -1
-                                )
-                            else:
-                                attn_metadata.slot_mapping[:] = raw_slots
-                        # A pad row's slot is some real sequence's, and the draft
-                        # writes KV through it. -1 is this path's existing "skip"
-                        # sentinel (the DCP branch above emits it too), and the aiter
-                        # cache kernels honour it.
-                        #
-                        # Outside the branch above: a backend that RETURNS a
-                        # slot_mapping computed it over `running_bs` rows too, so
-                        # leaving this inside was how those pad rows kept a live
-                        # slot.
-                        if running_bs > scheduled_bs:
-                            attn_metadata.slot_mapping[scheduled_bs:] = -1
-
                         input_ids = next_input_ids
                         hidden_states = sample_hidden_states
         finally:

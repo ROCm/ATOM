@@ -27,7 +27,7 @@ import numpy as np
 import zmq
 from aiter.dist.parallel_state import get_dp_group, get_tp_group
 
-from atom.config import Config
+from atom.config import Config, _is_minimax_m3_config
 from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
@@ -41,6 +41,7 @@ from atom.kv_transfer.disaggregation.moriio.moriio_common import (
 from atom.kv_transfer.disaggregation.moriio.moriio_engine import MoRIIOWrapper
 from atom.kv_transfer.disaggregation.moriio.settings import (
     DEFAULT_KV_ROLE,
+    resolve_backend,
     resolve_moriio_mode,
 )
 from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
@@ -58,14 +59,17 @@ from atom.kv_transfer.disaggregation.utils import (
     MAX_RDMA_CHUNK_BYTES,
     chunk_tensor_for_rdma,
 )
+from atom.model_engine.prefix_hash import hash_block_size_for
 from atom.model_engine.sequence import Sequence
 from atom.utils import (
     envs,
+    get_hf_text_config,
     get_open_port,
     make_zmq_path,
     zmq_socket_ctx,
 )
 from atom.utils.network import get_ip
+from atom.utils.selector import attn_family
 
 if _MORIIO_AVAILABLE:
     from mori.io import (
@@ -125,6 +129,10 @@ def _select_sum(view: Any, ids: Any) -> Any:
         part = view.index_select(0, ids[g : g + group]).reshape(-1).view(torch.uint8)
         total += _weighted_sum(part, g * row_bytes)
     return total
+
+
+# State name of ReplaySSM's record cursor, one tensor shared by every layer.
+REPLAY_CURSOR = "replayssm.write_pos"
 
 
 # ===================================================================
@@ -220,9 +228,10 @@ class MoRIIOConnector(KVConnectorBase):
         self.blocks_per_chunk: int | None = None
         self.num_k_chunks: int = 0
 
-        # Per-request state (`KVCacheTensor.per_request_state`), addressed by
-        # state slot rather than block: name -> (descriptor, bytes per slot,
-        # tensor). Never part of the block layout above.
+        # Per-request state, addressed by state slot rather than block: each
+        # `per_request_state` layer's tensors plus ReplaySSM's cursor
+        # (`REPLAY_CURSOR`, from the builder's `replay_cursor()`):
+        # name -> (descriptor, bytes per slot, tensor).
         self._state_tensors: dict[str, tuple[bytes, int, Any]] = {}
         self._num_state_slots = 0
         self._built_state_sessions: dict[str, list[tuple[Any, int]]] = {}
@@ -271,6 +280,8 @@ class MoRIIOConnector(KVConnectorBase):
         self._verify_before: dict[ReqId, dict[str, int]] = {}
         self._verify_rows: dict[ReqId, Any] = {}
         self._verify_state_before: dict[ReqId, tuple[int, dict[str, int]]] = {}
+        # The prefix rows a push skips, digested before it.
+        self._verify_kept: dict[ReqId, tuple[Any, dict[str, int]]] = {}
         self._write_state_digests: dict[ReqId, dict[str, int]] = {}
         self._logged_layout = False
 
@@ -429,6 +440,7 @@ class MoRIIOConnector(KVConnectorBase):
             self.blocks_per_chunk,
         )
         if self._state_tensors:
+            self._register_replay_cursor(transfer_tensors)
             self._locate_transfer_slots()
             if not self.is_producer and self.transfer_mode == "read":
                 raise NotImplementedError(
@@ -646,47 +658,78 @@ class MoRIIOConnector(KVConnectorBase):
     def _register_state(self, layer_name: str, kv_cache: Any) -> None:
         """Register one layer's per-request state, one slot per dim-0 row.
 
-        The KDA forward binds its conv state as ``k_cache`` and its SSM state as
-        ``v_cache``, each ``(num_slots, ...)`` and contiguous, so a slot is one
-        run of ``stride(0)`` elements and moves as a single write.
+        The KDA and GDN forwards bind their conv state as ``k_cache``, their
+        SSM state as ``v_cache`` and their ReplaySSM records as
+        ``replay_buf_{k,u,g}``, each ``(num_slots, ...)`` and contiguous, so a
+        slot is one run of ``stride(0)`` elements and moves as a single write.
+        The records' cursor is registered once (`_register_replay_cursor`).
         """
-        if any(
-            getattr(kv_cache, name, None) is not None
-            for name in ("replay_buf_k", "replay_buf_u", "replay_buf_g")
-        ):
-            # Under ReplaySSM the records and the cursor are part of the state,
-            # and this connector moves neither.
-            raise NotImplementedError(
-                f"{layer_name}: ReplaySSM record buffers are per-request state "
-                "MoRIIO does not move; serve P/D with ATOM_ENABLE_REPLAYSSM=0"
-            )
-        for part, tensor in (("k", kv_cache.k_cache), ("v", kv_cache.v_cache)):
+        # After a prefill the cursor is -1 and D never folds these records; they
+        # move anyway, as in Mooncake's `state_slot_regions`.
+        parts = (
+            ("k", kv_cache.k_cache),
+            ("v", kv_cache.v_cache),
+            ("replay_k", kv_cache.replay_buf_k),
+            ("replay_u", kv_cache.replay_buf_u),
+            ("replay_g", kv_cache.replay_buf_g),
+        )
+        for part, tensor in parts:
             if tensor is None or tensor.numel() == 0:
                 continue
-            name = f"{layer_name}.{part}"
-            if not tensor.is_contiguous():
-                raise ValueError(
-                    f"{name}: state shaped {tuple(tensor.shape)} with strides "
-                    f"{tensor.stride()} is not one run of bytes per slot"
-                )
-            num_slots = tensor.shape[0]
-            if self._num_state_slots not in (0, num_slots):
-                raise ValueError(
-                    f"{name} has {num_slots} slots, the state registered before "
-                    f"it {self._num_state_slots}"
-                )
-            slot_bytes = tensor.stride(0) * tensor.element_size()
-            if num_slots * slot_bytes > MAX_RDMA_CHUNK_BYTES:
-                raise ValueError(
-                    f"{name}: {num_slots} slots of {slot_bytes} bytes exceed one "
-                    "RDMA registration"
-                )
-            device_id = tensor.device.index if tensor.device.index is not None else -1
-            desc = self.moriio_wrapper.register_local_buffer(
-                tensor.data_ptr(), num_slots * slot_bytes, device_id
+            self._register_state_tensor(f"{layer_name}.{part}", tensor)
+
+    def _register_state_tensor(self, name: str, tensor: Any) -> None:
+        """Register one ``(num_slots, ...)`` state tensor under ``name``."""
+        if not tensor.is_contiguous():
+            raise ValueError(
+                f"{name}: state shaped {tuple(tensor.shape)} with strides "
+                f"{tensor.stride()} is not one run of bytes per slot"
             )
-            self._num_state_slots = num_slots
-            self._state_tensors[name] = (desc, slot_bytes, tensor)
+        num_slots = tensor.shape[0]
+        if self._num_state_slots not in (0, num_slots):
+            raise ValueError(
+                f"{name} has {num_slots} slots, the state registered before "
+                f"it {self._num_state_slots}"
+            )
+        slot_bytes = tensor.stride(0) * tensor.element_size()
+        if num_slots * slot_bytes > MAX_RDMA_CHUNK_BYTES:
+            raise ValueError(
+                f"{name}: {num_slots} slots of {slot_bytes} bytes exceed one "
+                "RDMA registration"
+            )
+        device_id = tensor.device.index if tensor.device.index is not None else -1
+        desc = self.moriio_wrapper.register_local_buffer(
+            tensor.data_ptr(), num_slots * slot_bytes, device_id
+        )
+        self._num_state_slots = num_slots
+        self._state_tensors[name] = (desc, slot_bytes, tensor)
+
+    def _register_replay_cursor(self, transfer_tensors: Any) -> None:
+        """Register the cursor of the layers' ReplaySSM records, if they have any:
+        one tensor every layer shares, from the builder that holds the state.
+
+        Pushed alone, the records would land under the consumer slot's stale
+        cursor, and its first decode would fold the previous tenant's records.
+        """
+        records = [name for name in self._state_tensors if ".replay_" in name]
+        if not records:
+            return
+        if not attn_family(get_hf_text_config(self._config.hf_config)).is_mla:
+            # GDN, whose records (under MTP) have had no P/D run on a GPU yet;
+            # KDA is the one linear attention beside MLA.
+            raise NotImplementedError(
+                f"{len(records)} ReplaySSM record tensors (first {records[0]}): "
+                "MoRIIO moves them for a KDA model only; serve this one's P/D "
+                "with ATOM_ENABLE_REPLAYSSM=0"
+            )
+        backend = None if transfer_tensors is None else transfer_tensors.state_backend
+        cursor = None if backend is None else backend.replay_cursor()
+        if cursor is None:
+            raise ValueError(
+                f"{len(records)} ReplaySSM record tensors (first {records[0]}) "
+                "came without their cursor (the builder's `replay_cursor()`)"
+            )
+        self._register_state_tensor(REPLAY_CURSOR, cursor)
 
     @staticmethod
     def _engine_name_with_dp(engine_name: str, dp_rank: int) -> str:
@@ -915,13 +958,23 @@ class MoRIIOConnector(KVConnectorBase):
                 self._state_digest(dst_slot),
             )
 
+    def _note_kept_prefix(self, req_id: ReqId, kept_ids: list[int]) -> None:
+        """Under verify, digest the prefix blocks a push skips, so that a write
+        into them is caught (`_verify_kept_prefix`)."""
+        if kept_ids:
+            is_mla, _per_block_bytes = self._kv_layout()
+            rows = self._verify_rows_for(kept_ids, is_mla)
+            self._verify_kept[req_id] = (rows, self._verify_digest(rows))
+
     def _discard_write_verify(self, req_id: ReqId) -> None:
         self._verify_rows.pop(req_id, None)
         self._verify_before.pop(req_id, None)
+        self._verify_kept.pop(req_id, None)
         self._verify_state_before.pop(req_id, None)
 
     def _verify_completed_recv(self, req_id: ReqId) -> None:
         self._verify_landed(req_id)
+        self._verify_kept_prefix(req_id)
         self._verify_state_landed(req_id)
 
     def _discard_unawaited_write_digests(self, req_id: ReqId) -> None:
@@ -937,17 +990,10 @@ class MoRIIOConnector(KVConnectorBase):
     def _rejects_transfer_subset(req_id: ReqId, meta: ReqMeta) -> bool:
         """Whether the request asks for a subset neither direction implements.
 
-        Both paths move every advertised block, paired one to one. A request to
-        skip already-computed blocks is safe to over-serve; a source stride is
-        not, because the pairing would put blocks in the wrong place.
+        A read moves every block and a push the blocks past
+        ``num_computed_blocks``, paired one to one. A source stride is not
+        implemented: that pairing would put blocks in the wrong place.
         """
-        if getattr(meta, "num_computed_blocks", 0):
-            logger.warning(
-                "req %s asks to skip %d already-computed blocks, which this "
-                "connector does not implement; transferring all blocks",
-                req_id,
-                meta.num_computed_blocks,
-            )
         if getattr(meta, "src_block_skip_factor", 1) != 1:
             logger.error(
                 "req %s: src_block_skip_factor=%s is not implemented by the "
@@ -968,8 +1014,10 @@ class MoRIIOConnector(KVConnectorBase):
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
-        dst = [int(b) for b in meta.local_block_ids]
-        src = [int(b) for b in (meta.remote_block_ids or [])]
+        # Past the prefix this decode keeps, on both ends of the pairing.
+        kept = meta.num_computed_blocks
+        dst = [int(b) for b in meta.local_block_ids[kept:]]
+        src = [int(b) for b in (meta.remote_block_ids or [])[kept:]]
         try:
             self._source_covers(f"req {req_id}", dst, src)
         except ValueError as error:
@@ -986,6 +1034,7 @@ class MoRIIOConnector(KVConnectorBase):
 
         if self._verify_kv:
             self._record_write_verify(req_id, dst, dst_slot)
+            self._note_kept_prefix(req_id, meta.local_block_ids[:kept])
         port = int(meta.remote_handshake_port) + get_port_offset(
             int(meta.remote_dp_rank or 0), self.tp_rank, remote_tp_size
         )
@@ -1210,9 +1259,22 @@ class MoRIIOConnector(KVConnectorBase):
             }
             theirs = remote.state_slot_bytes or {}
             if theirs != ours:
+                differ = sorted(
+                    name
+                    for name in ours.keys() | theirs.keys()
+                    if ours.get(name) != theirs.get(name)
+                )
                 raise ValueError(
                     f"{engine_id} registered {len(theirs)} per-request state "
-                    f"tensors to our {len(ours)}, or with other slot sizes"
+                    f"tensors to our {len(ours)}; {len(differ)} differ, first "
+                    f"{differ[0]}: ours {ours.get(differ[0])} B/slot, theirs "
+                    f"{theirs.get(differ[0])} B/slot. Both ends must run the "
+                    "same speculative decoding (--num-speculative-tokens, MTP or "
+                    "DSpark; it sizes the conv state and turns ReplaySSM on by "
+                    "default), model dtype, ATOM_ENABLE_REPLAYSSM, "
+                    "ATOM_REPLAYSSM_CACHE_LEN and SSM state dtype "
+                    "(ATOM_GDN_SSM_DTYPE for KDA, the mamba_ssm_dtype of "
+                    "--hf-overrides for GDN)"
                 )
             unpack = self.moriio_wrapper.get_unpack_memory_metadata
             sessions = []
@@ -1248,24 +1310,30 @@ class MoRIIOConnector(KVConnectorBase):
         return (idx[:, None] * self.kv_cache_block_size + offsets[None, :]).reshape(-1)
 
     def _verify_digest(self, rows: Any) -> dict[str, int]:
-        """Position-weighted byte digest of each layer's destination rows.
+        """Position-weighted byte digest of ``rows`` in each layer's K plane,
+        and in its V plane (``<layer>.v``) where it has one.
 
         Read as uint8 so the digest is dtype-agnostic, and stacked so all
-        layers cost one device sync rather than one each. Weighted because a
+        planes cost one device sync rather than one each. Weighted because a
         reused block still holds an earlier request's KV, and under a plain
         byte sum new KV with the same total looks like KV that never landed.
         """
         import torch
 
-        names = list(self.layer_name_to_local_kv_cache_metadata)
+        planes = {}
+        for name in self.layer_name_to_local_kv_cache_metadata:
+            cache = self.kv_caches[name]
+            planes[name] = cache.k_cache
+            if cache.v_cache is not None:
+                planes[f"{name}.v"] = cache.v_cache
         # A few rows at a time (`_select_sum`): the scratch stays bounded
         # however long the prompt. Weights stay below 2**16, so even a full
         # 1M-token prompt sums far inside int64.
-        sums = [_select_sum(self.kv_caches[name].k_cache, rows) for name in names]
-        return dict(zip(names, torch.stack(sums).tolist()))
+        sums = [_select_sum(plane, rows) for plane in planes.values()]
+        return dict(zip(planes, torch.stack(sums).tolist()))
 
     def _verify_landed(self, req_id: ReqId) -> None:
-        """Report layers whose destination never changed across the transfer."""
+        """Report K/V planes whose destination never changed across the transfer."""
         rows = self._verify_rows.pop(req_id, None)
         before = self._verify_before.pop(req_id, None)
         if rows is None or before is None:
@@ -1277,7 +1345,7 @@ class MoRIIOConnector(KVConnectorBase):
             # zeroed buffer; a non-zero one that did not move means an earlier
             # request's bytes were there and the transfer left them alone.
             logger.error(
-                "[moriio-verify] req %s: %d of %d layers unchanged after the "
+                "[moriio-verify] req %s: %d of %d K/V planes unchanged after the "
                 "transfer reported done (first %s, digest %d -> %d, rows=%d) -- "
                 "decode will attend over KV that never arrived",
                 req_id,
@@ -1290,9 +1358,36 @@ class MoRIIOConnector(KVConnectorBase):
             )
         else:
             logger.info(
-                "[moriio-verify] req %s: all %d layers changed",
+                "[moriio-verify] req %s: all %d K/V planes changed (%d rows)",
                 req_id,
                 len(before),
+                rows.numel(),
+            )
+
+    def _verify_kept_prefix(self, req_id: ReqId) -> None:
+        """Report a prefix block the receive kept, yet wrote into."""
+        kept = self._verify_kept.pop(req_id, None)
+        if kept is None:
+            return
+        rows, before = kept
+        after = self._verify_digest(rows)
+        changed = [name for name, value in before.items() if after[name] != value]
+        if changed:
+            logger.error(
+                "[moriio-verify] req %s: %d of %d K/V planes changed in the %d "
+                "prefix rows the receive kept (first %s) -- it wrote into blocks "
+                "other requests may share",
+                req_id,
+                len(changed),
+                len(before),
+                rows.numel(),
+                changed[0],
+            )
+        else:
+            logger.info(
+                "[moriio-verify] req %s: %d kept prefix rows unchanged",
+                req_id,
+                rows.numel(),
             )
 
     def _state_digest(self, slot: int) -> dict[str, int]:
@@ -2308,6 +2403,18 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.dp_size = config.parallel_config.data_parallel_size
         self.dp_rank = config.parallel_config.data_parallel_rank
         self.host_ip = get_ip()
+        self.block_size = config.kv_cache_block_size
+        self.dcp_size = config.decode_context_parallel_size
+        # Tokens one block-table entry covers: the unit of a kept prefix.
+        self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
+        # Whether a receive may skip the prefix this decode holds: an RDMA push
+        # does, in the layouts a GPU run of it has covered. A read and the
+        # fabric backend receive every block.
+        self._push_keeps_prefix = (
+            resolve_moriio_mode(kv_transfer_config) == "write"
+            and resolve_backend(kv_transfer_config) == "moriio"
+            and _layout_keeps_prefix(config)
+        )
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -2327,6 +2434,10 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
 
+    @property
+    def supports_pd_admission(self) -> bool:
+        return not self.is_producer
+
     def get_num_new_matched_tokens(self, seq: Sequence) -> tuple[int, bool]:
         """Check if this sequence needs remote KV prefill.
 
@@ -2343,13 +2454,23 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         return 0, False
 
+    def _same_page_geometry(self, params: dict[str, Any]) -> bool:
+        """Whether the producer pages KV like this decode (its advertised
+        ``block_size`` and ``dcp_size``): a block offset means nothing between
+        tables paged otherwise."""
+        return (
+            params.get("block_size") == self.block_size
+            and params.get("dcp_size") == self.dcp_size
+        )
+
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
-        """A receive here writes every block from the first
-        (`_rejects_transfer_subset`), so none of the prefix `allocate` would
-        claim stays shared: the scheduler gives the receive private blocks."""
+        """A receive writes every block past the prefix it keeps, or from the
+        first when it keeps none: the scheduler gives it private blocks there."""
         params = seq.kv_transfer_params or {}
         if self.is_producer or not params.get("do_remote_prefill"):
             return None
+        if self._push_keeps_prefix and self._same_page_geometry(params):
+            return num_cached_blocks
         return 0
 
     def supplies_state(self, seq: Sequence) -> bool:
@@ -2429,6 +2550,23 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                 list(seq.block_table),
                 getattr(seq, "state_slot", -1),
             )
+            if self._push_keeps_prefix:
+                if not self._same_page_geometry(params):
+                    logger.warning(
+                        "req %s: producer block_size=%r dcp_size=%r, consumer "
+                        "%d/%d: the prefix held here is not kept. An older "
+                        "producer names neither; else both ends must run the same",
+                        seq.id,
+                        params.get("block_size"),
+                        params.get("dcp_size"),
+                        self.block_size,
+                        self.dcp_size,
+                    )
+                # Admission lowered the hit to what the receive keeps
+                # (`pd_receive_block_offset`).
+                params["num_computed_blocks"] = (
+                    seq.num_cached_tokens // self.hash_block_size
+                )
             params["do_remote_prefill"] = False
             logger.debug(
                 "Queued req %s for remote KV loading (%d blocks)",
@@ -2472,6 +2610,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "remote_host": self.host_ip,
             "remote_port": self.handshake_port,
             "remote_handshake_port": self.base_handshake_port,
+            "block_size": self.block_size,
+            "dcp_size": self.dcp_size,
             "tp_size": self.tp_size,
             "dp_rank": self.dp_rank,
             "transfer_id": seq.id,
@@ -2601,6 +2741,20 @@ class _PostFailed:
 
 
 _POST_FAILED = _PostFailed()
+
+
+def _layout_keeps_prefix(config: Config) -> bool:
+    """Whether a push may skip the prefix a decode holds, in this cache layout.
+
+    Only what a GPU run has covered, on a decode without DCP: MLA rows, moved
+    layer by layer (Kimi-K3's KDA state beside them goes whole), and
+    MiniMax-M3's pool, moved as regions. K and V pools, and other pools moved
+    as regions (`_moves_as_regions`: DeepSeek-V4's), receive every block.
+    """
+    covered = attn_family(
+        get_hf_text_config(config.hf_config)
+    ).is_mla or _is_minimax_m3_config(config.hf_config)
+    return covered and config.decode_context_parallel_size == 1
 
 
 def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
