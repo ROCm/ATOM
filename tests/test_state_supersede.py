@@ -665,6 +665,38 @@ class TestUsedAgain:
         assert ix.retention.superseded_rewarmed == 1
         assert not ix.retention._demoted
 
+    @pytest.mark.parametrize("verdict_first", [True, False])
+    def test_a_re_store_while_a_touch_is_out_does_not_demote(self, verdict_first):
+        # 9, then 11 -> 22 -> 33 fill the tier; 11's demote went out. A touch
+        # of 11 goes out (undoing the demote), then a re-store of 11 lands
+        # before the verdict. Were the store to end the touch, it would
+        # demote 11 again behind the touch the codec already applied, and the
+        # verdict would move 11 back in the index only: 44 would then trim 9
+        # in the index and 11 in the codec.
+        ix = _index(cap=4, verified_for_s=1.0)
+        ix.note_stored(9)
+        _turns(ix, 11, 22, 33)
+        codec = _Codec([9, 11, 22, 33], cap=4)
+        codec.apply(ix.retention.take_reorders(ix))
+        ix.want_touch(11)
+        assert ix.take_touches() == [11]
+        codec.apply(ix.retention.take_reorders(ix))
+        codec._eviction.use(11)  # the touch, after the reorders
+        codec.put(11, ())
+        ix.note_stored(11)
+        assert ix.is_touch_out(11) and not ix.retention._demoted
+        if verdict_first:
+            ix.apply_touch_verdict(11, True)
+            codec.apply(ix.retention.take_reorders(ix))
+        else:
+            codec.apply(ix.retention.take_reorders(ix))
+            ix.apply_touch_verdict(11, True)
+        assert not ix.is_touch_out(11)
+        codec.put(44, ())
+        ix.note_stored(44)
+        codec.apply(ix.retention.take_reorders(ix))
+        assert ix.hashes == set(_codec_order(codec)) == {11, 22, 33, 44}
+
     def test_a_store_reported_before_the_rewarm_goes_out_sits_before_it(self):
         # 11 demoted and sent; a failed touch forgets 33, which rewarms 11;
         # 44's store lands (the codec put it first) before the metadata.

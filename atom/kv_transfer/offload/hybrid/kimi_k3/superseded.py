@@ -104,9 +104,10 @@ class DemoteSuperseded(StateRetention):
 
     def touched(self, index, h: int) -> None:
         # Undone at the send (`touch_sent`), and none decided while the touch
-        # is out (`_demote_around`), so `h` is demoted here only if an
-        # earlier touch's verdict cleared `is_touch_out` while this one was
-        # out. Then the rewarm moves it on both sides with the next metadata.
+        # is out (`_demote_around`; a re-store does not end it), so `h` is
+        # demoted here only if an earlier touch's verdict cleared
+        # `is_touch_out` while this one was out. Then the rewarm moves it on
+        # both sides with the next metadata.
         self._undemote(h)
 
     def restored(self, index, h: int) -> None:
@@ -199,7 +200,7 @@ class DemoteSuperseded(StateRetention):
             # The refusals before the scan: a shared prefix has one child per
             # request that resumed from it, and every turn would scan them.
             # Childless (or -1): never superseded. `is_loading`, O(loads in
-            # flight), and `is_touch_out`, two dict reads, only for an image
+            # flight), and `is_touch_out`, a set lookup, only for an image
             # the scan found superseded.
             if (
                 x in self._children

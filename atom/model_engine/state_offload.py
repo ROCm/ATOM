@@ -118,6 +118,10 @@ class StateOffloadIndex:
         # image was resident.
         self._touch_sent_at: dict[int, float] = {}
         self._verified_at: dict[int, float] = {}
+        # Hashes with a touch sent and no verdict back yet (`is_touch_out`).
+        # Apart from `_verified_at`: a store landing meanwhile does not
+        # answer the touch, whose move the index still applies at the verdict.
+        self._touches_out: set[int] = set()
         # hash -> monotonic of the first held admission; `defer_s` runs from
         # here, so re-sent touches cannot extend a hold.
         self._hold_started_at: dict[int, float] = {}
@@ -179,11 +183,10 @@ class StateOffloadIndex:
         return h in self.pending_loads.values()
 
     def is_touch_out(self, h: int) -> bool:
-        """Whether a touch of `h` was sent and its verdict has not come back:
-        the comparison `apply_touch_verdict` makes (a verdict that found it,
-        or a store since, marks `h` verified after the send)."""
-        sent = self._touch_sent_at.get(h)
-        return sent is not None and sent >= self._verified_at.get(h, -inf)
+        """Whether a touch of `h` was sent and no verdict has come back since.
+        A store of `h` in between does not clear it: the index still applies
+        the touch's move when the verdict comes back."""
+        return h in self._touches_out
 
     def demote(self, h: int) -> bool:
         """Have the cap trim `h` before every image not demoted, after those
@@ -196,6 +199,7 @@ class StateOffloadIndex:
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)
+        self._touches_out.discard(h)
         self._touch_sent_at.pop(h, None)
         self._verified_at.pop(h, None)
         self._end_hold(h)
@@ -245,6 +249,7 @@ class StateOffloadIndex:
             if now - self._touch_sent_at.get(h, -inf) < _TIER_TOUCH_INTERVAL_S:
                 continue
             self._touch_sent_at[h] = now
+            self._touches_out.add(h)
             out.append(h)
         self._touch_wanted.clear()
         self.touches_sent += len(out)
@@ -257,6 +262,7 @@ class StateOffloadIndex:
 
     def apply_touch_verdict(self, h: int, resident: bool) -> None:
         """A touch came back; gone drops `h` before a request parks on it."""
+        self._touches_out.discard(h)
         if h not in self.hashes:
             return
         if not resident:
@@ -291,6 +297,8 @@ class StateOffloadIndex:
             type(connector).__name__,
         )
         self.refresh_hits = False
+        # No verdict will come back for them.
+        self._touches_out.clear()
 
     def collect_touch_verdicts(self, connector) -> None:
         """Apply the verdicts `connector` reached TP quorum on."""

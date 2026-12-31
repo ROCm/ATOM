@@ -158,6 +158,7 @@ class TestIndexTouches:
         for table in (
             idx._touch_wanted,
             idx._touch_sent_at,
+            idx._touches_out,
             idx._verified_at,
             idx._hold_started_at,
         ):
