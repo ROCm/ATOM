@@ -24,6 +24,7 @@ from atom.model_ops.engram.device.hashing import (
     EngramBatch,
     engram_cursor_rows,
     engram_snapshot,
+    engram_snapshot_rows,
 )
 from atom.model_ops.engram.device.uva import UvaGather
 from atom.utils import envs
@@ -224,7 +225,17 @@ class EngramStaging:
         caps the gather's programs a layer (0: one a CU); only `start`'s
         prefill fork passes one (`side_programs`), the caller that knows the
         lookup overlaps compute."""
+        host = self.host
         rows = self._rows(width)
+        # Hash every layer's row ids from the snapshot the main stream froze
+        # before the fork, keeping the modulo work off the main stream rather
+        # than inside the pre-fork snapshot launch.
+        engram_snapshot_rows(
+            self.uva.hash_tables,
+            host.layer_ids,
+            self.snapshot[:width],
+            self.uva.row_ids[:, :width],
+        )
         self.gather(
             self.uva.row_ids[:, :width],
             self._local_rows(rows),
@@ -272,16 +283,17 @@ class EngramStaging:
         return EngramStagedRows(self, width)
 
     def _snapshot(self, width, rows=None):
-        """One launch: the compressed ids, the lookbacks (and a verify step's
-        cursor candidates) before the cursor advance, they alias, and every
-        layer's row ids hashed from them (`uva.row_ids`, `_lookup`'s); given
-        ``rows`` (`_rows`'s), the rows those ids name looked up into them
-        instead."""
-        host, step, tables = self.host, self.step, self.uva.hash_tables
-        row_ids = gather = None
-        if rows is None:
-            row_ids = (host.layer_ids, self.uva.row_ids[:, :width])
-        else:
+        """One launch on the main stream, before the fork: the compressed ids,
+        the lookbacks (and a verify step's cursor candidates) before the cursor
+        advance, they alias. The row ids are hashed from the frozen snapshot
+        on the side stream (`_lookup`): hashing in here forced every layer's
+        int64 modulos into a narrower pre-fork launch (16 tokens a program
+        instead of 128) on the critical path. Given ``rows``
+        (`_rows`'s), an inline step hashes and looks the rows up in this
+        launch instead (``_snapshot``'s ``gather``)."""
+        step, tables = self.step, self.uva.hash_tables
+        gather = None
+        if rows is not None:
             gather = (self.gather, self._local_rows(rows))
         batch = EngramBatch(
             compressed=self.compressed[:width],
@@ -298,7 +310,6 @@ class EngramStaging:
             cursor_out=step.candidates,
             live=step.live,
             compress=(step.input_ids[:width], step.dead[:width]),
-            row_ids=row_ids,
             gather=gather,
         )
 
