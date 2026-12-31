@@ -15,9 +15,10 @@ Either release invalidates the graphs, including the KV-only one that
 `sleep(level=1)` performs.
 
 "the graphs" is several stores, not one. `runner.req_graph` is the
-whole-forward capture's request buckets; TR_HYBRID -- `--level 3`, the default
--- fills only the per-piece wrappers, the drafter holds a recording per warmed
-batch, and prefill holds its token buckets. Each is asked separately below,
+whole-forward request buckets, including native V4 pure decode with mixed
+scheduling. TR_HYBRID also fills per-piece wrappers, the drafter holds a
+recording per warmed batch, and prefill holds its token buckets. Each is
+asked separately below,
 because a gate they shared is what left the others behind.
 """
 
@@ -455,6 +456,134 @@ def _report_weights_on_device(runner):
     a half-woken engine but not the case under test here.
     """
     runner.model = SimpleNamespace(parameters=lambda: [SimpleNamespace(is_cuda=True)])
+
+
+@pytest.mark.parametrize("backend", ["v4", "v41"])
+@pytest.mark.parametrize("cache_state", ["resident", "unallocated", "generic_released"])
+def test_wake_recaptures_with_only_a_resident_native_cache(
+    backend, cache_state, monkeypatch
+):
+    runner = _Runner(enforce_eager=False, keep_resident=False)
+    runner.kv_cache = None
+    ready = cache_state != "unallocated"
+    with atom_without_aiter() as load:
+        if backend == "v4":
+            cls = load(
+                "atom.model_ops.attentions.deepseek_v4_attn"
+            ).DeepseekV4AttentionMetadataBuilder
+            owner = object.__new__(cls)
+            owner.model_runner = runner
+            if ready:
+                runner.v4_kv_plane = torch.zeros(8)
+        else:
+            cls = load(
+                "atom.model_ops.attentions.deepseek_v41.backend"
+            ).DeepseekV41MetadataBuilder
+            owner = object.__new__(cls)
+            owner.cache = object() if ready else None
+    runner.attn_metadata_builder = owner
+    if cache_state != "resident":
+        # Wake defers drawing new graphs until every pending KV allocation binds.
+        runner._kv_cache_num_blocks = runner.config.num_kvcache_blocks
+
+    # Only the device predicate is simulated. Release drops the real parameter
+    # and graph store, and resume allocates its placeholder and decides on capture.
+    monkeypatch.setattr(nn.Parameter, "is_cuda", property(lambda p: p.numel() > 0))
+    assert runner.release_memory(["weights"])["weights_discarded"]
+    assert not list(runner.req_graph.keys())
+    assert runner.model.weight.numel() == 0
+    runner.resume_memory(["weights"])
+    assert runner.model.weight.numel() > 0
+    assert runner.captures == int(cache_state == "resident")
+
+
+def test_clear_resident_v4_cache_restores_index_and_state():
+    with atom_without_aiter() as load:
+        cls = load(
+            "atom.model_ops.attentions.deepseek_v4_attn"
+        ).DeepseekV4AttentionMetadataBuilder
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    runner.kv_cache = None
+    builder = runner.attn_metadata_builder = object.__new__(cls)
+    builder.model_runner = runner
+    builder._plane_fields = [SimpleNamespace(bytes_per_entry=1)] * 2
+    builder._indexer_fp4 = True
+    runner.v4_kv_plane, runner.v4_kv_plane_rope = torch.ones(2, 8).unbind()
+    runner.v4_csa_idx_kv, runner.v4_csa_idx_kv_scale = torch.ones(2, 4).unbind()
+    runner.v4_state_pool = torch.ones(8)
+    score = runner.v4_kv_plane[:2]
+    runner.v4_state_arena = SimpleNamespace(
+        refill_live=lambda: score.fill_(-float("inf"))
+    )
+    runner.clear_kv_cache()
+    assert score.isneginf().all()
+    for value in (
+        runner.v4_kv_plane[2:],
+        runner.v4_kv_plane_rope,
+        runner.v4_csa_idx_kv,
+        runner.v4_csa_idx_kv_scale,
+        runner.v4_state_pool,
+    ):
+        assert not value.count_nonzero()
+
+
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+def test_clear_v41_cache_matches_fresh_allocation(kv_dtype):
+    from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+
+    with atom_without_aiter() as load:
+        cache_cls = load(
+            "atom.model_ops.attentions.deepseek_v41.cache"
+        ).PagedAttentionCache
+        span_cls = load("atom.model_ops.attentions.deepseek_v41.metadata").RequestSpan
+        cls = load(
+            "atom.model_ops.attentions.deepseek_v41.backend"
+        ).DeepseekV41MetadataBuilder
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    builder = runner.attn_metadata_builder = object.__new__(cls)
+    geometry = V41PoolGeometry(
+        1, ((0, 2),), 128, 128, 512, 128, kv_dtype=kv_dtype, speculative_tokens=1
+    )
+    cache = builder.cache = cache_cls(geometry, 2, 1, "cpu")
+    expected = [t.clone() for t in cache.allocations]
+    step = cache.begin_step(
+        [span_cls(17, 1, 0, 1, 0)], block_tables=[(0,)], tentative=True
+    )
+    cache.cursor[0, 0] = 1
+    cache.prepare_state(step, histories=False)
+    assert cache._prepared_requests == [17]
+    assert cache.pending is not None
+    assert cache._probe_claim is not None
+    assert cache.continues_previous(step)
+    for t in cache.allocations:
+        t.fill_(5)
+    runner.kv_cache.fill_(7)
+    runner.clear_kv_cache()
+    assert cache._prepared_requests is None
+    assert cache._probe_claim is None
+    assert cache.pending is None
+    assert not cache.continues_previous(step)
+    assert not runner.kv_cache.count_nonzero()
+    for kept, fresh in zip(cache.allocations, expected, strict=True):
+        assert torch.equal(kept, fresh)
+
+
+@pytest.mark.parametrize("kind", ["paged", "target_ring"])
+def test_clear_draft_cache_with_its_target(kind):
+    with atom_without_aiter() as load:
+        draft_kv = load("atom.spec_decode.draft_kv")
+    runner = _Runner(enforce_eager=False, keep_resident=True)
+    runner.kv_cache.fill_(7)
+    runner.draft_kv_builder = (
+        draft_kv.DraftKvBuilder(runner, make_pool=None)
+        if kind == "paged"
+        else draft_kv.DraftRingKvBuilder(runner, ring=None)
+    )
+    runner.clear_kv_cache()
+    assert not runner.kv_cache.count_nonzero()
+    runner.release_memory(["kv_cache"])
+    runner.resume_memory(["kv_cache"])
+    assert runner.kv_cache is not None
 
 
 def test_default_wake_recaptures_the_graphs_it_released():
@@ -903,8 +1032,8 @@ def test_a_host_without_the_config_field_releases():
 class _TokenGraphHolder:
     """Stands in for a module's `TokenGraph`: what the release path depends
     on is the registration protocol, whose real conformance is asserted in
-    `tests/test_graph_holders.py`. Under TR_HYBRID `runner.req_graph` stays
-    EMPTY -- every bucket's graph lives in the model's token graph instead."""
+    `tests/test_graph_holders.py`. This fixture represents a runner with only
+    token graphs. Native V4 mixed scheduling can also hold pure-decode buckets."""
 
     def __init__(self, graphs=2):
         self.graphs = graphs

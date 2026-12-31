@@ -978,25 +978,18 @@ def test_torchspecs_hook_reads_the_paired_norms_residual(mods, world):
     layer's own TP-partial sum."""
     m3, runner_class = mods.m3, mods.runner.RLHFModelRunner
     layer, block = _paired_last_layer(m3, world)
-    runner = SimpleNamespace(
-        label="rollout",
-        model=SimpleNamespace(
-            forward=lambda input_ids, positions: None,
-            language_model=SimpleNamespace(
-                model=SimpleNamespace(layers=[nn.Identity(), layer])
-            ),
+    runner = object.__new__(runner_class)
+    runner.label = "rollout"
+    runner.model = SimpleNamespace(
+        forward=lambda input_ids, positions: None,
+        language_model=SimpleNamespace(
+            model=SimpleNamespace(layers=[nn.Identity(), layer])
         ),
-        _aux_layer_ids={1},
-        _hook_capture_enabled=True,
-        _hook_captured_hidden_states={},
     )
-    for name in (
-        "_model_forward_accepts_capture_arg",
-        "_find_decoder_layers_for_capture",
-        "_capture_layer_hidden_state",
-    ):
-        setattr(runner, name, getattr(runner_class, name).__get__(runner))
-    assert runner_class._register_hidden_state_hooks(runner)
+    runner._aux_layer_ids = {1}
+    runner._hook_capture_enabled = True
+    runner._hook_captured_hidden_states = {}
+    assert runner._register_hidden_state_hooks()
     x = torch.ones(5, 8)
     layer(None, x, x)
     residual = torch.arange(40.0).view(5, 8)

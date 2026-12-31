@@ -122,6 +122,31 @@ def test_the_ring_is_a_state_class_and_no_page_share():
     assert builder.paged_pool_bytes(100) == 0
 
 
+def test_rollout_clear_wipes_allocated_draft_window_regions(monkeypatch):
+    from atom.rollout.memory_manager import MemoryManagerMixin
+
+    builder = _builder()
+    runner = builder.model_runner
+    runner.label = "test"
+    runner.kv_cache = None
+    runner._kv_cache_num_blocks = None
+    runner.attn_metadata_builder = SimpleNamespace(has_private_kv_pools=False)
+    runner.draft_kv_builder = builder
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    assert not builder.has_private_kv_pools
+    builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3})
+    assert builder.has_private_kv_pools
+    regions = builder.kv_pool.region_tensors()
+    assert regions
+    for _, tensor in regions:
+        tensor.fill_(9)
+    MemoryManagerMixin.clear_kv_cache(runner)
+    for _, tensor in regions:
+        assert not tensor.count_nonzero()
+    builder.release_kv_pools()
+    assert not builder.has_private_kv_pools
+
+
 def test_a_stage_without_the_draft_declares_the_same_state_at_no_bytes():
     builder = _builder(pool=False)
     [spec] = builder.sub_pool_specs()

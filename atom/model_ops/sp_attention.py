@@ -286,7 +286,7 @@ def attention_fp8_fake(
 # Not an eager_region: TR_HYBRID records it inline in the decode token graphs,
 # which is valid only while a token bucket is one (bs, q=1) request bucket.
 # Config refuses spec decoding under SP, and prefill token graphs are recorded
-# only for a builder with `supports_token_graph`: DeepSeek-V4.1's and
+# only for a builder with `supports_token_graph`: DeepSeek-V4's, DeepSeek-V4.1's and
 # Kimi-K3's, whose models Config refuses under SP (MHA models only), and
 # MiniMax-M3's and Qwen3.8-Flash-Next's (qwen4_exp), whose builders turn them
 # off under SP.

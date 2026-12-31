@@ -994,6 +994,10 @@ def test_a_recapture_votes_before_every_pass_that_runs_collectives(
         model_runner, monkeypatch, group=world.group, agree=world.group_agree
     )
     runner.warmup_max_tokens = lambda: 128
+    runner._prefill_token_graph_sizes = types.MethodType(
+        model_runner.ModelRunner._prefill_token_graph_sizes, runner
+    )
+    runner.attn_metadata_builder.can_record_prefill_width = lambda width: True
     runner.attn_metadata_builder.build_for_token_graph_capture = object()
 
     model_runner.ModelRunner._record_tr_graphs(runner)
@@ -1532,12 +1536,12 @@ def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_faul
     monkeypatch.setattr(
         model_runner,
         "get_dp_group",
-        lambda: SimpleNamespace(world_size=2, cpu_group=dp_group),
+        lambda: SimpleNamespace(world_size=2, ranks=[0, 1], cpu_group=dp_group),
     )
     monkeypatch.setattr(
         model_runner,
         "get_pcp_group",
-        lambda: SimpleNamespace(world_size=1, cpu_group=None),
+        lambda: SimpleNamespace(world_size=1, ranks=[0], cpu_group=None),
     )
     monkeypatch.setattr(recapture_mod, "group_min", fake_group_min)
 
@@ -1557,6 +1561,9 @@ def test_tr_hybrid_skip_token_bucket_votes_before_group_min_on_mem_get_info_faul
         )
         r._skip_token_bucket = types.MethodType(
             model_runner.ModelRunner._skip_token_bucket, r
+        )
+        r.token_bucket_fits_memory = types.MethodType(
+            model_runner.ModelRunner.token_bucket_fits_memory, r
         )
 
         def capture(profile=False, runner=r):
@@ -1927,13 +1934,13 @@ def test_tr_hybrid_skip_token_bucket_agrees_across_tp_ranks_during_recapture(
     monkeypatch.setattr(recapture_mod, "group_agree", lambda ok, group: True)
     monkeypatch.setattr(recapture_mod, "group_max_each", shared_group_max_each)
     monkeypatch.setattr(
-        model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=1)
+        model_runner, "get_dp_group", lambda: SimpleNamespace(world_size=1, ranks=[0])
     )
     monkeypatch.setattr(
-        model_runner, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+        model_runner, "get_tp_group", lambda: SimpleNamespace(world_size=1, ranks=[0])
     )
     monkeypatch.setattr(
-        model_runner, "get_pcp_group", lambda: SimpleNamespace(world_size=1)
+        model_runner, "get_pcp_group", lambda: SimpleNamespace(world_size=1, ranks=[0])
     )
     free_by_rank = {0: 80 << 30, 1: 1 << 30}
     monkeypatch.setattr(
@@ -1956,6 +1963,9 @@ def test_tr_hybrid_skip_token_bucket_agrees_across_tp_ranks_during_recapture(
         )
         r._recapture = recapture_mod.RunnerRecapture()
         r._recapture.voter = recapture_mod.CaptureVoter("world_cpu")
+        r.token_bucket_fits_memory = types.MethodType(
+            model_runner.ModelRunner.token_bucket_fits_memory, r
+        )
         r.capture_vote = lambda: None
         runners.append(r)
 
@@ -2241,12 +2251,12 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     monkeypatch.setattr(
         model_runner,
         "get_dp_group",
-        lambda: SimpleNamespace(world_size=2, cpu_group="dp"),
+        lambda: SimpleNamespace(world_size=2, ranks=[0, 1], cpu_group="dp"),
     )
     monkeypatch.setattr(
         model_runner,
         "get_pcp_group",
-        lambda: SimpleNamespace(world_size=1, cpu_group=None),
+        lambda: SimpleNamespace(world_size=1, ranks=[0], cpu_group=None),
     )
     monkeypatch.setattr(
         recapture_mod,
@@ -2258,6 +2268,9 @@ def test_unlisted_exceptions_vote_reset_and_do_not_crash_utility_or_preflight(
     r_min.config = SimpleNamespace(
         parallel_config=SimpleNamespace(data_parallel_size=2),
         hf_config=SimpleNamespace(hidden_size=6144),
+    )
+    r_min.token_bucket_fits_memory = types.MethodType(
+        model_runner.ModelRunner.token_bucket_fits_memory, r_min
     )
     r_min.capture_cudagraph = (
         lambda profile=False: model_runner.ModelRunner._skip_token_bucket(r_min, 1024)

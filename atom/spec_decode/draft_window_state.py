@@ -102,6 +102,14 @@ class DraftWindowStateBuilder(DraftKvBuilder):
     def _pooled_models(self) -> list:
         return super()._pooled_models() if self.has_pool else []
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        return self._kv_pool is not None and self._kv_pool.cache is not None
+
+    def clear_private_kv_pools(self) -> None:
+        for tensor in self._region_tensors():
+            tensor.zero_()
+
     def release_kv_pools(self) -> None:
         if self.has_pool:
             super().release_kv_pools()

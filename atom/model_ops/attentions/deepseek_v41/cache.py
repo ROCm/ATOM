@@ -362,6 +362,13 @@ class PagedAttentionCache:
         # pool computes its offsets from.
         self._reserve_indptrs(max_tokens)
 
+    def clear(self):
+        """Reset a quiesced cache without changing any captured device address."""
+        for allocation in self.allocations:
+            allocation.zero_()
+        self.cursor[:, 1:].fill_(-1)
+        self.pending = self._prepared_requests = self._probe_claim = None
+
     def unit_regions(self):
         """`(base address, bytes)` of every region one PAGE unit owns.
 

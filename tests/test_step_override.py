@@ -113,6 +113,7 @@ def _prepare_runner(mod, *, prepare_step):
     )
     runner.attn_metadata_builder = SimpleNamespace(
         step_needs_eager=lambda b: False,
+        can_start_prefill_graph=lambda b: False,
         query_lengths=lambda *a: None,
         prepare_query_metadata=mock.Mock(return_value={}),
         consumes_device_verdict=mock.Mock(return_value=False),
@@ -124,13 +125,17 @@ def _prepare_runner(mod, *, prepare_step):
     return runner, mode
 
 
+def _step_batch(*, prefill=False, dummy=False):
+    return SimpleNamespace(
+        num_spec_step=7, is_mixed=False, is_dummy_run=dummy, has_prefill=prefill
+    )
+
+
 def test_prepare_model_uses_override_tuple_and_skips_stock_staging(monkeypatch, mod):
     prepared = (torch.zeros(8), None, None, None, True, False)
     runner, mode = _prepare_runner(mod, prepare_step=lambda batch, fm: prepared)
     monkeypatch.setattr(mod, "ForwardMode", SimpleNamespace(decide=lambda **_: mode))
-    out = mod.ModelRunner.prepare_model(
-        runner, SimpleNamespace(num_spec_step=7, is_mixed=False, is_dummy_run=False)
-    )
+    out = mod.ModelRunner.prepare_model(runner, _step_batch())
     assert out is prepared
     runner.prepare_sample.assert_not_called()
     runner.tokenID_processor.prepare_input_ids.assert_not_called()
@@ -140,9 +145,7 @@ def test_prepare_model_uses_override_tuple_and_skips_stock_staging(monkeypatch, 
 def test_prepare_model_falls_through_when_override_returns_none(monkeypatch, mod):
     runner, mode = _prepare_runner(mod, prepare_step=lambda batch, fm: None)
     monkeypatch.setattr(mod, "ForwardMode", SimpleNamespace(decide=lambda **_: mode))
-    out = mod.ModelRunner.prepare_model(
-        runner, SimpleNamespace(num_spec_step=7, is_mixed=False, is_dummy_run=False)
-    )
+    out = mod.ModelRunner.prepare_model(runner, _step_batch())
     assert out == ("ids", None, None, None, True, False)
     runner.prepare_sample.assert_called_once()
     runner.tokenID_processor.prepare_input_ids.assert_called_once()
@@ -152,9 +155,7 @@ def test_prepare_model_falls_through_when_override_returns_none(monkeypatch, mod
 def test_prepare_model_class_default_has_no_hook(monkeypatch, mod):
     runner, mode = _prepare_runner(mod, prepare_step=None)
     monkeypatch.setattr(mod, "ForwardMode", SimpleNamespace(decide=lambda **_: mode))
-    out = mod.ModelRunner.prepare_model(
-        runner, SimpleNamespace(num_spec_step=7, is_mixed=False, is_dummy_run=False)
-    )
+    out = mod.ModelRunner.prepare_model(runner, _step_batch())
     assert out == ("ids", None, None, None, True, False)
     runner.prepare_sample.assert_called_once()
 
@@ -164,13 +165,9 @@ def test_prepare_model_never_offers_prefill_or_dummy_to_override(monkeypatch, mo
     runner, mode = _prepare_runner(mod, prepare_step=prepare_step)
     mode.is_prefill = True
     monkeypatch.setattr(mod, "ForwardMode", SimpleNamespace(decide=lambda **_: mode))
-    mod.ModelRunner.prepare_model(
-        runner, SimpleNamespace(num_spec_step=7, is_mixed=False, is_dummy_run=False)
-    )
+    mod.ModelRunner.prepare_model(runner, _step_batch(prefill=True))
     mode.is_prefill = False
-    mod.ModelRunner.prepare_model(
-        runner, SimpleNamespace(num_spec_step=7, is_mixed=False, is_dummy_run=True)
-    )
+    mod.ModelRunner.prepare_model(runner, _step_batch(dummy=True))
     prepare_step.assert_not_called()
 
 

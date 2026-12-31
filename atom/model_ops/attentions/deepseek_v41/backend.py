@@ -717,6 +717,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             "a release frees"
         )
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        return self.cache is not None
+
+    def clear_private_kv_pools(self) -> None:
+        self.cache.clear()
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
