@@ -2869,9 +2869,16 @@ class MooncakeConnector(KVConnectorBase):
                             # being preempted, which would clear its abort mark.
                             if meta.prefill_handoff is not None or meta.prefill_aborted:
                                 self._rejected_reuses.discard(req_id)
-                                self._admission_results.add(
-                                    ConnectorCompletion("pd_source_safe", req_id, True)
-                                )
+                                # One that never had blocks holds no claim, and a
+                                # stage that already reported the owner says
+                                # nothing for it: a report from this one alone
+                                # would leave the PP head waiting for the rest.
+                                if meta.local_block_ids:
+                                    self._admission_results.add(
+                                        ConnectorCompletion(
+                                            "pd_source_safe", req_id, True
+                                        )
+                                    )
                             continue
                         if meta.transfer_id in self._retired_chunked_transfers:
                             # Never resurrect an already released source. No

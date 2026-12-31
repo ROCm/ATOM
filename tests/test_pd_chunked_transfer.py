@@ -2016,6 +2016,30 @@ def test_reusing_live_transfer_id_cannot_cancel_original(monkeypatch, seq_factor
     assert list(scheduled) == [original.id]
 
 
+def test_a_rejected_reuse_that_never_had_blocks_is_reported_by_no_pp_stage():
+    """One stage still holds the owner and the other has sent it. A report from
+    the first alone would leave the PP head waiting for the second."""
+    holds, sent = producer(0, 2)[0], producer(1, 2)[0]
+    sent._chunked_prefills.clear()
+    sent._chunked_local_ids.clear()
+    sent._retire_chunked_transfer("xfer-a", source_reported=True)
+    meta = ConnectorMetadata()
+    meta.add_new_req_to_save(
+        8,
+        [],
+        {
+            "transfer_id": "xfer-a",
+            "chunked_transfer": True,
+            "num_prompt_tokens": 10,
+            "prefill_aborted": True,
+        },
+    )
+    for worker in (holds, sent):
+        worker.start_load_kv(meta)
+        assert not worker._admission_results and not worker._rejected_reuses
+    assert not holds._chunked_prefills["xfer-a"].cancelled
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_d_transfer_failure_waits_for_write_hold_before_abort(
     monkeypatch, seq_factory, cancelled
