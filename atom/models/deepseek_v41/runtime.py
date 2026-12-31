@@ -398,9 +398,9 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
 
     def _replayed(self, state, running_tokens, plan):
         """The forward's rows cut as `bounded_replay` lays them out: layer 20
-        compresses every row; the requests that finish their prompts run the
-        decoder on their tails (`DecoderGraph`), layer 39's query on their last
-        row, which alone comes out. Every other row is zero: only each
+        compresses every row. Finishing prompts run the decoder on their tails
+        and appended decodes on their current row (`DecoderGraph`). Layer 39
+        returns each selected request's last row. Every other row is zero: only each
         request's last row is read (the LM head's), and a chunk that holds
         none has its logits discarded. A rank finishing no prompt runs the
         decoder on its tail of padding while a DP peer runs it

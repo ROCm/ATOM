@@ -4,10 +4,10 @@
 `bounded_replay` lays a tail out for the step's ``running_bs`` requests, at
 addresses every step of that request bucket shares, so the decoder -- layer
 20's attention and FFN, layers 21-38, layer 39 -- records once per bucket as a
-`ReqGraph` and replays with no Python. A rank finishing no prompt replays its
-bucket's idle recording, which joins its peers' collectives. Gathering the
-tail's rows in and scattering layer 39's out stay outside the graph, and so
-does any step a recording cannot serve (`DecoderGraph._replays`).
+`ReqGraph` and replays with no Python. All ranks replay the same recording.
+An empty tail publishes zero row counts and joins its peers' collectives.
+Gathering the tail's rows in and scattering layer 39's out stay outside the
+graph, and so does any step a recording cannot serve (`DecoderGraph._replays`).
 """
 
 import contextlib
@@ -22,6 +22,7 @@ from .bounded_replay import (
     release_outer,
     rows_of,
     run_decoder_stages,
+    tail_width,
 )
 
 
@@ -55,7 +56,9 @@ class DecoderGraph:
         Recorded under the runner's request-bucket pass ("record_req"),
         replayed where a recording serves the step, run directly otherwise."""
         requests = plan.last.numel()
-        key = (requests, bool(plan.tail.requests))
+        # Captured collectives can read their peers' recorded addresses. A
+        # rank with no tail must launch the same recording with zero live rows.
+        key = requests
         # A fused-quant `normed` (BF16 rows, their FP8 and e8m0 scales) travels
         # as three tensors, the scales as bytes: a gather moves bytes.
         fused = isinstance(normed, tuple)
@@ -75,13 +78,16 @@ class DecoderGraph:
 
         def decode(*rows):
             # Sized only where the stages run: a replay holds them recorded.
-            stages = decoder_stages(
-                forward,
-                self.model.parallel_config,
-                plan.tail.running_tokens,
-                requests,
-                replaying=True,
-            )
+            stages = (None, None)
+            if forward.dp_metadata is not None:
+                bucket = forward.context.running_bs
+                stages = decoder_stages(
+                    forward,
+                    self.model.parallel_config,
+                    tail_width(bucket, self.model.window, self.model.tail_capacity),
+                    bucket,
+                    replaying=True,
+                )
             return self._decode(forward, plan, stages, rows, fused)
 
         if forward.tr_graph == "record_req" and self.records:
