@@ -32,10 +32,10 @@ kernel or the reducer. The top-k selectors emit that table in the launch that se
 o_proj's per-token FP8 input, as the FP8 path does, or its MXFP8 input. aiter decides
 which shapes it serves.
 
-Prefills of ``ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS`` tokens or more take aiter's
-plan-free reuse kernel instead (``pa_sparse_prefill_nvfp4``, on by default where
-aiter has it): a CTA walks the union of a tile of consecutive tokens' pages
-once, over the same page table, with no work plan.
+Prefills of ``REUSE_PREFILL_MIN_ROWS`` tokens or more take aiter's reuse kernel
+instead where aiter has it (``pa_sparse_prefill_nvfp4``): a CTA walks the union of
+the pages a tile of consecutive tokens selected once, over the same page table, with
+no work plan.
 """
 
 import functools
@@ -43,8 +43,6 @@ import importlib
 import logging
 
 import torch
-
-from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -70,92 +68,27 @@ def prefill_row_positions(
     return req.to(torch.int32), kv_lens.to(torch.int32)
 
 
-# Tokens a reuse CTA takes when ATOM_M3_SPARSE_PREFILL_REUSE_TQ is 0 and
-# ATOM_M3_SPARSE_PREFILL_REUSE_IMPL names the implementation: each one's
-# measured choice (v2 the M3.1 D recipe's, v3 aiter's `M31_PREFILL_CALL`).
-PREFILL_REUSE_TILE_ROWS = {"v1": 4, "v2": 2, "v3": 8}
-# The implementation aiter's reuse kernel runs when not told one.
-_REUSE_KERNEL_DEFAULT_IMPL = "v1"
+# aiter's reuse prefill kernel (ROCm/aiter#8459), and the fewest prefill tokens it takes.
+REUSE_PREFILL_MODULE = "aiter.ops.flydsl.pa_sparse_prefill"
+REUSE_PREFILL_MIN_ROWS = 256
 
 
 @functools.cache
-def _prefill_reuse_ops():
-    """aiter's plan-free reuse prefill: ``(pa_sparse_prefill_nvfp4,
-    pa_sparse_prefill_nvfp4_supported, M31_PREFILL_CALL)``, or None where this
-    aiter does not have it (``aiter.ops.flydsl.pa_sparse_prefill``, aiter#8459):
-    the paged decode then serves every prefill, as it did, and says so once."""
+def _reuse_prefill_module():
+    """The module of aiter's reuse prefill kernel, or None with an aiter that does not
+    have it: every prefill then runs the paged decode, and one INFO line says so. A
+    module that is there and does not import raises."""
     try:
-        reuse_module = importlib.import_module("aiter.ops.flydsl.pa_sparse_prefill")
-    except ImportError as e:
+        return importlib.import_module(REUSE_PREFILL_MODULE)
+    except ModuleNotFoundError as e:
+        if e.name != REUSE_PREFILL_MODULE:
+            raise
         logger.info(
-            "MiniMax-M3 NVFP4 sparse prefill: aiter has no plan-free reuse kernel "
-            "(aiter.ops.flydsl.pa_sparse_prefill: %s); prefills run the paged decode",
-            e,
+            "MiniMax-M3 NVFP4 sparse prefill: aiter has no reuse kernel (%s); "
+            "prefills run the paged decode",
+            REUSE_PREFILL_MODULE,
         )
         return None
-    except Exception as e:  # noqa: BLE001 - a broken build must not stop the server
-        logger.warning(
-            "MiniMax-M3 NVFP4 sparse prefill: aiter's reuse kernel failed to import "
-            "(%s: %s); prefills run the paged decode",
-            type(e).__name__,
-            e,
-        )
-        return None
-    call = getattr(reuse_module, "M31_PREFILL_CALL", None)
-    return (
-        reuse_module.pa_sparse_prefill_nvfp4,
-        reuse_module.pa_sparse_prefill_nvfp4_supported,
-        dict(call) if isinstance(call, dict) else {},
-    )
-
-
-def resolve_prefill_reuse_call(
-    m31_call: dict, impl: str, tile_rows: int, opts: str, mxfp8_out: bool
-) -> dict:
-    """The reuse kernel's keywords past ``kv_heads`` (``tile_rows``, ``impl`` and
-    that implementation's options), from the environment's values and aiter's
-    ``M31_PREFILL_CALL`` (``m31_call``). Pure, for the CPU tests.
-
-    - ``impl`` empty: aiter's choice for MiniMax-M3.1 (v3), else the kernel's
-      own (v1) on an aiter that does not name one.
-    - ``tile_rows`` 0: with the implementation aiter chose, its tile (8); with
-      a named one, that implementation's own (``PREFILL_REUSE_TILE_ROWS``).
-    - ``opts`` ``"key=int,..."``: the implementation's compile options (aiter's
-      ``v2=`` / ``v3=``); v1 takes none.
-    - ``mxfp8_out`` (the output is o_proj's MXFP8 input): v3 writes it with its
-      own store (``mxfp8``) unless ``opts`` says otherwise; without it aiter runs
-      v2 for that output.
-    """
-    if not impl:
-        impl = m31_call.get("impl", _REUSE_KERNEL_DEFAULT_IMPL)
-        default_tile = m31_call.get("tile_rows", PREFILL_REUSE_TILE_ROWS.get(impl, 4))
-    else:
-        default_tile = PREFILL_REUSE_TILE_ROWS.get(impl, 4)
-    call = {"tile_rows": tile_rows or default_tile}
-    if impl == "v1":
-        return call
-    options = {}
-    for item in filter(None, (part.strip() for part in opts.split(","))):
-        key, value = item.split("=")
-        options[key.strip()] = int(value)
-    if impl == "v3" and mxfp8_out:
-        options.setdefault("mxfp8", True)
-    call.update({"impl": impl, impl: options})
-    return call
-
-
-@functools.cache
-def _prefill_reuse_call(mxfp8_out: bool) -> dict:
-    """``resolve_prefill_reuse_call`` of this process's environment and aiter,
-    once per output kind."""
-    reuse = _prefill_reuse_ops()
-    return resolve_prefill_reuse_call(
-        reuse[2] if reuse is not None else {},
-        envs.ATOM_M3_SPARSE_PREFILL_REUSE_IMPL,
-        envs.ATOM_M3_SPARSE_PREFILL_REUSE_TQ,
-        envs.ATOM_M3_SPARSE_PREFILL_REUSE_OPTS,
-        mxfp8_out,
-    )
 
 
 @functools.cache
@@ -230,11 +163,10 @@ def _flydsl_attention(
         return output
     reuse_eligible = (
         quantized_direct
-        # The BF16 output, or o_proj's MXFP8 input (E8M0 scales, any number of
-        # kv heads); the per-token FP32 FP8 output keeps the paged decode.
+        # The BF16 output or o_proj's MXFP8 input; the kernel has no per-token
+        # FP8 output.
         and (quantized_output is None or mxfp8)
-        and envs.ATOM_M3_SPARSE_PREFILL_REUSE
-        and rows >= envs.ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS
+        and rows >= REUSE_PREFILL_MIN_ROWS
     )
     if reuse_eligible and _prefill_reuse(
         q, k_payload, k_scale, v_payload, v_scale, table, ctx, sm_scale,
@@ -320,14 +252,13 @@ def _prefill_reuse(
     q, k_payload, k_scale, v_payload, v_scale, table, ctx, sm_scale,
     output, quant_args, mxfp8,
 ):  # fmt: skip
-    """Prefill rows on aiter's plan-free reuse kernel (``pa_sparse_prefill_nvfp4``):
-    a CTA walks the union of a tile of consecutive tokens' pages once, instead of
-    a CTA a token gathering its own 16 pages through a planned paged decode.
-    False where aiter lacks it or does not serve these shapes."""
-    reuse = _prefill_reuse_ops()
-    if reuse is None:
+    """Prefill rows on aiter's reuse kernel (``pa_sparse_prefill_nvfp4``), in the
+    implementation and tile aiter names for MiniMax-M3.1 (``M31_PREFILL_CALL``; aiter
+    itself takes another one on small grids). False where aiter lacks the kernel or
+    does not serve these shapes."""
+    aiter_prefill = _reuse_prefill_module()
+    if aiter_prefill is None:
         return False
-    kernel, supported, _ = reuse
     rows, num_q_heads, head_dim = q.shape
     pages, num_kv_heads = k_payload.shape[:2]
     group = num_q_heads // num_kv_heads
@@ -339,17 +270,16 @@ def _prefill_reuse(
         for t in (k_payload, v_payload, k_scale, v_scale)
     ]
     k_view, v_view = caches[0], caches[1]
-    if not supported(q_view, k_view, table):
+    if not aiter_prefill.pa_sparse_prefill_nvfp4_supported(q_view, k_view, table):
         return False
     ks_view, vs_view = (t.view(torch.float8_e4m3fn) for t in caches[2:])
-    mx_args = {}
+    call = dict(aiter_prefill.M31_PREFILL_CALL)
     if mxfp8:
-        mx_args = {
-            "quantized_output": quant_args["quantized_output"],
-            "output_scale": quant_args["output_scale"],
-            "quantized_pad_rows": quant_args["quantized_pad_rows"],
-        }
-    kernel(
+        for name in ("quantized_output", "output_scale", "quantized_pad_rows"):
+            call[name] = quant_args[name]
+        if call["impl"] == "v3":  # its own MXFP8 store; else aiter runs v2 for it
+            call["v3"] = {**call.get("v3", {}), "mxfp8": True}
+    aiter_prefill.pa_sparse_prefill_nvfp4(
         output.view(seqs, group, head_dim),
         q_view,
         k_view,
@@ -360,8 +290,7 @@ def _prefill_reuse(
         ctx,
         sm_scale,
         kv_heads=num_kv_heads,
-        **mx_args,
-        **_prefill_reuse_call(mxfp8),
+        **call,
     )
     return True
 
