@@ -732,6 +732,61 @@ def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
         ctx.term()
 
 
+def test_the_exit_rpc_waits_for_a_running_load():
+    order, started, release = [], threading.Event(), threading.Event()
+
+    def load(_meta):
+        started.set()
+        release.wait(5)
+        order.append("load done")
+
+    proc = _WatchedProc("rank 1")
+    proc.runners = [
+        SimpleNamespace(
+            process_kvconnector_output=load, exit=lambda: order.append("exit")
+        )
+    ]
+    proc._kv_meta_lock = threading.Lock()
+    proc.get_func = Mock(return_value=("exit", []))
+    mgr, ctx = _side_channel(proc)
+    loop = threading.Thread(target=proc.busy_loop, daemon=True)
+    try:
+        proc.receiver.start()
+        mgr.send_side_kv("load")
+        assert started.wait(5)
+        loop.start()
+        loop.join(timeout=0.3)
+        assert order == []
+        release.set()
+        loop.join(timeout=5)
+        assert order == ["load done", "exit"]
+    finally:
+        release.set()
+        proc.still_running = False
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()
+
+
+def test_a_load_that_arrives_after_the_exit_rpc_is_dropped():
+    done = []
+    proc = _WatchedProc("rank 1")
+    proc.runners = [
+        SimpleNamespace(process_kvconnector_output=done.append, exit=lambda: None)
+    ]
+    proc.get_func = Mock(return_value=("exit", []))
+    mgr, ctx = _side_channel(proc)
+    try:
+        proc.receiver.start()
+        proc.busy_loop()
+        mgr.send_side_kv("load")
+        proc.receiver.join(timeout=5)
+        assert not proc.receiver.is_alive() and done == []
+    finally:
+        proc.still_running = False
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()
+
+
 def test_a_load_is_not_run_on_a_runner_that_sigterm_closed():
     """SIGTERM calls the runner's `exit` alone; a forward it lands in still counts."""
     done = []
