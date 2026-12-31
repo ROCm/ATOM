@@ -6412,6 +6412,9 @@ class ModelRunner:
                 )
         else:
             self._record_prefill_req_graphs()
+        # The recording forwards skip the attention, whose kernels compile at their
+        # first launch.
+        self.attn_metadata_builder.warm_up_prefill_attention()
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.

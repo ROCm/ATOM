@@ -258,21 +258,25 @@ def test_the_read_rows_equal_the_every_row_layers(monkeypatch, mxfp8_out):
 
 
 def test_the_read_rows_are_selected_as_the_whole_step(monkeypatch):
-    """The selection is told the step's rows, which pick the launches that settle a tie of two blocks."""
+    """The selection is told the step's rows, which pick the launches that settle a tie of
+    two blocks, and not the step's plan of its scores: that is for the step's own rows.
+    """
     seen, select = [], logit.index_topk.minimax_m3_index_topk
 
-    def record(index_q, *args, step_rows, **kw):
-        seen.append((index_q.shape[0], step_rows))
+    def record(index_q, *args, step_rows, score_plan, **kw):
+        seen.append((index_q.shape[0], step_rows, score_plan))
         return select(index_q, *args, **kw)
 
     monkeypatch.setattr(logit.index_topk, "minimax_m3_index_topk", record)
     last, builder = _tapped_layer(), rings._builder(SMALL)
     args, *_ = _step(monkeypatch, builder, logit.LAST, pad=100)
+    step = logit.fc.get_forward_context().attn_metadata.sparse_attention_metadata
+    step.prefill.score_plan = "plan"
     last.forward(*args)
     last.every_row = True
     last.forward(*args)
     rows = len(args[0]) - 100
-    assert seen == [(builder.read_rows.rows, rows), (rows, None)]
+    assert seen == [(builder.read_rows.rows, rows, None), (rows, None, "plan")]
 
 
 def test_a_step_that_ends_no_prompt_still_fills_the_rings_rows(monkeypatch):

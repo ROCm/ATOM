@@ -22,8 +22,11 @@ from aiter.jit.utils.chip_info import get_gfx_runtime
 if get_gfx_runtime() != "gfx1250":
     pytest.skip("the one-wave selector is gfx1250's", allow_module_level=True)
 
+from atom.extensions import load_extensions
 from atom.model_ops.minimax_m3 import index_topk
 from atom.models.minimax_m3.mono.gfx1250 import block_topk as selector
+
+load_extensions()  # ATOM_EXTENSIONS names the extension, if one provides the scorer
 
 BlockTable, block_topk, writes_table = (
     selector.BlockTable,
@@ -332,6 +335,64 @@ def test_long_contexts_get_the_fused_ops_selection(
         ids = got[0][0, int(args[3][r]) : int(args[3][r + 1])].long()
         held = args[2][r][ids[:, 1:]]  # past the query's own block, which goes first
         assert (held == held[:, :1]).all(1).float().mean() > 0.8
+
+
+@pytest.mark.parametrize("pages", [8192, 40])  # 40: ties at nearly every 16th place
+@pytest.mark.parametrize(
+    "requests",
+    [
+        [(128, 1100)],
+        [(1024, 1500)],
+        [(128, 900), (64, 40), (300, 2000), (1, 700), (260, 1300)],
+        [(700, 3000), (341, 2500), (2047, 100)],
+    ],
+)
+def test_short_steps_get_the_same_selection(monkeypatch, requests, pages):
+    """Steps none of whose requests has the rows for aiter's scorer, with
+    ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS (that scorer and the one-wave selector) and
+    without (the Triton scorer and the selectors before it)."""
+    for name in (
+        "TOPK_FLYDSL_PREFILL",
+        "SCORE_FLYDSL_PREFILL",
+        "SCORE_FLYDSL_MIN_ROWS",
+    ):
+        monkeypatch.delenv(f"ATOM_M3_INDEX_{name}", raising=False)
+    g = torch.Generator(device="cuda").manual_seed(len(requests))
+    args, kw = wide_prefill(requests, pages, g)
+    launched, scorer = [], index_topk._flydsl_prefill_scorer
+
+    def pick(*a):
+        op = scorer(*a)
+        launched.append("Triton's scores" if op is None else "aiter's scores")
+        return op
+
+    monkeypatch.setattr(index_topk, "_flydsl_prefill_scorer", pick)
+    monkeypatch.setattr(index_topk, "_fly_block_topk", lambda topk: selector)
+    monkeypatch.setattr(
+        selector,
+        "block_topk",
+        lambda *a, **k: launched.append("one wave a row") or block_topk(*a, **k),
+    )
+
+    def run(step_rows):
+        monkeypatch.setenv("ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS", step_rows)
+        launched.clear()
+        out = index_topk.minimax_m3_index_topk(
+            *args,
+            emit_sparse_block_table=True,
+            pages_per_block=1,
+            block_page_stride=1,
+            **kw,
+        )
+        torch.cuda.synchronize()
+        return out
+
+    got = run("128")
+    assert launched == ["aiter's scores", "one wave a row"]
+    want, short = run("0"), sum(n for n, _ in requests) < 2048
+    assert launched == ["Triton's scores"] + ["one wave a row"] * (not short)
+    for a, b in zip(got, want):
+        assert torch.equal(a, b)
 
 
 def test_strided_rows():

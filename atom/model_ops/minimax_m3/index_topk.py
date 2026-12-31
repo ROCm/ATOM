@@ -63,6 +63,7 @@ from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import (
     nvfp4_split_query,
 )
 from atom.model_ops.minimax_m3.nvfp4_pages import index_page_views as nvfp4_page_views
+from atom.model_ops.minimax_m3.score_plan import scorer_takes
 
 
 @functools.cache
@@ -1509,6 +1510,14 @@ def _fly_block_topk(topk):
     return block_topk if block_topk.enabled(topk) else None
 
 
+def _one_wave_rows(fly, heads: int) -> int:
+    """The fewest rows (queries x index heads) of a prefill the one-wave selector ``fly``
+    takes: its own bound, or those of ``ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS`` queries
+    where that is set and they are fewer."""
+    step_rows = envs.ATOM_M3_INDEX_SCORE_FLYDSL_STEP_ROWS
+    return min(fly.MIN_ROWS, step_rows * heads) if step_rows > 0 else fly.MIN_ROWS
+
+
 def _launch_sparse_block_table_emit(
     topk_idx,
     *,
@@ -1605,7 +1614,7 @@ def _launch_select(
     rows = score.shape[0] * score.shape[1]
     if (
         fly is not None
-        and rows >= fly.MIN_ROWS
+        and rows >= _one_wave_rows(fly, score.shape[0])
         and n_valid_column_per_row is not None
         and n_valid_column_per_row.shape[0] == rows
     ):
@@ -2477,15 +2486,16 @@ def _flydsl_prefill_scorer(
 ):
     """aiter's FlyDSL prefill scorer unless ``ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL``
     is off, when it serves the call (gfx1250, FP4 index cache, a prefill of
-    at least ``ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS`` rows), else None.
+    the rows `score_plan.scorer_takes` asks for), else None.
 
     MI455X, one TP4 rank, 14336 new on 99968 cached: 97 us against Triton's 172
     (score + select + emit 141 against 216), bit for bit; short prefills (300
-    rows) run 2-4 us slower than Triton, hence the row bound."""
+    rows) run 2-4 us slower than Triton, hence the row bound. That is one index
+    head a rank: with four it is ahead from 128 rows a step."""
     if (
         index_kv_scale is None
         or not envs.ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL
-        or max_query_len < envs.ATOM_M3_INDEX_SCORE_FLYDSL_MIN_ROWS
+        or not scorer_takes(max_query_len, idx_q.shape[0])
     ):
         return None
     index_score_prefill_nvfp4 = ext_kernels.aiter(
@@ -2694,8 +2704,12 @@ def minimax_m3_index_topk(
     score_reserve: tuple[int, int] | None = None,
     score_block_table: torch.Tensor | None = None,
     step_rows: int | None = None,
+    score_plan=None,
 ):
     """Index block-score + top-k selection. block_size_q == 1 (per-token).
+
+    ``score_plan``: this batch's plan (`score_plan.score_planner`), by which aiter's
+    FlyDSL scorer is launched where that is the scorer; the scores do not change.
 
     ``score_block_table``: where the scorer finds each block's index page when
     that is not ``block_table``'s (a sharded index cache's gathered replica,
@@ -2855,6 +2869,7 @@ def minimax_m3_index_topk(
             sm_scale,
             index_kv_scale,
             score_reserve,
+            score_plan,
         )
 
     _launch_select(
@@ -2895,6 +2910,7 @@ def _triton_prefill_score(
     sm_scale,
     index_kv_scale=None,
     score_reserve=None,
+    score_plan=None,
 ):
     total_q, num_idx_heads, head_dim = idx_q.shape
     batch = cu_seqlens_q.shape[0] - 1
@@ -2944,6 +2960,9 @@ def _triton_prefill_score(
         # aiter's FlyDSL scorer (ATOM_M3_INDEX_SCORE_FLYDSL_PREFILL): the same
         # scores bit for bit -- the same scaled WMMA for every dot -- with its
         # own data movement (tensor DMA pages, 16 B LDS operand reads).
+        if score_plan is not None:
+            # Only then: an aiter that makes no plans does not know the argument.
+            flydsl_score = functools.partial(flydsl_score, plan=score_plan)
         flydsl_score(
             idx_q,
             index_kv_cache,

@@ -206,6 +206,11 @@ def test_prefill_reuse_takes_the_mxfp8_output_for_any_kv_heads(
         ),
         ("v3", "", {"impl": "v3", "v3": {}}),
         ("v3", "mxfp8=1", {"impl": "v3", "v3": {"mxfp8": 1}}),
+        (
+            "v3",
+            "mxfp8=1,lean=1,min_ctas=768",
+            {"impl": "v3", "v3": {"mxfp8": 1, "lean": 1, "min_ctas": 768}},
+        ),
     ],
 )
 def test_prefill_reuse_impl_options_go_to_the_impl(

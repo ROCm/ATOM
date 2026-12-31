@@ -2917,6 +2917,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 score_reserve=self._prefill_score_reserve(),
                 score_block_table=score_table,
                 step_rows=prefill_md.step_rows,
+                score_plan=prefill_md.score_plan,
                 **self._select_kwargs(),
             )
             topk_idx, sparse_bt, sparse_ctx = self._selection_triple(selected)
