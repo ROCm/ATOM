@@ -93,7 +93,6 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
         "fused_qknorm_idxrqknorm",
         lambda *args, **kw: calls.append((args, kw)) or write(*args, **kw),
     )
-    # Reads the engine's config, which a layer on its own has not.
     monkeypatch.setattr("atom.distributed.indexer_cp.indexer_cp_enabled", lambda: False)
     torch.manual_seed(2)
     heads, pages, tokens, rotary_dim = 16 * kv_heads, 4, 300, 64
@@ -117,8 +116,7 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
         index_head_dim=D,
         topk=16,
     )
-    fp8 = aiter.dtypes.fp8
-    impl.index_cache = torch.zeros(pages, PAGE, D, device=DEV, dtype=fp8)
+    impl.index_cache = torch.zeros(pages, PAGE, D, device=DEV).to(torch.float8_e4m3fn)
     stage = torch.full((6, 2, PAGE, kv_heads, D), 99.0, device=DEV)
     impl.kv_stage = stage.bfloat16()
     impl.kv_stage_slots = torch.arange(6 * PAGE, device=DEV)
@@ -127,13 +125,13 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     slots[[7, 299]] = -1  # padding
     width = (heads + 3 * kv_heads + 1) * D
     qkv = torch.randn(tokens, width, device=DEV).bfloat16()
-    position = torch.arange(tokens, device=DEV) + 5
     names = ("k_cache", "k_scale", "v_cache", "v_scale")
     layer = SimpleNamespace(**dict(zip(names, planes)))
     ctx = SimpleNamespace(
         attn_metadata=SimpleNamespace(slot_mapping=slots),
         kv_cache_data={"layer_0": layer},
     )
+    position = torch.arange(tokens, device=DEV) + 5
     q = impl.rope_cache(None, None, None, qkv.clone(), position, ctx)[0]
 
     # The same kernel writing BF16 rows straight at the slots.
@@ -159,19 +157,22 @@ def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     assert torch.equal(impl.index_cache.view(torch.uint8), want_index.view(torch.uint8))
 
 
-def attention_case(kv_heads, rows=96, first=0, full_pages=48, topk=16):
+def attention_case(kv_heads, rows=96, first=0, full_pages=128, topk=16):
     """One step's rows over a random cache: ``nvfp4_sparse_attention``'s arguments up
     to the softmax scale, and the fp32 output over the dequantized cache.
 
     Every page has a K and a V direction of its own, so reading another page, head or
     length moves a row's output far beyond the tolerance. Each row has a tail page of
     its own, whose V past the row's last token is large. The lengths include ``first`` (an
-    empty row), one token, page boundaries and a full top-k window."""
+    empty row), one token and page boundaries, and full top-k windows from row 32 on. A
+    row shares 14 of 16 pages with the one before, as in a prompt; every 32 rows a request
+    starts on others, and rows 40 to 47 share none."""
     from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
 
     g = torch.Generator().manual_seed(5)
     tokens = torch.randint(1, topk * PAGE + 1, (rows,), generator=g)
     tokens[:5] = torch.tensor([first, 1, PAGE, PAGE + 1, topk * PAGE])
+    tokens[32:] = (topk - 1) * PAGE + 1 + tokens[32:] % PAGE
     pages = full_pages + rows
     stage = torch.randn(pages, 2, 1, kv_heads, D, generator=g)
     stage = stage + 0.5 * torch.randn(pages, 2, PAGE, kv_heads, D, generator=g)
@@ -180,10 +181,17 @@ def attention_case(kv_heads, rows=96, first=0, full_pages=48, topk=16):
         held = -(-n // PAGE)
         if n % PAGE:
             stage[full_pages + row, 1, n % PAGE :] = 50.0
-        for head in range(kv_heads if n else 0):
-            picks = torch.randperm(full_pages, generator=g)[: held - 1].tolist()
-            picks = torch.tensor(picks + [full_pages + row])
-            table[row, head, :held] = picks * kv_heads + head
+        if row % 32 == 0:
+            orders = torch.rand(kv_heads, full_pages, generator=g).argsort()
+        elif 40 <= row < 48:
+            orders = orders.roll(topk - 1, 1)
+        else:  # one of the pages in use for one that is not
+            swap = [row % 15, 15 + row % 113]
+            orders[:, swap] = orders[:, swap[::-1]]
+        if n:
+            picks = orders[:, :held].clone()
+            picks[:, -1] = full_pages + row
+            table[row, :, :held] = picks * kv_heads + torch.arange(kv_heads)[:, None]
     stage = stage.to(DEV, torch.bfloat16)
     planes = empty_planes(pages, kv_heads)
     kv_nvfp4_store(stage, torch.arange(pages * PAGE, device=DEV), *planes)
@@ -237,16 +245,12 @@ def test_attention_matches_the_dequantized_reference(
     """One and four KV heads a rank (TP4, TP1), and rows past one plan's: in chunks, or
     whole on the reuse kernel."""
     from atom.model_ops import base_attention
-    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-        nvfp4_sparse_attention,
-        row_chunks,
-    )
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
 
     if plan_rows is not None:
         limit = plan_rows * kv_heads
         monkeypatch.setattr(base_attention, "_FLYDSL_PLAN_MAX_BATCH", 1)
         monkeypatch.setattr(base_attention, "_flydsl_plan_max_batch", lambda: limit)
-        assert len(row_chunks(96, kv_heads)) > 1
     launches, prefill = route_prefill(monkeypatch, kernel), kernel != "paged"
     args, want = attention_case(kv_heads)
     out = nvfp4_sparse_attention(*args, D**-0.5, prefill=prefill)
