@@ -3487,9 +3487,11 @@ class EPLBManager:
             p.policy.before_layers_commit(chunk)
             _tc = time.perf_counter()
             # Reuses the pre-allocated single-layer temp buffers (allocated once
-            # at init) across every layer/rebalance — no serving-time alloc, no
-            # OOM spike. Each layer's migrate+commit finishes before the next
-            # reuses them. Same approach as vllm's shared weights_buffer.
+            # at init) across every layer/rebalance: unplaced layers make no
+            # serving-time allocation (no OOM spike), while IOD-placed layers use
+            # AITER `read_experts` / `write_experts` temporaries bounded at
+            # 256 MiB per layer. Each layer's migrate+commit finishes before the
+            # next reuses them. Same approach as vllm's shared weights_buffer.
             self._move(chunk, p.meta, new_meta, placement=p)
             _chunk_ms = (time.perf_counter() - _tc) * 1000.0
             logger.info(
