@@ -35,7 +35,7 @@ class EngramUva:
     projection that consumes it is replicated.
     """
 
-    def __init__(self, host, num_hash_heads, side_stream_collective=True):
+    def __init__(self, host, num_hash_heads, private_tp_collective=True):
         self.host = host
         self.hash_tables = EngramHashTables.from_mapping(
             host.prefetcher._hash_mapping, host.device
@@ -66,7 +66,7 @@ class EngramUva:
             for layer in host.layer_ids
         }
         self.overlap = (
-            EngramStaging(self, side_stream_collective)
+            EngramStaging(self, private_tp_collective)
             if envs.ATOM_ENGRAM_OVERLAP
             else None
         )
@@ -180,7 +180,7 @@ class EngramInputPreparer:
 
     @classmethod
     def from_checkpoint(
-        cls, directory, config, max_tokens, device, side_stream_collective=True
+        cls, directory, config, max_tokens, device, private_tp_collective=True
     ):
         from transformers import AutoTokenizer
 
@@ -209,7 +209,7 @@ class EngramInputPreparer:
                 engram_config.head_dim,
                 device,
                 device_lookup=functools.partial(
-                    EngramUva, side_stream_collective=side_stream_collective
+                    EngramUva, private_tp_collective=private_tp_collective
                 ),
             )
             resources.callback(host.shutdown)

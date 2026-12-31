@@ -113,6 +113,7 @@ def test_mtp_graph_stages_actual_residual_shape(architecture, expected, reuse_bu
         _step_forward=lambda *a, **kw: None,
         _step_head=lambda *a, **kw: None,
         _step_warmup_inputs=lambda *a, **kw: None,
+        lossless=None,
     )
     (graph,) = EagleProposer._declare_draft_graphs(proposer)
     assert graph.inputs["hidden_states"].shape == expected
