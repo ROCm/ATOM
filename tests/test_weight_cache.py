@@ -2715,6 +2715,7 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
             ),
             draft_tokens_per_seq=5,
             mtp_k=5,
+            is_block_drafter=True,
             device=torch.device("cpu"),
             model=SimpleNamespace(markov_head=head, draft_block_has_anchor=False),
         )
