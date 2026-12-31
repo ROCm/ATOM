@@ -54,7 +54,15 @@ record (captured CUDA graphs follow it), is switched off, and the per-pass
 clear and the window commit stop with it. The target and the draft each have
 their own flag, so a draft still placing keeps recording after the target is
 done. Starting the statistics again (a placement reset or restore) switches
-them back on.
+them back on. During an [EP expert load dump](environment_variables.md#ep-expert-load-dump)
+the profiler also reads the target's per-pass table. An open window keeps
+that table recording even after the placement freezes. EPLB's window commits
+and rebalance schedule stay stopped. This uses the existing fused counter
+on every placed layer. The header and startup log list unplaced EP layers;
+these have no rows in the CSV. When both snapshot buffers are busy the dump
+stops for the window, so migrations never wait for the writer. Asynchronous
+migrations disable the dump. Without a profiler directory, no dump hooks are
+installed.
 
 ## When it measures and rebalances
 
