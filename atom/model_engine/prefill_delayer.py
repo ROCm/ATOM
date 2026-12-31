@@ -1099,7 +1099,7 @@ class PrefillDelayer:
             prefillable_ranks=int(reduced[0]),
         )
 
-    def _decide(self, reduced: list[int], step_s: float, heads: int = 0) -> bool:
+    def _decide(self, reduced: list[int], step_s: float, heads: int) -> bool:
         allow = self._decide_inner(reduced, step_s, heads)
         if allow and self.admit_policy == "adaptive":
             # every rank FIREs on the same decision: the arrival count restarts

@@ -932,13 +932,13 @@ def test_fire_restarts_arrivals_and_keeps_the_reduced_backlog():
     d._hold_ticks = 0
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(PrefillDelayer, "_decide_inner", lambda self, r, s, h: False)
-        assert not d._decide(list(red), 0.0)
+        assert not d._decide(list(red), 0.0, 0)
         assert d._adapt_arr_since_fire == 7 and not d._adapt_backlog_prev
         mp.setattr(PrefillDelayer, "_decide_inner", lambda self, r, s, h: True)
-        assert d._decide(list(red), 0.0)
+        assert d._decide(list(red), 0.0, 0)
         assert d._adapt_arr_since_fire == 0 and d._adapt_backlog_prev
         red[at + 4] = 0
-        assert d._decide(list(red), 0.0)
+        assert d._decide(list(red), 0.0, 0)
         assert not d._adapt_backlog_prev
 
 
@@ -959,7 +959,7 @@ def test_backlog_flag_counts_requests_older_than_the_fire():
         )
         return int(d._reduce_buf[at + 4])
 
-    d._decide([0] * d._reduce_buf.numel(), 0.0)  # first call fires
+    d._decide([0] * d._reduce_buf.numel(), 0.0, 0)  # first call fires
     d._adapt_arr_since_fire = 0
     assert tick(2, 2) == 0  # both arrived since the FIRE
     assert tick(3, 1) == 0
@@ -992,14 +992,14 @@ def test_backlog_flag_ignores_every_partial(partials):
     # several long prompts mid-chunked-prefill and no fresh request: no
     # backlog, however many partials are in flight
     d = _adaptive()
-    d._decide(_zeros(d), 0.0)  # first call fires
+    d._decide(_zeros(d), 0.0, 0)  # first call fires
     d._adapt_arr_since_fire = 0
     assert _flag_tick(d, partials, 0, partials) == 0
 
 
 def test_backlog_flag_counts_fresh_requests_beside_partials():
     d = _adaptive()
-    d._decide(_zeros(d), 0.0)
+    d._decide(_zeros(d), 0.0, 0)
     d._adapt_arr_since_fire = 0
     # 3 partials + 2 fresh requests, both arrived since the FIRE
     assert _flag_tick(d, 5, 2, 3) == 0
@@ -1014,7 +1014,7 @@ def test_backlog_flag_counts_fresh_requests_beside_partials():
 def test_backlog_flag_without_partial_count_falls_back_to_the_bool():
     # callers that only report has_partial keep the one-partial reading
     d = _adaptive()
-    d._decide(_zeros(d), 0.0)
+    d._decide(_zeros(d), 0.0, 0)
     d._adapt_arr_since_fire = 0
 
     def tick(waiting, partial):
