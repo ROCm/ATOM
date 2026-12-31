@@ -183,14 +183,14 @@ def validate_runtime_config(config):
       MXFP4 and NVFP4 never pair),
       every attention layer an indexed sparse one (M3.1), a bf16 model, no sequence parallelism, no KV offload
       or ``--kv-transfer-config`` (an NVFP4 KV excepted where every transport, ``multi`` expanded, is
-      registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
+      registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV;
+    - the NVFP4 K/V pool (``ATOM_M3_SPARSE_KV_NVFP4``): `_nvfp4_pool_refusal`'s rules. It
+      runs under fp8 dtypes, so the MoRIIO rule below admits it: its regions name its
+      layout, and a peer without the pool is refused at the handshake.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
     with fp8 index keys and no speculative draft is admitted; any other layout is
-    refused at startup. The NVFP4 K/V pool runs under those dtypes and is admitted: its
-    regions name its layout, so a peer without it is refused at the handshake.
-
-    The pool's own rules are `_nvfp4_pool_refusal`'s.
+    refused at startup.
     """
     if envs.ATOM_M3_SPARSE_KV_NVFP4:
         why = _nvfp4_pool_refusal(config)
