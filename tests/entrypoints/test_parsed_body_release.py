@@ -95,6 +95,11 @@ def _core_mgr() -> CoreManager:
 
 @pytest.fixture
 def server(monkeypatch):
+    return stub_server(monkeypatch)
+
+
+def stub_server(monkeypatch):
+    """The API server's globals over a real `InputOutputProcessor`; the engine."""
     monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
     for name, value in {
         "model_name": "m",

@@ -79,7 +79,12 @@ from atom.model_engine.engine_utility import (
     weight_sync_feature,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
-from atom.model_engine.request import RequestOutput, server_abort
+from atom.model_engine.request import (
+    SERVER_ABORT_REASON,
+    EngineDeadError,
+    RequestOutput,
+    server_abort,
+)
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
 from atom.structured_output import is_structured
@@ -333,9 +338,9 @@ def _add_frame(seqs: list[Sequence]) -> bytes:
 class CoreManager:
     # Class-level defaults so bare instances built via ``__new__`` (the DP
     # load-balance unit tests) and any subclass that skips ``_init_shared_state``
-    # still have working backpressure state. Real instances override
-    # _input_send_lock with their own in _init_shared_state; _bp_depth defaults
-    # to 0 (backpressure disabled).
+    # still have working backpressure and admission state. Real instances
+    # override _input_send_lock, _callbacks_lock and _engine_failed with their
+    # own in _init_shared_state; _bp_depth defaults to 0 (backpressure disabled).
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
@@ -351,6 +356,8 @@ class CoreManager:
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
     _dispatch_send_lock = Lock()
+    _callbacks_lock = Lock()
+    _engine_failed = Event()
     # `add_request` records the dispatched DP rank on each request
     # (`Sequence.pd_routed_dp_rank`), which ATOM_PD_EARLY_HANDOFF relies on.
     reports_dp_rank = True
@@ -388,6 +395,8 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
+        # Held to register callbacks and to end them all (`_fail_requests`).
+        self._callbacks_lock = Lock()
         self._stop_all_on_rank_death = peers_share_memory(config)
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
@@ -1310,10 +1319,7 @@ class CoreManager:
             # A bad rank hint refuses the batch before a callback is registered.
             hints = self._resolve_and_validate_hints(seqs)
         # Register callbacks before sending to engine core
-        for seq in seqs:
-            if seq.stream_callback is not None:
-                self._seq_id_to_callback[seq.id] = seq.stream_callback
-                seq.stream_callback = None
+        self._register_callbacks(seqs)
         if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
             # drives the pipeline downstream. Else the single routable engine.
@@ -1329,6 +1335,20 @@ class CoreManager:
                 seq.pd_routed_dp_rank = 0
         else:
             self._dispatch_to_dp_ranks(seqs, hints)
+
+    def _register_callbacks(self, seqs) -> None:
+        """Take over the seqs' stream callbacks; raises once an engine is dead.
+        One lock with `_fail_requests`: a request is refused here or ended there."""
+        with self._callbacks_lock:
+            self._refuse_if_engine_dead()
+            for seq in seqs:
+                if seq.stream_callback is not None:
+                    self._seq_id_to_callback[seq.id] = seq.stream_callback
+                    seq.stream_callback = None
+
+    def _refuse_if_engine_dead(self) -> None:
+        if self._engine_failed.is_set():
+            raise EngineDeadError
 
     def _forget_callbacks(self, seqs) -> None:
         """Drop the stream callbacks of seqs no engine received: no terminal output
@@ -2280,10 +2300,11 @@ class CoreManager:
         Never raises for a worker-side failure -- the failure travels in
         ``RpcResult.error`` so the ranks that did succeed are still reported.
         Raises up front for a timeout that is not a finite number of seconds,
-        and for a manager whose engines are not one DP rank each, which the
-        replies would otherwise be reported as.
+        for a manager whose engines are not one DP rank each, which the
+        replies would otherwise be reported as, and once an engine is dead.
         """
         timeout = checked_timeout(timeout)
+        self._refuse_if_engine_dead()
         unsupported = self._collective_rpc_unsupported()
         if unsupported is not None:
             raise NotImplementedError(
@@ -2316,7 +2337,7 @@ class CoreManager:
                 try:
                     dp_rank, body = replies.get(timeout=max(0.0, min(1.0, remaining)))
                 except queue.Empty:
-                    if remaining <= 0:
+                    if remaining <= 0 or self._engine_failed.is_set():
                         break
                     continue
                 if dp_rank in by_dp_rank:
@@ -2350,9 +2371,12 @@ class CoreManager:
         for dp_rank in range(engine_count):
             body = by_dp_rank.get(dp_rank)
             if body is None:
-                error = (
-                    f"DP rank {dp_rank} did not answer {method!r} before the deadline"
+                why = (
+                    "and an engine process stopped"
+                    if self._engine_failed.is_set()
+                    else "before the deadline"
                 )
+                error = f"DP rank {dp_rank} did not answer {method!r} {why}"
                 flat.extend(
                     RpcResult(request_id, tp, error=error) for tp in range(ranks)
                 )
@@ -2713,7 +2737,7 @@ class CoreManager:
 
     def _stop_failed_pipeline_wake(self) -> None:
         """A stage may be waiting in a vote that its peers will never enter."""
-        self._engine_failed.set()
+        self._fail_requests()
         try:
             self.close()
         except Exception:
@@ -2730,12 +2754,11 @@ class CoreManager:
         `drained()`, whose pause and resume name the engines (*_ranks*).
         """
         timeout = checked_timeout(timeout)
+        self._refuse_if_engine_dead()
         request_id = uuid.uuid4().hex
         deadline = time.monotonic() + timeout
         pp_wake = cmd == "resume_memory" and self.pp_size > 1
         if pp_wake:
-            if self._engine_failed.is_set():
-                raise RuntimeError(f"{self.label}: pipeline failed; restart the engine")
             # An unsolicited wake must not pull a stage into the world vote
             # while the head is waiting for that stage to receive a batch.
             stages = self._broadcast_and_wait("is_sleeping", timeout)
@@ -2785,12 +2808,12 @@ class CoreManager:
                     raise
                 sent.extend(ranks)
                 while not by_dp_rank.keys() >= set(sent):
-                    if cmd == "resume_memory" and self._engine_failed.is_set():
+                    if self._engine_failed.is_set():
                         if pp_wake:
                             self._stop_failed_pipeline_wake()
-                        raise RuntimeError(
-                            f"{self.label}: a worker stopped during memory wake; "
-                            "restart the engine"
+                        raise EngineDeadError(
+                            f"{self.label}: an engine process stopped during "
+                            f"{cmd!r}; restart the engine"
                         )
                     remaining = deadline - time.monotonic()
                     # Past the deadline a reply already queued is still taken;
@@ -2902,9 +2925,10 @@ class CoreManager:
                 )
 
     def _on_engine_rank_dead(self, dp_rank: int) -> None:
-        """Mark the manager unhealthy, then stop the dead rank -- or, where the
-        engines read each other's memory (`peers_share_memory`), every rank."""
-        self._engine_failed.set()
+        """Mark the manager unhealthy and end every request, then stop the dead
+        rank -- or, where the engines read each other's memory
+        (`peers_share_memory`), every rank."""
+        self._fail_requests()
         if not self._stop_all_on_rank_death:
             self._shutdown_engine_core_rank(dp_rank)
             return
@@ -2915,12 +2939,45 @@ class CoreManager:
         for rank in range(len(self.input_sockets)):
             self._shutdown_engine_core_rank(rank)
 
+    def _fail_requests(self) -> None:
+        """Mark the manager failed and end every request in it, once.
+
+        Every rank's requests, not only the dead one's: DP ranks step together
+        (`dp_lockstep`) or read each other's memory (`peers_share_memory`), and
+        a pipeline or a prefill/decode pair is one engine, so none of them can
+        still be finished."""
+        with self._callbacks_lock:
+            if self._engine_failed.is_set():
+                return
+            self._engine_failed.set()
+            waiting = list(self._seq_id_to_callback.items())
+            self._seq_id_to_callback.clear()
+        error = EngineDeadError()
+        logger.log(
+            logging.INFO if self._closed else logging.ERROR,
+            "%s: %s; ending %d online request(s)",
+            self.label,
+            error,
+            len(waiting),
+        )
+        reason = f"{SERVER_ABORT_REASON}{error}"
+        # Without the lock: a callback may abort its siblings.
+        for seq_id, callback in waiting:
+            try:
+                callback(RequestOutput(seq_id, [], True, reason))
+            except Exception:  # the others must still end
+                logger.exception("%s: could not end seq %s", self.label, seq_id)
+        if self._flush_stream_batch_fn is not None:
+            try:
+                self._flush_stream_batch_fn()
+            except Exception:  # the ranks must still be stopped
+                logger.exception("%s: flush_stream_batch failed", self.label)
+        if self.keep_finished_outputs:
+            self.outputs_queue.put_nowait(error)  # `get_output` raises it
+
     def _start_rank_death_watch(self) -> None:
-        """Where one death stops every engine, also catch an EngineCore that
-        dies without sending SHUTDOWN (e.g. SIGKILL) by waiting on the
-        processes themselves."""
-        if not self._stop_all_on_rank_death:
-            return
+        """Also catch an EngineCore that dies without sending SHUTDOWN (e.g.
+        SIGKILL) by waiting on the processes themselves."""
         sentinels = {
             proc.sentinel: rank
             for rank, proc in enumerate(self.engine_core_processes)
@@ -3214,6 +3271,7 @@ class DisaggCoreManager(CoreManager):
 
             if self.finished_procs():
                 raise RuntimeError("DisaggCoreManager: a process failed to start")
+            self._start_rank_death_watch()
 
         except Exception:
             self.close()
@@ -3243,10 +3301,7 @@ class DisaggCoreManager(CoreManager):
         tracing.bind_sequences(seqs, unsupported="pd")
         logger.debug("%s: fan-out %d seqs to prefill and decode", self.label, len(seqs))
         # Register stream callbacks before sending (decode will produce output).
-        for seq in seqs:
-            if seq.stream_callback is not None:
-                self._seq_id_to_callback[seq.id] = seq.stream_callback
-                seq.stream_callback = None
+        self._register_callbacks(seqs)
 
         # Send decode payload as-is. Decode admits and allocates the blocks
         # (`DecodeScheduler.allocate_waiting`), so it alone gets the chains.

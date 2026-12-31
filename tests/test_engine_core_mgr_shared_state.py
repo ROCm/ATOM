@@ -30,6 +30,7 @@ import zmq
 from atom.config import KVEventsConfig
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
+from atom.model_engine.request import EngineDeadError
 
 MODULE_PATH = pathlib.Path(CoreManager.__module__.replace(".", "/") + ".py")
 SOURCE = pathlib.Path(__file__).resolve().parent.parent / MODULE_PATH
@@ -55,8 +56,8 @@ def _self_attributes_read_by(func_name: str) -> set[str]:
     raise AssertionError(f"{func_name} not found in {SOURCE}")
 
 
-def _calls_shared_initialiser(cls) -> bool:
-    """Whether `cls.__init__` routes through `_init_shared_state`."""
+def _init_calls(cls, method: str) -> bool:
+    """Whether `cls.__init__` calls `self.<method>`."""
     for node in ast.walk(TREE):
         if isinstance(node, ast.ClassDef) and node.name == cls.__name__:
             for fn in node.body:
@@ -64,7 +65,7 @@ def _calls_shared_initialiser(cls) -> bool:
                     return any(
                         isinstance(c, ast.Call)
                         and isinstance(c.func, ast.Attribute)
-                        and c.func.attr == "_init_shared_state"
+                        and c.func.attr == method
                         for c in ast.walk(fn)
                     )
     raise AssertionError(f"{cls.__name__}.__init__ not found")
@@ -161,9 +162,11 @@ class OutputThreadStateTest(unittest.TestCase):
                 sender.send(pickle.dumps((EngineCoreRequestType.SHUTDOWN, None)))
                 thread.join(timeout=3)
                 self.assertFalse(thread.is_alive())
-                self.assertEqual(
-                    mgr.outputs_queue.qsize(), 1 if keep or asyncio_mode else 0
-                )
+                queued = list(mgr.outputs_queue.queue)
+                if keep or asyncio_mode:  # the outputs, then the death's error
+                    self.assertEqual(queued.pop(0), seqs)
+                    self.assertIsInstance(queued.pop(0), EngineDeadError)
+                self.assertEqual(queued, [])
             finally:
                 sender.close(linger=0)
 
@@ -211,8 +214,9 @@ class OutputThreadStateTest(unittest.TestCase):
 
 
 class RankDeathTest(unittest.TestCase):
-    """One engine's death stops only that engine -- except under DWDP, where
-    every engine reads the others' experts and all of them must stop."""
+    """One engine's death ends every request, and stops only that engine --
+    except under DWDP, where every engine reads the others' experts and all of
+    them must stop."""
 
     def _manager(self, enable_dwdp):
         mgr = _bare_manager(CoreManager, local_engine_count=4, enable_dwdp=enable_dwdp)
@@ -244,7 +248,12 @@ class RankDeathTest(unittest.TestCase):
             self.assertFalse(mgr.is_healthy())
             self.assertEqual(stopped, expected)
 
-    def test_a_killed_engine_process_stops_every_rank_under_dwdp(self):
+    def test_a_killed_engine_process_stops_every_rank_only_under_dwdp(self):
+        for enable_dwdp, expected in ((False, [2]), (True, [0, 1, 2, 3])):
+            with self.subTest(enable_dwdp=enable_dwdp):
+                self._kill_an_engine_process(enable_dwdp, expected)
+
+    def _kill_an_engine_process(self, enable_dwdp, expected):
         # SIGKILL leaves no SHUTDOWN frame; only the process exit says so.
         import multiprocessing
         import time
@@ -254,26 +263,23 @@ class RankDeathTest(unittest.TestCase):
         for proc in procs:
             proc.start()
         self.addCleanup(lambda: [p.kill() or p.join() for p in procs])
-        mgr, stopped = self._manager(enable_dwdp=True)
+        mgr, stopped = self._manager(enable_dwdp)
+        ended = []
+        mgr._register_callbacks([SimpleNamespace(id=7, stream_callback=ended.append)])
         mgr.engine_core_processes = procs
         mgr._start_rank_death_watch()
         self.assertTrue(mgr.is_healthy())
         procs[2].kill()
         deadline = time.monotonic() + 10
-        while len(stopped) < 4 and time.monotonic() < deadline:
+        while len(stopped) < len(expected) and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(mgr.is_healthy())
-        self.assertEqual(stopped, [0, 1, 2, 3])
+        self.assertEqual(stopped, expected)
+        self.assertEqual([o.finished for o in ended], [True])
 
-    def test_without_dwdp_no_process_watch_is_started(self):
-        import threading
-
-        mgr, _ = self._manager(enable_dwdp=False)
-        mgr.engine_core_processes = [SimpleNamespace(sentinel=None)]
-        mgr._start_rank_death_watch()
-        self.assertFalse(
-            [t for t in threading.enumerate() if t.name.endswith("-rank-death")]
-        )
+    def test_both_managers_watch_their_engine_processes(self):
+        for cls in (CoreManager, DisaggCoreManager):
+            self.assertTrue(_init_calls(cls, "_start_rank_death_watch"))
 
 
 class _FakeEngineProcess:
@@ -296,9 +302,8 @@ class _FakeSocket:
 
 
 @pytest.mark.parametrize("enable_dwdp", [False, True])
-def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_dwdp):
-    """`CoreManager.__init__` arms the process watch once its engines are up;
-    the watch starts a thread under DWDP only."""
+def test_launch_starts_the_rank_death_watch(monkeypatch, enable_dwdp):
+    """`CoreManager.__init__` arms the process watch once its engines are up."""
     import torch
 
     from atom.model_engine import engine_core_mgr as ecm
@@ -354,9 +359,9 @@ def test_launch_starts_the_rank_death_watch_only_under_dwdp(monkeypatch, enable_
     mgr = CoreManager(config)
     try:
         assert len(mgr.engine_core_processes) == 2
-        assert [n for n in started if n.endswith("-rank-death")] == (
-            ["Engine Core Mgr-rank-death"] if enable_dwdp else []
-        )
+        assert [n for n in started if n.endswith("-rank-death")] == [
+            "Engine Core Mgr-rank-death"
+        ]
     finally:
         mgr._finalizer.detach()
         mgr.ctx.term()
@@ -368,7 +373,7 @@ class SharedInitialiserIsTheOnlyPathTest(unittest.TestCase):
     def test_both_managers_call_the_shared_initialiser(self):
         for cls in (CoreManager, DisaggCoreManager):
             self.assertTrue(
-                _calls_shared_initialiser(cls),
+                _init_calls(cls, "_init_shared_state"),
                 f"{cls.__name__}.__init__ must call _init_shared_state rather "
                 f"than assigning the shared fields itself; a second copy of "
                 f"that block is what drifted last time",

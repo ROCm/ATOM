@@ -455,6 +455,8 @@ def _manager(engine_count):
     mgr._drain_lock = threading.Lock()
     mgr._group_command_lock = threading.Lock()
     mgr._engine_failed = threading.Event()
+    mgr._closed = mgr.keep_finished_outputs = False
+    mgr._seq_id_to_callback, mgr._flush_stream_batch_fn = {}, None
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
@@ -1157,7 +1159,7 @@ def test_partial_pipeline_wake_send_stops_the_engine(monkeypatch, error):
         send = mgr._send_control
         stopped = []
         reached = []
-        failure = error("stage unreachable")
+        failure, ended = error("stage unreachable"), []
 
         def fail_after_head(rank, payload, copy=False):
             _, args = pickle.loads(payload)
@@ -1169,9 +1171,11 @@ def test_partial_pipeline_wake_send_stops_the_engine(monkeypatch, error):
 
         monkeypatch.setattr(mgr, "_send_control", fail_after_head)
         monkeypatch.setattr(mgr, "close", lambda: stopped.append(True))
+        mgr._register_callbacks([SimpleNamespace(id=7, stream_callback=ended.append)])
         with pytest.raises(error) as caught:
             call("resume_memory", tags=["kv_cache"])
         assert caught.value is failure and stopped == [True] and reached == [0]
+        assert [output.finished for output in ended] == [True]
         assert head._is_engine_held() and stage._is_engine_held()
         with pytest.raises(RuntimeError, match="restart the engine"):
             call("resume_memory", tags=["kv_cache"])
@@ -1277,7 +1281,7 @@ def test_an_interrupt_while_dispatching_outside_a_pipeline_wake_propagates(monke
 def test_wake_reports_a_failed_worker_without_waiting_for_a_reply():
     mgr = _manager(1)
     mgr._send_control = lambda *_args, **_kwargs: mgr._engine_failed.set()
-    with pytest.raises(RuntimeError, match="worker stopped during memory wake"):
+    with pytest.raises(RuntimeError, match="stopped during 'resume_memory'"):
         mgr.broadcast_utility_command_sync("resume_memory", timeout=5)
 
 

@@ -6,7 +6,7 @@
 
 import asyncio
 import pickle
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 from conftest import MockConfig
@@ -116,17 +116,10 @@ def test_core_manager_captures_context_after_executor_preprocess(spans):
         seq = await asyncio.get_running_loop().run_in_executor(
             None, lambda: Sequence([10, 11, 12, 13], block_size=4)
         )
-        manager = SimpleNamespace(
-            pp_size=1,
-            _routable_engine_count=1,
-            label="test",
-            _seq_id_to_callback={},
-            _send_request=lambda rank, payload: frames.append(payload),
-        )
-        manager._add_prepared_requests = MethodType(
-            CoreManager._add_prepared_requests, manager
-        )
-        CoreManager.add_request(manager, [seq])
+        manager = CoreManager.__new__(CoreManager)
+        manager.label, manager.pp_size, manager.local_engine_count = "test", 1, 1
+        manager._send_request = lambda rank, payload: frames.append(payload)
+        manager.add_request([seq])
 
     execute(app)
     _, seqs = pickle.loads(frames[0])
@@ -148,12 +141,10 @@ def test_same_node_pd_marks_http_and_skips_both_engine_carriers(
         seq = Sequence([10, 11, 12, 13], block_size=4)
         if already_bound:
             tracing.bind_sequences([seq])
-        manager = SimpleNamespace(
-            label="test-pd",
-            _seq_id_to_callback={},
-            _send_request=lambda rank, payload: frames.append(payload),
-        )
-        DisaggCoreManager.add_request(manager, [seq])
+        manager = DisaggCoreManager.__new__(DisaggCoreManager)
+        manager.label = "test-pd"
+        manager._send_request = lambda rank, payload: frames.append(payload)
+        manager.add_request([seq])
         assert len(frames) == 2
         for frame in frames:
             _, seqs, *_ = pickle.loads(frame)

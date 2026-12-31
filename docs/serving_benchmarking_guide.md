@@ -53,6 +53,10 @@ clients (curl, OpenAI SDK, lm-eval) work without modification.
 | `GET`  | `/model_weight/status` | What the weight cache daemon holds |
 | `POST` | `/recapture` | Drain the engines and record their CUDA graphs again over the KV pool they hold (`{"timeout": s, "capture_timeout": s}`; off / 404 unless `ATOM_ENABLE_RECAPTURE=1`; see Recapture) |
 
+Once an engine process has stopped, every request in flight ends with an error (a 503, or
+in a stream an error event), new ones are refused, and `/health` answers 503. The server
+process keeps running: whatever launched it has to restart it.
+
 ### Recapture: drain and record the CUDA graphs again
 
 `POST /recapture` (`LLMEngine.recapture`, gated behind `ATOM_ENABLE_RECAPTURE=1` on the HTTP
