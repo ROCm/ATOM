@@ -73,7 +73,9 @@ def load_pr(gh: GitHub, number: int) -> PrState | None:
             for key in ("headRefOid", "baseRefName", "baseRefOid", "changedFiles")
         ):
             return _pr_state(gh, number, again, changed)
-    raise GitHubError(0, f"pull {number}", "its refs or changed files kept moving while it was read")
+    raise GitHubError(
+        0, f"pull {number}", "its refs or changed files kept moving while it was read"
+    )
 
 
 def _pr_node(gh: GitHub, number: int) -> dict | None:
