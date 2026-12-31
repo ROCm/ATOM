@@ -221,6 +221,23 @@ def setup_api_server_metrics() -> None:
         os.environ[_METRICS_DIR_ENV] = metrics_directory()
 
 
+_MEMLOCK_REMEDY = (
+    "Raise the limit where the server is launched (docker `--ulimit "
+    "memlock=-1:-1`), or grant CAP_IPC_LOCK."
+)
+
+
+def memlock_hint() -> str:
+    """For the error of a failed RDMA memory registration: the limit for locked
+    memory it is charged against and the remedy; empty when there is no limit."""
+    import resource
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    if soft == resource.RLIM_INFINITY:
+        return ""
+    return f". RLIMIT_MEMLOCK is {soft} bytes here. {_MEMLOCK_REMEDY}"
+
+
 def raise_memlock_limit() -> None:
     """Raise this process's soft limit for locked memory to the hard limit, before
     it registers memory for RDMA. The drivers charge a GPU ``ibv_reg_mr`` against
@@ -238,8 +255,7 @@ def raise_memlock_limit() -> None:
         logger.warning(
             "Failed to raise the RLIMIT_MEMLOCK soft limit %d to the hard limit %d "
             "(error: %s). RDMA memory registration (Mooncake, MoRIIO, the Mooncake "
-            "Store) then fails with ENOMEM. Raise the limit where the server is "
-            "launched (docker `--ulimit memlock=-1:-1`), or grant CAP_IPC_LOCK.",
+            "Store) then fails with ENOMEM. " + _MEMLOCK_REMEDY,
             soft,
             hard,
             e,

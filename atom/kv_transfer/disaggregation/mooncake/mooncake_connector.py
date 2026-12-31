@@ -115,6 +115,7 @@ from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
+from atom.process_env import memlock_hint
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
 from atom.utils.omp_threads import one_omp_thread
@@ -2038,7 +2039,7 @@ class MooncakeConnector(KVConnectorBase):
                             )
                     raise RuntimeError(
                         f"Mooncake register_memory failed: "
-                        f"ptr={ptr:#x} size={sz_bytes} ret={r}"
+                        f"ptr={ptr:#x} size={sz_bytes} ret={r}{memlock_hint()}"
                     )
                 registered.append(ptr)
         else:

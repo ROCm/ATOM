@@ -9,8 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from atom.ec_transfer import mooncake as ec_mooncake
 from atom.model_engine import encoder_only
-from atom.process_env import raise_memlock_limit, setup_model_runner_process
+from atom.process_env import (
+    memlock_hint,
+    raise_memlock_limit,
+    setup_model_runner_process,
+)
 
 
 def _limits(monkeypatch, soft, hard):
@@ -51,6 +56,20 @@ def test_a_refused_raise_says_what_fails_and_the_remedy(monkeypatch, caplog):
 
     assert "fails with ENOMEM" in caplog.text
     assert "--ulimit memlock=-1:-1" in caplog.text
+
+
+def test_a_failed_registration_names_the_limit_and_the_remedy(monkeypatch):
+    """A hard limit that is too small is no error of its own: it shows where the
+    memory is registered."""
+    engine = SimpleNamespace(register_memory=lambda ptr, size: -1)
+    buf = SimpleNamespace(data_ptr=lambda: 0, numel=lambda: 1)
+    _limits(monkeypatch, 8 << 20, 8 << 20)
+    with pytest.raises(RuntimeError, match="8388608 bytes.*memlock=-1:-1"):
+        ec_mooncake._register(engine, buf)
+    _limits(monkeypatch, resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+    assert memlock_hint() == ""
+    with pytest.raises(RuntimeError, match=r"failed \(ret=-1\)$"):
+        ec_mooncake._register(engine, buf)
 
 
 def test_a_model_runner_worker_raises_its_limit(monkeypatch):
