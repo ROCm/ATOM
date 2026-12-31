@@ -320,7 +320,7 @@ def test_the_vllm_fork_keeps_the_default_grid(streams, monkeypatch):
     assert _cap(s) == 0
 
 
-# --- the TP reassembly: side-stream collective or the main stream -----------
+# --- the TP reassembly: private collective or the TP group's gather ---------
 
 
 @pytest.fixture

@@ -908,7 +908,7 @@ def test_engram_uva_hands_its_flag_to_the_staging(monkeypatch, flag):
     )
     uva = runtime.EngramUva(host, 2, side_stream_collective=flag)
     assert made == [(uva, flag)]
-    # the constructor's default stays the side-stream collective
+    # the constructor's default stays the private TP collective
     made.clear()
     uva = runtime.EngramUva(host, 2)
     assert made == [(uva, True)]

@@ -869,9 +869,10 @@ class V41MonoDecodeRunner:
         self.mailboxes.begin_step(*self._step_clear(rows))
         hidden = self._embed(model.embed, input_ids).view(1, rows, -1)
         model.begin_forward(hidden, None)
-        # Engram staging's side-stream all-gather spins on CUs until every
-        # rank joins it: beside a kernel that needs every CU resident it
-        # deadlocks, so it ends before the first one
+        # close Engram staging's side-stream fork (only the lookup runs
+        # there; the private all-gather is the compute stream's, at the first
+        # Engram layer's consume) before the first kernel that needs every CU
+        # resident
         rows_staged = metadata.engram_embeddings
         if getattr(rows_staged, "stage", None) is not None:
             rows_staged.join()

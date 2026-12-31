@@ -324,9 +324,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.config,
                 self.max_num_batched_tokens,
                 self.device,
-                # a persistent single-launch decode step (gfx1250 mono) cannot
-                # share the GPU with a side-stream collective: decided here,
-                # before the staging's storage and IPC registration
+                # a persistent single-launch decode step (gfx1250 mono) builds
+                # no private TP collective: decided here, before the staging's
+                # storage and IPC registration
                 side_stream_collective=not self.single_step_planned,
             )
 

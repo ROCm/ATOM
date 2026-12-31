@@ -70,8 +70,9 @@ class EngramStaging:
         # all-gather on the compute stream at the first `consume`. False
         # gathers with the TP group on the compute stream, a layer at a time.
         # Fixed here, before any storage or IPC registration: a model
-        # whose decode step is one persistent launch passes False (its
-        # preparation graph and the side-stream collective cannot share the GPU).
+        # whose decode step is one persistent launch (gfx1250 mono) passes
+        # False, as its attention builder decides. Only the lookup ever forks
+        # to the side stream; no collective runs there.
         self.side_stream_collective = side_stream_collective
         # The UVA gather's programs a layer when `start` forks a prefill's
         # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a

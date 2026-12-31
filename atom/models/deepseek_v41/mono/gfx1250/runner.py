@@ -1060,9 +1060,9 @@ class SingleStepRunner(StepInputs):
                 st.stage_without_lookup(
                     er.width, snapshot=self._preparation_engram_rows is None
                 )
-                # join Engram's side stream BEFORE the launch: the step kernel occupies every WGP and spins on its peers,
-                # so a side-stream collective (the embedding all-gather) queued behind it on one GPU while its peers' step
-                # kernels wait for this GPU's is a cross-GPU circular wait; the launch also reads the embedding rows
+                # join Engram's staging BEFORE the launch: the step kernel occupies every WGP and spins on its peers, so
+                # no Engram work may be left queued behind it; the launch also reads the embedding rows. No collective
+                # runs on Engram's side stream, and this model builds no private one (``side_stream_collective=False``)
                 self._blocked_call = (
                     time.perf_counter(),
                     "Engram's side-stream join",
@@ -1374,7 +1374,7 @@ class SingleStepRunner(StepInputs):
         staged = isinstance(rows, EngramStagedRows) and not getattr(
             md, "staged_outside_forward", False
         )
-        # the Engram stage (its lookups, the side-stream gather and the join) runs inside the launch's preparation graph
+        # the Engram stage (its snapshot, the UVA lookups and the join) runs inside the launch's preparation graph
         # (``launch``): issued op by op here it was ~0.26 ms of host time between the verdict and the next launch
         self._eng_rows = rows if staged else None
         # (englook) the staging whose snapshot the entry hashes (staged here or, outside the forward, already)
