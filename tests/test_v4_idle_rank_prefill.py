@@ -270,7 +270,8 @@ def _count_sets(function, field):
 def test_whoever_sets_the_batch_ids_sets_the_window_write_s():
     """The window writes read `swa_batch_ids` alone, None until it is set: each
     function of V4's, its plugin bridges' too, that gives a step's metadata
-    `batch_id_per_q_token` gives it both, on each of its branches."""
+    `batch_id_per_q_token` gives it both, as many times. The assignments are
+    counted, not the branches they are on."""
     setters, missing = [], []
     for path in sorted(Path(atom.__file__).parent.rglob("*.py")):
         name = path.as_posix()
