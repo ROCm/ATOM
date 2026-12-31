@@ -257,33 +257,56 @@ def test_config_validation_rejects_invalid_cap_and_rearm_target():
             Config(model="dummy", scheduler_max_num_seqs=0)
 
 
-def test_config_warns_when_prefill_rearm_target_prerequisites_unmet(caplog):
+def test_config_warns_when_prefill_rearm_target_prerequisites_unmet(
+    monkeypatch, caplog
+):
     import logging
 
     from atom.config import Config
 
-    with (
-        mock.patch("atom.config.os.path.isdir", return_value=False),
-        mock.patch("atom.config.AutoConfig.from_pretrained") as mock_ac,
-        mock.patch.object(Config, "_init_moe_backend", side_effect=StopIteration),
-        caplog.at_level(logging.WARNING),
-    ):
-        mock_ac.return_value = SimpleNamespace(
-            max_position_embeddings=4096,
-            model_type="llama",
-            architectures=["LlamaForCausalLM"],
-            num_hidden_layers=2,
-            num_attention_heads=8,
-            num_key_value_heads=8,
-            hidden_size=512,
-        )
-        try:
-            Config(model="dummy", prefill_rearm_target=512)
-        except StopIteration:
-            pass
+    fake_hf = SimpleNamespace(
+        max_position_embeddings=4096,
+        model_type="llama",
+        architectures=["LlamaForCausalLM"],
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        hidden_size=512,
+    )
+
+    def _build(**kw):
+        with (
+            mock.patch("atom.config.os.path.isdir", return_value=False),
+            mock.patch("atom.config.AutoConfig.from_pretrained", return_value=fake_hf),
+            mock.patch.object(Config, "_init_moe_backend", side_effect=StopIteration),
+        ):
+            try:
+                Config(model="dummy", **kw)
+            except StopIteration:
+                pass
+
+    # Unmet env prerequisites (default interval=0, ramp=0) emit warning.
+    monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
+    monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", "0")
+    with caplog.at_level(logging.WARNING):
+        _build(prefill_rearm_target=512)
     assert any(
         "prefill_rearm_target=512 will be ignored" in r.message for r in caplog.records
     )
+
+    # All prerequisites met (including DP-attention before layout_engines folds dp_size): no warning.
+    caplog.clear()
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "8")
+    monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", "1")
+    with caplog.at_level(logging.WARNING):
+        _build(
+            prefill_rearm_target=512,
+            tensor_parallel_size=4,
+            enable_dp_attention=True,
+            prefill_admit_policy="interval",
+        )
+    assert not any("prefill_rearm_target" in r.message for r in caplog.records)
 
 
 def test_rearm_warns_when_prerequisites_unmet_and_fires_on_zero_decode(caplog):

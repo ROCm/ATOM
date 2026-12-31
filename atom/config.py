@@ -3510,30 +3510,24 @@ class Config:
             raise ValueError(
                 f"prefill_rearm_target must be >= 0, got {self.prefill_rearm_target}"
             )
-        if self.prefill_rearm_target > 0:
-            dp_size = (
-                1
-                if self.enable_dwdp
-                else getattr(self.parallel_config, "data_parallel_size", 1)
+        if self.prefill_rearm_target > 0 and not (
+            envs.ATOM_ENABLE_PREFILL_DELAYER
+            and not self.enable_rapidserve
+            and self.pipeline_parallel_size == 1
+            and not self.enable_dwdp
+            and self.prefill_admit_policy == "interval"
+            and envs.ATOM_PREFILL_DECODE_INTERVAL > 0
+            and envs.ATOM_PREFILL_INITIAL_RAMP
+        ):
+            logger.warning(
+                "prefill_rearm_target=%d will be ignored: requires "
+                "ATOM_ENABLE_PREFILL_DELAYER=1, enable_rapidserve=False, "
+                "pipeline_parallel_size=1, enable_dwdp=False, "
+                "prefill_admit_policy='interval', "
+                "ATOM_PREFILL_DECODE_INTERVAL > 0, and "
+                "ATOM_PREFILL_INITIAL_RAMP=1",
+                self.prefill_rearm_target,
             )
-            if not (
-                envs.ATOM_ENABLE_PREFILL_DELAYER
-                and not self.enable_rapidserve
-                and self.pipeline_parallel_size == 1
-                and dp_size > 1
-                and self.prefill_admit_policy == "interval"
-                and envs.ATOM_PREFILL_DECODE_INTERVAL > 0
-                and envs.ATOM_PREFILL_INITIAL_RAMP
-            ):
-                logger.warning(
-                    "prefill_rearm_target=%d will be ignored: requires "
-                    "ATOM_ENABLE_PREFILL_DELAYER=1, enable_rapidserve=False, "
-                    "pipeline_parallel_size=1, forward dp_size > 1, "
-                    "prefill_admit_policy='interval', "
-                    "ATOM_PREFILL_DECODE_INTERVAL > 0, and "
-                    "ATOM_PREFILL_INITIAL_RAMP=1",
-                    self.prefill_rearm_target,
-                )
         if self.scheduler_max_num_seqs is not None and self.scheduler_max_num_seqs < 1:
             raise ValueError(
                 "scheduler_max_num_seqs must be >= 1, "
