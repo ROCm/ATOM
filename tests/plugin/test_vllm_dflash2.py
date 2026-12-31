@@ -384,7 +384,12 @@ def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
+            tensor_parallel_size=1,
+            enable_expert_parallel=False,
+            decode_context_parallel_size=1,
+            enable_dbo=False,
         ),
+        kv_transfer_config=None,
     )
     model = wrapper.ATOMDFlash2Qwen3Model.__new__(wrapper.ATOMDFlash2Qwen3Model)
     nn.Module.__init__(model)
