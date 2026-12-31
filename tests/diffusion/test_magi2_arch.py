@@ -4,11 +4,14 @@
 
 """MAGI-2 sizes come from the checkpoint's config."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from atom.diffusion.models.magi2.arch import Magi2Arch
 from atom.diffusion.models.magi2.dit import Magi2DiT, RoutedExperts
+from atom.diffusion.models.magi2.layout import time_features
 
 CONFIG = {
     "num_layers": 6,
@@ -72,6 +75,31 @@ def test_experts_are_prepared_exactly_once():
     experts.W_gate_up.is_shuffled = True
     with pytest.raises(RuntimeError, match="already"):
         experts.prepare_weights()
+
+
+@pytest.mark.parametrize("world", [1, 2])
+@torch.no_grad()
+def test_each_row_is_embedded_with_its_own_modality_and_time(world):
+    arch, times = Magi2Arch.from_config(CONFIG), (1.0, 0.5, 0.0)
+    torch.manual_seed(0)
+    rows = torch.randn(4, 4), torch.randn(3, 5), torch.randn(4, 7)
+    shards = []
+    for rank in range(world):
+        dit = Magi2DiT(arch, SimpleNamespace(world_size=world, rank=rank))
+        pre = dit.pre_adapter
+        embedders = pre.video_embedder, pre.audio_embedder, pre.text_embedder
+        want = []
+        for i, (source, t, embed) in enumerate(zip(rows, times, embedders)):
+            for p in embed.parameters():
+                p.normal_(generator=torch.Generator().manual_seed(i))
+            part = embed(source)
+            part[:, : arch.time_dim] = time_features(t, dim=arch.time_dim, device="cpu")
+            want.append(part)
+        layout = dit.layout((1, 2, 2), audio=3, text=4)
+        shards.append(dit._embed(rows, times, layout))
+    got, want = torch.cat(shards), torch.cat(want).bfloat16()
+    assert torch.equal(got[: len(want)], want)
+    assert not got[len(want) :].any()
 
 
 def test_rows_that_do_not_match_the_layout_are_refused():

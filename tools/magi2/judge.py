@@ -7,8 +7,9 @@
 judge.py REF_DIR NEW_DIR [--lossy] [--blind OUT_DIR]
 
 --lossy   for changes that trade accuracy for speed (FP8, sparse attention,
-          skipped steps): the numbers are printed but do not fail the run, and
-          the clips must be judged by people.
+          skipped steps): the step and layer numbers are printed but do not fail
+          the run, and the clips must be judged by people. The text-feature
+          limit still applies.
 --blind   writes each clip pair side by side in random order, each side alone
           with its sound, and key.json, which says which side is which.
 

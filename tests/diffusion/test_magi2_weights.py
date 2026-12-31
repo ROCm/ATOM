@@ -11,6 +11,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from atom.diffusion.models.magi2 import weights
 from atom.diffusion.models.magi2.arch import Magi2Arch
 from atom.diffusion.models.magi2.dit import Magi2DiT, RoutedExperts
 from atom.diffusion.models.magi2.weights import (
@@ -94,9 +95,15 @@ def test_a_world_size_that_does_not_divide_the_heads_is_refused():
         model(world=4)
 
 
-def test_too_few_gpus_are_refused_before_anything_is_allocated(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "gfx, message", [("gfx950", "use more GPUs"), ("gfx942", "gfx950 only")]
+)
+def test_unfit_gpus_are_refused_before_anything_is_allocated(
+    tmp_path, monkeypatch, gfx, message
+):
+    monkeypatch.setattr(weights, "_gfx", lambda: gfx)
     monkeypatch.setattr(Magi2Arch, "from_config", lambda config: ARCH)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 1000))
     (tmp_path / "config.json").write_text(json.dumps({}))
-    with pytest.raises(ValueError, match="use more GPUs"):
+    with pytest.raises(ValueError, match=message):
         build_dit(str(tmp_path), device="cuda")

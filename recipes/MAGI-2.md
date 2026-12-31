@@ -6,8 +6,9 @@ guidance. It runs on `atom/diffusion/`; [MiniMax-H3](MiniMax-H3.md) describes
 that subsystem. Text to video is the only task. Reference images, videos and
 audio are refused.
 
-Tested on 8x MI355X (gfx950) in BF16. Weights are under the MAGI Model
-Community License; read it before you use or publish anything made with them.
+Tested on 8x MI355X (gfx950) in BF16; other GPU types are refused. Weights are
+under the MAGI Model Community License; read it before you use or publish
+anything made with them.
 
 ## Preparing environment
 
@@ -106,9 +107,9 @@ Two runs of the same code are not bit-identical, so the limits in
 change pass.
 
 A change that trades accuracy for speed (lower precision, sparse attention,
-skipped steps) uses `--lossy --blind out/pairs`. The numbers are then printed
-but do not fail the run, and people compare the clip pairs without knowing which
-side is new: `NAME.mp4` shows both, `NAME-left.mp4` and `NAME-right.mp4` have the
+skipped steps) uses `--lossy --blind out/pairs`. The step and layer numbers are
+then printed but do not fail the run (the text-feature limit still does), and
+people compare the clip pairs without knowing which side is new: `NAME.mp4` shows both, `NAME-left.mp4` and `NAME-right.mp4` have the
 sound.
 
 `suite.py out/ref --selftest` also breaks the model on purpose and prints what

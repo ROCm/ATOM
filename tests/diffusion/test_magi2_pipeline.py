@@ -13,6 +13,7 @@ import torch
 from atom.diffusion.config import DiffusionConfig
 from atom.diffusion.engine.pipeline_runner import PipelineRunner
 from atom.diffusion.models.magi2 import pipeline as magi2
+from atom.diffusion.models.magi2.denoise import denoise
 from atom.diffusion.request import DiffusionJob
 
 av = pytest.importorskip("av", reason="PyAV needed to write the MP4")
@@ -146,6 +147,22 @@ def test_steps_and_seed_reach_the_sampler(pipe):
     assert torch.equal(video, again)
     assert not torch.equal(video, noise(seed=8)[1])
     assert torch.equal(noise()[1], noise(seed=magi2.DEFAULT_SEED)[1])
+
+
+def test_the_sampler_steps_video_and_audio_on_their_own_schedules():
+    class ConstantDiT(StubDiT):
+        def __call__(self, video, audio, text, **step):
+            super().__call__(video, audio, text, **step)
+            video_v, audio_v = [(2.0, 5.0), (3.0, 7.0)][len(self.calls) - 1]
+            return torch.full_like(video, video_v), torch.full_like(audio, audio_v)
+
+    dit = ConstantDiT()
+    rows = torch.zeros(4, 48), torch.zeros(3, 64), torch.zeros(1, 8)
+    video, audio = denoise(dit, *rows, grid=(1, 2, 2), fps=25, steps=2)
+    # Shift 7 puts the middle video step at 0.875, shift 3 the audio one at 0.75.
+    assert [(c.video_t, c.audio_t) for c in dit.calls] == [(1, 1), (0.875, 0.75)]
+    assert video.unique().tolist() == [-(2 * 0.125 + 3 * 0.875)]
+    assert audio.unique().tolist() == [-(5 * 0.25 + 7 * 0.75)]
 
 
 def test_a_refused_request_runs_nothing(pipe):

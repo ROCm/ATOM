@@ -85,12 +85,22 @@ def load_weights(model: Magi2DiT, path: str, *, workers: int = 4) -> int:
     return loaded
 
 
-def _check_fits(
+def _gfx() -> str:
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
+def _check_gpu(
     arch: Magi2Arch, ulysses: UlyssesGroup | None, device: torch.device
 ) -> None:
-    """Refuse a GPU count whose share of the experts is larger than a GPU."""
+    """Refuse a GPU the model is not validated on, or too few to hold it."""
     if device.type != "cuda":
         return
+    # MOE_INTERMEDIATE_BYTES was measured there; past the kernels' real limit the
+    # output is wrong without an error.
+    if (gfx := _gfx()) != "gfx950":
+        raise ValueError(f"MAGI-2 is validated on gfx950 only, not {gfx}")
     with torch.device("meta"):
         parameters = list(Magi2DiT(arch, ulysses).parameters())
     need = sum(p.numel() * p.element_size() for p in parameters)
@@ -112,7 +122,7 @@ def build_dit(
     path = local_model_dir(path)
     with open(os.path.join(path, "config.json"), encoding="utf-8") as f:
         arch = Magi2Arch.from_config(json.load(f))
-    _check_fits(arch, ulysses, torch.device(device))
+    _check_gpu(arch, ulysses, torch.device(device))
     with torch.device(device):
         model = Magi2DiT(arch, ulysses)
     load_weights(model, path)
