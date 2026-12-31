@@ -441,6 +441,7 @@ def build_tool_call_grammar(
     required: bool,
     starts_in_reasoning: bool,
     answer: str | None = None,
+    may_be_empty: bool = False,
 ) -> str:
     """Lark (llguidance) grammar for the rest of a K3 assistant message.
 
@@ -452,6 +453,7 @@ def build_tool_call_grammar(
     lexeme), None for free text. Reasoning stays free either way. A message
     without a call must then answer; the response before a call may be empty,
     as a reply with calls and no text has no answer to check.
+    ``may_be_empty``: an end token may also come first, whatever is required.
     """
     calls, rules = [], []
     # As the DSML grammar's: past this, the tools' grammar is refused.
@@ -469,7 +471,8 @@ def build_tool_call_grammar(
     else:
         reply = "response? tools" if required else "(answered | response? tools)"
         text = "answer?"
-    head = [f"start: {'reasoning? ' if starts_in_reasoning else ''}{reply} end?"]
+    body = f"{'reasoning? ' if starts_in_reasoning else ''}{reply} end?"
+    head = [f"start: ({body})?" if may_be_empty else f"start: {body}"]
     if starts_in_reasoning:
         head.append(f"reasoning: TEXT? {_close('think')}")
     head.append(f"response: {opened}{text} {_close('response')}")

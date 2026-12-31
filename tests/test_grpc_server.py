@@ -3055,8 +3055,8 @@ HANDED_OFF = json.dumps(
 def test_prepare_answers_a_decode_leg_alike_before_and_after_its_handoff(
     chat, structured, refusal
 ):
-    """The answer depends on whether the request is a P/D leg, not on what its
-    kv_transfer_params say: a leg prepared before its handoff stays prepared."""
+    """The handoff does not change the answer: a leg prepared before it stays
+    prepared."""
     before, after = (
         _prepare(chat(FakeEngine()), structured, kv_transfer_params_json=params)
         for params in (BEFORE_HANDOFF, HANDED_OFF)

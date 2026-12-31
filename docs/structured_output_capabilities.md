@@ -175,7 +175,8 @@ may be empty, a reply without calls must be the JSON, and calls follow the K3
 tool-call grammar (which may admit an argument its schema forbids); strict
 function tools are rejected there on `/beta` (below). Other tool parser formats, pipeline parallelism, P/D handoff,
 multimodal input, custom stop strings, and `ignore_eos` remain unsupported with
-constraints. Synthetic forced acceptance is also rejected. No image
+constraints, except that under `ATOM_TOOL_CALL_GRAMMAR=1` a P/D decode server
+holds tool calls. Synthetic forced acceptance is also rejected. No image
 implementation is included.
 
 Cleanup follows request ownership rather than a shared frontend ID registry.

@@ -25,8 +25,8 @@ from atom.entrypoints.openai.tool_parser.stream import ToolCallStreamParser
 from atom.entrypoints.openai.tool_parser.tool_parser import (
     ToolCallParser,
 )
+from atom.structured_output import StructuredRequest, manager, validation
 from atom.structured_output import backend_guidance as guidance
-from atom.structured_output import manager, validation
 
 # A byte-level tiktoken encoding with K3's control tokens as specials.
 SPECIALS = ["<|end_of_msg|>", "<|open|>", "<|close|>", "<|sep|>"]
@@ -87,9 +87,14 @@ def ids(text):
 
 
 def matcher(tools, choice="auto", starts_in_reasoning=True):
-    fmt = validation.tool_call_grammar_format(
-        KimiK3Parser, tools, choice, starts_in_reasoning
+    return compiled_matcher(
+        validation.tool_call_grammar_format(
+            KimiK3Parser, tools, choice, starts_in_reasoning
+        )
     )
+
+
+def compiled_matcher(fmt):
     compiler = guidance.GrammarCompiler(
         guidance.grammar_tokenizer(TOKENIZER, VOCAB, [EOS])
     )
@@ -775,7 +780,9 @@ OFFLOAD = NS(
 )
 
 
-def _configure(params, engine, config=OFFLOAD, tools=(WRITE,), **kwargs):
+def _configure(
+    params, engine, config=OFFLOAD, tools=(WRITE,), tool_choice="auto", **kwargs
+):
     return asyncio.run(
         validation.configure_tool_call_grammar(
             engine,
@@ -784,7 +791,7 @@ def _configure(params, engine, config=OFFLOAD, tools=(WRITE,), **kwargs):
             ReasoningChannel(starts_open=True),
             parser_cls=KimiK3Parser,
             tools=list(tools),
-            tool_choice="auto",
+            tool_choice=tool_choice,
             **kwargs,
         )
     )
@@ -816,6 +823,13 @@ PREFILL, DECODE = (
 )
 # A transport on "kv_both" runs as a decode server too.
 BOTH = NS(kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_both"})
+# A P/D prefill and a P/D decode transport in one server: it holds nothing.
+MULTI = NS(
+    kv_transfer_config={
+        "kv_connector": "multi",
+        "connectors": [PREFILL.kv_transfer_config, DECODE.kv_transfer_config],
+    }
+)
 # What a router gives the two legs of a pair before the prefill hands off.
 PREFILL_LEG = {"do_remote_prefill": False, "do_remote_decode": True}
 DECODE_LEG = {"do_remote_prefill": True, "do_remote_decode": False}
@@ -846,9 +860,10 @@ def test_a_decode_server_holds_tool_calls(server, leg, grammar_on):
         (DECODE, PREFILL_LEG),
         (BOTH, PREFILL_LEG),
         (OFFLOAD, DECODE_LEG),
+        (MULTI, DECODE_LEG),
     ],
 )
-def test_a_prefill_leg_keeps_its_required_channel_and_no_grammar(
+def test_a_prefill_server_or_leg_keeps_its_required_channel_and_no_grammar(
     server, leg, grammar_on
 ):
     calls, params = [], _params()
@@ -864,6 +879,31 @@ def test_a_message_opens_with_any_token_prefill_may_sample(choice, starts_in_rea
     # that closes the open channel or opens the tools section.
     m = matcher([WRITE], choice, starts_in_reasoning)
     assert all(allowed(m, token) for token in [*range(128), OPEN, CLOSE])
+
+
+@pytest.mark.parametrize(
+    "choice", ["required", {"type": "function", "function": {"name": "write"}}]
+)
+def test_a_decode_leg_takes_an_end_token_as_its_first(choice, grammar_on):
+    # Only a chat's "required" keeps end ids off prefill's first token: a named
+    # choice does not, nor does "required" on Responses or Messages.
+    def state(leg):
+        params = _params()
+        assert _configure(
+            params, _recorder([]), DECODE, tool_choice=choice, kv_transfer=leg
+        )
+        return manager.RequestState(compiled_matcher(params.structured_tool_format))
+
+    end = StructuredRequest(schema=None, start=0, tokens=(EOS,))
+    ended = state(DECODE_LEG)
+    ended.acknowledge(end, replay=True)
+    assert ended.matcher.is_terminated()
+    # Any other opening still requires the call.
+    opened = state(DECODE_LEG).matcher
+    assert feed(opened, THOUGHT) and not allowed(opened, CLOSE)
+    # What the decode server prefills itself is sampled under the grammar.
+    with pytest.raises(ValueError, match="violates"):
+        state(None).acknowledge(end, replay=True)
 
 
 @pytest.mark.parametrize("case", ["multimodal", "stop", "p_d", "missing", "unsafe"])
@@ -896,7 +936,7 @@ def test_a_deployment_that_cannot_hold_tool_calls_says_so_once(
     kwargs = {}
     if case == "p_d":
         kwargs["config"] = NS(kv_transfer_config={"kv_connector": "moriio"})
-        reason = "without P/D"
+        reason = "only a decode server holds"
     elif case == "image":
         # Not the P/D wording validate_execution_options gives images.
         kwargs["multimodal"] = True
@@ -1137,13 +1177,13 @@ def test_the_k3_grammar_is_built_off_the_event_loop(monkeypatch, grammar_on):
     on_loop = []
 
     def spying(build):
-        def spy(*args):
+        def spy(*args, **kwargs):
             try:
                 asyncio.get_running_loop()
                 on_loop.append(True)
             except RuntimeError:
                 on_loop.append(False)
-            return build(*args)
+            return build(*args, **kwargs)
 
         return spy
 
