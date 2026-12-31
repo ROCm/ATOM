@@ -112,6 +112,36 @@ def yield_gil() -> None:
     time.sleep(0)
 
 
+# Longest a pass waits for the output thread to take a request's last chunk, and
+# more looks than fit into it: a clock that a test holds still ends the wait too.
+HAND_OVER_S = 0.0002
+HAND_OVER_LOOKS = 50
+
+
+class StreamOutputs:
+    """The scheduler's end of the stream outputs: what a step puts here goes on
+    to `output_queue` at once.
+
+    A step that ends a request puts its outputs and then still returns the
+    request's blocks and settles the pool, 0.2 to 0.3 ms behind a context of
+    300k tokens. Passed on only behind the step, the last chunk waited for all
+    of that. The output thread sleeps on an empty queue and wakes up later than
+    one `yield_gil` lasts, so the last chunk of a request that is alone in its
+    step is followed by a short wait for it."""
+
+    def __init__(self, output_queue):
+        self._output_queue = output_queue
+
+    def put_nowait(self, outputs) -> None:
+        self._output_queue.put_nowait(("STREAM", outputs))
+        if len(outputs) == 1 and outputs[0][1].finished:
+            end = time.monotonic() + HAND_OVER_S
+            for _ in range(HAND_OVER_LOOKS):
+                if self._output_queue.empty() or time.monotonic() >= end:
+                    break
+                yield_gil()
+
+
 # Upper bound on the drain that runs after the loop exits. A peer that died
 # mid-transfer leaves a completion that never arrives; exiting late beats
 # never exiting.
@@ -198,9 +228,7 @@ class EngineCore:
         self._wake_event = threading.Event()
         self.input_queue = queue.Queue[Sequence]()
         self.output_queue = queue.Queue[list[Sequence]]()
-        self.stream_output_queue = (
-            queue.Queue()
-        )  # Queue for streaming intermediate outputs
+        self.stream_output_queue = StreamOutputs(self.output_queue)
         # Queue for utility commands (processed in busy_loop to avoid thread contention)
         self.utility_queue = queue.Queue()
         self._has_pending_utility = (
@@ -918,22 +946,13 @@ class EngineCore:
         if self._report_backlog:
             # Ahead of this step's outputs, which complete or release placements.
             flush_dp_reuse(self.scheduler, self.output_queue)
-        # Pass stream_output_queue to postprocess for streaming callbacks
+        # The step's stream outputs go to output_queue from in here.
         finished_seqs = self.scheduler.postprocess(
             seqs,
             fwd_out,
             stream_output_queue=self.stream_output_queue,
             batch=batch,
         )
-
-        # Send stream outputs to main process via output_queue
-        try:
-            while not self.stream_output_queue.empty():
-                stream_outputs = self.stream_output_queue.get_nowait()
-                # Send stream outputs as intermediate results
-                self.output_queue.put_nowait(("STREAM", stream_outputs))
-        except queue.Empty:
-            pass
 
         if finished_seqs:
             self._release_request_resources(finished_seqs)
@@ -2191,12 +2210,6 @@ class DecodeEngineCore(EngineCore):
         finished_seqs = self.scheduler.postprocess(
             seqs.values(), fwd_out, stream_output_queue=self.stream_output_queue
         )
-        try:
-            while not self.stream_output_queue.empty():
-                stream_outputs = self.stream_output_queue.get_nowait()
-                self.output_queue.put_nowait(("STREAM", stream_outputs))
-        except queue.Empty:
-            pass
         if finished_seqs:
             self.output_queue.put_nowait(finished_seqs)
         # A chance for the sender before a switch interval (`yield_gil`).

@@ -8,7 +8,7 @@ import pytest
 from conftest import MockConfig
 
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
-from atom.model_engine.sequence import SequenceType
+from atom.model_engine.sequence import SequenceStatus, SequenceType
 from atom.sampling_params import SamplingParams
 from tests.logprob_helpers import token_logprob
 
@@ -333,6 +333,65 @@ def test_bad_logprobs_do_not_terminate_sibling_requests(seq_factory, injected):
     outputs = dict(queue.put_nowait.call_args.args[0])
     assert outputs[bad.id].finish_reason == "logprob_error"
     assert outputs[good.id].output_tokens == [11]
+
+
+@pytest.mark.parametrize(
+    ("returns_params", "siblings", "goes_first"),
+    [(None, 0, True), (False, 0, True), (True, 0, False), (False, 1, False)],
+    ids=["no_connector", "offload", "transfer_params", "a_second_request"],
+)
+def test_a_lone_requests_last_output_goes_out_before_its_finish(
+    seq_factory, returns_params, siblings, goes_first
+):
+    """The hashes and the connector's part of the finish add nothing to it,
+    unless the connector returns transfer metadata; a step's outputs for
+    several requests stay one entry."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64))
+    last = seq_factory([1, 2, 3], sampling_params=SamplingParams(max_tokens=1))
+    others = [
+        seq_factory([1, 2, 4 + i], sampling_params=SamplingParams(max_tokens=8))
+        for i in range(siblings)
+    ]
+    for seq in (last, *others):
+        sched.add(seq)
+    sched.schedule()
+
+    def request_finished(seq):
+        if returns_params:
+            seq.kv_transfer_params_output = {"blocks": [1]}
+
+    if returns_params is not None:
+        sched.kv_connector = SimpleNamespace(
+            is_offload=not returns_params,
+            returns_transfer_params=returns_params,
+            request_finished=request_finished,
+            should_defer_free=lambda seq: False,
+        )
+    puts = []
+    stream_queue = SimpleNamespace(
+        put_nowait=lambda outputs: puts.append((last.status, outputs))
+    )
+    finished = sched.postprocess(
+        list(sched.running),
+        ScheduledBatchOutput(
+            req_ids=[seq.id for seq in (last, *others)],
+            token_ids=[(10 + i,) for i in range(1 + siblings)],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+        ),
+        stream_output_queue=stream_queue,
+    )
+    assert finished == [last] and last.status == SequenceStatus.FINISHED
+    [(status, outputs)] = puts
+    assert (status != SequenceStatus.FINISHED) == goes_first
+    output = dict(outputs)[last.id]
+    assert output.finished and output.finish_reason == "max_tokens"
+    assert output.output_tokens == [10]
+    assert output.kv_transfer_params_output == (
+        {"blocks": [1]} if returns_params else None
+    )
+    assert len(outputs) == 1 + siblings
 
 
 class TestDecodeBoundaryFiling:

@@ -68,6 +68,7 @@ from atom.model_engine.state_runtime import StateRuntime, StateTransfer
 from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
+    from atom.model_engine.engine_core import StreamOutputs
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 # Fixtures of those modules, under names pytest finds them by here.
@@ -501,7 +502,6 @@ class Pipeline:
             _pp_kv_aggregator=None,
             _next_idle_kv_drain=0.0,
             _dynamic_chunking_enabled=False,
-            stream_output_queue=queue.Queue(),
             output_queue=queue.Queue(),
             runner_mgr=SimpleNamespace(
                 call_func=self._call_first_stage,
@@ -515,6 +515,7 @@ class Pipeline:
                 recv_kv_status=self._take_status,
             ),
         )
+        self.head.stream_output_queue = StreamOutputs(self.head.output_queue)
 
     def _thread(self, *args, thread_name_prefix="", **_):
         # The scheduler waits for its lookups of the pools inside a lookup.

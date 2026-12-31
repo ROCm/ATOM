@@ -785,6 +785,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         for c in self._connectors:
             c.update_state_after_alloc(seq)
 
+    @property
+    def returns_transfer_params(self) -> bool:
+        return any(c.returns_transfer_params for c in self._connectors)
+
     def request_finished(self, seq: Any) -> None:
         self._load_winner.pop(seq.id, None)
         for c in self._connectors:

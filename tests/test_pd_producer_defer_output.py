@@ -1387,8 +1387,8 @@ def test_a_step_with_only_held_requests_lands_their_output(
     core._poll_kv_transfer_progress = lambda: polled.append(True) or False
     core._wait_for_kv_progress = mock.Mock()
     core._release_request_resources = mock.Mock()
-    core.stream_output_queue = queue.Queue()
     core.output_queue = queue.Queue()
+    core.stream_output_queue = engine_mod.StreamOutputs(core.output_queue)
 
     assert core._process_engine_step_inner() is False
     # The empty-batch site (after the forward/poll), not the no-batch ones.

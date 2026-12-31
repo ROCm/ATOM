@@ -56,7 +56,7 @@ from atom.sampling_params import SamplingParams
 from atom.utils import envs
 
 with stubbed_aiter():
-    from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine.engine_core import EngineCore, StreamOutputs
     from atom.model_engine.pp_engine_core import PPEngineCoreProc, pipeline_has_room
 
 # Fixtures of those modules, under names pytest finds them by here.
@@ -186,7 +186,6 @@ class Pipeline:
             _ingested_seqs=0,
             input_queue=queue.Queue(),
             output_queue=queue.Queue(),
-            stream_output_queue=queue.Queue(),
             utility_queue=queue.Queue(),
             utility_handler=MagicMock(),
             pull_and_process_input_queue=self._pull,
@@ -200,6 +199,7 @@ class Pipeline:
                 recv_kv_status=self._reports,
             ),
         )
+        head.stream_output_queue = StreamOutputs(head.output_queue)
         if between:
             head._pp_head_step = LoadsBetween(head, pipeline_has_room).step
 

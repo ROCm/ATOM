@@ -6812,6 +6812,24 @@ class Scheduler:
             # from the post-truncation length.
             num_new_generation_tokens += len(new_tokens)
 
+            # The only running request ends here. Its last hashes and the
+            # connector's part of the finish take 0.1 ms and more and add
+            # nothing to its last output: that goes out first.
+            output_sent = (
+                leave_reason is not None
+                and stream_output_queue is not None
+                and len(self.running) == 1
+                and not self._finish_returns_transfer_params()
+            )
+            if output_sent:
+                stream_output_queue.put_nowait(
+                    [
+                        self._stream_output(
+                            seq, new_tokens, committed_logprobs, leave_reason
+                        )
+                    ]
+                )
+
             # Hash generated blocks. A deferred seq that ran has forwarded every
             # token, starting at the boundary; otherwise its slot holds the
             # forward that sampled these, whose last token is not forwarded yet.
@@ -6834,30 +6852,16 @@ class Scheduler:
             # A terminal event is required even when truncation leaves no
             # tokens (for example max_tokens <= 0). Async consumers wait for
             # this finished RequestOutput and would otherwise block forever.
-            if stream_output_queue is not None and (
-                new_tokens or leave_reason is not None
+            if (
+                stream_output_queue is not None
+                and not output_sent
+                and (new_tokens or leave_reason is not None)
             ):
-                output_tokens_list = (
-                    list(new_tokens)
-                    if isinstance(new_tokens, tuple)
-                    else new_tokens.copy()
+                stream_outputs.append(
+                    self._stream_output(
+                        seq, new_tokens, committed_logprobs, leave_reason
+                    )
                 )
-                request_output = RequestOutput(
-                    request_id=seq.id,
-                    output_tokens=output_tokens_list,
-                    logprobs=committed_logprobs,
-                    finished=(leave_reason is not None),
-                    finish_reason=leave_reason,
-                    kv_transfer_params_output=getattr(
-                        seq, "kv_transfer_params_output", None
-                    ),
-                    num_cached_tokens=getattr(seq, "prefix_cache_hit_tokens", 0),
-                )
-
-                if debug and request_output.kv_transfer_params_output is not None:
-                    logger.debug("KV transfer output present in stream output.")
-
-                stream_outputs.append((seq.id, request_output))
                 if debug:
                     logger.debug(
                         f"Scheduler: Created stream output for seq_id={seq.id}, "
@@ -6992,6 +6996,30 @@ class Scheduler:
         self.block_manager.kv.settle()
         self.block_manager.kv.flush()
         return finished_seqs
+
+    @staticmethod
+    def _stream_output(seq, new_tokens, logprobs, leave_reason):
+        """What a step adds to `seq`'s stream: the entry of the stream queue."""
+        return (
+            seq.id,
+            RequestOutput(
+                request_id=seq.id,
+                output_tokens=list(new_tokens),
+                logprobs=logprobs,
+                finished=leave_reason is not None,
+                finish_reason=leave_reason,
+                kv_transfer_params_output=getattr(
+                    seq, "kv_transfer_params_output", None
+                ),
+                num_cached_tokens=getattr(seq, "prefix_cache_hit_tokens", 0),
+            ),
+        )
+
+    def _finish_returns_transfer_params(self) -> bool:
+        """Whether the connector may add to a finished request's last output."""
+        return self.kv_connector is not None and bool(
+            getattr(self.kv_connector, "returns_transfer_params", True)
+        )
 
     def _mark_finished(self, seq, reason, num_tokens):
         tracing.finish(seq, reason=reason, num_tokens=num_tokens)

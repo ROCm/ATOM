@@ -279,6 +279,13 @@ class KVConnectorSchedulerBase(ABC):
         """
         return not self.is_offload
 
+    @property
+    def returns_transfer_params(self) -> bool:
+        """Whether `request_finished` may put `kv_transfer_params_output` on a
+        request, which then goes out with its last output. An offload tier
+        keeps to itself what it does with a finished request."""
+        return not self.is_offload
+
     def abort_send(self, seq: Any) -> None:
         """Retire an unsent abort; streaming senders must wait for reader drain."""
         self.send_finished(seq.id)

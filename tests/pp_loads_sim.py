@@ -531,7 +531,7 @@ def build_head(
     eng.runner_mgr = pipe
     eng.pp_transport = pipe
     eng.output_queue = queue.Queue()
-    eng.stream_output_queue = queue.Queue()
+    eng.stream_output_queue = engine_core.StreamOutputs(eng.output_queue)
     eng.kv_transfer_enabled = True
     eng.pp_size, eng.pp_rank, eng.is_head, eng.is_last = stages, 0, True, False
     eng.pp_max_inflight, eng.pp_inflight_tokens = stages, 0
