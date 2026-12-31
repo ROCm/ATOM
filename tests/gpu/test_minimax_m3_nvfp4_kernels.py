@@ -2,9 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""MiniMax-M3 NVFP4 sparse KV kernels, against torch, on any ROCm GPU:
+"""MiniMax-M3 NVFP4 sparse KV kernels, against torch:
 
 - the K/V store kernel against a torch quantizer (exact), padding skipped;
+- the attention (gfx1250) against softmax attention over the dequantized cache;
 - the step staging the fused writer takes.
 """
 
@@ -60,6 +61,72 @@ def test_kv_store_matches_torch_and_skips_padding(heads):
             got = dequant(p[:, h], s[:, h]).view(blocks * PAGE, D)
             assert torch.equal(got[slots[ok]], quantize_ref(src[:, h])[ok])
             assert int(p[:, h].reshape(blocks * PAGE, -1)[~written].sum()) == 0
+
+
+def attention_case(kv_heads, rows=96, full_pages=48, topk=16):
+    """One step's rows over a random cache: ``nvfp4_sparse_attention``'s arguments up
+    to the softmax scale, and the fp32 output over the dequantized cache.
+
+    Every page has a K and a V direction of its own, so reading another page, head or
+    length moves a row's output far beyond the tolerance. Each row has a tail page of
+    its own, whose V past the row's last token is large. The lengths include an empty
+    row, one token, page boundaries and a full top-k window."""
+    from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
+
+    g = torch.Generator().manual_seed(5)
+    tokens = torch.randint(1, topk * PAGE + 1, (rows,), generator=g)
+    tokens[:5] = torch.tensor([0, 1, PAGE, PAGE + 1, topk * PAGE])
+    pages = full_pages + rows
+    stage = torch.randn(pages, 2, 1, kv_heads, D, generator=g)
+    stage = stage + 0.5 * torch.randn(pages, 2, PAGE, kv_heads, D, generator=g)
+    table = torch.zeros(rows, kv_heads, topk, dtype=torch.int32)
+    for row, n in enumerate(tokens.tolist()):
+        held = -(-n // PAGE)
+        if n % PAGE:
+            stage[full_pages + row, 1, n % PAGE :] = 50.0
+        for head in range(kv_heads if n else 0):
+            picks = torch.randperm(full_pages, generator=g)[: held - 1].tolist()
+            picks = torch.tensor(picks + [full_pages + row])
+            table[row, head, :held] = picks * kv_heads + head
+    stage = stage.to(DEV, torch.bfloat16)
+    planes = [
+        torch.zeros(pages, kv_heads, PAGE, D // n, dtype=torch.uint8, device=DEV)
+        for n in (2, 16, 2, 16)
+    ]  # K payload, K scales, V payload, V scales
+    kv_nvfp4_store(stage, torch.arange(pages * PAGE, device=DEV), *planes)
+    q = torch.randn(rows, 16 * kv_heads, D, generator=g).to(DEV, torch.bfloat16)
+    k, v = dequant(*planes[:2]).flatten(0, 1), dequant(*planes[2:]).flatten(0, 1)
+    want = torch.zeros(rows, kv_heads, 16, D, device=DEV)
+    for row, n in enumerate(tokens.tolist()):
+        for head in range(kv_heads if n else 0):
+            held = table[row, head, : -(-n // PAGE)].long()
+            keys, values = (x[held].flatten(0, 1)[:n] for x in (k, v))
+            score = q[row].view(kv_heads, 16, D)[head].float() @ keys.T * D**-0.5
+            want[row, head] = score.softmax(-1) @ values
+    table = table.view(rows * kv_heads, topk).to(DEV)
+    lengths = tokens.repeat_interleave(kv_heads).to(DEV, torch.int32)
+    return (q, *planes, table, lengths), want.view_as(q)
+
+
+@pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize(
+    "kv_heads, plan_rows", [(1, None), (4, None), (4, 25)], ids=["tp4", "tp1", "chunks"]
+)
+def test_attention_matches_the_dequantized_reference(kv_heads, plan_rows, monkeypatch):
+    """One and four KV heads a rank (TP4, TP1), and rows past one plan's in chunks."""
+    from atom.model_ops import base_attention
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
+
+    if plan_rows is not None:
+        limit = plan_rows * kv_heads
+        monkeypatch.setattr(base_attention, "_FLYDSL_PLAN_MAX_BATCH", 1)
+        monkeypatch.setattr(base_attention, "_flydsl_plan_max_batch", lambda: limit)
+        assert len(base_attention.flydsl_row_chunks(96, kv_heads)) > 1
+    args, want = attention_case(kv_heads)
+    out = nvfp4_sparse_attention(*args, D**-0.5)
+    # aiter multiplies V by FP8 weights; a wrong page, head, length or scale is
+    # an error of 0.1 or more here.
+    torch.testing.assert_close(out.float(), want, atol=5e-2, rtol=2e-2)
 
 
 def test_step_staging_fits_a_small_fp8_index_pool():
