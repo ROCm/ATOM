@@ -33,6 +33,17 @@ def draft_dtype_moves(config) -> bool:
     )
 
 
+def pool_index_cp_refusal(config) -> str | None:
+    """Why indexer context parallelism cannot run over an NVFP4 index beside the NVFP4
+    K/V pool, or None with any other index."""
+    if envs.ATOM_M3_SPARSE_KV_NVFP4 and config.index_cache_dtype == "nvfp4":
+        return (
+            "aiter scores no shard of the NVFP4 index beside the NVFP4 K/V pool "
+            "(ATOM_M3_SPARSE_KV_NVFP4)"
+        )
+    return None
+
+
 def every_attention_layer_sparse(text_config) -> bool:
     """Whether every attention layer is an indexed sparse one (MiniMax-M3.1).
 
@@ -146,12 +157,9 @@ def _nvfp4_pool_refusal(config) -> str | None:
     if config.kv_cache_dtype != "fp8":
         # the --kv-cache-dtype fp4 / nvfp4 page formats are another layout
         return f"it needs --kv-cache-dtype fp8, got {config.kv_cache_dtype}"
-    if config.index_cache_dtype in FP4_CACHE_DTYPES:
-        # an FP4 index page pairs with the FP4 K/V page formats
-        return (
-            "it needs an fp8 or bf16 index cache, got --index-cache-dtype "
-            f"{config.index_cache_dtype}"
-        )
+    if config.index_cache_dtype == "fp4":
+        # aiter has no gfx1250 scorer for MXFP4 index pages
+        return "it needs an fp8, bf16 or nvfp4 index cache, got --index-cache-dtype fp4"
     if config.kv_cache_block_size != SPARSE_BLOCK_SIZE:
         return (
             f"it needs --block-size {SPARSE_BLOCK_SIZE}, got "
@@ -187,6 +195,34 @@ def _nvfp4_pool_refusal(config) -> str | None:
     if reuses_index_topk(text):
         # such a layer writes its K/V without the index columns
         return "it does not cover layers that reuse another layer's top-k"
+    if config.index_cache_dtype == "nvfp4":
+        return _nvfp4_pool_index_refusal(config, kv_heads)
+    return None
+
+
+def _nvfp4_pool_index_refusal(config, index_heads: int) -> str | None:
+    """Why ``--index-cache-dtype nvfp4`` cannot run beside the NVFP4 K/V pool on a rank
+    of ``index_heads`` index heads, or None: what aiter's gfx1250 scorers do not take.
+    """
+    import torch
+    from aiter.ops.flydsl.index_score_decode import MAX_ROWS
+
+    index = "with --index-cache-dtype nvfp4 it"
+    if config.torch_dtype != torch.bfloat16:  # their query's dtype
+        return f"{index} needs a bfloat16 model, got {config.torch_dtype}"
+    if (
+        config.decode_context_parallel_size > 1
+        or config.prefill_context_parallel_size > 1
+    ):
+        # they read a rank's keys as the whole context, like the FP4 pages' on gfx950
+        return f"{index} does not run under decode or prefill context parallelism"
+    spec = config.speculative_config
+    queries = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+    if index_heads * queries > MAX_ROWS:
+        return (
+            f"{index} takes {MAX_ROWS} (index head, query token) pairs a request in a "
+            f"decode step, got {index_heads} x {queries}: lower --num-speculative-tokens"
+        )
     return None
 
 
@@ -209,7 +245,8 @@ def validate_runtime_config(config):
       among them KV offload or ``--kv-transfer-config`` only where every transport is
       registered with ``moves_nvfp4_planes``. It runs under fp8 dtypes, so the MoRIIO rule
       below admits it: its regions name its layout, and a peer without the pool is refused
-      at the handshake.
+      at the handshake. An NVFP4 index beside it (gfx1250) has these rules in place of the
+      ones above, and `_nvfp4_pool_index_refusal`'s.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
     with fp8 index keys and no speculative draft is admitted; any other dtype is
@@ -225,7 +262,9 @@ def validate_runtime_config(config):
     from atom.config import is_plugin_mode
 
     kv, index = config.kv_cache_dtype, config.index_cache_dtype
-    if kv not in FP4_CACHE_DTYPES and index not in FP4_CACHE_DTYPES:
+    if envs.ATOM_M3_SPARSE_KV_NVFP4 or (
+        kv not in FP4_CACHE_DTYPES and index not in FP4_CACHE_DTYPES
+    ):
         return
     if is_plugin_mode():
         raise ValueError(
@@ -252,8 +291,9 @@ def validate_runtime_config(config):
             f"--kv-cache-dtype {kv} needs --index-cache-dtype {kv}, got {index}"
         )
     if index == "nvfp4" and kv != "nvfp4":
-        # the NVFP4 index feeds the NVFP4 sparse attention only: there is no emit of
-        # the page-16 table from it, and no run of it beside another KV is wired
+        # without the pool above, the NVFP4 index feeds the NVFP4 sparse attention only:
+        # there is no emit of the page-16 table from it, and no run of it beside another
+        # KV is wired
         raise ValueError(
             f"--index-cache-dtype nvfp4 needs --kv-cache-dtype nvfp4, got {kv}"
         )

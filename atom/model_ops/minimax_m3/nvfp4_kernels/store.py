@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The NVFP4 sparse K/V writer (MiniMax-M3, ``ATOM_M3_SPARSE_KV_NVFP4=1``).
+"""The NVFP4 writer of MiniMax-M3's sparse K/V (``ATOM_M3_SPARSE_KV_NVFP4=1``) and of
+the index keys beside them (``--index-cache-dtype nvfp4``).
 
 One cached K or V row (one head of one token, head dim D = 128) is two planes of
 the same page-128 block:
@@ -15,16 +16,21 @@ This is the NVFP4 (MSA-v1) row layout aiter's paged decode reads, 72 bytes per h
 and token against 132 for FP8 with its fp32 scale, quantized per 16 elements as
 ``scale = e4m3(amax / 6)`` with codes rounded half-to-even, saturating at 6.
 
+An index key, one a token, is encoded the same way, in the pages of
+:func:`~atom.model_ops.minimax_m3.nvfp4_pages.index_page_views`.
+
 The fused qk-norm / rope / cache kernel (aiter ``fused_qknorm_idxrqknorm``) only
-writes model-dtype or FP8 K/V. It writes this step's K and V, in the model dtype,
-into a token-major staging buffer (``slot_mapping`` = token number), and
-:func:`kv_nvfp4_store` quantizes them into the paged NVFP4 planes at the step's
-real slots.
+writes model-dtype or FP8 rows on gfx1250. It writes this step's, in the model dtype,
+into token-major staging buffers (``slot_mapping`` = token number), and
+:func:`kv_nvfp4_store` and :func:`index_nvfp4_store` quantize them into the cache at the
+step's real slots.
 """
 
 import torch
 import triton
 import triton.language as tl
+
+from atom.model_ops.minimax_m3.nvfp4_pages import index_page_views
 
 
 @triton.jit
@@ -144,4 +150,22 @@ def kv_nvfp4_store(
     )
     _nvfp4_store(
         kv_stage[:, 1], strides, num_heads, head_dim, slot_mapping, v_payload, v_scale
+    )
+
+
+def index_nvfp4_store(
+    stage: torch.Tensor,  # [stage_pages, PAGE, D] model dtype, token-major
+    slot_mapping: torch.Tensor,  # [tokens]
+    pages: torch.Tensor,  # [blocks, INDEX_PAGE_BYTES] uint8
+) -> None:
+    """Quantize this step's staged index keys into the NVFP4 index pages."""
+    data, scale = index_page_views(pages)
+    _nvfp4_store(
+        stage,
+        (stage.stride(0), stage.stride(1), 0),
+        1,
+        stage.shape[2],
+        slot_mapping,
+        data.unsqueeze(1),
+        scale.unsqueeze(1),
     )

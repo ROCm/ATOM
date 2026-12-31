@@ -93,7 +93,7 @@ def test_the_pool_is_admitted(check, fields):
         ({"plugin_mode": True}, "vLLM/SGLang bridges"),
         ({"kv_cache_dtype": "nvfp4"}, "needs --kv-cache-dtype fp8, got nvfp4"),
         ({"kv_cache_dtype": "bf16"}, "needs --kv-cache-dtype fp8, got bf16"),
-        ({"index_cache_dtype": "nvfp4"}, "got --index-cache-dtype nvfp4"),
+        ({"index_cache_dtype": "fp4"}, "got --index-cache-dtype fp4"),
         ({"text": {"use_index_cache": True, "index_topk_freq": 4}}, "top-k"),
         # 256 is what the fp8 cache takes beside 128; 16 is the flag's default.
         ({"kv_cache_block_size": 256}, "needs --block-size 128, got 256"),

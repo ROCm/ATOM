@@ -1283,6 +1283,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     # decode call then parks ``(codes, scales, rows)`` in ``oproj_input_result``.
     writes_oproj_input = False
     oproj_input_result = None
+    # Whether the index cache is the NVFP4 one beside the NVFP4 K/V pool (gfx1250): its
+    # keys are staged and stored with the pool's K/V, and aiter scores them with a bf16
+    # query. The NVFP4 index of ``--kv-cache-dtype nvfp4`` (gfx950) is written by the
+    # fused kernel itself and read through the step's `index_scorer`.
+    pool_index = False
 
     @staticmethod
     def qkv_fields(
@@ -1394,10 +1399,13 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         if envs.ATOM_M3_SPARSE_KV_NVFP4:  # under --kv-cache-dtype fp8
             self.kv_layout = TOKEN_NVFP4
             self._select_page_kwargs = {"pages_per_block": 1, "block_page_stride": 1}
-            # The step's K/V in the model dtype, bound with the cache by
-            # TokenNvfp4Layout.bind.
+            if self.index_cache_dtype == "nvfp4":
+                self.pool_index = self._select_page_kwargs["pool_index"] = True
+            # The step's K/V, and its NVFP4 index's keys, in the model dtype, bound
+            # with the cache by TokenNvfp4Layout.bind.
             self.kv_stage: torch.Tensor | None = None
             self.kv_stage_slots: torch.Tensor | None = None
+            self.index_stage: torch.Tensor | None = None
         elif self.kv_cache_dtype == "fp4":
             from atom.model_ops.minimax_m3.mxfp4_pages import Mxfp4KvLayout
             from atom.model_ops.minimax_m3.sparse_attn_mxfp4 import sparse_pa_mxfp4
@@ -1465,7 +1473,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                                               the NVFP4 K/V pool the step's stage, from
                                               which ``kv_nvfp4_store`` writes the pool's
                                               data and scale planes
-          * normed+roped index_k           -> index_cache (page-128, or FP4 pages)
+          * normed+roped index_k           -> index_cache (page-128, or FP4 pages); an
+                                              NVFP4 index beside that pool goes through
+                                              a stage as well (``index_nvfp4_store``)
           * fp8 per-token dequant scales   -> k_scale / v_scale (fp8 SHUFFLE only;
                                               FP4 pages carry their own scales)
         and outputs the normed+roped main ``q`` (returned in the parent 7-tuple)
@@ -1542,6 +1552,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
         fused_k_cache, fused_v_cache = k_cache, v_cache
         fused_kv_slot_mapping = slot_mapping
+        fused_index_cache = fused_index_slot_mapping = None  # no index branch
+        if not self.skip_index_topk:
+            fused_index_cache, fused_index_slot_mapping = self.index_cache, slot_mapping
         if nvfp4_pool:
             # The writer lands the step's K/V in the model dtype in the token-major
             # stage, and kv_nvfp4_store quantizes them into the pool below. Only the
@@ -1553,6 +1566,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             fused_kv_block_size = SPARSE_BLOCK_SIZE
             kv_cache_dtype = "auto"
             fused_k_scale = fused_v_scale = None
+            if self.pool_index:  # the index keys likewise
+                fused_index_cache = self.index_stage[: len(kv_stage)]
+                fused_index_slot_mapping = fused_kv_slot_mapping
+                fused_index_cache_dtype = "auto"
         elif self.kv_cache_dtype in FP4_CACHE_DTYPES:
             fused_kv_block_size = SPARSE_BLOCK_SIZE
         else:
@@ -1562,7 +1579,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # records it, so a reusing layer finds what a producing layer stored
         index_q_dtype = (
             torch.float8_e4m3fn
-            if self.index_cache_dtype in FP4_CACHE_DTYPES
+            if self.index_cache_dtype in FP4_CACHE_DTYPES and not self.pool_index
             else qkv.dtype
         )
 
@@ -1632,11 +1649,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             fused_kv_slot_mapping,
             fused_k_cache,
             fused_v_cache,
-            None if self.skip_index_topk else self.index_cache,
+            fused_index_cache,
             fused_kv_block_size,
             q_out,
             index_q,
-            None if self.skip_index_topk else slot_mapping,
+            fused_index_slot_mapping,
             kv_cache_dtype=kv_cache_dtype,
             index_cache_dtype=fused_index_cache_dtype,
             k_scale=fused_k_scale,
@@ -1645,11 +1662,16 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             skip_index_branch=self.skip_index_topk,
         )
         if nvfp4_pool:
-            from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
+            from atom.model_ops.minimax_m3.nvfp4_kernels.store import (
+                index_nvfp4_store,
+                kv_nvfp4_store,
+            )
 
             kv_nvfp4_store(
                 self.kv_stage, slot_mapping, k_cache, k_scale, v_cache, v_scale
             )
+            if self.pool_index:
+                index_nvfp4_store(self.index_stage, slot_mapping, self.index_cache)
 
         q = q_out.view(-1, self.num_heads, self.head_dim)
         self._stash_index_q(index_q, num_tokens, index_q_dtype, qkv.device)
@@ -1852,10 +1874,10 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             }
 
     def _index_scorer(self, sparse_metadata):
-        """The step's FP4 index scorer record, None for any other index cache; a layer
-        of an FP4 index whose metadata has none raises (Triton would read uint8 pages).
-        """
-        if self.index_cache_dtype not in FP4_CACHE_DTYPES:
+        """The step's FP4 index scorer record, None for any other index cache and for
+        the pool's NVFP4 one; a layer of another FP4 index whose metadata has none raises
+        (Triton would read uint8 pages)."""
+        if self.index_cache_dtype not in FP4_CACHE_DTYPES or self.pool_index:
             return None
         if sparse_metadata.index_scorer is None:
             raise ValueError(

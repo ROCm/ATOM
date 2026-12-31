@@ -12,7 +12,9 @@ one request's rows at a time -- and then share a selector. A bf16 / fp8 index ca
 is scored by the Triton kernels here; an FP4 one (``--index-cache-dtype fp4`` for MXFP4,
 ``nvfp4`` for NVFP4) by aiter's FlyDSL scorers, which write the same fp32 block scores
 (see :func:`minimax_m3_index_topk_decode` for their layout). The selector after either
-is this module's Triton one, or aiter's per-row one where it is cheaper.
+is this module's Triton one, or aiter's per-row one where it is cheaper. On gfx1250 the
+NVFP4 pages, beside the NVFP4 K/V pool, have aiter scorers of their own, the decode one
+with its selector (`_pool_index_ops`).
 
 Index-K cache layout: ``(num_blocks, 128, idx_head_dim)`` for bf16 / fp8, uint8
 ``(num_blocks, 8704)`` MXFP4 pages or ``(num_blocks, 9216)`` NVFP4 pages otherwise. The
@@ -70,6 +72,24 @@ def _fp4_index_ops(index_scorer):
         page_views,
         ops.minimax_m3_index_score_prefill_fp4_flydsl,
         ops.minimax_m3_index_score_fp4_flydsl,
+    )
+
+
+@functools.cache
+def _pool_index_ops():
+    """aiter's prefill scorer, decode scorer + selector and the latter's score plane, over
+    NVFP4 index pages on gfx1250 (ROCm/aiter#8458, #8817). Imported on first use, like
+    `flydsl_ops`; no fallback: nothing else here reads those pages there."""
+    from aiter.ops.flydsl.index_score_decode import (
+        index_topk_decode_nvfp4,
+        index_topk_decode_score_plane,
+    )
+    from aiter.ops.flydsl.index_score_prefill import index_score_prefill_nvfp4
+
+    return (
+        index_score_prefill_nvfp4,
+        index_topk_decode_nvfp4,
+        index_topk_decode_score_plane,
     )
 
 
@@ -1626,6 +1646,7 @@ def minimax_m3_index_topk(
     n_valid_column_per_row: torch.Tensor | None = None,
     pages_per_block: int = PAGES_PER_SPARSE_BLOCK,
     index_scorer=None,
+    pool_index: bool = False,
 ):
     """Index block-score + top-k selection. block_size_q == 1 (per-token).
 
@@ -1638,6 +1659,9 @@ def minimax_m3_index_topk(
     ``block_page_stride`` describe the emitted block table: 8 / 8 page-16 SHUFFLE,
     1 / 1 MXFP4 KV and the NVFP4 K/V pool (the KV of ``--kv-cache-dtype nvfp4`` takes
     the logical block ids, no emitted table).
+
+    With ``pool_index``, and no ``index_scorer``, ``index_kv_cache`` is the NVFP4 pages
+    beside the NVFP4 K/V pool: aiter's gfx1250 scorer reads them, with a bf16 query.
 
     Returns topk_idx [num_kv_heads, total_q, topk] of 0-indexed block ids
     (right-padded with -1). M3 has num_idx_heads == num_kv_heads, so the
@@ -1687,6 +1711,18 @@ def minimax_m3_index_topk(
                 num_idx_heads, total_q, max_block
             ),
         )
+    elif pool_index:
+        score = _pool_index_prefill_score(
+            idx_q,
+            index_kv_cache,
+            block_table,
+            cu_seqlens_q,
+            seq_lens,
+            prefix_lens,
+            max_query_len,
+            max_block,
+            sm_scale,
+        )
     else:
         score = _triton_prefill_score(
             idx_q,
@@ -1734,6 +1770,97 @@ def minimax_m3_index_topk(
         pages_per_block=pages_per_block,
     )
     return (topk_idx, *emit_out) if emit_out else topk_idx
+
+
+def _pool_index_prefill_score(
+    idx_q,
+    pages,
+    block_table,
+    cu_seqlens_q,
+    seq_lens,
+    prefix_lens,
+    max_query_len,
+    max_block,
+    sm_scale,
+):
+    """The block scores of `_triton_prefill_score`, read by aiter from the NVFP4 pages
+    beside the NVFP4 K/V pool. The chunk is the FP8 index's, whose page traffic has the
+    same pattern; aiter clamps it, and no score depends on it."""
+    total_q, num_idx_heads, _ = idx_q.shape
+    score = torch.empty(
+        (num_idx_heads, total_q, max_block), dtype=torch.float32, device=idx_q.device
+    )
+    chunk_blocks = _prefill_score_config(
+        get_gfx_runtime(),
+        True,
+        max_query_len,
+        max_block,
+        cu_seqlens_q.shape[0] - 1,
+        num_idx_heads,
+        _compute_units(
+            idx_q.device.index
+            if idx_q.device.index is not None
+            else torch.cuda.current_device()
+        ),
+    ).chunk_blocks
+    score_prefill, _, _ = _pool_index_ops()
+    score_prefill(
+        idx_q,
+        *nvfp4_page_views(pages),
+        score,
+        block_table,
+        cu_seqlens_q,
+        seq_lens,
+        prefix_lens,
+        sm_scale,
+        max_query_len,
+        chunk_blocks,
+    )
+    return score
+
+
+def _pool_index_decode_topk(
+    idx_q,
+    pages,
+    block_table,
+    seq_lens,
+    max_block,
+    max_query_len,
+    sm_scale,
+    topk_idx,
+    init_blocks,
+    local_blocks,
+    emit_out,
+    pages_per_block,
+    block_page_stride,
+):
+    """aiter's decode indexer over the NVFP4 pages beside the NVFP4 K/V pool: the block
+    scores, then on them the selection of `_topk_index_packed_kernel` in its order, and
+    its emission. What it launches follows from the shapes alone, so a graph can capture
+    it."""
+    _, topk_decode, score_plane = _pool_index_ops()
+    total_q, num_idx_heads, _ = idx_q.shape
+    emit = {}
+    if emit_out is not None:
+        emit = {
+            "sparse_bt": emit_out[0],
+            "sparse_ctx": emit_out[1],
+            "pages_per_block": pages_per_block,
+            "block_page_stride": block_page_stride,
+        }
+    topk_decode(
+        idx_q,
+        *nvfp4_page_views(pages),
+        score_plane(num_idx_heads, total_q, max_block, idx_q.device),
+        block_table,
+        seq_lens,
+        sm_scale,
+        max_query_len,
+        topk_idx,
+        init_blocks,
+        local_blocks,
+        **emit,
+    )
 
 
 def _triton_prefill_score(
@@ -2068,11 +2195,13 @@ def minimax_m3_index_topk_decode(
     n_valid_column_per_row: torch.Tensor | None = None,
     pages_per_block: int = PAGES_PER_SPARSE_BLOCK,
     index_scorer=None,
+    pool_index: bool = False,
 ):
     """Decode index block-score + top-k, both split-K (cudagraph-safe).
 
-    ``index_scorer`` (here with the step's work map) and ``pages_per_block`` as in
-    :func:`minimax_m3_index_topk`. The FP4 scorers take an e4m3 query (the NVFP4 one
+    ``index_scorer`` (here with the step's work map), ``pool_index`` (here aiter selects
+    as well) and ``pages_per_block`` as in :func:`minimax_m3_index_topk`. The scorers of
+    an ``index_scorer`` take an e4m3 query (the NVFP4 one
     widens it to bf16); the record's ``max_block`` must not move between graph replays
     (the map's rows are its grid).
 
@@ -2117,6 +2246,24 @@ def minimax_m3_index_topk_decode(
         idx_q.device,
         pages_per_block,
     )
+
+    if pool_index:
+        _pool_index_decode_topk(
+            idx_q,
+            index_kv_cache,
+            block_table,
+            seq_lens,
+            max_block,
+            max_query_len,
+            sm_scale,
+            topk_idx,
+            init_blocks,
+            local_blocks,
+            emit_out,
+            pages_per_block,
+            block_page_stride,
+        )
+        return (topk_idx, *emit_out) if emit_out else topk_idx
 
     if index_scorer is not None:
         score = minimax_m3_index_score_decode(
