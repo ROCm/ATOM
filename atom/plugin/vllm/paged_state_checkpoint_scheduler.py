@@ -40,7 +40,8 @@ class StateCheckpointPlacement:
     ``_record_checkpoint_demand``, ``checkpoint_cut`` and
     ``checkpointers_at`` for a PAGE checkpoint (``successor_room = 0``, not
     readable mid-step), at the family's block size; generation uses the
-    unaimed spacing rule (``decode_keeps``).
+    unaimed spacing rule (``decode_keeps``). Native alone applies
+    ``ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS``; this class does not read it.
 
     ``interval``: >0 a rung every N tokens, 0 no state checkpoint is published (so no
     prefix hit: vLLM reports one only with every state checkpoint group cached; the

@@ -476,7 +476,8 @@ class BlockManager:
         )
         if envs.is_set("ATOM_STATE_CHECKPOINT_DEMAND"):
             self.state_checkpoint_demand = envs.ATOM_STATE_CHECKPOINT_DEMAND
-        # Demands that would save less than this place no rung.
+        # Smallest gap from the resume point that gets a demand rung. A checkpoint the
+        # same prefill leaves in between is not counted, so the rung can save less.
         self.state_checkpoint_demand_min_tokens = (
             envs.ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS
         )

@@ -3197,8 +3197,8 @@ class TestDemandDrivenCheckpoints:
     def test_a_gap_under_the_minimum_places_no_rung(
         self, monkeypatch, prompt, chunk, least, rungs
     ):
-        """`ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS` is held against what the rung
-        would save: from where the prompt resumes to where the rung is kept."""
+        """`ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS` is held against the rung's gap:
+        from where the prompt resumes to where the rung is kept."""
         monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(least))
         bm = make_block_manager(demand_config())
         bm.align_anchor_to_tier_chunk(chunk)
@@ -4937,6 +4937,8 @@ def forward_midstep(bm: BlockManager, seq: Sequence) -> list[int]:
         (CONTINUATION, 8, 9, 44, [48]),
         # The interval's rung is at 16 too: its image stays, whatever the minimum.
         (PROMPT[:16] + list(range(900, 916)), 12, 13, 16, [12, 24]),
+        # The prompt-end anchor is at 28 too: its image stays, whatever the minimum.
+        (PROMPT[:36], 8, 25, 28, [16, 24]),
     ],
 )
 def test_the_demand_minimum_is_held_after_a_midstep_snap(
