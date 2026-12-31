@@ -78,6 +78,7 @@ class StatusWriter:
     gh: GitHub
     dry_run: bool = False  # decide and report, write nothing
     written: int = 0
+    prefix: str = PREVIEW
 
     def write(
         self,
@@ -88,7 +89,7 @@ class StatusWriter:
         target_url: str,
     ) -> str:
         state, description = status
-        text = (PREVIEW + description)[:_DESCRIPTION_LIMIT]
+        text = (self.prefix + description)[:_DESCRIPTION_LIMIT]
         if current.get(context) == (state, text):
             return "unchanged"
         self.written += 1

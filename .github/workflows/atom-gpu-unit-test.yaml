@@ -9,10 +9,9 @@ name: ATOM GPU Unit Test
 # (run_unit_tests.sh says why). No suite skips a test for a missing GPU or
 # GPU stack, so a test runs in exactly one of them.
 #
-# Internal PRs run automatically on matching paths. New pushes cancel older
-# direct runs. Forks wait for maintain/admin approval of the current head.
-# Recheck after queueing and before reporting. Serialize trusted events for
-# each PR from policy lookup through the last status write.
+# Internal PRs deliberately bypass the heavy-CI gate. This suite takes
+# minutes, and waiting for approval let the tests rot. A newer push
+# replaces a pending or running one. Forks require approval on the head.
 on:
   push:
     branches: [main]
@@ -28,7 +27,7 @@ on:
       - .github/scripts/gpu_host_health_check.sh
       - .github/scripts/download_aiter_wheel.sh
       - .github/scripts/install_aiter_wheel.sh
-      - .github/scripts/fork_gpu.py
+      - .github/scripts/ci_gate/**
       - .github/actions/docker-auth/**
       - .github/actions/setup-gpu-container/**
       - .github/workflows/atom-gpu-unit-test.yaml
@@ -49,7 +48,7 @@ concurrency:
       github.event_name == 'workflow_run' && format('fork-{0}', github.event.workflow_run.display_title) ||
       github.event_name == 'pull_request_target' && format('fork-review-relay #{0}', github.event.pull_request.number) ||
       github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   ATOM_BASE_IMAGE: rocm/atom-dev:latest
@@ -80,7 +79,7 @@ jobs:
           fi
 
   fork-policy:
-    if: github.event_name == 'workflow_run' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.fork)
+    if: github.event_name == 'workflow_run' || (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.id != github.event.repository.id)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -99,23 +98,8 @@ jobs:
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/fork_gpu.py
-      - if: steps.check.outputs.head
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ steps.check.outputs.head }}
-          DECISION: ${{ steps.check.outputs.state }}
-        run: |
-          state=pending
-          case "$DECISION" in
-            wait) message="Waiting for a maintainer to approve this commit" ;;
-            run) message="Approved; GPU tests requested" ;;
-            skip) message="No GPU test paths changed"; state=success ;;
-            *) exit 1 ;;
-          esac
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-            -f context="Fork GPU unit tests" -f state="$state" -f description="$message" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        working-directory: .github/scripts
+        run: python3 -m ci_gate.fork_gpu
 
   gpu-unit-tests:
     name: GPU unit tests
@@ -152,14 +136,17 @@ jobs:
         timeout-minutes: 3
         run: bash .gpu-host-health/.github/scripts/gpu_host_health_check.sh
 
-      - name: Kill all Docker containers and clean up workspace
+      - name: Kill Docker containers on direct runs
         if: env.FORK_MERGE == ''
         run: |
           containers=$(docker ps -q)
           if [ -n "$containers" ]; then
             docker kill $containers || true
           fi
-          docker run --rm -v "${GITHUB_WORKSPACE:-$PWD}":/workspace -w /workspace "${ATOM_BASE_IMAGE}" bash -lc "find /workspace -mindepth 1 -delete" || true
+
+      - name: Remove root-owned workspace files before checkout
+        run: |
+          docker run --rm -v "${GITHUB_WORKSPACE:-$PWD}":/workspace -w /workspace "${ATOM_BASE_IMAGE}" bash -lc "find /workspace -mindepth 1 -delete"
 
       - name: Checkout ATOM repo
         uses: actions/checkout@v6
@@ -202,7 +189,6 @@ jobs:
         run: |
           set -euo pipefail
           git ls-files -z | tar --null --no-recursion -T - -cf - | docker cp - "$CONTAINER_NAME:/workspace"
-          docker cp .github/scripts "$CONTAINER_NAME:/trusted-scripts"
 
       - name: Install ATOM and the test dependencies
         run: |
@@ -228,7 +214,13 @@ jobs:
         if: env.FORK_MERGE != ''
         run: |
           docker exec "$CONTAINER_NAME" bash -ec '
-            pip install "setuptools>=61" wheel "setuptools_scm[toml]>=6.2"
+            cd /workspace
+            python - <<"PY"
+          import subprocess, sys, tomllib
+          with open("pyproject.toml", "rb") as f:
+              requires = tomllib.load(f)["build-system"]["requires"]
+          subprocess.check_call([sys.executable, "-m", "pip", "install", *requires])
+          PY
             pip uninstall -y atom
             find /workspace -mindepth 1 -delete
           '
@@ -246,7 +238,8 @@ jobs:
           RECHECK_PR: ${{ needs.fork-policy.outputs.number }}
           HEAD_SHA: ${{ needs.fork-policy.outputs.head }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I .github/scripts/fork_gpu.py
+        working-directory: .github/scripts
+        run: python3 -m ci_gate.fork_gpu
       - name: Install the approved candidate offline
         if: env.FORK_MERGE != ''
         run: |
@@ -262,7 +255,6 @@ jobs:
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
           docker exec "$CONTAINER_NAME" bash -ec '
-            git config --global --add safe.directory /workspace
             pip install --no-index --no-deps --no-build-isolation -e ".[tracing,grpc,test]"
           '
 
@@ -274,7 +266,6 @@ jobs:
         run: |
           scripts=.github/scripts
           if [[ -n "$FORK_MERGE" ]]; then
-            scripts=/trusted-scripts
             marker=$(cat /proc/sys/kernel/random/uuid)
             echo "::stop-commands::$marker"
             trap 'echo "::$marker::"' EXIT
@@ -325,16 +316,12 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - name: Verify the approved head independently of main advancing
+      - name: Recheck approval and report the tested merge
         env:
           RECHECK_PR: ${{ needs.fork-policy.outputs.number }}
           HEAD_SHA: ${{ needs.fork-policy.outputs.head }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I .github/scripts/fork_gpu.py
-      - name: Report the tested merge on its approved head
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ needs.fork-policy.outputs.head }}
           MERGE_SHA: ${{ needs.fork-policy.outputs.merge }}
           RESULT: ${{ needs.gpu-unit-tests.result }}
-        run: python3 -I .github/scripts/fork_gpu.py --report
+        working-directory: .github/scripts
+        run: python3 -m ci_gate.fork_gpu

@@ -15,6 +15,7 @@ from .decide import (
     Job,
     PullRequest,
     Run,
+    is_authorized,
     run_definition,
     speaks_for,
 )
@@ -70,6 +71,29 @@ def load_pr(gh: GitHub, number: int) -> PrState | None:
         if again is not None and again["headRefOid"] == node["headRefOid"]:
             return _pr_state(gh, number, node, changed)
     raise GitHubError(0, f"pull {number}", "its head kept moving while it was read")
+
+
+def approved_head(gh: GitHub, pr: PullRequest) -> bool:
+    """Require the shared approval decision plus a write review of this SHA."""
+    # GitHub can retain a stale approval across pushes. Also require a
+    # qualifying review on the exact commit that will enter the GPU pool.
+    if pr.draft or not is_authorized(pr):
+        return False
+    reviews = gh.rest_pages(
+        f"repos/{gh.repo}/pulls/{pr.number}/reviews", None, {}, 10000
+    )
+    if len(reviews) >= 10000:
+        raise ValueError("Review history truncated")
+    for review in reversed(reviews):
+        if review["state"] != "APPROVED" or review["commit_id"] != pr.head_sha:
+            continue
+        if not review.get("user"):
+            continue
+        login = review["user"]["login"]
+        role = gh.rest_optional(f"repos/{gh.repo}/collaborators/{login}/permission")
+        if role and role["user"]["permissions"]["push"]:
+            return True
+    return False
 
 
 def _pr_node(gh: GitHub, number: int) -> dict | None:
