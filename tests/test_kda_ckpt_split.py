@@ -242,7 +242,7 @@ def call_builder(k3, targets, batch, monkeypatch, off_main=True):
     transfers, make_tensor = [], torch.tensor
 
     def record(values, **kwargs):
-        if "device" in kwargs:
+        if "device" in kwargs or "pin_memory" in kwargs:
             transfers.append(len(values))
         return make_tensor(values, **kwargs)
 
@@ -261,8 +261,12 @@ def heads_only(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("no_wait", ["0", "1"])
 @pytest.mark.parametrize("split_on", [False, True])
-def test_the_builder_adds_the_blocks_to_its_one_transfer(split_on, monkeypatch, k3):
+def test_the_builder_adds_the_blocks_to_its_one_transfer(
+    split_on, no_wait, monkeypatch, k3
+):
+    monkeypatch.setenv("ATOM_GDN_PREFILL_NO_WAIT", no_wait)
     if not split_on:
         heads_only(monkeypatch)
     targets = [(1, 9, 1024, 0, 4), (0, 8, 512, 1, 3)]
@@ -271,6 +275,10 @@ def test_the_builder_adds_the_blocks_to_its_one_transfer(split_on, monkeypatch, 
 
     assert len(transfers) == 1
     split = got.pop("kda_split", None)
+    host = got.pop("kda_cu_cpu", None)
+    assert (host is None) == (split_on or no_wait == "0")
+    if host is not None:
+        assert host.dtype == torch.int32 and host.tolist() == got["kda_cu"].tolist()
     # The heads' rows stay in the one transfer either way.
     assert got["kda_cu"].tolist() == [0, 512, 1537, 2561]
     assert sorted(got) == sorted(
@@ -524,6 +532,7 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
         with monkeypatch.context() as patch:
             if on == "0":
                 heads_only(patch)
+            patch.setenv("ATOM_GDN_PREFILL_NO_WAIT", "1")
             ckpt, _ = call_builder(k3, targets, batch, patch)
         assert ("kda_split" in ckpt) == (on == "1")
         meta = SimpleNamespace(
@@ -549,13 +558,14 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
             q, k, v, gate, beta, initial, meta, x, conv, pool, meta.kda_route
         )
         left[on] = (out[:, : cu[-1]], pool, conv)
+        # Each FlashKDA block, and the head re-run, gets its bounds on the host
+        # too: no sync.
+        for kw in chunk_calls:
+            host = kw["cu_seqlens_cpu"]
+            assert host.device.type == "cpu" and host.dtype == torch.int32
+            assert host.tolist() == kw["cu_seqlens"].tolist()
         if on == "1":
-            # Each FlashKDA block gets its bounds on the host too: no sync.
             assert chunk_calls or case == "tail-rows"
-            for kw in chunk_calls:
-                host = kw["cu_seqlens_cpu"]
-                assert host.device.type == "cpu" and host.dtype == torch.int32
-                assert host.tolist() == kw["cu_seqlens"].tolist()
         else:
             # Main's route leaves the pool keywords at aiter's defaults.
             assert chunk_calls and all(is_main_call(kw) for kw in chunk_calls)
@@ -600,6 +610,7 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
     def gathered(pool, idx, has):
         return pool[idx] * has.view(-1, 1, 1, 1)
 
+    host = torch.tensor([0, 5, T], dtype=torch.int32)
     left = {}
     for route in ("main", "paged"):
         off_main = route == "paged"
@@ -609,7 +620,8 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
         meta = SimpleNamespace(
             non_spec_state_indices_tensor=torch.tensor(slots, dtype=torch.int32),
             non_spec_state_indices_in_tensor=None,
-            non_spec_query_start_loc=torch.tensor([0, 5, T], dtype=torch.int32),
+            non_spec_query_start_loc=host.clone(),
+            non_spec_query_start_loc_cpu=host,
             has_initial_state=has,
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
@@ -631,6 +643,7 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
         )
         left[route] = (out, pool, conv)
         [kw] = chunk_calls
+        assert kw["cu_seqlens_cpu"] is host
         if route == "main":
             assert is_main_call(kw)
         else:  # the kernels read and write the pool's slots

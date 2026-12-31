@@ -547,7 +547,9 @@ def test_prefill_and_empty_steps_keep_existing_behavior(modules, monkeypatch, pr
         modules.ops, "gather_kda_initial_state", lambda s, *args: s[:3].clone()
     )
     monkeypatch.setattr(
-        c.attn, "_run_kda", lambda q, k, v, g, b, s, *args: (torch.full_like(q, 3), s)
+        c.attn,
+        "_run_kda",
+        lambda q, k, v, g, b, s, *args, **kw: (torch.full_like(q, 3), s),
     )
     out = c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.conv) == int(prefill)
