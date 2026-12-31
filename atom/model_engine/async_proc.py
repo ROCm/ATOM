@@ -131,7 +131,9 @@ class AsyncIOProc:
 
     # Function names whose output goes to the KV channel instead of primary
     _KV_FUNC_NAMES = frozenset(["async_proc_aggregation"])
-    # Forwards this rank has run, for `recv_side_kv`.
+    # Whether it has a side channel, and the forwards it has run for it
+    # (`recv_side_kv`).
+    _side_kv = False
     _num_forwards = 0
     # With a side channel: a lock that keeps its `process_kvconnector_output`
     # apart from the RPC loop's, and the failure the RPC loop raises for it.
@@ -228,6 +230,7 @@ class AsyncIOProc:
         self.runners: list[object] = []
         self.runners = [runner_class(rank, *args, **kwargs)]
         if side_kv_addr is not None:
+            self._side_kv = True
             self._kv_meta_lock = threading.Lock()
             threading.Thread(
                 target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
@@ -349,7 +352,8 @@ class AsyncIOProc:
                             out = func(*call_args)
                     else:
                         out = func(*call_args)
-                    self._num_forwards += func_name in _FORWARD_RPCS
+                    if self._side_kv:
+                        self._num_forwards += func_name in _FORWARD_RPCS
                 if need_barrier and self.all_ranks_barrier is not None:
                     try:
                         self.all_ranks_barrier.wait()
@@ -1057,7 +1061,8 @@ class AsyncIOProcManager:
                 ret = self.outputs_queue.get()
             if isinstance(ret, SystemExit):
                 raise ret
-            self._num_forwards += func_name in _FORWARD_RPCS
+            if self.side_kv_sockets:
+                self._num_forwards += func_name in _FORWARD_RPCS
             return ret
 
     def wake(self) -> None:

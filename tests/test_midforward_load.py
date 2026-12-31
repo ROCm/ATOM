@@ -547,6 +547,7 @@ class _WatchedProc(AsyncIOProc):
     def __init__(self, label):
         self.label, self.all_ranks_barrier = label, None
         self.receiver, self.waiting, self.looks = None, threading.Event(), 0
+        self._side_kv = True
 
     @property
     def _num_forwards(self):
@@ -693,6 +694,7 @@ def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it():
 def test_a_rank_counts_every_forward_it_runs():
     proc = object.__new__(AsyncIOProc)
     proc.label, proc.all_ranks_barrier = "rank 1", None
+    proc._side_kv = True
     proc.runners = [SimpleNamespace(dummy_execution=lambda: None, forward=lambda: None)]
     proc.get_func = Mock(
         side_effect=[("dummy_execution", []), ("forward", []), ("exit", [])]
@@ -724,3 +726,15 @@ def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
         proc.still_running = False
         mgr.side_kv_sockets[0].close(linger=0)
         ctx.term()
+
+
+def test_without_a_side_channel_no_forward_is_counted():
+    mgr = _manager()
+    mgr.outputs_queue.put_nowait("reply")
+    mgr.call_func("forward", "batch", wait_out=True)
+    proc = object.__new__(AsyncIOProc)
+    proc.label, proc.all_ranks_barrier = "rank 1", None
+    proc.runners = [SimpleNamespace(forward=lambda: None)]
+    proc.get_func = Mock(side_effect=[("forward", []), ("exit", [])])
+    proc.busy_loop()
+    assert (mgr._num_forwards, proc._num_forwards) == (0, 0)
