@@ -393,6 +393,8 @@ class CoreManager:
         self._engine_failed = Event()
         # Terminates engines a death left running (`_on_engine_rank_dead`).
         self._reaper: Thread | None = None
+        # Every survivor's SHUTDOWN frame and the process watch report a death.
+        self._reaper_lock = Lock()
         # A pipeline stage that dies leaves the head waiting on batches no
         # stage will finish, and a lockstep DP rank leaves its peers in a
         # collective with no partner, so either stops every engine too.
@@ -2912,21 +2914,26 @@ class CoreManager:
         if not self._stop_all_on_rank_death:
             self._shutdown_engine_core_rank(dp_rank)
             return
+        with self._reaper_lock:
+            if self._reaper is not None:
+                return  # an earlier report already stops every engine
+            # An engine reads SHUTDOWN only between steps, and one blocked on
+            # its dead peer never gets there: terminate what still runs after
+            # the grace. Started before it is published, as close() joins it.
+            reaper = Thread(
+                target=self._stop_engine_processes,
+                args=(time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S, True),
+                name=f"{self.label}-reap",
+                daemon=True,
+            )
+            reaper.start()
+            self._reaper = reaper
         logger.error(
             f"{self.label}: engine {dp_rank} died; stopping every engine, as "
             f"none can run without it"
         )
         for rank in range(len(self.input_sockets)):
             self._shutdown_engine_core_rank(rank)
-        # An engine reads SHUTDOWN only between steps, and one blocked on its
-        # dead peer never gets there: terminate what still runs after the grace.
-        self._reaper = Thread(
-            target=self._stop_engine_processes,
-            args=(time.monotonic() + envs.ATOM_SHUTDOWN_TIMEOUT_S, True),
-            name=f"{self.label}-reap",
-            daemon=True,
-        )
-        self._reaper.start()
 
     def _stop_engine_processes(
         self, deadline: float, unless_closed: bool = False

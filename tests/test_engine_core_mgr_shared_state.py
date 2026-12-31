@@ -321,6 +321,15 @@ class RankDeathTest(unittest.TestCase):
         mgr._on_engine_rank_dead(2)
         self.assertEqual(stopped, [])
 
+    def test_repeated_death_reports_start_one_reaper(self):
+        # Each survivor's SHUTDOWN frame and the process watch report again.
+        mgr, stopped = self._manager(enable_dwdp=False, pp=4)
+        with mock.patch("atom.model_engine.engine_core_mgr.Thread") as thread:
+            for rank in (2, 0, 1, 2):
+                mgr._on_engine_rank_dead(rank)
+        self.assertEqual(thread.call_count, 1)
+        self.assertEqual(stopped, [0, 1, 2, 3])
+
     def test_a_killed_engine_process_stops_every_rank_under_dwdp(self):
         # SIGKILL leaves no SHUTDOWN frame; only the process exit says so.
         import multiprocessing
