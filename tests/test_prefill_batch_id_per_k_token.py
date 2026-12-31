@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A prefill's `batch_id_per_k_token`, an entry a token of the step's whole context: the
-attention builder makes it where the model or its drafter gathers a cached prefix into
-dense K/V, and nowhere else. CPU."""
+"""A prefill's `batch_id_per_k_token`, an entry a token of the step's whole context, for
+the gather of a cached prefix into dense K/V. The AITER attention builder makes it for a
+cached prefix unless the model and its drafter both declare that they do not read it
+(`reads_dense_metadata`). CPU."""
 
 from types import SimpleNamespace
 
@@ -35,8 +36,7 @@ def m():
         (False, True, True),  # a draft that prefills by attention (EAGLE)
         (True, None, True),
         (True, False, True),
-        ("silent", None, True),  # one that does not say reads it
-        (False, "silent", True),
+        ("silent", None, True),  # a model that does not say reads it
     ],
 )
 def test_the_builder_asks_the_model_and_its_drafter(
@@ -51,7 +51,7 @@ def test_the_builder_asks_the_model_and_its_drafter(
     def says(answer):
         if answer == "silent":
             return SimpleNamespace()
-        return SimpleNamespace(reads_dense_prefill_metadata=answer)
+        return SimpleNamespace(reads_dense_metadata=answer)
 
     monkeypatch.setattr(m.Common, "__init__", stop)
     runner = SimpleNamespace(
@@ -65,7 +65,7 @@ def test_the_builder_asks_the_model_and_its_drafter(
     builder = object.__new__(m.Builder)
     with pytest.raises(Asked):
         builder.__init__(model_runner=runner)
-    assert builder._dense_prefill_metadata_read is read
+    assert builder._dense_metadata_read is read
 
 
 @pytest.mark.parametrize("cached", [True, False])
@@ -78,7 +78,7 @@ def test_a_prefill_and_its_micro_batches_make_it_for_a_reader(
     )
     builder = object.__new__(m.Builder)
     if read is not None:  # else as any other builder has it
-        builder._dense_prefill_metadata_read = read
+        builder._dense_metadata_read = read
     builder._has_sparse_attention = True
     builder._num_idx_heads, builder._index_scorers = 1, {}
     builder._get_sparse_attention_block_tables = lambda *a: None
@@ -153,11 +153,11 @@ def test_minimax_m3_reads_it_in_a_dense_layer(
         if text_only_view
         else m.m3.MiniMaxM3SparseForCausalLM
     )
-    assert cls(SimpleNamespace(hf_config=config)).reads_dense_prefill_metadata is reads
+    assert cls(SimpleNamespace(hf_config=config)).reads_dense_metadata is reads
 
 
 def test_which_drafts_prefill_by_attention(m):
     """EAGLE's and MTP's run under the target's metadata. DSpark's rows are written to
     its K/V without attention."""
-    assert m.eagle.reads_dense_prefill_metadata is True
-    assert m.dspark.reads_dense_prefill_metadata is False
+    assert m.eagle.reads_dense_metadata is True
+    assert m.dspark.reads_dense_metadata is False

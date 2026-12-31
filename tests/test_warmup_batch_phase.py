@@ -505,7 +505,7 @@ def test_gdn_decode_before_state_allocation(
         builder_type = Qwen4ExpMetadataBuilder
     builder = object.__new__(builder_type)
     builder.block_size = 16
-    builder._dense_decode_metadata_read = builder._has_sparse_attention = False
+    builder._dense_metadata_read = builder._has_sparse_attention = False
     builder.use_spec_decode = builder._has_state_fork = False
     builder.replayssm = replayssm
     builder.model_runner = SimpleNamespace(

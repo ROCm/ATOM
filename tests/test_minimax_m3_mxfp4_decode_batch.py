@@ -157,7 +157,7 @@ def test_the_decode_row_rule_and_the_mxfp4_split_step(
     b._get_sparse_attention_block_tables = lambda bt, sl, bs: bt
     b._n_valid_column_per_row_buffer = lambda: None
     b._has_sparse_attention, b.device, b.max_bs = True, "cpu", 16
-    b._dense_decode_metadata_read = True
+    b._dense_metadata_read = True
     b.max_num_blocks_per_seq = b.block_table_cols = 4
     b.model_runner = types.SimpleNamespace(
         forward_vars={}, config=types.SimpleNamespace()
@@ -194,11 +194,11 @@ def test_the_decode_row_rule_and_the_mxfp4_split_step(
         (None, None, True),  # a model that does not say reads them
     ],
 )
-def test_dense_decode_metadata_has_a_reader(mod, model, drafter, read):
+def test_dense_metadata_has_a_reader(mod, model, drafter, read):
     ns = types.SimpleNamespace
-    model = ns() if model is None else ns(reads_dense_decode_metadata=model)
-    drafter = None if drafter is None else ns(reads_dense_decode_metadata=drafter)
-    assert mod._dense_decode_metadata_read(ns(model=model, drafter=drafter)) is read
+    model = ns() if model is None else ns(reads_dense_metadata=model)
+    drafter = None if drafter is None else ns(reads_dense_metadata=drafter)
+    assert mod._dense_metadata_read(ns(model=model, drafter=drafter)) is read
 
 
 @pytest.mark.parametrize("read", [True, False])
@@ -212,7 +212,7 @@ def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
     monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("ub"))
     b = object.__new__(mod.AiterAttentionMetadataBuilder)
     b.block_size, b.block_ratio, b._has_sparse_attention = 128, 1, False
-    b._dense_decode_metadata_read = read
+    b._dense_metadata_read = read
     b.refresh_flydsl_plan = lambda *a: calls.append("plan")
     attn = types.SimpleNamespace(
         max_seqlen_k=8,

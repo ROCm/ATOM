@@ -62,31 +62,20 @@ from .token_layout.slots import slot_mapping
 logger = logging.getLogger("atom")
 
 
-def _dense_decode_metadata_read(model_runner) -> bool:
-    """Whether a decode step's dense-attention metadata, `kv_indices` and the
-    FlyDSL work plan, has a reader.
+def _dense_metadata_read(model_runner) -> bool:
+    """Whether the dense-attention metadata has a reader: a decode step's
+    `kv_indices` and FlyDSL work plan, and a prefill's `batch_id_per_k_token`,
+    which the gather of a cached prefix into dense K/V reads
+    (`PagedAttentionImpl._gather_prefix_and_concat_kv`).
 
-    The model and its drafter each say (`reads_dense_decode_metadata`): a model
-    whose attention layers all find their pages another way, or a drafter that
-    builds its own, says no. One that does not say reads them.
+    The model and its drafter each say (`reads_dense_metadata`): a model whose
+    attention layers all find their pages another way, or a drafter that runs no
+    attention under the target's metadata, says no. A model that does not say
+    reads them.
     """
-    return _model_or_drafter(model_runner, "reads_dense_decode_metadata")
-
-
-def _dense_prefill_metadata_read(model_runner) -> bool:
-    """Whether a prefill's `batch_id_per_k_token` has a reader: the gather of a
-    cached prefix into dense K/V (`PagedAttentionImpl.prefill_attention`), in the
-    model or in a draft that prefills under the target's metadata. Each says
-    (`reads_dense_prefill_metadata`), as for a decode step's.
-    """
-    return _model_or_drafter(model_runner, "reads_dense_prefill_metadata")
-
-
-def _model_or_drafter(model_runner, reads: str) -> bool:
-    model = getattr(model_runner, "model", None)
     drafter = getattr(model_runner, "drafter", None)
-    return getattr(model, reads, True) or (
-        drafter is not None and getattr(drafter, reads, True)
+    return getattr(model_runner.model, "reads_dense_metadata", True) or (
+        drafter is not None and drafter.reads_dense_metadata
     )
 
 
@@ -324,17 +313,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
         )
-        self._dense_decode_metadata_read = _dense_decode_metadata_read(model_runner)
-        if not self._dense_decode_metadata_read:
+        self._dense_metadata_read = _dense_metadata_read(model_runner)
+        if not self._dense_metadata_read:
             logger.info(
-                "decode steps build no kv_indices / FlyDSL work plan: neither "
-                "the model nor its drafter reads them"
-            )
-        self._dense_prefill_metadata_read = _dense_prefill_metadata_read(model_runner)
-        if not self._dense_prefill_metadata_read:
-            logger.info(
-                "prefill steps build no batch_id_per_k_token: neither the model "
-                "nor its drafter reads it"
+                "decode steps build no kv_indices / FlyDSL work plan and prefills "
+                "no batch_id_per_k_token: neither the model nor its drafter reads "
+                "them"
             )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
@@ -1676,7 +1660,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 running_bs, self.model_runner.forward_vars["max_qlen"]
             ).items():
                 setattr(attn_metadata, name, value)
-        if self._dense_decode_metadata_read:
+        if self._dense_metadata_read:
             kv_indices_generate_triton(
                 attn_metadata.block_tables,
                 attn_metadata.kv_indices,
@@ -1686,7 +1670,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             )
         self._swa_apply_assign(batch)
         self._muse_expand_pages(attn_metadata)
-        if self._dense_decode_metadata_read:
+        if self._dense_metadata_read:
             attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
                 attn_metadata.context_lens
             )
@@ -1736,8 +1720,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         max_seqlen_q: int,
     ) -> None:
         # The base's work is the micro-batch's kv_indices, built only for a
-        # reader (`_dense_decode_metadata_read`).
-        if self._dense_decode_metadata_read:
+        # reader (`_dense_metadata_read`).
+        if self._dense_metadata_read:
             super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
         running_bs = ub.running_bs
         if self.block_size in (256, 1024):

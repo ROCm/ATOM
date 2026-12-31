@@ -835,7 +835,8 @@ class AttentionMetaData:
         self.batch_id_per_q_token = batch_id_per_q_token
         # [total_kv] int32 — the KV-axis twin, over the gathered cached+new KV.
         # Layer-invariant, so the prefill builder makes it once per fwd; None
-        # without a cached prefix, or where nothing gathers one.
+        # without a cached prefix, or where the model and its drafter both say
+        # that they read none (`reads_dense_metadata`).
         self.batch_id_per_k_token = batch_id_per_k_token
 
 

@@ -685,9 +685,10 @@ def block_table_columns(
 
 
 class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic[T]):
-    # Whether a prefill's `batch_id_per_k_token` has a reader. A builder that
-    # knows of none (`AiterAttentionMetadataBuilder`) clears it.
-    _dense_prefill_metadata_read = True
+    # Whether the dense-attention metadata has a reader, here a prefill's
+    # `batch_id_per_k_token`. A builder that knows of none
+    # (`AiterAttentionMetadataBuilder`) clears it.
+    _dense_metadata_read = True
 
     def __init__(self, model_runner):
         self.model_runner = model_runner
@@ -1579,7 +1580,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         """The GPU work reading a prefill's uploaded metadata -- the step's or a
         micro-batch's, of the ``prefix`` set. A builder adds its own after
         `super()`."""
-        if attn_metadata.has_cached and self._dense_prefill_metadata_read:
+        if attn_metadata.has_cached and self._dense_metadata_read:
             # Layer-invariant, so built once here rather than in every layer's
             # prefix gather. On the device: `total_kv` has no upper bound.
             # `context_lens` is `running_bs` wide and its padded tail is zero,
