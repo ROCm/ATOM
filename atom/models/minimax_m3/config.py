@@ -129,9 +129,9 @@ def _mha_page_region_refusal(config) -> str | None:
     ):
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs without a "
-            "speculative draft, or with moriio_backend fabric as the only connector "
-            "and a DSpark draft that keeps its window as per-request state "
-            "(draft_window_state)"
+            "speculative draft, or with moriio_backend fabric as the only connector, "
+            "one TP rank per engine and a DSpark draft that keeps its window as "
+            "per-request state (draft_window_state)"
         )
     # DP attention runs every engine at TP1 (`engine_core_mgr`).
     if (
@@ -164,8 +164,8 @@ def validate_runtime_config(config):
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
     with fp8 index keys and no speculative draft (over its fabric backend, as the only
-    connector, also a draft window kept as per-request state) is admitted; any other layout is
-    refused at startup.
+    connector and with one TP rank per engine, also a draft window kept as per-request
+    state) is admitted; any other layout is refused at startup.
     """
     why = _mha_page_region_refusal(config)
     if why is not None:

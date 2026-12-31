@@ -341,7 +341,7 @@ def draft_window_refusal(config: Any) -> str | None:
             return (
                 f"P/D over {unmoved[0]} does not move the ring; use the mooncake "
                 "connector, or moriio with moriio_backend fabric as the only "
-                "connector, on both sides"
+                "connector and one TP rank per engine, on both sides"
             )
         return (
             "an offload tier that cannot keep the window (LMCache) would load "
