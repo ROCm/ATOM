@@ -102,7 +102,7 @@ def quant_activation(x2: torch.Tensor):
 
 def chain_weight_scale(weight_scale: torch.Tensor) -> torch.Tensor:
     """The qkv weight's row-major 1x32 E8M0 scale ``[N, K / 32]`` -> the shuffled layout the chain's GEMM reads.
-    (On gfx950, the only arch with NVFP4 caches, the linear keeps this scale row-major.)
+    (On gfx950, the only arch with ``--kv-cache-dtype nvfp4``, the linear keeps this scale row-major.)
     """
     return shuffle_scale_a16w4(
         weight_scale.view(dtypes.fp8_e8m0).contiguous(), 1, False

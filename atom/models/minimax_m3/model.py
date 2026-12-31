@@ -981,7 +981,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
         )
         self.qkv_front_name = prefix
-        # NVFP4 caches exist on gfx950 only (`config.py`), the arch the chain serves.
+        # `--kv-cache-dtype nvfp4` runs on gfx950 only (`config.py`), the arch the chain
+        # serves.
         self.qkv_chain_eligible = False
         if cache_config == "nvfp4":
             from atom.model_ops.minimax_m3 import qkv_chain
