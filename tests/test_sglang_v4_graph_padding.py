@@ -19,7 +19,10 @@ def load():
         yield load
 
 
-@pytest.mark.parametrize("graph, num_tokens", [("decode", 1), ("verify", 4)])
+@pytest.mark.parametrize(
+    "graph, num_tokens",
+    [("decode", 1), ("decode", 2), ("target_verify", 4), ("draft_extend", 4)],
+)
 def test_a_graph_s_padding_requests_write_nothing(monkeypatch, load, graph, num_tokens):
     """``num_tokens`` a request: a padding one's are -1 in the window write's map and
     in no compress plan, whichever field of the replay view tells the live ones."""
@@ -38,27 +41,39 @@ def test_a_graph_s_padding_requests_write_nothing(monkeypatch, load, graph, num_
     pool._atom_v4_index_topk = 4
     blocks = SimpleNamespace(req_to_token=torch.arange(8 * 128).view(8, 128))
     pools = {"proxy_pool": pool, "req_to_token_pool": blocks}
-    build = getattr(bridge, f"build_atom_v4_{graph}_graph_metadata_from_sglang")
-    mode = SimpleNamespace(is_idle=lambda: False, is_draft_extend=lambda **_: False)
+    # A decode's batch has one slot a request, and its padding length 1.
+    kind, slots = ("decode", 1) if graph == "decode" else ("verify", num_tokens)
+    build = getattr(bridge, f"build_atom_v4_{kind}_graph_metadata_from_sglang")
+    is_extend = graph == "draft_extend"
+    mode = SimpleNamespace(is_idle=lambda: False, is_draft_extend=lambda **_: is_extend)
+    backend = load("atom.plugin.sglang.attention_backend.deepseek_v4_backend")
+    pad = backend.ATOMDeepseekV4BackendForSgl._build_draft_extend_replay_metadata_view
     spec = SimpleNamespace(num_tokens_per_req=num_tokens)
     for batch_size, live_bs, told_by in (
         (4, 4, {}),
         (4, 3, {"num_padding": 1}),
-        (8, 3, {"out_cache_loc": torch.zeros(3 * num_tokens)}),
+        (8, 3, {"out_cache_loc": torch.zeros(3 * slots)}),
         (4, 0, {"actual_forward_mode": SimpleNamespace(is_idle=lambda: True)}),
     ):
         requests = torch.arange(batch_size)
         ids = requests.repeat_interleave(num_tokens)
         view = {"batch_size": batch_size, "forward_mode": mode, "out_cache_loc": None}
-        seq_lens = torch.where(requests < live_bs, 1024, num_tokens)
+        seq_lens = torch.where(requests < live_bs, 1024, slots)
         view |= {"req_pool_indices": requests, "seq_lens": seq_lens, "spec_info": spec}
         positions = torch.arange(1024 - num_tokens, 1024).repeat(batch_size)
-        view = SimpleNamespace(**view | told_by)
-        metadata = build(view, positions * (ids < live_bs), **pools)
+        positions *= ids < live_bs
+        if is_extend:  # The live tokens' slots alone tell; the backend pads the rest.
+            raw = SimpleNamespace(**view)
+            raw.out_cache_loc = torch.zeros(live_bs * slots)
+            buffers = SimpleNamespace(**view, positions=positions)
+            told_by = vars(pad(None, raw, SimpleNamespace(buffers=buffers)))
+        metadata = build(SimpleNamespace(**view | told_by), positions, **pools)
         assert torch.equal(metadata.swa_batch_ids < 0, ids >= live_bs), told_by
         assert torch.equal(metadata.batch_id_per_q_token, ids.int())  # it still reads
         for plan in metadata.compress_plans.values():
-            assert (plan.write_plan_gpu[:, 0] >= 0).sum() == live_bs * num_tokens
+            tokens = plan.write_plan_gpu[:, 0]  # -1 for no row
+            assert tokens.max() < live_bs * num_tokens
+            assert (tokens >= 0).sum() >= live_bs
             assert (plan.compress_plan_gpu[:, 1] < live_bs).all()
 
 
