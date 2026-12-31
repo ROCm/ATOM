@@ -51,7 +51,7 @@ class DiffusionJob:
     target: dict[str, Any] = field(default_factory=dict)
     num_inference_steps: int | None = None
     """None: the replica's ``DiffusionConfig.num_inference_steps``, filled in when
-    the scheduler admits the job."""
+    the runner starts the job."""
     seed: int | None = None
 
     job_id: str = ""

@@ -100,7 +100,6 @@ def generate(item, seconds, name):
 
     job = DiffusionJob(
         prompt=item["prompt"],
-        num_inference_steps=runner.config.num_inference_steps,
         seed=item["seed"],
         job_id=name,
         target={"duration_seconds": seconds},

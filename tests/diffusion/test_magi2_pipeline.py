@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
+
+"""MAGI-2 pipeline: a prompt to an MP4 through every stage, on stub components."""
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from atom.diffusion.config import DiffusionConfig
+from atom.diffusion.engine.pipeline_runner import PipelineRunner
+from atom.diffusion.models.magi2 import pipeline as magi2
+from atom.diffusion.request import DiffusionJob
+
+av = pytest.importorskip("av", reason="PyAV needed to write the MP4")
+
+STEPS = 3
+TEXT_ROWS = 5
+
+
+class StubTextEncoder:
+    def __init__(self):
+        self.prompts = []
+
+    def resident_on(self, device):
+        return nullcontext(self)
+
+    def encode(self, prompt):
+        self.prompts.append(prompt)
+        return torch.zeros(TEXT_ROWS, 8)
+
+
+class StubDiT:
+    """Predicts zero velocity, so the clean latent is the noise it was given."""
+
+    arch = SimpleNamespace(video_channels=48, audio_channels=64, text_dim=8)
+
+    def __init__(self):
+        self.calls = []
+
+    def layout(self, grid, *, audio, text):
+        return SimpleNamespace(grid=grid, audio=audio, text=text)
+
+    def rope_cache(self, layout, *, fps, device):
+        return None
+
+    def __call__(self, video, audio, text, **step):
+        self.calls.append(SimpleNamespace(video=video, audio=audio, **step))
+        return torch.zeros_like(video), torch.zeros_like(audio)
+
+
+class StubVideoVAE:
+    """Frame ``i`` of ``n`` is a flat ``i / n``, so frames can be told apart."""
+
+    def decode(self, latent, ulysses):
+        _, frames, height, width = latent.shape
+        n = 4 * frames - 3
+        ramp = torch.arange(n) / n
+        return ramp.view(1, n, 1, 1).expand(3, n, 16 * height, 16 * width)
+
+
+class StubAudioVAE:
+    def decode(self, latent):
+        return torch.zeros(2, 1024 * len(latent))
+
+
+@pytest.fixture
+def pipe(tmp_path):
+    config = DiffusionConfig(
+        model_path="<test>",
+        pipeline_class="atom.diffusion.models.magi2.pipeline.Magi2Pipeline",
+        num_gpus=1,
+        ulysses_degree=1,
+        num_inference_steps=STEPS,
+        output_dir=str(tmp_path),
+    )
+    pipe = magi2.Magi2Pipeline(config)
+    pipe.register_component("transformer", StubDiT())
+    pipe.register_component("video_vae", StubVideoVAE())
+    pipe.register_component("audio_vae", StubAudioVAE())
+    pipe.register_component("text_encoder", StubTextEncoder())
+    return pipe
+
+
+def run(pipe, seconds=0.4, **kwargs):
+    target = {"height": 32, "width": 48, "duration_seconds": seconds}
+    job = DiffusionJob(prompt="a dog", task="t2va", target=target, **kwargs)
+    PipelineRunner(pipe.config, pipe).run_job(job)
+    return job
+
+
+# 249 frames are generated for 250; 49 for 49, where the held one is cut off.
+@pytest.mark.parametrize("seconds, frames, held", [(10, 250, True), (1.96, 49, False)])
+def test_the_mp4_has_the_requested_length(pipe, monkeypatch, seconds, frames, held):
+    written = {}
+
+    def write(path, video, audio, **kwargs):
+        written.update(video=video, audio=audio)
+        return write_video_with_audio(path, video, audio, **kwargs)
+
+    write_video_with_audio = magi2.write_video_with_audio
+    monkeypatch.setattr(magi2, "write_video_with_audio", write)
+    job = run(pipe, seconds)
+
+    assert list(pipe.last_stage_times) == [
+        "ValidationStage",
+        "TextEncodingStage",
+        "DenoiseStage",
+        "DecodeStage",
+        "PresentationStage",
+    ]
+    assert written["audio"].shape == (2, round(seconds * 44100))
+    video = written["video"]
+    assert video.shape == (3, frames, 32, 48)
+    assert torch.equal(video[:, -1], video[:, -2]) is held
+    assert not torch.equal(video[:, -2], video[:, -3])
+    with av.open(job.output_path) as mp4:
+        assert sum(1 for _ in mp4.decode(video=0)) == frames
+        assert mp4.streams.audio[0].rate == 44100
+
+
+def test_steps_and_seed_reach_the_sampler(pipe):
+    calls = pipe.component("transformer").calls
+
+    def noise(**kwargs):
+        calls.clear()
+        job = run(pipe, **kwargs)
+        assert job.current_step == job.total_steps == len(calls)
+        assert calls[0].video_t == calls[0].audio_t == 1
+        return len(calls), calls[0].video, calls[0].audio
+
+    steps, video, audio = noise(seed=7)
+    assert steps == STEPS
+    assert (len(video), len(audio)) == (3 * 2 * 3, 18)
+    steps, again, _ = noise(seed=7, num_inference_steps=2)
+    assert steps == 2
+    assert torch.equal(video, again)
+    assert not torch.equal(video, noise(seed=8)[1])
+    assert torch.equal(noise()[1], noise(seed=magi2.DEFAULT_SEED)[1])
+
+
+def test_a_refused_request_runs_nothing(pipe):
+    with pytest.raises(ValueError, match="not supported"):
+        run(pipe, conditions=[{"type": "image"}])
+    assert pipe.component("text_encoder").prompts == []

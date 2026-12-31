@@ -36,7 +36,7 @@ _BF16 = torch.bfloat16
 _FP32 = torch.float32
 
 # Cap on fused_moe's intermediate: moe_intermediate BF16 values per row and
-# chosen expert, 14 GiB for a whole 10 s 720p sequence. The kernels do not refuse
+# chosen expert, 7 GiB for a whole 10 s 720p sequence. The kernels do not refuse
 # a size they cannot address: measured on gfx950, output is right at 2 GiB and
 # wrong, without an error, at 4 GiB, the range of a 32-bit byte offset.
 MOE_INTERMEDIATE_BYTES = 2 << 30

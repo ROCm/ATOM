@@ -35,7 +35,7 @@ def test_other_models_keep_their_steps():
     assert config_from_args(args).num_inference_steps == 50
 
 
-@pytest.mark.parametrize("asked, steps", [({}, 16), ({"num_inference_steps": 4}, 4)])
+@pytest.mark.parametrize("asked, steps", [({}, None), ({"num_inference_steps": 4}, 4)])
 def test_request_steps(tmp_path, asked, steps):
     fastapi = pytest.importorskip("fastapi")
     pytest.importorskip("httpx")

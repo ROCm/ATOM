@@ -13,6 +13,7 @@ import queue
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from atom.diffusion.attention import (
     ATTENTION_BACKEND_ENV,
@@ -27,6 +28,7 @@ from atom.diffusion.engine.engine_core import (
     resolve_pipeline_class,
 )
 from atom.diffusion.engine.job_scheduler import AdmissionError
+from atom.diffusion.engine.pipeline_runner import PipelineRunner
 from atom.diffusion.engine.protocol import (
     EngineOutput,
     EngineRequest,
@@ -827,6 +829,12 @@ class ShortPipeline(DummyPipeline):
     default_inference_steps = 7
 
 
+def run_on_cpu(config, job):
+    pipeline = ShortPipeline(config)
+    pipeline.register_component("transformer", torch.nn.Identity())
+    PipelineRunner(config, pipeline).run_job(job)
+
+
 @pytest.mark.parametrize(
     "flags, asked, steps",
     [
@@ -862,14 +870,16 @@ def test_steps_come_from_the_request_then_the_flag_then_the_pipeline(
     posted = client.post("/v1/videos", json={**body, **asked})
     assert posted.status_code == 202
     job = engine.get(posted.json()["id"])
-    assert (job.num_inference_steps, job.total_steps) == (steps, steps)
+    assert job.num_inference_steps == asked.get("num_inference_steps")
+    run_on_cpu(config, job)
+    assert job.current_step == job.total_steps == steps
     bad = {**body, "num_inference_steps": 0}
     assert client.post("/v1/videos", json=bad).status_code == 422
 
 
 def test_an_offline_job_takes_the_pipelines_steps():
-    engine = make_engine(pipeline_class=f"{__name__}.ShortPipeline")
-    job = engine.submit(make_job())
-    assert (job.num_inference_steps, job.total_steps) == (7, 7)
+    job = make_job()
+    run_on_cpu(make_config(pipeline_class=f"{__name__}.ShortPipeline"), job)
+    assert job.current_step == job.total_steps == 7
     with pytest.raises(ValueError, match="num_inference_steps"):
         make_job(num_inference_steps=0)

@@ -463,6 +463,19 @@ def test_a_failing_warmup_does_not_kill_the_replica():
     assert PipelineRunner(cfg, pipe, device="cpu").warmup() is False
 
 
+@pytest.mark.parametrize("error", [torch.cuda.OutOfMemoryError, ModuleNotFoundError])
+def test_a_warmup_that_no_request_could_survive_stops_the_replica(error):
+    cfg = make_config()
+    pipe = _Pipeline(cfg)
+
+    def boom(device):
+        raise error("no")
+
+    pipe.warmup = boom
+    with pytest.raises(error):
+        PipelineRunner(cfg, pipe, device="cpu").warmup()
+
+
 def test_placement_clears_requires_grad():
     """aiter's varlen attention asserts on a grad-requiring input.
 

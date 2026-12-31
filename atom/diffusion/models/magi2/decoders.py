@@ -395,8 +395,8 @@ class AudioDecoder(nn.Module):
             _Snake(channels),
             nn.Conv1d(channels, 2, 7, padding=3, bias=False),
         )
-        self.register_buffer("mean", torch.empty(64), persistent=False)
-        self.register_buffer("std", torch.empty(64), persistent=False)
+        self.register_buffer("mean", torch.empty(64))
+        self.register_buffer("std", torch.empty(64))
 
     @classmethod
     def from_pretrained(cls, path: str, stats: str, *, device: torch.device | str):
@@ -412,9 +412,7 @@ class AudioDecoder(nn.Module):
         }
         # The file has no config; its first layer gives the width.
         model = cls(state["decoder.layers.0.weight"].shape[0] // cls.WIDTHS[0])
-        model.load_state_dict(state)
-        for name, value in load_file(stats).items():
-            getattr(model, name).copy_(value)
+        model.load_state_dict(state | load_file(stats))
         return model.to(device).eval().requires_grad_(False)
 
     @torch.no_grad()

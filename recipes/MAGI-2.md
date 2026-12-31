@@ -12,7 +12,11 @@ Community License; read it before you use or publish anything made with them.
 ## Preparing environment
 
 Use the `rocm/atom-dev` image (tested with `nightly_202612281448`) with a
-version of ATOM that has `atom/diffusion/models/magi2`. The image has no `av`, which writes the MP4:
+version of ATOM that has `atom/diffusion/models/magi2`. The kernels need an aiter
+that includes ROCm/aiter#3190 (mHC), ROCm/aiter#4659 (fused QK norm and RoPE) and
+ROCm/aiter#4967 (attention with fewer key/value heads that returns the LSE); all
+three are in aiter main since 2026-08-29, and in this image. The image has no
+`av`, which writes the MP4:
 
 ```bash
 pip install av
@@ -42,7 +46,8 @@ python -m atom.diffusion.entrypoints.diffusion_server \
 
 The experts alone take 864 GiB, split over the GPUs, so fewer than 8 do not leave
 room for a clip. The server answers once every GPU has its weights and has run one
-warmup step.
+warmup step of the largest clip. It stops there if that clip does not fit or a
+kernel is missing.
 The 10 s 720p clip peaks at about 190 GiB on the first GPU.
 
 ```bash

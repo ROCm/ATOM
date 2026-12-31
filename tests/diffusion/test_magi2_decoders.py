@@ -88,19 +88,25 @@ def test_audio_reads_a_weight_normalised_checkpoint(tmp_path):
     model.mean.normal_()
     model.std.uniform_(0.5, 1.5)
     state = {"encoder.weight": torch.zeros(1), "rope.inv_freq": torch.zeros(1)}
+    stats = {"mean": model.mean, "std": model.std}
     for name, value in model.state_dict().items():
+        if name in stats:
+            continue
         if value.ndim == 3:
             state[name + "_g"] = value.flatten(1).norm(dim=1).view(-1, 1, 1)
             state[name + "_v"] = 3 * value
         else:
             state[name] = value
     torch.save(state, tmp_path / "vae.pyt")
-    save_file({"mean": model.mean, "std": model.std}, tmp_path / "stats.safetensors")
-    loaded = AudioDecoder.from_pretrained(
-        str(tmp_path / "vae.pyt"), str(tmp_path / "stats.safetensors"), device="cpu"
-    )
+    paths = str(tmp_path / "vae.pyt"), str(tmp_path / "stats.safetensors")
+    save_file(stats, paths[1])
+    loaded = AudioDecoder.from_pretrained(*paths, device="cpu")
     latent = torch.randn(20, 64)
     wave = loaded.decode(latent)
     assert wave.shape == (2, 20 * 1024)
     assert wave.std() > 0
     torch.testing.assert_close(wave, model.decode(latent), rtol=1e-3, atol=1e-5)
+
+    save_file({"mean": model.mean}, paths[1])
+    with pytest.raises(RuntimeError, match="std"):
+        AudioDecoder.from_pretrained(*paths, device="cpu")

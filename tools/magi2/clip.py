@@ -24,7 +24,6 @@ runner, rank, _ = start(out_dir)
 for seed in seeds:
     job = DiffusionJob(
         prompt=prompt,
-        num_inference_steps=runner.config.num_inference_steps,
         seed=int(seed),
         job_id=f"clip-{seed}",
         target={"duration_seconds": float(seconds)},
