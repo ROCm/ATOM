@@ -1548,11 +1548,14 @@ def test_both_flavors_declare_one_block_pass_bound_to_the_same_halves(monkeypatc
     assert p.block.epilogue == p._block_head
 
 
-def _armed(samples_q):
-    """A lossless stand-in: only what `propose` and the declaration read."""
-    return types.SimpleNamespace(
-        staging=types.SimpleNamespace(samples_q=samples_q, consume=lambda: None)
-    )
+def _armed(p, samples_q):
+    """``p``'s lossless state, unallocated: what `propose` and the declaration read."""
+    from atom.spec_decode.dspark_lossless import DSparkLossless
+
+    lossless = DSparkLossless.__new__(DSparkLossless)
+    lossless._config = p.config
+    lossless.staging = types.SimpleNamespace(samples_q=samples_q, consume=lambda: None)
+    return lossless
 
 
 def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
@@ -1563,7 +1566,7 @@ def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
     would be per rank, so only ``block`` is declared."""
     p = _proposer_with_graph_bs(monkeypatch)
     assert p.block_greedy is None
-    p.lossless = _armed(True)
+    p.lossless = _armed(p, True)
     p._build_draft_graphs()
     assert p.draft_graphs == (p.block, p.block_greedy)
     assert p.block_greedy.forward == p.block.forward == p._block_backbone
@@ -1574,7 +1577,7 @@ def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
 
     p = _proposer_with_graph_bs(monkeypatch)
     _on_two_dp_ranks(p)
-    p.lossless = _armed(True)
+    p.lossless = _armed(p, True)
     p._build_draft_graphs()
     assert p.draft_graphs == (p.block,) and p.block_greedy is None
 
@@ -1587,7 +1590,7 @@ def test_a_step_that_samples_no_q_replays_the_greedy_block(monkeypatch, samples_
 
     seen, labels = {}, []
     p = _proposer_with_graph_bs(monkeypatch)
-    p.lossless = _armed(samples_q)
+    p.lossless = _armed(p, samples_q)
     p._build_draft_graphs()
     monkeypatch.setattr(
         mod, "record_function", lambda name: labels.append(name) or nullcontext()
