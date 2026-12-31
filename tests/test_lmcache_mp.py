@@ -45,7 +45,6 @@ from atom.kv_transfer.offload.mp import (
     deployment,
     page_views,
     transfer,
-    transfer_thread,
 )
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
@@ -2940,22 +2939,20 @@ def _load_step(req_id: int) -> LMCacheOffloadMetadata:
     return metadata
 
 
-def test_off_step_fences_come_from_the_bounded_event_pool(fake_lmcache_modules):
-    """The transfer thread's fences, as under `OFFLOAD_MP_TRANSFER_THREAD`: no
-    event is recorded past the limit a ROCm server stream can wait on."""
+def test_off_step_fences_are_a_fresh_event_per_fence_point(fake_lmcache_modules):
+    """As inline: a consumer's import of a re-recorded event can miss the record
+    on ROCm 7.2 (ROCm/rocm-systems#11511), its import of a first record cannot."""
     adapter = _WorkerAdapter()
     worker = _worker(adapter)
-    assert isinstance(worker._fences, transfer_thread._ProducerFences)
-    worker._fences = transfer_thread._ProducerFences(slots=2)
-    steps = 3 * transfer_thread._FENCE_MAX_RECORDS
+    assert worker._fences is None
+    steps = 3
     for req_id in range(steps):
         worker.start_load_kv(_load_step(req_id))
     assert worker._transfer.drain(5.0)
 
     events = {id(event): event for _, _, event, _ in adapter.loads}
-    assert len(adapter.loads) == steps
-    assert len(events) > 2
-    assert all(e.records <= transfer_thread._FENCE_MAX_RECORDS for e in events.values())
+    assert len(adapter.loads) == steps == len(events)
+    assert all(e.records == 1 for e in events.values())
 
 
 def test_off_step_transfers_refuse_an_adapter_that_records_its_own_event(

@@ -126,6 +126,8 @@ class LMCacheMPConnector(KVConnectorBase):
         reap_ipc_events: bool = False,
         keep_ipc_events: int = 0,
     ) -> None:
+        if reap_ipc_events and keep_ipc_events:
+            raise ValueError("reap_ipc_events and keep_ipc_events exclude each other")
         _validate_mp_config(config)
         self._config = config
         # Each request's token prefix, rebuilt from incremental shipments
@@ -181,9 +183,9 @@ class LMCacheMPConnector(KVConnectorBase):
         self._transfer_deadline_s = _transfer_deadline_s(config)
         self._immediate_load_failures: set[LoadCompletionId] = set()
         self._lock = threading.Lock()
-        # With OFFLOAD_MP_TRANSFER_THREAD: the submitting thread and the
-        # reused producer fences it needs (see `transfer_thread`); the fences
-        # alone, inline, with OFFLOAD_MP_REUSE_FENCES.
+        # With OFFLOAD_MP_TRANSFER_THREAD: the submitting thread (see
+        # `transfer_thread`). Inline with OFFLOAD_MP_REUSE_FENCES: reused
+        # producer fences.
         self._transfer: _TransferThread | None = None
         self._fences: _ProducerFences | None = None
         # Same-step saves of the current step, held until their forward is
@@ -406,6 +408,7 @@ class LMCacheMPConnector(KVConnectorBase):
                     "skipping the adapter shutdown",
                     _TRANSFER_DRAIN_TIMEOUT_S,
                 )
+                self._close_spent_events(None)
                 return
         adapter, self._adapter = self._adapter, None
         if adapter is not None:
@@ -416,10 +419,16 @@ class LMCacheMPConnector(KVConnectorBase):
                 logger.warning("LMCache MP worker shutdown failed", exc_info=True)
         # Spent events go after the unregister: destroying many can outlast the
         # engine's shutdown timeout, and a killed worker leaves the pool mapped.
+        self._close_spent_events(transfer)
+
+    def _close_spent_events(self, transfer: _TransferThread | None) -> None:
+        """Stop the reaper and drop held events; ``transfer``'s spent ones too
+        if it has stopped."""
         reaper, self._reaper = self._reaper, None
         if reaper is not None:
-            reaper.drop(transfer.take_spent())
-            reaper.drop(transfer.take_returned())
+            if transfer is not None:
+                reaper.drop(transfer.take_spent())
+                reaper.drop(transfer.take_returned())
             if not reaper.close(_TRANSFER_DRAIN_TIMEOUT_S):
                 logger.warning(
                     "LMCache MP event reaper did not stop within %.0fs",
@@ -512,7 +521,9 @@ class LMCacheMPConnector(KVConnectorBase):
                 type(self._adapter).__name__,
             )
             return
-        self._fences = _ProducerFences(reuse_emulated=True)
+        # A fresh fence per fence point, as inline: a consumer's import of an
+        # event's first record is right on every runtime, a re-record's is not
+        # on ROCm 7.2 (ROCm/rocm-systems#11511). Dropped on the forward thread.
         self._transfer = _TransferThread(
             f"mp-transfer-{rank}", poll=self._poll_round if off_step else None
         )
@@ -536,8 +547,10 @@ class LMCacheMPConnector(KVConnectorBase):
             )
 
     def _submit_kwargs(self) -> dict[str, Any]:
-        """Tell an adapter that can hear it the fence is recorded and reused."""
-        if self._fences is not None and _takes_recorded_events(self._adapter):
+        """Tell an adapter that can hear it the fence is already recorded."""
+        if (
+            self._fences is not None or self._transfer is not None
+        ) and _takes_recorded_events(self._adapter):
             return {"producer_event_recorded": True}
         return {}
 
@@ -560,18 +573,13 @@ class LMCacheMPConnector(KVConnectorBase):
         if transfer is None:
             submit(req, event)
             return
-        strict = self._fences is not None and self._fences.emulated(event)
-        if ready is None and strict:
-            ready = event.query
         if not transfer.polls:
-            transfer.submit(submit, req, event, ready=ready, strict=strict)
+            transfer.submit(submit, req, event, ready=ready)
             return
         owner = str(req.req_id)
         with self._lock:
             self._queued_requests[owner] = self._queued_requests.get(owner, 0) + 1
-        transfer.submit(
-            self._submit_queued, submit, req, event, ready=ready, strict=strict
-        )
+        transfer.submit(self._submit_queued, submit, req, event, ready=ready)
 
     def _submit_queued(self, submit: Any, req: MPReqMeta, event: Any) -> None:
         """One queued submission, on a polling transfer thread."""
@@ -597,9 +605,7 @@ class LMCacheMPConnector(KVConnectorBase):
         if transfer is None:
             return
         if self._keep_ipc_events:
-            # The arguments hold reused fences only: a replaced one stays in
-            # the fence pool until it is kept.
-            transfer.take_spent()
+            self._keep(transfer.take_spent())
             if transfer.returned:
                 self._keep(transfer.take_returned())
             transfer.raise_error()
@@ -880,12 +886,7 @@ class LMCacheMPConnector(KVConnectorBase):
         self._flush_after_forward()
         self._settle_transfer_thread()
         if self._fences is not None:
-            if self._keep_ipc_events:
-                self._fences.release_retired(self._keep)
-            elif self._reaper is None:
-                self._fences.release_retired()
-            else:
-                self._fences.release_retired(self._reaper.drop)
+            self._fences.release_retired()
 
     def _keep(self, objects: list[Any]) -> None:
         """Hold ``objects`` (spent interprocess events, or futures holding

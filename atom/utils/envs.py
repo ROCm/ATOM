@@ -2136,9 +2136,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         1, _int_env_or_default("OFFLOAD_MP_LOOKUP_WINDOW", 64)
     ),
     # lmcache_mp: TP workers submit transfers from a thread instead of the
-    # forward thread, fenced by reused producer events.
+    # forward thread, fenced by producer events recorded on the forward thread.
     "OFFLOAD_MP_TRANSFER_THREAD": lambda: _flag_env("OFFLOAD_MP_TRANSFER_THREAD"),
-    # lmcache_mp: inline submissions reuse those producer events too, instead of
+    # lmcache_mp: inline submissions reuse a pool of producer events instead of
     # destroying one a step on the forward thread.
     "OFFLOAD_MP_REUSE_FENCES": lambda: _flag_env("OFFLOAD_MP_REUSE_FENCES"),
     # lmcache_mp: native PAGE-only workers submit and poll their transfers on

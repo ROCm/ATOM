@@ -39,7 +39,6 @@ on this thread. Otherwise native ATOM polls on its forward thread.
 from __future__ import annotations
 
 import logging
-import os
 import queue
 import sys
 import threading
@@ -57,8 +56,8 @@ logger = logging.getLogger("atom")
 # this many records.
 _FENCE_MAX_RECORDS = 31
 # ``ihipIpcEventHandleType`` of an event backed by a ROCr signal the processes
-# share: the handle's first field, followed by the creating pid (hipamd
-# ``hip_internal.hpp``). ROCm 7.2's handle is only a shared-memory name.
+# share: the handle's first field (hipamd ``hip_internal.hpp``). ROCm 7.2's
+# handle is only a shared-memory name.
 _HIP_SHARED_SIGNAL_EVENT = 1
 _HIP = bool(torch.version.hip)
 # Poll period while a queued submission waits for its fence to complete.
@@ -87,18 +86,19 @@ def _shared_signal_event(event: Any) -> bool:
     ROCm 7.2, the fallback after it): destroying an import unlinks the name, so
     the import of a later record opens a new zero-filled object and its wait
     returns at once (ROCm/rocm-systems#11511). Unreadable counts as emulated.
+
+    No public HIP call tells the two kinds apart (``hipIpcEventHandle_t`` is
+    opaque), so this reads the internal handle layout, checked on HIP 7.2
+    (ROCm 7.2.4) and 7.18. If that layout moves, events read as emulated and
+    are not pooled: a fresh event per fence, never a stale read.
     """
     if not _HIP:
         return True
     try:
-        handle = bytes(event.ipc_handle())
-    except (AttributeError, RuntimeError):
+        handle = event.ipc_handle()
+    except RuntimeError:
         return False
-    return (
-        len(handle) >= 8
-        and int.from_bytes(handle[:4], "little") == _HIP_SHARED_SIGNAL_EVENT
-        and int.from_bytes(handle[4:8], "little", signed=True) == os.getpid()
-    )
+    return int.from_bytes(handle[:4], "little") == _HIP_SHARED_SIGNAL_EVENT
 
 
 class _ProducerFences:
@@ -111,22 +111,17 @@ class _ProducerFences:
     event replaced after `_FENCE_MAX_RECORDS` is kept until `release_retired`,
     which the worker calls once the step's forward has finished.
 
-    An emulated event (`_shared_signal_event`) is safe to reuse only if each
-    transfer goes out after its fence has completed (`emulated`); without
-    ``reuse_emulated`` (inline submission) it is recorded once, never pooled.
+    An emulated event (`_shared_signal_event`) is recorded once, never pooled.
     """
 
-    def __init__(self, slots: int = 64, *, reuse_emulated: bool = False) -> None:
+    def __init__(self, slots: int = 64) -> None:
         self._events: list[Any] = [None] * slots
         self._records = [0] * slots
-        self._emulated = [False] * slots
         self._next = 0
         self._retired: list[Any] = []
-        self._reuse_emulated = reuse_emulated
-        self._last_slot = 0
 
     def record(self) -> Any:
-        slot = self._last_slot = self._next % len(self._events)
+        slot = self._next % len(self._events)
         self._next += 1
         event = self._events[slot]
         if event is None or self._records[slot] >= _FENCE_MAX_RECORDS:
@@ -135,43 +130,18 @@ class _ProducerFences:
                 self._events[slot] = None
             event = torch.cuda.Event(interprocess=True)
             event.record(torch.cuda.current_stream())
-            emulated = not _shared_signal_event(event)
-            if emulated and not self._reuse_emulated:
+            if not _shared_signal_event(event):
                 return event
             self._events[slot] = event
             self._records[slot] = 1
-            self._emulated[slot] = emulated
             return event
         event.record(torch.cuda.current_stream())
         self._records[slot] += 1
         return event
 
-    def emulated(self, event: Any) -> bool:
-        """Whether ``event`` is a pooled emulated event: a transfer it fences
-        must not be sent before it has completed."""
-        # Every transfer of a step shares the fence recorded last: no scan.
-        if self._events[self._last_slot] is event:
-            return self._emulated[self._last_slot]
-        return any(
-            pooled is event and emulated
-            for pooled, emulated in zip(self._events, self._emulated)
-        )
-
-    def release_retired(self, drop: Callable[[list[Any]], None] | None = None) -> None:
-        """Drop replaced events whose last record has completed (destroying one
-        that has not may wait for it); pending transfers keep their own references.
-        With ``drop``, hand them to it instead of dropping them here."""
-        if drop is None:
-            self._retired = [event for event in self._retired if not event.query()]
-            return
-        # One query per event: one completing between two scans would be in
-        # neither list and die here, on the forward thread.
-        pending, done = [], []
-        for event in self._retired:
-            (done if event.query() else pending).append(event)
-        event = None  # not left holding the last one handed to ``drop``
-        self._retired = pending
-        drop(done)
+    def release_retired(self) -> None:
+        """Drop replaced events; pending transfers keep their own references."""
+        self._retired.clear()
 
 
 class _EventReaper:
@@ -220,11 +190,10 @@ class _EventReaper:
             batch = self._queue.get()
             if batch is None:
                 return
+            # A destructor's exception goes to sys.unraisablehook, not here.
             try:
                 while batch:
                     batch.pop()
-            except BaseException:
-                logger.warning("LMCache MP event reaper: a drop raised", exc_info=True)
             finally:
                 batch = None
                 with self._idle:
@@ -273,17 +242,14 @@ class _TransferThread:
         fn: Callable[..., Any],
         *args: Any,
         ready: Callable[[], bool] | None = None,
-        strict: bool = False,
     ) -> None:
         """Queue ``fn(*args)``; with ``ready``, run it once ``ready()`` is true.
 
         Later submissions wait behind it: the queue keeps submission order.
-        ``strict``: ``ready`` is the only ordering (an emulated fence), so if it
-        raises the call fails instead of going out.
         """
         with self._idle:
             self._outstanding += 1
-        self._queue.put((fn, args, ready, strict))
+        self._queue.put((fn, args, ready))
 
     def take_spent(self) -> list[tuple[Any, ...]]:
         """Arguments of finished calls, for the forward thread to drop."""
@@ -423,16 +389,14 @@ class _TransferThread:
         return not self._thread.is_alive()
 
     @staticmethod
-    def _wait_ready(ready: Callable[[], bool], strict: bool) -> None:
+    def _wait_ready(ready: Callable[[], bool]) -> None:
         while True:
             try:
                 if ready():
                     return
             except Exception:
-                if strict:
-                    raise
                 # Cannot tell: submit anyway, the server's stream wait still
-                # orders the transfer behind a shared-signal fence.
+                # orders the transfer behind the fence.
                 logger.warning("LMCache MP transfer fence query failed", exc_info=True)
                 return
             time.sleep(_READY_POLL_S)
@@ -450,18 +414,22 @@ class _TransferThread:
             if item is None:
                 return
             if item is not _WAKE:
-                fn, args, ready, strict = item
+                fn, args, ready = item
                 try:
                     if ready is not None:
-                        self._wait_ready(ready, strict)
+                        self._wait_ready(ready)
                     fn(*args)
                 except BaseException as exc:  # re-raised by raise_error
                     logger.exception("LMCache MP transfer submission failed")
                     self._record_error(exc)
                 finally:
+                    # ``ready`` (a fence's ``query``) goes first: once ``args``
+                    # is spent, the forward thread may drop the fence's last
+                    # other reference.
+                    del fn, ready, item
                     with self._spent_lock:
                         self._spent.append(args)
-                    del fn, args, ready, item
+                    del args
                     with self._idle:
                         self._outstanding -= 1
                         if not self._outstanding:
