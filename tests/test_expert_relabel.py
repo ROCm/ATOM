@@ -216,3 +216,18 @@ def test_weight_cache_key_follows_the_placement_file(tmp_path, monkeypatch):
     assert (
         first is not None and expert_placement_identity() != first
     )  # same path, new placement
+
+
+def test_m3_fused_shared_expert_keeps_its_slot():
+    """A fused shared expert follows the routed ones (id M3_E): every EP rank
+    maps it to the same slot with the placement as without it."""
+    relabel = torch.randperm(M3_E)
+    for r in range(M3_EP):
+        placed, plain = _Experts(relabel, r), _Experts(None, r)
+        for rank in (placed, plain):
+            rank.global_num_experts = M3_E + 1
+            rank.num_fused_shared_experts = 1
+            rank.expert_map = determine_expert_map(M3_EP, r, M3_E + 1)[1]
+        assert placed._map_global_expert_id_to_local_expert_id(
+            M3_E
+        ) == plain._map_global_expert_id_to_local_expert_id(M3_E)
