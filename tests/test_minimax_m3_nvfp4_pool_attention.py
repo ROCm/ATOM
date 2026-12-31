@@ -90,7 +90,7 @@ def bind(mods, make_impl, monkeypatch):
                 kv_cache_dtype="fp8",
                 torch_dtype=torch.bfloat16,
                 max_model_len=4096,
-                max_num_batched_tokens=300,
+                max_num_batched_tokens=600,
             )
         )
         builder.block_size, builder.block_ratio = BLOCK, 1
@@ -118,10 +118,10 @@ def test_a_sparse_layer_is_bound_to_the_pools_planes_and_the_step_stage(bind):
     tensors = b.bound["layer_5"]
     assert tensors.k_cache.shape == tensors.v_cache.shape == (16, KV_HEADS, BLOCK, 64)
     assert tensors.k_scale.shape == tensors.v_scale.shape == (16, KV_HEADS, BLOCK, 8)
-    # 300 tokens a step are three pages, in the model's dtype, one buffer for all layers.
-    assert first.impl.kv_stage.shape == (3, 2, BLOCK, KV_HEADS, D)
+    # 600 tokens a step are five pages, in the model's dtype, one buffer for all layers.
+    assert first.impl.kv_stage.shape == (5, 2, BLOCK, KV_HEADS, D)
     assert first.impl.kv_stage.dtype == torch.bfloat16
-    assert torch.equal(first.impl.kv_stage_slots, torch.arange(3 * BLOCK))
+    assert torch.equal(first.impl.kv_stage_slots, torch.arange(5 * BLOCK))
     assert second.impl.kv_stage is first.impl.kv_stage
 
 
@@ -144,7 +144,7 @@ def test_the_stage_holds_any_step_in_the_models_dtype(mods, dtype):
 
 
 def test_a_pool_smaller_than_a_step_is_refused_at_bind_time(bind):
-    with pytest.raises(ValueError, match="2 pages < 3 staging pages"):
+    with pytest.raises(ValueError, match="2 pages < 5 staging pages"):
         bind(blocks=2)
 
 
@@ -168,8 +168,8 @@ def kv_rows(qkv):
 
 
 def test_a_step_lands_in_the_pool_at_its_slots(mods, bind, monkeypatch):
-    """`rope_cache`: the fused kernel writes a step of three stage pages at identity
-    slots, and the store moves every row to its own slot, padding excepted."""
+    """`rope_cache`: the fused kernel writes a step into three of the five stage pages, at
+    identity slots, and the store moves every row to its own slot, padding excepted."""
     b = bind()
     impl, tokens = b.layers[1].impl, 300
     norm = SimpleNamespace(weight=None, variance_epsilon=1e-6)
