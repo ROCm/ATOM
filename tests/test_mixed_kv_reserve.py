@@ -1193,7 +1193,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
         step_needs_eager=Mock(return_value=False),
         consumes_device_verdict=Mock(return_value=False),
         settles_spec_status=Mock(return_value=False),
-        query_lengths=Mock(return_value=batch.num_scheduled_tokens),
+        query_lengths=Mock(return_value=(batch.num_scheduled_tokens, False)),
         decode_spans=Mock(return_value=(4, lengths, cu)),
     )
     runner.arange_np = np.arange(32, dtype=np.int32)
