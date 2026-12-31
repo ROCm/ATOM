@@ -1953,6 +1953,27 @@ def test_mixed_mode_promotes_a_landed_receive_into_a_freed_slot(build, seq_facto
     assert not sched.pd_admission.is_landed_waiting(landed)
 
 
+def test_arrival_time_not_id_orders_landed_receives(build):
+    """Ids are per frontend window, so the later-created request can have the
+    earlier arrival. The ready group follows arrival time: that one takes the
+    slot that frees, though it lands second."""
+    sched, request, running = full(build, 2)
+    created_first, created_second = request(), request()
+    created_first.arrive_time, created_second.arrive_time = 2.0, 1.0
+    sched.add(created_first)
+    sched.schedule()
+    sched.add(created_second)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(receive_success(created_first))
+    sched.schedule()  # created_first lands first, every slot taken
+    sched._update_from_kv_xfer_finished(receive_success(created_second))
+    sched.schedule()
+    finish(sched, running[0])
+    batch, _ = sched.schedule()
+    assert created_second.id in batch.req_ids
+    assert created_first.id not in batch.req_ids
+
+
 def test_a_landed_receive_waiting_for_a_slot_is_recorded_once(build):
     """Parked while every slot runs: the completion list drops it at once, so
     the ticks after see no completion; it resumes in the tick a slot frees."""
