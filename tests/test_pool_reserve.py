@@ -8,9 +8,11 @@ The real scheduler over the Python model of the UMBP service."""
 
 import random
 import types
+from concurrent.futures import Future
+from contextlib import suppress
+from functools import partial
 
 import pytest
-from test_umbp_ask_async import Jobs
 from test_umbp_l1_pool import settle
 from test_umbp_pool_connector import transfer
 from test_umbp_pool_scheduler import _config, _scheduler, ranks
@@ -27,6 +29,32 @@ from atom.sampling_params import SamplingParams
 __all__ = ["ranks"]
 POOL = 60
 STEP = 4  # blocks a full step computes
+
+
+class Job(Future):
+    """Runs when the test says, or when it is waited for."""
+
+    def result(self, timeout=None):
+        if not self.done():
+            try:
+                self.set_result(self.call())
+            except RuntimeError as exc:
+                self.set_exception(exc)
+        return super().result(timeout)
+
+
+class Jobs(list):
+    """An executor of such jobs, those not run yet."""
+
+    def submit(self, fn, *args, **kwargs):
+        self.append(job := Job())
+        job.call = partial(fn, *args, **kwargs)
+        return job
+
+    def run(self):
+        while self:
+            with suppress(RuntimeError):
+                self.pop(0).result()
 
 
 def request(i, blocks, new=0):
@@ -76,7 +104,7 @@ class Rank:
             self.sched.postprocess(list(self.sched.running), out, batch=batch)
         self.sched.take_rejected()
         settle(self.kv.umbp)
-        kept = self.bm.reservation_stats().get("blocks_kept_for_waiting", 0)
+        kept = self.bm.prefix_copies.stats().get("blocks_kept_for_waiting", 0)
         assert self.kv.num_free >= kept
 
     def run(self, *seqs):
@@ -139,7 +167,7 @@ def test_two_ways_to_lose_a_whole_prefix(make, passes, found, way):
 
 
 def reserved(b, seqs):
-    return [i for i, seq in enumerate(seqs) if b.bm.is_reserved(seq)]
+    return [i for i, seq in enumerate(seqs) if b.bm.prefix_copies.is_reserved(seq)]
 
 
 @pytest.mark.parametrize("passes, ahead", [(2, 2), ("", 3)])
@@ -213,7 +241,7 @@ def test_two_that_cannot_resume_from_what_they_hold_do_not_deadlock(make, resume
     b.step()
     b.hold_admission()
     # One was refused. It reserves again, but holds nothing.
-    assert b.bm.reservation_stats()["blocks_held_for_waiting"] == 24
+    assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 24
     b.run(*seqs)
 
 
@@ -225,7 +253,7 @@ def test_one_that_lacks_only_a_state_slot_keeps_what_it_holds(make, monkeypatch)
     monkeypatch.setattr(b.bm.state, "has_free", lambda n=1: False)
     for _ in range(4):
         b.step()
-    assert b.bm.reservation_stats()["blocks_held_for_waiting"] == 24
+    assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 24
 
 
 @pytest.mark.parametrize("stage", ["asked", "copying", "landed", "cleared"])
@@ -251,14 +279,32 @@ def test_an_abort_or_a_cleared_cache_gives_everything_back(make, stage):
     assert b.run(seq) == [24]
 
 
-@pytest.mark.parametrize("fails", ["fail_probe", "fail_fetch_into"])
-def test_a_failed_ask_or_copy_leaves_what_is_here_to_run_on(make, fails):
-    store, b = make()
+@pytest.mark.parametrize(
+    "passes, fails", [(0, "fail_probe"), ("", "fail_probe"), ("", "fail_fetch_into")]
+)
+def test_a_failed_ask_or_copy_leaves_what_is_here_to_run_on(make, passes, fails):
+    store, b = make(passes, kv_events_config=KVEventsConfig(True, "null"))
+    b.kv.umbp.reports_misses = True
     put(store, 1, 24)
     put(b.bm, 1, 6)
     setattr(b.kv.umbp._client, fails, True)
     b.sched.add(seq := request(1, 24, 2))
-    assert b.run(seq) == [6]
+    assert b.run(seq) == [6] and not b.bm._shared_fetches
+    assert b.kv.umbp.probe_failures == (fails == "fail_probe")
+    # A probe that failed does not say that nobody holds the next block.
+    assert not [e for e in b.bm.take_events() if isinstance(e, BlockRemoved)]
+
+
+def test_an_answer_from_before_a_clear_starts_no_copy(make):
+    store, b = make()
+    put(store, 1, 24)
+    b.sched.add(seq := request(1, 24, 2))
+    b.sched.max_num_seqs = 0
+    b.sched.schedule()
+    b.kv.clear_index()  # as new weights do
+    for _ in range(3):
+        b.step()
+    assert b.kv.umbp.blocks_fetched == 0 and b.bm.prefix_copies.is_reserved(seq)
 
 
 def test_what_is_computed_here_meanwhile_is_held_too(make):
@@ -269,7 +315,7 @@ def test_what_is_computed_here_meanwhile_is_held_too(make):
     b.hold_admission(steps=1)
     put(b.bm, 1, 12)
     b.bm.poll_shared_fetches()
-    assert b.bm.reservation_stats()["blocks_kept_for_waiting"] == 1
+    assert b.bm.prefix_copies.stats()["blocks_kept_for_waiting"] == 1
     b.copies.run()
     b.bm.poll_shared_fetches()
     put(b.bm, 1, 24)
@@ -279,17 +325,36 @@ def test_what_is_computed_here_meanwhile_is_held_too(make):
 
 
 def test_what_is_told_of_it(make, caplog):
-    """The pressure line, and the first block nobody holds to the event stream."""
+    """The pressure line; and the first block nobody holds to the event stream,
+    but not of a media-seeded chain. An abort before the answer leaves nothing."""
     store, b = make(kv_events_config=KVEventsConfig(True, "null"))
     b.kv.umbp.reports_misses = True
     put(store, 1, 24)
-    b.sched.add(request(1, 26))
-    b.hold_admission()
+    seqs = [request(1, 26), request(2, 6), request(3, 6)]
+    seqs[1].cache_seed = 7
+    b.sched.extend(seqs)
+    b.hold_admission(steps=1)
     with caplog.at_level("INFO", "atom"):
         EngineStats._log_pressure(b.bm.pool_pressure())
-    assert "1 waiting requests: 24 blocks held, 2 kept free" in caplog.text
+    assert "3 waiting requests: 0 blocks held, 14 kept free" in caplog.text
     removed = [e for e in b.bm.take_events() if isinstance(e, BlockRemoved)]
-    assert [len(event.block_hashes) for event in removed] == [1]
+    assert [len(event.block_hashes) for event in removed] == [2]
+    b.sched.add(gone := request(4, 6))
+    b.sched.max_num_seqs = 0
+    b.sched.schedule()
+    b.sched.abort_request(gone.id)
+    b.sched.max_num_seqs = 8
+    b.run()
+    assert not b.bm._shared_fetches
+
+
+def test_one_that_owns_its_blocks_needs_no_reservation(make):
+    _, b = make()
+    b.bm.allocate(seq := request(1, 6), 0)
+    b.sched.add(seq)
+    assert not b.bm.shared_prefix_pending(seq)
+    b.hold_admission()
+    assert reserved(b, [seq]) == []
 
 
 @pytest.mark.parametrize("seed", range(24))

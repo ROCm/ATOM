@@ -28,13 +28,13 @@ from atom.model_engine.sequence import SequenceStatus
 PROMPT = list(range(100, 120))  # five blocks of four
 
 
-def _config(**overrides):
-    defaults = {
-        "num_kvcache_blocks": 16,
-        "kv_cache_block_size": 4,
-        "enable_prefix_caching": True,
-    }
-    return MockConfig(**defaults | overrides)
+def _config(num_kvcache_blocks=16, enable_prefix_caching=True, **overrides):
+    return MockConfig(
+        num_kvcache_blocks=num_kvcache_blocks,
+        kv_cache_block_size=4,
+        enable_prefix_caching=enable_prefix_caching,
+        **overrides,
+    )
 
 
 @pytest.fixture

@@ -68,7 +68,6 @@ from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ArrivalOrder,
-    ReservedOrder,
     choose_prefill_order,
 )
 from atom.model_engine.queue_retention import WaitingRetention
@@ -1226,7 +1225,7 @@ class Scheduler:
             state_runtime=state_runtime,
             kv_connector=self.kv_connector,
             retain_waiting_prefix=retain,
-            reserves_for_waiting=isinstance(self.prefill_order, ReservedOrder),
+            prefix_copies=self.prefill_order.prefix_copies,
         )
         self.waiting_retention = None
         if isinstance(self.block_manager.kv, RetainingBlockPool):
@@ -1847,9 +1846,9 @@ class Scheduler:
         prefix the ones behind can wait for. A receive parked for its load
         takes a seat and blocks, not a row. It admits nothing; asking
         admission's questions does what asking them does: a shared prefix
-        starts copying in, and the connector's admission gate (registered at
-        arrival, or by the walk's gate check) can notice an expired
-        admission. It does not foresee what Phase 2 learns only by admitting:
+        starts copying in (not where requests reserve), and the connector's
+        admission gate (registered at arrival, or by the walk's gate check) can
+        notice an expired admission. It does not foresee what Phase 2 learns only by admitting:
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
         `pd_admission`'s check, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
@@ -1983,8 +1982,8 @@ class Scheduler:
         blocked head's `walk_past`, whose window it does not start). Two keep
         their effect in the walk too: the connector's admission gate
         (`admission_ready` can expire a chunked admission, which Phase 2 then
-        rejects) and `shared_prefix_pending` (it starts the copy, as main's
-        prefix walk does). Charges the lookup bypass bound
+        rejects) and `shared_prefix_pending` (it starts the copy as the prefix
+        walk does, not where requests reserve). Charges the lookup bypass bound
         (`_spends_bypass`) and records an uncertain answer on `admission`."""
         charged_at_head = admission.has_bypass_charge and self._spends_bypass(seq)
         if charged_at_head:
@@ -2122,7 +2121,7 @@ class Scheduler:
                 num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
                 if not admission.is_walk:
-                    bm.refuse_reserved(seq)
+                    self.prefill_order.no_room(self, seq)
                 return AdmissionDecision(AdmissionAction.BLOCKED)
             if needs_remote_load and num_cached_blocks > 0:
                 # The walk's needs a load only for a receive, never a tier's.

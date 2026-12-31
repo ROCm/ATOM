@@ -226,8 +226,10 @@ class KVBlockPool(ABC):
         `take_removals` may tell of what was asked here."""
         return False
 
-    def drop_ask(self, owner: Hashable) -> None:
-        """`owner` is gone: an ask not answered yet starts no copy."""
+    def drop_ask(self, owner: Hashable) -> bool:
+        """`owner` is gone: an ask not answered yet starts no copy, and no
+        `poll_fetches` tells of it. Whether there was one."""
+        return False
 
     def fetch_pending(self, owner: Hashable) -> bool:
         """Whether a background copy for `owner` is still in flight."""

@@ -174,8 +174,7 @@ class _Ask(NamedTuple):
     hashes: list[int]
     tokens_of: Callable[[int], array.array]
     reports_miss: bool
-    # `_clear_generation` it was asked under.
-    generation: int
+    generation: int  # `_clear_generation` it was asked under
 
 
 class UmbpL1Pool(KVBlockPool):
@@ -581,13 +580,9 @@ class UmbpL1Pool(KVBlockPool):
         *,
         reports_miss: bool = True,
     ) -> bool:
-        """`fetch_async` with the probe on a thread of its own: this one never
-        waits for that RPC. `poll_fetches` takes in the answer.
-
-        Only the probe leaves this thread: it changes nothing at UMBP. The
-        blocks to copy into are asked for here, after every hold and release
-        made so far, so none of them can have changed meanwhile.
-        """
+        """`fetch_async` with the probe, which changes nothing at UMBP, on a
+        thread of its own. The blocks to copy into are asked for on this one, by
+        `poll_fetches`: after every hold and release made before."""
         self._check_fetch_state()
         if self.fetch_pending(owner):
             return True
@@ -604,13 +599,12 @@ class UmbpL1Pool(KVBlockPool):
         )
         return True
 
-    def drop_ask(self, owner: Hashable) -> None:
-        self._asks.pop(owner, None)
+    def drop_ask(self, owner: Hashable) -> bool:
+        return self._asks.pop(owner, None) is not None
 
     def _take_answers(self, wait: bool) -> list[tuple[Hashable, list[int]]]:
-        """Start the copies of the asks that have answered, of all that are out
-        with `wait`. Returns those it started none for, as `poll_fetches`
-        reports a copy that brought nothing."""
+        """Start the copies of the asks that have answered, or `wait` for all.
+        Returns the owners it started none for, as `poll_fetches` does."""
         nothing = []
         for owner, ask in list(self._asks.items()):
             if not wait and not ask.future.done():
@@ -635,13 +629,8 @@ class UmbpL1Pool(KVBlockPool):
             return answer()
         except RuntimeError as exc:
             self.probe_failures += 1
-            logger.warning(
-                "UMBP pool %s: asking what other pools hold failed (%s), no copy; "
-                "%d failed so far",
-                self.pool_id,
-                exc,
-                self.probe_failures,
-            )
+            message = "UMBP pool %s: a probe of the other pools failed (%s; %d so far)"
+            logger.warning(message, self.pool_id, exc, self.probe_failures)
             return None
 
     def _probe(self, keys: list[bytes]) -> int:
@@ -666,8 +655,7 @@ class UmbpL1Pool(KVBlockPool):
         tokens_of: Callable[[int], array.array],
         available: int,
     ) -> bool:
-        """Copy the leading `available` of `hashes` into blocks UMBP grants for
-        them. True when a copy started."""
+        """Copy in the leading `available` of `hashes`; True when that started."""
         # The stash is room too: granted already, and `prepare` asks for the rest.
         room = self.num_free - len(self._granted)
         n = min(available, room)
@@ -1429,8 +1417,8 @@ class UmbpBlockPool(KVBlockPool):
     def ask_async(self, owner, hashes, tokens_of, *, reports_miss=True) -> bool:
         return self.umbp.ask_async(owner, hashes, tokens_of, reports_miss=reports_miss)
 
-    def drop_ask(self, owner: Hashable) -> None:
-        self.umbp.drop_ask(owner)
+    def drop_ask(self, owner: Hashable) -> bool:
+        return self.umbp.drop_ask(owner)
 
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)
