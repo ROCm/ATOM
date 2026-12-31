@@ -140,7 +140,6 @@ class _MuseDraft:
         model = object.__new__(m.dflash2.MuseSparkDFlash2)
         nn.Module.__init__(model)
         model.vocab_size = VOCAB
-        model.draft_block_has_anchor = True
         model.candidate_selector = _selector(m, top_k=top_k, rank=rank)
         model.draft_sampling = None
         self.model = model
@@ -158,7 +157,11 @@ def _drafter(model, *, draft_tokens_per_seq=MTP_K + 1, mtp_k=MTP_K):
             disagg_is_decode=False,
             enable_mixed_prefill_decode=False,
         ),
-        speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
+        speculative_config=SimpleNamespace(
+            synthetic_acceptance_rates=None,
+            # Muse's block begins with the anchor row.
+            block_drafter_profile=SimpleNamespace(draft_block_has_anchor=True),
+        ),
         mtp_k=mtp_k,
         draft_tokens_per_seq=draft_tokens_per_seq,
         uses_confidence_schedule=False,
@@ -234,7 +237,8 @@ def test_dspark_lossless_arm_still_checks_proposed_width_for_anchor_blocks(
     m, monkeypatch
 ):
     """An anchor block whose proposed count is not mtp_k is refused; the 8-row
-    block width with draft_block_has_anchor=True and mtp_k=7 is accepted."""
+    block width with its profile's draft_block_has_anchor=True and mtp_k=7 is accepted.
+    """
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(m.lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(m.lossless, "get_gfx_runtime", lambda: "gfx950")
@@ -793,7 +797,6 @@ def test_mono_draft_wrapper_passes_lossless_surface_through(m):
         wrapper.allocate_lossless_work(None, 4, VOCAB, torch.bfloat16, "cpu", None)
         == ()
     )
-    assert wrapper.draft_block_has_anchor is True
 
 
 def test_sample_path_and_kernel_handle_nan_and_neg_inf_scores_without_zero_q(

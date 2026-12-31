@@ -21,37 +21,17 @@ import triton
 import triton.language as tl
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr.typing import Int64
-from philox_reference import philox
+from philox_reference import exp_var_of_word, fma32, philox
 
-from atom.model_ops.spec_sampling.draft.race_sample import _exp_var, _race_keys
+from atom.model_ops.spec_sampling.draft.race_sample import _race_keys, exp_var
 from atom.mono.device import race
 from atom.mono.device.ops import kernel_symbol, ld_i32, rsrc
 
 MASK = 0xFFFFFFFF
-LOG2E = 1.4426950408889634
 LN2 = 0.6931471805599453
 WORDS = 4096
 THREADS = 256
 _STREAM = fx.Stream(None)
-
-
-def fma32(a, b, c):
-    """fp32 fma: the exact product in fp64, one rounding of the sum (a
-    double rounding off by an ulp at most once in ~2^29)."""
-    return (a.double() * b.double() + c.double()).float()
-
-
-def exp_var(word):
-    """``atom.mono.device.race.exp_var(word, bits=32)`` from its spec,
-    ``word`` int64 tensors of u32 words."""
-    up = word >= (1 << 31)
-    x = (torch.where(up, MASK - word, word).float() + 0.5) * 2.0**-32
-    lg = -torch.log2(torch.where(up, 1.0 - x, x))
-    f = lambda v: torch.full_like(x, v)
-    ser = fma32(
-        x, fma32(x, fma32(x, fma32(x, f(0.2), f(0.25)), f(1 / 3)), f(0.5)), f(1.0)
-    )
-    return torch.where(up & (x < 2.0**-5), x * ser * LOG2E, lg)
 
 
 def oracle_keys(rel, greedy, seed, offsets):
@@ -61,7 +41,7 @@ def oracle_keys(rel, greedy, seed, offsets):
     word, _, _, _ = philox(
         (offsets & MASK, (offsets >> 32) & MASK, zero, zero), (zero + k0, zero + k1)
     )
-    noise = -torch.log2(exp_var(word))
+    noise = -torch.log2(exp_var_of_word(word))
     keys = fma32(noise, torch.full_like(rel, LN2), rel)
     return torch.where(greedy[:, None], rel, keys)
 
@@ -81,7 +61,7 @@ def _keys_kernel(s_ptr, off_ptr, greedy_ptr, seed_ptr, out_ptr, V: tl.constexpr)
 def _exp_var_kernel(w_ptr, out_ptr, N: tl.constexpr):
     i = tl.arange(0, N)
     w = tl.load(w_ptr + i).to(tl.uint32, bitcast=True)
-    tl.store(out_ptr + i, _exp_var(w))
+    tl.store(out_ptr + i, exp_var(w))
 
 
 @flyc.kernel(name=kernel_symbol("race_exp_var32_gpu"), known_block_size=[THREADS, 1, 1])
@@ -116,13 +96,13 @@ def _triton_exp_var(w32):
 
 
 def test_the_noise_reaches_over_the_words_32_bits():
-    """`_exp_var` on the extreme words and random ones equals the oracle bit
+    """`exp_var` on the extreme words and random ones equals the oracle bit
     for bit, and its E spans ln(E_max / E_min) > 25 nats: a race keyed by it
     reaches ids that far below the row's max (the word's top 24 bits alone
     stop near 20)."""
     words, w32 = _words()
     out = _triton_exp_var(w32)
-    want = exp_var(words.cuda())
+    want = exp_var_of_word(words.cuda())
     assert torch.equal(out.view(torch.int32), want.view(torch.int32))
     e = want.double()
     assert (e > 0).all()
@@ -131,7 +111,7 @@ def test_the_noise_reaches_over_the_words_32_bits():
 
 def test_the_device_exp_var_of_32_bits_is_the_tritons():
     """The FlyDSL ``race.exp_var(word, bits=32)`` (the fused draft head's
-    noise) equals `race_sample._exp_var` bit for bit on the same words."""
+    noise) equals `race_sample.exp_var` bit for bit on the same words."""
     _, w32 = _words()
     out = torch.zeros_like(w32)
     _device_launch(

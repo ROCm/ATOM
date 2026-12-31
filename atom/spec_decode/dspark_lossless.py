@@ -69,11 +69,10 @@ _RACE_SLOT_OVERSUBSCRIBE = 2
 
 
 def _proposed_draft_tokens(drafter) -> int:
-    """Drafts one block proposes: its width less the anchor row when the model
-    carries one (`draft_block_has_anchor`)."""
-    return int(drafter.draft_tokens_per_seq) - (
-        1 if drafter.model.draft_block_has_anchor else 0
-    )
+    """Drafts one block proposes: its width less the anchor row when its
+    profile says the block has one (`BlockDrafterProfile.draft_block_has_anchor`)."""
+    profile = drafter.speculative_config.block_drafter_profile
+    return int(drafter.draft_tokens_per_seq) - int(profile.draft_block_has_anchor)
 
 
 def _draft_rows_per_seq(drafter) -> int:
@@ -277,15 +276,11 @@ class DSparkLossless:
         self._config = drafter.config
         max_bs = drafter.config.max_num_seqs
         rows_per_slot = _draft_rows_per_seq(drafter)
-        model = drafter.model
         device = drafter.device
-        num_q_candidates = int(model.lossless_num_q_candidates())
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # One q row block per live request, not per batch slot: the verify
         # reads it a step later, after the batch may have been reordered.
-        self.q_store = SparseQStore.allocate(
-            q_slots * rows_per_slot, num_q_candidates, device
-        )
+        self.q_store = self._q_store(drafter, q_slots)
         # Members of the runner's `sampling` publication, uploaded by the H2D
         # `prepare_sample` issues; its `begin()` waits out the previous upload.
         # The Philox key, the first q row each batch row drafts into, and the
@@ -321,6 +316,16 @@ class DSparkLossless:
             seed=self.seed.np,
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
+        )
+
+    @staticmethod
+    def _q_store(drafter, num_q_slots: int) -> SparseQStore:
+        """The draft's q store: ``num_q_slots`` blocks of `mtp_k` rows, each
+        row the draft's top candidates (`lossless_num_q_candidates`)."""
+        return SparseQStore.allocate(
+            num_q_slots * _draft_rows_per_seq(drafter),
+            int(drafter.model.lossless_num_q_candidates()),
+            drafter.device,
         )
 
     @cached_property

@@ -44,6 +44,20 @@ from atom.quant_spec import (
     LayerQuantConfig,
     get_quant_parser,
 )
+from atom.spec_decode.block_drafter import (
+    DFLASH2_BLOCK_DRAFTER,
+    DSPARK_BLOCK_DRAFTER,
+    MUSE_DFLASH2_BLOCK_DRAFTER,
+)
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
+from atom.spec_decode.dflash2_contract import (
+    MLA_GEOMETRY_FIELDS,
+    DFlash2Profile,
+    dflash2_max_proposals,
+    draft_modality_flags,
+    is_native_dflash2_draft,
+    validate_dflash2_admission,
+)
 from atom.utils import envs, get_hf_text_config
 from atom.utils.distributed.utils import stateless_init_torch_distributed_process_group
 from atom.utils.selector import Family, attn_family, has_mla_indexer
@@ -54,6 +68,11 @@ if TYPE_CHECKING:
     from aiter import QuantType
 
 logger = logging.getLogger("atom")
+
+# `QuantizationConfig.remap_layer_name` runs more than once per process (a
+# plugin remaps, then the model constructor again): warn about a routed-expert
+# spec no model class claims only the first time.
+_UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED = False
 
 
 @dataclass
@@ -344,6 +363,7 @@ class QuantizationConfig:
             self.hf_quant_config = None
             self.global_spec: LayerQuantConfig = LayerQuantConfig()
             self.layer_pattern_specs: list[tuple[str, LayerQuantConfig]] = []
+            self.routed_expert_spec: LayerQuantConfig | None = None
             self.exclude_layers: list[str] = []
             self.quant_method = ""
             self.online_quant = False
@@ -356,6 +376,7 @@ class QuantizationConfig:
         # Some HF configs set torch_dtype=None; normalize to bf16 default.
         self.torch_dtype = getattr(config, "torch_dtype", None) or torch.bfloat16
         self.hf_quant_config = getattr(config, "quantization_config", None)
+        self.routed_expert_spec: LayerQuantConfig | None = None
 
         if self.hf_quant_config is None:
             self.global_spec = LayerQuantConfig.no_quant(self.torch_dtype)
@@ -405,6 +426,7 @@ class QuantizationConfig:
         parsed_quant_config = parser.parse(self.hf_quant_config)
         self.global_spec = parsed_quant_config.global_spec
         self.layer_pattern_specs = parsed_quant_config.layer_pattern_specs
+        self.routed_expert_spec = parsed_quant_config.routed_expert_spec
         self.exclude_layers = list(parsed_quant_config.exclude_layers)
         self._validate_nvfp4_online_quant()
 
@@ -620,15 +642,47 @@ class QuantizationConfig:
             if exclude not in self.exclude_layers:
                 self.exclude_layers.append(exclude)
 
+    def _install_routed_expert_spec(self, model_class: type | None) -> None:
+        """Route the checkpoint's routed-expert spec to ``model_class``'s
+        ``routed_expert_quant_pattern``.
+
+        A model class that declares no pattern keeps the global spec for its
+        experts, as before the checkpoint's MoE spec was parsed: the spec is
+        dropped, with a warning naming the class. Without a model class (the
+        SGLang helpers remap names only) the spec is kept for a later call
+        that names the class, and nothing is said.
+        """
+        global _UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED
+        if self.routed_expert_spec is None or model_class is None:
+            return
+        routed_expert_pattern = getattr(
+            model_class, "routed_expert_quant_pattern", None
+        )
+        if routed_expert_pattern is not None:
+            self.layer_pattern_specs.append(
+                (routed_expert_pattern, self.routed_expert_spec)
+            )
+        elif not _UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED:
+            _UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED = True
+            logger.warning(
+                "The checkpoint quantizes its routed experts on their own, but "
+                "%s declares no routed_expert_quant_pattern: its experts use "
+                "the global quantization instead.",
+                model_class.__name__,
+            )
+        self.routed_expert_spec = None
+
     def remap_layer_name(
         self,
         hf_config: PretrainedConfig,
         packed_modules_mapping: dict | None = None,
         weights_mapper: dict | None = None,
         quant_exclude_name_mapping: dict[str, str] | None = None,
+        model_class: type | None = None,
     ):
         model_type = hf_config.model_type
         weights_mapper = weights_mapper or {}
+        self._install_routed_expert_spec(model_class)
         self.packed_modules_mapping = (
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
@@ -1385,7 +1439,7 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "K3DSparkGQAModel",
         "K3DSparkGQASWAModel",
         "Qwen3DSparkModel",
-        "DFlash2DraftModel",
+        DFLASH2_ARCHITECTURE,
     }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
@@ -1404,6 +1458,45 @@ _STANDALONE_DSPARK_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "dspark_markov_rank": ("markov_rank", "dspark_markov_rank"),
 }
+
+
+def resolve_block_drafter_profile(speculative_config: Any):
+    """Return the block ABI profile registered by ``SpeculativeConfig``."""
+    return (
+        None if speculative_config is None else speculative_config.block_drafter_profile
+    )
+
+
+def spec_uses_block_drafter(speculative_config: Any) -> bool:
+    """Whether the configured speculative drafter uses the block ABI."""
+    return resolve_block_drafter_profile(speculative_config) is not None
+
+
+def is_muse_dflash2_draft(speculative_config: Any) -> bool:
+    """Whether the draft is Muse-Spark-Open's DFlash2 (--method dspark), which
+    shares its architecture name with the native DFlash2 drafter (--method
+    dflash, `spec_uses_dflash2`): the verdict `SpeculativeConfig` registered."""
+    return (
+        resolve_block_drafter_profile(speculative_config) is MUSE_DFLASH2_BLOCK_DRAFTER
+    )
+
+
+def muse_dflash2_target_refusal(speculative_config: Any, hf_config: Any) -> str | None:
+    """Why a Muse DFlash2 draft (`is_muse_dflash2_draft`) cannot serve
+    `hf_config`, or None: the name is Muse-Spark-Open's draft only beside a
+    Muse Spark target; any other DFlash2 draft is native DFlash2."""
+    if not is_muse_dflash2_draft(speculative_config) or is_muse_spark_hf(hf_config):
+        return None
+    return (
+        f"a {DFLASH2_ARCHITECTURE} draft under --method "
+        f"{speculative_config.method} is Muse-Spark-Open's and needs a Muse "
+        "Spark target; serve native DFlash2 with --method dflash."
+    )
+
+
+def spec_uses_dflash2(speculative_config: Any) -> bool:
+    """Whether the configured speculative drafter is DFlash2."""
+    return resolve_block_drafter_profile(speculative_config) is DFLASH2_BLOCK_DRAFTER
 
 
 def _normalize_specforge_qwen_dspark_config(hf_config: PretrainedConfig) -> bool:
@@ -1502,6 +1595,56 @@ def _normalize_draft_dspark_config(hf_config: PretrainedConfig) -> None:
         f"target_layers={hf_config.dspark_target_layer_ids}, "
         f"mask_token_id={hf_config.dspark_noise_token_id})"
     )
+
+
+def _normalize_dflash2_config(hf_config: PretrainedConfig) -> None:
+    """Publish only flavor-neutral block-drafter fields for native DFlash2."""
+    values = getattr(hf_config, "dflash_config", None)
+    if not isinstance(values, dict):
+        raise TypeError("DFlash2 draft config must contain a `dflash_config` dict.")
+    required = (
+        "block_size",
+        "target_layer_ids",
+        "mask_token_id",
+        "conv_kernel_size",
+        "conv_group_size",
+        "selector_rank",
+        "selector_top_k",
+    )
+    missing = [field for field in required if field not in values]
+    if missing:
+        raise ValueError(f"DFlash2 dflash_config is missing {missing[0]!r}.")
+    # Keep dflash_config byte-for-byte in meaning. This alias is consumed by the
+    # shared block-drafter capture/staging code and does not mark it DSpark.
+    hf_config.dspark_target_layer_ids = [
+        int(value) for value in values["target_layer_ids"]
+    ]
+    if values.get("attention_mode") == "mla" and not hasattr(hf_config, "dflash2_mla"):
+        _expose_dflash2_mla_latent_pool(hf_config)
+
+
+def _expose_dflash2_mla_latent_pool(hf_config: PretrainedConfig) -> None:
+    """Re-declare an MLA DFlash2 draft as the pool it caches into.
+
+    The draft attends in the absorbed form: each layer caches one
+    ``kv_lora_rank + qk_rope_head_dim`` latent row per token, shared by every
+    head as both K and V, in a pool of its own outside the target's. So the
+    config the pool, the attention family and the draft-pool checks read is
+    one KV head of the latent width; the MLA geometry the draft itself needs
+    moves under ``dflash2_mla``. Without ``kv_lora_rank`` the family is MHA,
+    which is what owns a draft pool.
+    """
+    missing = [f for f in MLA_GEOMETRY_FIELDS if getattr(hf_config, f, None) is None]
+    if missing:
+        raise ValueError(f"DFlash2 MLA draft config is missing {missing[0]!r}.")
+    mla = {f: int(getattr(hf_config, f)) for f in MLA_GEOMETRY_FIELDS}
+    mla["num_key_value_heads"] = int(hf_config.num_key_value_heads)
+    mla["head_dim"] = int(getattr(hf_config, "head_dim", 0) or 0)
+    for f in MLA_GEOMETRY_FIELDS:
+        delattr(hf_config, f)
+    hf_config.dflash2_mla = mla
+    hf_config.num_key_value_heads = 1
+    hf_config.head_dim = mla["kv_lora_rank"] + mla["qk_rope_head_dim"]
 
 
 def _validate_dspark_draft_compatibility(
@@ -1611,6 +1754,14 @@ class SpeculativeConfig:
     # once the target's dtype is known); every reader (the draft's pool, its
     # attention, the calibration identity, the compile hash) reads this one.
     draft_kv_dtype: str | None = field(default=None, init=False)
+    block_drafter_profile: Any = field(default=None, init=False)
+    # Native DFlash2's published profile (`dflash2_contract.DFlash2Profile`),
+    # resolved once by `Config` admission, which needs the target's config;
+    # the proposer and the draft model read it. None for any other drafter.
+    dflash2_profile: Any = field(default=None, init=False)
+    # The draft checkpoint is multimodal: its text sub-config is what
+    # `draft_model_hf_config` holds.
+    draft_is_multimodal: bool = field(default=False, init=False)
 
     #: The draft architectures whose model is a `SampledMTPDraft`: requests are
     #: admitted by it, in a process that builds no model.
@@ -1682,10 +1833,14 @@ class SpeculativeConfig:
         cfg = self.draft_model_hf_config
         return bool(getattr(cfg, "dspark_with_draft", False))
 
+    def use_block_drafter_with_draft(self) -> bool:
+        return self.use_dspark_with_draft() or spec_uses_dflash2(self)
+
     def standalone_checkpoint(self) -> bool:
         """Whether the draft's weights are a checkpoint of their own (an Eagle3
-        head, a DSpark draft given with --draft-model), not inside the target's."""
-        return self.method == "eagle3" or self.use_dspark_with_draft()
+        head, a DSpark or DFlash2 draft given with --draft-model), not inside
+        the target's."""
+        return self.method == "eagle3" or self.use_block_drafter_with_draft()
 
     def synthetic_forces_greedy(self) -> bool:
         """Whether forced acceptance admits every request greedy (`LLMEngine`).
@@ -1772,10 +1927,14 @@ class SpeculativeConfig:
             self.draft_model_hf_config = get_hf_config(
                 self.model, trust_remote_code=True
             )
+        # The root names the checkpoint's architecture; a multimodal draft's
+        # text config may name none.
+        root_architectures = self.draft_model_hf_config.architectures
         # For multimodal models, extract text_config
         if hasattr(self.draft_model_hf_config, "text_config"):
             root = self.draft_model_hf_config
             self.draft_model_hf_config = root.text_config
+            self.draft_is_multimodal = root.text_config is not root
             # A multimodal draft (MiniMax-M3.1 DSpark) records its quantization
             # on the root only; the text config is what the draft reads.
             root_qc = getattr(root, "quantization_config", None)
@@ -1783,7 +1942,37 @@ class SpeculativeConfig:
                 self.draft_model_hf_config, "quantization_config", None
             ):
                 self.draft_model_hf_config.quantization_config = root_qc
-        self.hf_config_override(self.draft_model_hf_config, self.model)
+        # A `PretrainedConfig` always has `architectures`, None where the
+        # checkpoint names none.
+        architectures = tuple(self.draft_model_hf_config.architectures or ())
+        # The architecture name is shared: under --method dspark it is the
+        # Muse-Spark-Open DFlash2 draft (a standalone DSpark draft), under
+        # --method dflash the native DFlash2 drafter. Decided here once; the
+        # rest of ATOM reads the registered profile (`spec_uses_dflash2`,
+        # `is_muse_dflash2_draft`), except the vLLM plugin, which applies the
+        # same predicate to vLLM's own draft config
+        # (`plugin/vllm/dflash2_target.py`).
+        is_dflash2 = is_native_dflash2_draft(self.method, root_architectures)
+        self.hf_config_override(
+            self.draft_model_hf_config, self.model, is_dflash2=is_dflash2
+        )
+        if self.method == "dflash" and not is_dflash2 and not is_plugin_mode():
+            # In a plugin the host owns its own "dflash" (vLLM's DFlash v1);
+            # only the native drafter is bound to DFlash2DraftModel.
+            raise ValueError(
+                "--method dflash requires draft architecture "
+                f"{DFLASH2_ARCHITECTURE}, got {tuple(root_architectures or ())}."
+            )
+        if is_dflash2:
+            self.block_drafter_profile = DFLASH2_BLOCK_DRAFTER
+        elif self.use_dspark():
+            # Any other draft of the name is Muse-Spark-Open's DFlash2
+            # (`is_muse_dflash2_draft`).
+            self.block_drafter_profile = (
+                MUSE_DFLASH2_BLOCK_DRAFTER
+                if DFLASH2_ARCHITECTURE in architectures
+                else DSPARK_BLOCK_DRAFTER
+            )
 
         if self.method == "eagle3":
             # MLA drafts (kv_lora_rank set) route to Eagle3DeepseekMLAModel
@@ -1806,10 +1995,18 @@ class SpeculativeConfig:
 
     @staticmethod
     def hf_config_override(
-        hf_config: PretrainedConfig, model_path: str | None = None
+        hf_config: PretrainedConfig,
+        model_path: str | None = None,
+        *,
+        is_dflash2: bool = False,
     ) -> None:
         # Eagle3 architecture mapping (architecture-level, not model_type)
         arch = (getattr(hf_config, "architectures", None) or [""])[0]
+        # Native DFlash2 (decided by `__post_init__`); otherwise the same name
+        # is Muse-Spark-Open's DFlash2, normalized as a standalone DSpark draft.
+        if is_dflash2:
+            _normalize_dflash2_config(hf_config)
+            return
         # The Kimi-K3 DSpark GQA draft (a SpecForge DFlash checkpoint).
         if arch == "DSparkDraftModel":
             if _normalize_specforge_qwen_dspark_config(hf_config):
@@ -3798,10 +3995,19 @@ class Config:
         self._resolve_dcp_comm_backend()
 
         if self.speculative_config is not None:
+            refusal = muse_dflash2_target_refusal(
+                self.speculative_config, self.hf_config
+            )
+            if refusal is not None:
+                raise ValueError(refusal)
+            block_profile = self.speculative_config.block_drafter_profile
+            if spec_uses_dflash2(self.speculative_config):
+                self.speculative_config.dflash2_profile = self._dflash2_admission()
+            dflash2_profile = self.speculative_config.dflash2_profile
             num_spec = self.speculative_config.num_speculative_tokens
-            is_dspark = getattr(self.speculative_config, "use_dspark", lambda: False)()
+            is_block = block_profile is not None
             draft_cfg = self.speculative_config.draft_model_hf_config
-            if not is_dspark:
+            if not is_block:
                 # Sequential drafters (MTP / Eagle): one drafted token per
                 # backbone pass, and the drafter just repeats that pass, so the
                 # horizon is whatever the checkpoint declares -- else 8 for
@@ -3813,7 +4019,9 @@ class Config:
                 # (inline V4, standalone K3 / Qwen3 / ...) share this path with
                 # no per-model constants.
                 train_block = getattr(draft_cfg, "dspark_block_size", None)
-                if getattr(draft_cfg, "dspark_with_draft", False):
+                if dflash2_profile is not None:
+                    max_spec = dflash2_max_proposals(dflash2_profile)
+                elif self.speculative_config.use_block_drafter_with_draft():
                     # Standalone draft: attends a paged sibling KV holding the
                     # full context, so the hard ceiling is a block cap the
                     # checkpoint may set, else a generous default.
@@ -3830,7 +4038,15 @@ class Config:
                         getattr(draft_cfg, "sliding_window", None)
                         or _DSPARK_DEFAULT_ROLLING_WINDOW
                     )
-                if train_block and num_spec is not None and num_spec > train_block:
+                # DFlash2 does not warn: a profile publishes every width up to
+                # `dflash2_max_proposals` (Kimi's trains 5-token blocks and its
+                # model card serves 8), and admission refuses anything wider.
+                if (
+                    dflash2_profile is None
+                    and train_block
+                    and num_spec is not None
+                    and num_spec > train_block
+                ):
                     logger.warning(
                         "num_speculative_tokens=%d exceeds the DSpark draft's "
                         "training block size (%d): accepted, but expect a lower "
@@ -4047,8 +4263,7 @@ class Config:
                 and self.kv_transfer_config
                 and not (is_m3 and draft_owns_kv_pool(self) and draft_dtype_moves(self))
                 and not (
-                    "DFlash2DraftModel"
-                    in getattr(spec.draft_model_hf_config, "architectures", ())
+                    is_muse_dflash2_draft(spec)
                     and self.kv_cache_dtype == "fp8"
                     and spec.draft_kv_dtype == "bf16"
                     and draft_owns_kv_pool(self)
@@ -4368,6 +4583,30 @@ class Config:
                 "micro-batches have no per-token metadata. Use --enable-tbo "
                 "(prefill only), or drop speculative decode."
             )
+
+    def _dflash2_admission(self) -> DFlash2Profile:
+        """The DFlash2 pair's published profile, validated before weights,
+        graphs or caches are built: the plugin's admission on this deployment."""
+        spec = self.speculative_config
+        return validate_dflash2_admission(
+            spec.draft_model_hf_config,
+            self.hf_config,
+            spec.num_speculative_tokens,
+            pipeline_parallel_size=self.pipeline_parallel_size,
+            prefill_context_parallel_size=self.prefill_context_parallel_size,
+            enable_mixed_prefill_decode=self.enable_mixed_prefill_decode,
+            tensor_parallel_size=self.tensor_parallel_size,
+            enable_expert_parallel=self.enable_expert_parallel,
+            decode_context_parallel_size=self.decode_context_parallel_size,
+            enable_tbo=self.enable_tbo or self.enable_tbo_decode,
+            kv_transfer_config=self.kv_transfer_config,
+            # A plugin host runs the target in its own resolved dtype, not
+            # the checkpoint's; the plugin's draft checks that one.
+            target_dtype=None if is_plugin_mode() else self.torch_dtype,
+            **draft_modality_flags(
+                spec.draft_model_hf_config, is_multimodal=spec.draft_is_multimodal
+            ),
+        )
 
     def _check_pp_support(self) -> None:
         """Refuse what PP does not wire yet: TBO, P/D consumers, and speculation

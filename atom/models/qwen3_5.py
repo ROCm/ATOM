@@ -641,6 +641,7 @@ class Qwen3_5Model(Qwen3NextModel):
             eps=config.rms_norm_eps,
             fused_allreduce=fuse_allreduce_norm,
         )
+        self.aux_hidden_state_layers: tuple[int, ...] = ()
 
 
 class Qwen3_5ForCausalLMBase(nn.Module):
@@ -679,6 +680,12 @@ class Qwen3_5ForCausalLMBase(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.model.get_eagle3_aux_hidden_state_layers()
 
     def forward(
         self,

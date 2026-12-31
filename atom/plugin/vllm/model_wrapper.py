@@ -40,6 +40,8 @@ from atom.plugin.config import (
     generate_atom_config_for_plugin_mode,
 )
 from atom.plugin.prepare import _set_framework_backbone
+from atom.plugin.vllm.eagle3_aux_layers import resolve_eagle3_aux_hidden_state_layers
+from atom.plugin.vllm.target_interface import install_target_interface
 
 logger = logging.getLogger("atom")
 
@@ -559,6 +561,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             self.atom_config.hf_config,
             packed_modules_mapping=module_remapping,
             weights_mapper=weights_mapper,
+            model_class=model_cls,
         )
 
         # In ATOM, quant_exclude_name_mapping is used to translate the HF module names
@@ -664,6 +667,12 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         if self.is_mtp or self.is_eagle3:
             # Mirror nested attributes required by vLLM speculative decoding.
             self._expose_spec_decode_attrs()
+        install_target_interface(
+            self,
+            vllm_config,
+            selected_model_arch=selected_model_arch,
+            main_model_arch=main_model_arch,
+        )
 
         # For sparse MLA, register the Indexer's DeepseekV32IndexerCache as
         # a virtual subclass of vLLM's AttentionLayerBase so vLLM can discover
@@ -1089,15 +1098,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             attach_v41_target_lm_head(self, model)
 
     def _resolve_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
-        # Following ATOM server mode, perfer the draft's configured IDs that
-        # are already resolved from the possibly nested eagle_config by ATOM's
-        # SpeculativeConfig.__post_init__, and fall back to the target model's
-        # architecture default
-        spec_config = getattr(self.atom_config, "speculative_config", None)
-        aux_ids = list(getattr(spec_config, "eagle3_aux_layer_ids", None) or [])
-        if aux_ids:
-            return tuple(aux_ids)
-        return tuple(self.model.get_eagle3_aux_hidden_state_layers())
+        return resolve_eagle3_aux_hidden_state_layers(
+            self.atom_config.speculative_config,
+            model_layer_ids=self.model.get_eagle3_aux_hidden_state_layers,
+        )
 
     def _enable_eagle3_draft_interface(self) -> None:
         # Expose vLLM's EAGLE3 draft `combine_hidden_states` by forwarding it to

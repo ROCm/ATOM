@@ -54,7 +54,6 @@ class _LosslessDraft:
     supports_lossless_draft = True
     lossless_block_verify = False
     lossless_unpins_greedy_admission = False
-    draft_block_has_anchor = False
     vocab_size = VOCAB_SIZE
 
     def __init__(self):
@@ -506,15 +505,28 @@ def test_the_sampler_warms_the_verify_it_will_launch(load, monkeypatch, forced):
     )
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     rates = [0.5, 0.25, 0.0625, 0.0] if forced else None
-    config = SimpleNamespace(synthetic_acceptance_rates=rates)
+    config = SimpleNamespace(
+        synthetic_acceptance_rates=rates,
+        block_drafter_profile=SimpleNamespace(draft_block_has_anchor=False),
+    )
     _, draft = arm(load, monkeypatch, config, k)
     expected = (0.5, 0.5, 0.25, 0.0) if forced else None
     assert draft.ratio_spec.synthetic_rates == expected
-    sampler.arm_ratio(MAX_BS, k, VOCAB_SIZE, torch.bfloat16, "cpu", draft.ratio_spec)
-    ((steps, vocab_size, _, dtype, scratch, block, shards, synthetic),) = warmed
-    assert (steps, vocab_size, dtype, block, shards) == (
+    num_q_candidates = int(draft.q_store.ids.shape[1])
+    sampler.arm_ratio(
+        MAX_BS,
         k,
         VOCAB_SIZE,
+        torch.bfloat16,
+        "cpu",
+        draft.ratio_spec,
+        num_q_candidates=num_q_candidates,
+    )
+    ((steps, vocab_size, width, dtype, scratch, block, shards, synthetic),) = warmed
+    assert (steps, vocab_size, width, dtype, block, shards) == (
+        k,
+        VOCAB_SIZE,
+        num_q_candidates,
         torch.bfloat16,
         False,
         (1,),

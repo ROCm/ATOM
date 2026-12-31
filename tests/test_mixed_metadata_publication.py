@@ -182,7 +182,7 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     processor = model_runner.tokenIDProcessor.__new__(model_runner.tokenIDProcessor)
     processor.runner = runner
     processor.batch_info = SimpleNamespace(np=np.zeros(3, dtype=np.int32))
-    processor.draft_tokens_per_seq = spec
+    processor.draft_query_rows_per_seq = spec
     processor.prev_batch = SimpleNamespace(total_seqs_num=3)
     processor.is_deferred_out = True
     processor.spec_status_owed = False

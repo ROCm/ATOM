@@ -24,6 +24,7 @@ from atom.model_loader.loader import load_model
 from atom.model_ops.fused_moe.config import draft_model_build
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.aux_capture import aux_hook
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.spec_decode.draft_graph import DraftGraph
 from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
 from atom.utils.forward_context import (
@@ -268,7 +269,10 @@ support_draft_model_arch_dict = {
     "K3DSparkModel": "atom.models.kimi_k3_dspark.KimiK3DSpark",
     "DSparkMiniMaxDraftModel": "atom.models.minimax_m3.dspark.MiniMaxM3DSpark",
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
-    "DFlash2DraftModel": "atom.models.muse_spark.dflash2.MuseSparkDFlash2",
+    # --method dspark (Muse-Spark-Open). The native DFlash2 drafter (--method
+    # dflash) names its profile's model class instead
+    # (`DFlash2Proposer._draft_model_class`).
+    DFLASH2_ARCHITECTURE: "atom.models.muse_spark.dflash2.MuseSparkDFlash2",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
     "Qwen3DSparkModel": "atom.models.qwen3_dspark.Qwen3DSpark",
 }
@@ -364,15 +368,15 @@ class Drafter(abc.ABC):
         # Flavor-specific verify horizon. MUST be resolved before the buffers
         # below are sized: target_logits_indices is (max_bs * mtp_k) wide.
         self.mtp_k: int = self._resolve_mtp_k()
+        # One declared serial pass emits and queries one row. Block drafters
+        # replace both widths while constructing their model.
+        self.draft_tokens_per_seq = 1
+        self.query_rows_per_seq = 1
 
         # Flavor-specific draft-model construction (plain MTP / eagle3 / DSpark).
-        draft_hf = self.speculative_config.draft_model_hf_config
-        model_class = resolve_obj_by_qualname(
-            support_draft_model_arch_dict[draft_hf.architectures[0]]
-        )
         # Its MoE layers are draft layers (`FusedMoEConfig.is_draft`).
         with draft_model_build():
-            self.model = self._build_draft_model(model_class)
+            self.model = self._build_draft_model(self._draft_model_class())
 
         # Drafter-owned aux capture state (armed by arm_aux_capture).
         self._captures_aux = False
@@ -488,7 +492,7 @@ class Drafter(abc.ABC):
                 context.running_tokens_are_unified = True
                 # The synthetic batch is full, so the pass's scheduled and
                 # running counts are the same number.
-                running_tokens = bs * self.draft_tokens_per_seq
+                running_tokens = bs * self.query_rows_per_seq
                 runner.running_tokens_per_dp_rank.fill(running_tokens)
                 # A captured pass warms and records inside this context, as the
                 # target's capture loop does under in_hipgraph.
@@ -524,17 +528,6 @@ class Drafter(abc.ABC):
             )
 
     # ---- flavor hooks ----
-    @property
-    def draft_tokens_per_seq(self) -> int:
-        """Tokens one sequence contributes to a DECLARED pass.
-
-        1 for a serial flavor, whose declared pass is the mid-step; a block
-        flavor drafts its whole width in one pass and overrides. Read by
-        `warmup_draft_graphs`, which must state the shape on a synthetic
-        context and cannot ask `_propose`.
-        """
-        return 1
-
     @abc.abstractmethod
     def _resolve_mtp_k(self) -> int:
         """Return the per-request verify horizon (drafted tokens per step).
@@ -543,6 +536,14 @@ class Drafter(abc.ABC):
         stash flavor-specific config (e.g. DSpark's block size) as a side
         effect here so the value is available when buffers are sized.
         """
+
+    def _draft_model_class(self) -> type[nn.Module]:
+        """The draft model's class: the draft's architecture, looked up in
+        `support_draft_model_arch_dict`."""
+        draft_hf = self.speculative_config.draft_model_hf_config
+        return resolve_obj_by_qualname(
+            support_draft_model_arch_dict[draft_hf.architectures[0]]
+        )
 
     def _build_draft_model(self, model_class) -> nn.Module:
         """Construct the draft ``nn.Module``. Default builds a plain draft from

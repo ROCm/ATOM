@@ -10,6 +10,7 @@ from conftest import MockConfig
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceType
 from atom.sampling_params import SamplingParams
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 from tests.logprob_helpers import token_logprob
 
 
@@ -21,7 +22,7 @@ class TestMTPMaxTokens:
             MockConfig(
                 speculative_config=SimpleNamespace(
                     num_speculative_tokens=self.mtp_k,
-                    use_dspark=lambda: False,
+                    block_drafter_profile=None,
                 ),
                 num_kvcache_blocks=64,
             )
@@ -190,7 +191,7 @@ class TestUndeferredSpecPlaceholders:
                 **config,
                 speculative_config=SimpleNamespace(
                     num_speculative_tokens=self.mtp_k,
-                    use_dspark=lambda: True,
+                    block_drafter_profile=DSPARK_BLOCK_DRAFTER,
                 ),
                 num_kvcache_blocks=64,
             )

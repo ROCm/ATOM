@@ -18,7 +18,7 @@ import functools
 import importlib
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar
 
 import torch
@@ -212,6 +212,34 @@ def validate_nvfp4_global_scales(scale_2, prefix: str, what: str) -> None:
         )
 
 
+# compressed-tensors' NVFP4 ``weight_global_scale`` is the *quantization* scale
+# E4M3_MAX * E2M1_MAX / amax = 448 * 6 / amax; ATOM's ``weight_scale_2`` is
+# ModelOpt's *dequantization* multiplier, its reciprocal.
+NVFP4_QUANT_SCALE_NUMERATOR = 448.0 * 6.0
+
+
+def nvfp4_dequant_scale_from_compressed_tensors(
+    weight_global_scale: torch.Tensor, prefix: str
+) -> torch.Tensor:
+    """``weight_scale_2`` (dequantization multiplier) from a compressed-tensors
+    ``weight_global_scale`` (quantization scale): its reciprocal.
+
+    A quantization scale below 1 means amax > 2688, no weight of a real
+    checkpoint, so such a value is already a dequantization multiplier: it is
+    refused instead of inverted, since a convention taken the wrong way round
+    scales every expert by the square of its global scale.
+    """
+    scale = weight_global_scale.float()
+    if not torch.all(torch.isfinite(scale) & (scale >= 1.0)):
+        raise RuntimeError(
+            f"{prefix}: compressed-tensors NVFP4 weight_global_scale "
+            f"{scale.flatten().tolist()[:8]} is not a quantization scale "
+            f"({NVFP4_QUANT_SCALE_NUMERATOR:g} / amax >= 1); a value below 1 "
+            "is a ModelOpt dequantization multiplier (weight_scale_2)."
+        )
+    return 1.0 / scale
+
+
 def should_stream_online_quant(
     quant_config,
     prefix: str,
@@ -303,6 +331,9 @@ class ParsedQuantConfig:
         default_factory=list
     )
     exclude_layers: list[str] = field(default_factory=list)
+    # Quantization declared for routed experts without assuming any model's
+    # module path. QuantizationConfig installs it after the model class is known.
+    routed_expert_spec: LayerQuantConfig | None = None
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -833,7 +864,24 @@ class GenericParser(QuantConfigParser):
             ),
         )
 
-        return ParsedQuantConfig(global_spec=global_spec, exclude_layers=exclude)
+        routed_expert_spec = None
+        moe_quant_algo = str(hf_quant_config.get("moe_quant_algo", "")).upper()
+        moe_quant_format = str(hf_quant_config.get("moe_quant_format", "")).lower()
+        # Any other MoE format keeps the global spec for the experts.
+        if moe_quant_algo == "NVFP4" and moe_quant_format == "nvfp4-pack-quantized":
+            # ModelOpt's NVFP4 layout, compressed-tensors' global-scale
+            # convention: the expert loader inverts ``weight_global_scale``
+            # (`nvfp4_dequant_scale_from_compressed_tensors`).
+            routed_expert_spec = replace(
+                _build_modelopt_layer_spec("NVFP4", hf_quant_config),
+                quant_method="compressed-tensors",
+            )
+
+        return ParsedQuantConfig(
+            global_spec=global_spec,
+            exclude_layers=exclude,
+            routed_expert_spec=routed_expert_spec,
+        )
 
     def _infer_dtype(self, cfg: dict, config_str: str) -> Any:
         # Check explicit fields first

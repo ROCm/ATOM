@@ -56,6 +56,7 @@ def _engine():
     engine = SimpleNamespace(
         io_processor=io,
         core_mgr=SimpleNamespace(add_request=submitted.append),
+        config=SimpleNamespace(speculative_config=None),
     )
     return engine, io, submitted
 
@@ -74,6 +75,41 @@ def test_n_equals_one_is_unchanged():
     LLMEngine.add_request(engine, ["hello"], SamplingParams(n=1))
 
     assert len(submitted[0]) == 1
+
+
+def test_text_only_block_drafter_refuses_multimodal_in_input_processor():
+    io = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            block_drafter_profile=SimpleNamespace(text_only=True)
+        ),
+    )
+    io.config = io
+
+    with pytest.raises(ValueError, match="text-only"):
+        InputOutputProcessor.preprocess_fanout(
+            io,
+            [1, 2, 3],
+            SamplingParams(),
+            multimodal_data={"image": object()},
+        )
+
+
+def test_text_only_block_drafter_refuses_remote_prefill_media_handoff():
+    io = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            block_drafter_profile=SimpleNamespace(text_only=True)
+        ),
+        enable_rapidserve=False,
+    )
+    io.config = io
+
+    with pytest.raises(ValueError, match="text-only|media"):
+        InputOutputProcessor.preprocess_fanout(
+            io,
+            [1, 2, 3],
+            SamplingParams(),
+            kv_transfer_params={"do_remote_prefill": True, "cache_seed": "seed"},
+        )
 
 
 def test_the_siblings_of_every_prompt_are_submitted_together():

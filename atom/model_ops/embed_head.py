@@ -22,6 +22,7 @@ from atom.model_ops.lm_head_argmax import (
     lm_head_sample_pack,
 )
 from atom.model_ops.utils import atom_parameter
+from atom.model_ops.vocab_topk import local_topk, merge_gathered_topk
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
@@ -560,6 +561,41 @@ class ParallelLMHead(VocabParallelEmbedding):
         """``x``'s logits over this rank's vocab shard [N, vocab/tp] (into
         ``out`` where given)."""
         return tgemm.mm(x, self.weight, self.bias, out=out)
+
+    def global_topk_candidates(
+        self, x: torch.Tensor, top_k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Global vocabulary top-k without gathering the full logits.
+
+        Each rank projects only its local vocabulary shard, reduces it to K
+        ``(value, exact global id)`` pairs, and all-gathers those pairs through
+        the same graph-capture-safe custom collective used by
+        :meth:`_best_of_ranks`. The exchanged payload is
+        ``[tp * rows, K, 2]`` rather than ``[rows, vocab]``.
+
+        Returns ``(token_ids int64, logits fp32)``. FP32 preserves the unary
+        scores consumed by DFlash2's sparse-q selector. IDs are bit-cast from
+        int32 into the second fp32 lane for transport, then bit-cast back, so
+        the collective cannot round them.
+        """
+        if top_k <= 0:
+            raise ValueError(f"top_k must be positive, got {top_k}")
+        local_logits = self.local_logits(x)
+        local_width = local_logits.shape[-1]
+        if top_k > local_width:
+            raise ValueError(
+                f"top_k {top_k} exceeds local vocabulary width {local_width}"
+            )
+        pairs = self.tp_size > 1
+        local = local_topk(
+            local_logits, top_k, self.vocab_start_idx, self.num_embeddings, pairs
+        )
+        if not pairs:
+            return local
+        gathered = get_tp_group().all_gather(
+            local, dim=0, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
+        )
+        return merge_gathered_topk(gathered, self.tp_size, top_k)
 
     def argmax_of_logits(
         self, logits: torch.Tensor, *, out: torch.Tensor, sampling=None

@@ -12,7 +12,7 @@ from typing import Any
 
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
-from atom.config import Config
+from atom.config import Config, resolve_block_drafter_profile
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
@@ -23,6 +23,7 @@ from atom.model_engine.sequence import Sequence, leaves_media_on_prefill
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.registry import get_mrope_input_positions
 from atom.sampling_params import RequiredChannel, SamplingParams, is_greedy
+from atom.spec_decode.dflash2_contract import validate_text_only_request
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
     WorkerGrammarPreflight,
@@ -935,6 +936,19 @@ class InputOutputProcessor:
           the scalar ``stream_callback`` for every sibling.
         * ``seq_ids``, when given, are the siblings' ids, one each.
         """
+        # A decode leg whose prefill kept the media (`Sequence`'s own test).
+        media_on_prefill = (
+            kv_transfer_params is not None
+            and multimodal_data is None
+            and leaves_media_on_prefill(kv_transfer_params)
+        )
+        block_profile = resolve_block_drafter_profile(self.config.speculative_config)
+        if block_profile is not None and block_profile.text_only:
+            validate_text_only_request(
+                multimodal_data,
+                media_on_prefill=media_on_prefill,
+            )
+
         sampling_params.validate_logprob_options(
             self.config,
             kv_transfer=kv_transfer_params,
@@ -961,12 +975,6 @@ class InputOutputProcessor:
             self.structured_admission(
                 checked, kv_transfer_params, multimodal_data is not None
             )
-        # A decode leg whose prefill kept the media (`Sequence`'s own test).
-        media_on_prefill = (
-            kv_transfer_params is not None
-            and multimodal_data is None
-            and leaves_media_on_prefill(kv_transfer_params)
-        )
         if media_on_prefill and self.config.enable_rapidserve:
             # RapidServe prefills every request on this GPU, with no media.
             raise ValueError(

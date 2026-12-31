@@ -31,7 +31,11 @@ from aiter.dist.parallel_state import (
 from torch.profiler import record_function
 
 from atom import extensions, structured_output
-from atom.config import Config, set_current_atom_config
+from atom.config import (
+    Config,
+    set_current_atom_config,
+    spec_uses_block_drafter,
+)
 from atom.distributed.group_agreement import agree_kv_budget, group_agree
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -374,8 +378,8 @@ class tokenIDProcessor:
             device=device,
             publication_group="input_ids",
         )
-        # [scheduled requests, scheduled tokens, scheduled draft tokens]: each
-        # pass's real row count (its `Context.scheduled_tokens_gpu` is the
+        # [scheduled requests, scheduled tokens, scheduled draft query rows]:
+        # each pass's real row count (its `Context.scheduled_tokens_gpu` is the
         # entry). Not `cu_seqlens_q[-1]`: a token-graph bucket was recorded at
         # its own request count.
         self.batch_info = CpuGpuBuffer(
@@ -385,8 +389,8 @@ class tokenIDProcessor:
         # state rollback), though only the last one owns the drafter.
         self.use_spec = use_spec
         self.num_spec_tokens = num_spec_tokens
-        # The drafter's `draft_tokens_per_seq`, set once it is loaded.
-        self.draft_tokens_per_seq = 0
+        # The drafter's `query_rows_per_seq`, set once it is loaded.
+        self.draft_query_rows_per_seq = 0
         # Block-drafter warmup fabricates at least two requests, even when
         # the service admits only one. Real batches/graphs obey max_num_seqs.
         self._output_request_capacity = max(runner.config.max_num_seqs, 2)
@@ -734,7 +738,7 @@ class tokenIDProcessor:
         self.batch_info.np[:] = (
             bs,
             batch.total_tokens_num,
-            bs * self.draft_tokens_per_seq,
+            bs * self.draft_query_rows_per_seq,
         )
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
         self.apply_carryover_status(batch, locs, defer_spec_status=defer_spec_status)
@@ -1247,9 +1251,10 @@ class ModelRunner:
                     self.config.speculative_config.synthetic_acceptance_rates
                 )
             )
-            # A block drafter's width reads the loaded draft model's window.
-            self.tokenID_processor.draft_tokens_per_seq = (
-                self.drafter.draft_tokens_per_seq
+            # A block drafter's query rows read the loaded draft model's
+            # window and the registered profile's bonus row.
+            self.tokenID_processor.draft_query_rows_per_seq = (
+                self.drafter.query_rows_per_seq
             )
             # NOTE: aux-hidden-state capture is armed AFTER the optional TBO wrap
             # below, so the drafter's capture hook lands on the object whose
@@ -1876,7 +1881,7 @@ class ModelRunner:
         # deployment that never batches two requests never needs the batch
         # dim dynamic.
         spec_config = self.config.speculative_config
-        min_seqs = 2 if spec_config and spec_config.use_dspark() else 1
+        min_seqs = 2 if spec_uses_block_drafter(spec_config) else 1
         num_seqs = max(num_seqs, min(min_seqs, self.config.max_num_seqs))
 
         # Split the token budget across the seqs so >1 sequences never exceed it

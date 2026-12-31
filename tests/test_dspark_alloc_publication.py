@@ -78,6 +78,8 @@ def _setup(m):
     p.dcp_world_size = 1
     p._bound_draft_k_cache = lambda fc: object()  # the pool is bound
     p.mtp_k = T  # `draft_tokens_per_seq`: no rolling window, so the whole width
+    p.draft_tokens_per_seq = T
+    p.query_rows_per_seq = T
     p._blk_slots = torch.zeros(MAX_BS * T, dtype=torch.int64)
     p._blk_ctx_lens = torch.zeros(MAX_BS, dtype=torch.int32)
     p._blk_positions = torch.zeros(MAX_BS, T, dtype=torch.int64)
@@ -233,7 +235,7 @@ def test_warmup_launches_the_staged_variant_with_serving_dtypes(m, monkeypatch):
         context=SimpleNamespace(is_dummy_run=False), attn_metadata=SimpleNamespace()
     )
     monkeypatch.setattr(m.proposer, "get_forward_context", lambda: fc)
-    p.speculative_config = SimpleNamespace(use_dspark_with_draft=lambda: True)
+    p.speculative_config = SimpleNamespace(use_block_drafter_with_draft=lambda: True)
     p.device = torch.device("cpu")
     p.model.supports_block_graph = True
     anchor_ids = torch.full((4,), -1, dtype=torch.int32)

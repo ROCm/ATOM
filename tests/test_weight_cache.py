@@ -2717,7 +2717,10 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
             mtp_k=5,
             is_block_drafter=True,
             device=torch.device("cpu"),
-            model=SimpleNamespace(markov_head=head, draft_block_has_anchor=False),
+            speculative_config=SimpleNamespace(
+                block_drafter_profile=SimpleNamespace(draft_block_has_anchor=False)
+            ),
+            model=SimpleNamespace(markov_head=head),
         )
         base = load("atom.models.dspark_draft").DSparkDraftModel
         drafter.model.lossless_draft_unsupported = types.MethodType(

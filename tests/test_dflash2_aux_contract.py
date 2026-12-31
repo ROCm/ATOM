@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from aiter_stub import atom_under_stubs
+
+
+def test_glm53_flash_layer_contracts_any_mhc_width():
+    with atom_under_stubs() as load:
+        glm = load("atom.models.glm5_next")
+
+    layer = SimpleNamespace()
+    residual = torch.arange(30, dtype=torch.bfloat16).reshape(2, 3, 5)
+
+    hidden = glm.Glm5NextDecoderLayer.aux_hidden_state(layer, residual)
+
+    torch.testing.assert_close(hidden, residual.mean(dim=-2))
+
+
+def test_shared_aux_layer_contract_validates_and_defaults():
+    with atom_under_stubs() as load:
+        utils = load("atom.models.utils")
+
+    assert utils.validate_aux_hidden_state_layers((2, 5, 8), 10) == (2, 5, 8)
+    assert utils.default_aux_hidden_state_layers(10) == (2, 5, 7)
+    with pytest.raises(ValueError, match=r"\[1, 10\]"):
+        utils.validate_aux_hidden_state_layers((0, 5), 10)
+    with pytest.raises(ValueError, match="strictly increasing"):
+        utils.validate_aux_hidden_state_layers((2, 2), 10)
+    # Captures run in layer order: an unsorted list would hand the draft its
+    # states permuted, so it is refused rather than sorted.
+    with pytest.raises(ValueError, match="strictly increasing"):
+        utils.validate_aux_hidden_state_layers((5, 2), 10)
+
+
+def test_shared_aux_count_error_is_model_neutral():
+    with atom_under_stubs() as load:
+        utils = load("atom.models.utils")
+
+    with pytest.raises(RuntimeError, match="captured 1 auxiliary states") as error:
+        utils.validate_aux_hidden_state_count([torch.zeros(1, 2)], (2, 5), 0)
+    assert "DFlash" not in str(error.value)
+
+
+def test_aux_count_counts_only_the_boundaries_this_stage_owns():
+    with atom_under_stubs() as load:
+        utils = load("atom.models.utils")
+
+    # A last PP stage running layers [4, 10) owns boundaries 5..10; boundary 2
+    # and boundary 4 (layer 3's output) are an earlier stage's.
+    state = torch.zeros(1, 2)
+    utils.validate_aux_hidden_state_count([state, state], (2, 4, 5, 8), 4)
+    with pytest.raises(RuntimeError, match="captured 1 auxiliary states for 2"):
+        utils.validate_aux_hidden_state_count([state], (2, 4, 5, 8), 4)
+    with pytest.raises(RuntimeError, match="captured 3 auxiliary states for 2"):
+        utils.validate_aux_hidden_state_count([state] * 3, (2, 4, 5, 8), 4)

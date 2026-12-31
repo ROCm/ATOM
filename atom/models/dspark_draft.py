@@ -720,10 +720,6 @@ class DSparkDraftModel(LosslessDraft, nn.Module):
     # generic pool, inside the group.
     kv_pool_spec: ClassVar[DraftKvPoolSpec | None] = None
 
-    #: Does the draft's block begin with the anchor row, so it proposes one
-    #: token fewer than its width (`DSparkProposer.draft_tokens_per_seq`)?
-    draft_block_has_anchor = False
-
     def init_block_fields(self, config) -> None:
         """The fields every standalone draft reads off its config alike: the
         block's mask id, the target layers it taps, and the Markov head.

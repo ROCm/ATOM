@@ -73,6 +73,16 @@ def _config(index_kpool: int = 4) -> Glm5NextConfig:
     return Glm5NextConfig(text_config=_text_config_dict(index_kpool))
 
 
+def _dflash_spec(draft_architecture: str) -> SimpleNamespace:
+    """A ``--method dflash`` config: vLLM's own DFlash draft or ATOM's DFlash2."""
+    return SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[draft_architecture])
+        ),
+    )
+
+
 def _vllm_config(
     cfg,
     *,
@@ -188,8 +198,10 @@ def test_kda_layer_count_matches_the_shipped_split():
     [
         ({"pcp": 2}, "PCP"),
         ({"dcp": 2}, "DCP"),
-        ({"spec": object()}, "speculative decoding"),
+        ({"spec": SimpleNamespace(method="eagle3")}, "speculative decoding"),
+        ({"spec": _dflash_spec("DFlashDraftModel")}, "speculative decoding"),
     ],
+    ids=["pcp", "dcp", "eagle3", "vllm-dflash"],
 )
 def test_unsupported_features_are_refused(kwargs, expected):
     """Plugin mode never runs Config.__post_init__, so these guards would
@@ -198,6 +210,17 @@ def test_unsupported_features_are_refused(kwargs, expected):
 
     with pytest.raises(ValueError, match=expected):
         _check_unsupported(_vllm_config(_config(index_kpool=1), **kwargs))
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [SimpleNamespace(method="mtp"), _dflash_spec("DFlash2DraftModel")],
+    ids=["mtp", "dflash2"],
+)
+def test_mtp_and_a_dflash2_draft_are_admitted(spec):
+    from atom.plugin.vllm.models.glm5_next import _check_unsupported
+
+    _check_unsupported(_vllm_config(_config(index_kpool=1), spec=spec))
 
 
 def test_kpool_runs_when_the_pool_size_divides_the_block_size(monkeypatch):

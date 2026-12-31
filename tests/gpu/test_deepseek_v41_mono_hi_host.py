@@ -75,7 +75,7 @@ def _round_world(dr, monkeypatch):
     processor = object.__new__(tip)
     processor.runner = SimpleNamespace(h2d_groups=None)
     processor.batch_info = SimpleNamespace(np=np.zeros(3, dtype=np.int32))
-    processor.draft_tokens_per_seq = 0
+    processor.draft_query_rows_per_seq = 0
     processor._stage_input_ids = lambda b, q, group: ("ids", None)
     processor.prev_batch, processor.spec_status_owed = None, False
 

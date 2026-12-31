@@ -67,7 +67,7 @@ def _cpu_token_processor(monkeypatch, batch, *, previous_rows=0):
     processor.is_deferred_out = True
     processor.is_pipeline_parallel = False
     processor.is_pd_producer = False
-    processor.draft_tokens_per_seq = K
+    processor.draft_query_rows_per_seq = K
     processor.pre_num_decode_token_per_seq = K + 1
     processor.prev_batch = (
         SimpleNamespace(req_ids=list(range(previous_rows))) if previous_rows else None
@@ -253,9 +253,11 @@ def test_prefill_confidence_cannot_change_decode_budget_or_request_mapping(
     drafter._fused_meta = False  # the generic block metadata path
     drafter._verify_scheduler = verify
     drafter.mtp_k = draft_width
+    drafter.draft_tokens_per_seq = draft_width
+    drafter.query_rows_per_seq = draft_width
     drafter._captures_aux = True
     drafter.speculative_config = SimpleNamespace(
-        use_dspark_with_draft=lambda: with_draft
+        use_block_drafter_with_draft=lambda: with_draft
     )
     drafter.model = SimpleNamespace(prepare_block=lambda *args: None)
     drafter.runner = SimpleNamespace(
@@ -314,6 +316,8 @@ def test_separate_draft_handles_optional_confidence(scheduler_enabled, has_confi
     drafter._fused_meta = False  # the generic block metadata path
     drafter._verify_scheduler = verify if scheduler_enabled else None
     drafter.mtp_k = 3
+    drafter.draft_tokens_per_seq = 3
+    drafter.query_rows_per_seq = 3
     drafter.model = SimpleNamespace()
     drafter.runner = SimpleNamespace(
         forward_vars={"batch_info": SimpleNamespace(gpu=torch.zeros(3))}

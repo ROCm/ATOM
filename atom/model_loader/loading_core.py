@@ -39,6 +39,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("atom")
 
+# Parameters derived after the load (FusedMoE shuffle output buffers,
+# weight_scale params merged from several checkpoint scales): no checkpoint
+# tensor names them, so a coverage check does not ask for them.
+POST_LOAD_PARAM_SUFFIXES = ("_shuffled", "_packed", "_meta_for_quant")
+
 
 def rank_tag() -> str:
     """`rank_N` for log lines, or `rank_?` before the process group exists.
@@ -505,6 +510,23 @@ def load_weights_into_model(
     return loaded_weights_record
 
 
+def unloaded_param_names(
+    expected_param_names: Iterable[str], loaded_param_names: set[str]
+) -> list[str]:
+    """The parameters among `expected_param_names` that no checkpoint tensor
+    wrote, sorted: the loader's coverage check. `_report_coverage` warns about
+    them; a model that must not serve such a parameter can refuse them
+    instead. Both sets name a parameter as the model does, so a packed
+    parameter counts as loaded once any of its shards is. Known-OK skips are
+    left out: a parameter derived after the load, anything ending in one of
+    `POST_LOAD_PARAM_SUFFIXES`."""
+    return sorted(
+        name
+        for name in set(expected_param_names) - loaded_param_names
+        if not name.endswith(POST_LOAD_PARAM_SUFFIXES)
+    )
+
+
 def _report_coverage(
     *,
     loaded_weights_record: set[str],
@@ -532,15 +554,7 @@ def _report_coverage(
         n.removeprefix(prefix) if prefix else n for n in loaded_weights_record
     }
     expected_param_names = {n for n in params_dict if kept is None or not kept(n)}
-    unloaded = sorted(expected_param_names - loaded_param_names)
-    # Filter known-OK skips: post-load-derived params (e.g. FusedMoE shuffle
-    # output buffers, weight_scale params merged from multiple checkpoint scales).
-    # Heuristic: anything ending in `_shuffled`, `_packed`, etc. Conservative
-    # default = report everything else.
-    suppressed_suffixes = ("_shuffled", "_packed", "_meta_for_quant")
-    truly_unloaded = [
-        n for n in unloaded if not any(n.endswith(s) for s in suppressed_suffixes)
-    ]
+    truly_unloaded = unloaded_param_names(expected_param_names, loaded_param_names)
     # Only report from rank 0 (other ranks have the same view).
     if truly_unloaded and is_rank0():
         sample = truly_unloaded[:20]
