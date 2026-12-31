@@ -227,7 +227,6 @@ def test_a_minute_with_only_midforward_loads_is_logged(
     stats = _stats(engine)
     assert (stats.steps, stats.fresh) == (0, 0)
     sim.advance(stats.LOG_INTERVAL_S)
-    caplog.clear()
     with caplog.at_level(logging.INFO, logger="atom"):
         stats.maybe_log("test")
     [line] = [r.getMessage() for r in caplog.records]

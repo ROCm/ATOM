@@ -33,6 +33,7 @@ from atom.model_engine.block_manager import BlockManager, draft_kv_lookahead
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
+from atom.utils.block_tables import BlockTableState
 
 
 def spec(k, dspark=False):
@@ -49,6 +50,12 @@ def make_scheduler(k, block, dspark=False, **overrides):
     }
     cfg.update(overrides)
     return Scheduler(MockConfig(**cfg))
+
+
+def request(prompt_len, k, block=16, max_tokens=10_000):
+    params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
+    tokens = list(range(10, 10 + prompt_len))
+    return Sequence(tokens, block, params, num_draft_tokens=k)
 
 
 def output(seq, tokens, rejected, k):
@@ -70,19 +77,27 @@ def run(prompt_len, k, block, accepts, dspark=False):
     `[C, C + k - 1)`; DSpark's block pass writes `anchor + 1 .. anchor + k`
     with `anchor = C - 1`, i.e. `[C, C + k)`.
     """
-    sched = make_scheduler(k, block, dspark)
-    seq = Sequence(
-        list(range(10, 10 + prompt_len)),
-        block,
-        SamplingParams(max_tokens=10_000, ignore_eos=True),
-        num_draft_tokens=k,
-    )
+    seq = request(prompt_len, k, block)
+    return drive(make_scheduler(k, block, dspark), seq, k, accepts, dspark)
+
+
+def drive(sched, seq, k, accepts, dspark=False):
+    """Step `seq` to its end, each forward's rows put in a table as the builders'."""
+    columns = sched.config.block_table_cols or sched.max_model_len // seq.block_size
+    rows = SimpleNamespace(np=np.zeros((1, columns), np.int32), gpu=None)
+    rows.acquire_write = lambda: None
+    table = BlockTableState(rows)
     sched.add(seq)
     steps = []
-    pending = ScheduledBatchOutput([], [], None, None, None, is_deferred_out=True)
-    r_prev = 0
+    nothing = ScheduledBatchOutput([], [], None, None, None, is_deferred_out=True)
+    pending, r_prev = nothing, 0
     for acc in [None, *accepts]:
-        batch, active = sched.schedule()
+        batch, active = sched.schedule() or (None, None)
+        if not active:  # held while its last tokens are in flight, or ended
+            sched.postprocess([], pending, batch=None)
+            pending = nothing
+            continue
+        table.prepare(batch.block_tables)
         ctx = int(batch.context_lens[0])
         if batch.total_seqs_num_prefill:
             target = range(ctx - int(batch.num_scheduled_tokens[0]), ctx)
@@ -99,13 +114,15 @@ def run(prompt_len, k, block, accepts, dspark=False):
                 blocks=len(seq.block_table),
             )
         )
-        # Deferred output: this forward returns the previous one's tokens.
-        sched.postprocess(list(active.values()), pending, batch=batch)
         if acc is None:  # the prefill samples one token and verifies nothing
-            pending, r_prev = output(seq, [99], 0, k), 0
+            now, r_prev = output(seq, [99], 0, k), 0
         else:
-            pending = output(seq, range(200, 200 + acc), k + 1 - acc, k)
+            now = output(seq, range(200, 200 + acc), k + 1 - acc, k)
             r_prev = k + 1 - acc
+        # Deferred output: this forward returns the previous one's tokens.
+        now.is_deferred_out = sched.is_deferred_out
+        returned, pending = (pending, now) if sched.is_deferred_out else (now, nothing)
+        sched.postprocess(list(active.values()), returned, batch=batch)
     return steps
 
 
