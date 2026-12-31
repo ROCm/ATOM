@@ -71,6 +71,9 @@ torchrun --standalone --nproc-per-node 8 tools/magi2/clip.py prompt.txt 5 output
 
 ## Validation
 
+See the [benchmark walkthrough](../tools/magi2/README.md) for a BF16
+repeatability check, repeated timing runs and blind audio/video scoring.
+
 Unit tests:
 
 ```bash
