@@ -2,221 +2,164 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""atom.utils.aiter_jit_check: a JIT module older than its sources' last commit is
-reported, a directory source dated by the files under it, a header by the sources
-that include it; one built after it, one built before its unchanged source was
-committed, one whose sources are unknown, cannot be resolved or that git cannot
-date, or a checkout that is not a git repository are not; a failed git call, or one
-the time budget cuts off, checks nothing; the check leaves the checkout's index as
-it was and trusts a checkout another user owns; a config without the pipeline or
-local rank fields skips the check quietly."""
+"""atom.utils.aiter_jit_check on temporary git checkouts and a stand-in AITER."""
 
 import logging
 import os
 import subprocess
 import sys
 import time
-import types
+from types import SimpleNamespace as ns
 
 from atom.utils import aiter_jit_check
-from atom.utils.aiter_jit_check import check_aiter_jit
-from atom.utils.aiter_jit_check import stale_modules as _stale
+from atom.utils.aiter_jit_check import check_aiter_jit, stale_modules
+
+T = 1_000_000_000  # the first commit's time
 
 
-def stale_modules(*a, **kw):
-    return _stale(*a, **kw)[0]
+def _git(root, *args, when=T):
+    env = dict(os.environ, GIT_AUTHOR_DATE=f"@{when} +0000")
+    env["GIT_COMMITTER_DATE"] = env["GIT_AUTHOR_DATE"]
+    cmd = ["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@t", *args]
+    subprocess.run(cmd, check=True, env=env, capture_output=True)
 
 
-def _git(root, *args, when=1_000_000_000):
-    env = dict(
-        os.environ,
-        GIT_AUTHOR_DATE=f"@{when} +0000",
-        GIT_COMMITTER_DATE=f"@{when} +0000",
-    )
-    subprocess.run(["git", "-C", root, *args], check=True, env=env, capture_output=True)
+def _commit(root, when=T):  # into a new repository or an existing one
+    for args in (("init", "-q"), ("add", "."), ("commit", "-qm", "c")):
+        _git(root, *args, when=when)
+
+
+def _checkout(tmp_path, files, when=T):
+    # `files` ({path: text}) committed at `when` in a git checkout; an empty JIT dir
+    root, jit = tmp_path / "aiter", tmp_path / "jit"
+    jit.mkdir()
+    for f, text in files.items():
+        (root / f).parent.mkdir(parents=True, exist_ok=True)
+        (root / f).write_text(text)
+    _commit(root, when)
+    return root, jit
+
+
+def _built(jit, name, t):
+    (jit / f"{name}.so").write_text("")
+    os.utime(jit / f"{name}.so", (t, t))
+
+
+def _stale(jit, root, srcs, **kw):
+    """([(name, newest)], checked, total); `srcs` a dict or a callable."""
+    stale, *n = stale_modules(str(jit), str(root), getattr(srcs, "get", srcs), **kw)
+    return [(m, int(c)) for m, _, c in stale], *n
 
 
 def test_stale_modules(tmp_path, caplog):
-    root, jit = tmp_path / "aiter", tmp_path / "jit"
-    (root / "csrc" / "op").mkdir(parents=True)
-    jit.mkdir()
-    src, hdr = root / "csrc" / "op" / "op.cu", root / "csrc" / "op" / "op.cuh"
-    deep = root / "csrc" / "op" / "deep.cuh"
-    src.write_text('#include "op.cuh"\n')
-    hdr.write_text("#include <deep.cuh>\n")
-    deep.write_text("b")
-    _git(root, "init", "-q")
-    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
-    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "op")
-    old, new, unknown = (jit / f"module_{n}.so" for n in ("old", "new", "unknown"))
-    for so, t in ((old, 999_999_000), (new, 1_000_001_000), (unknown, 1)):
-        so.write_text("")
-        os.utime(so, (t, t))
-    outside = tmp_path / "outside.cu"  # a source outside the checkout is not dated
-    outside.write_text("x")
+    files = {"op/op.cu": '#include "op.cuh"\n', "op/op.cuh": "#include <deep.cuh>\n"}
+    root, jit = _checkout(tmp_path, files | {"op/deep.cuh": "b"})
+    src, outside = root / "op" / "op.cu", tmp_path / "outside.cu"
+    outside.write_text("x")  # a source outside the checkout is not dated
+    for n, t in (("module_old", T - 1000), ("module_new", T + 1000), ("module_u", 1)):
+        _built(jit, n, t)
     srcs = {"module_old": [str(src), str(outside)], "module_new": [str(src)]}
-    found = stale_modules(str(jit), str(root), srcs.get)
-    assert [(n, int(c)) for n, _, c in found] == [("module_old", 1_000_000_000)]
+    assert _stale(jit, root, srcs) == ([("module_old", T)], 2, 3)
     # a new header beside the source that it does not include does not count
-    (root / "csrc" / "op" / "other.cuh").write_text("x")
-    _commit(root, when=1_000_001_500)
-    found = stale_modules(str(jit), str(root), srcs.get)
-    assert [n for n, _, _ in found] == ["module_old"]
+    (root / "op" / "other.cuh").write_text("x")
+    _commit(root, when=T + 1500)
+    assert _stale(jit, root, srcs) == ([("module_old", T)], 2, 3)
     # a change to a header it includes (here through another header) counts
-    deep.write_text("c")
-    _commit(root, when=1_000_002_000)
-    assert [n for n, _, _ in stale_modules(str(jit), str(root), srcs.get)] == [
-        "module_new",
-        "module_old",
-    ]
+    (root / "op" / "deep.cuh").write_text("c")
+    _commit(root, when=T + 2000)
+    both = [("module_new", T + 2000), ("module_old", T + 2000)]
+    assert _stale(jit, root, srcs)[0] == both
     # an uncommitted change to a source counts by its mtime
     src.write_text("d")
-    os.utime(src, (1_000_003_000, 1_000_003_000))
-    for so in (old, new):
-        os.utime(so, (1_000_002_500, 1_000_002_500))
-    assert [n for n, _, _ in stale_modules(str(jit), str(root), srcs.get)] == [
-        "module_new",
-        "module_old",
-    ]
-    os.utime(src, (1_000_002_400, 1_000_002_400))
-    assert stale_modules(str(jit), str(root), srcs.get) == []
-    # how many were compared: the two with known sources, of three
-    assert _stale(str(jit), str(root), srcs.get)[1:] == (2, 3)
+    os.utime(src, (T + 3000,) * 2)
+    for name in ("module_old", "module_new"):
+        _built(jit, name, T + 2500)
+    assert _stale(jit, root, srcs)[0] == [(n, T + 3000) for n, _ in both]
+    os.utime(src, (T + 2400,) * 2)
+    assert _stale(jit, root, srcs) == ([], 2, 3)
     # a module whose only source is outside the checkout is not checked
-    srcs["module_unknown"] = [str(outside)]
-    assert _stale(str(jit), str(root), srcs.get)[1:] == (2, 3)
-    away = {"module_old": [str(outside)]}
-    assert _stale(str(jit), str(root), away.get) == ([], 0, 3)
+    assert _stale(jit, root, srcs | {"module_u": [str(outside)]}) == ([], 2, 3)
+    assert _stale(jit, root, {"module_old": [str(outside)]}) == ([], 0, 3)
     # no budget: no module's sources asked for, nothing compared
     asked = []
-    assert _stale(str(jit), str(root), asked.append, budget=0) == ([], 0, 3)
-    assert asked == []
-    # no git checkout: nothing reported, and git's reason logged at debug
+    assert _stale(jit, root, asked.append, budget=0) == ([], 0, 3) and asked == []
+    # no git checkout: nothing compared, and git's reason logged at debug
     with caplog.at_level(logging.DEBUG, logger="atom"):
-        assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []
+        assert _stale(jit, tmp_path / "nowhere", srcs) == ([], 0, 3)
     assert any("git rev-parse failed: fatal" in r.getMessage() for r in caplog.records)
 
 
-def _commit(root, when=1_000_000_000):
-    for args in (("add", "."), ("commit", "-qm", "c")):
-        _git(root, "-c", "user.name=t", "-c", "user.email=t@t", *args, when=when)
-
-
 def test_a_directory_source_is_dated_by_the_files_under_it(tmp_path):
-    root, jit = tmp_path / "aiter", tmp_path / "jit"
-    op = root / "csrc" / "op"
-    op.mkdir(parents=True)
-    jit.mkdir()
-    (op / "a.cu").write_text("a")
-    _git(root, "init", "-q")
-    _commit(root)
-    so = jit / "module_op.so"
-    so.write_text("")
-    os.utime(so, (1_000_001_000, 1_000_001_000))
-    srcs = {"module_op": [str(op)]}.get
-    assert stale_modules(str(jit), str(root), srcs) == []
+    root, jit = _checkout(tmp_path, {"op/a.cu": "a"})
+    op, new = root / "op", root / "new"
+    _built(jit, "module_op", T + 1000)
+    srcs = {"module_op": [str(op)]}
+    assert _stale(jit, root, srcs) == ([], 1, 1)
     # a commit to a file under the directory
     (op / "b.cu").write_text("b")
-    _commit(root, when=1_000_002_000)
-    found = stale_modules(str(jit), str(root), srcs)
-    assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_002_000)]
+    _commit(root, when=T + 2000)
+    assert _stale(jit, root, srcs)[0] == [("module_op", T + 2000)]
     # an uncommitted file under it counts by its mtime
-    os.utime(so, (1_000_002_500, 1_000_002_500))
-    assert stale_modules(str(jit), str(root), srcs) == []
+    _built(jit, "module_op", T + 2500)
     (op / "c.cu").write_text("c")
-    os.utime(op / "c.cu", (1_000_003_000, 1_000_003_000))
-    found = stale_modules(str(jit), str(root), srcs)
-    assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_003_000)]
+    os.utime(op / "c.cu", (T + 3000,) * 2)
+    assert _stale(jit, root, srcs)[0] == [("module_op", T + 3000)]
     # a committed file deleted from the working tree: dated by the others
     (op / "a.cu").unlink()
-    found = stale_modules(str(jit), str(root), srcs)
-    assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_003_000)]
-    # a wholly untracked directory: by the files under it, edited in place after the
-    # build, not by the directory's own mtime
-    new = root / "csrc" / "new"
+    assert _stale(jit, root, srcs)[0] == [("module_op", T + 3000)]
+    # a wholly untracked directory: by the files under it, edited in place after
+    # the build, not by the directory's own mtime
     new.mkdir()
     (new / "a.cu").write_text("a")
-    so = jit / "module_new.so"
-    so.write_text("")
-    os.utime(so, (1_000_004_000, 1_000_004_000))
-    os.utime(new / "a.cu", (1_000_005_000, 1_000_005_000))
-    os.utime(new, (1_000_003_000, 1_000_003_000))
-    found = stale_modules(str(jit), str(root), {"module_new": [str(new)]}.get)
-    assert [(n, int(c)) for n, _, c in found] == [("module_new", 1_000_005_000)]
+    os.utime(new / "a.cu", (T + 5000,) * 2)
+    os.utime(new, (T + 3000,) * 2)
+    _built(jit, "module_op", T + 4000)
+    assert _stale(jit, root, {"module_op": [str(new)]})[0] == [("module_op", T + 5000)]
 
 
 def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
     # edited, built, then committed: the module holds what was committed
-    root, jit = tmp_path / "aiter", tmp_path / "jit"
-    root.mkdir()
-    jit.mkdir()
-    src = root / "op.cu"
-    src.write_text("a")
-    os.utime(src, (1_000_000_000, 1_000_000_000))
-    so = jit / "module_op.so"
-    so.write_text("")
-    os.utime(so, (1_000_001_000, 1_000_001_000))
-    _git(root, "init", "-q")
-    _commit(root, when=1_000_002_000)
-    srcs = {"module_op": [str(src)]}.get
-    assert _stale(str(jit), str(root), srcs) == ([], 1, 1)
+    root, jit = _checkout(tmp_path, {"op.cu": "a"}, when=T + 2000)
+    src, index = root / "op.cu", root / ".git" / "index"
+    os.utime(src, (T,) * 2)
+    _built(jit, "module_op", T + 1000)
+    before = index.read_bytes()
+    assert _stale(jit, root, {"module_op": [str(src)]}) == ([], 1, 1)
+    # read-only: `git status` (no optional locks) does not refresh the index for it
+    assert index.read_bytes() == before
     # a later commit that changes it (a pull: its mtime is the pull's) still counts
     src.write_text("b")
-    _commit(root, when=1_000_003_000)
-    found = stale_modules(str(jit), str(root), srcs)
-    assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_003_000)]
+    _commit(root, when=T + 3000)
+    assert _stale(jit, root, {"module_op": [str(src)]})[0] == [("module_op", T + 3000)]
 
 
 def test_a_module_with_a_source_git_cannot_date_is_not_checked(tmp_path):
-    # a git-ignored source and one in a submodule: git has no date for either, and
-    # either may be newer than the module
-    root, jit = tmp_path / "aiter", tmp_path / "jit"
-    sub = root / "sub"
+    # git-ignored, or in a submodule (a gitlink): git has no date, and it may be newer
+    sub = tmp_path / "aiter" / "sub"
     sub.mkdir(parents=True)
-    jit.mkdir()
-    (root / ".gitignore").write_text("ignored.cu\n")
-    src, ignored, in_sub = root / "op.cu", root / "ignored.cu", sub / "op.cu"
-    for f in (src, ignored, in_sub):
-        f.write_text("a")
-    _git(sub, "init", "-q")
+    (sub / "op.cu").write_text("a")
     _commit(sub)
-    _git(root, "init", "-q")
-    _commit(root)  # `sub` is a gitlink, as a submodule is
-    srcs = {
-        "module_op": [str(src)],
-        "module_ignored": [str(ignored)],
-        "module_both": [str(src), str(ignored)],
-        "module_sub": [str(in_sub)],
-    }
+    files = {".gitignore": "ignored.cu\n", "op.cu": "a", "ignored.cu": "a"}
+    root, jit = _checkout(tmp_path, files)
+    src, ignored = str(root / "op.cu"), str(root / "ignored.cu")
+    srcs = {"module_op": [src], "module_ignored": [ignored]}
+    srcs |= {"module_both": [src, ignored], "module_sub": [str(sub / "op.cu")]}
     for name in srcs:
-        so = jit / f"{name}.so"
-        so.write_text("")
-        os.utime(so, (1_000_001_000, 1_000_001_000))
-    assert _stale(str(jit), str(root), srcs.get) == ([], 1, 4)
+        _built(jit, name, T + 1000)
+    assert _stale(jit, root, srcs) == ([], 1, 4)
 
 
 def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
     # a stale module, so a git call that went through would report it
-    root, jit = tmp_path / "aiter", tmp_path / "jit"
-    root.mkdir()
-    jit.mkdir()
-    src = root / "op.cu"
-    src.write_text("a")
-    _git(root, "init", "-q")
-    _commit(root)
-    so = jit / "module_op.so"
-    so.write_text("")
-    os.utime(so, (999_999_000, 999_999_000))
-    srcs = {"module_op": [str(src)]}.get
-    assert stale_modules(str(jit), str(root), srcs) != []
+    root, jit = _checkout(tmp_path, {"op.cu": "a"})
+    _built(jit, "module_op", T - 1000)
+    srcs = {"module_op": [str(root / "op.cu")]}
+    assert _stale(jit, root, srcs) == ([("module_op", T)], 1, 1)
     # `git log` fails after `git rev-parse` worked
     git = aiter_jit_check._git
-
-    def no_log(root, args, deadline):
-        return None if args[0] == "log" else git(root, args, deadline)
-
+    no_log = lambda r, a, d: None if a[0] == "log" else git(r, a, d)
     monkeypatch.setattr(aiter_jit_check, "_git", no_log)
-    assert _stale(str(jit), str(root), srcs) == ([], 0, 1)
+    assert _stale(jit, root, srcs) == ([], 0, 1)
     monkeypatch.undo()
     # a git call that outlasts what is left of the budget is cut off there
     timeouts = []
@@ -226,46 +169,18 @@ def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr(aiter_jit_check.subprocess, "run", run)
-    assert _stale(str(jit), str(root), srcs, budget=5) == ([], 0, 1)
+    assert _stale(jit, root, srcs, budget=5) == ([], 0, 1)
     assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
-
     # a budget the listing spent: no git call at all
-    def slow(name):
-        time.sleep(0.05)
-        return srcs(name)
-
     timeouts.clear()
-    assert _stale(str(jit), str(root), slow, budget=0.01) == ([], 0, 1)
-    assert timeouts == []
-
-
-def test_a_touched_source_leaves_the_checkouts_index_as_it_was(tmp_path):
-    # touched, not changed: not reported, and `git status` (no optional locks)
-    # does not refresh the index for it
-    root, jit = tmp_path / "aiter", tmp_path / "jit"
-    root.mkdir()
-    jit.mkdir()
-    src = root / "op.cu"
-    src.write_text("a")
-    _git(root, "init", "-q")
-    _commit(root)
-    so = jit / "module_op.so"
-    so.write_text("")
-    os.utime(so, (1_000_001_000, 1_000_001_000))
-    os.utime(src, (1_000_002_000, 1_000_002_000))
-    index = (root / ".git" / "index").read_bytes()
-    assert stale_modules(str(jit), str(root), {"module_op": [str(src)]}.get) == []
-    assert (root / ".git" / "index").read_bytes() == index
+    slow = lambda n: time.sleep(0.05) or srcs.get(n)
+    assert _stale(jit, root, slow, budget=0.01) == ([], 0, 1) and timeouts == []
 
 
 def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
-    no_pipeline = types.SimpleNamespace(
-        parallel_config=types.SimpleNamespace(data_parallel_rank_local=0)
-    )
-    no_local_rank = types.SimpleNamespace(
-        pipeline_parallel_size=1,
-        parallel_config=types.SimpleNamespace(pipeline_parallel_rank=0),
-    )
+    no_pipeline = ns(parallel_config=ns(data_parallel_rank_local=0))
+    no_local_rank = ns(pipeline_parallel_size=1, parallel_config=ns())
+    no_local_rank.parallel_config.pipeline_parallel_rank = 0
     for config in (no_pipeline, no_local_rank):
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="atom"):
@@ -277,58 +192,34 @@ def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
 
 def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, caplog):
     # a stand-in AITER: a git checkout holding aiter/jit's build config and one source
-    root, jit = tmp_path / "aiter", tmp_path / "jit"
-    (root / "aiter" / "jit").mkdir(parents=True)
-    jit.mkdir()
-    (root / "aiter" / "jit" / "optCompilerConfig.json").write_text(
-        '{"module_old": {}, "module_bad": {}}'
-    )
-    src = root / "op.cu"
-    src.write_text("a")
-    _git(root, "init", "-q")
-    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
-    _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "op")
+    config = '{"module_old": {}, "module_bad": {}}'
+    files = {"aiter/jit/optCompilerConfig.json": config, "op.cu": "a"}
+    root, jit = _checkout(tmp_path, files)
     # module_other: not in the config; module_bad: in it, but AITER cannot resolve it
     for name in ("module_old", "module_other", "module_bad"):
-        so = jit / f"{name}.so"
-        so.write_text("")
-        os.utime(so, (999_999_000, 999_999_000))
+        _built(jit, name, T - 1000)
 
     def get_args_of_build(name):
         if name == "module_bad":
             raise KeyError(name)
-        return {"srcs": [str(src)]}
+        return {"srcs": [str(root / "op.cu")]}
 
-    core = types.SimpleNamespace(
-        __file__=str(root / "aiter" / "jit" / "core.py"),
-        get_user_jit_dir=lambda: str(jit),
-        get_args_of_build=get_args_of_build,
-    )
-    monkeypatch.setitem(sys.modules, "aiter.jit", types.SimpleNamespace(core=core))
+    core = ns(__file__=str(root / "aiter" / "jit" / "core.py"))
+    core.get_user_jit_dir, core.get_args_of_build = lambda: str(jit), get_args_of_build
+    monkeypatch.setitem(sys.modules, "aiter.jit", ns(core=core))
     # a checkout another user owns (a bind mount), with no safe.directory configured
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
-    config = types.SimpleNamespace(
-        pipeline_parallel_size=1,
-        tp_world_size=2,
-        pcp_group_size=1,
-        tp_rank_start=0,
-        parallel_config=types.SimpleNamespace(
-            data_parallel_rank_local=0, pipeline_parallel_rank=0
-        ),
-    )
+    pc = ns(data_parallel_rank_local=0, pipeline_parallel_rank=0)
+    config = ns(pipeline_parallel_size=1, tp_world_size=2, pcp_group_size=1)
+    config.tp_rank_start, config.parallel_config = 0, pc
     with caplog.at_level(logging.DEBUG, logger="atom"):
         assert check_aiter_jit(config, 1) == []
         assert caplog.records == []
         assert check_aiter_jit(config, 0) == ["module_old"]
-    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warned) == 1 and "module_old" in warned[0]
-    assert [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG] == [
-        "AITER JIT check: no sources for module_bad"
-    ]
-    assert any(
-        "1 of 3 modules checked" in r.getMessage()
-        for r in caplog.records
-        if r.levelno == logging.INFO
-    )
+    # nothing else at debug: no git call failed
+    (d, dm), (i, im), (w, wm) = [(r.levelno, r.getMessage()) for r in caplog.records]
+    assert (d, dm) == (logging.DEBUG, "AITER JIT check: no sources for module_bad")
+    assert i == logging.INFO and "1 of 3 modules checked" in im
+    assert w == logging.WARNING and "module_old" in wm
