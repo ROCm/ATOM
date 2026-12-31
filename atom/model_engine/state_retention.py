@@ -125,6 +125,9 @@ class StateRetention:
         """A request resumed from HBM image `h`."""
         self._count_use(index, int(h))
 
+    def touch_sent(self, index, h: int) -> None:
+        """A touch of `h` goes out with the next metadata."""
+
     def touched(self, index, h: int) -> None:
         """A touch found `h` in the tier and moved it to the warm end."""
 

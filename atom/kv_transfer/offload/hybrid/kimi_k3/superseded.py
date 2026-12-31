@@ -41,8 +41,11 @@ class DemoteSuperseded(StateRetention):
     come back, are not demoted: the codecs apply a load's or a touch's move
     when it goes out and the index when it settles, so a demote decided in
     between would reach the two sides in opposite orders. Such an image is
-    left to the LRU. Decided here, not on the worker: only the engine sees
-    HBM restores and offered loads.
+    left to the LRU. For the same reason a demote decided before a load or a
+    touch, sent or not, is undone when the load is offered or the touch is
+    sent (`load_offered`, `touch_sent`): its rewarm rides the same metadata
+    and is applied first on both sides. Decided here, not on the worker:
+    only the engine sees HBM restores and offered loads.
     """
 
     def __init__(self) -> None:
@@ -91,11 +94,19 @@ class DemoteSuperseded(StateRetention):
         # so no store queued ahead of the load evicts it.
         self._undemote(h)
 
+    def touch_sent(self, index, h: int) -> None:
+        # The codecs move `h` to the warm end when the touch goes out, the
+        # index when its verdict comes back. A demote of `h` already decided
+        # is undone now, as for an offered load: its rewarm rides the touch's
+        # metadata and is applied before the touch, so no trim before the
+        # verdict takes `h` on one side only.
+        self._undemote(h)
+
     def touched(self, index, h: int) -> None:
-        # No demote of `h` is decided while a touch of it is out
-        # (`_demote_around`), so one this undoes went out before the touch,
-        # and both sides applied it before the touch. The rewarm, applied on
-        # both after the step's demotes, keeps `h` off the demoted queue.
+        # Undone at the send (`touch_sent`), and none decided while the touch
+        # is out (`_demote_around`), so `h` is demoted here only if an
+        # earlier touch's verdict cleared `is_touch_out` while this one was
+        # out. Then the rewarm moves it on both sides with the next metadata.
         self._undemote(h)
 
     def restored(self, index, h: int) -> None:

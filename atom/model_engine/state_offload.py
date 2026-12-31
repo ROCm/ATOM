@@ -129,8 +129,9 @@ class StateOffloadIndex:
         self.verify_holds_expired = 0
         # A tier's own retention policy (a `StateRetention`), told of landed
         # loads, landed stores, HBM restores, released requests, forgotten
-        # hashes, offered loads and touches that found their image, and asked
-        # for its counters (`stats`); None for a tier without one.
+        # hashes, offered loads, touches sent and touches that found their
+        # image, and asked for its counters (`stats`); None for a tier without
+        # one.
         self.retention: StateRetention | None = None
 
     # ------------------------------- stores -------------------------------- #
@@ -247,6 +248,11 @@ class StateOffloadIndex:
             out.append(h)
         self._touch_wanted.clear()
         self.touches_sent += len(out)
+        if self.retention is not None:
+            # Before the metadata that carries them is built, so a move the
+            # policy makes for a touched image rides the same metadata.
+            for h in out:
+                self.retention.touch_sent(self, h)
         return out
 
     def apply_touch_verdict(self, h: int, resident: bool) -> None:

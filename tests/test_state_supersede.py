@@ -620,6 +620,51 @@ class TestUsedAgain:
         assert ix.hashes == {11, 44, 55, 66}
         assert ix.retention.superseded_demoted == 0
 
+    @pytest.mark.parametrize("verdict_first", [True, False])
+    @pytest.mark.parametrize("sent", [True, False])
+    def test_a_touch_sent_after_the_demote_rewarms_with_it(self, sent, verdict_first):
+        # 9, then 11 -> 22 -> 33 fill the tier, which demotes 11; the demote
+        # went out, or not yet. A request diverging back to 11 sends its
+        # touch, and the codec applies the touch's metadata: the reorders,
+        # then the touch. The next step puts 44, the codec trimming at its
+        # put, and 44 is reported before the verdict, which comes back before
+        # or after the next metadata. Undone only at the verdict, the demote
+        # would have the index trim 11 at 44 and the codec 9.
+        ix = _index(cap=4, verified_for_s=1.0)
+        ix.note_stored(9)
+        _turns(ix, 11, 22, 33)
+        assert ix.retention._demoted == {11}
+        codec = _Codec([9, 11, 22, 33], cap=4)
+        if sent:
+            codec.apply(ix.retention.take_reorders(ix))
+            assert _codec_order(codec) == _order(ix) == [11, 9, 22, 33]
+        ix.want_touch(11)
+        assert ix.take_touches() == [11]
+        reorders = ix.retention.take_reorders(ix)
+        assert reorders == ([], [11])
+        codec.apply(reorders)
+        codec._eviction.use(11)  # the touch, after the reorders
+        assert _codec_order(codec) == _order(ix) == [9, 22, 33, 11]
+        codec.put(44, ())
+        ix.note_stored(44)
+        if verdict_first:
+            ix.apply_touch_verdict(11, True)
+            codec.apply(ix.retention.take_reorders(ix))
+        else:
+            codec.apply(ix.retention.take_reorders(ix))
+            ix.apply_touch_verdict(11, True)
+            codec.apply(ix.retention.take_reorders(ix))
+        assert ix.hashes == set(_codec_order(codec)) == {11, 22, 33, 44}
+        # Where 11 sits against 44 is main's touch timing (the codec at the
+        # send, the index at the verdict); the next trims agree.
+        for h, kept in ((55, {11, 33, 44, 55}), (66, {11, 44, 55, 66})):
+            codec.put(h, ())
+            ix.note_stored(h)
+            codec.apply(ix.retention.take_reorders(ix))
+            assert ix.hashes == set(_codec_order(codec)) == kept
+        assert ix.retention.superseded_rewarmed == 1
+        assert not ix.retention._demoted
+
     def test_a_store_reported_before_the_rewarm_goes_out_sits_before_it(self):
         # 11 demoted and sent; a failed touch forgets 33, which rewarms 11;
         # 44's store lands (the codec put it first) before the metadata.
