@@ -278,9 +278,9 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
             make_config(rdma, prefill_context_parallel_size=2)
         )
         for cfg in (rdma, multi_rdma):
-            with self.assertRaisesRegex(ValueError, "pipeline_parallel_size=1, got 4"):
+            with self.assertRaisesRegex(ValueError, "pipeline_parallel_size=1, got 2"):
                 KVConnectorFactory.validate_config(
-                    make_config(cfg, pipeline_parallel_size=4)
+                    make_config(cfg, pipeline_parallel_size=2)
                 )
 
         with mock.patch.dict(os.environ, {}, clear=False):

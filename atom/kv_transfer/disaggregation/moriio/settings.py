@@ -59,9 +59,10 @@ def resolve_backend(kv_transfer_config: Mapping[str, Any]) -> str:
     return "moriio_fabric"
 
 
-def validate_rdma_config(config: Any) -> None:
-    """Refuse pipeline stages over RDMA. A stage registers its own layers only, and
-    the protocol names no stage: a decode asks one of them and gets a part of the KV."""
+def validate_pp_config(config: Any) -> None:
+    """Refuse pipeline stages, over either backend. A stage registers its own layers
+    only, and the protocol names no stage: a decode asks one of them and gets a part
+    of the KV."""
     if config.pipeline_parallel_size != 1:
         raise ValueError(
             "kv_connector moriio requires pipeline_parallel_size=1, got "
@@ -72,13 +73,9 @@ def validate_rdma_config(config: Any) -> None:
 
 def validate_fabric_config(config: Any) -> None:
     """Refuse parallel topologies ``moriio_backend`` ``fabric`` does not serve."""
-    if (
-        config.pipeline_parallel_size != 1
-        or config.decode_context_parallel_size != 1
-        or pcp_group_size_of(config) != 1
-    ):
+    validate_pp_config(config)
+    if config.decode_context_parallel_size != 1 or pcp_group_size_of(config) != 1:
         raise ValueError(
-            "moriio_backend fabric requires pipeline_parallel_size=1, "
-            "decode_context_parallel_size=1, prefill_context_parallel_size=1, "
-            "and sequence_parallel_size=1"
+            "moriio_backend fabric requires decode_context_parallel_size=1, "
+            "prefill_context_parallel_size=1, and sequence_parallel_size=1"
         )

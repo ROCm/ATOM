@@ -2408,7 +2408,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Tokens one block-table entry covers: the unit of a kept prefix.
         self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
         # Whether a receive may skip the prefix this decode holds: an RDMA push
-        # does, in the layouts `_layout_keeps_prefix` names. A read and the
+        # does, in the layouts a GPU run of it has covered. A read and the
         # fabric backend receive every block.
         self._push_keeps_prefix = (
             resolve_moriio_mode(kv_transfer_config) == "write"
@@ -2742,10 +2742,10 @@ _POST_FAILED = _PostFailed()
 def _layout_keeps_prefix(config: Config) -> bool:
     """Whether a push may skip the prefix a decode holds, in this cache layout.
 
-    On a decode without DCP: MLA rows, moved layer by layer (Kimi-K3's KDA state
-    beside them goes whole), and MiniMax-M3's pool, moved as regions, whole pages
-    in any KV dtype. K and V pools, and other pools moved as regions
-    (`_moves_as_regions`: DeepSeek-V4's), receive every block, for want of a GPU run.
+    Only what a GPU run has covered, on a decode without DCP: MLA rows, moved
+    layer by layer (Kimi-K3's KDA state beside them goes whole), and
+    MiniMax-M3's pool, moved as regions. K and V pools, and other pools moved
+    as regions (`_moves_as_regions`: DeepSeek-V4's), receive every block.
     """
     covered = attn_family(
         get_hf_text_config(config.hf_config)

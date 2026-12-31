@@ -293,14 +293,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
         if connector == "moriio":
             # MoRIIO reads none of the placement the Mooncake path below
-            # publishes for a PP stage's MLA rows and KDA slots.
-            if config.pipeline_parallel_size > 1:
-                raise NotImplementedError(
-                    f"{model_type} disaggregated serving over moriio does not "
-                    "support pipeline parallelism (pipeline_parallel_size="
-                    f"{config.pipeline_parallel_size}). Use the mooncake "
-                    "connector, or run the P and D instances with PP=1."
-                )
+            # publishes for a PP stage's MLA rows and KDA slots: it runs without
+            # pipeline stages (moriio.settings.validate_pp_config).
             tensors.slot_regions, tensors.num_slots = self.state_slot_regions()
             return tensors
 

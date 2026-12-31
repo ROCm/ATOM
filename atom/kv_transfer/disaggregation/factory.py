@@ -153,8 +153,8 @@ class KVConnectorFactory:
     # Whether a backend moves a DSpark draft's KV kept in a dtype of its own beside an
     # NVFP4 target (`topology_moves_own_dtype_draft`). Absent means no.
     _moves_own_dtype_draft: ClassVar[dict[str, bool]] = {}
-    # Whether a backend's MHA PAGE-region path takes only the layouts the model's
-    # config admits (`topology_mha_page_region_restrictors`). Absent means no.
+    # Whether a backend's MHA PAGE-region path is validated only on the model's
+    # admitted layouts (`topology_mha_page_region_restrictors`). Absent means no.
     _restricts_mha_page_regions: ClassVar[dict[str, bool]] = {}
     # Whether an offload tier stores, or a P/D transport moves, a draft window held
     # as per-request state (`topology_keeps_draft_window_state`). Absent means no.
@@ -267,8 +267,8 @@ class KVConnectorFactory:
                 head runs their layout declares, or whole.
             moves_own_dtype_draft: The backend moves a DSpark draft's KV in a dtype
                 of its own beside an NVFP4 target, its rows as bytes of their own.
-            restricts_mha_page_regions: The backend's MHA PAGE-region path takes
-                only the layouts a model's config admits
+            restricts_mha_page_regions: The backend's MHA PAGE-region path is
+                validated only on the layouts a model's config admits
                 (`topology_mha_page_region_restrictors`).
             keeps_draft_window_state: The offload tier stores, or the P/D
                 transport moves, a draft window held as per-request state
@@ -941,14 +941,15 @@ KVConnectorFactory.register(
     scheduler_module="atom.kv_transfer.disaggregation.moriio.moriio_connector",
     scheduler_class="MoRIIOConnectorScheduler",
     # Moves an MHA pool's extra PAGE regions structurally (`_moves_as_regions`);
-    # models whose config narrows that path to some layouts check this flag.
+    # models whose config narrows that path to validated layouts check this flag.
     restricts_mha_page_regions=True,
-    # An NVFP4 pool moves as regions, each KV and index page whole. A peer whose
-    # regions differ (another TP size, KV dtype) is refused (`_remote_regions`).
+    # An NVFP4 pool moves as regions, each KV and index page whole. A decode refuses a
+    # prefill of another TP size (`_rejects_write_request`), and a prefill a decode of
+    # another KV dtype (`_remote_regions`).
     moves_nvfp4_pages=True,
     resolve_backend="atom.kv_transfer.disaggregation.moriio.settings:resolve_backend",
     validate_config=(
-        "atom.kv_transfer.disaggregation.moriio.settings:validate_rdma_config"
+        "atom.kv_transfer.disaggregation.moriio.settings:validate_pp_config"
     ),
 )
 

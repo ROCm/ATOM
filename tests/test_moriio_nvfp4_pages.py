@@ -52,7 +52,7 @@ with atom_without_aiter() as load:
     aiter_attention = load("atom.model_ops.attentions.aiter_attention")
     attention_mha = load("atom.model_ops.attention_mha")
 
-LAYERS, BLOCK, HEAD_DIM, KV_HEADS = 2, 128, 128, 4
+NUM_LAYERS, BLOCK_SIZE, HEAD_DIM, NUM_KV_HEADS = 2, 128, 128, 4
 # `kv_cache_torch_dtype` without aiter, which names fp8's.
 DTYPES = {"nvfp4": torch.uint8, "fp8": torch.float8_e4m3fn}
 HOST = "10.0.0.2"  # `build_worker`'s
@@ -77,7 +77,7 @@ class Layer:
 class Rank:
     """One rank of a pair: its caches, and its connector registered on them."""
 
-    def __init__(self, case, backend, role, *, tp=1, dtype="nvfp4", blocks=6):
+    def __init__(self, case, backend, role, *, tp_size=1, dtype="nvfp4", blocks=6):
         self.conn, self.wrapper = build_worker(
             case,
             make_config(
@@ -88,8 +88,8 @@ class Rank:
                     "kv_role": role,
                     "handshake_port": 7301 if role == "kv_producer" else 7401,
                 },
-                tensor_parallel_size=tp,
-                kv_cache_block_size=BLOCK,
+                tensor_parallel_size=tp_size,
+                kv_cache_block_size=BLOCK_SIZE,
             ),
             cls=CONNECTORS[backend],
             # The descriptor names the buffer, so that a session can copy.
@@ -111,10 +111,12 @@ class Rank:
         )
 
         layout = Nvfp4KvLayout() if dtype == "nvfp4" else None
-        self.layers = [Layer(n, KV_HEADS // tp, layout) for n in range(LAYERS)]
+        self.layers = [
+            Layer(n, NUM_KV_HEADS // tp_size, layout) for n in range(NUM_LAYERS)
+        ]
         builder = object.__new__(aiter_attention.AiterAttentionMetadataBuilder)
         builder._has_sparse_attention, builder._swa_hybrid = True, False
-        builder.block_size, builder.block_ratio = BLOCK, 1
+        builder.block_size, builder.block_ratio = BLOCK_SIZE, 1
         # The layers' row in each row space: K / V, and the index keys.
         builder._pool_rows = {
             kind: {layer: row for row, layer in enumerate(self.layers)}
@@ -163,8 +165,8 @@ class Rank:
         ]
 
 
-def request_push(decode, *, tp, blocks, source):
-    """The decode asks a TP `tp` prefill to push `source` into `blocks`; returns the
+def request_push(decode, *, tp_size, blocks, source):
+    """The decode asks a TP `tp_size` prefill to push `source` into `blocks`; returns the
     request it sent, or None when it refused."""
     meta = ReqMeta(
         local_block_ids=blocks,
@@ -173,7 +175,7 @@ def request_push(decode, *, tp, blocks, source):
         remote_port=0,
         remote_handshake_port=7301,
         remote_engine_id=f"{HOST}:7301",
-        tp_size=tp,
+        tp_size=tp_size,
         remote_dp_size=1,
         transfer_id=5,
     )
@@ -221,21 +223,21 @@ def case(monkeypatch):
 
 
 @pytest.mark.parametrize("backend", CONNECTORS)
-@pytest.mark.parametrize("tp", [1, 4])
-def test_a_push_moves_every_byte_of_the_kv_and_index_pages(case, backend, tp):
-    prefill = Rank(case, backend, "kv_producer", tp=tp)
-    decode = Rank(case, backend, "kv_consumer", tp=tp, blocks=8)
+@pytest.mark.parametrize("tp_size", [1, 4])
+def test_a_push_moves_every_byte_of_the_kv_and_index_pages(case, backend, tp_size):
+    prefill = Rank(case, backend, "kv_producer", tp_size=tp_size)
+    decode = Rank(case, backend, "kv_consumer", tp_size=tp_size, blocks=8)
     prefill.memory.random_(1, 256)
     blocks, source = [7, 2, 3], [1, 4, 5]
-    request = request_push(decode, tp=tp, blocks=blocks, source=source)
+    request = request_push(decode, tp_size=tp_size, blocks=blocks, source=source)
     assert push(prefill, request)
-    page_bytes = kv_page_bytes(KV_HEADS // tp) + INDEX_PAGE_BYTES
+    page_bytes = kv_page_bytes(NUM_KV_HEADS // tp_size) + INDEX_PAGE_BYTES
     landed = decode.reads(blocks)
-    assert sum(t.numel() for t in landed) == LAYERS * len(blocks) * page_bytes
+    assert sum(t.numel() for t in landed) == NUM_LAYERS * len(blocks) * page_bytes
     for got, want in zip(landed, prefill.reads(source), strict=True):
         assert torch.equal(got, want)
     # The source holds no zero byte: every other page is untouched.
-    assert int(decode.memory.count_nonzero()) == LAYERS * len(blocks) * page_bytes
+    assert int(decode.memory.count_nonzero()) == NUM_LAYERS * len(blocks) * page_bytes
 
 
 @pytest.mark.parametrize("backend", CONNECTORS)
@@ -249,7 +251,7 @@ def test_a_decode_of_another_kv_dtype_is_refused(
         for role, dtype in zip(("kv_producer", "kv_consumer"), dtypes)
     )
     prefill.memory.random_(1, 256)
-    request = request_push(decode, tp=1, blocks=[2], source=[1])
+    request = request_push(decode, tp_size=1, blocks=[2], source=[1])
     assert not push(prefill, request)
     assert REFUSED_AT[backend] in caplog.text
     assert "transfer regions differ" in caplog.text
@@ -261,14 +263,14 @@ def test_a_decode_of_another_kv_dtype_is_refused(
 def test_a_page_is_not_cut_for_another_tp_size(
     case, caplog, backend, prefill_tp, decode_tp
 ):
-    decode = Rank(case, backend, "kv_consumer", tp=decode_tp)
-    assert request_push(decode, tp=prefill_tp, blocks=[2], source=[1]) is None
+    decode = Rank(case, backend, "kv_consumer", tp_size=decode_tp)
+    assert request_push(decode, tp_size=prefill_tp, blocks=[2], source=[1]) is None
     assert decode.conn._failed_before_read == {"req"}
     assert "needs equal TP" in caplog.text
     # Nor does the prefill push for a decode that asks all the same.
-    prefill = Rank(case, backend, "kv_producer", tp=prefill_tp)
+    prefill = Rank(case, backend, "kv_producer", tp_size=prefill_tp)
     prefill.memory.random_(1, 256)
-    request = request_push(decode, tp=decode_tp, blocks=[2], source=[1])
+    request = request_push(decode, tp_size=decode_tp, blocks=[2], source=[1])
     assert not push(prefill, request)
     assert REFUSED_AT[backend] in caplog.text
     assert not decode.memory.any()

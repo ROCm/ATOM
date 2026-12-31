@@ -71,10 +71,13 @@ def _fp4_kv_refusal(config) -> str | None:
         if config.kv_cache_dtype == "nvfp4":
             from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
+            movers = KVConnectorFactory.nvfp4_page_connectors()
+            leaves = KVConnectorFactory.leaf_connectors(config) or ()
+            others = sorted({name for name, _ in leaves} - set(movers))
             return (
                 "it runs with KV offload or --kv-transfer-config only under "
-                + ", ".join(KVConnectorFactory.nvfp4_page_connectors())
-                + " (moriio over RDMA, not with moriio_backend fabric)"
+                + ", ".join(movers)
+                + (f", not under {', '.join(others)}" if others else "")
             )
         return "it does not run with KV offload or --kv-transfer-config"
     if config.sequence_parallel_size > 1:
@@ -114,11 +117,12 @@ def _mha_page_region_refusal(config) -> str | None:
         return None
     who = ", ".join(restrictors)
     if config.kv_cache_dtype != "fp8" or config.index_cache_dtype != "fp8":
-        moves_nvfp4 = KVConnectorFactory.topology_moves_nvfp4_pages(config)
-        nvfp4 = ", or both nvfp4 on gfx950" if moves_nvfp4 else ""
+        nvfp4_clause = ""
+        if KVConnectorFactory.topology_moves_nvfp4_pages(config):
+            nvfp4_clause = ", or both nvfp4 on gfx950"
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs with "
-            f"--kv-cache-dtype and --index-cache-dtype both fp8{nvfp4}, got "
+            f"--kv-cache-dtype and --index-cache-dtype both fp8{nvfp4_clause}, got "
             f"--kv-cache-dtype {config.kv_cache_dtype} and "
             f"--index-cache-dtype {config.index_cache_dtype}"
         )
