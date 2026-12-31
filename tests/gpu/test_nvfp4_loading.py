@@ -4,6 +4,7 @@
 """Load-only coverage for Quark and NVIDIA ModelOpt NVFP4 tensors."""
 
 import importlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import aiter
@@ -476,24 +477,19 @@ def test_nvfp4_linear_without_mxfp4_target_is_rejected_at_construction(monkeypat
         )
 
 
-def test_nvfp4_moe_loads_split_expert_scalars_and_blocks_forward():
+def _split_nvfp4_moe_layer(spec: LayerQuantConfig):
+    """A two-expert NVFP4 FusedMoE that loads split per-expert tensors."""
     layer = object.__new__(FusedMoE)
     nn.Module.__init__(layer)
     layer.has_bias = False
     layer.quant_config = SimpleNamespace(online_quant=False)
     layer.prefix = "model.layers.3.block_sparse_moe.experts"
-    layer.layer_quant_config = _nvfp4_spec()
+    layer.layer_quant_config = spec
     layer.moe_parallel_config = SimpleNamespace(
-        tp_size=1,
-        tp_rank=0,
-        ep_size=1,
-        ep_rank=0,
-        dp_rank=0,
-        use_ep=False,
+        tp_size=1, tp_rank=0, ep_size=1, ep_rank=0, dp_rank=0, use_ep=False
     )
     layer.expert_map = None
-
-    method = Nvfp4MoEMethod(_nvfp4_spec(), SimpleNamespace())
+    method = Nvfp4MoEMethod(spec, SimpleNamespace())
     layer.quant_method = method
     layer.layer_name = layer.prefix
     layer.local_num_experts = 2
@@ -505,6 +501,63 @@ def test_nvfp4_moe_loads_split_expert_scalars_and_blocks_forward():
         params_dtype=dtypes.fp4x2,
         weight_loader=layer.weight_loader,
     )
+    return layer
+
+
+# MiniMax-M3.1-Flash, layer 3, expert 0, w1: its `weight_global_scale`.
+_COMPRESSED_TENSORS_GLOBAL_SCALE = 15123.6923828125
+
+
+def test_compressed_tensors_nvfp4_expert_dequantizes_by_the_inverted_global_scale():
+    """compressed-tensors' `weight_global_scale` is 448 * 6 / amax: a weight is
+    code * block / global. Loaded into `weight_scale_2` (ATOM's dequantization
+    multiplier, code * block * scale_2) it must arrive inverted."""
+    spec = replace(_nvfp4_spec(), quant_method="compressed-tensors")
+    layer = _split_nvfp4_moe_layer(spec)
+    for shard_id, param in (
+        ("w1", layer.w13_weight_scale_2),
+        ("w3", layer.w13_weight_scale_2),
+        ("w2", layer.w2_weight_scale_2),
+    ):
+        layer.weight_loader(
+            param,
+            torch.tensor(_COMPRESSED_TENSORS_GLOBAL_SCALE),
+            "weight_scale_2",
+            shard_id,
+            1,
+        )
+
+    # Byte 0x57 decodes to the codes [6, 3]; 160 is exact in E4M3.
+    packed = torch.full((1, 8), 0x57, dtype=torch.uint8)
+    block_scale = torch.tensor([[160.0]], dtype=torch.float8_e4m3fn)
+    reference = (
+        torch.tensor([6.0, 3.0] * 8) * 160.0 / _COMPRESSED_TENSORS_GLOBAL_SCALE
+    ).view(1, 16)
+    for scale_2 in (layer.w13_weight_scale_2[1, 0], layer.w2_weight_scale_2[1]):
+        dequantized = dequantize_nvfp4(
+            packed, block_scale, scale_2, out_dtype=torch.float32
+        )
+        torch.testing.assert_close(dequantized, reference)
+    # A real expert's weights: |w| <= 6 * 448 / global, far below 1.
+    assert dequantized.abs().max() < 0.1
+
+
+@pytest.mark.parametrize("value", [0.5, 0.0, float("nan")])
+def test_compressed_tensors_nvfp4_refuses_a_dequantization_multiplier(value):
+    """A value below 1 is no compressed-tensors quantization scale (that would
+    mean amax > 2688): a checkpoint in the other convention fails at load."""
+    layer = _split_nvfp4_moe_layer(
+        replace(_nvfp4_spec(), quant_method="compressed-tensors")
+    )
+    with pytest.raises(RuntimeError, match="not a quantization scale"):
+        layer.weight_loader(
+            layer.w2_weight_scale_2, torch.tensor(value), "weight_scale_2", "w2", 0
+        )
+
+
+def test_nvfp4_moe_loads_split_expert_scalars_and_blocks_forward():
+    layer = _split_nvfp4_moe_layer(_nvfp4_spec())
+    method = layer.quant_method
     with pytest.raises(RuntimeError, match="expects split per-expert"):
         layer.weight_loader(
             layer.w13_weight,

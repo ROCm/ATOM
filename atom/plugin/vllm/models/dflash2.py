@@ -26,6 +26,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from atom.config import get_current_atom_config
 from atom.models.dflash2.layers import convolve_dflash2_side
 from atom.spec_decode.dflash2_contract import (
+    DFLASH2_PROFILES,
     DRAFT_ARCHITECTURE,
     draft_modality_flags,
     validate_bound_dflash2_kv,
@@ -33,6 +34,33 @@ from atom.spec_decode.dflash2_contract import (
 )
 
 logger = logging.getLogger("atom")
+
+
+def target_dflash2_profile():
+    """The profile the ATOM-built target's ``Config`` admitted for this pair.
+
+    The plugin registers ATOM's draft class for every ``DFlash2DraftModel``,
+    but only a target ATOM builds sets the current ATOM config and resolves a
+    profile; a vLLM-native target is refused here by name, not by a bare
+    assertion deeper in.
+    """
+    try:
+        atom_config = get_current_atom_config()
+    except AssertionError:
+        atom_config = None
+    speculative_config = atom_config.speculative_config if atom_config else None
+    profile = speculative_config.dflash2_profile if speculative_config else None
+    if profile is None:
+        targets = sorted(
+            {identity[0] for p in DFLASH2_PROFILES for identity in p.target_identities}
+        )
+        raise ValueError(
+            f"The ATOM vLLM plugin's {DRAFT_ARCHITECTURE} drafts only for a "
+            f"target ATOM builds with a registered DFlash2 profile "
+            f"({', '.join(targets)}); this target admitted none. Set "
+            "ATOM_DISABLE_VLLM_PLUGIN=1 to serve vLLM's own DFlash2 draft."
+        )
+    return profile
 
 
 class ATOMDFlashGroupedConv(VllmDFlashGroupedConv):
@@ -102,9 +130,7 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
         # The target was built first, and its `Config` admission resolved the
         # pair's profile; this draft checks vLLM's own runtime values against
         # it.
-        self._dflash2_profile = (
-            get_current_atom_config().speculative_config.dflash2_profile
-        )
+        self._dflash2_profile = target_dflash2_profile()
         validate_dflash2_deployment(
             self._dflash2_profile,
             speculative_config.num_speculative_tokens,

@@ -109,6 +109,7 @@ from atom.quant_spec import (
     LayerQuantConfig,
     fuses_mxfp8_shared_into_mxfp4,
     fuses_ptpc_shared_into_online_ptpc,
+    nvfp4_dequant_scale_from_compressed_tensors,
     should_skip_online_quant,
     should_stream_online_quant,
     validate_nvfp4_global_scales,
@@ -5744,6 +5745,10 @@ class FusedMoE(torch.nn.Module):
             raise RuntimeError(
                 "Each NVFP4 expert projection must provide exactly one "
                 f"global scale, got shape {tuple(loaded_weight.shape)}."
+            )
+        if self.layer_quant_config.quant_method == "compressed-tensors":
+            value = nvfp4_dequant_scale_from_compressed_tensors(
+                value, f"{self.prefix} expert {expert_id} {shard_id}"
             )
         if param is w13_param:
             if shard_id not in ("w1", "w3"):

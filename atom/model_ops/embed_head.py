@@ -28,10 +28,6 @@ from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
 
-# Past this many logits an unsharded head's `topk_select` (two radix passes)
-# outruns `vocab_topk`'s per-tile selection (gfx950).
-_VOCAB_TOPK_TP1_MAX = 1 << 24
-
 
 @triton.jit
 def _masked_embedding_kernel(
@@ -591,40 +587,15 @@ class ParallelLMHead(VocabParallelEmbedding):
                 f"top_k {top_k} exceeds local vocabulary width {local_width}"
             )
         pairs = self.tp_size > 1
-        if pairs or local_logits.numel() <= _VOCAB_TOPK_TP1_MAX:
-            local = local_topk(
-                local_logits, top_k, self.vocab_start_idx, self.num_embeddings, pairs
-            )
-            if not pairs:
-                return local
-            gathered = get_tp_group().all_gather(
-                local, dim=0, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
-            )
-            return merge_gathered_topk(gathered, self.tp_size, top_k)
-        # aiter's topk_select serves k > 1 on float32 only.
-        local_logits = local_logits.float()
-
-        local_ids = torch.arange(
-            self.vocab_start_idx,
-            self.vocab_start_idx + local_width,
-            dtype=torch.int64,
-            device=local_logits.device,
+        local = local_topk(
+            local_logits, top_k, self.vocab_start_idx, self.num_embeddings, pairs
         )
-        if self.vocab_start_idx + local_width > self.num_embeddings:
-            local_logits = local_logits.masked_fill(
-                local_ids >= self.num_embeddings, -torch.inf
-            )
-
-        local_values, local_indices = topk_select(
-            local_logits,
-            top_k,
-            sorted=True,
-            tie="low",
-            return_value=True,
+        if not pairs:
+            return local
+        gathered = get_tp_group().all_gather(
+            local, dim=0, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
         )
-        local_values = local_values.float()
-        candidate_ids = local_indices.to(torch.int64) + self.vocab_start_idx
-        return candidate_ids, local_values
+        return merge_gathered_topk(gathered, self.tp_size, top_k)
 
     def argmax_of_logits(
         self, logits: torch.Tensor, *, out: torch.Tensor, sampling=None

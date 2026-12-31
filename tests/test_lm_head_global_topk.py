@@ -14,29 +14,10 @@ from torch import nn
 from tests.dflash2_reference import local_topk, merge_gathered_topk
 
 
-def _stable_topk_select(
-    values,
-    k,
-    *,
-    tie=None,
-    sorted=True,
-    return_value=True,
-    output_idx=None,
-    **_kwargs,
-):
-    assert tie == "low"
-    assert sorted is True
-    assert return_value is True
-    # As aiter: k > 1 is served on float32 only, and rows must be dense.
-    assert values.dtype == torch.float32 or k == 1
-    assert values.stride(-1) == 1
+def _stable_topk(values, k):
+    """Top ``k`` by value descending, ties by lowest index."""
     order = torch.argsort(values, dim=-1, descending=True, stable=True)[..., :k]
-    selected = torch.gather(values, -1, order)
-    indices = order.to(torch.int32)
-    if output_idx is not None:
-        output_idx.copy_(indices)
-        indices = output_idx
-    return selected, indices
+    return torch.gather(values, -1, order), order.to(torch.int32)
 
 
 def _local_pack(shard, start, true_vocab, k):
@@ -48,7 +29,7 @@ def _local_pack(shard, start, true_vocab, k):
     )
     valid = global_ids < true_vocab
     masked = shard.float().masked_fill(~valid, -torch.inf)
-    values, indices = _stable_topk_select(masked, k, tie="low")
+    values, indices = _stable_topk(masked, k)
     ids = indices.to(torch.int64) + start
     id_order = torch.argsort(ids, dim=-1)
     ids = torch.gather(ids, -1, id_order)
@@ -69,30 +50,14 @@ def _head(embed_head, shard, *, rank, world, true_vocab, group):
     return head
 
 
-def _count_topk_select(monkeypatch, embed_head):
-    calls = []
-
-    def select(values, k, **kwargs):
-        calls.append(tuple(values.shape))
-        return _stable_topk_select(values, k, **kwargs)
-
-    monkeypatch.setattr(embed_head, "topk_select", select)
-    return calls
-
-
-# tp1_max=0 sends TP1 through ``topk_select``, the branch that serves TP1 once
-# rows x vocab passes ``_VOCAB_TOPK_TP1_MAX`` and owns the padding mask there.
-@pytest.mark.parametrize("world,tp1_max", [(1, None), (1, 0), (2, None), (4, None)])
+@pytest.mark.parametrize("world", [1, 2, 4])
 @pytest.mark.parametrize("top_k", [16, 32])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_tp_global_topk_matches_full_reference_with_padding_ties_and_rows(
-    monkeypatch, world, tp1_max, top_k, dtype
+    monkeypatch, world, top_k, dtype
 ):
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
-    selects = _count_topk_select(monkeypatch, embed_head)
-    if tp1_max is not None:
-        monkeypatch.setattr(embed_head, "_VOCAB_TOPK_TP1_MAX", tp1_max)
     monkeypatch.setattr(embed_head, "local_topk", local_topk)
     monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     monkeypatch.setattr(embed_head.envs, "ATOM_USE_CUSTOM_ALL_GATHER", True)
@@ -154,7 +119,6 @@ def test_tp_global_topk_matches_full_reference_with_padding_ties_and_rows(
         assert gathered_inputs == []
     else:
         assert gathered_inputs == [(rows, top_k, 2)] * world
-    assert selects == ([(rows, local_width)] if tp1_max == 0 else [])
 
 
 def test_minimax_shape_exchanges_candidates_not_full_vocab(monkeypatch):
@@ -193,13 +157,9 @@ def test_minimax_shape_exchanges_candidates_not_full_vocab(monkeypatch):
     assert gathered["elements"] < rows * vocab // 100
 
 
-@pytest.mark.parametrize("tp1_max", [None, 0])
-def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch, tp1_max):
+def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch):
     with atom_under_stubs() as load:
         embed_head = load("atom.model_ops.embed_head")
-    selects = _count_topk_select(monkeypatch, embed_head)
-    if tp1_max is not None:
-        monkeypatch.setattr(embed_head, "_VOCAB_TOPK_TP1_MAX", tp1_max)
     monkeypatch.setattr(embed_head, "local_topk", local_topk)
     monkeypatch.setattr(embed_head, "merge_gathered_topk", merge_gathered_topk)
     shard = torch.zeros(7, 64, dtype=torch.bfloat16)
@@ -216,4 +176,3 @@ def test_qwen_topk16_tp1_preserves_low_id_ties(monkeypatch, tp1_max):
     torch.testing.assert_close(ids, torch.arange(16).expand(7, -1))
     assert values.dtype == torch.float32
     assert torch.all(values == 5)
-    assert selects == ([(7, 64)] if tp1_max == 0 else [])

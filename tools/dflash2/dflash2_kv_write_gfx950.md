@@ -1,7 +1,7 @@
 # DFlash2 fused KV write benchmark — gfx950
 
 - GPU: AMD Instinct MI350X (`gfx950`)
-- Command: `python benchmarks/dflash2_kv_write.py --warmup 50 --iterations 200`
+- Command: `python tools/dflash2/dflash2_kv_write.py --warmup 50 --iterations 200`
 - Matrix: 48 of 48 correctness-gated cells completed
 
 Each cell compares the fused DFlash2 kernel with the existing ATOM RMSNorm,

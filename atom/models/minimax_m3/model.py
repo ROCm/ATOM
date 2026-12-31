@@ -340,10 +340,12 @@ def make_minimax_m3_expert_params_mapping(
 ) -> list[tuple[str, str, int, str]]:
     """Return loader mappings for MiniMax-M3's published split experts.
 
-    The published MiniMax-M3.1 NVFP4 checkpoint stores
-    ``weight_global_scale`` as the FP32 *dequantization multiplier*: a decoded
-    value is ``E2M1(code) * E4M3(block_scale) * weight_global_scale``. It is
-    therefore copied unchanged into ``weight_scale_2`` (never inverted).
+    The published MiniMax-M3.1 NVFP4 checkpoint (``nvfp4-pack-quantized``,
+    compressed-tensors) stores ``weight_global_scale`` as the *quantization*
+    scale ``448 * 6 / amax`` (layer 3, expert 0, w1: 15123.7). It routes to
+    ``weight_scale_2``, where ``FusedMoE`` stores its reciprocal, the
+    dequantization multiplier ATOM's NVFP4 path reads
+    (`nvfp4_dequant_scale_from_compressed_tensors`).
     Leading ``.experts.`` boundaries are deliberate: routed w1/w3/w2 tensors
     match, while shared-expert and dense MLP names cannot match accidentally.
     """

@@ -287,11 +287,13 @@ class TestGenericParser:
         assert result.global_spec.quant_type == QuantType.per_1x32
         assert result.global_spec.quant_dtype == FP8
         assert result.layer_pattern_specs == []
+        # ModelOpt's NVFP4 layout under compressed-tensors' name: the expert
+        # loader reads the name to invert `weight_global_scale`.
         assert result.routed_expert_spec == LayerQuantConfig(
             quant_type=QuantType.per_1x32,
             quant_dtype=NVFP4_DTYPE,
             is_dynamic=True,
-            quant_method="modelopt",
+            quant_method="compressed-tensors",
         )
 
     def test_actual_minimax_models_drive_routed_expert_remapping(self):

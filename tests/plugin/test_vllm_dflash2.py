@@ -314,6 +314,26 @@ def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
     assert calls == [{"vllm_config": config, "prefix": ""}]
 
 
+@pytest.mark.parametrize("atom_config", ["unset", "no_profile"])
+def test_plugin_draft_names_the_targets_it_serves_for_a_vllm_native_target(
+    monkeypatch, atom_config
+):
+    """A target ATOM does not build sets no ATOM config (or admits no
+    profile): the draft refuses by name, not by a bare assertion."""
+    import atom.plugin.vllm.models.dflash2 as wrapper
+
+    def current_atom_config():
+        if atom_config == "unset":
+            raise AssertionError("Current atom config is not set")
+        return SimpleNamespace(speculative_config=None)
+
+    monkeypatch.setattr(wrapper, "get_current_atom_config", current_atom_config)
+    with pytest.raises(
+        ValueError, match="Qwen3_5ForConditionalGeneration.*ATOM_DISABLE_VLLM_PLUGIN"
+    ):
+        wrapper.target_dflash2_profile()
+
+
 def test_plugin_draft_refuses_glm53_flash_on_a_non_bf16_host(monkeypatch):
     """The draft hands the host's resolved dtype to the profile's dtype rule:
     GLM-5.3-Flash's taps are bf16 only."""

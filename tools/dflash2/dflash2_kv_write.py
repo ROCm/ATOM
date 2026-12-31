@@ -6,8 +6,8 @@
 
 Usage, on gfx950::
 
-    python benchmarks/dflash2_kv_write.py --warmup 50 --iterations 200
-    python benchmarks/dflash2_kv_write.py --list   # the cells, without timing
+    python tools/dflash2/dflash2_kv_write.py --warmup 50 --iterations 200
+    python tools/dflash2/dflash2_kv_write.py --list   # the cells, without timing
 
 It prints one JSON line per cell. The checked-in result is
 `dflash2_kv_write_gfx950.md` with its raw `dflash2_kv_write_gfx950.jsonl`.

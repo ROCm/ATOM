@@ -617,7 +617,6 @@ def validate_bound_dflash2_kv(
             return tuple(tensor for child in value for tensor in tensors(child))
         return ()
 
-    observed_dtype = None
     for layer, cache in enumerate(caches):
         bound = tensors(cache)
         if not bound:
@@ -628,12 +627,4 @@ def validate_bound_dflash2_kv(
                     f"DFlash2 layer {layer} bound KV dtype {tensor.dtype} "
                     f"does not match requested {requested} ({expected_dtype})"
                 )
-            if observed_dtype is None:
-                observed_dtype = tensor.dtype
-            elif tensor.dtype != observed_dtype:
-                raise ValueError(
-                    f"DFlash2 layer {layer} bound KV dtype {tensor.dtype} "
-                    f"differs from {observed_dtype}"
-                )
-    assert observed_dtype is not None
     return expected_dtype
