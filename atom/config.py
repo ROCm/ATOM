@@ -2152,11 +2152,12 @@ class EPLBConfig:
             raise TypeError(
                 f"eplb.use_async must be true or false, got {self.use_async!r}"
             )
-        assert not (self.use_async and self.communicator == "rccl"), (
-            "eplb.use_async=True cannot run with communicator='rccl' "
-            "(background RCCL P2P collides with forward collectives / HIP graphs); "
-            "use 'symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma'."
-        )
+        if self.use_async and self.communicator == "rccl":
+            raise ValueError(
+                "eplb.use_async=True cannot run with communicator='rccl' "
+                "(background RCCL P2P collides with forward collectives / HIP graphs); "
+                "use 'symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma'."
+            )
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":

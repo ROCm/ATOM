@@ -1525,7 +1525,58 @@ def test_mega_method_refuses_a_concurrent_shared_stream(atom_modules):
 
     assert not moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts)
     other = object.__new__(moe_ops.Mxfp4MoEMethod)
+    other.is_gfx1250 = False
+    other.moe = SimpleNamespace(use_mori_kernels=False)
     assert other.allows_concurrent_shared_stream(experts)
+
+
+@pytest.mark.parametrize(
+    ("is_gfx1250", "mori_v2", "use_mori_kernels", "megakernel", "expected"),
+    [
+        (True, True, True, True, False),
+        (False, True, True, True, True),
+        (True, False, True, True, True),
+        (True, True, False, True, True),
+        (True, True, True, False, True),
+    ],
+)
+def test_mxfp4_megakernel_disables_concurrent_shared_stream(
+    monkeypatch,
+    atom_modules,
+    is_gfx1250,
+    mori_v2,
+    use_mori_kernels,
+    megakernel,
+    expected,
+):
+    """Mxfp4MoEMethod refuses a concurrent shared stream only when all four
+    gfx1250 megakernel conditions hold, letting V4 MoE keep single-stream and
+    fused MXFP8 FFN input quant (`takes_mxfp8_input`)."""
+    moe_ops = atom_modules.moe
+    monkeypatch.setenv("ATOM_MORI_V2", "1" if mori_v2 else "0")
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
+    monkeypatch.setattr(
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.config.read_megakernel",
+        lambda: megakernel,
+    )
+    method = object.__new__(moe_ops.Mxfp4MoEMethod)
+    method.is_gfx1250 = is_gfx1250
+    method.moe = SimpleNamespace(use_mori_kernels=use_mori_kernels)
+    experts = SimpleNamespace(
+        quant_method=method, _online_quant_method_cls=lambda: None
+    )
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is expected
+
+    parallel = _moe_parallel(monkeypatch, atom_modules, **_DEP4)
+    moe, _ = _v4_moe_built(
+        monkeypatch,
+        atom_modules,
+        parallel=parallel,
+        shared_stream=lambda _: method.allows_concurrent_shared_stream(experts),
+    )
+    moe.shared_experts.reads_mxfp8_input = lambda: True
+    assert moe._use_dual_stream is expected
+    assert moe.takes_mxfp8_input() is (not expected)
 
 
 @pytest.mark.parametrize(

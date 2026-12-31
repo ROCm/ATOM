@@ -894,8 +894,30 @@ def test_eplb_config_communicator_and_async_validation():
     cfg = EPLBConfig.from_dict({"communicator": " Mori_CCO "})
     assert cfg.communicator == "mori_cco"
 
-    with pytest.raises(AssertionError, match="use_async=True cannot run"):
+    with pytest.raises(ValueError, match="use_async=True cannot run"):
         EPLBConfig.from_dict({"communicator": "rccl", "use_async": True})
+
+    # Explicit ValueError (not assert): survives python -O.
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-c",
+            (
+                "from atom.config import EPLBConfig; "
+                "EPLBConfig.from_dict({'communicator': 'rccl', 'use_async': True})"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "ValueError" in proc.stderr
+    assert "use_async=True cannot run" in proc.stderr
 
     with pytest.raises(AssertionError, match="eplb.communicator must be one of"):
         EPLBConfig.from_dict({"communicator": "bogus_backend"})

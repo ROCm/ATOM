@@ -465,3 +465,208 @@ def test_decode_m_tile_returns_none_for_non_positive_rows(rows_per_rank):
     kernel = _kernel_with_tile([])
 
     assert kernel.decode_m_tile(rows_per_rank, dp_size=4) is None
+
+
+def _install_read_megakernel(monkeypatch, enabled: bool) -> None:
+    import types
+
+    for pkg in (
+        "aiter",
+        "aiter.ops",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.kernels",
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250",
+        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.config",
+    ):
+        mod = sys.modules.get(pkg)
+        if mod is None:
+            mod = types.ModuleType(pkg)
+            monkeypatch.setitem(sys.modules, pkg, mod)
+            parent_name, _, child = pkg.rpartition(".")
+            if parent_name:
+                monkeypatch.setattr(sys.modules[parent_name], child, mod, raising=False)
+    monkeypatch.setattr(
+        sys.modules["aiter.ops.flydsl.kernels.mega_moe_gfx1250.config"],
+        "read_megakernel",
+        lambda: enabled,
+        raising=False,
+    )
+
+
+def test_warmup_mega_transports_guards(monkeypatch):
+    """No-op when there are no transports, no sizes, or megakernel is off."""
+    calls = []
+
+    class _Mega:
+        geometry = Geometry(0, 4, 256, 128, 32, 4, 64)
+
+        def warmup_compact_plan(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    mega = _Mega()
+    model = torch.nn.Module()
+
+    # Empty transports
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {})
+    _install_read_megakernel(monkeypatch, True)
+    mv2.warmup_mega_transports(model, [1, 4])
+    assert calls == []
+
+    # Empty capture sizes
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {"k": mega})
+    mv2.warmup_mega_transports(model, [])
+    assert calls == []
+
+    # read_megakernel() is False
+    _install_read_megakernel(monkeypatch, False)
+    mv2.warmup_mega_transports(model, [1, 4])
+    assert calls == []
+
+
+def test_warmup_mega_transports_warms_sorted_unique_bounds_with_layer_weights(
+    monkeypatch,
+):
+    """Each active transport warms sorted unique positive clamped bounds with
+    its own layer's weight tensors by identity, and ``None`` when unmatched."""
+    import types
+
+    class _FakeFusedMoE(torch.nn.Module):
+        pass
+
+    fake_moe = types.ModuleType("atom.model_ops.moe")
+    fake_moe.FusedMoE = _FakeFusedMoE
+    monkeypatch.setitem(sys.modules, "atom.model_ops.moe", fake_moe)
+    _install_read_megakernel(monkeypatch, True)
+
+    calls_a, calls_b = [], []
+
+    class _Mega:
+        def __init__(self, ep_size, max_tok, log):
+            self.geometry = Geometry(0, ep_size, 256, 128, 32, 4, max_tok)
+            self._log = log
+
+        def warmup_compact_plan(self, recv_token_bound, token_count, *, weights=None):
+            self._log.append((recv_token_bound, token_count, weights))
+
+    mega_a = _Mega(ep_size=4, max_tok=16, log=calls_a)
+    mega_b = _Mega(ep_size=2, max_tok=8, log=calls_b)
+
+    w13 = torch.empty(1, dtype=torch.uint8)
+    w2 = torch.empty(1, dtype=torch.uint8)
+    w13_s = torch.empty(1, dtype=torch.uint8)
+    w2_s = torch.empty(1, dtype=torch.uint8)
+
+    kernel = object.__new__(mv2.MoriV2ModularKernel)
+    kernel.prepare_finalize = SimpleNamespace(mega=mega_a)
+
+    layer = _FakeFusedMoE()
+    layer.quant_method = SimpleNamespace(fused_experts=kernel)
+    layer.w13_weight = w13
+    layer.w2_weight = w2
+    layer.w13_weight_scale = w13_s
+    layer.w2_weight_scale = w2_s
+
+    other = _FakeFusedMoE()
+    other.quant_method = SimpleNamespace(fused_experts=None)
+
+    model = torch.nn.Sequential(other, layer)
+    monkeypatch.setattr(mv2, "_MEGA_TRANSPORTS", {"a": mega_a, "b": mega_b})
+
+    mv2.warmup_mega_transports(model, [32, 0, -2, 8, 8, 4, 16])
+
+    assert [(b, t) for b, t, _ in calls_a] == [(16, 4), (32, 8), (None, 16)]
+    for _, _, weights in calls_a:
+        assert weights is not None
+        assert weights[0] is w13
+        assert weights[1] is w2
+        assert weights[2] is w13_s
+        assert weights[3] is w2_s
+
+    assert [(b, t) for b, t, _ in calls_b] == [(8, 4), (None, 8)]
+    assert all(w is None for _, _, w in calls_b)
+
+
+@pytest.mark.parametrize("mori_v2", [True, False])
+def test_capture_cudagraph_warms_mega_transports(monkeypatch, mori_v2):
+    """``ModelRunner.capture_cudagraph`` calls ``warmup_mega_transports`` with
+    the filtered decode token counts (including q-buckets and TBO ubatches)
+    when ``ATOM_MORI_V2=1``, and skips it when ``ATOM_MORI_V2=0``."""
+    from contextlib import nullcontext
+
+    from aiter_stub import atom_under_stubs
+
+    class _Stop(Exception):
+        pass
+
+    with atom_under_stubs() as load:
+        mr = load("atom.model_engine.model_runner")
+        dcp_ops = load("atom.model_ops.dcp_ops")
+        indexer_cp = load("atom.distributed.indexer_cp")
+        ubatch_mod = load("atom.utils.tbo.ubatch_splitting")
+        mv2_mod = load("atom.model_ops.fused_moe.mori_v2_prepare_finalize")
+
+        monkeypatch.setenv("ATOM_MORI_V2", "1" if mori_v2 else "0")
+        monkeypatch.setattr(dcp_ops, "reset_dcp_mailbox_launches", lambda: None)
+        monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *a: None)
+        monkeypatch.setattr(
+            mr, "torch_reserved_cap", SimpleNamespace(lift=lambda: None)
+        )
+        monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: 0)
+
+        seen = []
+        monkeypatch.setattr(
+            mv2_mod,
+            "warmup_mega_transports",
+            lambda model, sizes: seen.append((model, sizes)),
+        )
+
+        model = torch.nn.Module()
+        cfg = SimpleNamespace(
+            speculative_config=None,
+            capture_sizes=[2, 8],
+            max_num_seqs=16,
+            max_num_batched_tokens=64,
+            enable_tbo_decode=False,
+            torch_compile_level=0,
+            enforce_eager=False,
+            compilation_config=SimpleNamespace(level=0),
+        )
+
+        def _ubatches(bs, q):
+            if bs == 8 and q == 2:
+                return (
+                    ubatch_mod.UBatchSlice(slice(0, 4), slice(0, 6)),
+                    ubatch_mod.UBatchSlice(slice(4, 8), slice(6, 16)),
+                )
+            return None
+
+        runner = SimpleNamespace(
+            _recapture=SimpleNamespace(configure_custom_all_reduce=lambda: None),
+            config=cfg,
+            device="cpu",
+            rank=0,
+            model=model,
+            capture_vote=lambda: None,
+            warmup_kv_cache=lambda: None,
+            _tr_hybrid_active=lambda: False,
+            _dspark_capture_q_buckets=lambda full_q: [1, 2],
+            _bucket_ubatches=_ubatches,
+            forward_vars={
+                "input_ids": SimpleNamespace(gpu=None),
+                "positions": SimpleNamespace(gpu=None),
+                "outputs": None,
+            },
+            capture_profiler=nullcontext(),
+            prepare_capture_blank_targets=lambda: (_ for _ in ()).throw(_Stop()),
+        )
+        with pytest.raises(_Stop):
+            mr.ModelRunner.capture_cudagraph(runner, profile=False)
+
+    if mori_v2:
+        assert len(seen) == 1
+        assert seen[0][0] is model
+        assert sorted(seen[0][1]) == [2, 4, 6, 8, 10, 16]
+    else:
+        assert seen == []
