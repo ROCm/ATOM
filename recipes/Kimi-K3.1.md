@@ -131,10 +131,7 @@ python -m atom.entrypoints.openai_server \
   95.45% vs 95.53%.
 - With a speculative method (DSpark or MTP) under DCP, set
   `ATOM_MLA_SPARSE_MTP_PLAN_REUSE=1`: a verify step reuses its sparse plan
-  template (bit-identical). With DSpark, also set
-  `ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=1`: a verify step skips the dense MLA plan,
-  which no layer reads (DSpark's dense layer plans its own block). Their step
-  time is not measured on this code.
+  template (bit-identical). Its step time is not measured on this code.
 - Local prefix caching (`--enable_prefix_caching`) reuses KDA's PAGE-backed
   state checkpoints. MLA and index keys share scheduler block identity, and a
   hit requires a restorable recurrent checkpoint.

@@ -625,9 +625,7 @@ def test_finish_decode_plans_verify_at_the_captured_width(
     dense = []
     # Only a dense MLA layer on the persistent kernel reads the verify-width
     # dense plan; without one its buffers come unplanned.
-    builder = verify_builder(
-        layers, dense, sparse, block_ratio=1, _has_dense_mla_layer=True
-    )
+    builder = verify_builder(layers, dense, sparse, block_ratio=1)
     batch = SimpleNamespace(
         total_seqs_num_decode=3,
         total_tokens_num_decode=12,

@@ -141,8 +141,8 @@ def test_the_layers_are_scanned_once():
 
     runner = _runner(Counted([_mla(True)]), drafter=_dspark())
     builder = _builder(runner)
-    assert builder._has_dense_mla_layer is False
-    assert builder._has_dense_mla_layer is False
+    assert builder._has_dense_prefill_layer is False
+    assert builder._has_dense_prefill_layer is False
     assert len(scans) == 1
 
 
