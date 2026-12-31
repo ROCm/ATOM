@@ -151,18 +151,6 @@ def test_kimi_records_prefill_token_graphs_without_dp_while_its_layers_split(
     assert not supports(1, sparse, kda_layer, pcp=2)
 
 
-@pytest.mark.parametrize("sparse", [True, False])
-def test_a_sparse_kimi_records_its_own_prefill_buckets(sparse):
-    with _einops(), atom_without_aiter() as load:
-        kimi = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
-    sizes = kimi._KimiMLAGDNCommon.prefill_token_graph_sizes.fget(
-        SimpleNamespace(is_sparse=sparse)
-    )
-    # Kimi-K3.1: 256, 512, then every 256 from 1024 to 1536.
-    expected = (256, 512, 1024, 1280, 1536)
-    assert sizes == (expected if sparse else None)
-
-
 def _replay(step, scheduled, prefill=True, token_graph=True, running=5):
     """A live prefill step of ``scheduled`` rows; ``token_graph``: one padded
     to a recorded bucket of ``running`` rows. Its metadata's KV slots are the

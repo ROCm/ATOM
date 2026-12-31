@@ -88,6 +88,7 @@ TP4 cannot hold the resident checkpoint; use TP8.
 
 ```bash
 export AITER_LOG_LEVEL=WARNING
+export ATOM_TOKEN_GRAPH_SIZES=256,512,1024,1280,1536
 
 python -m atom.entrypoints.openai_server \
   --model /data/Kimi-K3.1-Pro --trust-remote-code -tp 8 \
@@ -95,6 +96,11 @@ python -m atom.entrypoints.openai_server \
   --kv_cache_dtype bf16 --index-cache-dtype fp8 \
   --max-model-len 131072 --max-num-seqs 64 --block-size 128
 ```
+
+- `ATOM_TOKEN_GRAPH_SIZES` sets the prefill token-graph buckets: 256, 512,
+  then every 256 rows from 1024 to 1536. Past 1536 a graph saves a prefill
+  little (4% to 9% at 2049 and 2304 new rows, TP8 + DCP8) for the KV it
+  costs: each bucket's graphs, and a pool that grows with the largest.
 
 - Mono decode is on by default (`ATOM_MONO_ENABLE=1`; set it to 0 to run
   the original decode path). It serves decode steps of up to 64 rows, a plain
