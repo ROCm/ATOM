@@ -569,7 +569,7 @@ def test_last_pp_stage_defers_ids_and_collects_them_in_order(cpu_processor):
     forward_done = mock.Mock()
     runner = SimpleNamespace(
         _pp_pending_out=[],
-        _pp_reporter=None,
+        _pp_reports=None,
         structured_output=None,
         tokenID_processor=cpu_processor,
         forward_done_event=forward_done,

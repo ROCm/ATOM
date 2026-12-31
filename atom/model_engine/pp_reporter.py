@@ -16,7 +16,7 @@ from collections.abc import Callable
 
 import zmq
 
-from atom.distributed.pp_transport import completion_payload
+from atom.distributed.pp_transport import PPKVStatusPush, completion_payload
 from atom.model_engine.output_transfer import D2HQueue
 from atom.utils import envs
 from atom.utils.host_wait import wait_event
@@ -183,3 +183,29 @@ class PPReporter:
                 self._on_error()
         finally:
             self._sock.close(linger=_LINGER_MS)
+
+
+class PPRunnerReports:
+    """What one PP stage's runner reports to the head itself
+    (ATOM_PP_RUNNER_REPORTS): the last stage's completions (`reporter`) and a
+    later stage's KV status (`kv_push`); either is None where the stage does not."""
+
+    def __init__(self) -> None:
+        self.reporter: PPReporter | None = None
+        self.kv_push: PPKVStatusPush | None = None
+
+    def check(self) -> None:
+        """Raise if a completion report failed."""
+        if self.reporter is not None:
+            self.reporter.check()
+
+    def drain(self, timeout: float) -> bool:
+        """Wait up to `timeout` s for the queued completions; False if some are left."""
+        return self.reporter is None or self.reporter.drain(timeout)
+
+    def close(self, timeout: float) -> None:
+        """Send what is queued (completions within `timeout` s), then close both."""
+        if self.reporter is not None:
+            self.reporter.close(timeout)
+        if self.kv_push is not None:
+            self.kv_push.close()

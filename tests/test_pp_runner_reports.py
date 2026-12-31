@@ -180,10 +180,15 @@ class _Reporter:
         self.log.append(("after", done, list(req_ids), build()))
 
 
+def _reports(reporter=None, kv_push=None):
+    reports = runner_module.PPRunnerReports()
+    reports.reporter, reports.kv_push = reporter, kv_push
+    return reports
+
+
 def _runner(reporter=None, kv_push=None):
     return SimpleNamespace(
-        _pp_reporter=reporter,
-        _pp_kv_push=kv_push,
+        _pp_reports=_reports(reporter, kv_push) if reporter or kv_push else None,
         _pp_pending_out=[],
         _finished_kv_transfers=lambda: KVConnectorOutput(finished_sending={"r"}),
     )
@@ -311,11 +316,36 @@ def test_exit_closes_the_reporter_and_the_kv_push(monkeypatch):
         still_running=True,
         vision_embeddings=SimpleNamespace(clear=lambda: None),
         structured_compile_executor=None,
-        _pp_reporter=SimpleNamespace(close=lambda s: closed.append(("report", s))),
-        _pp_kv_push=SimpleNamespace(close=lambda: closed.append(("kv", None))),
+        _pp_reports=_reports(
+            SimpleNamespace(close=lambda s: closed.append(("report", s))),
+            SimpleNamespace(close=lambda: closed.append(("kv", None))),
+        ),
     )
     runner_module.ModelRunner.exit(runner)
     assert closed == [("report", runner_module._PP_REPORT_DRAIN_S), ("kv", None)]
+
+
+@pytest.mark.usefixtures("_runner_module")
+def test_a_last_stage_that_also_pushes_keeps_both_in_one_reports_object(monkeypatch):
+    """`start_pp_reporting` and `start_pp_kv_push` on one runner fill the
+    same `PPRunnerReports`; a middle stage's has no reporter to drain or check."""
+    monkeypatch.setattr(runner_module, "PPReporter", lambda addr, stream: "reporter")
+    monkeypatch.setattr(runner_module, "PPKVStatusPush", lambda rank, addr: "push")
+    pc = SimpleNamespace(
+        pp_token_addr="t", pipeline_parallel_rank=1, pp_kv_status_addr="k"
+    )
+    runner = _runner()
+    runner.config = SimpleNamespace(parallel_config=pc)
+    runner.tokenID_processor = SimpleNamespace(async_copy_stream=None)
+    model_runner = runner_module.ModelRunner
+    assert model_runner.start_pp_kv_push(runner)
+    reports = runner._pp_reports
+    assert (reports.reporter, reports.kv_push) == (None, "push")
+    assert model_runner.pp_drain_outputs(runner)  # nothing to drain
+    reports.check()
+    assert model_runner.start_pp_reporting(runner)
+    assert runner._pp_reports is reports
+    assert (reports.reporter, reports.kv_push) == ("reporter", "push")
 
 
 # -- PPKVStatusPush -------------------------------------------------------------

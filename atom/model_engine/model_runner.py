@@ -94,7 +94,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
-from atom.model_engine.pp_reporter import PPReporter
+from atom.model_engine.pp_reporter import PPReporter, PPRunnerReports
 from atom.model_engine.recapture import RunnerRecapture
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
@@ -1081,8 +1081,7 @@ class ModelRunner:
     # ATOM_PP_RUNNER_REPORTS, once the stage loop runs: the last stage sends its
     # completions off the forward's thread (`start_pp_reporting`), and a later
     # stage pushes its own KV status to the head (`start_pp_kv_push`).
-    _pp_reporter: PPReporter | None = None
-    _pp_kv_push: PPKVStatusPush | None = None
+    _pp_reports: PPRunnerReports | None = None
     # A deferred P/D producer with state transfer slots: each final chunk's
     # forward by request (None otherwise), and the side stream its state copy
     # runs on (`_relocate_behind_final_chunks`). Finished requests' entries
@@ -1681,10 +1680,8 @@ class ModelRunner:
         builder = getattr(self, "attn_metadata_builder", None)
         if builder is not None:
             builder.close()
-        if self._pp_reporter is not None:
-            self._pp_reporter.close(_PP_REPORT_DRAIN_S)
-        if self._pp_kv_push is not None:
-            self._pp_kv_push.close()
+        if self._pp_reports is not None:
+            self._pp_reports.close(_PP_REPORT_DRAIN_S)
         for end in (
             getattr(self, "_pp_ipc_rx", None),
             getattr(self, "_pp_ipc_tx", None),
@@ -4730,8 +4727,9 @@ class ModelRunner:
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
         `pp_collect_output` takes them after the next forward is launched;
         with a reporter, its thread does once the copy is done."""
-        if self._pp_reporter is not None:
-            done = self._pp_reporter.send_ids(sampled_tokens, self.forward_done_event)
+        reporter = getattr(self._pp_reports, "reporter", None)
+        if reporter is not None:
+            done = reporter.send_ids(sampled_tokens, self.forward_done_event)
             # None: a host-mirrored output, read after its own ready handle.
             self._pp_pending_out.append(
                 (list(batch.req_ids), constraint_errors(self), done)
@@ -4760,7 +4758,8 @@ class ModelRunner:
         """ATOM_PP_RUNNER_REPORTS, the last stage's loop runs: from now on this
         runner defers its sampled ids and sends every completion itself, off
         the forward's thread."""
-        self._pp_reporter = PPReporter(
+        self._pp_reports = self._pp_reports or PPRunnerReports()
+        self._pp_reports.reporter = PPReporter(
             self.config.parallel_config.pp_token_addr,
             self.tokenID_processor.async_copy_stream,
         )
@@ -4772,7 +4771,8 @@ class ModelRunner:
         runner pushes the stage's KV status to the PP head, at each forward's
         end and each poll."""
         pc = self.config.parallel_config
-        self._pp_kv_push = PPKVStatusPush(
+        self._pp_reports = self._pp_reports or PPRunnerReports()
+        self._pp_reports.kv_push = PPKVStatusPush(
             pc.pipeline_parallel_rank, pc.pp_kv_status_addr
         )
         return True
@@ -4780,16 +4780,19 @@ class ModelRunner:
     def pp_drain_outputs(self) -> bool:
         """Wait (bounded) until every queued report went out; False, logged,
         if some are left or one failed."""
-        reporter = self._pp_reporter
-        return reporter is None or reporter.drain(_PP_REPORT_DRAIN_S)
+        reports = self._pp_reports
+        return reports is None or reports.drain(_PP_REPORT_DRAIN_S)
 
     def _pp_forward_end(self, batch: ScheduledBatch, fwd_output):
         """With ATOM_PP_RUNNER_REPORTS: push the stage's KV status, and on the
         last stage queue this forward's completion as the stage loop would
         send it, after `_record_kv_cache_ready`."""
-        if self._pp_kv_push is not None:
-            self._pp_kv_push.push(self._finished_kv_transfers())
-        reporter = self._pp_reporter
+        reports = self._pp_reports
+        if reports is None:
+            return fwd_output
+        if reports.kv_push is not None:
+            reports.kv_push.push(self._finished_kv_transfers())
+        reporter = reports.reporter
         if reporter is None:
             return fwd_output
         if fwd_output is PP_OUTPUT_PENDING:
@@ -4907,8 +4910,8 @@ class ModelRunner:
     @torch.inference_mode()
     @with_eplb_forward_monitor
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
-        if self._pp_reporter is not None:
-            self._pp_reporter.check()
+        if self._pp_reports is not None:
+            self._pp_reports.check()
         # Make this forward's staging buffers safe to overwrite before
         # prepare_inputs writes them: rotate to a free slot if there is a ring,
         # otherwise wait out the previous forward's copies.
@@ -5160,9 +5163,10 @@ class ModelRunner:
         """Finished KV transfers; where the runner pushes the stage's own
         (`start_pp_kv_push`), pushed to the PP head and none returned."""
         output = self._finished_kv_transfers()
-        if self._pp_kv_push is None:
+        kv_push = getattr(self._pp_reports, "kv_push", None)
+        if kv_push is None:
             return output
-        self._pp_kv_push.push(output)
+        kv_push.push(output)
         return KVConnectorOutput()
 
     def _finished_kv_transfers(self) -> KVConnectorOutput:
