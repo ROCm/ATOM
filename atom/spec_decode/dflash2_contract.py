@@ -79,6 +79,10 @@ class DFlash2Profile:
     target_dtype: torch.dtype | None = None
 
     @property
+    def is_mla(self) -> bool:
+        return self.mla_geometry is not None
+
+    @property
     def target_architectures(self) -> tuple[str, ...]:
         return tuple(identity[0] for identity in self.target_identities)
 

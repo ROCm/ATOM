@@ -342,11 +342,29 @@ def test_plugin_draft_names_the_targets_it_serves_for_a_vllm_native_target(
             torch.bfloat16,
             atom_config=current_atom_config,
         )
-    # Only the plugin's own targets are named, not every profile's: these two
-    # Kimi targets have profiles but no plugin registration.
-    assert "KimiK31ForConditionalGeneration" not in str(refusal.value)
-    assert "KimiLinearForCausalLM" not in str(refusal.value)
-    assert "KimiK3ForConditionalGeneration" in str(refusal.value)
+    # Only the targets the plugin can serve are named: Kimi's profile has an
+    # MLA draft, which the plugin's Qwen3 GQA decoder cannot build.
+    assert "Kimi" not in str(refusal.value)
+
+
+def test_plugin_draft_refuses_a_profile_with_an_mla_draft(monkeypatch):
+    """Kimi-K3's draft is MLA (`KimiK3DFlash2`); the plugin builds vLLM's Qwen3
+    GQA layer for every admitted profile, so it is refused before that."""
+    import atom.plugin.vllm.models.dflash2 as wrapper
+    from atom.spec_decode.dflash2_contract import DFLASH2_PROFILES
+
+    (kimi,) = (p for p in DFLASH2_PROFILES if p.profile_id == "kimi_k31_pro")
+    assert kimi.is_mla
+    monkeypatch.setattr(
+        wrapper,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            speculative_config=SimpleNamespace(dflash2_profile=kimi)
+        ),
+    )
+    with pytest.raises(ValueError, match="kimi_k31_pro has an MLA draft") as refusal:
+        wrapper.target_dflash2_profile()
+    assert "ATOM_DISABLE_VLLM_PLUGIN" in str(refusal.value)
 
 
 def test_plugin_draft_refuses_glm53_flash_on_a_non_bf16_host(monkeypatch):

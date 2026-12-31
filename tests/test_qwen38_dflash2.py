@@ -164,6 +164,16 @@ def test_public_qwen38_nested_target_config_uses_text_config():
     [
         ({"architectures": ["Other"]}, {}, 7, "draft architecture"),
         ({}, {"architectures": ["Other"]}, 7, "target architecture"),
+        # A known architecture of another model_type: the label names the
+        # model_type, not the architecture.
+        ({}, {"model_type": "other"}, 7, "target model_type"),
+        # An architecture of a later profile is known too.
+        (
+            {},
+            {"architectures": ["GlmMoeDsaForCausalLM"], "model_type": "other"},
+            7,
+            "target model_type",
+        ),
         ({"hidden_size": 4096}, {}, 7, "hidden_size"),
         ({"vocab_size": 10}, {}, 7, "vocab_size"),
         ({"dflash_config": {"block_size": 7}}, {}, 7, "block_size"),

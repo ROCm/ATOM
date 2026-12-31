@@ -25,8 +25,9 @@ from vllm.model_executor.models.utils import maybe_prefix
 
 from atom.config import get_current_atom_config
 from atom.models.dflash2.layers import convolve_dflash2_side
+from atom.plugin.vllm.register import _VLLM_MODEL_REGISTRY_OVERRIDES
 from atom.spec_decode.dflash2_contract import (
-    DFLASH2_TARGET_ARCHITECTURES,
+    DFLASH2_PROFILES,
     DRAFT_ARCHITECTURE,
     draft_modality_flags,
     validate_bound_dflash2_kv,
@@ -41,8 +42,9 @@ def target_dflash2_profile():
 
     The plugin registers ATOM's draft class for every ``DFlash2DraftModel``,
     but only a target ATOM builds sets the current ATOM config and resolves a
-    profile; a vLLM-native target is refused here by name, not by a bare
-    assertion deeper in.
+    profile, and the draft is vLLM's Qwen3 GQA decoder: a vLLM-native target,
+    or a profile with an MLA draft (Kimi-K3), is refused here by name, not by
+    a bare assertion or a weight-load failure later.
     """
     try:
         atom_config = get_current_atom_config()
@@ -50,17 +52,23 @@ def target_dflash2_profile():
         atom_config = None
     speculative_config = atom_config.speculative_config if atom_config else None
     profile = speculative_config.dflash2_profile if speculative_config else None
-    if profile is None:
-        # Local: `register` imports the plugin's target interface at its top.
-        from atom.plugin.vllm.register import _VLLM_MODEL_REGISTRY_OVERRIDES
-
+    if profile is None or profile.is_mla:
         targets = sorted(
-            DFLASH2_TARGET_ARCHITECTURES & _VLLM_MODEL_REGISTRY_OVERRIDES.keys()
+            architecture
+            for p in DFLASH2_PROFILES
+            if not p.is_mla
+            for architecture in p.target_architectures
+            if architecture in _VLLM_MODEL_REGISTRY_OVERRIDES
+        )
+        reason = (
+            f"profile {profile.profile_id} has an MLA draft"
+            if profile is not None
+            else "this target admitted no profile"
         )
         raise ValueError(
             f"The ATOM vLLM plugin's {DRAFT_ARCHITECTURE} drafts only for a "
-            "target ATOM builds with a registered DFlash2 profile, one of "
-            f"{', '.join(targets)}; this target admitted none. Set "
+            "target ATOM builds with a registered GQA DFlash2 profile, one of "
+            f"{', '.join(targets)}; {reason}. Set "
             "ATOM_DISABLE_VLLM_PLUGIN=1 to serve vLLM's own DFlash2 draft."
         )
     return profile
