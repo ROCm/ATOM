@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""MAGI-2 DiT weight loading: each rank reads only its own experts."""
+
+import json
+import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import torch
+
+from atom.diffusion.models.magi2.arch import Magi2Arch
+from atom.diffusion.models.magi2.dit import Magi2DiT, RoutedExperts
+from atom.diffusion.ulysses import UlyssesGroup
+
+logger = logging.getLogger(__name__)
+
+
+@torch.no_grad()
+def load_weights(model: Magi2DiT, path: str, *, workers: int = 4) -> int:
+    """Load a safetensors checkpoint into ``model`` and prepare the experts.
+
+    Expert tensors are ordered by MoE head, so a rank's share is one contiguous
+    range of dim 0. Any missing, unexpected or misshapen tensor raises: a partly
+    loaded DiT produces plausible noise, not an error.
+    """
+    from safetensors import safe_open
+
+    from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+
+    path = local_model_dir(path)
+    weight_map = safetensors_weight_map(path)
+    own = model.state_dict()
+    missing = sorted(own.keys() - weight_map.keys())
+    unexpected = sorted(weight_map.keys() - own.keys())
+    if missing or unexpected:
+        raise RuntimeError(
+            f"checkpoint does not match the model: {len(missing)} missing "
+            f"{missing[:3]}, {len(unexpected)} unexpected {unexpected[:3]}"
+        )
+
+    experts = {n: m for n, m in model.named_modules() if isinstance(m, RoutedExperts)}
+    sharded = {f"{n}.{key}" for n, m in experts.items() for key in m.state_dict()}
+    world, rank = model.ulysses.world_size, model.ulysses.rank
+    by_shard: dict[str, list[str]] = {}
+    for name, shard in weight_map.items():
+        by_shard.setdefault(shard, []).append(name)
+
+    def load_shard(shard: str) -> int:
+        with safe_open(os.path.join(path, shard), framework="pt") as f:
+            for name in by_shard[shard]:
+                target, source = own[name], f.get_slice(name)
+                expected = list(target.shape)
+                start = 0
+                if name in sharded:
+                    start = rank * expected[0]
+                    expected[0] *= world
+                if list(source.get_shape()) != expected:
+                    raise ValueError(
+                        f"{name}: checkpoint shape {source.get_shape()} != {expected}"
+                    )
+                tensor = source[start : start + target.shape[0]]
+                if tensor.dtype != target.dtype:
+                    raise ValueError(
+                        f"{name}: checkpoint dtype {tensor.dtype} != {target.dtype}"
+                    )
+                target.copy_(tensor)
+        return len(by_shard[shard])
+
+    with ThreadPoolExecutor(workers) as pool:
+        loaded = sum(pool.map(load_shard, sorted(by_shard)))
+    for module in experts.values():
+        module.prepare_weights()
+    logger.info("loaded %d tensors from %s", loaded, path)
+    return loaded
+
+
+def build_dit(
+    path: str, *, device: torch.device | str, ulysses: UlyssesGroup | None = None
+) -> Magi2DiT:
+    """The checkpoint's DiT, allocated on ``device`` and loaded from ``path``."""
+    from atom.model_loader.weight_utils import local_model_dir
+
+    path = local_model_dir(path)
+    with open(os.path.join(path, "config.json"), encoding="utf-8") as f:
+        arch = Magi2Arch.from_config(json.load(f))
+    with torch.device(device):
+        model = Magi2DiT(arch, ulysses)
+    load_weights(model, path)
+    return model.eval()

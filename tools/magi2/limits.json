@@ -1,0 +1,14 @@
+{
+  "numbers": {
+    "0": {"video": 0.025, "audio": 0.02},
+    "5": {"video": 0.04, "audio": 0.035},
+    "10": {"video": 0.04, "audio": 0.03},
+    "15": {"video": 0.05, "audio": 0.025}
+  },
+  "layer": 0.005,
+  "text": 0.02,
+  "slower": 1.02,
+  "memory_gib": 2.0,
+  "jump": 3.0,
+  "ratio": {"brightness": 1.5, "contrast": 1.5, "sharpness": 1.5, "motion": 3.0, "loudness": 4.0}
+}

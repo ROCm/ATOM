@@ -92,6 +92,27 @@ class UlyssesGroup:
         # recv[i] is rank i's tokens for our head slice -> concatenate on tokens.
         return recv.reshape(w * s_local, h_local, dim)
 
+    def scatter_heads_many(self, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """``scatter_heads`` for several tensors in one all-to-all.
+
+        Head counts may differ (GQA); tokens, head dim and dtype must match.
+        """
+        w = self._world_size
+        if w == 1:
+            return tensors
+        for x in tensors:
+            self._check_rank3(x)
+            self._check("local sequence length", x.shape[0] * w, x.shape[1])
+        s_local, _, dim = tensors[0].shape
+        # Concatenate each destination rank's heads, not the whole head axes,
+        # so one equal split carries every tensor's slice for that rank.
+        per_rank = [x.shape[1] // w for x in tensors]
+        packed = torch.cat(
+            [x.reshape(s_local, w, h, dim) for x, h in zip(tensors, per_rank)], dim=2
+        )
+        out = self.scatter_heads(packed.view(s_local, w * sum(per_rank), dim))
+        return out.split(per_rank, dim=1)
+
     def gather_heads(self, x: torch.Tensor) -> torch.Tensor:
         """[S_total, H_local, D] -> [S_local, H, D] (post-attention)."""
         w = self._world_size

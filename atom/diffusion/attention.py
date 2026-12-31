@@ -40,8 +40,22 @@ DEFAULT_ATTENTION_BACKEND = AttentionBackend.ASM
 
 def resolve_attention_backend(
     backend: "AttentionBackend | str | None" = None,
+    *,
+    lse: bool = False,
 ) -> AttentionBackend:
-    """Resolve an explicit choice, else ``$ATOM_DIFFUSION_ATTN_BACKEND``, else ASM."""
+    """Resolve an explicit choice, else ``$ATOM_DIFFUSION_ATTN_BACKEND``, else ASM.
+
+    ``lse``: the model needs :func:`dense_attention_with_lse`, which only the
+    aiter ASM kernels implement. Another choice is refused, not ignored.
+    """
+    if lse:
+        backend = resolve_attention_backend(backend)
+        if backend is not AttentionBackend.ASM:
+            raise ValueError(
+                f"attention backend {backend.value!r} does not return the "
+                f"log-sum-exp this model needs; use {AttentionBackend.ASM.value!r}"
+            )
+        return backend
     if backend is None:
         backend = os.environ.get(ATTENTION_BACKEND_ENV) or None
     if backend is None:
@@ -157,3 +171,35 @@ def packed_varlen_attention(
         causal=False,
     )
     return out[0] if isinstance(out, tuple) else out
+
+
+def dense_attention_with_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    softmax_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Non-causal attention over one dense sequence, also returning its LSE.
+
+    ``q`` is ``[tokens, heads, head_dim]``; ``k``/``v`` may have fewer heads
+    (GQA, power-of-two ratio up to 16). All BF16. Returns the output, shaped
+    like ``q``, and ``ln(sum(exp(score)))`` as FP32 ``[tokens, heads]``.
+
+    The caller drops padding rows first: a single dense segment is what lets
+    this take the tuned mha_v4 kernels.
+    """
+    from aiter.ops.mha_v4 import AttentionFormat, mha_v4
+
+    bf16 = AttentionFormat.BF16
+    out, lse = mha_v4(
+        q.unsqueeze(0).contiguous(),
+        k.unsqueeze(0).contiguous(),
+        v.unsqueeze(0).contiguous(),
+        bf16,
+        bf16,
+        bf16,
+        softmax_scale=softmax_scale,
+        return_lse=True,
+    )
+    return out[0], lse[0].transpose(0, 1)
