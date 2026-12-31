@@ -189,9 +189,10 @@ class StateOffloadIndex:
 
     def is_touch_out(self, h: int) -> bool:
         """Whether a touch of `h` was sent whose verdict has not come back:
-        one verdict per touch sent, so a second touch out keeps it out. A
-        store of `h` in between does not clear it: the index still applies
-        each touch's move when its verdict comes back."""
+        each verdict takes off the touches it settles, so a second touch out
+        keeps it out. A store, trim or forget of `h` in between does not clear
+        it: the index still applies each touch's move when its verdict comes
+        back."""
         return h in self._touches_out
 
     def demote(self, h: int) -> bool:
