@@ -7,6 +7,7 @@ request-seconds in deferred free (`atom:requests_deferred_free_seconds`)."""
 from collections import deque
 from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from conftest import MockConfig
@@ -593,6 +594,48 @@ def test_a_pause_ends_the_gates_before_its_command_waits(
     handler.engine, handler._utility_on_every_rank = engine, wait
     handler._handle_weights_stopped({})
     assert engine._generation_paused
+    sched.metrics.report_gates(())
+    assert _gates(registry) == {"pp_inflight": 1.0}
+
+
+@pytest.mark.parametrize(
+    "cmd, args",
+    [
+        ("update_weights_shm", {"sync_id": "a", "is_last": False}),
+        ("update_weights", {"sync_id": "a"}),
+        ("release_memory", {"tags": ["weights"]}),
+        ("release_memory", {"tags": ["kv_cache"]}),
+    ],
+)
+def test_a_command_without_a_pause_ends_the_gates_before_it_runs(
+    clock, monkeypatch, engines, cmd, args
+):
+    """A weight update, and a sleep that first waits for a KV transfer, sent to
+    a single-stage engine that was not paused."""
+    sched, registry = _sched()
+    sched.add(_seq(8))
+    sched.count_skipped_pass("pp_inflight")
+    clock[0] += 1.0
+
+    def runs(*_, **__):
+        clock[0] += 300.0
+        return {}
+
+    pending = iter([True, True, False])
+    engine = engines[0].EngineCore.__new__(engines[0].EngineCore)
+    engine.scheduler, engine.label = sched, "test"
+    engine._weight_sync_fenced = engine._rl_weights_inconsistent = False
+    engine._is_rl_weights_offloaded = engine._is_rl_kv_offloaded = False
+    engine.has_pending_kv_work = lambda: next(pending)
+    engine._complete_last_checkpoint_copies = _always(None)
+    engine._advance_idle_kv_transfer = runs
+    handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
+    handler._execute_utility_command = ran = MagicMock(side_effect=runs)
+    timer = SimpleNamespace(monotonic=_always(0.0), sleep=_always(None))
+    monkeypatch.setattr(engines[0], "time", timer)
+    handler.engine = engine
+    handler.dispatch_command(cmd, args, engine)
+    ran.assert_called_once()
     sched.metrics.report_gates(())
     assert _gates(registry) == {"pp_inflight": 1.0}
 
