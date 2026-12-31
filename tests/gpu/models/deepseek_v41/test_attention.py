@@ -133,6 +133,7 @@ def test_fused_seam_reproduces_rope_quant_and_window_byte_for_byte(
             pool,
             window,
             ring,
+            batch_id_per_q_token=step.batch_ids,
         )
         actual_pool = torch.zeros_like(pool)
         written = pool[base : base + ring]
