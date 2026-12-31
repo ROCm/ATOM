@@ -66,13 +66,15 @@ def _request(tokens):
     return offload.Sequence(list(tokens), BLOCK)
 
 
-def _released(lazy, tokens=PROMPT, answer=0):
+def _released(lazy, tokens=PROMPT, answer=0, unpublished=()):
     """A request let go after it computed `tokens`, the last `answer` of them
     generated, and the blocks it had."""
     seq, bm = _request(tokens), lazy[0].block_manager
     run_prompt(bm, seq)
     seq.num_prompt_tokens, seq.num_cached_tokens = len(tokens) - answer, len(tokens)
     table = list(seq.block_table)
+    for index in unpublished:
+        bm.kv._unindex(table[index])
     bm.deallocate(seq)
     return seq, table
 
@@ -169,6 +171,30 @@ def test_a_chunk_a_block_of_which_was_reused_is_not_stored(lazy):
     lazy[2].allocate(last[0])  # its other block is still the indexed copy
     stored = _demotion(lazy).block_ids
     assert stored and not set(stored) & set(last)
+
+
+def test_a_chunk_with_an_unpublished_block_is_not_stored(lazy):
+    """The block reads -1 at release, and still does once another request has it."""
+    _, table = _released(lazy, unpublished=[3 * SIZE])
+    stored = _demotion(lazy).block_ids
+    assert table[3 * SIZE] not in lazy[2]._free | set(stored)
+
+
+def test_a_look_ends_when_no_save_is_free(lazy, monkeypatch):
+    _, scheduler, pool = lazy
+    monkeypatch.setattr(lazy_save, "_CHUNKS_PER_SAVE", 1)
+    scheduler._horizon, scheduler._max_pending_saves = 32, 1
+    _released(lazy)
+    _fill(pool)
+    seen, cold = [], pool.coldest
+    monkeypatch.setattr(pool, "coldest", lambda: (seen.append(b) or b for b in cold()))
+    [request] = _step(scheduler)
+    assert len(seen) == SIZE + 1  # its chunk, and a block of the next one
+    # A failed save that some rank still reads leaves none free.
+    _complete(lazy, _store(request.save_operation, False))
+    scheduler._saves_paused_until = 0.0
+    seen.clear()
+    assert not _step(scheduler) and len(seen) == 1
 
 
 def test_a_chunk_is_stored_from_the_copy_a_hit_finds(lazy):

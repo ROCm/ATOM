@@ -245,10 +245,13 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             if entry is None:
                 continue
             _, ids, hashes = entry
-            # Part of it was evicted, or another copy is the one a hit finds (the
-            # Store refuses a call that names one key twice).
-            stale = index(hashes[-1]) != ids[-1] or any(
-                blocks[b].hash != h for b, h in zip(ids, hashes)
+            # Part of it was never published (-1 says nothing of what it holds now) or
+            # was evicted, or another copy is the one a hit finds (the Store refuses a
+            # call that names one key twice).
+            stale = (
+                -1 in hashes
+                or index(hashes[-1]) != ids[-1]
+                or any(blocks[b].hash != h for b, h in zip(ids, hashes))
             )
             if not stale:
                 for chunks, reads in saves:
@@ -256,8 +259,8 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
                         break
                 else:
                     if len(saves) >= max_saves:
-                        self._blocks_taken_at_last_look = None
-                        continue
+                        self._blocks_taken_at_last_look = None  # the rest stays noted
+                        break
                     chunks, reads = [], set()
                     saves.append((chunks, reads))
                 chunks.append(entry)
