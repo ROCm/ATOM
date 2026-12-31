@@ -382,12 +382,13 @@ class ToolCallParser(ABC):
         call; ``required`` means it must call one; ``starts_in_reasoning``
         says whether the prompt opened the reasoning channel; ``answer``, if
         given, is the Lark expression the answer text must match;
-        ``may_be_empty`` also admits an end token as the first token. Applied to a
-        chat request that declares tools and no response format when
-        ATOM_TOOL_CALL_GRAMMAR=1 (`structured_output.validation.
-        configure_tool_call_grammar`), and with ``answer`` to a response
-        format on a framed reasoning channel (`framed_answer_format`). None
-        for every format but Kimi-K3.
+        ``may_be_empty`` also admits an end token as the first token.
+
+        The grammar is applied to a chat request that declares tools and no
+        response format when ATOM_TOOL_CALL_GRAMMAR=1 (`structured_output.
+        validation.configure_tool_call_grammar`), and with ``answer`` to a
+        response format on a framed reasoning channel (`framed_answer_format`).
+        None for every format but Kimi-K3.
         """
         return None
 
