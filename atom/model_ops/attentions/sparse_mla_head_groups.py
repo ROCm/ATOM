@@ -61,15 +61,20 @@ def sparse_prefill_kv_granularity(dtype_q, dtype_kv, row_width, page_size=1):
     return max(page_size, 16)
 
 
-def head_group_rows(q: torch.Tensor, o: torch.Tensor, groups: int, unit_qptr):
-    """``q`` and ``o`` with each row's heads as ``groups`` rows of one head
-    group, and their unit q CSR: the first ``rows + 1`` entries of
-    ``unit_qptr`` ([0, 1, ...])."""
-    rows = q.shape[0] * groups
+def head_group_rows(
+    q: torch.Tensor, o: torch.Tensor, num_head_groups: int, unit_qo_indptr
+):
+    """``q`` and ``o`` with each row's heads as ``num_head_groups`` rows of one
+    head group, and their unit q CSR: the first ``rows + 1`` entries of
+    ``unit_qo_indptr`` ([0, 1, ...])."""
+    rows = q.shape[0] * num_head_groups
+    assert (
+        rows < unit_qo_indptr.numel()
+    ), f"{rows} head-group rows exceed the unit indptr"
     return (
         q.view(rows, -1, q.shape[-1]),
         o.view(rows, -1, o.shape[-1]),
-        unit_qptr[: rows + 1],
+        unit_qo_indptr[: rows + 1],
     )
 
 
@@ -300,9 +305,5 @@ class DecodeHeadSplit:
     def rows(self, q: torch.Tensor, o: torch.Tensor):
         """``q`` and ``o`` as the split's 16-head rows, with the unit
         ``(qo_indptr, kv_indptr, last_page_lens)`` for them."""
-        num_rows = q.shape[0] * self.num_head_groups
-        assert (
-            num_rows < self.unit_qo_indptr.numel()
-        ), f"{num_rows} head-split rows exceed the unit indptr"
         q, o, qptr = head_group_rows(q, o, self.num_head_groups, self.unit_qo_indptr)
-        return q, o, qptr, qptr, self.unit_last_page_lens[:num_rows]
+        return q, o, qptr, qptr, self.unit_last_page_lens[: q.shape[0]]
