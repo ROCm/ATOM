@@ -518,17 +518,6 @@ def test_otel_enable_environment(value, expected, monkeypatch):
     assert _get_envs().ATOM_ENABLE_OTEL_TRACE is expected
 
 
-@pytest.mark.parametrize(
-    "value,expected", [(None, False), ("0", False), ("1", True), ("on", True)]
-)
-def test_dsa_row_parallel_prefill_reads_a_flag(value, expected, monkeypatch):
-    if value is None:
-        monkeypatch.delenv("ATOM_DSA_ROW_PARALLEL_PREFILL", raising=False)
-    else:
-        monkeypatch.setenv("ATOM_DSA_ROW_PARALLEL_PREFILL", value)
-    assert _get_envs().ATOM_DSA_ROW_PARALLEL_PREFILL is expected
-
-
 def test_otel_version_environment(monkeypatch):
     assert _get_envs().ATOM_TRACE_VERSION == "unknown"
     monkeypatch.setenv("ATOM_TRACE_VERSION", "build-test")

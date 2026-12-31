@@ -773,16 +773,11 @@ def test_allocate_kv_cache_takes_its_barrier_only_when_asked(
     )
     world = object()
     monkeypatch.setattr(model_runner, "world_cpu_group", lambda: world)
-
-    def kv_ready_barrier(group):
-        assert group is world
-        barriers.append(1)
-
-    monkeypatch.setattr(model_runner, "kv_ready_barrier", kv_ready_barrier)
+    monkeypatch.setattr(model_runner, "kv_ready_barrier", barriers.append)
 
     assert runner.allocate_kv_cache(7, barrier=barrier) is True
     assert runner.config.num_kvcache_blocks == 7
-    assert barriers == ([1] if barrier else [])
+    assert barriers == ([world] if barrier else [])
 
 
 def test_a_wake_does_not_size_the_pool_at_all():

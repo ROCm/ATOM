@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Row-parallel DSA prefill (``ATOM_DSA_ROW_PARALLEL_PREFILL``): the wiring.
-The GPU test covers the layer's KV write."""
+"""Row-parallel DSA prefill (``ATOM_DSA_ROW_PARALLEL_PREFILL``) wiring."""
 
 import functools
 import itertools

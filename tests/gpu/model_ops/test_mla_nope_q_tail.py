@@ -34,8 +34,7 @@ def test_nope_q_tail_matches_the_default_path_byte_for_byte(model, tokens, q_sca
     slots = torch.randperm(4 * tokens, device="cuda")[:tokens]
     positions = 131072 + torch.arange(tokens, device="cuda")
     slots[positions % 8 != 0] = -1
-    rope = NoPositionalRotaryEmbedding(PE, PE, 140000, 10000.0, dtype=torch.bfloat16)
-    rope = rope.cuda()
+    rope = NoPositionalRotaryEmbedding(PE, PE, 2**18, 1e4, dtype=torch.bfloat16).cuda()
     qs, ks = torch.tensor([q_scale], device="cuda"), torch.ones(1, device="cuda")
     ref_kv, kv = torch.zeros(2, 4 * tokens, LORA + PE, device="cuda", dtype=dtypes.fp8)
     ref_q = torch.empty(tokens, HEADS, LORA + PE, device="cuda", dtype=dtypes.fp8)

@@ -12,7 +12,6 @@ forward buffers (sized `max_num_batched_tokens`) and surfaced as a bare
 
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
@@ -382,18 +381,16 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     monkeypatch, model_runner
 ):
     monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "1024,3072,2304,4096,2304,0")
-    passes, logged = [], []
+    passes, logged, filled = [], [], []
     runner = _runner(
         model_runner,
         limit=3500,
         rank=0,
-        running_tokens_per_dp_rank=np.zeros(1, dtype=np.int64),
+        running_tokens_per_dp_rank=SimpleNamespace(fill=filled.append),
         attn_metadata_builder=SimpleNamespace(build_for_token_graph_capture=None),
         _build_capture=lambda build, n: (n,),
         capture_vote=lambda: None,
-    )
-    runner._run_capture_prefill = lambda n, mode: passes.append(
-        (n, int(runner.running_tokens_per_dp_rank[0]), mode)
+        _run_capture_prefill=lambda n, mode: passes.append((n, filled[-1], mode)),
     )
     free = iter([10 << 30, 9 << 30])
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free), 0))
@@ -412,6 +409,7 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     assert passes == [] and len(logged) == 1
 
 
+@pytest.mark.parametrize("tr_hybrid", [False, True])
 @pytest.mark.parametrize(
     "supports, role, env, largest",
     [
@@ -424,55 +422,39 @@ def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
     ],
 )
 def test_the_kv_budget_reserves_the_prefill_token_graphs_a_runner_records(
-    monkeypatch, model_runner, supports, role, env, largest
+    monkeypatch, model_runner, supports, role, env, largest, tr_hybrid
 ):
     monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
     if env is not None:
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", env)
-    events = []
+    gib, events = 1 << 30, []
+    stats = {"allocated_bytes.all.peak": 8 * gib, "allocated_bytes.all.current": 0}
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 80 * gib))
     runner = _runner(
         model_runner,
         config=SimpleNamespace(
             disagg_is_decode=role == "rapidserve",
             kv_transfer_config={"kv_connector": "mooncake", "kv_role": role},
-        ),
-        attn_metadata_builder=SimpleNamespace(supports_token_graph=supports),
-        warmup_tokens=12000,  # the rows the warmup ran, under the budget
-        _record_tr_graphs=lambda: events.append("token"),
-        _record_prefill_req_graphs=lambda: events.append("request"),
-    )
-    gib, buckets = 1 << 30, {3072: 5, 512: 2, 0: 0}[largest]
-    reserve = runner._prefill_token_graph_overhead(8 * gib)
-    assert reserve == int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
-    runner._record_prefill_graphs()
-    records = role not in ("rapidserve", "kv_consumer")
-    want = ["token"] * (records and supports) + ["request"] * records
-    assert events == [*want, "empty"]
-
-
-@pytest.mark.parametrize("tr_hybrid", [False, True])
-def test_the_graph_estimate_adds_the_prefill_token_graphs(
-    monkeypatch, model_runner, tr_hybrid
-):
-    gib = 1 << 30
-    stats = {
-        "allocated_bytes.all.peak": 15 * gib,
-        "allocated_bytes.all.current": 10 * gib,
-    }
-    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
-    runner = SimpleNamespace(
-        config=SimpleNamespace(
             enforce_eager=False,
             compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1]),
             gpu_memory_utilization=0.9,
             max_num_batched_tokens=16,
             parallel_config=SimpleNamespace(data_parallel_size=1),
         ),
+        attn_metadata_builder=SimpleNamespace(supports_token_graph=supports),
+        warmup_tokens=12000,  # the rows the warmup ran, under the budget
         _tr_hybrid_active=lambda: tr_hybrid,
         _token_graph_bytes_per_token=lambda: 0,
-        _prefill_token_graph_overhead=lambda act: act // 5,
+        _record_tr_graphs=lambda: events.append("token"),
+        _record_prefill_req_graphs=lambda: events.append("request"),
     )
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 80 * gib))
-    estimate = model_runner.ModelRunner._estimate_cudagraph_overhead(runner)
-    assert estimate == (0 if tr_hybrid else int(5 * gib * 0.2)) + gib
+    buckets = {3072: 5, 512: 2, 0: 0}[largest]
+    reserve = int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
+    decode = 0 if tr_hybrid else int(8 * gib * 0.2)  # FULL: 0.2 of the activations
+    assert runner._estimate_cudagraph_overhead() == decode + reserve
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    runner._record_prefill_graphs()
+    records = role not in ("rapidserve", "kv_consumer")
+    want = ["token"] * (records and supports) + ["request"] * records
+    assert events == [*want, "empty"]

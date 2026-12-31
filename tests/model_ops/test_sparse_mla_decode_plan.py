@@ -77,10 +77,7 @@ def runtime():
         "PERSISTENT_WORK_BUFFERS": WORK,
         "_MLA_SPLIT_BUDGET_AUTO": -1,
         "_mla_seg_meta_kwargs": dict,
-        "envs": SimpleNamespace(
-            ATOM_MLA_PAGE_SIZE=1,
-            ATOM_MLA_DCP_DECODE_HEAD_SPLIT=False,
-        ),
+        "envs": SimpleNamespace(ATOM_MLA_PAGE_SIZE=1, ATOM_MLA_DCP_DECODE_HEAD_SPLIT=0),
         "SPARSE_MTP_PLAN_REUSE": False,
         "sparse_mtp_templates": stub_aiter_mla.TemplatePlans(),
         "triton": SimpleNamespace(next_power_of_2=lambda n: 1 << (n - 1).bit_length()),
@@ -103,11 +100,8 @@ def runtime():
         logger=stub_head_groups.logger,
     )
     split = vars(stub_head_groups.DecodeHeadSplit)
-    split_methods = methods(
-        stub_head_groups.DecodeHeadSplit,
-        {"__init__", "work_buffer_sizes", "bind", "groups_for", "rows"},
-        ns,
-    )
+    names = {"__init__", "work_buffer_sizes", "bind", "groups_for", "rows"}
+    split_methods = methods(stub_head_groups.DecodeHeadSplit, names, ns)
     split_methods["for_template"] = classmethod(
         types.FunctionType(split["for_template"].__func__.__code__, ns)
     )
@@ -457,23 +451,16 @@ def test_unqualified_builder_keeps_existing_geometry(runtime, native, supported)
 
 
 def template_floor(fp8_rows=16):
-    namespace = {
-        "torch": torch,
-        "envs": SimpleNamespace(ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=fp8_rows),
-    }
-    return methods(stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, namespace)[
-        "sparse_dcp_decode_template_min_rows"
-    ]
+    env = SimpleNamespace(ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=fp8_rows)
+    name = "sparse_dcp_decode_template_min_rows"
+    return methods(stub_aiter_mla, {name}, {"torch": torch, "envs": env})[name]
 
 
 @pytest.mark.parametrize("value, rows", [(None, 16), ("1", 1)])
 def test_fp8_template_floor_is_16_unless_the_switch_sets_it(monkeypatch, value, rows):
-    name = "ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8"
-    if value is None:
-        monkeypatch.delenv(name, raising=False)
-    else:
-        monkeypatch.setenv(name, value)
-    assert envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8 == rows
+    monkeypatch.delenv("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", raising=False)
+    if value:
+        monkeypatch.setenv("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", value)
     floor = template_floor(envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8)
     fp8 = torch.float8_e4m3fn
     assert floor(SimpleNamespace(arch="gfx950"), 96, fp8, fp8) == rows

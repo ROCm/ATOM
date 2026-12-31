@@ -156,13 +156,8 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
 
 
 def test_weight_load_binds_the_selected_writer(native, monkeypatch):
-    writer = object()
-    seen = []
-
-    def select(layer):
-        seen.append(layer._absorb_q_pack_enabled)
-        return writer
-
+    writer, seen = object(), []
+    select = lambda layer: seen.append(layer._absorb_q_pack_enabled) or writer
     monkeypatch.setattr(attention_mla, "select_decode_q_writer", select)
     layer = _layer(native)
     assert layer._decode_q_writer is None and not seen

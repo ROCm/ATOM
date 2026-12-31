@@ -2,9 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The KV-ready barrier never touches the default device group. Which group
-`ModelRunner.allocate_kv_cache` hands it is pinned by
-`test_allocate_kv_cache_takes_its_barrier_only_when_asked`."""
+"""The KV-ready barrier never touches the default device group."""
 
 import sys
 from types import SimpleNamespace

@@ -2,27 +2,24 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: a PAGE state checkpoint at an interior
-boundary of a prompt whose deeper checkpoint has landed is released."""
+"""`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: superseded PAGE checkpoints are released."""
 
 import pytest
 from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config, stateful_seq
 
+from atom.model_engine import page_unit_checkpoint as puc
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.block_pool import BlockPool
-from atom.model_engine.page_unit_checkpoint import (
-    PagedStateCheckpointCoordinator,
-    PagedStateCheckpointSpec,
-)
 from atom.model_engine.supersede import SupersedePolicy
 
-BS = 4  # tokens per prompt-chain block
-CHAIN = [10, 11, 12, 13, 14, 15]
+BS, CHAIN = 4, [10, 11, 12, 13, 14, 15]  # BS: tokens per prompt-chain block
 
 
 def coordinator(chain_of=lambda s: CHAIN, restored_are_anchors=False, on=True):
-    spec = PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25)
-    c = PagedStateCheckpointCoordinator(BlockPool(40), spec, True, hash_block_size=BS)
+    spec = puc.PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25)
+    c = puc.PagedStateCheckpointCoordinator(
+        BlockPool(40), spec, True, hash_block_size=BS
+    )
     if on:  # as `BlockManager` does under the switch
         c.store.policy = SupersedePolicy(c.store, chain_of, restored_are_anchors)
     c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
@@ -39,11 +36,11 @@ def blocks(h):
 
 
 class Seq:
+    has_per_req_cache, num_forwards = 1, 0
 
-    has_per_req_cache, num_forwards, midstep_anchor_pos, checkpoint_end_pos = 1, 0, 0, 0
-
-    def __init__(self, slot=5):
+    def __init__(self, slot=5, end=0, midstep=0):
         self.state_slot, self.state_slots = slot, [slot]
+        self.checkpoint_end_pos, self.midstep_anchor_pos = end, midstep
 
 
 def queue(c, s, h):
@@ -75,7 +72,8 @@ def test_an_image_restored_from_the_tier(restored_are_anchors):
     assert c.store.contains(11) is not restored_are_anchors
 
 
-def test_the_block_manager_attaches_the_policy(monkeypatch, seq_factory):
+def test_the_block_manager_attaches_the_policy_when_on(monkeypatch, seq_factory):
+    assert manager(monkeypatch, "0").paged_state_checkpoints.store.policy is None
     for demand in (True, False):
         monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND", str(int(demand)))
         bm = manager(monkeypatch, state_checkpoint_interval_tokens=-1)
@@ -84,25 +82,17 @@ def test_the_block_manager_attaches_the_policy(monkeypatch, seq_factory):
     s = seq_factory(list(range(1, 22)))
     assert policy.chain_of(s) == bm.full_prompt_chain(s)
     assert bm.paged_state_checkpoints.hash_block_size == bm.hash_block_size
-
-
-def test_off_runs_mains_path(monkeypatch):
-    assert manager(monkeypatch, "0").paged_state_checkpoints.store.policy is None
-    c = coordinator(on=False)
+    c = coordinator(on=False)  # main's path: no counters, no seq on a scratch store
     assert "checkpoints_superseded" not in c.checkpoint_fates()
-    s = Seq()
-    s.midstep_anchor_pos = blocks(11) * BS
-    c.publish_midstep([(3, s.midstep_anchor_pos, 11)], s)
-    assert c._scratch_queued == [(11, 3, None)]  # a scratch store carries no seq
+    c.publish_midstep([(3, 8, 11)], Seq())
+    assert c._scratch_queued == [(11, 3, None)]
 
 
 def test_a_deeper_image_on_the_same_chain_releases_the_interior_one():
     c = coordinator()
-    first = Seq()  # turn 1's anchor, stored mid-forward: filed as one when queued
-    first.midstep_anchor_pos = blocks(11) * BS
-    publish(c, first, 11)
-    late = Seq(slot=6)  # turn 2's, copied right after its forward (P/D producer)
-    late.checkpoint_end_pos = blocks(13) * BS
+    # Turn 1's anchor, stored mid-forward: filed as one when queued.
+    publish(c, Seq(midstep=blocks(11) * BS), 11)
+    late = Seq(6, end=blocks(13) * BS)  # turn 2's, copied right after its forward
     c.checkpoint_after_forward(late, 13, late.checkpoint_end_pos)
     (_op,) = c.take_post_forward_ops()
     c.complete_previous_batch()
@@ -115,8 +105,7 @@ def test_a_deeper_image_on_the_same_chain_releases_the_interior_one():
 def test_rungs_decode_images_and_other_branches_are_kept():
     branch = Seq()
     c = coordinator(lambda s: [10, 21, 22, 23] if s is branch else CHAIN)
-    rung = Seq()
-    rung.checkpoint_end_pos = blocks(13) * BS  # this request's anchor is elsewhere
+    rung = Seq(end=blocks(13) * BS)  # this request's anchor is elsewhere
     land(c, rung, 11)
     land(c, Seq(), 12)
     land(c, branch, 23)
@@ -137,32 +126,27 @@ def test_a_rung_past_the_requests_anchor_keeps_that_anchor(anchor):
         assert c.take_checkpoint_ops()[0] == ()
         c.complete_previous_batch()
     else:  # filed where the grid snapped it, not at `checkpoint_end_pos`
-        s.checkpoint_end_pos = blocks(12) * BS
-        s.midstep_anchor_pos = blocks(11) * BS
+        s.checkpoint_end_pos, s.midstep_anchor_pos = blocks(12) * BS, blocks(11) * BS
         publish(c, s, 11)
     land(c, s, 13)
     assert c.store.contains(11) and c.store.contains(13)
 
 
-def test_the_filed_anchor_hash_outlives_the_free(monkeypatch, seq_factory):
+def test_the_block_manager_files_the_anchor_hash(monkeypatch, seq_factory):
     bm = manager(monkeypatch)
-    s = seq_factory(list(range(1, 22)))
-    s.midstep_anchor_pos = 3 * bm.hash_block_size
-    anchor = bm.full_prompt_chain(s)[2]
-    bm.paged_state_checkpoints.publish_midstep([(3, s.midstep_anchor_pos, anchor)], s)
-    bm.deallocate(s)
-    assert bm.paged_state_checkpoints.store.policy._anchor_hash[s] == anchor
-
-
-def test_a_chunk_scheduled_to_the_prompt_end_files_the_anchor(monkeypatch):
-    bm = manager(monkeypatch)
-    paged = bm.paged_state_checkpoints
+    paged, block = bm.paged_state_checkpoints, bm.hash_block_size
+    # Where a chunk scheduled to the prompt end queues it ...
     monkeypatch.setattr(bm, "checkpointers_at", lambda seq, pos: [paged])
     s = stateful_seq(list(range(1, 22)))
-    s.state_slot = 0
-    s.checkpoint_end_pos = 3 * bm.hash_block_size
+    s.state_slot, s.checkpoint_end_pos = 0, 3 * block
     assert bm.checkpoint_when_scheduled(s, s.checkpoint_end_pos)
     assert paged.store.policy._anchor_hash[s] == bm.full_prompt_chain(s)[2]
+    # ... and a snapped midstep anchor's, through the request's free.
+    s = seq_factory(list(range(1, 22)))
+    s.midstep_anchor_pos, anchor = 3 * block, bm.full_prompt_chain(s)[2]
+    paged.publish_midstep([(3, s.midstep_anchor_pos, anchor)], s)
+    bm.deallocate(s)
+    assert paged.store.policy._anchor_hash[s] == anchor
 
 
 def test_a_pinned_image_goes_when_its_pin_drops_an_unlanded_one_supersedes_nothing():

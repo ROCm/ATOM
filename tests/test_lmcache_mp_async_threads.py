@@ -598,15 +598,20 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
         worker.close()
 
 
+def _deferring_worker(monkeypatch, thread=False, defer=True):
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", thread)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", defer)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter, worker.chunk_size = _WorkerAdapter(), 8
+    return worker
+
+
 @pytest.mark.usefixtures("fake_lmcache_modules")
 @pytest.mark.parametrize("switch, own_events", [(0, 0), (1, 0), (1, 1)])
 def test_an_inline_worker_reuses_its_fences_only_with_the_switch(
     monkeypatch, switch, own_events
 ):
-    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
-    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", switch)
-    worker = mp_worker.LMCacheMPConnector(_config())
-    worker._adapter = _WorkerAdapter()
+    worker = _deferring_worker(monkeypatch, defer=switch)
     if own_events:  # an adapter that records its own events keeps fresh fences
         worker._adapter._producer_events = object()
     worker._start_transfer_thread(0)
@@ -618,14 +623,11 @@ def test_an_inline_worker_reuses_its_fences_only_with_the_switch(
 def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
     monkeypatch,
 ):
-    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
     stream = SimpleNamespace(query=lambda: False)
     monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: stream)
-    worker = mp_worker.LMCacheMPConnector(_config())
-    worker._adapter = _WorkerAdapter()
-    worker.chunk_size = 8
-    retired = [_WorkerFuture()]  # a fence replaced after its record limit
-    worker._fences = SimpleNamespace(release_retired=lambda: retired[:1])
+    worker = _deferring_worker(monkeypatch)
+    retired = iter([[_WorkerFuture()]])  # a fence replaced after its record limit
+    worker._fences = SimpleNamespace(release_retired=lambda: next(retired, []))
     future = _WorkerFuture()
     future.ready = True
     for op, held in (("1", future), ("2", None)):
@@ -633,9 +635,7 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
             completion=op, future=held, start=0, end=8
         )
     assert worker.get_finished().finished_saving == {"1", "2"}
-    fence = retired.pop()
-    assert list(worker._held._returned) == [fence, future]
-    del fence
+    assert worker._held.returned == 2 and worker._held._returned[1] is future
     worker.get_finished()  # a busy stream: both stay
     assert worker._held.returned == 2
     stream.query = lambda: True
@@ -655,10 +655,7 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
 def test_a_transfer_thread_is_the_one_holder(monkeypatch):
-    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", True)
-    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
-    worker = mp_worker.LMCacheMPConnector(_config())
-    worker._adapter = _WorkerAdapter()
+    worker = _deferring_worker(monkeypatch, thread=True)
     worker._start_transfer_thread(0)
     held, transfer = worker._held, worker._transfer
     worker.close()

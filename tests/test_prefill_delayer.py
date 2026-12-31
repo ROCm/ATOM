@@ -971,13 +971,8 @@ class TestPrefillDecodeInterval:
 
 def _held_passes(d, queued, later=None, partial=0):
     d.notify_prefill_executed()
-    n = 0
-    while not call(
-        d,
-        pending_tokens=MAX_BATCHED,
-        waiting_requests=queued + partial,
-        partial_requests=partial,
-    ):
+    n, kw = 0, {"pending_tokens": MAX_BATCHED, "partial_requests": partial}
+    while not call(d, waiting_requests=queued + partial, **kw):
         queued = queued if later is None else later
         n += 1
         assert n < 100

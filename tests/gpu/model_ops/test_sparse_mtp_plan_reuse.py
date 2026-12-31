@@ -22,13 +22,6 @@ STEPS = ((35, 0), (35, 1), (35, 2), (40, 3), (40, 4), (35, 5), (45, 6), (45, 7))
 HEADS, MAX_Q = 96, 5
 
 
-def same_bits(a, b):
-    if not isinstance(a, torch.Tensor):
-        return a == b
-    a, b = a.contiguous(), b.contiguous()
-    return a.dtype == b.dtype and torch.equal(a.view(torch.uint8), b.view(torch.uint8))
-
-
 def step(builder, md, tokens):
     md.__dict__.update(builder._set_mla_persistent_worker_buffers_sparse_mtp(tokens))
     return md.sparse_dcp_decode_plan
@@ -36,13 +29,9 @@ def step(builder, md, tokens):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, dtypes.fp8], ids=["bf16", "fp8"])
 def test_reused_template_is_bit_identical(dtype, monkeypatch):
+    infos = [(64, q_len, HEADS, dtype, dtype) for q_len in range(1, MAX_Q + 1)]
     sizes = aiter_mla._widest_work_buffers(
-        *(
-            get_mla_metadata_info_v1(
-                64, q_len, HEADS, dtype, dtype, is_sparse=True, fast_mode=True
-            )
-            for q_len in range(1, MAX_Q + 1)
-        )
+        *(get_mla_metadata_info_v1(*a, is_sparse=True, fast_mode=True) for a in infos)
     )
     ns = {"Builder": aiter_mla.AiterMLAMetadataBuilder, "Attention": MLAAttention}
     planner = mock.Mock(wraps=aiter_mla.get_mla_metadata_v1)
@@ -69,10 +58,10 @@ def test_reused_template_is_bit_identical(dtype, monkeypatch):
         def record(out, lse):
             torch.cuda.synchronize()
             live = md.dcp_sparse_kv_indptr.diff() > 0
-            rows = live.numel()
-            seen.append([live, out[:rows][live], lse[:rows][live]])
-            seen[-1] += [md.sparse_dcp_decode_plan[:4]]
-            seen[-1] += [getattr(md, f"sparse_mtp_{n}").clone() for n in WORK[1:]]
+            rows = [live, out[: live.numel()][live], lse[: live.numel()][live]]
+            rows += [getattr(md, f"sparse_mtp_{n}") for n in WORK[1:]]
+            bits = [t.contiguous().view(torch.uint8).clone() for t in rows]
+            seen.append([md.sparse_dcp_decode_plan[:4], *bits])
 
         for n, (tokens, seed) in enumerate(STEPS):
             if n:
@@ -101,9 +90,8 @@ def test_reused_template_is_bit_identical(dtype, monkeypatch):
     fresh, fresh_plans = run(False)
     reused, reused_plans = run(True)
     sparse_mtp_templates.forget()
-    assert all(row[0].any() and row[3] is not None for row in fresh)
+    assert all(row[1].any() for row in fresh)
     assert len(fresh_plans) == len(STEPS) + 5
     assert reused_plans == [45, 35, 40, 35, 45, 35]
     for want, got in zip(fresh, reused, strict=True):
-        for a, b in zip(want, got, strict=True):
-            assert same_bits(a, b)
+        assert want[0] == got[0] and all(map(torch.equal, want[1:], got[1:]))

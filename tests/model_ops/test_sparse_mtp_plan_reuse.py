@@ -22,21 +22,17 @@ UNSUPPORTED = SimpleNamespace(native=False, supported=True)
     "reuse, run, calls",
     [
         (False, [16, 16, 16], 4),
-        (True, [16, 16, 16], 1),
-        (True, [12, 12, 16, 16, 7], 4),  # a row change plans again
-        (True, ["off", 16, "on", 16, 16], 3),
-        (True, [16, "forget", 16, 16], 2),
+        (True, [16, 16, 12, 12, 16, 16, 7], 4),  # a row change plans again
+        (True, ["off", 16, "on", 16, 16, "forget", 16], 4),
         (True, ["unsupported", 16, 16], 3),
         (True, ["no_rebuild", 16, 16], 3),
-        (True, ["sparse_mtp_work_indptr", 16, 16], 2),  # reallocated
-        (True, ["sparse_mtp_reduce_final_map", 16, 16], 2),
+        (True, ["work_indptr", 16, 16, "reduce_final_map", 16], 3),  # reallocated
     ],
 )
 def test_the_template_is_kept_while_its_geometry_repeats(runtime, reuse, run, calls):
     runtime["SPARSE_MTP_PLAN_REUSE"] = reuse
-    builder, md, _ = setup(runtime, 16, 8)
+    builder = setup(runtime, 16, 8)[0]
     var, other = builder.model_runner.forward_vars, False
-    plan_step = builder._set_mla_persistent_worker_buffers_sparse_mtp
     for action in run:
         if action in ("off", "on"):
             runtime["SPARSE_MTP_PLAN_REUSE"] = action == "on"
@@ -48,21 +44,20 @@ def test_the_template_is_kept_while_its_geometry_repeats(runtime, reuse, run, ca
         elif action == "no_rebuild":
             other, builder.sparse_dcp_metadata_rebuild = True, False
         elif isinstance(action, str):
-            var[action] = var[action].clone()
+            var[f"sparse_mtp_{action}"] = var[f"sparse_mtp_{action}"].clone()
         else:
-            md.__dict__.update(plan_step(action))
-            plan = md.sparse_dcp_decode_plan
+            out = builder._set_mla_persistent_worker_buffers_sparse_mtp(action)
+            plan = out["sparse_dcp_decode_plan"]
             assert (plan is None) is other
-            assert other or plan[0] == action == int(md.sparse_mtp_work_indptr[-1])
+            assert other or plan[0] == action == int(out["sparse_mtp_work_indptr"][-1])
             held = bool(runtime["sparse_mtp_templates"]._held)
             assert held is (runtime["SPARSE_MTP_PLAN_REUSE"] and not other)
     assert len(runtime["calls"]) == calls
 
 
 def test_a_capture_forgets_the_templates_around_its_sparse_mtp_plan():
-    bs, mtp_k, tokens = 2, 3, 8
     cpu = {"dtype": torch.int32, "device": "cpu", "pin_memory": False}
-    var = defaultdict(lambda: CpuGpuBuffer(tokens + 1, **cpu), mtp_k=mtp_k)
+    var = defaultdict(lambda: CpuGpuBuffer(9, **cpu), mtp_k=3)
     planned = []
 
     def plan(rows, graph_tokens=None):
@@ -87,9 +82,8 @@ def test_a_capture_forgets_the_templates_around_its_sparse_mtp_plan():
         _set_mla_persistent_worker_buffers_sparse_mtp=plan,
     )
     templates.wrote((torch.zeros(1),), "geometry")
-    builder.build_for_cudagraph_capture(bs)
-    assert planned == [(tokens, {})]
-    assert not templates._held
+    builder.build_for_cudagraph_capture(2)
+    assert planned == [(8, {})] and not templates._held
 
 
 def test_a_prefill_forgets_the_templates_first():
