@@ -396,10 +396,13 @@ def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
     for heads in (96, 128):
         assert floor(gfx950, heads, bf16, bf16) == 32
         assert floor(gfx950, heads, fp8, fp8) == 16
+    assert floor(gfx950, 64, bf16, bf16) == 64
+    assert floor(gfx950, 64, fp8, fp8) == 64
     for unqualified in (
         (gfx942, 96, bf16, bf16),
-        (gfx950, 64, bf16, bf16),
-        (gfx950, 64, fp8, fp8),
+        (gfx942, 64, fp8, fp8),
+        (gfx950, 32, bf16, bf16),
+        (gfx950, 64, bf16, fp8),
         (gfx950, 96, bf16, fp8),
         (gfx950, 128, torch.float8_e4m3fnuz, torch.float8_e4m3fnuz),
     ):
@@ -413,7 +416,9 @@ def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
     assert builder._sparse_dcp_decode_plan(31, 96, capacity) is None
     assert builder._sparse_dcp_decode_plan(32, 96, capacity) is not None
     assert builder._sparse_dcp_decode_plan(256, 96, capacity) is not None
-    assert builder._sparse_dcp_decode_plan(256, 64, capacity) is None
+    assert builder._sparse_dcp_decode_plan(256, 32, capacity) is None
+    assert builder._sparse_dcp_decode_plan(63, 64, capacity) is None
+    assert builder._sparse_dcp_decode_plan(64, 64, capacity) is not None
 
 
 def test_verify_template_floor_reads_the_captured_width(runtime):
