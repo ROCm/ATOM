@@ -629,7 +629,7 @@ def test_an_inline_worker_reuses_its_fences_only_with_the_switch(monkeypatch, sw
     for _ in range(slots * transfer_thread._FENCE_MAX_RECORDS):
         worker._producer_fence()
     worker.get_finished()
-    assert any(held is first for held in worker._held)
+    assert any(held is first for held in worker._held._returned)
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
@@ -663,7 +663,6 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
     monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
     stream = _Stream()
     monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: stream)
-    monkeypatch.setattr(mp_worker, "_HELD_IDLE_BATCH", 2)
     worker = mp_worker.LMCacheMPConnector(_config())
     worker._adapter = _WorkerAdapter()
     worker.chunk_size = 8
@@ -681,44 +680,51 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
     )
     future.ready = True
     assert worker.get_finished().finished_saving == {"1", "2"}
-    assert list(worker._held) == [replaced[0], future]
+    assert list(worker._held._returned) == [replaced[0], future]
     lmcache = [future]  # LMCache still holds it until its next submission
     gone = [weakref.ref(future), weakref.ref(replaced[0])]
     del future
     replaced.clear()
 
     worker.get_finished()  # busy stream: nothing dies
-    assert len(worker._held) == 2
+    assert worker._held.returned == 2
     stream.idle = True
     worker.get_finished()  # idle: only what nothing else holds
     assert gone[1]() is None and gone[0]() is not None
     # LMCache's item stays held for a later boundary, not let go to die in
     # LMCache's next submission on the step path.
-    assert list(worker._held) == lmcache
+    assert list(worker._held._returned) == lmcache
     lmcache.clear()
     worker.get_finished()
-    assert gone[0]() is None and not worker._held
+    assert gone[0]() is None and not worker._held.returned
 
-    # Past the cap a busy stream drops back to the cap, however many arrive.
+    # The rule a polling transfer thread's futures follow: past the cap a busy
+    # stream drops a batch.
     stream.idle = False
     monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 2)
+    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_BATCH", 1)
     for _ in range(3):
-        worker._held.extend(_Held() for _ in range(4))
-        worker.get_finished()
-        assert len(worker._held) == 2
-    # An idle boundary drops _HELD_IDLE_BATCH, or back to the cap past it.
+        worker._held.hand_back(_Held())
+    worker.get_finished()
+    assert worker._held.returned == 2
     stream.idle = True
-    worker._held.extend(_Held() for _ in range(3))
     worker.get_finished()
-    assert len(worker._held) == 2
-    for _ in range(3):
-        worker._held.extend(_Held() for _ in range(12))
-        worker.get_finished()
-        assert len(worker._held) == 2
-    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 8)
-    worker._held.extend(_Held() for _ in range(3))
-    worker.get_finished()
-    assert len(worker._held) == 3
+    assert worker._held.returned == 0
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_a_transfer_thread_is_the_one_holder(monkeypatch):
+    """With a transfer thread, what the forward thread holds waits beside
+    the futures its polls hand back."""
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", True)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    try:
+        assert worker._held is worker._transfer
+    finally:
+        worker.close()
 
 
 # ── scheduler: emit a chunk's save in the step that computes it ─────────

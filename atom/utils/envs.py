@@ -2163,11 +2163,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # waits for the GPU) off the step path a save is submitted on. A worker
     # without a transfer thread reuses producer fences too (unless its adapter
     # records its own events); finished transfers' futures (the server's
-    # imported completion event, the fence) and replaced fences are dropped at
-    # step boundaries where the GPU is idle (up to 8 a boundary), and at any
-    # boundary once more than 8192 are held. The vLLM plugin's off-step worker
-    # holds only replaced fences; its finished futures go back to its transfer
-    # thread as without the switch.
+    # imported completion event, the fence) and replaced fences are held, on
+    # the transfer thread when one runs, and dropped by its rule for the
+    # futures its polls finish: at step boundaries where the GPU is idle, and
+    # 64 a boundary once more than 8192 are held.
     "OFFLOAD_MP_DEFER_EVENT_DESTROY": lambda: _flag_env(
         "OFFLOAD_MP_DEFER_EVENT_DESTROY"
     ),
