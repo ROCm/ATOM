@@ -122,13 +122,40 @@ def test_the_setup_sets_the_policy_and_attaches_only_what_is_used(
     process, monkeypatch, debug
 ):
     """Without a metrics directory: the thresholds, and a callback to log."""
-    monkeypatch.setattr(gc_utils, "gc_pause_recorder", lambda *args, **ranks: None)
+    monkeypatch.setattr(gc_pause, "background_observer", lambda: None)
     monkeypatch.setenv("ATOM_GC_THRESHOLD", "701,11,12")
     monkeypatch.setenv("ATOM_GC_DEBUG", str(int(debug)))
-    before = len(gc.callbacks)
+    logged = []
+    monkeypatch.setattr(gc_utils.logger, "info", lambda *args: logged.append(args))
+    before = list(gc.callbacks)
     gc_utils.setup_process_gc("ctx", "api_server")
     assert gc.get_threshold() == (701, 11, 12)
-    assert len(gc.callbacks) - before == debug
+    added = gc.callbacks[len(before) :]
+    gc.callbacks[:] = before
+    assert len(added) == debug
+    logged.clear()
+    for callback in added:
+        callback("start", {"generation": 0})
+        callback("stop", {"generation": 0, "collected": 0, "uncollectable": 0})
+    assert [line for line, *_ in logged] == [
+        "[gc] %s: gen-%d took %.2f ms, reclaimed %s of %d tracked"
+    ] * debug
+
+
+def test_without_the_debug_log_a_collection_is_timed_and_no_more(process, monkeypatch):
+    """The callback runs on every collection of a server: counting the tracked
+    objects or writing a line each time is the debug log's price."""
+    callback = process.setup("ctx", "engine_core")
+
+    def refuse(*args):
+        raise AssertionError("only under ATOM_GC_DEBUG")
+
+    monkeypatch.setattr(gc_utils.gc, "get_objects", refuse)
+    monkeypatch.setattr(gc_utils.logger, "info", refuse)
+    callback("start", {"generation": 0})
+    callback("stop", {"generation": 0, "collected": 0, "uncollectable": 0})
+    process.flush()
+    assert _pauses(process.registry, "count")[0] == 1
 
 
 # -- Labels --------------------------------------------------------------------
