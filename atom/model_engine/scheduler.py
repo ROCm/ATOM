@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from atom.config import Config
+from atom.config import Config, resolve_scheduler_max_num_seqs
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
@@ -1100,6 +1100,14 @@ def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
     )
 
 
+def _resolve_scheduler_max_num_seqs(config: Config) -> int:
+    """Resolve effective scheduler sequence cap without shrinking allocations."""
+    cap = resolve_scheduler_max_num_seqs(config)
+    if config.scheduler_max_num_seqs is not None:
+        logger.info("Scheduler sequence cap: %d", cap)
+    return cap
+
+
 class Scheduler:
     """Manages the lifecycle of inference requests through prefill and decode.
 
@@ -1157,7 +1165,7 @@ class Scheduler:
         self._yields_decode_to_group_prefill = (
             prefill_token_graphs and not config.enable_mixed_prefill_decode
         )
-        self.max_num_seqs = config.max_num_seqs
+        self.max_num_seqs = _resolve_scheduler_max_num_seqs(config)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.admission_policy = MuseAdmissionPolicy.for_max_num_seqs(self.max_num_seqs)
         # The Muse Spark admission policy applies to Muse Spark models only;
@@ -7806,7 +7814,7 @@ class PrefillScheduler:
     pd_admission: PdAdmissionController | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):
-        self.max_num_seqs = config.max_num_seqs
+        self.max_num_seqs = _resolve_scheduler_max_num_seqs(config)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.block_manager = None  # blocks managed by decode process
         pc = getattr(config, "parallel_config", None)

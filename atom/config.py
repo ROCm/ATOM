@@ -2661,6 +2661,14 @@ def _muse_attn_backend_hash_factor(backend: str, hf_config):
     return ("muse_attn_backend", backend)
 
 
+def resolve_scheduler_max_num_seqs(config) -> int:
+    """Return effective scheduler sequence cap without shrinking allocations."""
+    cap = config.max_num_seqs
+    if config.scheduler_max_num_seqs is not None:
+        return min(cap, config.scheduler_max_num_seqs)
+    return cap
+
+
 @dataclass
 class Config:
     model: str
@@ -2734,7 +2742,13 @@ class Config:
     # or "adaptive", ATOM_PREFILL_INITIAL_RAMP=1 releases full chunks ahead of
     # them while every rank can fill one (prefill_delayer.py, "Initial ramp").
     prefill_admit_policy: str = "interval"
+    # Per-rank decode concurrency target for re-arming prefill_ramp under
+    # prefill_admit_policy="interval" with DP > 1 (0 disables re-arming).
+    prefill_rearm_target: int = 0
     max_num_seqs: int = 512
+    # Optional scheduler-only cap on concurrently running sequences, keeping
+    # max_num_seqs for block-table and CUDA-graph sizing.
+    scheduler_max_num_seqs: int | None = None
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1
@@ -3491,6 +3505,33 @@ class Config:
             raise ValueError(
                 f"prefill_admit_policy must be one of {PREFILL_ADMIT_POLICIES}, "
                 f"got {self.prefill_admit_policy!r}"
+            )
+        if self.prefill_rearm_target < 0:
+            raise ValueError(
+                f"prefill_rearm_target must be >= 0, got {self.prefill_rearm_target}"
+            )
+        if self.prefill_rearm_target > 0 and not (
+            envs.ATOM_ENABLE_PREFILL_DELAYER
+            and not self.enable_rapidserve
+            and self.pipeline_parallel_size == 1
+            and not self.enable_dwdp
+            and self.prefill_admit_policy == "interval"
+            and envs.ATOM_PREFILL_DECODE_INTERVAL > 0
+            and envs.ATOM_PREFILL_INITIAL_RAMP
+        ):
+            logger.warning(
+                "prefill_rearm_target=%d will be ignored: requires "
+                "ATOM_ENABLE_PREFILL_DELAYER=1, enable_rapidserve=False, "
+                "pipeline_parallel_size=1, enable_dwdp=False, "
+                "prefill_admit_policy='interval', "
+                "ATOM_PREFILL_DECODE_INTERVAL > 0, and "
+                "ATOM_PREFILL_INITIAL_RAMP=1",
+                self.prefill_rearm_target,
+            )
+        if self.scheduler_max_num_seqs is not None and self.scheduler_max_num_seqs < 1:
+            raise ValueError(
+                "scheduler_max_num_seqs must be >= 1, "
+                f"got {self.scheduler_max_num_seqs}"
             )
 
         self._init_moe_backend()

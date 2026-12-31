@@ -2234,6 +2234,7 @@ def test_prefix_spread_is_checked_and_built_only_where_it_routes(
             dp_load_balance="prefix_spread",
             pipeline_parallel_size=pp,
             max_num_seqs=256,
+            scheduler_max_num_seqs=None,
             kv_transfer_config=None,
         )
     )

@@ -1378,8 +1378,12 @@ class CoreManager:
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
         if strategy == "prefix_spread":
+            from atom.config import resolve_scheduler_max_num_seqs
+
             return PrefixSpreadRouter(
-                envs.ATOM_DP_PREFIX_IDLE_TOKENS, tier, config.max_num_seqs
+                envs.ATOM_DP_PREFIX_IDLE_TOKENS,
+                tier,
+                resolve_scheduler_max_num_seqs(config),
             )
         if not tier.loads:
             names = [name for name, _ in KVConnectorFactory.leaf_connectors(config)]

@@ -126,8 +126,24 @@ slot and filling ``target_fill`` of a prefill chunk, or stopping because the
 batch budget cannot take the next request. One rank that cannot, e.g. a drained
 rank, a saturated one with no free seq slot, or one whose only work is a long
 prompt's partial, ends the ramp for the whole group once the group has decode.
-It stays off until the group has no decode
-(``G_running_dec == 0``), which re-arms it.
+It stays off until the group has no decode (``G_running_dec == 0``), which
+re-arms it.
+
+Target-based re-arming (``prefill_rearm_target``)
+-------------------------------------------------
+When ``prefill_rearm_target > 0`` alongside ``prefill_ramp``,
+``admit_policy == "interval"``, and ``dp_size > 1``, the delayer replaces the
+one-shot initial ramp with a continuous target check (``target =
+prefill_rearm_target * dp_size``): while KV is below the high watermark,
+``G_running_dec < target``, and at least 3/4 of ranks report a full chunk
+(``n_full * 4 >= dp_size * 3``), the state is ``"active"``. While ``"active"``,
+a prefill-only step still arms ``_decode_interval_remaining =
+prefill_decode_interval``, so the immediately following tick holds once to
+ensure at least one decode step runs; on the next tick (when
+``_decode_interval_remaining < prefill_decode_interval``), prefill fires again
+and clears the remaining interval. That single-tick hold is intentional so the
+group ramps quickly back to ``target`` without firing consecutive prefill-only
+steps back to back.
 
 Why SUM (not MAX)
 -----------------
@@ -519,6 +535,8 @@ class PrefillDelayer:
         # buffer / episode state
         "_ramp_done",
         "_rank",
+        "_rearm_reason",
+        "_rearm_target",
         "_reduce_buf",
         "_reduce_np",
         "_stall_count",
@@ -555,6 +573,37 @@ class PrefillDelayer:
         "ttft_max_ticks",
     )
 
+    @classmethod
+    def from_config(
+        cls,
+        config,
+        *,
+        dp_size: int,
+        cpu_group=None,
+        exchange_prefill_costs: bool = False,
+    ) -> PrefillDelayer:
+        """Build a PrefillDelayer from Config and ATOM_PREFILL_* env vars."""
+        from atom.utils import envs
+
+        return cls(
+            dp_size=dp_size,
+            cpu_group=cpu_group,
+            max_num_batched_tokens=config.max_num_batched_tokens,
+            target_fill=envs.ATOM_PREFILL_DELAYER_TARGET_FILL,
+            ttft_max_ticks=envs.ATOM_PREFILL_DELAYER_TTFT_MAX_TICKS,
+            partial_max_ticks=envs.ATOM_PREFILL_DELAYER_PARTIAL_MAX_TICKS,
+            stall_ticks=envs.ATOM_PREFILL_DELAYER_STALL_TICKS,
+            kv_high_watermark=envs.ATOM_PREFILL_DELAYER_KV_HIGH_WATERMARK,
+            token_usage_low_watermark=envs.ATOM_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK,
+            max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
+            prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
+            prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
+            prefill_rearm_target=config.prefill_rearm_target,
+            exchange_prefill_costs=exchange_prefill_costs,
+            cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
+            admit_policy=config.prefill_admit_policy,
+        )
+
     def __init__(
         self,
         dp_size: int,
@@ -569,6 +618,7 @@ class PrefillDelayer:
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
         prefill_ramp: bool = False,
+        prefill_rearm_target: int = 0,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
         clock=time.perf_counter,
@@ -750,6 +800,29 @@ class PrefillDelayer:
         self._first = True
         self._decode_interval_remaining = 0
         self._ramp_done = False
+        req_rearm = int(prefill_rearm_target)
+        if (
+            req_rearm > 0
+            and self.prefill_ramp
+            and admit_policy == "interval"
+            and dp_size > 1
+        ):
+            self._rearm_target = req_rearm * dp_size
+        else:
+            if req_rearm > 0:
+                logger.warning(
+                    "prefill_rearm_target=%d ignored: requires "
+                    "ATOM_PREFILL_DECODE_INTERVAL > 0, ATOM_PREFILL_INITIAL_RAMP=1, "
+                    "prefill_admit_policy='interval', and dp_size > 1 "
+                    "(got interval=%d, ramp=%s, policy=%r, dp_size=%d)",
+                    req_rearm,
+                    self.prefill_decode_interval,
+                    self.prefill_ramp,
+                    admit_policy,
+                    dp_size,
+                )
+            self._rearm_target = 0
+        self._rearm_reason = None
         self._prefill_executed_since_last_decision = False
         self._prefill_only_since_last_decision = False
 
@@ -785,6 +858,7 @@ class PrefillDelayer:
             f"token_usage_low_watermark={token_usage_low_watermark} "
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
+            f"rearm_target={self._rearm_target} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -1138,7 +1212,33 @@ class PrefillDelayer:
             self._reset()
             return True
 
-        if self.prefill_ramp:
+        if self._rearm_target > 0:
+            if any_kv_high:
+                reason = "kv_high"
+            elif g_running_dec >= self._rearm_target:
+                reason = "target"
+            elif n_full * 4 < self.dp_size * 3:
+                reason = "low_backlog"
+            else:
+                reason = "active"
+            if reason != self._rearm_reason:
+                self._rearm_reason = reason
+                if self._rank == 0:
+                    logger.info(
+                        "[Rearm] state=%s running=%d target=%d full=%d pending=%d",
+                        reason,
+                        g_running_dec,
+                        self._rearm_target,
+                        n_full,
+                        g_pending,
+                    )
+            if reason == "active" and (
+                not g_running_dec
+                or self._decode_interval_remaining < self.prefill_decode_interval
+            ):
+                self._decode_interval_remaining = 0
+                return self._fire("ramp", g_pending)
+        elif self.prefill_ramp:
             # The initial ramp ends once a rank reports no full chunk, or KV
             # runs high; it re-arms once the group has no decode.
             if g_running_dec == 0:
