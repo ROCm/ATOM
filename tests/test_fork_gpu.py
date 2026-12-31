@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -31,19 +31,10 @@ class Policy(unittest.TestCase):
             head_sha="head",
             changed=ChangedPaths(("tests/a.py",), True),
         )
-        self.reviews = [
-            {"state": "APPROVED", "commit_id": "head", "user": {"login": "dev"}}
-        ]
         self.statuses = []
-        self.gh.rest_pages.side_effect = lambda path, *_: (
-            self.reviews if path.endswith("/reviews") else self.statuses
-        )
+        self.gh.rest_pages.return_value = self.statuses
         self.merge = {"sha": "merge", "parents": [{"sha": "base"}, {"sha": "head"}]}
-        self.gh.rest_optional.side_effect = lambda path: (
-            self.merge
-            if path.endswith("/merge")
-            else {"user": {"permissions": {"push": True}}}
-        )
+        self.gh.rest_optional.return_value = self.merge
         self.gh.rest.return_value = {"base": {"sha": "base"}, "head": {"sha": "head"}}
 
     def decide(self, retry=False):
@@ -51,14 +42,43 @@ class Policy(unittest.TestCase):
 
     def test_current_approval(self):
         self.assertEqual(self.decide(), "merge")
-        self.pr.review_decision = "CHANGES_REQUESTED"
-        self.assertIsNone(self.decide())
-        self.pr.review_decision = "APPROVED"
-        self.reviews[0]["commit_id"] = "old"
-        self.assertIsNone(self.decide())
-        self.reviews[0]["commit_id"] = "head"
-        self.gh.rest_optional.side_effect = lambda path: None
-        self.assertIsNone(self.decide())
+        self.pr.labels = {"ci:atom"}
+        for decision in ("CHANGES_REQUESTED", "REVIEW_REQUIRED", ""):
+            self.pr.review_decision = decision
+            self.assertIsNone(self.decide())
+
+    def test_recheck(self):
+        env = {
+            "RECHECK_PR": "12",
+            "HEAD_SHA": "head",
+            "GH_TOKEN": "test",
+            "GITHUB_REPOSITORY": "org/project",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_RUN_ID": "1",
+            "RESULT": "success",
+            "MERGE_SHA": "merge",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch.object(gate, "eligible", return_value=self.pr),
+            patch.object(gate, "report") as report,
+        ):
+            for head, decision, draft in (
+                ("new", "APPROVED", False),
+                ("head", "REVIEW_REQUIRED", False),
+                ("head", "APPROVED", True),
+            ):
+                self.pr.head_sha, self.pr.review_decision, self.pr.draft = (
+                    head,
+                    decision,
+                    draft,
+                )
+                with self.assertRaises(SystemExit):
+                    gate.main()
+            report.assert_not_called()
+            self.pr.draft = False
+            gate.main()
+            report.assert_called_once()
 
     def test_paths_draft_and_stale_merge(self):
         self.pr.changed = ChangedPaths(("README.md",), True)

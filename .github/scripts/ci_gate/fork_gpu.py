@@ -7,10 +7,10 @@ import json
 import os
 from pathlib import Path
 
-from .decide import _path_matches
+from .decide import _path_matches, is_authorized
 from .evaluate import StatusWriter, event_targets
 from .github_api import GitHub
-from .state import approved_head, load_pr
+from .state import load_pr
 
 CONTEXT = "Fork GPU unit tests"
 WORKFLOW = Path(__file__).resolve().parents[2] / "workflows/atom-gpu-unit-test.yaml"
@@ -61,7 +61,7 @@ def decide(gh, pr, paths, url, retry=False):
         publish("success", "No GPU test paths changed")
     elif pr.draft:
         publish("pending", "Waiting for the draft to be ready for review")
-    elif not approved_head(gh, pr):
+    elif not is_authorized(pr):
         publish("pending", "Waiting for approval on this head")
     else:
         merge = gh.rest_optional(f"repos/{gh.repo}/commits/refs/pull/{pr.number}/merge")
@@ -95,7 +95,12 @@ def main():
     url = f"{env['GITHUB_SERVER_URL']}/{gh.repo}/actions/runs/{env['GITHUB_RUN_ID']}"
     if "RECHECK_PR" in env:
         pr = eligible(gh, int(env["RECHECK_PR"]))
-        if not pr or pr.head_sha != env["HEAD_SHA"] or not approved_head(gh, pr):
+        if (
+            not pr
+            or pr.head_sha != env["HEAD_SHA"]
+            or pr.draft
+            or not is_authorized(pr)
+        ):
             raise SystemExit("Approval no longer valid for this PR head")
         if "RESULT" in env:
             report(gh, pr.head_sha, url, env["MERGE_SHA"], env["RESULT"])
