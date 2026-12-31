@@ -51,6 +51,13 @@ def load_weights(model: Magi2DiT, path: str, *, workers: int = 4) -> int:
 
     experts = {n: m for n, m in model.named_modules() if isinstance(m, RoutedExperts)}
     sharded = {f"{n}.{key}" for n, m in experts.items() for key in m.state_dict()}
+    # BF16 in the checkpoint, quantized as they are read.
+    quantized = {
+        f"{n}.{key}": (m, key)
+        for n, m in experts.items()
+        if m.quant
+        for key in ("W_gate_up", "W_down")
+    }
     world, rank = model.ulysses.world_size, model.ulysses.rank
     by_shard: dict[str, list[str]] = {}
     for name, shard in weight_map.items():
@@ -70,11 +77,16 @@ def load_weights(model: Magi2DiT, path: str, *, workers: int = 4) -> int:
                         f"{name}: checkpoint shape {source.get_shape()} != {expected}"
                     )
                 tensor = source[start : start + target.shape[0]]
-                if tensor.dtype != target.dtype:
+                wanted = torch.bfloat16 if name in quantized else target.dtype
+                if tensor.dtype != wanted:
                     raise ValueError(
-                        f"{name}: checkpoint dtype {tensor.dtype} != {target.dtype}"
+                        f"{name}: checkpoint dtype {tensor.dtype} != {wanted}"
                     )
-                target.copy_(tensor)
+                if name in quantized:
+                    module, key = quantized[name]
+                    module.load_quantized(key, tensor)
+                else:
+                    target.copy_(tensor)
         return len(by_shard[shard])
 
     with ThreadPoolExecutor(workers) as pool:
@@ -92,7 +104,10 @@ def _gfx() -> str:
 
 
 def _check_gpu(
-    arch: Magi2Arch, ulysses: UlyssesGroup | None, device: torch.device
+    arch: Magi2Arch,
+    ulysses: UlyssesGroup | None,
+    device: torch.device,
+    moe_quant: str | None = None,
 ) -> None:
     """Refuse a GPU the model is not validated on, or too few to hold it."""
     if device.type != "cuda":
@@ -102,7 +117,7 @@ def _check_gpu(
     if (gfx := _gfx()) != "gfx950":
         raise ValueError(f"MAGI-2 is validated on gfx950 only, not {gfx}")
     with torch.device("meta"):
-        parameters = list(Magi2DiT(arch, ulysses).parameters())
+        parameters = list(Magi2DiT(arch, ulysses, moe_quant).parameters())
     need = sum(p.numel() * p.element_size() for p in parameters)
     free, _ = torch.cuda.mem_get_info(device)
     if need > free:
@@ -114,7 +129,11 @@ def _check_gpu(
 
 
 def build_dit(
-    path: str, *, device: torch.device | str, ulysses: UlyssesGroup | None = None
+    path: str,
+    *,
+    device: torch.device | str,
+    ulysses: UlyssesGroup | None = None,
+    moe_quant: str | None = None,
 ) -> Magi2DiT:
     """The checkpoint's DiT, allocated on ``device`` and loaded from ``path``."""
     from atom.model_loader.weight_utils import local_model_dir
@@ -122,8 +141,8 @@ def build_dit(
     path = local_model_dir(path)
     with open(os.path.join(path, "config.json"), encoding="utf-8") as f:
         arch = Magi2Arch.from_config(json.load(f))
-    _check_gpu(arch, ulysses, torch.device(device))
+    _check_gpu(arch, ulysses, torch.device(device), moe_quant)
     with torch.device(device):
-        model = Magi2DiT(arch, ulysses)
+        model = Magi2DiT(arch, ulysses, moe_quant)
     load_weights(model, path)
     return model.eval()

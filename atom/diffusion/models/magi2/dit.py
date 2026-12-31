@@ -210,23 +210,71 @@ class RoutedExperts(nn.Module):
 
     A MoE head routes its own slice of the hidden state among its own experts.
     aiter sees one expert pool: head ``h`` owns ids from ``h * experts_per_head``.
+
+    ``quant="mxfp8"`` keeps the experts in FP8 with one power-of-two scale per 32
+    weights; rows go in and come out in BF16 and the router stays FP32.
     """
 
-    def __init__(self, arch: Magi2Arch, *, heads: int) -> None:
+    def __init__(
+        self, arch: Magi2Arch, *, heads: int, quant: str | None = None
+    ) -> None:
         super().__init__()
+        if quant not in (None, "mxfp8"):
+            raise ValueError(f"MAGI-2 experts take 'mxfp8' or None, not {quant!r}")
         self.arch = arch
         self.heads = heads
+        self.quant = quant
         experts = heads * arch.experts_per_head
         dim, inter = arch.moe_head_dim, arch.moe_intermediate
-        self.W_gate_up = _param(experts, 2 * inter, dim, dtype=_BF16)
-        self.W_down = _param(experts, dim, inter, dtype=_BF16)
+        dtype = _BF16 if quant is None else torch.float8_e4m3fn
+        self.W_gate_up = _param(experts, 2 * inter, dim, dtype=dtype)
+        self.W_down = _param(experts, dim, inter, dtype=dtype)
+        if quant:
+            # Made by load_quantized; the checkpoint holds no scales.
+            self.register_buffer("W_gate_up_scale", None, persistent=False)
+            self.register_buffer("W_down_scale", None, persistent=False)
         self.router = Router(experts, dim)
+
+    @torch.no_grad()
+    def load_quantized(self, name: str, weight: torch.Tensor) -> None:
+        """Quantize the BF16 ``W_gate_up`` or ``W_down`` into the kernel's layout."""
+        from aiter import dtypes
+        from aiter.ops.quant import per_1x32_f8_scale_f8_quant
+        from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+        from aiter.utility import fp4_utils
+
+        target = getattr(self, name)
+        if weight.shape != target.shape:
+            raise ValueError(f"{name}: shape {weight.shape} != {target.shape}")
+        values, scales = [], []
+        # In parts, so the FP32 copies the quantizer makes stay small.
+        for part in weight.split(64):
+            value, scale = per_1x32_f8_scale_f8_quant(
+                part.to(target.device),
+                quant_dtype=dtypes.fp8,
+                scale_type=dtypes.fp8_e8m0,
+            )
+            values.append(value.view(part.shape))
+            scales.append(scale)
+        scale = torch.cat(scales)
+        gate_up = name == "W_gate_up"
+        # Gate and up are interleaved in the kernel; W_down has no such pair.
+        target.copy_(shuffle_weight_a16w4(torch.cat(values), 16, gate_up))
+        if gate_up:
+            self.W_gate_up_scale = shuffle_scale_a16w4(scale, len(target), True)
+        else:
+            self.W_down_scale = fp4_utils.e8m0_shuffle(scale)
 
     @torch.no_grad()
     def prepare_weights(self) -> None:
         """Put loaded expert weights in the kernel's layout. Call once."""
         if getattr(self.W_gate_up, "is_shuffled", False):
             raise RuntimeError("expert weights are already shuffled")
+        if self.quant:
+            if self.W_gate_up_scale is None or self.W_down_scale is None:
+                raise RuntimeError("load_quantized() both expert tensors first")
+            self.W_gate_up.is_shuffled = self.W_down.is_shuffled = True
+            return
 
         from atom.model_ops.utils import shuffle_weights
 
@@ -260,6 +308,16 @@ class RoutedExperts(nn.Module):
         from aiter.fused_moe import fused_moe
 
         a, out = self.arch, torch.empty_like(x)
+        quant = {"quant_type": QuantType.No}
+        if self.quant:
+            quant = {
+                "quant_type": QuantType.per_1x32,
+                "w1_scale": self.W_gate_up_scale,
+                "w2_scale": self.W_down_scale,
+                "gate_mode": "interleave",
+                # Left open, aiter may choose it by the row count.
+                "quant_dtype_a": torch.float8_e4m3fn,
+            }
         row_bytes = a.experts_per_token * a.moe_intermediate * x.element_size()
         chunk = MOE_INTERMEDIATE_BYTES // row_bytes
         for head in range(self.heads):
@@ -274,9 +332,9 @@ class RoutedExperts(nn.Module):
                     weights,
                     ids,
                     activation=ActivationType.Swiglu,
-                    quant_type=QuantType.No,
                     # aiter also picks its kernel by this being finite.
                     swiglu_limit=a.activation_limit,
+                    **quant,
                 )
         return out
 
@@ -284,7 +342,9 @@ class RoutedExperts(nn.Module):
 class MoEMLP(nn.Module):
     """Routed experts plus a shared MLP plus a per-modality MLP."""
 
-    def __init__(self, arch: Magi2Arch, *, world: int) -> None:
+    def __init__(
+        self, arch: Magi2Arch, *, world: int, moe_quant: str | None = None
+    ) -> None:
         super().__init__()
         self.arch = arch
         hidden, inter = arch.hidden_size, arch.shared_intermediate
@@ -294,7 +354,9 @@ class MoEMLP(nn.Module):
         )
         self.split_linear = ModalityLinear(hidden, routed)
         self.merge_linear = ModalityLinear(routed, hidden)
-        self.moe_mlp = RoutedExperts(arch, heads=arch.moe_heads // world)
+        self.moe_mlp = RoutedExperts(
+            arch, heads=arch.moe_heads // world, quant=moe_quant
+        )
         self.shared_gate_up_proj = ModalityLinear(hidden, 2 * inter)
         self.shared_down_proj = ModalityLinear(inter, hidden)
         self.modality_gate_up_proj = ModalityLinear(
@@ -370,13 +432,24 @@ class HyperConnection(nn.Module):
 
 
 class Layer(nn.Module):
-    def __init__(self, arch: Magi2Arch, index: int, *, world: int) -> None:
+    def __init__(
+        self,
+        arch: Magi2Arch,
+        index: int,
+        *,
+        world: int,
+        moe_quant: str | None = None,
+    ) -> None:
         super().__init__()
         multimodal = index in arch.multimodal_layers
         modalities = MODALITIES if multimodal else 1
         self.attention = Attention(arch, modalities=modalities)
         self.mhc_attn = HyperConnection(arch, modalities=modalities)
-        self.mlp = DenseMLP(arch) if multimodal else MoEMLP(arch, world=world)
+        self.mlp = (
+            DenseMLP(arch)
+            if multimodal
+            else MoEMLP(arch, world=world, moe_quant=moe_quant)
+        )
         self.mhc_mlp = HyperConnection(arch, modalities=modalities)
 
     def forward(
@@ -399,10 +472,13 @@ class Layer(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, arch: Magi2Arch, *, world: int) -> None:
+    def __init__(
+        self, arch: Magi2Arch, *, world: int, moe_quant: str | None = None
+    ) -> None:
         super().__init__()
         self.layers = nn.ModuleList(
-            Layer(arch, i, world=world) for i in range(arch.num_layers)
+            Layer(arch, i, world=world, moe_quant=moe_quant)
+            for i in range(arch.num_layers)
         )
 
 
@@ -437,7 +513,10 @@ class Magi2DiT(nn.Module):
     """Predicts video and audio velocities for one denoise step."""
 
     def __init__(
-        self, arch: Magi2Arch | None = None, ulysses: UlyssesGroup | None = None
+        self,
+        arch: Magi2Arch | None = None,
+        ulysses: UlyssesGroup | None = None,
+        moe_quant: str | None = None,
     ) -> None:
         super().__init__()
         resolve_attention_backend(lse=True)
@@ -445,7 +524,9 @@ class Magi2DiT(nn.Module):
         self.ulysses = ulysses or UlyssesGroup()
         self.arch.validate_world_size(self.ulysses.world_size)
         self.pre_adapter = PreAdapter(self.arch)
-        self.block = Block(self.arch, world=self.ulysses.world_size)
+        self.block = Block(
+            self.arch, world=self.ulysses.world_size, moe_quant=moe_quant
+        )
         self.post_adapter = PostAdapter(self.arch)
 
     def layout(

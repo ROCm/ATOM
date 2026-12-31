@@ -241,6 +241,32 @@ def test_experts(rows):
     assert error(m(x), ref_experts(m, x, gate_up, down)) < 2e-2
 
 
+# Large inputs reach the SwiGLU clamp, which the FP8 kernels must apply too.
+@pytest.mark.parametrize("scale", [1, 6])
+@pytest.mark.parametrize("rows", [1, 77, 20000, 65536 + 1000])
+@torch.no_grad()
+def test_mxfp8_experts(rows, scale):
+    m = build(RoutedExperts, ARCH, heads=2)
+    with torch.device("cuda"):
+        q = RoutedExperts(ARCH, heads=2, quant="mxfp8")
+    q.router.load_state_dict(m.router.state_dict())
+    for name in ("W_gate_up", "W_down"):
+        q.load_quantized(name, getattr(m, name))
+    q.prepare_weights()
+    x = randn(rows, 2, ARCH.moe_head_dim) * scale
+    error_to_bf16_weights = error(q(x), ref_experts(m, x, m.W_gate_up, m.W_down))
+    print(f"mxfp8 rows={rows} scale={scale} error={error_to_bf16_weights:.4f}")
+    assert error_to_bf16_weights < 0.1
+
+
+@torch.no_grad()
+def test_mxfp8_experts_need_both_tensors():
+    with torch.device("cuda"):
+        q = RoutedExperts(ARCH, heads=2, quant="mxfp8")
+    with pytest.raises(RuntimeError, match="load_quantized"):
+        q.prepare_weights()
+
+
 @torch.no_grad()
 def test_moe_mlp():
     m = build(MoEMLP, ARCH, world=1)

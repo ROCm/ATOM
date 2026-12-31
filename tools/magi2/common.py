@@ -28,6 +28,7 @@ def start(output_dir: str) -> tuple[PipelineRunner, int, int]:
         num_gpus=world,
         ulysses_degree=world,
         output_dir=output_dir,
+        moe_quant=os.environ.get("MAGI2_MOE_QUANT") or None,
     )
     pipeline = cls(config, UlyssesGroup())
     pipeline.load_components()

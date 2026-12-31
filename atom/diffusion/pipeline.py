@@ -160,6 +160,9 @@ class ComposedPipeline(ABC):
     default_inference_steps: ClassVar[int] = 50
     """Denoise steps when neither the server nor the request gives a number."""
 
+    #: Values of ``DiffusionConfig.moe_quant`` this pipeline can load.
+    moe_quants: ClassVar[tuple[str, ...]] = ()
+
     #: Component registry keys this pipeline cannot run without.
     required_components: tuple[str, ...] = ()
 
