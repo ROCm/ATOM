@@ -16,6 +16,7 @@ from test_lmcache_mp import (  # noqa: F401
     _install_salt_adapters,
     _SaltKey,
     _WorkerAdapter,
+    _WorkerFuture,
     fake_lmcache_modules,
 )
 from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client
@@ -298,7 +299,7 @@ def test_fences_reuse_events_and_retire_them_after_the_record_limit(monkeypatch)
     fresh = fences.record()
     assert _FakeEvent.created == 3 and fresh is not events[0]
     assert fences._retired == [events[0]]
-    fences.release_retired()
+    assert fences.release_retired() == [events[0]]
     assert fences._retired == []
 
 
@@ -595,6 +596,70 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
             worker.get_finished()
     finally:
         worker.close()
+
+
+def _deferring_worker(monkeypatch, thread=False, defer=True):
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", thread)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", defer)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter, worker.chunk_size = _WorkerAdapter(), 8
+    return worker
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("switch, own_events", [(0, 0), (1, 0), (1, 1)])
+def test_an_inline_worker_reuses_its_fences_only_with_the_switch(
+    monkeypatch, switch, own_events
+):
+    worker = _deferring_worker(monkeypatch, defer=switch)
+    if own_events:  # an adapter that records its own events keeps fresh fences
+        worker._adapter._producer_events = object()
+    worker._start_transfer_thread(0)
+    assert worker._transfer is None and (worker._held is not None) == switch
+    assert (worker._fences is not None) == (switch and not own_events)
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
+    monkeypatch,
+):
+    stream = SimpleNamespace(query=lambda: False)
+    monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: stream)
+    worker = _deferring_worker(monkeypatch)
+    retired = iter([[_WorkerFuture()]])  # a fence replaced after its record limit
+    worker._fences = SimpleNamespace(release_retired=lambda: next(retired, []))
+    future = _WorkerFuture()
+    future.ready = True
+    for op, held in (("1", future), ("2", None)):
+        worker._pending_saves[f"save:{op}"] = mp_worker._PendingSave(
+            completion=op, future=held, start=0, end=8
+        )
+    assert worker.get_finished().finished_saving == {"1", "2"}
+    assert worker._held.returned == 2 and worker._held._returned[1] is future
+    worker.get_finished()  # a busy stream: both stay
+    assert worker._held.returned == 2
+    stream.query = lambda: True
+    worker.get_finished()
+    assert list(worker._held._returned) == [future]
+    del future
+    worker.get_finished()
+    assert not worker._held.returned
+    stream.query = lambda: False
+    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 2)
+    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_BATCH", 1)
+    for _ in range(3):
+        worker._held.hand_back(object())
+    worker.get_finished()
+    assert worker._held.returned == 2
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_a_transfer_thread_is_the_one_holder(monkeypatch):
+    worker = _deferring_worker(monkeypatch, thread=True)
+    worker._start_transfer_thread(0)
+    held, transfer = worker._held, worker._transfer
+    worker.close()
+    assert held is transfer is not None
 
 
 # ── scheduler: emit a chunk's save in the step that computes it ─────────
