@@ -181,8 +181,14 @@ def _nvfp4_pool_refusal(config) -> str | None:
     if arch != "gfx1250":
         return f"it needs gfx1250, got {arch}"
     text = getattr(config.hf_config, "text_config", None) or config.hf_config
-    if config.sequence_parallel_size > 1:
-        return "it does not run with --sequence-parallel-size > 1"
+    for name in ("sequence", "decode_context", "prefill_context"):
+        # context parallelism: as for the FP4 caches below, the sparse readers have none
+        if getattr(config, f"{name}_parallel_size") > 1:
+            flag = name.replace("_", "-")
+            return f"it does not run with --{flag}-parallel-size > 1"
+    if config.enable_tbo or config.enable_tbo_decode:
+        # both micro-batches would write through the one staging buffer
+        return "it does not run with --enable-tbo"
     # DP attention runs every rank at TP 1; the engine sets that after this check.
     shards = 1 if config.enable_dp_attention else config.tensor_parallel_size
     q_heads, _ = sp_head_shards(text.num_attention_heads, shards)
