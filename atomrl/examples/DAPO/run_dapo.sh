@@ -254,7 +254,8 @@ echo "=== MODE=$MODE TRAIN_FP8=$TRAIN_FP8 ATOMRL_CONSISTENT=$ATOMRL_CONSISTENT S
 #   RAY_ROLE=driver  run the trainer against that cluster (cluster.ray_address=auto)
 # Unset: single node, the trainer starts its own Ray.
 # RAY_START_ARGS adds options to the head's and a worker's `ray start`, such as
-# other ports on a host that runs another cluster.
+# other ports on a host that runs another cluster. It is split on spaces with
+# its quotes kept, so an option takes neither: --resources={"jax_trainer":1}.
 case "${RAY_ROLE:-}" in
   head|worker)
     ulimit -n 524288 2>/dev/null || true

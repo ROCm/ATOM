@@ -169,7 +169,8 @@ echo "════════════════════════�
 #   RAY_ROLE=driver  run the trainer against that cluster (keeps it running)
 # Unset: the existing behaviour, governed by ATOMRL_KEEP_RAY_CLUSTER.
 # RAY_START_ARGS adds options to the head's and a worker's `ray start`, such as
-# other ports on a host that runs another cluster.
+# other ports on a host that runs another cluster. It is split on spaces with
+# its quotes kept, so an option takes neither: --resources={"jax_trainer":1}.
 case "${RAY_ROLE:-}" in
   head|worker)
     ray stop --force >/dev/null 2>&1 || true

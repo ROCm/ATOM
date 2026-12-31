@@ -38,6 +38,7 @@ from examples.harness.manifest import ATOMRL_DIR, EXAMPLES_DIR, manifest_paths
 from omegaconf.errors import InterpolationResolutionError
 from safetensors.torch import load_file, save_file
 
+from tests.unit.config_leaves import leaves
 from tests.unit.tiny_dspark import HIDDEN, VOCAB, tiny_dspark_model
 
 EXAMPLE = EXAMPLES_DIR / "SDDD" / "Kimi_K3_SDDD_MI355_ATOM"
@@ -171,19 +172,10 @@ def test_k3_configs_use_no_unknown_fields(tmp_path, site_env) -> None:
         AtomRLConfig.from_yaml(stale)
 
 
-def _flatten(node, prefix: str = "") -> dict[str, object]:
-    if isinstance(node, dict):
-        flat: dict[str, object] = {}
-        for key, value in node.items():
-            flat.update(_flatten(value, f"{prefix}{key}."))
-        return flat
-    return {prefix[:-1]: node}
-
-
 def test_smoke_config_differs_from_training_only_in_run_length() -> None:
     """The smoke run must warm the token cache and the engine the real run uses."""
-    train = _flatten(yaml.safe_load(TRAIN_CONFIG.read_text(encoding="utf-8")))
-    smoke = _flatten(yaml.safe_load(SMOKE_CONFIG.read_text(encoding="utf-8")))
+    train = leaves(yaml.safe_load(TRAIN_CONFIG.read_text(encoding="utf-8")))
+    smoke = leaves(yaml.safe_load(SMOKE_CONFIG.read_text(encoding="utf-8")))
 
     differing = {
         key for key in train.keys() | smoke.keys() if train.get(key) != smoke.get(key)

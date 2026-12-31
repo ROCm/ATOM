@@ -37,7 +37,8 @@ examples:
     title: "Qwen3-8B-Base GRPO, FSDP2 x 4 + vLLM TP4 on one node, shared-folder sync: the JAX actor's torch baseline"
     notes: >-
       Reward must rise by more than the spread of two full runs; the JAX run is
-      then held to that spread with the same data, seeds and hyperparameters.
+      then held to that spread with the same data and hyperparameters, and the
+      same seed: run_grpo.sh's seed=10086, which overrides the configs' seed.
     smoke:
       config: configs/grpo_qwen3_8b_base_fsdp2x4_vllm_tp4.yaml
       steps: 3
