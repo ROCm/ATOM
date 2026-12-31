@@ -374,7 +374,6 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
     with atom_without_aiter() as load:
         v41_moe = load("atom.models.deepseek_v41.moe")
         ps_mod = load("atom.models.deepseek_v41.persistent_shared")
-        blockscale_mod = load("atom.model_ops.blockscale")
 
         MoE = v41_moe.MoE
         assert MoE.post_load_in_place is True
@@ -382,7 +381,8 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
         torch.nn.Module.__init__(layer)
         layer.tp_size = 1
         layer._persistent_weights = None
-        layer._persistent_handle = None
+        layer._persistent_captured_handles = {}
+        layer._persistent_eager_handle = None
         layer._persistent_capable = None
         layer.shared_experts = _make_fake_expert(num_rows=64, hidden_size=64)
         seen = []
@@ -439,7 +439,7 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             with (
                 mock.patch.object(v41_moe, "v41_record_tbo_expert_output"),
                 mock.patch.object(
-                    blockscale_mod, "quantize_fp8", return_value=(q_fp8, q_scale)
+                    v41_moe, "quantize_fp8", return_value=(q_fp8, q_scale)
                 ),
             ):
                 out1 = layer.forward(x)
@@ -449,20 +449,51 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             assert len(seen) == 2
             assert seen[0] is seen[1]
             old_w1 = layer._persistent_weights[0]
+            old_w1_ptr = old_w1.data_ptr()
+            old_w1_s_ptr = layer._persistent_weights[1].data_ptr()
 
-            # post_load / after_weight_update clears stale packed weights & handles.
+            # Mutate source weights and verify post_load refreshes in place (same pointers).
+            layer.shared_experts.gate_up_proj.weight.fill_(1.0)
+            layer.shared_experts.gate_up_proj.weight_scale.fill_(42)
             layer.post_load()
-            assert layer._persistent_weights is None
-            assert layer._persistent_handle is None
+            assert layer._persistent_weights is not None
+            assert layer._persistent_weights[0].data_ptr() == old_w1_ptr
+            assert layer._persistent_weights[1].data_ptr() == old_w1_s_ptr
+            assert torch.all(layer._persistent_weights[1] == 42)
             assert layer._persistent_capable is None
 
-            x_fp8 = torch.zeros((4, 64), dtype=torch.float8_e4m3fn)
-            x_scale = torch.zeros((4, 2), dtype=torch.uint8)
+            # Captured CUDA-graph handles are kept alive per shape across shape switches.
+            x4 = torch.zeros((4, 64), dtype=torch.bfloat16)
+            x8 = torch.zeros((8, 64), dtype=torch.bfloat16)
+            s4 = torch.zeros((4, 2), dtype=torch.uint8)
+            s8 = torch.zeros((8, 2), dtype=torch.uint8)
+            f4 = torch.zeros((4, 64), dtype=torch.float8_e4m3fn)
+            f8 = torch.zeros((8, 64), dtype=torch.float8_e4m3fn)
+            with (
+                mock.patch.object(v41_moe, "v41_record_tbo_expert_output"),
+                mock.patch.object(
+                    torch.cuda, "is_current_stream_capturing", return_value=True
+                ),
+                mock.patch.object(
+                    torch.Tensor,
+                    "is_cuda",
+                    new_callable=mock.PropertyMock,
+                    return_value=True,
+                ),
+            ):
+                layer.single_stream_moe_forward(x4, x_fp8=f4, x_scale=s4)
+                layer.single_stream_moe_forward(x8, x_fp8=f8, x_scale=s8)
+            assert set(layer._persistent_captured_handles.keys()) == {4, 8}
+            cap4 = layer._persistent_captured_handles[4]
+            cap8 = layer._persistent_captured_handles[8]
+            # Eager call with another shape does not evict captured handles.
+            x2 = torch.zeros((2, 64), dtype=torch.bfloat16)
+            f2 = torch.zeros((2, 64), dtype=torch.float8_e4m3fn)
+            s2 = torch.zeros((2, 2), dtype=torch.uint8)
             with mock.patch.object(v41_moe, "v41_record_tbo_expert_output"):
-                layer.single_stream_moe_forward(
-                    x.reshape(-1, 64), x_fp8=x_fp8, x_scale=x_scale
-                )
-            assert layer._persistent_weights[0] is not old_w1
+                layer.single_stream_moe_forward(x2, x_fp8=f2, x_scale=s2)
+            assert layer._persistent_captured_handles[4] is cap4
+            assert layer._persistent_captured_handles[8] is cap8
             layer.after_weight_update()
-            assert layer._persistent_weights is None
-            assert layer._persistent_handle is None
+            assert layer._persistent_weights[0].data_ptr() == old_w1_ptr
+            assert layer._persistent_captured_handles[4] is cap4

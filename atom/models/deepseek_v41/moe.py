@@ -29,10 +29,13 @@ an FP4PTPC checkpoint's per-channel FP8 one is fused into the routed experts
 that online quantization makes per-channel FP8 (FusedMoE's fused shared slot).
 """
 
+import logging
+
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
 from atom.config import get_current_atom_config
+from atom.model_ops.blockscale import quantize_fp8
 from atom.model_ops.deepseek_v41.fused_route import FusedRoute, PlacedTopk, first_route
 from atom.model_ops.deepseek_v41.router import (
     router_logits as fixed_order_router_logits,
@@ -44,7 +47,15 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v4 import DeepseekV4Args
 from atom.models.deepseek_v4 import MoE as V4MoE
 from atom.models.deepseek_v41.config import FP4PTPC_RECIPE
+from atom.models.deepseek_v41.persistent_shared import (
+    build_persistent_shared,
+    persistent_shared_supported,
+    prepare_weights,
+    refresh_weights_in_place,
+)
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
+
+logger = logging.getLogger("atom")
 
 
 @torch_compile_guard(mutates_args=["output"], gen_fake=lambda output: None)
@@ -78,7 +89,8 @@ class MoE(V4MoE):
     ):
         args = DeepseekV4Args.from_hf_config(config)
         self._persistent_weights = None
-        self._persistent_handle = None
+        self._persistent_captured_handles: dict[int, object] = {}
+        self._persistent_eager_handle = None
         self._persistent_capable: bool | None = None
         args.quant_config = quant_config
         args.moe_fp8_activations = True
@@ -197,61 +209,71 @@ class MoE(V4MoE):
         return routed
 
     def post_load(self) -> None:
-        """Invalidate cached persistent shared weights/handles after weight load."""
-        self._persistent_weights = None
-        self._persistent_handle = None
+        """Refresh packed persistent shared weights in place after weight load.
+
+        Preserves tensor addresses baked into captured CUDA graphs; only clears
+        the uncaptured eager handle when weights have not been packed yet.
+        """
+        if self._persistent_weights is not None and self.shared_experts is not None:
+            refresh_weights_in_place(self._persistent_weights, self.shared_experts)
+        else:
+            self._persistent_eager_handle = None
         self._persistent_capable = None
 
     def after_weight_update(self) -> None:
-        """Invalidate cached persistent shared weights/handles after weight sync."""
+        """Refresh packed persistent shared weights in place after rollout sync."""
         self.post_load()
 
     def _use_persistent_shared(self, num_tokens: int) -> bool:
         if (
-            not num_tokens
+            self._persistent_capable is False
+            or not num_tokens
             or self.tp_size != 1
             or self.shared_experts is None
-            or not self.experts.combine_accepts_shared(num_tokens)
         ):
             return False
         if torch.compiler.is_compiling():
             if not getattr(MoE, "_persistent_shared_compile_logged", False):
-                import logging
-
-                logging.getLogger("atom").info(
+                logger.info(
                     "Persistent shared expert skipped during torch.compile tracing"
                 )
                 MoE._persistent_shared_compile_logged = True
             return False
         capable = self._persistent_capable
         if capable is None:
-            from atom.models.deepseek_v41.persistent_shared import (
-                persistent_shared_supported,
-            )
-
             capable = persistent_shared_supported(self.experts, self.shared_experts)
             self._persistent_capable = capable
-        return capable
+            if not capable:
+                return False
+        return self.experts.combine_accepts_shared(num_tokens)
 
     def _run_persistent_shared(self, x, x_fp8=None, x_scale=None):
-        from atom.models.deepseek_v41.persistent_shared import (
-            build_persistent_shared,
-            prepare_weights,
-        )
-
         if self._persistent_weights is None:
             self._persistent_weights = prepare_weights(self.shared_experts)
         if x_fp8 is None:
-            from atom.model_ops.blockscale import quantize_fp8
-
             x_fp8, x_scale = quantize_fp8(x)
-        shared = build_persistent_shared(
-            x_fp8,
-            x_scale.view(torch.uint8),
-            self._persistent_weights,
-            cached_handle=self._persistent_handle,
-        )
-        self._persistent_handle = shared
+        num_tokens = x_fp8.shape[0]
+        x_scale_u8 = x_scale.view(torch.uint8)
+        capturing = x_fp8.is_cuda and torch.cuda.is_current_stream_capturing()
+        captured = self._persistent_captured_handles.get(num_tokens)
+        if captured is not None:
+            shared = build_persistent_shared(
+                x_fp8, x_scale_u8, self._persistent_weights, cached_handle=captured
+            )
+            self._persistent_captured_handles[num_tokens] = shared
+        elif capturing:
+            shared = build_persistent_shared(
+                x_fp8, x_scale_u8, self._persistent_weights
+            )
+            self._persistent_captured_handles[num_tokens] = shared
+        else:
+            shared = build_persistent_shared(
+                x_fp8,
+                x_scale_u8,
+                self._persistent_weights,
+                cached_handle=self._persistent_eager_handle,
+            )
+            self._persistent_eager_handle = shared
         logits = self.experts._routing_logits(x, self.router_logits(x))
         routed = self.experts.forward_impl(x, logits, shared_add=shared)
         v41_record_tbo_expert_output(routed)

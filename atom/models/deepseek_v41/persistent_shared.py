@@ -115,6 +115,21 @@ def prepare_weights(expert) -> tuple[torch.Tensor, ...]:
     )
 
 
+def refresh_weights_in_place(weights: tuple[torch.Tensor, ...], expert) -> None:
+    """Refresh packed gate/up tensors in place so captured CUDA graphs stay valid."""
+    if not has_mxfp8_group32_weights(expert):
+        raise ValueError("Persistent shared expert requires MXFP8 group32 weights")
+    w1, w1_s, w2, w2_s = weights
+    gate = expert.gate_up_proj
+    down = expert.w2
+    w1.copy_(pack_gate_rows(gate.weight, 32))
+    w1_s.copy_(pack_gate_rows(gate.weight_scale.view(torch.uint8), 1))
+    if w2.data_ptr() != down.weight.data_ptr():
+        w2.copy_(down.weight.unsqueeze(0))
+    if w2_s.data_ptr() != down.weight_scale.data_ptr():
+        w2_s.copy_(down.weight_scale.view(torch.uint8).unsqueeze(0))
+
+
 def persistent_shared_supported(experts, shared_experts) -> bool:
     """Return whether persistent shared-expert fusion is available for this layer.
 
