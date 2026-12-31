@@ -76,8 +76,12 @@ def test_multi_query_decode_past_4_gib_stays_on_pa_fwd_asm(monkeypatch, mha):
     assert _decode(monkeypatch, mha, GIB4_BF16, GIB4_BF16, 2) == ["asm"]
 
 
-def test_an_fp8_cache_past_4_gib_stays_on_pa_fwd_asm(monkeypatch, mha):
-    """The fp8 one-query kernel reads past 4 GiB correctly (MI355X, to 9 GiB)."""
-    assert _decode(monkeypatch, mha, 2 * GIB4_BF16, 2 * GIB4_BF16, dtype="fp8") == [
-        "asm"
-    ]
+@pytest.mark.parametrize("arch, runner", [("gfx950", "asm"), ("gfx942", "triton")])
+def test_an_fp8_cache_past_4_gib_leaves_pa_fwd_asm_off_gfx950(
+    monkeypatch, mha, arch, runner
+):
+    """The fp8 one-query kernel reads past 4 GiB correctly on gfx950 (MI355X,
+    to 9 GiB); elsewhere it is not measured, so it takes the fallback."""
+    monkeypatch.setattr(mha, "get_gfx_runtime", lambda: arch)
+    elems = 2 * GIB4_BF16
+    assert _decode(monkeypatch, mha, elems, elems, dtype="fp8") == [runner]
