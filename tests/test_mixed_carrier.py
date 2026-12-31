@@ -331,8 +331,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed, jit_check):
     monkeypatch.setattr(torch, "set_default_device", lambda _: None)
     monkeypatch.setattr(torch.cuda, "Stream", lambda *a: None)
     monkeypatch.setattr(torch.cuda, "Event", lambda *a: None)
-    # the AITER JIT check (on by default) runs, and skips this stand-in config;
-    # ATOM_CHECK_AITER_JIT=0 keeps the runner from calling it
+    # the AITER JIT check runs by default (skipping this config); =0 does not call it
     jit_checked, check = [], aiter_jit_check.check_aiter_jit
     fake = lambda c, r: jit_checked.append((c is cfg, r, check(c, r)))
     monkeypatch.setattr(aiter_jit_check, "check_aiter_jit", fake)

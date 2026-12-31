@@ -60,9 +60,10 @@ def _git(root, args, deadline):
 
 
 def _sources(srcs):
-    """The paths in `srcs` that exist, and the files they `#include` (and those
-    include, and so on) found in the directory of a listed file."""
-    paths = {p for p in map(os.path.realpath, srcs) if os.path.exists(p)}
+    """The paths in `srcs`, on disk or not (git dates a deleted file by its last commit,
+    and has no date for one in an absent submodule), and the files they `#include`
+    (and those include, and so on) found in the directory of a listed file."""
+    paths = set(map(os.path.realpath, srcs))
     dirs = {os.path.dirname(p) for p in paths if os.path.isfile(p)}
     todo = [p for p in paths if os.path.isfile(p)]
     while todo:

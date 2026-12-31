@@ -30,8 +30,7 @@ def _commit(root, when=T):  # into a new repository or an existing one
         _git(root, *args, when=when)
 
 
-def _checkout(tmp_path, files, when=T):
-    # `files` ({path: text}) committed at `when` in a git checkout; an empty JIT dir
+def _checkout(tmp_path, files, when=T):  # files committed in a git checkout; a JIT dir
     root, jit = tmp_path / "aiter", tmp_path / "jit"
     jit.mkdir()
     for f, text in files.items():
@@ -53,7 +52,9 @@ def _stale(jit, root, srcs, **kw):
 
 
 def test_stale_modules(tmp_path, caplog):
-    files = {"op/op.cu": '#include "op.cuh"\n', "op/op.cuh": "#include <deep.cuh>\n"}
+    # includes: one resolving nowhere, one of a header in another folder (not dated)
+    cu = '#include "op.cuh"\n#include "nowhere.h"\n#include "../inc/x.h"\n'
+    files = {"op/op.cu": cu, "op/op.cuh": "#include <deep.cuh>\n", "inc/x.h": "x"}
     root, jit = _checkout(tmp_path, files | {"op/deep.cuh": "b"})
     src, outside = root / "op" / "op.cu", tmp_path / "outside.cu"
     outside.write_text("x")  # a source outside the checkout is not dated
@@ -63,8 +64,9 @@ def test_stale_modules(tmp_path, caplog):
     assert _stale(jit, root, srcs) == ([("module_old", T)], 2, 3)
     # a generator's module: checked only where a dated source shows it stale
     assert _stale(jit, root, srcs, generated=set(srcs)) == ([("module_old", T)], 1, 3)
-    # a new header beside the source that it does not include does not count
+    # not counted: a new header it does not include, a changed one from another folder
     (root / "op" / "other.cuh").write_text("x")
+    (root / "inc" / "x.h").write_text("y")
     _commit(root, when=T + 1500)
     assert _stale(jit, root, srcs) == ([("module_old", T)], 2, 3)
     # a change to a header it includes (here through another header) counts
@@ -129,8 +131,7 @@ def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
     _built(jit, "module_op", T + 1000)
     before = index.read_bytes()
     assert _stale(jit, root, {"module_op": [str(src)]}) == ([], 1, 1)
-    # read-only: `git status` (no optional locks) does not refresh the index for it
-    assert index.read_bytes() == before
+    assert index.read_bytes() == before  # read-only: git status refreshes no index
     # a later commit that changes it (a pull: its mtime is the pull's) still counts
     src.write_text("b")
     _commit(root, when=T + 3000)
@@ -145,19 +146,22 @@ def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
 
 
 def test_a_module_with_a_source_git_cannot_date_is_not_checked(tmp_path):
-    # git-ignored, or in a submodule (a gitlink): git has no date, and it may be newer
+    # git-ignored, or in a submodule (a gitlink), checked out or not: git has no date,
+    # and it may be newer. A listed source deleted is dated by its last commit
     sub = tmp_path / "aiter" / "sub"
     sub.mkdir(parents=True)
     (sub / "op.cu").write_text("a")
     _commit(sub)
-    files = {".gitignore": "ignored.cu\n", "op.cu": "a", "ignored.cu": "a"}
+    files = {".gitignore": "i.cu\n", "op.cu": "a", "i.cu": "a", "gone.cu": "a"}
     root, jit = _checkout(tmp_path, files)
-    src, ignored = str(root / "op.cu"), str(root / "ignored.cu")
-    srcs = {"module_op": [src], "module_ignored": [ignored]}
-    srcs |= {"module_both": [src, ignored], "module_sub": [str(sub / "op.cu")]}
+    _git(root, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},ck")
+    (root / "gone.cu").unlink()
+    src, ignored, gone = (str(root / f) for f in ("op.cu", "i.cu", "gone.cu"))
+    srcs = {"module_op": [src], "module_ignored": [ignored], "module_gone": [gone]}
+    srcs |= {"module_sub": [str(sub / "op.cu")], "module_ck": [src, f"{root}/ck/x.cu"]}
     for name in srcs:
-        _built(jit, name, T + 1000)
-    assert _stale(jit, root, srcs) == ([], 1, 4)
+        _built(jit, name, T - 1000 if name == "module_gone" else T + 1000)
+    assert _stale(jit, root, srcs) == ([("module_gone", T)], 2, 5)
 
 
 def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
@@ -169,7 +173,7 @@ def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
     # `git log` or `git status` fails after `git rev-parse` worked
     git = aiter_jit_check._git
     for cmd in ("log", "status"):
-        fails = lambda r, a, d: None if a[0] == cmd else git(r, a, d)  # noqa: B023
+        fails = lambda r, a, d, cmd=cmd: None if a[0] == cmd else git(r, a, d)
         monkeypatch.setattr(aiter_jit_check, "_git", fails)
         assert _stale(jit, root, srcs) == ([], 0, 1)
     monkeypatch.undo()
@@ -190,16 +194,15 @@ def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
 
 
 def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
-    no_pipeline = ns(parallel_config=ns(data_parallel_rank_local=0))
+    caplog.set_level(logging.DEBUG, logger="atom")
+    skipped = (logging.DEBUG, "AITER JIT check skipped", AttributeError)
     no_local_rank = ns(pipeline_parallel_size=1, parallel_config=ns())
     no_local_rank.parallel_config.pipeline_parallel_rank = 0
-    for config in (no_pipeline, no_local_rank):
+    for config in (ns(parallel_config=ns(data_parallel_rank_local=0)), no_local_rank):
         caplog.clear()
-        with caplog.at_level(logging.DEBUG, logger="atom"):
-            assert check_aiter_jit(config, 0) == []
-        assert [(r.levelno, r.getMessage(), r.exc_info[0]) for r in caplog.records] == [
-            (logging.DEBUG, "AITER JIT check skipped", AttributeError)
-        ]
+        assert check_aiter_jit(config, 0) == []
+        (r,) = caplog.records
+        assert (r.levelno, r.getMessage(), r.exc_info[0]) == skipped
 
 
 def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, caplog):
