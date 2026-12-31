@@ -357,6 +357,7 @@ def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch,
     ranks' ids agree (`RatioVerifySpec.ids_agree`): only a draft sampled
     through the sharded op, never one over gathered logits."""
     # The top-n op's work; the race's arming is the next test's.
+    monkeypatch.delenv("ATOM_SPEC_BLOCK_VERIFY", raising=False)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
     real = m.sample_launch.dspark_markov_sample_work
     calls = []

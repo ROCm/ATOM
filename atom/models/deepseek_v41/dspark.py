@@ -916,7 +916,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
 
     # `head_and_sample` samples the block through the bound `draft_sampling`, so
     # `DSparkProposer` may arm lossless sampling here; its drafts are verified
-    # as one block.
+    # as one block by default (ATOM_SPEC_BLOCK_VERIFY overrides this).
     supports_lossless_draft = True
     lossless_block_verify = True
 

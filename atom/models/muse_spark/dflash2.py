@@ -982,7 +982,7 @@ class MuseSparkDFlash2(DSparkDraftModel):
     kv_pool_spec = DraftKvPoolSpec()
     # DFlash2 samples probabilistically through its candidate-selector walk
     # when `draft_sampling` is bound (`ATOM_SPEC_LOSSLESS_SAMPLING`), verified
-    # token by token (standard ratio verify).
+    # with the token rule by default (ATOM_SPEC_BLOCK_VERIFY overrides this).
     supports_lossless_draft = True
     lossless_block_verify = False
     lossless_unpins_greedy_admission = True

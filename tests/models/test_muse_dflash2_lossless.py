@@ -169,10 +169,15 @@ def _drafter(model, *, draft_tokens_per_seq=MTP_K + 1, mtp_k=MTP_K):
     )
 
 
-def test_muse_dflash2_arms_lossless_with_a_16_wide_q_store(m, monkeypatch):
+@pytest.mark.parametrize("override", [None, "0", "1"])
+def test_muse_dflash2_arms_lossless_with_a_16_wide_q_store(m, monkeypatch, override):
     """DFlash2's 7 drafts x 16 candidates: the store is sized by proposed
-    count (mtp_k = 7, not the 8-row block width) x top_k = 16, block verify is
-    off (standard ratio verify), no Markov work buffers and no race."""
+    count (mtp_k = 7) x top_k = 16 with either verification rule. No Markov
+    work buffers or race are needed."""
+    if override is None:
+        monkeypatch.delenv("ATOM_SPEC_BLOCK_VERIFY", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_SPEC_BLOCK_VERIFY", override)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setattr(m.lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
     monkeypatch.setattr(m.lossless, "get_gfx_runtime", lambda: "gfx950")
@@ -205,7 +210,7 @@ def test_muse_dflash2_arms_lossless_with_a_16_wide_q_store(m, monkeypatch):
         )
     }
     armed.bind_target(forward_vars, drafter)
-    assert armed.ratio_spec.block is False
+    assert armed.ratio_spec.block is (override == "1")
     assert armed.ratio_spec.ids_agree is False
     assert armed.ratio_spec.race_armed is False
     assert armed.ratio_spec.synthetic_rates is None
