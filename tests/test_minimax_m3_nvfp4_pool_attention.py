@@ -474,3 +474,5 @@ def test_an_fp8_output_is_planned_as_the_fp8_caches(
             **output,
         )
     assert [plan.split for plan in planner] == [(splits, None), (splits, 6 * 256)]
+    with pytest.raises(AssertionError, match="one kv head"):
+        mods.attn.nvfp4_sparse_attention(*_inputs(rows, 4), **quantized)
