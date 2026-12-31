@@ -1644,13 +1644,12 @@ def test_an_unconfirmed_row_is_not_joined(monkeypatch, caplog, staging_slots, lo
 
 
 def test_a_refused_submit_leaves_the_row_to_the_loads_that_hold_it(monkeypatch):
-    connector, _ = _deferred_loads(monkeypatch)
-    loads = connector._load_executor = _FirstDeferredThenRejectExecutor([])
+    connector, loads = _deferred_loads(monkeypatch)
     connector.start_load_kv(_step(_load_request(req_id=23)))
+    connector._load_executor = _RejectingExecutor([])
     connector.start_load_kv(_step(_load_request(req_id=24)))
     assert connector._failed_load == {24} and connector._slot_admission.released == []
-    fn, args = loads.calls[0]
-    fn(*args)
+    loads.run_next()
     assert connector._done_load == {23} and connector._slot_admission.released == [0]
 
 
@@ -1772,7 +1771,7 @@ def test_a_save_still_running_when_its_submit_raised_reports_for_itself(
     refuse_once_taken(pool, running)
     connector.start_load_kv(_step(_save_request()))
     assert connector._failed_sidecar_save == set()
-    assert connector._slot_admission.released == []
+    assert connector._slot_admission.held_by == "saves"
 
     monkeypatch.setattr(connector, "_run_save_req", real)
     connector._save_executor = _InlineExecutor(order)
