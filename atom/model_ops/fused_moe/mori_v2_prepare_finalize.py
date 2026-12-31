@@ -88,6 +88,16 @@ def _import_mega_recipe() -> SimpleNamespace:
     )
 
 
+@lru_cache(maxsize=1)
+def _shared_experts_cls():
+    """Cached lookup of AITER's ``SharedExperts`` class, or ``None`` if absent."""
+    try:
+        from aiter.ops.flydsl.shared_expert import SharedExperts
+    except ImportError:
+        return None
+    return SharedExperts
+
+
 def _init_cco_comm(
     ep_size: int,
     ep_rank: int,
@@ -713,21 +723,31 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         w2: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
-        shared_add: torch.Tensor | None = None,
+        shared_add: torch.Tensor | Any | None = None,
         shared_ready: torch.cuda.Event | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """``shared_add``, the shared expert's output handed down by
-        ``FusedMoE.forward_maybe_comm_fused``, is added to the routed result;
-        ``shared_ready``, recorded on the stream that produced it, comes with
-        it and is waited on before the add. MegaMoE's own forward does both
-        inside its combine. The ``triton_mega_moe`` branch drives MegaMoE's
-        internals rather than its forward, so there the wait and the add both
-        happen after the combine."""
+        """``shared_add``, handed down by ``FusedMoE.forward_maybe_comm_fused``,
+        is either the shared expert's BF16 output tensor (added inside combine
+        after waiting on ``shared_ready``) or an AITER ``SharedExperts`` handle
+        (forwarded to ``mega(..., shared_experts=...)`` for fused S1F + GEMM2
+        execution, with ``shared_ready=None``). The ``triton_mega_moe`` branch
+        drives MegaMoE's internals rather than its forward, so there the wait
+        and the add both happen after the combine."""
         # Bound in init_prepare_finalize; there is no path without it.
         mega = self.prepare_finalize.mega
         assert mega is not None, "MegaMoE was not bound"
         triton_experts = (kwargs.get("moe_extra_args") or {}).get("triton_experts")
+        persistent_shared = None
+        if shared_add is not None and not isinstance(shared_add, torch.Tensor):
+            shared_cls = _shared_experts_cls()
+            if (
+                shared_cls is None
+                or not isinstance(shared_add, shared_cls)
+                or triton_experts is not None
+            ):
+                raise RuntimeError("Persistent shared expert requires FlyDSL MegaMoE")
+            persistent_shared, shared_add = shared_add, None
 
         # MegaMoE as transport, with OUR experts, driven from one place.
         #
@@ -820,6 +840,35 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         self._assert_recipe_matches(mega, kwargs)
 
         ids = topk_ids.to(torch.int32).contiguous()
+        recv_bound = self._recv_bound(
+            self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank,
+        )
+        if persistent_shared is not None:
+            result = mega(
+                hidden_states.contiguous(),
+                topk_weights.to(torch.float32).contiguous(),
+                ids,
+                w1=w1,
+                w2=w2,
+                w1_scale=kwargs.get("w1_scale"),
+                w2_scale=kwargs.get("w2_scale"),
+                bias1=kwargs.get("bias1"),
+                bias2=kwargs.get("bias2"),
+                a1_scale=kwargs.get("a1_scale"),
+                a2_scale=kwargs.get("a2_scale"),
+                recv_token_bound=recv_bound,
+                combine_wire=self.prepare_finalize.combine_wire_for_step(),
+                shared_add=None,
+                shared_ready=shared_ready,
+                shared_experts=persistent_shared,
+            )
+            if not getattr(self, "_shared_logged", False):
+                logger.info(
+                    "Persistent shared expert active: S1F + GEMM2, num_tokens=%d",
+                    ids.shape[0],
+                )
+                self._shared_logged = True
+            return result
         return mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
@@ -832,9 +881,7 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             bias2=kwargs.get("bias2"),
             a1_scale=kwargs.get("a1_scale"),
             a2_scale=kwargs.get("a2_scale"),
-            recv_token_bound=self._recv_bound(
-                self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank,
-            ),
+            recv_token_bound=recv_bound,
             combine_wire=self.prepare_finalize.combine_wire_for_step(),
             shared_add=shared_add,
             shared_ready=shared_ready,
