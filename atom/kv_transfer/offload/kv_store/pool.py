@@ -91,6 +91,8 @@ class TransferSlotPool:
     :class:`SlotPoolExhausted` instead of waiting. Callers that keep their
     requests within ``window(region, threads)`` and release one window before
     asking for the next never wait on each other for long, and never deadlock.
+    A caller that still holds slots only it can free asks with
+    ``blocking=False`` and, on None, releases some of them before it asks again.
     """
 
     # How logs name the backend, and the prefix of its pool size settings.
@@ -195,17 +197,23 @@ class TransferSlotPool:
             return self._quarantined[region]
 
     def window(self, region: str, n_threads: int) -> int:
-        """Slots one of ``n_threads`` threads may hold at once in ``region``.
+        """Slots one of ``n_threads`` threads may ask for at once in ``region``.
 
         At most a quarter of the usable slots, however few threads there are
-        (see ``_MIN_WINDOWS_PER_REGION``).
+        (see ``_MIN_WINDOWS_PER_REGION``). It bounds one request, not what a
+        thread holds: a save may hold several packed windows.
         """
         shares = max(_MIN_WINDOWS_PER_REGION, int(n_threads))
         return max(1, self.usable(region) // shares)
 
     # -- lifecycle of a slot --------------------------------------------
-    def acquire(self, region: str, n: int) -> list[Slot]:
+    def acquire(
+        self, region: str, n: int, *, blocking: bool = True
+    ) -> list[Slot] | None:
         """Take ``n`` slots of ``region``, waiting until they are free.
+
+        With ``blocking=False``, None when they are not free now: for a caller that
+        holds slots of the region itself, which waiting would never free.
 
         Raises:
             ValueError: ``n`` is not positive or exceeds the region.
@@ -236,6 +244,8 @@ class TransferSlotPool:
                     for slot in slots:
                         slot.leased = True
                     return slots
+                if not blocking:
+                    return None
                 # A release wakes this, and so does a quarantine, which can
                 # leave the region too small for `n`.
                 self._cond.wait()
