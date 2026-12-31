@@ -13,6 +13,7 @@ channel (`AsyncIOProc.recv_side_kv`).
 """
 
 import logging
+import pickle
 import queue
 import threading
 import time
@@ -541,16 +542,18 @@ def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
 
 
 class _WatchedProc(AsyncIOProc):
-    """Tells when its side channel thread looks how far the rank is."""
+    """Tells when its side channel thread waits for the rank to get further."""
 
     def __init__(self, label):
         self.label, self.all_ranks_barrier = label, None
-        self.receiver, self.looked = None, threading.Event()
+        self.receiver, self.waiting, self.looks = None, threading.Event(), 0
 
     @property
     def _num_forwards(self):
         if threading.current_thread() is self.receiver:
-            self.looked.set()
+            self.looks += 1
+            if self.looks == 2:  # a load that takes no wait reads it once
+                self.waiting.set()
         return self.__dict__.get("forwards", 0)
 
     @_num_forwards.setter
@@ -594,7 +597,7 @@ def test_a_rank_ends_the_forward_that_rank_0_has_replied_for_first():
         mgr.outputs_queue.put_nowait("rank 0's reply")
         mgr.call_func("forward", "batch", wait_out=True)
         mgr.send_side_kv("load")
-        assert proc.looked.wait(5)
+        assert proc.waiting.wait(5)
         assert done == []
         go_on.set()
         deadline = time.monotonic() + 5
@@ -620,7 +623,7 @@ def test_a_receiver_waiting_for_a_forward_leaves_at_shutdown():
     try:
         proc.receiver.start()
         mgr.send_side_kv("load")
-        assert proc.looked.wait(5)
+        assert proc.waiting.wait(5)
         proc.still_running = False
         proc.receiver.join(timeout=5)
         assert not proc.receiver.is_alive() and done == []
@@ -662,3 +665,15 @@ def test_a_load_waiting_for_the_lock_is_dropped_at_shutdown():
         proc.still_running = False
         mgr.side_kv_sockets[0].close(linger=0)
         ctx.term()
+
+
+def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it():
+    mgr, sent = _manager(), []
+    mgr.side_kv_sockets = (SimpleNamespace(send=sent.append),)
+    mgr.outputs_queue.put_nowait("first reply")
+    mgr.call_func("forward", "batch", wait_out=True)
+    mgr.while_forward = lambda: mgr.send_side_kv("load")
+    mgr.wake()  # runs the pass before the second reply is read
+    mgr.outputs_queue.put_nowait("second reply")
+    mgr.call_func("forward", "batch", wait_out=True)
+    assert [pickle.loads(payload) for payload in sent] == [(1, "load")]
