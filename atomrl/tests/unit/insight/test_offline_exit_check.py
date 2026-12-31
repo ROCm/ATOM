@@ -111,3 +111,10 @@ def test_pause_requires_partial_sync_evidence():
     assert statuses(records, cfg)["trainer_wait.identity"] == "PASS"
     cfg = fully_async(enabled=True, partial_rollout=False)
     assert statuses(records, cfg)["trainer_wait.identity"] == "FAIL"
+
+
+def test_window_end_does_not_exempt_pending_one_step_drain():
+    records = async_step(3)
+    records.pop(1)
+    records.append(at(event(10, "step", step=1, metrics={"timing_s/step": 10}), 20))
+    assert statuses(records, window=(0, 11))["trainer_wait.identity"] == "FAIL"

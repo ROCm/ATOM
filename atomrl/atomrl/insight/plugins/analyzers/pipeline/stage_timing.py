@@ -14,7 +14,8 @@ modes the learner's wait splits three ways, and the parts add up to
 - ``sync_pause``: pausing the engine before a sync with partial rollout. It
   has no span of its own (``rl.sync.pause`` covers the time the engine stays
   paused, which overlaps the sync), so it is the recorded wait minus the
-  other two.
+  other two only for a fully async step with a recorded pause.
+  Otherwise unexplained wait indicates incomplete telemetry.
 
 A span counts toward a step only where it lies inside that step's timer. The
 rest, such as a final sync after the last step, is ``rl.stage.unowned``: no
@@ -187,7 +188,11 @@ class StageTiming:
             and e.end_ns is not None
             and e.end_ns > e.start_ns
         }
-        last_step = max(durations, default=None)
+        # The analysis window may end before the last rollout batch.
+        last_step = max(
+            (e.step for e in data.events("step") if e.step is not None),
+            default=None,
+        )
         incomplete = {}
         wait_mismatch = []
         for event in steps:
@@ -208,11 +213,15 @@ class StageTiming:
                 observed = step_spans.get(step, {})
                 if "wait_rollout" not in observed:
                     missing.append("wait_rollout")
-                if mode == MODE_ONE_STEP and step != last_step and "sync_drain" not in observed:
+                if (
+                    mode == MODE_ONE_STEP
+                    and step != last_step
+                    and "sync_drain" not in observed
+                ):
                     missing.append("sync_drain")
                 if not (
                     mode == MODE_FULLY_ASYNC
-                    and isinstance(cfg, dict)
+                    and isinstance(cfg, Mapping)
                     and cfg.get("partial_rollout") is not False
                     and step in pause_steps
                     and not missing
