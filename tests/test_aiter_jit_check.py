@@ -5,15 +5,18 @@
 """atom.utils.aiter_jit_check: a JIT module older than its sources' last commit is
 reported, a directory source dated by the files under it; one built after it, one
 whose sources are unknown or cannot be resolved, or a checkout that is not a git
-repository are not; the check leaves the checkout's index as it was; a config
-without the pipeline or local rank fields skips the check quietly."""
+repository are not; a failed git call, or one the time budget cuts off, checks
+nothing; the check leaves the checkout's index as it was; a config without the
+pipeline or local rank fields skips the check quietly."""
 
 import logging
 import os
 import subprocess
 import sys
+import time
 import types
 
+from atom.utils import aiter_jit_check
 from atom.utils.aiter_jit_check import check_aiter_jit
 from atom.utils.aiter_jit_check import stale_modules as _stale
 
@@ -95,8 +98,10 @@ def test_stale_modules(tmp_path):
     assert _stale(str(jit), str(root), srcs.get)[1:] == (2, 3)
     away = {"module_old": [str(outside)]}
     assert _stale(str(jit), str(root), away.get) == ([], 0, 3)
-    # no budget: nothing compared, nothing reported
-    assert _stale(str(jit), str(root), srcs.get, budget=0) == ([], 0, 3)
+    # no budget: no module's sources asked for, nothing compared
+    asked = []
+    assert _stale(str(jit), str(root), asked.append, budget=0) == ([], 0, 3)
+    assert asked == []
     # no git checkout: nothing reported
     assert stale_modules(str(jit), str(tmp_path / "nowhere"), srcs.get) == []
 
@@ -131,6 +136,54 @@ def test_a_directory_source_is_dated_by_the_files_under_it(tmp_path):
     os.utime(op / "c.cu", (1_000_003_000, 1_000_003_000))
     found = stale_modules(str(jit), str(root), srcs)
     assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_003_000)]
+    # a committed file deleted from the working tree: dated by the others
+    (op / "a.cu").unlink()
+    found = stale_modules(str(jit), str(root), srcs)
+    assert [(n, int(c)) for n, _, c in found] == [("module_op", 1_000_003_000)]
+
+
+def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
+    # a stale module, so a git call that went through would report it
+    root, jit = tmp_path / "aiter", tmp_path / "jit"
+    root.mkdir()
+    jit.mkdir()
+    src = root / "op.cu"
+    src.write_text("a")
+    _git(root, "init", "-q")
+    _commit(root)
+    so = jit / "module_op.so"
+    so.write_text("")
+    os.utime(so, (999_999_000, 999_999_000))
+    srcs = {"module_op": [str(src)]}.get
+    assert stale_modules(str(jit), str(root), srcs) != []
+    # `git log` fails after `git rev-parse` worked
+    git = aiter_jit_check._git
+
+    def no_log(root, args, deadline):
+        return None if args[0] == "log" else git(root, args, deadline)
+
+    monkeypatch.setattr(aiter_jit_check, "_git", no_log)
+    assert _stale(str(jit), str(root), srcs) == ([], 0, 1)
+    monkeypatch.undo()
+    # a git call that outlasts what is left of the budget is cut off there
+    timeouts = []
+
+    def run(cmd, timeout=None, **kw):
+        timeouts.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(aiter_jit_check.subprocess, "run", run)
+    assert _stale(str(jit), str(root), srcs, budget=5) == ([], 0, 1)
+    assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
+
+    # a budget the listing spent: no git call at all
+    def slow(name):
+        time.sleep(0.05)
+        return srcs(name)
+
+    timeouts.clear()
+    assert _stale(str(jit), str(root), slow, budget=0.01) == ([], 0, 1)
+    assert timeouts == []
 
 
 def test_a_touched_source_leaves_the_checkouts_index_as_it_was(tmp_path):
