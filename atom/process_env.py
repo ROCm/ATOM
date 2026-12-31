@@ -45,9 +45,6 @@ logger = logging.getLogger("atom")
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 # prometheus_client's multiprocess storage, read when it is imported.
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
-# Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
-# copy, read once, as a process opens the GPU (``gpu_worker_env``).
-_SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
 # What rocprofiler-register exports through C setenv as HIP initializes in a
 # process (ROCm 10.3, rocprofiler-sdk); a GPU worker starts without them
 # (``gpu_worker_env``).
@@ -171,19 +168,13 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str | None]:
+def gpu_worker_env() -> dict[str, str | None]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
-    ``pageable_copy_env``, the two ROCr switches that select driver-owned GTT
-    for pinned allocations, and under DWDP the SDMA engine choice below.
-
-    Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
-    launcher set it: with the driver's per-pair recommended engine, a GPU
-    pulling experts from several peers can put two of the pulls on one SDMA
-    engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
-    affected.
+    ``pageable_copy_env`` and the two ROCr switches that select driver-owned
+    GTT for pinned allocations.
 
     Without ``ROCPROFILER_REGISTER_LIBRARY`` and
     ``HSA_TOOLS_ROCPROFILER_V1_TOOLS``: with rocprofiler-sdk (ROCm 10.3), a
@@ -207,8 +198,6 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str | None]:
         env[_USERPTR_FOR_PAGED_MEM_ENV] = userptr
     if svm is not None:
         env[_SVM_FOR_PAGED_MEM_ENV] = svm
-    if dwdp:
-        env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
     return env
 
 

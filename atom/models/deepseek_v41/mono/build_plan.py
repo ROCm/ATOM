@@ -310,6 +310,14 @@ class StepPlan:
         """The MoE's widths and ranks (every DP attention rank's rows)."""
         return Dims(self.tp * self.moe_tp, self.ep, self.moe_tp > 1)
 
+    def widths(self, sizes) -> list[int]:
+        """The widths of steps of ``sizes`` rows this plan runs, sorted: each
+        within its widest step, the DSpark draft's down to whole blocks."""
+        block = self.block_rows
+        if not block:
+            return sorted({s for s in sizes if 0 < s <= self.max_rows})
+        return sorted({min(s, self.max_rows) // block * block for s in sizes} - {0})
+
     def peer_key(self, s: int) -> PeerKey:
         """An s-row step's peer layout (``peer_layout``), every launch's: the
         runner's buffer and what the step zeroes of it; the race records'

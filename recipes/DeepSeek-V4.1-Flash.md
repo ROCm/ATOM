@@ -26,7 +26,8 @@ The reference revision is `dba1be0a40aa45a94ad051997016db3960a90277`, AITER is
 pinned to `a53213dc474521a52ace1cecc079b70e3a0afafb` (it was
 `2039d2b96cd547ebc52f8d55f5f29ec1b8290796` until the
 [gfx942 (MI308X)](#gfx942-mi308x) section; the other sections' numbers predate
-the change), and Engram builds on
+the change; gfx1250 needs a newer AITER, see
+[gfx1250 (MI455X)](#gfx1250-mi455x)), and Engram builds on
 ROCm/ATOM PR #2185. The primary deployment scope is TP4 with whole-expert EP
 on MI355X GPUs. For measured TP2/TP4 no-EP, level-3 FULL AgentX performance,
 see the [AgentX benchmark recipe](DeepSeek-V4.1-Flash-Agentic.md), using
@@ -159,10 +160,14 @@ DSpark, and at DEP4 (EP + DP attention). On gfx1250 its FP8 linears, the grouped
 - FP8 index scoring: `flydsl_fp8_paged_mqa_logits`, over the same packed,
   preshuffled 8-row-page cache.
 
-gfx1250 needs a newer AITER than the pin above, one with
-[#10032](https://github.com/ROCm/aiter/pull/10032): its mxfp8_32 GEMM takes an N
-that is a multiple of 32 but not of 128, and its all-gather falls back when the
-custom communicator is unusable.
+gfx1250 needs a newer AITER than the pin above, at least
+`c1dc1e6400288576b9390043524a39db2407c1f5` (which includes
+[#10032](https://github.com/ROCm/aiter/pull/10032) — its mxfp8_32 GEMM takes an
+N that is a multiple of 32 but not of 128, and its all-gather falls back when
+the custom communicator is unusable — and
+[#10359](https://github.com/ROCm/aiter/pull/10359), whose fused `gate_up`
+SwiGLU + MXFP8 quant names the shared expert imports at construction; building
+V4.1 on gfx1250 against an older AITER fails with an `ImportError`).
 
 What differs from gfx950:
 
