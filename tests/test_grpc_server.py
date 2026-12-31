@@ -3094,6 +3094,8 @@ def test_prepare_holds_a_decode_legs_tool_calls_and_no_prefills(
         engine.config.kv_transfer_config = connector
         servicer = chat(engine)
         monkeypatch.setattr(api_server, "tool_call_parser_cls", KimiK3Parser)
-        answer = _prepare(servicer, structured, kv_transfer_params_json=leg).sampling
+        response = _prepare(servicer, structured, kv_transfer_params_json=leg)
+        assert response.WhichOneof("response") == "sampling"
+        answer = response.sampling
         assert (answer.json_schema == TOOL_CALL_GRAMMAR_SCHEMA) is held
         assert len(engine.grammars) == held
