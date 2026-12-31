@@ -171,7 +171,8 @@ def test_idle_device_poll_has_no_snapshot_or_response(monkeypatch, enabled):
     output = Queue()
     utility = EngineUtilityHandler(manager, output)
     utility.push_metrics(scheduler_metrics=False)
-    assert calls == ([(("poll_forward_metrics",), {})] if enabled else [])
+    # The route counts publish on this poll whether or not the timer is on.
+    assert calls == [(("poll_forward_metrics",), {})]
     assert output.empty()
 
 

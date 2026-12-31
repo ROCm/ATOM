@@ -61,7 +61,6 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
-from atom.metrics.dispatch import ForwardDispatchMetrics
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -1013,24 +1012,6 @@ def _step_sampling(
     )
 
 
-def _engine_role(config) -> str:
-    if not config.enable_rapidserve:
-        return "default"
-    return "decode" if config.disagg_is_decode else "prefill"
-
-
-def _dispatch_metrics(config, rank: int) -> ForwardDispatchMetrics | None:
-    """Graph-or-eager per real forward, counted on TP rank 0 only, so a count
-    is steps, not steps times TP ranks."""
-    if rank != 0:
-        return None
-    return ForwardDispatchMetrics(
-        dp_rank=config.parallel_config.data_parallel_rank,
-        pp_rank=config.parallel_config.pipeline_parallel_rank,
-        engine_role=_engine_role(config),
-    )
-
-
 def build_argmax_verify_picks(lm_head, runner) -> tuple[ArgmaxVerifyHead, int] | None:
     """Build ATOM's Triton greedy verify picks on ``lm_head`` for ``runner``,
     returning ``(picks, max_num_tokens)`` or ``None`` when speculative
@@ -1067,10 +1048,8 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
-    # Set after the initialization warmup (`__init__`); None until then.
-    dispatch_metrics: ForwardDispatchMetrics | None = None
-    # `_tr_hybrid_active()`, decided once with `dispatch_metrics`.
-    _dispatch_tr_hybrid = False
+    # Installed after the initialization warmup (`__init__`); None until then.
+    gpu_forward_metrics: GPUForwardMetrics | None = None
     # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
     # safe: no step override, no step preparation hook, no served step, no output settle.
     _step_override = None
@@ -1385,17 +1364,21 @@ class ModelRunner:
         # Install after initialization warmup, which is not request traffic.
         # Graph capture runs later via RPC and bypasses run_model, so its
         # timing decorator does not run during capture.
+        # Route counts on TP rank 0 always; device timing opt-in on every rank.
         self.gpu_forward_metrics = None
-        if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER:
+        timed = envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
+        if timed or self.rank == 0:
             self.gpu_forward_metrics = GPUForwardMetrics(
-                lambda: torch.cuda.Event(enable_timing=True),
+                (lambda: torch.cuda.Event(enable_timing=True)) if timed else None,
                 dp_rank=config.parallel_config.data_parallel_rank,
                 pp_rank=config.parallel_config.pipeline_parallel_rank,
                 tp_rank=self.rank,
-                engine_role=_engine_role(config),
+                engine_role=(
+                    ("decode" if config.disagg_is_decode else "prefill")
+                    if config.enable_rapidserve
+                    else "default"
+                ),
             )
-        self.dispatch_metrics = _dispatch_metrics(config, self.rank)
-        self._dispatch_tr_hybrid = self._tr_hybrid_active()
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -3976,6 +3959,9 @@ class ModelRunner:
         # Single canonical shape check; contract owned by ForwardMode, which
         # short-circuits only on prefill. The padded step is the one it is for.
         forward_mode.assert_shape_contract(input_ids, forward_context.attn_metadata)
+        metrics = getattr(self, "gpu_forward_metrics", None)
+        if metrics is not None:
+            metrics.begin(batch, is_prefill)
 
         # Profiler label. Kind (prefix) distinguishes real/dummy and
         # eager/cudagraph; `tbo=1` marks a step that ran TBO ubatches; `tok`
@@ -4037,15 +4023,12 @@ class ModelRunner:
             if self._served is not None:
                 return None
 
-        # After the override: a step it served ran neither path, so it is
-        # left out. A request-graph replay is counted after it, as it ran.
-        if not forward_mode.use_cudagraph or self._dispatch_tr_hybrid:
-            self._record_target_dispatch(batch)
-
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
             # peer prefill / bs above the largest captured graph). Either may
             # still replay a token graph (`ForwardMode.token_graph`).
+            if metrics is not None:
+                metrics.count_target(forward_mode.token_graph)
             with record_function(label):
                 if forward_mode.running_tokens > forward_mode.scheduled_tokens:
                     input_ids, positions = self._padded_inputs(forward_mode)
@@ -4198,6 +4181,8 @@ class ModelRunner:
                 if self._tr_hybrid_active():
                     # Replays its token graph when the step settled on one
                     # (`ForwardContext.tr_graph`).
+                    if metrics is not None:
+                        metrics.count_target(forward_mode.token_graph)
                     _ids, _pos = self._padded_inputs(forward_mode)
                     model_output = self.model(_ids, _pos)
                     # model_output is always a plain Tensor; drafter aux capture
@@ -4209,36 +4194,14 @@ class ModelRunner:
                         running_bs, forward_context.attn_metadata.max_seqlen_q
                     )
                 )
-                self._record_target_dispatch(
-                    batch, ran_eagerly=self.req_graph.ran_eagerly
-                )
+                # A request graph that ran the step eagerly counted it already.
+                if metrics is not None:
+                    metrics.count_target(True)
                 # Drafter aux buffers (if any) refresh on replay: their in-place
                 # copy ops were captured into the graph.
                 hidden_states = self.forward_vars["outputs"][:running_tokens]
 
         return hidden_states
-
-    def _record_target_dispatch(
-        self, batch, unpadded: bool = False, ran_eagerly: bool = False
-    ) -> None:
-        """Count a real target forward of the current step in
-        `dispatch_metrics` (TP rank 0). `unpadded`: the caller runs the
-        scheduled tokens without padding them to the step's token bucket, so
-        a padded bucket's recording cannot replay. `ran_eagerly`: the request
-        graph ran this step eagerly instead (`ReqGraph.ran_eagerly`)."""
-        dispatch_metrics = self.dispatch_metrics
-        if dispatch_metrics is None or batch is None or batch.is_dummy_run:
-            return
-        context = get_forward_context().context
-        if context.scheduled_bs > 0:
-            mode = context.forward_mode
-            dispatch_metrics.record(
-                "target",
-                context.is_prefill,
-                mode.replays_graph(self._dispatch_tr_hybrid)
-                and not ran_eagerly
-                and not (unpadded and mode.running_tokens > mode.scheduled_tokens),
-            )
 
     def _bind_step_override(self) -> None:
         """Bind a ``StepOverrideModel``'s runner and optional ``prepare_step`` hook once. The hook is kept only when
@@ -5262,21 +5225,6 @@ class ModelRunner:
         # the pass rewrites the buffers the previous step's draft ids may
         # still be read from; a forward later, that copy is long done
         self.tokenID_processor.await_draft_ids_copy(torch.cuda.current_stream())
-        dispatch_metrics = self.dispatch_metrics
-        if (
-            dispatch_metrics is not None
-            and not align_only
-            and not batch.is_dummy_run
-            and batch.req_ids
-            # the whole-step override already drafted; `propose` returns them
-            and self._served is None
-        ):
-            # Read before `propose`, which retargets the context to the block.
-            dispatch_metrics.record(
-                "draft",
-                forward_context.context.is_prefill,
-                self.drafter.draft_replays(forward_context.context.running_bs),
-            )
         draft_token = self.drafter.propose(
             target_token_ids=input_ids,
             target_positions=positions,

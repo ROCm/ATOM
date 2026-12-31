@@ -174,15 +174,16 @@ worker.
 
 ### Forward dispatch
 
-Counted on TP rank 0 of each DP rank and of each PP stage, always on.
+Counted on TP rank 0 of each DP rank and of each PP stage, always on, and
+published once per metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`).
 Labels: `dp_rank`, `pp_rank`, `engine_role`, `model`, `phase`, `cudagraph`.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:forward_steps` | Counter, forwards | Real forwards (no dummy steps). `model="target"`: the target forward, `cudagraph="true"` when it replayed a token-graph bucket or, outside TR_HYBRID, a captured request graph (`ForwardMode.replays_graph`); a request graph that runs the step eagerly instead counts as `false` (`ReqGraph.ran_eagerly`). A prefill is judged by its token-graph bucket alone, so a prefill in which the model replays its own request-bucket recording still counts as `false`. `model="draft"`: one observation per proposal, not per draft pass; `cudagraph="true"` when the drafter declares recordings and every one is recorded at the step's batch (`Drafter.draft_replays`). Draft work outside the declared passes is not covered by the label and may run eagerly (for example `EagleProposer`'s first draft step with `mtp_k >= 2`; `DSparkProposer.compute_draft_kv` replays its own recordings where the draft supports them), so a `draft`, `cudagraph="true"` proposal can still run eager work. `phase` is the target step's: a mixed prefill+decode step counts as `prefill`. Startup warmup, capture and the mixed-mode memory profile and cache warmup are not counted, nor is a step a whole-step override (`StepOverrideModel`) serves. Every PP stage counts the target forward; only the last stage drafts. |
+| `atom:forward_steps` | Counter, forwards | Real forwards (not dummy or empty steps), counted where the runner takes the route. `model="target"`: the step's target forward; `cudagraph="true"` when it replayed a token-graph bucket or a captured request graph, `false` when it ran eagerly, including a request graph that runs the step eagerly instead. A prefill is judged by its token-graph bucket alone, so a prefill in which the model replays its own request-bucket recording still counts as `false`. `model="draft"`: each declared draft pass a real step runs (including a draft run only for the DP collectives), `true` when it replayed its recording. Draft work outside the declared passes is not counted (for example `EagleProposer`'s first draft step with `mtp_k >= 2`, and `DSparkProposer.compute_draft_kv`). `phase` is the target step's: a mixed prefill+decode step counts as `prefill`. Startup warmup, capture and the mixed-mode memory profile and cache warmup are not counted, nor is the target of a step a whole-step override (`StepOverrideModel`) serves; draft passes the runner's drafter still runs for such a step are. Every PP stage counts the target forward; only the last stage drafts. |
 
-`atom:forward_steps_total{model="target",phase="decode",cudagraph="false",pp_rank="0"}`
-is the number of eager decode steps.
+`sum(atom:forward_steps_total{model="target",phase="decode",cudagraph="false",pp_rank="0"})`
+is the number of eager decode steps, summed over `dp_rank` and `engine_role`.
 
 ### Prefix cache and KV reuse
 
@@ -332,7 +333,6 @@ it on the event loop before rendering in a worker thread.
 | `entrypoints/openai/request_timing.py` | Request lifecycle timing and generated-output detection. |
 | `entrypoints/openai/streaming_dispatch.py` | Streaming delivery, observation timing and live stream silence. |
 | `metrics/scheduler.py` | Scheduler observations using standard Histograms. |
-| `metrics/gpu.py` | Bounded device-event lifecycle and standard Histograms. |
-| `metrics/dispatch.py` | Graph-or-eager count of each real forward (`atom:forward_steps`). |
+| `metrics/gpu.py` | Graph-or-eager count of each real forward (`atom:forward_steps`), bounded device-event lifecycle and standard Histograms. |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |

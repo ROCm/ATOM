@@ -428,16 +428,8 @@ class Drafter(abc.ABC):
 
     def _build_draft_graphs(self) -> None:
         self.draft_graphs: tuple[DraftGraph, ...] = tuple(
-            pass_.bind(self.config, self.device)
+            pass_.bind(self.config, self.device, self.runner)
             for pass_ in self._declare_draft_graphs()
-        )
-
-    def draft_replays(self, running_bs: int) -> bool:
-        """Whether a draft at the agreed batch `running_bs` replays every
-        declared pass from its recording. False for a flavor that declares
-        none: its passes all run eagerly."""
-        return bool(self.draft_graphs) and all(
-            g.is_captured(running_bs) for g in self.draft_graphs
         )
 
     def warmup_draft_graphs(self, build_context, end_trace=None) -> None:

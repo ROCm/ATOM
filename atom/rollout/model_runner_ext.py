@@ -389,9 +389,14 @@ class RLHFModelRunner(
         context = forward_context.context
 
         if context.is_prefill:
-            # `self.model` below gets the scheduled ids, not the padded bucket.
-            self._record_target_dispatch(batch, unpadded=True)
             metrics = self.gpu_forward_metrics
+            if metrics is not None:
+                # `self.model` gets the scheduled ids: a padded bucket can't replay.
+                mode = context.forward_mode
+                metrics.begin(batch, True)
+                metrics.count_target(
+                    mode.token_graph and mode.running_tokens == mode.scheduled_tokens
+                )
             with metrics.measure(batch) if metrics is not None else nullcontext():
                 positions = context.positions
                 if getattr(self, "_use_hook_capture", False):

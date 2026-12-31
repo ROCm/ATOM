@@ -722,9 +722,6 @@ class ReqGraph(TokenGraph):
     _record = staticmethod(_record_whole)
     # Its own set, so request buckets stay out of `captured_sizes`.
     _live: ClassVar["weakref.WeakSet[ReqGraph]"] = weakref.WeakSet()
-    # Whether the last `replay` ran the forward eagerly instead; set by a
-    # subclass that can fall back, read by the runner's dispatch count.
-    ran_eagerly = False
 
 
 class FixedGraph:

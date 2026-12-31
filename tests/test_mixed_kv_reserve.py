@@ -132,7 +132,6 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         pool_plan=SimpleNamespace(paged_entries=54513),
         warmup_max_tokens=lambda: 16384,
         gpu_forward_metrics=object(),
-        dispatch_metrics=object(),
         tokenID_processor=SimpleNamespace(
             clean=lambda: events.append("clean"), is_pd_producer=False
         ),
@@ -150,7 +149,6 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         # Every later priming step must retain the preceding steps' cache.
         assert memory["reserved"] == 103 + len(observed)
         assert runner.gpu_forward_metrics is None
-        assert runner.dispatch_metrics is None
         assert runner._dynamic_chunking._calibrator is None
         assert runner.pool_plan.paged_entries == 54513
         pool.fill_(42)
@@ -164,7 +162,6 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
 
     runner.forward = forward
     original_metrics = runner.gpu_forward_metrics
-    original_dispatch = runner.dispatch_metrics
     original_calibrator = runner._dynamic_chunking._calibrator
     if fail_forward:
         with pytest.raises(RuntimeError, match="synthetic forward failed"):
@@ -185,7 +182,6 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     assert events[0] == "empty" and events.count("empty") == 1
     assert pool.data_ptr() == original_ptr and not pool.any()
     assert runner.gpu_forward_metrics is original_metrics
-    assert runner.dispatch_metrics is original_dispatch
     assert runner._dynamic_chunking._calibrator is original_calibrator
     assert verify.ell_by_req == {}
     assert events[-2:] == ["clean", "reset"]
@@ -327,7 +323,6 @@ def test_budget_and_serving_prime_the_same_sequence(
         pool_plan=SimpleNamespace(paged_entries=1024),
         warmup_max_tokens=lambda: 64,
         gpu_forward_metrics=None,
-        dispatch_metrics=None,
         tokenID_processor=SimpleNamespace(clean=clean, is_pd_producer=False),
         attn_metadata_builder=SimpleNamespace(
             temporary_profile_cache=temporary_pool,
@@ -1428,7 +1423,6 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
 
     def forward(self, batch):
         assert runner.gpu_forward_metrics is None
-        assert runner.dispatch_metrics is None
         assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
         modes.append((config.enable_tbo, config.enable_tbo_decode))
@@ -1499,7 +1493,6 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     runner.__dict__.update(
         config=config,
         gpu_forward_metrics=object(),
-        dispatch_metrics=object(),
         max_bs=4,
         block_size=1,
         warmup_max_tokens=lambda: token_budget,
@@ -1532,7 +1525,6 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     )
 
     original_metrics = runner.gpu_forward_metrics
-    original_dispatch = runner.dispatch_metrics
     if fail_unsplit:
         with pytest.raises(RuntimeError, match="unsplit forward failed"):
             mixed_profile.profile_mixed_memory(runner)
@@ -1567,7 +1559,6 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         assert observed[-len(prime_shapes)] == 100
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
-    assert runner.dispatch_metrics is original_dispatch
     assert observed
     assert verify._ell_pending == []
     assert verify.ell_by_req == {}
