@@ -2118,7 +2118,7 @@ class ModelRunner:
         self.h2d_groups = self._h2d_groups[self._fv_idx]
 
     def _arm_lossless(self, config) -> None:
-        """Wire an armed lossless DSpark draft to this runner, after load and
+        """Wire an armed lossless draft to this runner, after load and
         before any warmup, capture or KV cache sizing: the draft gets the
         sampled op's work for the head it shares with the target and reads
         the target's own temperatures and filters
@@ -2144,16 +2144,6 @@ class ModelRunner:
                 # build too.
                 num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
-        elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
-            # Without a drafter there is no draft to sample, and a DSpark
-            # drafter says why it did not arm (`DSparkLossless.arm`).
-            drafter = getattr(self, "drafter", None)
-            if drafter is not None and not getattr(drafter, "is_block_drafter", False):
-                logger.warning(
-                    "ATOM_SPEC_LOSSLESS_SAMPLING is set but only a DSpark drafter "
-                    "arms it; this engine (%s) samples and verifies as without it.",
-                    type(drafter).__name__,
-                )
 
     def build_h2d_slot(self, variables, event, *, partial=False):
         owner = PublicationOwner(self.device, event, registry=self.publication_registry)
