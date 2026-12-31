@@ -16,7 +16,12 @@ from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.engine_utility import EngineUtilityHandler
-from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
+from atom.model_engine.scheduler import (
+    KV_NOT_ARRIVED,
+    DecodeScheduler,
+    PrefillScheduler,
+    Scheduler,
+)
 from atom.model_engine.sequence import Sequence, SequenceStatus, new_block_table
 
 
@@ -497,7 +502,7 @@ def test_failed_pd_transfer_does_not_record_successful_cache_admission():
     scheduler._count_inflight_load(seq)
     scheduler._update_from_kv_xfer_finished(KVConnectorOutput(failed_recving={seq.id}))
     # The request is aborted, not prefilled here, and counts no PD hit.
-    assert seq.leave_reason == "aborted"
+    assert seq.leave_reason == KV_NOT_ARRIVED
     assert scheduler.take_rejected() == [seq]
     assert scheduler.engine_stats.total_requests == 0
     assert scheduler.engine_stats.total_full_tokens == 0

@@ -30,6 +30,7 @@ from atom.model_engine.prefill_delayer import (
 from atom.model_engine.scheduler import (
     ScheduledBatch,
     ScheduledBatchOutput,
+    KV_NOT_ARRIVED,
     Scheduler,
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
@@ -574,7 +575,8 @@ class TestSchedule:
         )
 
         assert seq.status == SequenceStatus.FINISHED
-        assert seq.leave_reason == "aborted"
+        # A server abort, which the router retries, not an empty 200.
+        assert seq.leave_reason == KV_NOT_ARRIVED
         assert sched.take_rejected() == [seq]
         assert seq not in sched.waiting
         assert sched.failed_recving_kv_req_ids == []

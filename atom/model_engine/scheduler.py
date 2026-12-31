@@ -71,7 +71,7 @@ from atom.model_engine.prefill_order import (
     choose_prefill_order,
 )
 from atom.model_engine.queue_retention import WaitingRetention
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import SERVER_ABORT_REASON, RequestOutput
 from atom.model_engine.sequence import (
     Replay,
     Sequence,
@@ -96,6 +96,9 @@ if TYPE_CHECKING:
     from atom.model_engine.prefill_delayer import PrefillDelayer
 
 logger = logging.getLogger("atom")
+
+# Why a decode request whose P/D KV receive failed ends (`_abort_failed_remote_receive`).
+KV_NOT_ARRIVED = SERVER_ABORT_REASON + "its KV did not arrive"
 
 _DYNAMIC_CHUNKING_SUPPLY_WINDOW = 16
 _NO_MEDIA_REJECTION = "unschedulable: image decode leg has no media"
@@ -4725,7 +4728,11 @@ class Scheduler:
         return ended
 
     def _abort_failed_remote_receive(self, req_id) -> None:
-        """End a request whose P/D KV receive failed, as aborted.
+        """End a request whose P/D KV receive failed, as a server abort.
+
+        `server_abort: ...` answers the client 503 (gRPC OVERLOADED), which the
+        router retries; a plain `aborted` was an HTTP 200 with
+        empty text that nobody retried.
 
         Decode is sized and compiled for decode, so a failed P/D transfer must
         not turn into a potentially unbounded local prefill. This also applies
@@ -4754,7 +4761,7 @@ class Scheduler:
         logger.error("KV receive failed for request %s; aborting it", req_id)
         self.waiting.remove(seq)
         seq.status = SequenceStatus.ABORTED
-        self._finish_rejected_waiting(seq)
+        self._finish_rejected_waiting(seq, KV_NOT_ARRIVED)
         # This failure is the terminal report the abort waits for.
         self._finish_aborted_load_cleanup(seq.id)
 
