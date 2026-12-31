@@ -362,6 +362,11 @@ jobs:
             && matrix.model_name == 'DeepSeek-V4.1-Flash DSpark'
             && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-V4.1-Flash DSpark]')
             && contains(github.event.pull_request.body, '[v41-b1-split]') }}
+      # Concurrency waves for a profiled Qwen case, see probe_shapes.py.
+      ATOM_CONC_WAVES: >-
+        ${{ startsWith(matrix.model_name, 'Qwen')
+            && contains(github.event.pull_request.body, '[kernel-shapes-conc]')
+            && '8,64,256' || '' }}
       CONTAINER_NAME: atom_test_${{ strategy.job-index }}
 
     steps:
@@ -930,16 +935,20 @@ jobs:
           fi
           docker exec "$CONTAINER_NAME" bash -l .github/scripts/profile_v41_b1.sh "$model_path"
 
+      # [kernel-shapes-conc] in the PR body replaces a Qwen profile's B1 probe
+      # with 8k1k waves of 8, 64 and 256 concurrent requests, each in its own
+      # trace, on the same server launch (CUDA graphs on): the chunked prefill
+      # and mixed steps a single request never reaches.
       - name: Profile a bounded synthetic workload
         if: success() && env.COLLECT_PR_SHAPES == 'true'
-        timeout-minutes: ${{ env.V41_B1_SPLIT == 'true' && 55 || 12 }}
+        timeout-minutes: ${{ (env.V41_B1_SPLIT == 'true' && 55) || (env.ATOM_CONC_WAVES != '' && 90) || 12 }}
         env:
           ATOM_8K1K_PROBE: >-
             ${{ env.V41_B1_SPLIT == 'true' || matrix.model_name == 'DeepSeek-R1-0528-FP4'
                 || matrix.model_name == 'DeepSeek-R1-0528-FP4 MTP'
                 || startsWith(matrix.model_name, 'Qwen') }}
         run: |
-          docker exec -e ATOM_8K1K_PROBE -e V41_B1_SPLIT "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
+          docker exec -e ATOM_8K1K_PROBE -e V41_B1_SPLIT -e ATOM_CONC_WAVES "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
 
       - name: Copy profiler files before container cleanup
         if: always() && env.COLLECT_PR_SHAPES == 'true'

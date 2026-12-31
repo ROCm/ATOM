@@ -24,6 +24,8 @@ GEMM = re.compile(
     r"gemm|(?:^|::)(?:linear|mm|addmm|bmm|_scaled_mm|matmul)$", re.IGNORECASE
 )
 MARKER = re.compile(r"(?:eager_)?(prefill|decode|draft_kv|propose_[\w]+)\[")
+FORWARD = re.compile(r"ATOM::forward tokens=(\d+) prefill=(\d+) decode=(\d+)")
+CONC = re.compile(r"conc_(\d+)_")
 RANK = re.compile(r"(?:pp\d+_)?(?:rank_\d+|dp\d+_tp\d+)$")
 KEYS = ["config", "M", "N", "K", "A_dtype", "W_dtype", "O_dtype"]
 
@@ -50,7 +52,9 @@ def metadata(name, fallback):
     rank = parts[index] if index >= 0 else ""
     cfg = parts[index - 1] if index > 0 else fallback
     if "capture_traces" not in parts and "_bs_" not in parts[-1]:
-        return cfg, rank, "runtime", "", ""
+        # probe_shapes.py prefixes a concurrency wave's traces with conc_<N>_.
+        conc = CONC.match(parts[-1])
+        return cfg, rank, f"runtime_c{conc[1]}" if conc else "runtime", "", ""
     stem = parts[-1]
     bs = re.search(r"(?:^|_)bs_(\d+)", stem)
     q = re.search(r"_q_(\d+)", stem)
@@ -257,6 +261,7 @@ def parse_trace(stream, v41_stats=None):
     phases = defaultdict(list)
     ops = defaultdict(list)
     signatures = Counter()
+    forwards = Counter()
     kernels = 0
     shaped = 0
     events = json.load(stream)["traceEvents"]
@@ -275,6 +280,8 @@ def parse_trace(stream, v41_stats=None):
         if e.get("ph") != "X" or cat not in ("cpu_op", "user_annotation"):
             continue
         name = e.get("name", "")
+        if cat == "user_annotation" and (step := FORWARD.fullmatch(name)):
+            forwards[tuple(map(int, step.groups()))] += 1
         if cat == "cpu_op" and not GEMM.search(name):
             continue
         tid = e["pid"], e["tid"]
@@ -307,7 +314,7 @@ def parse_trace(stream, v41_stats=None):
                 nested[cpu[i][2]] = None
             i += 1
         rows[shape, module, phase, " > ".join(nested)] += 1
-    return rows, kernels, shaped, signatures, links
+    return rows, kernels, shaped, signatures, links, forwards
 
 
 def grouped():
@@ -321,6 +328,7 @@ def run(path, out, config, require_profile=False, verify_v41_b1=False):
     counts = Counter()
     operators = defaultdict(lambda: [set(), set(), set(), 0])
     gpu_inputs = Counter()
+    steps = Counter()
     runs = 0
     failed = 0
     with (
@@ -366,7 +374,11 @@ def run(path, out, config, require_profile=False, verify_v41_b1=False):
         for name, stream in sources(path):
             cfg, rank, kind, bs, q = metadata(name, config or path.stem)
             stats = v41[rank] if verify_v41_b1 and kind == "runtime" else None
-            rows, kernels, shaped, signatures, links = parse_trace(stream, stats)
+            rows, kernels, shaped, signatures, links, forwards = parse_trace(
+                stream, stats
+            )
+            for step, hits in forwards.items():
+                steps[(cfg, kind, rank, *step)] += hits
             linked = 0
             linked_dims = 0
             for pair, hits in links.items():
@@ -390,7 +402,7 @@ def run(path, out, config, require_profile=False, verify_v41_b1=False):
                 if q:
                     item[2].add(int(q))
                 item[3] += hits
-            if kind == "runtime":
+            if kind.startswith("runtime"):
                 runs += 1
                 print(
                     f"{rank}: {kernels} kernels, {linked} linked to CPU ops, "
@@ -422,10 +434,14 @@ def run(path, out, config, require_profile=False, verify_v41_b1=False):
             )
             for (shape, module, phase, cpu), n in sorted(rows.items()):
                 key = (cfg, *shape)
-                phase = phase if kind == "runtime" else ""
+                phase = phase if kind.startswith("runtime") else ""
                 details.writerow([*key, kind, phase, rank, bs, q, module, cpu, n, name])
                 info = summary[key]
-                info[0].add(phase if kind == "runtime" else kind)
+                info[0].add(
+                    f"{kind}:{phase}"
+                    if kind.startswith("runtime_c")
+                    else phase if kind == "runtime" else kind
+                )
                 if bs:
                     info[1].add(int(bs))
                 info[2].add(rank)
@@ -434,7 +450,7 @@ def run(path, out, config, require_profile=False, verify_v41_b1=False):
                 )
                 if cpu:
                     info[4].update(cpu.split(" > "))
-                info[5 if kind == "runtime" else 6] += n
+                info[5 if kind.startswith("runtime") else 6] += n
     with (out / "linear_shapes.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
@@ -479,6 +495,23 @@ def run(path, out, config, require_profile=False, verify_v41_b1=False):
         )
         for pair, count in sorted(gpu_inputs.items()):
             writer.writerow([*pair, count])
+    # Each forward step a runtime trace holds: its token count and how many
+    # sequences were in prefill and in decode (a mixed step has both).
+    with (out / "forward_steps.csv").open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "config",
+                "source",
+                "rank",
+                "tokens",
+                "prefill_seqs",
+                "decode_seqs",
+                "steps",
+            ]
+        )
+        for step, count in sorted(steps.items()):
+            writer.writerow([*step, count])
     if verify_v41_b1:
         verify_v41(out, v41)
     if not operators:
