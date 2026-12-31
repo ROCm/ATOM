@@ -16,7 +16,7 @@ is not reported (file mtimes would catch it, but would flag every module of a JI
 older than a fresh clone). Read-only: nothing is rebuilt,
 moved or changed. An AITER without a git checkout (installed in an image) is not
 checked. Listing the modules' sources and the three git calls for all of them share a
-time budget; what it leaves unchecked is counted in the closing log line.
+time budget; what it leaves unchecked is counted in the summary log line.
 """
 
 import datetime
@@ -130,9 +130,9 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
 
 
 def check_aiter_jit(config, rank):
-    """Warns once a machine, from its first device's process, about every stale
-    AITER JIT module; returns their names. A config without the pipeline or local
-    rank fields (a test's stand-in) skips it with a debug line."""
+    """Warns, from the first device's process of each server on a machine, about
+    every stale AITER JIT module; returns their names. A config without the pipeline
+    or local rank fields (a test's stand-in) skips it with a debug line."""
     try:
         from atom.config import local_device_index
 
