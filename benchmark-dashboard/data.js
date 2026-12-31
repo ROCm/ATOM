@@ -1,211 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798690265331,
+  "lastUpdate": 1798695581131,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "email": "ygan@amd.com",
-            "name": "Pleaplusone",
-            "username": "ganyi1996ppo"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "0f6c260e3137bf27fd6154f9598b9eeb5639182c",
-          "message": "[MiniMax-M3] TP MegaMoE: pick the decode-size chain by row count only (DSpark taps, last layer) (#4296)\n\n## Motivation\n\nUnder `--moe-backend mega` at TP4, a TP MegaMoE block runs decode-size\nsteps (8-128 rows, `MegaMoeTP.small_ok`) on aiter's small chain instead\nof the persistent MegaMoE kernel, but only when no forward hook was\ninstalled. A DSpark tap on the layer, or a pre-hook on the next layer,\nforced the kernel on every step. The last layer had no pair at all. So\nwith the M3.1 DSpark drafter (taps `[3, 17, 31, 45, 59]`), those 5\nlayers stayed on MegaMoE at every batch size, and each tap paid an extra\nbf16 add and an unfused norm.\n\n## Change\n\nThe row count (and TBO) alone now pick the path. Kernel choice stays in\naiter (`small_ok`).\n\n- `MiniMaxM3MoE.tp_small_rows` no longer checks hooks. A forward\npre-hook on the paired next layer would read the TP-partial output; its\ndocstring says this is unsupported (no M3 producer registers one).\n- A tapped TP MegaMoE layer that is paired with the next norm records\nnothing on its own forward. The paired norm's residual out is the\nlayer's output plus its residual, all-reduced on both kinds of step, and\n`_fire_paired_tap` hands it, as `GatheredLayerOutput` (the convention SP\nprefill already uses), only to the layer's forward hooks marked\n`takes_summed_output`: the DSpark tap (`install_aux_taps`) and\nTorchSpec's hidden-state export. Every other hook (e.g. the forward\ndump) runs once, on the layer's own output. The tap does no all-reduce\nand no add.\n- On the last PP stage, the last layer pairs with the final norm, which\nthen runs through `tp_mega_next_norm`.\n\nModel directory, plus the one-line `takes_summed_output` marker on the\ntwo shared hook builders (`atom/spec_decode/drafter.py`,\n`atom/rollout/model_runner_ext.py`). No new env knobs.\n\nMeasurements (decode step time, kernel accounting, GSM8K) are in a PR\ncomment.\n\n## Tests\n\n`tests/test_minimax_m3_tp_mega.py` covers the hooked layer, the deferred\ntap (it asserts the tap gets the norm's residual out, not its normed\noutput, and that an unmarked hook runs once per step), pairing with the\nfinal norm (including `tp_mega_next_norm` on a block paired with it),\nand an earlier PP stage.\n\n## Dependencies\n\nNone. `MegaMoeTP.small_ok` / `forward_small` are in aiter main under\n`aiter.ops.flydsl` (not a public aiter API yet);\n`fused_allreduce_gemma_rms_norm(_quant)` are ATOM's\n(`atom/model_ops/layernorm.py`).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
-          "timestamp": "2026-12-10T10:24:18+08:00",
-          "tree_id": "ee399f6fa16699cbb4c8bb132cdc28ac208a2b7b",
-          "url": "https://github.com/ROCm/ATOM/commit/0f6c260e3137bf27fd6154f9598b9eeb5639182c"
-        },
-        "date": 1796871589362,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM::DeepSeek-R1-0528 MTP accuracy (GSM8K)",
-            "value": 0.9447,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9393 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528 MTP MTP acceptance (%)",
-            "value": 67.3,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9393 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528 MTP avg toks/fwd (tok/fwd)",
-            "value": 3.02,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 accuracy (GSM8K)",
-            "value": 0.9409,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9348 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP accuracy (GSM8K)",
-            "value": 0.9371,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9325 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP MTP acceptance (%)",
-            "value": 64.54,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9325 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP avg toks/fwd (tok/fwd)",
-            "value": 2.94,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::DeepSeek-V4.1-Flash DSpark accuracy (GSM8K)",
-            "value": 0.9189,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9181 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
-          },
-          {
-            "name": "ATOM::DeepSeek-V4.1-Flash DSpark MTP acceptance (%)",
-            "value": 49.22,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9181 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
-          },
-          {
-            "name": "ATOM::DeepSeek-V4.1-Flash DSpark avg toks/fwd (tok/fwd)",
-            "value": 3.46,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::GLM-5.3-Flash-kpool-16shot accuracy (GSM8K)",
-            "value": 0.9704,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.94 | Baseline: 0.9682 | BaselineModel: zai-org/GLM-5.3-Flash | BaselineNote: Guards the POOLED (kpool) indexer path. 16-shot prompts run 1939-3591 tokens (mean 2728), so all but one of the 1319 questions exceed index_topk=2048 and pooled scoring plus pooled top-k decide what the model attends to. The GLM-5.3-Flash entry above does NOT cover this: at or below index_topk the indexer selects every token, attention_mla runs dense, and the pooled selection is computed but never used -- a short-context score only shows the pooled writes did no harm. KV is fp8: aiter's bf16 MLA decode misreads KV past 4 GiB inside a layer (ROCm/ATOM#3120), which a long-running server reaches and a GSM8K run does not. fp8 measured 2026-11-10 with this exact command: flexible-extract 0.9682 and 0.9697 over two runs. bf16, measured 2026-08-28: flexible-extract=0.9659, strict-match=0.9666, matching the 0.9682/0.9689 of the dense 3-shot entry within run-to-run spread (two runs of identical code disagree on ~28 of 1319 questions in each direction). Needs --max-model-len 8192, not 4096: lm_eval samples its shots at random, the longest prompt is 3591 tokens, and 3591 + max_gen_toks 512 overflows a 4096 cap -- 4 requests then 400 and lm_eval aborts the whole eval after its retries. The short-context GLM-5.3-Flash entry (max-model-len 2048, 3-shot) was removed in favour of this one: below index_topk the indexer selects every token and attention_mla runs dense, so that entry exercised a strict subset of this path while costing a second 8-GPU nightly. Threshold stays at 0.94. This entry is test_level pr, so every unrelated PR runs it on 8 GPUs; repeat bf16 runs of IDENTICAL code have landed at 0.9613/0.9629/0.9644/0.9659, so a 0.96 threshold is cleared by 0.0013 in the worst case and would fail roughly one PR in four on unchanged code -- a gate that flaky trains people to re-run until green and stops carrying information. Baseline is 0.9682, the lower of the two fp8 runs. | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9712 | fewshot: 16 | Model: /models/zai-org/GLM-5.3-Flash"
-          },
-          {
-            "name": "ATOM::Kimi-K3 DSpark PP2 accuracy (GSM8K)",
-            "value": 0.9674,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9674 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
-          },
-          {
-            "name": "ATOM::Kimi-K3 DSpark PP2 MTP acceptance (%)",
-            "value": 51.62,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9674 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
-          },
-          {
-            "name": "ATOM::Kimi-K3 DSpark PP2 avg toks/fwd (tok/fwd)",
-            "value": 4.61,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro accuracy (GSM8K)",
-            "value": 0.9689,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro | BaselineNote: Kimi-K3.1-Pro, TP8 DCP8, BF16 MLA KV, FP8 index cache, mono decode on, at the server's default compilation level and graph mode. Measured GSM8K 5-shot flexible-extract 0.9765 / 0.9757 on MI355X with the recipes/Kimi-K3.1.md launch (which also pins level 0, FULL graphs, 2048 batched tokens, 0.85 memory and AITER_CUSTOM_AR_MAX_SIZE); CI runs 3-shot at the defaults, so baseline 0.97 and threshold 0.96 until the first CI run reports its own value. | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9689 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro DSpark accuracy (GSM8K)",
-            "value": 0.975,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.975 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro DSpark MTP acceptance (%)",
-            "value": 45.54,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.975 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro DSpark avg toks/fwd (tok/fwd)",
-            "value": 4.19,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::Llama-3.3-70B-Instruct-MXFP4-Preview accuracy (GSM8K)",
-            "value": 0.9045,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.88 | Baseline: 0.9 | BaselineModel: meta-llama/Llama-3.3-70B-Instruct | BaselineNote: HF page inaccessible; needs CI measurement of baseline | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.6171 | fewshot: 3 | Model: /models/amd/Llama-3.3-70B-Instruct-MXFP4-Preview"
-          },
-          {
-            "name": "ATOM::MiniMax-M3-MXFP4 accuracy (GSM8K)",
-            "value": 0.9348,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.93 | Baseline: 0.9363 | BaselineModel: amd/MiniMax-M3-MXFP4 | BaselineNote: FP4 M3 tp8. GSM8K 5-shot chat (apply_chat_template + fewshot_as_multiturn, num_concurrent=32, max_gen_toks=16384) | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9356 | fewshot: 5 | Model: /models/amd/MiniMax-M3-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3-235B-A22B-Instruct-2507-FP8 accuracy (GSM8K)",
-            "value": 0.9052,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.87 | Baseline: 0.909 | BaselineModel: Qwen/Qwen3-235B-A22B-Instruct-2507 | BaselineNote: HF: amd/Qwen3-235B-A22B-Instruct-2507-MXFP4 card shows baseline=0.909 | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8901 | fewshot: 3 | Model: /models/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
-          },
-          {
-            "name": "ATOM::Qwen3-Next-80B-A3B-Thinking accuracy (GSM8K)",
-            "value": 0.6785,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.65 | Baseline: 0.69 | BaselineModel: Qwen/Qwen3-Next-80B-A3B-Thinking | BaselineNote: No public GSM8K baseline; HF card has no GSM8K | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.7976 | fewshot: 3 | Model: /models/Qwen/Qwen3-Next-80B-A3B-Thinking"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP accuracy (GSM8K)",
-            "value": 0.8704,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8529 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP MTP acceptance (%)",
-            "value": 85.07,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8529 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP avg toks/fwd (tok/fwd)",
-            "value": 3.55,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 accuracy (GSM8K)",
-            "value": 0.8575,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8446 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP accuracy (GSM8K)",
-            "value": 0.856,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8438 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP MTP acceptance (%)",
-            "value": 85.25,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8438 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP avg toks/fwd (tok/fwd)",
-            "value": 3.56,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::gpt-oss-120b accuracy (GSM8K)",
-            "value": 0.8931,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1448 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
-          },
-          {
-            "name": "ATOM::gpt-oss-120b (2 GPUs) accuracy (GSM8K)",
-            "value": 0.8908,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48456193563 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612091522 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.144 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -216028,6 +215825,2102 @@ window.BENCHMARK_DATA = {
             "value": 0.8939,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52893305903 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612301444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1524 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "junyyang-amd",
+            "username": "junyyang-amd",
+            "email": "junyyang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "5222dba23e071abcfff6ac3d6b74b67ff3ce7200",
+          "message": "fix(api): drop DeepSeek-V4.1-Flash's fixed 393216 output-token cap (#4998)\n\n## Why\n\nA DeepSeek-V4.1-Flash server started with a 524288-token context refused\na request asking for 400000 output tokens with a short prompt, though it\nfits. The V4.1 API contract carried the hosted API's 393216 output cap\ninstead of the deployment's own limit.\n\n## What changed\n\n- V4.1 no longer sets `output_token_limit`, so `max_output_tokens` is\nthe context window, as for every other encoder (Kimi-K3 included).\n- Requests are still checked against the context left after the prompt\n(`_validate_sequence_context_length`).\n- `/v1/models` reports `max_output_tokens` equal to `context_window`.\n- Docs and the ATOMesh token bridge comments no longer describe an\nencoder output cap.\n\n## Testing\n\nA GPU A/B on DeepSeek-V4.1-Flash TP4 shows unchanged accuracy and the\nnew limit on the wire.\n`10d4b0a1d`: tests/entrypoints 4000 passed, 99 skipped, 3 xfailed. GSM8K\n3-shot 0.9272 before, 0.9242 after (stderr 0.0073).\n\n<details><summary>Evidence</summary>\n\nMI355X, TP4, fp8 KV, `--max-model-len 524288`, image\n`rocm/atom-dev:nightly_202612281758`. A is the image as is; B\nbind-mounts this PR's `api_compatibility.py`, which differs from the\nimage's by this line only.\n\n| Check | A (393216) | B (this PR) |\n|---|---|---|\n| GSM8K 3-shot, 1319, lm_eval local-completions, c32 | 0.9272 | 0.9242 |\n| Chat GSM8K, 200, default max_tokens, T=0 | 0.955 | 0.960 |\n| `/v1/models` max_output_tokens | 393216 | 524288 |\n| `max_tokens=393217` | 400 | 200 |\n| `max_tokens=524288` | 400 (output cap) | 400 (context length) |\n\nGSM8K per question: 68 differ, 36 right only in A and 32 only in B, the\nrun-to-run spread at 32 in flight.\n\n</details>\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: junyyang-amd <190046587+junyyang-amd@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-31T03:22:13Z",
+          "url": "https://github.com/ROCm/ATOM/commit/5222dba23e071abcfff6ac3d6b74b67ff3ce7200"
+        },
+        "date": 1798695579998,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=16 throughput (tok/s)",
+            "value": 935.07,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 1880.1,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=16 TTFT (ms)",
+            "value": 329.29,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=16 TPOT (ms)",
+            "value": 16.42,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=16 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=16 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=32 throughput (tok/s)",
+            "value": 1407.41,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 2810.37,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=32 TTFT (ms)",
+            "value": 404.96,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=32 TPOT (ms)",
+            "value": 21.83,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=32 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=32 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=4 throughput (tok/s)",
+            "value": 338.64,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 680.6,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=4 TTFT (ms)",
+            "value": 960.78,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=4 TPOT (ms)",
+            "value": 10.44,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=4 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=4 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=64 throughput (tok/s)",
+            "value": 1384.6,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 2769.82,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=64 TTFT (ms)",
+            "value": 547.08,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=64 TPOT (ms)",
+            "value": 44.91,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=8 throughput (tok/s)",
+            "value": 626.05,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1247.47,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=8 TTFT (ms)",
+            "value": 261.35,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=8 TPOT (ms)",
+            "value": 12.24,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=8 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 1024/1024 c=8 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=16 throughput (tok/s)",
+            "value": 683.13,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 6165.05,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=16 TTFT (ms)",
+            "value": 1193.04,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=16 TPOT (ms)",
+            "value": 21.58,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=16 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=16 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=32 throughput (tok/s)",
+            "value": 863.58,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 7722.4,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=32 TTFT (ms)",
+            "value": 1783.84,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=32 TPOT (ms)",
+            "value": 34.43,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=32 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=32 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=4 throughput (tok/s)",
+            "value": 311.35,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 2798.82,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=4 TTFT (ms)",
+            "value": 740.97,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=4 TPOT (ms)",
+            "value": 11.77,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=4 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=4 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=64 throughput (tok/s)",
+            "value": 878.25,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 7916.34,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=64 TTFT (ms)",
+            "value": 2793.18,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=64 TPOT (ms)",
+            "value": 69.05,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=8 throughput (tok/s)",
+            "value": 472.38,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 4202.08,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=8 TTFT (ms)",
+            "value": 1225.12,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=8 TPOT (ms)",
+            "value": 15.34,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=8 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::DeepSeek-V4-Flash-FP8 MI308 8192/1024 c=8 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=16 throughput (tok/s)",
+            "value": 1391.9,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 2798.61,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=16 TTFT (ms)",
+            "value": 183.02,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=16 TPOT (ms)",
+            "value": 11.08,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=16 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=16 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=32 throughput (tok/s)",
+            "value": 1944.37,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 3882.6,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=32 TTFT (ms)",
+            "value": 219.56,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=32 TPOT (ms)",
+            "value": 15.91,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=32 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=32 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=4 throughput (tok/s)",
+            "value": 561.03,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 1127.54,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=4 TTFT (ms)",
+            "value": 130.59,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=4 TPOT (ms)",
+            "value": 6.78,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=4 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=4 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=64 throughput (tok/s)",
+            "value": 2415.4,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 4831.89,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=64 TTFT (ms)",
+            "value": 280.8,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=64 TPOT (ms)",
+            "value": 25.73,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=64 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=64 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=8 throughput (tok/s)",
+            "value": 923.78,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1840.74,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=8 TTFT (ms)",
+            "value": 139.63,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=8 TPOT (ms)",
+            "value": 8.34,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=8 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 1024/1024 c=8 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 61440/600 c=64 throughput (tok/s)",
+            "value": 108.17,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 61440/600 c=64 Total Tput (tok/s)",
+            "value": 11185.02,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 61440/600 c=64 TTFT (ms)",
+            "value": 193587.92,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 61440/600 c=64 TPOT (ms)",
+            "value": 257.67,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 61440/600 c=64 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 61440/600 c=64 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=16 throughput (tok/s)",
+            "value": 961.93,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 8681.15,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=16 TTFT (ms)",
+            "value": 591.24,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=16 TPOT (ms)",
+            "value": 15.62,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=16 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=16 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=32 throughput (tok/s)",
+            "value": 1206.45,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 10788.43,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=32 TTFT (ms)",
+            "value": 845.34,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=32 TPOT (ms)",
+            "value": 25.14,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=32 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=32 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=4 throughput (tok/s)",
+            "value": 479,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 4305.93,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=4 TTFT (ms)",
+            "value": 378.19,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=4 TPOT (ms)",
+            "value": 7.76,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=4 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=4 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=64 throughput (tok/s)",
+            "value": 1355.37,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 12216.99,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=64 TTFT (ms)",
+            "value": 1375.14,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=64 TPOT (ms)",
+            "value": 45.16,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=64 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=64 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=8 throughput (tok/s)",
+            "value": 720.69,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 6410.88,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=8 TTFT (ms)",
+            "value": 468.48,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=8 TPOT (ms)",
+            "value": 10.42,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=8 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-FP8 MI308 8192/1024 c=8 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=16 throughput (tok/s)",
+            "value": 872.55,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 1754.39,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=16 TTFT (ms)",
+            "value": 174.78,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=16 TPOT (ms)",
+            "value": 17.87,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=16 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=16 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=32 throughput (tok/s)",
+            "value": 1767.7,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 3529.8,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=32 TTFT (ms)",
+            "value": 206.21,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=32 TPOT (ms)",
+            "value": 17.48,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=32 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=32 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=4 throughput (tok/s)",
+            "value": 553.63,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 1112.67,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=4 TTFT (ms)",
+            "value": 129.44,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=4 TPOT (ms)",
+            "value": 6.88,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=4 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=4 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=64 throughput (tok/s)",
+            "value": 2361.81,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 4724.68,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=64 TTFT (ms)",
+            "value": 266.97,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=64 TPOT (ms)",
+            "value": 26.26,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=64 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=64 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=8 throughput (tok/s)",
+            "value": 889.67,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1772.77,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=8 TTFT (ms)",
+            "value": 139.01,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=8 TPOT (ms)",
+            "value": 8.67,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=8 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 1024/1024 c=8 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 61440/600 c=64 throughput (tok/s)",
+            "value": 113.54,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 61440/600 c=64 Total Tput (tok/s)",
+            "value": 11739.65,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 61440/600 c=64 TTFT (ms)",
+            "value": 183190.03,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 61440/600 c=64 TPOT (ms)",
+            "value": 247.54,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 61440/600 c=64 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 61440/600 c=64 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=16 throughput (tok/s)",
+            "value": 685.96,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 6190.63,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=16 TTFT (ms)",
+            "value": 531.63,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=16 TPOT (ms)",
+            "value": 22.33,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=16 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=16 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=32 throughput (tok/s)",
+            "value": 1161.81,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 10389.24,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=32 TTFT (ms)",
+            "value": 760.55,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=32 TPOT (ms)",
+            "value": 26.19,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=32 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=32 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=4 throughput (tok/s)",
+            "value": 479.17,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 4307.41,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=4 TTFT (ms)",
+            "value": 347.71,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=4 TPOT (ms)",
+            "value": 7.8,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=4 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=4 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=64 throughput (tok/s)",
+            "value": 1388.39,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 12514.6,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=64 TTFT (ms)",
+            "value": 1230.81,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=64 TPOT (ms)",
+            "value": 44.13,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=64 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=64 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=8 throughput (tok/s)",
+            "value": 711.5,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 6329.08,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=8 TTFT (ms)",
+            "value": 421.5,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=8 TPOT (ms)",
+            "value": 10.62,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=8 _gpu_count",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-35B-A3B-PTPC-FP8 MI308 8192/1024 c=8 _tp",
+            "value": 1,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=16 throughput (tok/s)",
+            "value": 855.26,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 1719.62,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=16 TTFT (ms)",
+            "value": 263.94,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=16 TPOT (ms)",
+            "value": 18.09,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=32 throughput (tok/s)",
+            "value": 1174.25,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 2344.78,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=32 TTFT (ms)",
+            "value": 344.82,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=32 TPOT (ms)",
+            "value": 26.39,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=4 throughput (tok/s)",
+            "value": 393.96,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 791.78,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=4 TTFT (ms)",
+            "value": 210.68,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=4 TPOT (ms)",
+            "value": 9.64,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=64 throughput (tok/s)",
+            "value": 1516.84,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 3034.37,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=64 TTFT (ms)",
+            "value": 443.26,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=64 TPOT (ms)",
+            "value": 40.99,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=8 throughput (tok/s)",
+            "value": 594.2,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1184,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=8 TTFT (ms)",
+            "value": 227.77,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=8 TPOT (ms)",
+            "value": 12.98,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 1024/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 61440/600 c=64 throughput (tok/s)",
+            "value": 99.82,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 61440/600 c=64 Total Tput (tok/s)",
+            "value": 10321.58,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 61440/600 c=64 TTFT (ms)",
+            "value": 305787.73,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 61440/600 c=64 TPOT (ms)",
+            "value": 107.66,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 61440/600 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 61440/600 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=16 throughput (tok/s)",
+            "value": 672.51,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 6069.27,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=16 TTFT (ms)",
+            "value": 804.03,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=16 TPOT (ms)",
+            "value": 22.39,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=32 throughput (tok/s)",
+            "value": 850.4,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 7604.58,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=32 TTFT (ms)",
+            "value": 1162.9,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=32 TPOT (ms)",
+            "value": 35.69,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=4 throughput (tok/s)",
+            "value": 349.6,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 3142.67,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=4 TTFT (ms)",
+            "value": 521.84,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=4 TPOT (ms)",
+            "value": 10.64,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=64 throughput (tok/s)",
+            "value": 1001.09,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 9023.58,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=64 TTFT (ms)",
+            "value": 1818.3,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=64 TPOT (ms)",
+            "value": 61.12,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=8 throughput (tok/s)",
+            "value": 480.7,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 4276.09,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=8 TTFT (ms)",
+            "value": 894.02,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=8 TPOT (ms)",
+            "value": 15.43,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8-tp4 MI308 8192/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=32 throughput (tok/s)",
+            "value": 1485.98,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 2967.25,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=32 TTFT (ms)",
+            "value": 306.29,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=32 TPOT (ms)",
+            "value": 20.78,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=32 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=32 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=4 throughput (tok/s)",
+            "value": 421.44,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 847,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=4 TTFT (ms)",
+            "value": 199.62,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=4 TPOT (ms)",
+            "value": 9,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=4 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=4 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=64 throughput (tok/s)",
+            "value": 1794.31,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 3589.43,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=64 TTFT (ms)",
+            "value": 422.66,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=64 TPOT (ms)",
+            "value": 34.59,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=8 throughput (tok/s)",
+            "value": 692.49,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1379.87,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=8 TTFT (ms)",
+            "value": 212.93,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=8 TPOT (ms)",
+            "value": 11.1,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=8 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 1024/1024 c=8 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 61440/600 c=64 throughput (tok/s)",
+            "value": 143.74,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 61440/600 c=64 Total Tput (tok/s)",
+            "value": 14862.52,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 61440/600 c=64 TTFT (ms)",
+            "value": 153725.75,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 61440/600 c=64 TPOT (ms)",
+            "value": 178.32,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 61440/600 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 61440/600 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=16 throughput (tok/s)",
+            "value": 815.48,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 7359.53,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=16 TTFT (ms)",
+            "value": 646.07,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=16 TPOT (ms)",
+            "value": 18.43,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=16 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=16 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=32 throughput (tok/s)",
+            "value": 1078.16,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 9641.29,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=32 TTFT (ms)",
+            "value": 928.59,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=32 TPOT (ms)",
+            "value": 28.09,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=32 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=32 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=4 throughput (tok/s)",
+            "value": 382.59,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 3439.24,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=4 TTFT (ms)",
+            "value": 425.39,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=4 TPOT (ms)",
+            "value": 9.77,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=4 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=4 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=64 throughput (tok/s)",
+            "value": 1272.97,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 11474.27,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=64 TTFT (ms)",
+            "value": 1533.33,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=64 TPOT (ms)",
+            "value": 47.96,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=8 throughput (tok/s)",
+            "value": 597.73,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 5317.1,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=8 TTFT (ms)",
+            "value": 525.27,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=8 TPOT (ms)",
+            "value": 12.6,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=8 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.5-397B-A17B-FP8 MI308 8192/1024 c=8 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=16 throughput (tok/s)",
+            "value": 907.12,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 1823.91,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=16 TTFT (ms)",
+            "value": 306.15,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=16 TPOT (ms)",
+            "value": 16.96,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=16 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=16 _tp",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=32 throughput (tok/s)",
+            "value": 1273.2,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 2542.36,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=32 TTFT (ms)",
+            "value": 1537.63,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=32 TPOT (ms)",
+            "value": 23.02,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=32 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=32 _tp",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=4 throughput (tok/s)",
+            "value": 335.03,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 673.35,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=4 TTFT (ms)",
+            "value": 237.68,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=4 TPOT (ms)",
+            "value": 11.37,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=4 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=4 _tp",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=8 throughput (tok/s)",
+            "value": 573.87,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1143.5,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=8 TTFT (ms)",
+            "value": 267.89,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=8 TPOT (ms)",
+            "value": 13.38,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=8 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 1024/1024 c=8 _tp",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=16 throughput (tok/s)",
+            "value": 639.65,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 5772.64,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=16 TTFT (ms)",
+            "value": 1161.87,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=16 TPOT (ms)",
+            "value": 23.19,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=16 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=16 _tp",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=32 throughput (tok/s)",
+            "value": 840.03,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 7511.85,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=32 TTFT (ms)",
+            "value": 1699.39,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=32 TPOT (ms)",
+            "value": 35.58,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=32 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=32 _tp",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=4 throughput (tok/s)",
+            "value": 291.46,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 2620.04,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=4 TTFT (ms)",
+            "value": 727.28,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=4 TPOT (ms)",
+            "value": 12.67,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=4 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=4 _tp",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=8 throughput (tok/s)",
+            "value": 454.72,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 4044.97,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=8 TTFT (ms)",
+            "value": 954.08,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=8 TPOT (ms)",
+            "value": 16.29,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52776775312 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261229@sha256:a5c0ae6d02e896715cdcf533f42e2be624eac42de5a8286e7dd1cd405e48252e"
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=8 _gpu_count",
+            "value": 2,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-SGLang::Qwen3.8-Flash-Next-FP8 MI308 8192/1024 c=8 _tp",
+            "value": 2,
+            "unit": ""
           }
         ]
       }
