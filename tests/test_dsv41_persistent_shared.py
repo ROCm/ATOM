@@ -438,10 +438,16 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             ]
             assert len(compile_logs) == 1
 
-            # MoE.forward with hidden_fp8=None quantizes and reuses cached handle.
+            # MoE.forward with hidden_fp8=None delegates to V4MoE.forward, and
+            # dual_stream_moe_forward intercepts persistent shared (including under --level 3).
             x = torch.zeros((2, 2, 64), dtype=torch.bfloat16)
             q_fp8 = torch.ones((4, 64), dtype=torch.float8_e4m3fn)
             q_scale = torch.full((4, 2), 5, dtype=torch.uint8)
+            # Pre-pack post_load clears any eager handle cleanly.
+            layer._persistent_eager_handle = object()
+            layer.post_load()
+            assert layer._persistent_eager_handle is None
+
             with (
                 torch.inference_mode(),
                 mock.patch.object(v41_moe, "v41_record_tbo_expert_output"),
@@ -449,10 +455,10 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
                     v41_moe, "quantize_fp8", return_value=(q_fp8, q_scale)
                 ),
             ):
-                out1 = layer.forward(x)
-                out2 = layer.forward(x)
-            assert out1.shape == (2, 2, 64)
-            assert out2.shape == (2, 2, 64)
+                out1 = layer.dual_stream_moe_forward(x.reshape(-1, 64))
+                out2 = layer.dual_stream_moe_forward(x.reshape(-1, 64))
+            assert out1.shape == (4, 64)
+            assert out2.shape == (4, 64)
             assert len(seen) == 2
             assert seen[0] is seen[1]
             old_w1 = layer._persistent_weights[0]
@@ -460,19 +466,26 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             old_w1_ptr = old_w1.data_ptr()
             old_w1_s_ptr = layer._persistent_weights[1].data_ptr()
 
-            # Mutate source weights and verify post_load refreshes inference tensors
-            # in place even when called outside torch.inference_mode().
+            # Mutate source weights (and rebind w2/w2_scale storage) and verify
+            # post_load refreshes inference tensors in place even outside inference_mode.
             with torch.inference_mode():
                 layer.shared_experts.gate_up_proj.weight.fill_(1.0)
                 layer.shared_experts.gate_up_proj.weight_scale.fill_(42)
+                layer.shared_experts.w2.weight = torch.full_like(
+                    layer.shared_experts.w2.weight, 2.0
+                )
+                layer.shared_experts.w2.weight_scale = torch.full_like(
+                    layer.shared_experts.w2.weight_scale, 99
+                )
             layer.post_load()
             assert layer._persistent_weights is not None
             assert layer._persistent_weights[0].data_ptr() == old_w1_ptr
             assert layer._persistent_weights[1].data_ptr() == old_w1_s_ptr
             assert torch.all(layer._persistent_weights[1] == 42)
+            assert torch.all(layer._persistent_weights[3] == 99)
             assert layer._persistent_capable is None
 
-            # Captured CUDA-graph handles are kept alive per shape across shape switches.
+            # Captured CUDA-graph handles are kept alive per shape and reused on repeat calls.
             x4 = torch.zeros((4, 64), dtype=torch.bfloat16)
             x8 = torch.zeros((8, 64), dtype=torch.bfloat16)
             s4 = torch.zeros((4, 2), dtype=torch.uint8)
@@ -496,6 +509,15 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             assert set(layer._persistent_captured_handles.keys()) == {4, 8}
             cap4 = layer._persistent_captured_handles[4]
             cap8 = layer._persistent_captured_handles[8]
+            # Repeat call on captured shape 4 reuses cap4 in place.
+            f4_new = torch.ones((4, 64), dtype=torch.float8_e4m3fn)
+            s4_new = torch.full((4, 2), 11, dtype=torch.uint8)
+            with mock.patch.object(v41_moe, "v41_record_tbo_expert_output"):
+                layer.single_stream_moe_forward(x4, x_fp8=f4_new, x_scale=s4_new)
+            assert seen[-1] is cap4
+            assert torch.equal(cap4.x, f4_new)
+            assert torch.equal(cap4.x_scale, s4_new)
+
             # Eager call with another shape does not evict captured handles.
             x2 = torch.zeros((2, 64), dtype=torch.bfloat16)
             f2 = torch.zeros((2, 64), dtype=torch.float8_e4m3fn)
@@ -507,3 +529,60 @@ def test_moe_persistent_shared_dispatch_caching_and_weight_reload(caplog):
             layer.after_weight_update()
             assert layer._persistent_weights[0].data_ptr() == old_w1_ptr
             assert layer._persistent_captured_handles[4] is cap4
+
+        # False fallback branches reach V4MoE.forward / single_stream / dual_stream,
+        # and bare MoE.__new__(MoE) (as in test_image_routing.py) works without AttributeError.
+        bare = MoE.__new__(MoE)
+        torch.nn.Module.__init__(bare)
+        fallback_calls = []
+        with (
+            mock.patch.object(
+                v41_moe.V4MoE,
+                "forward",
+                lambda self, t: (fallback_calls.append("forward"), t)[1],
+            ),
+            mock.patch.object(
+                v41_moe.V4MoE,
+                "single_stream_moe_forward",
+                lambda self, t, x_fp8=None, x_scale=None: (
+                    fallback_calls.append("single"),
+                    t,
+                )[1],
+            ),
+            mock.patch.object(
+                v41_moe.V4MoE,
+                "dual_stream_moe_forward",
+                lambda self, t: (fallback_calls.append("dual"), t)[1],
+            ),
+            mock.patch.object(ps_mod, "_load_aiter_shared_experts", return_value=None),
+        ):
+            out_bare = bare.forward(torch.zeros((1, 4, 64), dtype=torch.bfloat16))
+            assert out_bare.shape == (1, 4, 64)
+            layer._persistent_capable = None
+            layer.single_stream_moe_forward(x4)
+            layer.dual_stream_moe_forward(x4)
+        assert fallback_calls == ["forward", "single", "dual"]
+
+
+def test_import_error_paths_return_none():
+    ps._load_aiter_shared_experts.cache_clear()
+    try:
+        with mock.patch.dict(sys.modules, {"aiter.ops.flydsl.shared_expert": None}):
+            assert ps._load_aiter_shared_experts() is None
+    finally:
+        ps._load_aiter_shared_experts.cache_clear()
+
+    with stubbed_aiter(
+        "aiter.fused_moe",
+        "aiter.ops.flydsl",
+        "aiter.ops.flydsl.moe_common",
+        *_FAKE_TRITON,
+    ):
+        from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
+
+    mv2._shared_experts_cls.cache_clear()
+    try:
+        with mock.patch.dict(sys.modules, {"aiter.ops.flydsl.shared_expert": None}):
+            assert mv2._shared_experts_cls() is None
+    finally:
+        mv2._shared_experts_cls.cache_clear()

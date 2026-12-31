@@ -260,17 +260,18 @@ class MoE(V4MoE):
         num_tokens = x_fp8.shape[0]
         x_scale_u8 = x_scale.view(torch.uint8)
         capturing = x_fp8.is_cuda and torch.cuda.is_current_stream_capturing()
-        captured = self._persistent_captured_handles.get(num_tokens)
+        handles = self.__dict__.setdefault("_persistent_captured_handles", {})
+        captured = handles.get(num_tokens)
         if captured is not None:
             shared = build_persistent_shared(
                 x_fp8, x_scale_u8, self._persistent_weights, cached_handle=captured
             )
-            self._persistent_captured_handles[num_tokens] = shared
+            handles[num_tokens] = shared
         elif capturing:
             shared = build_persistent_shared(
                 x_fp8, x_scale_u8, self._persistent_weights
             )
-            self._persistent_captured_handles[num_tokens] = shared
+            handles[num_tokens] = shared
         else:
             shared = build_persistent_shared(
                 x_fp8,
@@ -289,16 +290,18 @@ class MoE(V4MoE):
             return super().single_stream_moe_forward(x, x_fp8, x_scale)
         return self._run_persistent_shared(x, x_fp8, x_scale)
 
+    def dual_stream_moe_forward(self, x):
+        if self._use_persistent_shared(x.shape[0]):
+            return self._run_persistent_shared(x)
+        return super().dual_stream_moe_forward(x)
+
     def forward(self, hidden, hidden_fp8=None, hidden_scale=None):
         """``hidden_fp8`` / ``hidden_scale``: the MXFP8 pair of ``hidden`` that
         the FFN seam writes with the norm, for the shared expert in place of
         its own quantize launch; only where `takes_mxfp8_input` holds."""
         width = hidden.shape[-1]
         if hidden_fp8 is None:
-            flat = hidden.reshape(-1, width)
-            if self._use_persistent_shared(flat.shape[0]):
-                return self._run_persistent_shared(flat).view_as(hidden)
-            return super().forward(flat).view_as(hidden)
+            return super().forward(hidden.reshape(-1, width)).view_as(hidden)
         return self.single_stream_moe_forward(
             hidden.reshape(-1, width),
             hidden_fp8.reshape(-1, width),
