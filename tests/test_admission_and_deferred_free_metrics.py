@@ -16,6 +16,8 @@ from prometheus_client import CollectorRegistry
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.kv_transfer.disaggregation.multi import multi_connector
+from atom.metrics.scheduler import ADMISSION_STOP_REASONS as REASONS
+from atom.metrics.scheduler import DEFERRED_FREE_LEGS as LEGS
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine import scheduler as scheduler_module
 from atom.model_engine.engine_utility import WEIGHTS_STOPPED_CMD, EngineUtilityHandler
@@ -62,13 +64,16 @@ def _seq(n, **kwargs):
 
 
 def _values(registry, name, label):
-    """The non-zero series of one family, by `label`."""
-    return {
+    """The non-zero series of one family; each value of `label` has one from the
+    start."""
+    read = {
         sample.labels[label]: sample.value
         for family in registry.collect()
         for sample in family.samples
-        if sample.name == f"atom:{name}_total" and sample.value
+        if sample.name == f"atom:{name}_total"
     }
+    assert set(read) == set(LEGS if label == "leg" else REASONS)
+    return {value: number for value, number in read.items() if number}
 
 
 def _stops(registry):
@@ -137,7 +142,8 @@ def test_seats_and_slots_are_gates_of_their_own(clock, seats, owns_slots, stop, 
     assert _gates_a_second_later(clock, sched, registry) == dict.fromkeys(gates, 2.0)
 
 
-_HELD_TICK = {"PrefillDecision": SimpleNamespace(allow=False, prefillable_ranks=1)}
+_HOLD = SimpleNamespace(allow=False, prefillable_ranks=1)
+_HELD_TICK = {"PrefillDecision": _HOLD}
 _RECEIVE = {"runs_no_prefill": True}
 _LOAD = {"_query_connector_prefill_match": True}
 _SEATS_PARKED = {"_num_parked_remote_kv": 4}
@@ -214,20 +220,26 @@ def test_each_site_names_what_stopped_the_request(clock, monkeypatch, reason, an
 
 
 @pytest.mark.parametrize(
-    "seats, short_first, reason",
+    "config, short_first, reason",
     [
-        (4, False, "token_budget"),
-        (1, False, "max_num_seqs"),
+        ({}, False, "token_budget"),
+        ({"max_num_seqs": 1}, False, "max_num_seqs"),
+        ({"scheduler_delay_factor": 1.0}, False, "prefill_delay"),
         # Short-first keeps the long waiter behind the long prompt in progress.
-        (4, True, "other"),
+        ({}, True, "other"),
     ],
 )
-def test_the_loops_first_unmet_condition_names_the_stop(seats, short_first, reason):
+def test_the_loops_first_unmet_condition_names_the_stop(
+    monkeypatch, config, short_first, reason
+):
     """A long prompt in progress has spent the step's budget in every case."""
-    sched, registry = _sched(max_num_batched_tokens=16, max_num_seqs=seats)
+    sched, registry = _sched(max_num_batched_tokens=16, **config)
     if short_first:
         sched.prefill_order = ShortFirstOrder(rows=4, long_rows=4, max_skips=0)
+    monkeypatch.setattr(sched, "_passed_delay", _always(True))
     _run(sched, _seq(40))  # its first chunk
+    answers = [False]  # the loop's one question; the exit does not ask again
+    monkeypatch.setattr(sched, "_passed_delay", lambda now: answers.pop())
     sched.waiting.extend((_seq(4), _seq(40)))
     sched.schedule()
     assert _stops(registry) == {reason: 1}
@@ -289,12 +301,17 @@ def test_the_stop_beside_set_aside_requests(clock, monkeypatch, case, stop, gate
     assert later == dict.fromkeys(gates | {stop}, 1.0)
 
 
-def test_a_request_that_waits_for_no_admission_counts_nothing(clock):
+@pytest.mark.parametrize("held_tick", [False, True])
+def test_a_request_that_waits_for_no_admission_counts_nothing(
+    clock, monkeypatch, held_tick
+):
     """A load was admitted before it parked; a drain's end is no gate."""
     sched, registry = _sched(max_num_seqs=1)
     parked, drained = _seq(8), _seq(8)
     _run(sched, _seq(8))
     sched.kv_connector = _Connector()
+    if held_tick:
+        monkeypatch.setattr(scheduler_module, "PrefillDecision", _always(_HOLD))
     parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
     sched.waiting.extend((parked, drained))
     sched.admission_closed = True
@@ -303,21 +320,13 @@ def test_a_request_that_waits_for_no_admission_counts_nothing(clock):
     assert _stops(registry) == _gates_a_second_later(clock, sched, registry) == {}
 
 
-@pytest.mark.parametrize(
-    "pp_head, cmd, args",
-    [
-        (False, None, None),  # held: a turn of the engine loop without a pass
-        (False, WEIGHTS_STOPPED_CMD, {}),
-        (True, WEIGHTS_STOPPED_CMD, {}),  # empties its pipeline first
-        (False, "update_weights", {"sync_id": "a"}),
-        (False, "release_memory", {"tags": ["weights"]}),
-        (False, "release_memory", {"tags": ["kv_cache"]}),
-    ],
-)
-def test_a_held_engine_and_its_commands_end_the_gates_before_they_wait(
-    clock, monkeypatch, pp_head, cmd, args
-):
-    """For forwards, the pipeline or a KV transfer, or run a weight update."""
+def _blocked_engine(clock, *, pp_head):
+    """An engine core, or a PP head with one batch in flight, whose last pass, one
+    second ago, left a request waiting at `pp_inflight`; and what takes it 300 s."""
+    with stubbed_aiter():
+        from atom.model_engine.engine_core import EngineCore
+        from atom.model_engine.pp_engine_core import PPEngineCoreProc
+    cls = PPEngineCoreProc if pp_head else EngineCore
     sched, registry = _sched()
     sched.add(_seq(8))
     sched.count_skipped_pass("pp_inflight")
@@ -328,30 +337,67 @@ def test_a_held_engine_and_its_commands_end_the_gates_before_they_wait(
         engine._in_flight.clear()
         return {}
 
-    with stubbed_aiter():
-        from atom.model_engine.engine_core import EngineCore
-        from atom.model_engine.pp_engine_core import PPEngineCoreProc
-    cls = PPEngineCoreProc if pp_head else EngineCore
     engine = cls.__new__(cls)
     engine.scheduler, engine.is_head, engine.label = sched, True, "test"
     engine._in_flight = deque([(None, {}, False)])
     engine._weight_sync_fenced = engine._rl_weights_inconsistent = False
     engine._is_rl_weights_offloaded = engine._is_rl_kv_offloaded = False
+    engine.has_pending_kv_work = _always(False)
+    engine.utility_handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
+    engine.utility_handler.engine = engine
+    return engine, registry, wait
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("pp_head", [False, True])
+def test_a_loop_that_runs_no_pass_charges_no_gate(clock, monkeypatch, pp_head, held):
+    """Two rounds of a real engine loop, each ending in a long wait: held with a
+    request waiting, or idle while a drain holds that request back."""
+    engine, registry, wait = _blocked_engine(clock, pp_head=pp_head)
+    engine._in_flight.clear()
+    engine.scheduler.admission_closed = not held
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("time.sleep", wait)
+    engine.utility_queue, engine._has_pending_utility = Queue(), False
+    engine.runner_mgr = SimpleNamespace(call_func=_always(None))
+    engine.pull_and_process_input_queue = iter([False, False, True]).__next__
+    engine._is_engine_held, engine._report_backlog = _always(held), False
+    engine._wait_for_input, engine._drain_kv_work_at_exit = wait, _always(None)
+    (engine._head_busy_loop if pp_head else engine.busy_loop)()
+    assert clock[0] > 700.0
+    gates = _gates_a_second_later(clock, engine.scheduler, registry)
+    assert gates == {"pp_inflight": 1.0}
+
+
+@pytest.mark.parametrize(
+    "pp_head, cmd, args",
+    [
+        (False, WEIGHTS_STOPPED_CMD, {}),
+        (True, WEIGHTS_STOPPED_CMD, {}),  # empties its pipeline first
+        (False, "update_weights_shm", {"sync_id": "a", "is_last": False}),
+        (False, "update_weights", {"sync_id": "a"}),
+        (False, "release_memory", {"tags": ["weights"]}),
+        (False, "release_memory", {"tags": ["kv_cache"]}),
+    ],
+)
+def test_a_command_ends_the_gates_before_it_waits(
+    clock, monkeypatch, pp_head, cmd, args
+):
+    """For forwards, the pipeline or a KV transfer, or runs a weight update."""
+    engine, registry, wait = _blocked_engine(clock, pp_head=pp_head)
     engine.has_pending_kv_work = iter([True, True, False]).__next__
     engine._complete_last_checkpoint_copies = engine._advance_idle_kv_transfer = wait
     engine._collect_pp_completions = wait
     monkeypatch.setattr("time.monotonic", _always(0.0))
     monkeypatch.setattr("time.sleep", wait)
-    handler = EngineUtilityHandler(None, Queue(), scheduler=sched)
-    handler.engine, handler._utility_on_every_rank = engine, wait
+    handler = engine.utility_handler
+    handler._utility_on_every_rank = wait
     if cmd != WEIGHTS_STOPPED_CMD:
         handler._execute_utility_command = wait
-    if cmd is None:
-        engine._report_held_kv_work()
-    else:
-        handler.dispatch_command(cmd, args, engine)
+    handler.dispatch_command(cmd, args, engine)
     assert clock[0] > 400.0
-    assert _gates_a_second_later(clock, sched, registry) == {"pp_inflight": 1.0}
+    gates = _gates_a_second_later(clock, engine.scheduler, registry)
+    assert gates == {"pp_inflight": 1.0}
 
 
 def test_a_metrics_push_charges_the_deferred_free_by_what_holds_it(clock):
@@ -373,6 +419,7 @@ def test_a_metrics_push_charges_the_deferred_free_by_what_holds_it(clock):
         handler.push_metrics()
         return _values(registry, "requests_deferred_free_seconds", "leg")
 
+    assert seconds_after(5.0) == {}  # nothing held
     sent, both, saved, loading = (_seq(8) for _ in range(4))
     sending |= {sent.id, both.id}
     saving |= {both.id, saved.id}
