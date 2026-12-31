@@ -100,6 +100,7 @@ def runtime():
     ns.update(
         SPLIT_HEADS=stub_head_groups.SPLIT_HEADS,
         DECODE_TEMPLATE_MAX_ROWS=stub_head_groups.DECODE_TEMPLATE_MAX_ROWS,
+        head_group_rows=stub_head_groups.head_group_rows,
         _widest_work_buffers=stub_aiter_mla._widest_work_buffers,
         logger=stub_head_groups.logger,
     )

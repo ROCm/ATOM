@@ -61,6 +61,18 @@ def sparse_prefill_kv_granularity(dtype_q, dtype_kv, row_width, page_size=1):
     return max(page_size, 16)
 
 
+def head_group_rows(q: torch.Tensor, o: torch.Tensor, groups: int, unit_qptr):
+    """``q`` and ``o`` with each row's heads as ``groups`` rows of one head
+    group, and their unit q CSR: the first ``rows + 1`` entries of
+    ``unit_qptr`` ([0, 1, ...])."""
+    rows = q.shape[0] * groups
+    return (
+        q.view(rows, -1, q.shape[-1]),
+        o.view(rows, -1, o.shape[-1]),
+        unit_qptr[: rows + 1],
+    )
+
+
 @triton.jit
 def _repeat_sparse_csr_rows(
     indices,
@@ -161,8 +173,8 @@ class SparsePrefillHeadGroups:
             REGION=REGION,
             num_warps=4,
         )
-        group_rows = rows * GROUPS
-        qptr = self.qptr[: group_rows + 1]
+        q, output, qptr = head_group_rows(q, output, GROUPS, self.qptr)
+        group_rows = q.shape[0]
         kvptr = self.indptr[: group_rows + 1]
         last = self.last[:group_rows]
         w = self.work
@@ -188,14 +200,7 @@ class SparsePrefillHeadGroups:
             fast_mode=True,
             max_split_per_batch=-1,
         )
-        return (
-            q.view(group_rows, GROUP_HEADS, Q_DIM),
-            output.view(group_rows, GROUP_HEADS, KV_LORA_RANK),
-            qptr,
-            kvptr,
-            self.indices,
-            last,
-        )
+        return q, output, qptr, kvptr, self.indices, last
 
 
 # The decode split's row width: AITER's 16-head persistent kernel returns a
@@ -299,11 +304,5 @@ class DecodeHeadSplit:
         assert (
             num_rows < self.unit_qo_indptr.numel()
         ), f"{num_rows} head-split rows exceed the unit indptr"
-        qptr = self.unit_qo_indptr[: num_rows + 1]
-        return (
-            q.view(num_rows, SPLIT_HEADS, q.shape[-1]),
-            o.view(num_rows, SPLIT_HEADS, o.shape[-1]),
-            qptr,
-            qptr,
-            self.unit_last_page_lens[:num_rows],
-        )
+        q, o, qptr = head_group_rows(q, o, self.num_head_groups, self.unit_qo_indptr)
+        return q, o, qptr, qptr, self.unit_last_page_lens[:num_rows]
