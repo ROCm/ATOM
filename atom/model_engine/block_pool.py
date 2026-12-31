@@ -1214,8 +1214,7 @@ class RetainingBlockPool(BlockPool):
         for _, block_id, released in back:
             del key_of[block_id]
             self._unlist_aside(block_id)
-            if block_id in self._free and blocks[block_id].hash != -1:
-                self._put_front(block_id, released)
+            self._put_front(block_id, released)
 
     def next_reusable_rank(self) -> float | None:
         """Claim key of the block `next_reusable_release` describes: None
