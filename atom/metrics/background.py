@@ -34,9 +34,10 @@ class BackgroundObserver:
         self._queued.append((observe, args))
 
     def flush(self) -> None:
-        """Make what is queued. A failure loses its own observation only, and
-        only the first is logged."""
-        while self._queued:
+        """Make what is queued now; what an observation queues, by a collection it
+        starts, waits for the next call. A failure loses its own observation only,
+        and only the first is logged."""
+        for _ in range(len(self._queued)):
             observe, args = self._queued.popleft()
             try:
                 observe(*args)

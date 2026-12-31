@@ -57,6 +57,21 @@ def _pauses(registry, suffix):
     }
 
 
+def test_what_an_observation_queues_waits_for_the_next_flush():
+    """As a collection does that starts while an observation is made."""
+    observer, seen = BackgroundObserver(), []
+
+    def observe(n):
+        seen.append(n)
+        observer.later(observe, n + 1)
+
+    observer.later(observe, 0)
+    observer.flush()
+    assert seen == [0]
+    observer.flush()
+    assert seen == [0, 1]
+
+
 def test_a_pause_is_queued_in_the_collection_and_observed_by_the_flush(
     process, monkeypatch
 ):
