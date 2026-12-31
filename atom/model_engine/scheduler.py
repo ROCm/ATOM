@@ -1085,6 +1085,21 @@ class ScheduledBatchOutput:
         return self._req_id_to_idx.get(req_id)
 
 
+def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
+    """Say that a request gave its KV back; the first 16, then every 100th.
+    No other log line names it."""
+    if total > 16 and total % 100:
+        return
+    logger.warning(
+        "Preempted request %s: the KV blocks of its %d tokens were given back "
+        "(preemption %d, %d waiting)",
+        seq.id,
+        seq.num_tokens,
+        total,
+        num_waiting,
+    )
+
+
 class Scheduler:
     """Manages the lifecycle of inference requests through prefill and decode.
 
@@ -6313,6 +6328,7 @@ class Scheduler:
             # A ready request preempted before its first batch has discarded
             # its received KV; its subsequent replay is no longer a PD load.
             self.pd_admission.release(seq)
+        _log_preemption(seq, self.total_preemptions, self.get_request_counts()[1])
         return True
 
     def _settle_prefill_chunks(
@@ -7786,7 +7802,7 @@ class PrefillScheduler:
     _METRICS_ROLE = "prefill"
     # Its KV blocks are the decode engine's, assigned per request.
     can_recompute_prompts = False
-    # P/D admission is decode-side Mooncake policy; this prefill side has none.
+    # P/D admission is decode-side policy; this prefill side has none.
     pd_admission: PdAdmissionController | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):
@@ -8203,7 +8219,6 @@ class DecodeScheduler(Scheduler):
                         seq, self.mtp_k + 1, self.draft_lookahead
                     )
                 ):
-                    logger.warning("Cannot allocate")
                     if self.running:
                         self.preempt(self.running.pop())
                     else:

@@ -67,9 +67,9 @@ logger = logging.getLogger("atom")
 
 class ChatFormat:
     """What admission needs to know of the model's chats, read at startup as
-    the OpenAI server reads it: its message encoder (the output cap
-    `deployment_metadata` takes), its tool-call format, and the reasoning
-    opener a prompt can end on. Rust renders the chats themselves."""
+    the OpenAI server reads it: its message encoder, its tool-call format,
+    and the reasoning opener a prompt can end on. Rust renders the chats
+    themselves."""
 
     def __init__(
         self, tokenizer: Any, model: str, tool_call_parser: str | None = None
@@ -165,7 +165,7 @@ class TokenBridge:
         # out of the text as the OpenAI server's does.
         self.end_token_ids = list(getattr(config, "end_token_ids", ()) or ())
         self._max_model_len = getattr(config, "max_model_len", None)
-        # The OpenAI server's cap, its message encoder's included (V4.1's).
+        # The OpenAI server's cap: the deployment's context limit.
         self._output_limit = deployment_metadata(config, self._format.encoder).get(
             "max_output_tokens"
         )
