@@ -187,7 +187,7 @@ def test_dropped_and_invalid_device_samples(monkeypatch, caplog):
     runner.forward(_batch())  # the first is still pending: this one has no events
     clock.device_idle = True
     runner.forward(_batch())  # reads the first and reuses its events
-    monkeypatch.setattr(FakeEvent, "elapsed_time", lambda *events: -1.0)
+    monkeypatch.setattr(FakeEvent, "elapsed_time", mock.Mock(side_effect=[-1.0, 1.0]))
     runner.poll_forward_metrics()
     got = values(registry)
     assert (got["gpu_recv_wait"], got["gpu_forward"], got["steps"]) == (32, 64, 3)
