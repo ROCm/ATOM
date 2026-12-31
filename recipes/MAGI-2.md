@@ -45,7 +45,7 @@ The 10 s 720p clip peaks at about 190 GiB on the first GPU.
 
 ```bash
 curl -s localhost:30010/v1/videos -H 'Content-Type: application/json' \
-  -d '{"prompt": "A tabby cat walks along a garden wall. Birdsong.", "seconds": 5, "seed": 42}'
+  -d '{"task": "t2va", "prompt": "A tabby cat walks along a garden wall. Birdsong.", "seconds": 5, "seed": 42}'
 curl -s localhost:30010/v1/videos/<id>                      # status
 curl -s localhost:30010/v1/videos/<id>/content -o out.mp4   # when completed
 ```
