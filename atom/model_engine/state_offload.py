@@ -264,11 +264,13 @@ class StateOffloadIndex:
                 self.retention.touch_sent(self, h)
         return out
 
-    def apply_touch_verdict(self, h: int, resident: bool) -> None:
-        """A touch came back; gone drops `h` before a request parks on it."""
-        out = self._touches_out.pop(h, 0)
-        if out > 1:
-            self._touches_out[h] = out - 1
+    def apply_touch_verdict(self, h: int, resident: bool, settled: int = 1) -> None:
+        """`settled` touches of `h` came back with this one verdict (the
+        connector merges the touches of one hash that settle together); gone
+        drops `h` before a request parks on it."""
+        out = self._touches_out.pop(h, 0) - settled
+        if out > 0:
+            self._touches_out[h] = out
         if h not in self.hashes:
             return
         if not resident:
@@ -311,8 +313,13 @@ class StateOffloadIndex:
         take = getattr(connector, "take_state_touch_verdicts", None)
         if take is None:
             return
-        for h, resident in take().items():
-            self.apply_touch_verdict(h, resident)
+        verdicts = take()
+        # How many touches each verdict settles; a connector without the count
+        # settles one per verdict.
+        take_settled = getattr(connector, "take_state_touches_settled", None)
+        settled = take_settled() if take_settled is not None else {}
+        for h, resident in verdicts.items():
+            self.apply_touch_verdict(h, resident, settled.get(h, 1))
 
     def hold_admission(self, h: int) -> bool:
         """Whether an admission restoring its state from `h` (-1: nothing

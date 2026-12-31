@@ -737,6 +737,8 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._pending_state_touches: list[StateTouchId] = []
         self._touch_generation = 0
         self._state_touch_verdicts: dict[int, bool] = {}
+        # Touches each merged verdict settles: one per generation.
+        self._state_touches_settled: dict[int, int] = {}
         self._state_touches_unrefreshed = 0
         # A finished request whose save is queued keeps its blocks pinned
         # (`should_defer_free`), so the queue depth is also how much of the pool
@@ -795,6 +797,14 @@ class KimiK3StateScheduling(StateOffloadFace):
         verdicts = self._state_touch_verdicts
         self._state_touch_verdicts = {}
         return verdicts
+
+    def take_state_touches_settled(self) -> dict[int, int]:
+        """`{hash: touches}` the verdicts `take_state_touch_verdicts` returned
+        settle: generations of one hash that reach quorum together merge into
+        one verdict, and each was one touch out."""
+        settled = self._state_touches_settled
+        self._state_touches_settled = {}
+        return settled
 
     def get_statistics(self) -> dict[str, int]:
         # Touches that only confirmed presence, without refreshing the LRU.
@@ -1031,6 +1041,7 @@ class KimiK3StateScheduling(StateOffloadFace):
             self._state_touch_verdicts[h] = (
                 self._state_touch_verdicts.get(h, True) and completion.succeeded
             )
+            self._state_touches_settled[h] = self._state_touches_settled.get(h, 0) + 1
             # Handled, but not a terminal save: `process_completions` would
             # file the touch id under `finished_saving`.
             return None

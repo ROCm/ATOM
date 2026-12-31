@@ -6064,6 +6064,7 @@ def _k3_scheduler() -> KimiK3OffloadScheduler:
     s._pending_state_touches = []
     s._touch_generation = 0
     s._state_touch_verdicts = {}
+    s._state_touches_settled = {}
     s._state_touches_unrefreshed = 0
     s._save_inflight_since = {}
     s._save_stalled = False
