@@ -89,6 +89,172 @@ class TestMaxSchedulableDecodeBs:
                     )
 
 
+def _config(capture_sizes, *, max_num_seqs=256, tokens=16384, eager=False):
+    return SimpleNamespace(
+        capture_sizes=capture_sizes,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=tokens,
+        enforce_eager=eager,
+    )
+
+
+class TestCapturedDecodeSizes:
+    """The batch sizes `capture_cudagraph` captures, which the mono runners'
+    AOT preloads build their kernels at too (`aot_keys.graph_rows`)."""
+
+    def test_the_ladder_within_the_schedulable_bound_widest_first(self, model_runner):
+        # mtp_k=3 under a 512-token budget: 128 sequences
+        config = _config([1, 2, 4, 8, 16, 32, 64, 128, 256], tokens=512)
+        assert model_runner.captured_decode_sizes(config, 4) == [
+            128,
+            64,
+            32,
+            16,
+            8,
+            4,
+            2,
+            1,
+        ]
+
+    def test_a_runners_own_ladder_replaces_the_configs(self, model_runner):
+        # (the SP ladder, `split_rows_graph_ladder`)
+        config = _config([1, 2, 4], max_num_seqs=30)
+        sizes = model_runner.captured_decode_sizes(config, 1, [4, 8, 16, 30, 32])
+        assert sizes == [30, 16, 8, 4]
+
+    def test_eager_captures_none(self, model_runner):
+        config = _config([1, 2, 4], eager=True)
+        assert model_runner.captured_decode_sizes(config, 1) == []
+
+
+def test_num_tokens_per_req(model_runner):
+    """A decode graph's tokens a request: the draft tokens and one where the
+    rank runs the drafter; one without a speculative config, or on a PP
+    stage without the drafter."""
+    spec = SimpleNamespace(num_speculative_tokens=5)
+    config = SimpleNamespace(speculative_config=spec)
+    assert model_runner.num_tokens_per_req(config) == 6
+    assert model_runner.num_tokens_per_req(config, has_drafter=False) == 1
+    plain = SimpleNamespace(speculative_config=None)
+    assert model_runner.num_tokens_per_req(plain) == 1
+
+
+class _CaptureSized(Exception):
+    """Raised at ``capture_cudagraph``'s first look at its buffers, past
+    its capture sizes."""
+
+
+class _StopAtBuffers:
+    def __contains__(self, name):
+        raise _CaptureSized
+
+
+def _capture_sizes(
+    monkeypatch,
+    load,
+    model_runner,
+    *,
+    tr_hybrid=False,
+    sp=1,
+    num_speculative_tokens=None,
+    has_drafter=False,
+    **config,
+):
+    """``capture_cudagraph``'s capture sizes and the sizes it warned it
+    dropped, stopped before it records anything: SP over ``sp`` ranks (none
+    at 1), a speculative config of ``num_speculative_tokens`` draft tokens
+    (none where None), and the runner with a drafter or not."""
+    monkeypatch.setattr(
+        load("atom.model_ops.dcp_ops"), "reset_dcp_mailbox_launches", lambda: None
+    )
+    monkeypatch.setattr(
+        load("atom.distributed.indexer_cp"), "warmup_exchange", lambda *a: None
+    )
+    monkeypatch.setattr(
+        model_runner, "torch_reserved_cap", SimpleNamespace(lift=lambda: None)
+    )
+    monkeypatch.setattr(model_runner, "sp_is_enabled", lambda: sp > 1)
+    monkeypatch.setattr(model_runner, "get_sp_world_size", lambda: sp)
+    warned = []
+    logger = SimpleNamespace(
+        info=lambda *args: None,
+        warning=lambda msg, dropped, *args: warned.append(dropped),
+    )
+    monkeypatch.setattr(model_runner, "logger", logger)
+    spec = None
+    if num_speculative_tokens is not None:
+        spec = SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+    runner = SimpleNamespace(
+        _recapture=SimpleNamespace(configure_custom_all_reduce=lambda: None),
+        config=SimpleNamespace(speculative_config=spec, **_config(**config).__dict__),
+        device="cpu",
+        capture_vote=None,
+        _tr_hybrid_active=lambda: tr_hybrid,
+        forward_vars=_StopAtBuffers(),
+    )
+    if has_drafter:
+        runner.drafter = SimpleNamespace(mtp_k=num_speculative_tokens)
+    with pytest.raises(_CaptureSized):
+        model_runner.ModelRunner.capture_cudagraph(runner)
+    return runner.capture_sizes, warned
+
+
+def test_capture_takes_the_sp_ladder_under_tr_hybrid(monkeypatch, load, model_runner):
+    """TR_HYBRID under SP captures the SP ladder (``split_rows_graph_ladder``):
+    each rung rounded up to whole SP shards, the top one clamped to the
+    schedulable bound, none dropped."""
+    ladder = [1, 2, 4, 8, 16, 32]
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        tr_hybrid=True,
+        sp=4,
+        capture_sizes=ladder,
+        max_num_seqs=30,
+    )
+    assert sizes == [30, 16, 8, 4] and warned == []
+    # without TR_HYBRID, the config's ladder within the bound; the warning
+    # names the sizes ``captured_decode_sizes`` dropped
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        tr_hybrid=False,
+        sp=4,
+        capture_sizes=ladder,
+        max_num_seqs=30,
+    )
+    assert sizes == [16, 8, 4, 2, 1] and warned == [[32]]
+
+
+@pytest.mark.parametrize(
+    "has_drafter, captured, dropped",
+    [
+        # 3 draft tokens: 4 tokens a request, 512 // 4 = 128 requests
+        (True, [128, 64, 32, 16, 8, 4, 2, 1], [[256]]),
+        # the same runner without the drafter (a PP stage short of the
+        # last): 1 token a request, max_num_seqs binds
+        (False, [256, 128, 64, 32, 16, 8, 4, 2, 1], []),
+    ],
+)
+def test_capture_charges_the_draft_tokens_where_the_rank_drafts(
+    monkeypatch, load, model_runner, has_drafter, captured, dropped
+):
+    """Under a speculative config, capture charges a request its draft
+    tokens and one only on a rank that runs the drafter."""
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        num_speculative_tokens=3,
+        has_drafter=has_drafter,
+        capture_sizes=[1, 2, 4, 8, 16, 32, 64, 128, 256],
+        tokens=512,
+    )
+    assert sizes == captured and warned == dropped
+
+
 @pytest.mark.parametrize("sp", [2, 4, 8])
 @pytest.mark.parametrize("max_bs", [1, 2, 6, 12, 250, 512])
 def test_split_rows_graph_ladder_covers_every_schedulable_batch(

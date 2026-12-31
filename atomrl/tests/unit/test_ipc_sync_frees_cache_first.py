@@ -52,6 +52,7 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
     t.config = SimpleNamespace(
         weight_sync=WeightSyncConfig(),
         policy=SimpleNamespace(
+            draft=SimpleNamespace(enabled=False),
             training_backend="fsdp2",
             training=SimpleNamespace(megatron_cfg=SimpleNamespace()),
             generation=SimpleNamespace(
@@ -70,6 +71,9 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
     t._rollout_wg = None
     t._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
     t.global_step = 0
+    t._rollout_weight_version = 0
+    t._pending_rollout_weight_version = None
+    t._joint_resume_refit_required = False
     monkeypatch.setattr(
         RLTrainer, "_ipc_endpoints_match_actors", lambda self, mgr: True
     )
@@ -198,6 +202,9 @@ def test_every_sync_releases_actor_memory_once_before_a_colocated_rollout_wakes(
     t._rank = 0
     t._is_distributed = False
     t._use_ray_controller = True
+    t._rollout_weight_version = 0
+    t._pending_rollout_weight_version = None
+    t._joint_resume_refit_required = False
 
     sync = t._sync_weights_to_atom if path == "to_atom" else t._sync_weights_ipc
     with contextlib.suppress(_Stop):

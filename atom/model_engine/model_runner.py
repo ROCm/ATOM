@@ -73,8 +73,10 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import (
+    captured_decode_sizes,
     max_schedulable_decode,
     max_schedulable_decode_bs,
+    num_tokens_per_req,
 )
 from atom.model_engine.mixed_profile import (
     dp_decode_probe_shapes,
@@ -2130,7 +2132,7 @@ class ModelRunner:
         self.h2d_groups = self._h2d_groups[self._fv_idx]
 
     def _arm_lossless(self, config) -> None:
-        """Wire an armed lossless DSpark draft to this runner, after load and
+        """Wire an armed lossless draft to this runner, after load and
         before any warmup, capture or KV cache sizing: the draft gets the
         sampled op's work for the head it shares with the target and reads
         the target's own temperatures and filters
@@ -2151,17 +2153,11 @@ class ModelRunner:
                 self.device,
                 spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
+                # The draft q store's own width: a narrower candidate set
+                # (Muse Spark DFlash2's 16) is the scratch's and the warmup's
+                # build too.
+                num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
-        elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
-            # Without a drafter there is no draft to sample, and a DSpark
-            # drafter says why it did not arm (`DSparkLossless.arm`).
-            drafter = getattr(self, "drafter", None)
-            if drafter is not None and not getattr(drafter, "is_block_drafter", False):
-                logger.warning(
-                    "ATOM_SPEC_LOSSLESS_SAMPLING is set but only a DSpark drafter "
-                    "arms it; this engine (%s) samples and verifies as without it.",
-                    type(drafter).__name__,
-                )
 
     def build_h2d_slot(self, variables, event, *, partial=False):
         owner = PublicationOwner(self.device, event, registry=self.publication_registry)
@@ -3156,9 +3152,9 @@ class ModelRunner:
 
         transfer_tensors = self.attn_metadata_builder.get_kv_transfer_tensors()
         if transfer_tensors is not None:
-            # The tier is built inside `register_kv_caches` and needs
-            # `state_entry_views` to name the bytes it packs. This is the only
-            # place the builder and the connector are both in scope.
+            # The state tier (built inside `register_kv_caches`) needs the
+            # builder's `state_entry_views`, and MoRIIO its `replay_cursor()`.
+            # This is the only place the builder and the connector are both in scope.
             transfer_tensors.state_backend = self.state_builder
         if hasattr(self, "draft_kv_builder") and transfer_tensors is not None:
             transfer_tensors.merge_pages_and_slot_regions(
@@ -3717,12 +3713,13 @@ class ModelRunner:
             # Token assembly consumes decode-local spans. Prefill publishes
             # its independent query layout in the private metadata bank.
             lengths = batch.num_scheduled_tokens[batch.total_seqs_num_prefill :]
+            is_padding = False
             query_bs, query_tokens = (
                 batch.total_seqs_num_decode,
                 batch.total_tokens_num_decode,
             )
         else:
-            lengths = builder.query_lengths(
+            lengths, is_padding = builder.query_lengths(
                 batch, forward_mode.is_prefill, forward_mode.running_tokens
             )
             query_bs, query_tokens = (
@@ -3735,6 +3732,7 @@ class ModelRunner:
                 query_bs,
                 query_tokens,
                 forward_mode.decode_ubatch_slices,
+                is_padding,
             )
         )
         spec_group = self.h2d_groups.get("spec_decode")
@@ -5467,7 +5465,7 @@ class ModelRunner:
         # Set by this capture's priming; a capture failing before it must not
         # leave the last one's for the cap (a failed recapture sets it).
         self.primed_cache_bytes = 0
-        full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
+        full_q_len = num_tokens_per_req(self.config, hasattr(self, "drafter"))
         warmup_exchange(
             self.device, self.config.max_num_seqs * full_q_len, self.capture_vote
         )
@@ -5486,8 +5484,7 @@ class ModelRunner:
         start_time = time.time()
         # Config owns the declared ladder; the runner only narrows it to what
         # this deployment can actually schedule (see the bound below).
-        self.capture_sizes = self.config.capture_sizes
-        self.capture_sizes.sort(reverse=True)
+        ladder = sorted(self.config.capture_sizes, reverse=True)
 
         # Drop any capture size the scheduler could never produce. `schedule_decode`
         # bounds a decode batch two ways: at most `max_num_seqs` sequences, and at
@@ -5515,12 +5512,12 @@ class ModelRunner:
             max_seq_bs, self.config.max_num_batched_tokens, full_q_len
         )
         if tr_hybrid and sp_is_enabled():
-            self.capture_sizes = split_rows_graph_ladder(
-                self.capture_sizes, get_sp_world_size(), max_bs
-            )
-        oversized = [s for s in self.capture_sizes if s > max_bs]
+            ladder = split_rows_graph_ladder(ladder, get_sp_world_size(), max_bs)
+        # The one rule of which batch sizes get a graph, which the mono
+        # runners' AOT preloads read too (`aot_keys.graph_rows`).
+        self.capture_sizes = captured_decode_sizes(self.config, full_q_len, ladder)
+        oversized = [s for s in ladder if s not in self.capture_sizes]
         if oversized:
-            self.capture_sizes = [s for s in self.capture_sizes if s <= max_bs]
             logger.warning(
                 "cudagraph capture sizes %s exceed the schedulable batch size "
                 "min(max_num_seqs=%d, max_num_batched_tokens=%d // (mtp_k+1)=%d "
