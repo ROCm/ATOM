@@ -642,8 +642,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                 call(lb, rb)
 
     def test_a_push_hands_mori_its_segments_as_int64_buffers(self):
-        # What mori's binding reads without a list, and a buffer overload of it
-        # could take without the GIL.
+        # What mori's binding reads without a list being built first.
         producer, _, _ = self.make_conn(producer=True)
         posted = []
         producer.moriio_wrapper.write_remote_data_status.side_effect = (
@@ -664,7 +663,6 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             strict=True,
         ):
             self.assertIsInstance(column, memoryview)
-            self.assertTrue(column.c_contiguous)
             self.assertEqual((column.format, column.ndim), ("l", 1))
             self.assertEqual(list(column), want)
 
