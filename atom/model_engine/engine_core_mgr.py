@@ -1704,8 +1704,8 @@ class CoreManager:
     def _bp_fail_stalled_run(self) -> None:
         """Fail ``generate`` when a refill cannot send and nothing will retry.
 
-        ``LLMEngine.generate`` waits while the engine is alive and any request
-        is unfinished. A dropped seq never finishes, so that wait never ends.
+        ``LLMEngine.generate`` waits until every request is finished; only an
+        error on ``outputs_queue`` ends it early. A dropped seq never finishes.
         The seqs are still in ``_bp_pending``; this only surfaces the error.
         A pending seq with a stream callback is not reading that queue, so it
         is taken out and ended through its callback, as abort does.
@@ -2253,6 +2253,8 @@ class CoreManager:
                             e,
                         )
             return
+        if self._engine_failed.is_set():
+            return  # `_fail_requests` ended it, or it was refused
         try:
             self.broadcast_utility_command("abort_request", req_id=req_id)
             # Waiting/running cancellations return a finished Sequence through
@@ -2367,18 +2369,20 @@ class CoreManager:
     ) -> list[RpcResult]:
         """DP-major, TP-minor, with a placeholder for every absent rank."""
         ranks = self._rpc_ranks_per_engine
+        stopped = self._engine_failed.is_set()
         flat: list[RpcResult] = []
         for dp_rank in range(engine_count):
             body = by_dp_rank.get(dp_rank)
             if body is None:
                 why = (
                     "and an engine process stopped"
-                    if self._engine_failed.is_set()
+                    if stopped
                     else "before the deadline"
                 )
                 error = f"DP rank {dp_rank} did not answer {method!r} {why}"
                 flat.extend(
-                    RpcResult(request_id, tp, error=error) for tp in range(ranks)
+                    RpcResult(request_id, tp, error=error, engine_stopped=stopped)
+                    for tp in range(ranks)
                 )
                 continue
             if body.get("error"):

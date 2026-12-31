@@ -1375,6 +1375,7 @@ def _prefill_succeeded(finish_reason: str | None) -> bool:
     reason = finish_reason or ""
     return bool(reason) and not (
         reason == "aborted"
+        or server_abort(reason) is not None
         or reason.startswith("unschedulable")
         or reason.endswith("_error")
     )
@@ -1398,6 +1399,7 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
                 if _prefill_succeeded(reason):
                     token_queue.put_nowait(item)  # line 2's
                     return
+                raise_for_server_abort(reason)
                 raise RuntimeError(
                     "P/D early handoff: prefill ended before it was scheduled "
                     f"({reason})"

@@ -23,15 +23,19 @@ from aiter_stub import stubbed_aiter
 from wait_helpers import WAIT_S, until, wait_until
 
 from atom.entrypoints.openai import api_server
+from atom.entrypoints.openai.frontend_workers import FrontendHub, RemoteCoreManager
 from atom.entrypoints.openai.protocol import ServerAborted
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.request import EngineDeadError, server_abort
+from atom.sampling_params import SamplingParams
+from atom.structured_output.validation import WorkerGrammarPreflight
 from tests.entrypoints.test_parsed_body_release import _Socket, stub_server
 from tests.test_engine_core_mgr_shared_state import _bare_manager
 
 with stubbed_aiter():
     from atom.model_engine.llm_engine import LLMEngine
+    from atom.rollout.async_engine import AsyncLLMEngine
 
 RANKS = 2
 # An answer after this one waited for a deadline, not for the death.
@@ -46,14 +50,23 @@ OTHER_ROUTES = {
 }
 
 
+class _ControlSocket:
+    closed = False
+
+    def __init__(self):
+        self.commands = []
+
+    def send_multipart(self, parts, copy=False):
+        request_type, body = pickle.loads(parts[1])
+        if request_type == EngineCoreRequestType.UTILITY:
+            self.commands.append(body["cmd"])
+
+
 def _manager(cls=CoreManager):
     mgr = _bare_manager(cls, local_engine_count=RANKS)
     mgr.pp_size = 1
     mgr.input_sockets = [_Socket() for _ in range(RANKS)]
-    mgr.control_sockets = [
-        SimpleNamespace(send_multipart=lambda *a, **kw: None, closed=False)
-        for _ in range(RANKS)
-    ]
+    mgr.control_sockets = [_ControlSocket() for _ in range(RANKS)]
     mgr.engine_core_identities = mgr.control_identities = [b"e0", b"e1"]
     return mgr
 
@@ -137,20 +150,60 @@ def test_a_request_after_the_death_is_answered_503(app, mgr, path, stream):
     reply = asyncio.run(asyncio.wait_for(_post(path, stream), PROMPT_S))
     _assert_ended_by_the_server(reply, stream=False)
     assert [sock.frames for sock in mgr.input_sockets] == [0, 0]
+    # No engine has the request: none is told to abort it.
+    assert [sock.commands for sock in mgr.control_sockets] == [[], []]
     assert mgr._seq_id_to_callback == {} and app.io_processor.requests == {}
 
 
-def test_structured_admission_after_the_death_is_a_503(app, mgr, monkeypatch):
-    """The grammar is prepared before the submit, by a worker RPC."""
+@pytest.mark.parametrize("workers", [0, 1])
+@pytest.mark.parametrize("dies", ["before", "during"])
+def test_structured_admission_on_a_dead_engine_is_a_503(
+    app, mgr, monkeypatch, dies, workers
+):
+    """The grammar is prepared before the submit, by an RPC to every rank: here
+    through the real preflight, and with a front-end worker through the hub."""
+    preflight = WorkerGrammarPreflight(
+        app,
+        SimpleNamespace(backend_tokenizer=SimpleNamespace(to_str=lambda: "{}")),
+        SimpleNamespace(hf_config=SimpleNamespace(vocab_size=8), end_token_ids=[2]),
+    )
+
+    def prepare(params, kv_transfer=None, multimodal=False):
+        preflight.submit(params.json_schema, None).result(timeout=WAIT_S)
 
     async def configure(*args, **kwargs):
-        mgr.collective_rpc("prepare_structured_output")
+        await asyncio.to_thread(
+            worker.prepare_structured_request if workers else prepare,
+            SamplingParams(json_schema="{}"),
+        )
 
     monkeypatch.setattr(api_server, "configure_request", configure)
     monkeypatch.setattr(api_server, "_get_engine_config", lambda: None)
-    _die(mgr)
-    with pytest.raises(ServerAborted):
-        asyncio.run(api_server._configure_structured_output(None, {}, None))
+    if workers:
+        hub = FrontendHub(mgr, num_workers=1, prepare_structured=prepare)
+        hub.start()
+        worker = RemoteCoreManager(hub.connection_info(0))
+    if dies == "before":
+        _die(mgr)
+    else:
+        send = mgr._send_control
+
+        def send_and_die(rank, payload, copy=False):
+            send(rank, payload, copy=copy)
+            if not mgr._engine_failed.is_set() and rank == RANKS - 1:
+                _die(mgr)
+
+        mgr._send_control = send_and_die
+    try:
+        with pytest.raises(ServerAborted, match="an engine process stopped"):
+            asyncio.run(api_server._configure_structured_output(None, {}, None))
+    finally:
+        if workers:
+            worker.close()
+            hub.close()
+        preflight.close()
+    asked = [] if dies == "before" else ["collective_rpc"]
+    assert [sock.commands for sock in mgr.control_sockets] == [asked] * RANKS
 
 
 def test_a_recapture_after_the_death_is_a_503(app, mgr, monkeypatch):
@@ -220,6 +273,7 @@ class _OfflineEngine:
     add_request = LLMEngine.add_request
     generate = LLMEngine.generate
     generate_multimodal = LLMEngine.generate_multimodal
+    generate_hidden_states = AsyncLLMEngine.generate_hidden_states
     step = LLMEngine.step
     is_finished = LLMEngine.is_finished
 
@@ -243,8 +297,9 @@ class _OfflineEngine:
     [
         lambda engine: engine.generate(["a", "b"], None),
         lambda engine: engine.generate_multimodal([[1], [2]], None, [{}, {}]),
+        lambda engine: engine.generate_hidden_states([[1], [2]], ["a", "b"]),
     ],
-    ids=["generate", "generate_multimodal"],
+    ids=["generate", "generate_multimodal", "generate_hidden_states"],
 )
 def test_offline_generate_raises(mgr, call):
     """Not a hang, nor the outputs of the prompts that did finish."""
@@ -277,10 +332,6 @@ def test_offline_generate_raises(mgr, call):
 
 @pytest.mark.parametrize("dies", ["before", "during"])
 def test_a_utility_command_raises_at_once(mgr, dies):
-    sent = []
-    mgr._send_control = lambda rank, payload, copy=False: sent.append(
-        pickle.loads(payload)[0]
-    )
     if dies == "before":
         _die(mgr)
     else:
@@ -291,11 +342,14 @@ def test_a_utility_command_raises_at_once(mgr, dies):
         mgr.broadcast_utility_command_sync("is_sleeping", timeout=60)
     assert time.monotonic() - start < PROMPT_S
     # The ranks still running are not asked to do what will not be waited for.
-    asked = sent.count(EngineCoreRequestType.UTILITY)
-    assert asked == (0 if dies == "before" else RANKS)
+    asked = [] if dies == "before" else ["is_sleeping"]
+    assert [sock.commands for sock in mgr.control_sockets] == [asked] * RANKS
 
 
 def test_collective_rpc_stops_waiting_and_keeps_the_answers(mgr):
+    slow = mgr.collective_rpc("ping", timeout=0)  # a missed deadline is no death
+    assert [(r.ok, r.engine_stopped) for r in slow] == [(False, False)] * RANKS
+
     def answer_and_die(payload):
         request = pickle.loads(payload)[1]
         body = {"request_id": request["request_id"], "results": [{"value": 5}]}
@@ -309,5 +363,6 @@ def test_collective_rpc_stops_waiting_and_keeps_the_answers(mgr):
     alive, dead = mgr.collective_rpc("ping", timeout=60)
     assert time.monotonic() - start < PROMPT_S
     assert alive.value == 5 and "an engine process stopped" in dead.error
+    assert (alive.engine_stopped, dead.engine_stopped) == (False, True)
     with pytest.raises(EngineDeadError):
         mgr.collective_rpc("ping", timeout=60)

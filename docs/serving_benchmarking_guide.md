@@ -106,7 +106,8 @@ record), `"failed"`, or `"unchanged"` (when no graph was dropped, e.g. a preflig
 refused peer in a mixed DP 500 report). Other statuses: 409 `{"detail": reason}` when no graph was dropped (an
 engine cannot drain, DWDP is enabled, a rank is not ready to capture, a restart is required
 already; a held request whose KV was already loaded has given it back by then and recomputes);
-504 the drain missed its deadline (nothing changed); 422 malformed body. **500 with the report
+504 the drain missed its deadline (nothing changed); 503 `{"detail": reason}`, no report, when an
+engine process has stopped, before the call or during it: restart the server; 422 malformed body. **500 with the report
 above** when a capture did not end well: `recaptured` is false and each engine's `status` is
 `"failed"` (the graphs are gone on every rank of that engine, which serves eagerly;
 `enforce_eager` is not touched), `"wedged"`, or—in a mixed DP outcome—`"refused"` or `"ok"` for
