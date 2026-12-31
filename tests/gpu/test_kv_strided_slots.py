@@ -48,6 +48,7 @@ def test_padded_slots_hold_what_a_tight_run_holds(kv, chunks):
     slots = torch.full((chunks * STRIDE,), 171, dtype=torch.uint8, device="cuda")
     run = slots[: (chunks - 1) * STRIDE + CHUNK]  # as the pool's strided view ends
     how = {"items_per_chunk": PER_CHUNK, "chunk_stride_bytes": STRIDE}
+    stream.wait_stream(torch.cuda.current_stream())  # the fills above
     codec.gpu_to_chunk_major_device_buffer_prepared(tight, owner, 0, stream=stream)
     codec.gpu_to_chunk_major_strided_buffer_prepared(
         run, owner, 0, stream=stream, **how
@@ -63,6 +64,7 @@ def test_padded_slots_hold_what_a_tight_run_holds(kv, chunks):
     other = [torch.full_like(v, 7) for v in kv]
     back = _codec(other)
     owner = back.prepare_block_id_groups([ids], device=back.device, stream=stream)
+    stream.wait_stream(torch.cuda.current_stream())  # the fill of `other`
     back.chunk_major_strided_buffer_to_gpu_prepared(run, owner, 0, stream=stream, **how)
     stream.synchronize()
     used = torch.zeros(BLOCKS, dtype=torch.bool, device="cuda")
