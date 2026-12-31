@@ -644,6 +644,32 @@ def test_pending_notice_does_not_answer_reused_id_without_its_allocation(
     assert p.build_connector_meta().reqs_to_save[replacement.id].local_block_ids == [2]
 
 
+@pytest.mark.parametrize("leaves", ["finishes", "is_taken_back"])
+def test_a_leaving_sequence_keeps_the_blocks_another_named_under_its_id(
+    monkeypatch, seq_factory, leaves
+):
+    from atom.model_engine.sequence import SequenceStatus, new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    old = seq_factory(_prompt(1), kv_transfer_params=p_params("old"))
+    replacement = seq_factory(_prompt(1), kv_transfer_params=p_params("new"))
+    replacement.id = old.id
+    old.block_table = new_block_table([0])
+    p.update_state_after_alloc(old)
+    replacement.block_table = new_block_table([1])
+    p.update_state_after_alloc(replacement)
+    if leaves == "finishes":
+        old.status = SequenceStatus.ABORTED
+        old.leave_reason = "aborted"
+        p.request_finished(old)
+    else:
+        p.cancel_preadmission(old)
+    p.build_connector_meta()
+    replacement.block_table = new_block_table([2])
+    p.note_scheduled_tokens({replacement.id: replacement}, [1])
+    assert p.build_connector_meta().reqs_to_save[replacement.id].local_block_ids == [2]
+
+
 def test_later_prefill_steps_do_not_iterate_the_batch(monkeypatch, seq_factory):
     p = make_scheduler_connector(monkeypatch, True, early=True)
     seq = seq_factory(_prompt(1), kv_transfer_params=p_params())

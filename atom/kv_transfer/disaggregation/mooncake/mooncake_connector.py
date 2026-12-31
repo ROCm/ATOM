@@ -745,7 +745,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             assert (
                 seq.id not in self._answered
             ), "A committed early answer must be dispatched, not rolled back"
-        self._source_tables.pop(seq.id, None)
+        self._drop_source_table(seq)
         _, previous_save, already_claimed, previous_waiting, was_ready = undo
         if previous_save is None:
             self._reqs_need_save.pop(seq.id, None)
@@ -892,7 +892,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             aborted = produced_no_handoff(seq)
             self._pop_waiting(seq.id)
             self._chunked_ready.discard(seq.id)
-            self._source_tables.pop(seq.id, None)
+            self._drop_source_table(seq)
             self._forget_early_source(seq.id)
             if params.get("pd_early_handoff"):
                 self._answered.discard(seq.id)
@@ -1137,6 +1137,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 self._answer(seq)
             if not pending and not self._source_tables:
                 break
+
+    def _drop_source_table(self, seq: Sequence) -> None:
+        """Forget the blocks `seq` named, not another sequence's under its ID."""
+        if self._source_tables.get(seq.id, (None, None))[0] is seq:
+            del self._source_tables[seq.id]
 
     def _send_changed_table(self, seq: Sequence) -> None:
         """At a chunked source's first forward: name its blocks to the workers anew where
