@@ -5,8 +5,7 @@
 """MiniMax-M3 NVFP4 sparse KV: the startup refusal and the pool layout.
 
 Both run without a GPU. The refusal keeps a deployment the kernels cannot serve
-from starting (it would otherwise fail inside a Gluon compile, or on gfx942 inside
-an inline-asm build); the pool test pins the byte layout the kernels address.
+from starting (it would otherwise fail in the first forward); the pool test pins the byte layout the kernels address.
 """
 
 import pytest
@@ -27,12 +26,11 @@ HEADS, KV_HEADS = 64, 4
 @pytest.mark.parametrize(
     "gfx, tp, reuses_topk, refused",
     [
-        ("gfx950", 4, False, None),  # TP4: 16 q heads per kv head
-        ("gfx950", 2, False, None),  # TP2: 32 / 2 = 16
-        ("gfx1250", 4, False, None),
-        ("gfx942", 4, False, "needs gfx950 or gfx1250"),
-        ("gfx950", 8, False, "got 8 at TP8"),  # kv heads replicate
-        ("gfx950", 4, True, "top-k-reusing"),
+        ("gfx1250", 4, False, None),  # TP4: 16 q heads per kv head
+        ("gfx1250", 1, False, None),  # TP1: 64 / 4 = 16
+        ("gfx950", 4, False, "needs gfx1250"),
+        ("gfx1250", 8, False, "got 8 at TP8"),  # kv heads replicate
+        ("gfx1250", 4, True, "top-k-reusing"),
     ],
 )
 def test_refusal(gfx, tp, reuses_topk, refused):
@@ -48,7 +46,7 @@ def test_refusal(gfx, tp, reuses_topk, refused):
 def test_plugin_mode_refuses_the_nvfp4_pool():
     # The vLLM / SGLang bridges bind their own caches: refused, not silently FP8.
     reason = m3_sparse_kv_nvfp4_unsupported_reason(
-        "gfx950", 4, HEADS, KV_HEADS, False, plugin=True
+        "gfx1250", 4, HEADS, KV_HEADS, False, plugin=True
     )
     assert "plugin mode" in reason
 

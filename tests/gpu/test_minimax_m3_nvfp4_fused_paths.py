@@ -10,13 +10,13 @@ unfused one:
 
 - the page-128 table: emitted by the top-k selectors (TP decode / prefill, the
   standalone emit after aiter's selector, the parallel prefill selector, the
-  indexer-CP merge) instead of ``nvfp4_page_table``'s own launch;
+  indexer-CP merge) against the torch one here;
 - o_proj's FP8 input: the paged decode writes it (``quantized_output``) instead of
   the BF16 output plus a per-token quant.
 
 The table tests are plain Triton: without a GPU they run on the CPU under
-``TRITON_INTERPRET=1`` (``TRITON_INTERPRET=1 GPU_ARCHS=gfx1250 pytest ...``). The
-others need a gfx1250 GPU.
+``TRITON_INTERPRET=1`` (``TRITON_INTERPRET=1 GPU_ARCHS=gfx1250 pytest --noconftest
+...``). The others need a gfx1250 GPU.
 """
 
 import importlib
@@ -47,14 +47,38 @@ table_kernels = pytest.mark.skipif(
 gfx1250_only = pytest.mark.skipif(GFX != "gfx1250", reason="needs a gfx1250 GPU")
 
 
-@pytest.fixture
-def page_table_ref(monkeypatch):
-    """``nvfp4_page_table`` (the unfused launch) on any device: its gfx950
-    short-cut is an arch query, which a CPU run cannot answer."""
-    from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
+def decode_rows(seq_lens, rows, q_rows):
+    """(request, causal length) of a uniform verify step's rows: ``q_rows`` a request,
+    the last at its full length; a row before the first token has length 0."""
+    row = torch.arange(rows, device=seq_lens.device)
+    req = row // q_rows
+    return req, (seq_lens[req] - q_rows + row % q_rows + 1).clamp(min=0)
 
-    monkeypatch.setattr(sparse_attn_nvfp4, "_gluon_kernel", lambda: False)
-    return sparse_attn_nvfp4.nvfp4_page_table
+
+def prefill_rows(cu_seqlens_q, prefix_lens, rows):
+    """(request, causal length) of a prefill chunk's rows."""
+    row = torch.arange(rows, device=cu_seqlens_q.device)
+    req = torch.searchsorted(cu_seqlens_q[1:].contiguous(), row, right=True)
+    return req, prefix_lens[req] + row - cu_seqlens_q[req] + 1
+
+
+def page_table(topk_idx, block_table, row_req, row_seq):
+    """The paged decode's table ``[rows * Hkv, topk]`` and lengths ``[rows * Hkv]`` of
+    a selection: a row's full blocks in selection order, then the block its last token
+    is in, as page ``p * Hkv + h``; unused entries 0."""
+    hkv, rows, topk = topk_idx.shape
+    blk, seq = topk_idx.long(), row_seq.long().view(1, -1, 1)
+    last = (seq.clamp(min=1) - 1) // PAGE
+    valid = (blk >= 0) & (blk <= last) & (seq > 0)
+    tail = valid & (blk == last)
+    order = torch.where(tail, 1, torch.where(valid, 0, 2)).argsort(dim=-1, stable=True)
+    head = torch.arange(hkv, device=blk.device).view(-1, 1, 1)
+    page = block_table.long()[row_req.long().view(1, -1, 1), blk.clamp(min=0)]
+    page = torch.where(valid, page * hkv + head, 0).gather(-1, order)
+    n_full = (valid & ~tail).sum(-1)
+    ctx = n_full * PAGE + torch.where(tail.any(-1), (seq - last * PAGE)[..., 0], 0)
+    table = page.transpose(0, 1).reshape(rows * hkv, topk)
+    return table.to(torch.int32), ctx.t().reshape(-1).to(torch.int32)
 
 
 def _block_table(nreq, maxb, seed):
@@ -65,8 +89,8 @@ def _block_table(nreq, maxb, seed):
     return bt.to(torch.int32).to(DEV)
 
 
-def _check_table(page_table_ref, topk_idx, bt, row_req, row_seq, table, ctx, rows):
-    want_t, want_c = page_table_ref(topk_idx, bt, row_req, row_seq)
+def _check_table(topk_idx, bt, row_req, row_seq, table, ctx, rows):
+    want_t, want_c = page_table(topk_idx, bt, row_req, row_seq)
     hkv = topk_idx.shape[0]
     assert torch.equal(ctx[: rows * hkv], want_c[: rows * hkv])
     assert torch.equal(table[: rows * hkv], want_t[: rows * hkv])
@@ -75,7 +99,7 @@ def _check_table(page_table_ref, topk_idx, bt, row_req, row_seq, table, ctx, row
 @table_kernels
 @pytest.mark.parametrize("hkv", [1, 2])
 @pytest.mark.parametrize("q_rows", [1, 4])
-def test_standalone_emit_is_the_page_table(hkv, q_rows, page_table_ref):
+def test_standalone_emit_is_the_page_table(hkv, q_rows):
     """The emit that follows aiter's selector (and shares the fused selectors'
     row helper), decode-shaped, with requests shorter than the verify window."""
     from atom.model_ops.minimax_m3.index_topk import (
@@ -84,7 +108,6 @@ def test_standalone_emit_is_the_page_table(hkv, q_rows, page_table_ref):
     )
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
         NVFP4_PAGES_PER_BLOCK,
-        decode_rows,
     )
 
     torch.manual_seed(0)
@@ -118,15 +141,15 @@ def test_standalone_emit_is_the_page_table(hkv, q_rows, page_table_ref):
         pages_per_block=NVFP4_PAGES_PER_BLOCK,
     )
     row_req, row_seq = decode_rows(seq, rows, q_rows)
-    _check_table(page_table_ref, idx, bt, row_req, row_seq, *out, rows)
+    _check_table(idx, bt, row_req, row_seq, *out, rows)
 
 
 @table_kernels
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
-def test_fused_selector_emits_the_page_table(phase, page_table_ref):
+def test_fused_selector_emits_the_page_table(phase):
     """The Triton selector's fused emission over synthetic block scores: the
     same top-k ids as the page-16 emission (and as no emission), and the page
-    table nvfp4_page_table builds from them."""
+    table ``page_table`` builds from them."""
     from atom.model_ops.minimax_m3.index_topk import (
         DECODE_TOPK_BLOCK_SIZE_K,
         DECODE_TOPK_NUM_WARPS,
@@ -138,8 +161,6 @@ def test_fused_selector_emits_the_page_table(phase, page_table_ref):
     )
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
         NVFP4_PAGES_PER_BLOCK,
-        decode_rows,
-        prefill_rows,
     )
 
     torch.manual_seed(1)
@@ -184,11 +205,11 @@ def test_fused_selector_emits_the_page_table(phase, page_table_ref):
     idx16, _ = select(True, PAGES_PER_SPARSE_BLOCK)
     idx0, _ = select(False, PAGES_PER_SPARSE_BLOCK)
     assert torch.equal(idx, idx16) and torch.equal(idx, idx0)
-    _check_table(page_table_ref, idx, bt, row_req, row_seq, table, ctx, rows)
+    _check_table(idx, bt, row_req, row_seq, table, ctx, rows)
 
 
 @table_kernels
-def test_parallel_prefill_selector_emits_the_page_table(page_table_ref):
+def test_parallel_prefill_selector_emits_the_page_table():
     """The two-pass prefill selector keeps its partial keys in the page-16 table;
     the page-128 one is too narrow, so it gets a workspace of its own."""
     from atom.model_ops.minimax_m3.index_topk import (
@@ -199,7 +220,6 @@ def test_parallel_prefill_selector_emits_the_page_table(page_table_ref):
     )
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
         NVFP4_PAGES_PER_BLOCK,
-        prefill_rows,
     )
 
     torch.manual_seed(2)
@@ -224,12 +244,12 @@ def test_parallel_prefill_selector_emits_the_page_table(page_table_ref):
     idx16, _ = select(PAGES_PER_SPARSE_BLOCK)
     assert torch.equal(idx, idx16)
     row_req, row_seq = prefill_rows(starts, prefix, rows)
-    _check_table(page_table_ref, idx, bt, row_req, row_seq, table, ctx, rows)
+    _check_table(idx, bt, row_req, row_seq, table, ctx, rows)
 
 
 @gfx1250_only
 @pytest.mark.parametrize("q_rows", [1, 8])
-def test_cp_merge_emits_the_page_table(q_rows, page_table_ref):
+def test_cp_merge_emits_the_page_table(q_rows):
     """Indexer CP: the candidate merge's emission (the near-term NVFP4 KV + FP8
     index config runs it every decode step)."""
     from atom.model_ops.minimax_m3.indexer_candidate_exchange import (
@@ -238,7 +258,6 @@ def test_cp_merge_emits_the_page_table(q_rows, page_table_ref):
     )
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
         NVFP4_PAGES_PER_BLOCK,
-        decode_rows,
     )
 
     torch.manual_seed(4)
@@ -263,7 +282,7 @@ def test_cp_merge_emits_the_page_table(q_rows, page_table_ref):
     idx16, _, _ = merge_candidate_keys(keys, bt, seq, topk, 1, 2, q_rows)
     assert torch.equal(idx, idx16)
     row_req, row_seq = decode_rows(seq, rows, q_rows)
-    _check_table(page_table_ref, idx, bt, row_req, row_seq, table, ctx, rows)
+    _check_table(idx, bt, row_req, row_seq, table, ctx, rows)
 
 
 @gfx1250_only
@@ -286,8 +305,6 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
 
     from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-        decode_rows,
-        nvfp4_page_table,
         nvfp4_sparse_attention,
     )
 
@@ -309,9 +326,9 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
         idx[0, r, : sel.numel()] = sel.to(torch.int32)
         idx[0, r, topk - 1] = n - 1
     q = torch.randn(rows, 16, D, device=DEV).to(torch.bfloat16)
-    table = nvfp4_page_table(idx, bt, row_req, row_seq)
-    args = (q, kp, ks, vp, vs, idx, bt, row_req, row_seq, D**-0.5)
-    bf16_only = nvfp4_sparse_attention(*args, page_table=table)
+    table = page_table(idx, bt, row_req, row_seq)
+    args = (q, kp, ks, vp, vs, *table, D**-0.5)
+    bf16_only = nvfp4_sparse_attention(*args)
 
     # The module, not the package attribute: aiter.ops.flydsl re-exports the
     # function under the module's name, and _flydsl_attention imports it from
@@ -328,7 +345,7 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
     fp8 = fp8.view(dtypes.fp8)
     scales = torch.full((rows + pad, 1), float("nan"), device=DEV)
     out = nvfp4_sparse_attention(
-        *args, page_table=table, quantized_output=fp8, output_scale=scales,
+        *args, quantized_output=fp8, output_scale=scales,
         quantized_direct=phase == "prefill",
     )  # fmt: skip
     ref_q = torch.empty(rows, 16 * D, dtype=dtypes.fp8, device=DEV)

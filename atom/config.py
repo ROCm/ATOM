@@ -2403,18 +2403,17 @@ def m3_sparse_kv_nvfp4_unsupported_reason(
     here, or None.
 
     Pure for the same reason as ``indexer_cp_unsupported_reason``. The pool
-    runs on gfx950 (the Gluon attention, hardware e2m1 decode) and gfx1250
-    (aiter's FlyDSL paged decode, and its plan-free reuse prefill where aiter
-    has it). It serves 16 q heads per kv head on a rank (M3.1 at TP4: 16 / 1;
-    the gfx950 kernel's shape, kept for both) and only layers that run their
-    own indexer: a layer reusing the previous top-k writes no NVFP4 K/V. The
-    vLLM / SGLang plugin bridges bind their own caches and do not know the
-    layout, so a plugin deployment would silently keep FP8.
+    runs on gfx1250 (aiter's FlyDSL paged decode); gfx950 has the NVFP4 pages of
+    ``--kv-cache-dtype nvfp4``. It serves 16 q heads per kv head on a rank (M3.1
+    at TP4: 16 / 1) and only layers that run their own indexer: a layer reusing
+    the previous top-k writes no NVFP4 K/V. The vLLM / SGLang plugin bridges bind
+    their own caches and do not know the layout, so a plugin deployment would
+    silently keep FP8.
     """
     if plugin:
         return "ATOM_M3_SPARSE_KV_NVFP4 is not supported in plugin mode"
-    if gfx not in ("gfx950", "gfx1250"):
-        return f"ATOM_M3_SPARSE_KV_NVFP4 needs gfx950 or gfx1250, not {gfx}"
+    if gfx != "gfx1250":
+        return f"ATOM_M3_SPARSE_KV_NVFP4 needs gfx1250, not {gfx}"
     q_per_kv = (num_heads // tp_size) // max(1, num_kv_heads // tp_size)
     if q_per_kv != 16:
         return (
@@ -4150,10 +4149,10 @@ class Config:
                     "ATOM_M3_SPARSE_KV_NVFP4 pairs with an FP8 or BF16 index "
                     f"cache, got --index-cache-dtype {self.index_cache_dtype}"
                 )
-            from aiter.jit.utils.chip_info import get_gfx
+            from aiter.jit.utils.chip_info import get_gfx_runtime
 
             nvfp4_off = m3_sparse_kv_nvfp4_unsupported_reason(
-                get_gfx(),
+                get_gfx_runtime(),
                 self.tensor_parallel_size,
                 text_cfg.num_attention_heads,
                 text_cfg.num_key_value_heads,

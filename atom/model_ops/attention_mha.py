@@ -1451,7 +1451,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # kv_stage (token-major) and kv_nvfp4_store quantizes them in. Set when
         # the cache is bound.
         self.kv_nvfp4: bool = False
-        self._nvfp4_attention_checked = False
         self.kv_stage: torch.Tensor | None = None
         self.kv_stage_slots: torch.Tensor | None = None
         # Optional shared dict bound by the metadata builder. It is scoped to the
@@ -1798,65 +1797,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         ``max_query_len`` for every sequence."""
         return False
 
-    def _nvfp4_attention(
-        self,
-        q,
-        k_cache,
-        k_scale,
-        v_cache,
-        v_scale,
-        topk_idx,
-        block_table,
-        row_req,
-        row_seq,
-        page_table,
-        plan_step_owner=None,
-        plan_cache_owner=None,
-        quantized_output=None,
-        output_scale=None,
-        quantized_direct=True,
-    ):
-        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-            check_nvfp4_sparse_attention,
-            nvfp4_sparse_attention,
-        )
-
-        if not self._nvfp4_attention_checked:
-            check_nvfp4_sparse_attention(
-                q, k_cache, k_scale, v_cache, v_scale, topk_idx
-            )
-            self._nvfp4_attention_checked = True
-        return nvfp4_sparse_attention(
-            q,
-            k_cache,
-            k_scale,
-            v_cache,
-            v_scale,
-            topk_idx,
-            block_table,
-            row_req,
-            row_seq,
-            self.scale,
-            page_table=page_table,
-            plan_step_owner=plan_step_owner,
-            plan_cache_owner=plan_cache_owner,
-            quantized_output=quantized_output,
-            output_scale=output_scale,
-            quantized_direct=quantized_direct,
-        )
-
     def _nvfp4_emit_kwargs(self) -> dict:
-        """Selector kwargs for the NVFP4 pool's attention: gfx1250's paged decode
-        reads the page-128 table of `nvfp4_page_table`, which the launch that
-        selects emits (one page a block, page ``p * Hkv + h``); gfx950's Gluon
-        kernel reads the top-k ids, no table."""
-        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-            NVFP4_PAGES_PER_BLOCK,
-            reads_page_table,
-        )
+        """Selector kwargs for the NVFP4 pool's attention: aiter's paged decode reads
+        a page-128 table, which the launch that selects emits (one page a block, page
+        ``p * Hkv + h`` of the pool's ``[pages * Hkv, 1, ...]`` view)."""
+        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import NVFP4_PAGES_PER_BLOCK
 
-        if not reads_page_table():
-            return {"emit_sparse_block_table": False}
         return {
             "emit_sparse_block_table": True,
             "pages_per_block": NVFP4_PAGES_PER_BLOCK,
@@ -1879,18 +1825,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         attn_metadata = fwd_ctx.attn_metadata
         sm = getattr(attn_metadata, "sparse_attention_metadata", None)
         return sm if sm is not None else attn_metadata
-
-    def _row_map(self, metadata, key: tuple, compute):
-        """The NVFP4 row map (row -> request, causal length) of this forward,
-        computed by its first sparse layer and reused by the later ones. A layer
-        number at or below the one that stored it means a new forward (or a
-        graph capture after a warmup on the same metadata): recompute."""
-        entry = getattr(metadata, "_nvfp4_row_map", None)
-        if entry is not None and entry[0] < self.layer_num and entry[1] == key:
-            return entry[2]
-        rows = compute()
-        metadata._nvfp4_row_map = (self.layer_num, key, rows)
-        return rows
 
     def _topk_cache_state(self, sparse_metadata):
         if self.index_topk_cache_state is None:
@@ -2070,28 +2004,19 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             # The NVFP4 sparse K/V pool (ATOM_M3_SPARSE_KV_NVFP4). With an FP8
             # output it also writes the pad rows past `rows` (as FP8 zeros with a
             # unit descale), like `sparse_pa_fp8_per_row`; else they are zero.
-            row_req = row_seq = None
-            if sparse_bt is None:
-                # gfx950's attention reads the rows; with the page table the
-                # selector emits (gfx1250) nothing does.
-                from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_rows
+            from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+                nvfp4_sparse_attention,
+            )
 
-                row_req, row_seq = self._row_map(
-                    prefill_md,
-                    ("prefill", rows),
-                    lambda: prefill_rows(cu_seqlens_q, prefix_lens, rows),
-                )
-            output = self._nvfp4_attention(
+            output = nvfp4_sparse_attention(
                 q[:rows],
                 k_cache,
                 k_scale,
                 v_cache,
                 v_scale,
-                topk_idx,
-                block_tables,
-                row_req,
-                row_seq,
-                (sparse_bt, sparse_ctx),
+                sparse_bt,
+                sparse_ctx,
+                self.scale,
                 # As the FP8 path: one plan refresh a step while the tail
                 # block is forced; the plan and scratch live with the step.
                 plan_step_owner=prefill_md if self.local_blocks >= 1 else None,
@@ -2456,29 +2381,19 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         fp4_kv = self.kv_cache_dtype == "fp4"
         if self.kv_nvfp4:
             # The NVFP4 sparse K/V pool (ATOM_M3_SPARSE_KV_NVFP4); pads as prefill.
-            row_req = row_seq = None
-            if sparse_bt is None:
-                # gfx950's attention reads the rows; with the page table the
-                # selector emits (gfx1250) nothing does. One mapping a forward,
-                # shared by every sparse layer.
-                from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import decode_rows
+            from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+                nvfp4_sparse_attention,
+            )
 
-                row_req, row_seq = self._row_map(
-                    decode_md,
-                    ("decode", rows, max_query_len),
-                    lambda: decode_rows(decode_md.seq_lens, rows, max_query_len),
-                )
-            output = self._nvfp4_attention(
+            output = nvfp4_sparse_attention(
                 q[:rows],
                 k_cache,
                 k_scale,
                 v_cache,
                 v_scale,
-                topk_idx,
-                decode_md.block_table,
-                row_req,
-                row_seq,
-                (sparse_bt, sparse_ctx),
+                sparse_bt,
+                sparse_ctx,
+                self.scale,
                 # Once per step only when the tail block is forced (see sparse_attn).
                 plan_step_owner=decode_md if self.local_blocks >= 1 else None,
                 quantized_output=quantized_output,
