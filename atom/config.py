@@ -4708,8 +4708,8 @@ class Config:
         # P/D prefill producer (`tp1_prefill.model_enabled`).
         factors.append(envs.ATOM_M3_TP1_PREFILL)
         factors.append(pd_producer_configured(self))
-        # MiniMax-M3's NVFP4 sparse K/V pool: its layers trace the attention op that
-        # writes o_proj's codes and scales instead of the BF16 one
+        # MiniMax-M3's NVFP4 sparse K/V pool: a layer with a native MXFP8 o_proj traces
+        # the attention op that writes its codes and scales instead of the BF16 one
         # (`_sparse_attention_writes_mxfp8`).
         factors.append(("m3_sparse_kv_nvfp4", envs.ATOM_M3_SPARSE_KV_NVFP4))
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
