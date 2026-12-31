@@ -728,6 +728,29 @@ def test_a_load_is_not_run_once_the_exit_rpc_closes_the_runners():
         ctx.term()
 
 
+def test_a_load_is_not_run_on_a_runner_that_sigterm_closed():
+    """SIGTERM calls the runner's `exit` alone; a forward it lands in still counts."""
+    done = []
+    proc = _WatchedProc("rank 1")
+    runner = SimpleNamespace(process_kvconnector_output=done.append, still_running=True)
+    proc.runners = [runner]
+    mgr, ctx = _side_channel(proc)
+    mgr.outputs_queue.put_nowait("rank 0's reply")
+    mgr.call_func("forward", "batch", wait_out=True)
+    try:
+        proc.receiver.start()
+        mgr.send_side_kv("load")
+        assert proc.waiting.wait(5)
+        runner.still_running = False  # the first thing `ModelRunner.exit` does
+        proc._num_forwards = 1
+        proc.receiver.join(timeout=5)
+        assert not proc.receiver.is_alive() and done == []
+    finally:
+        proc.still_running = False
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()
+
+
 def test_without_a_side_channel_no_forward_is_counted():
     mgr = _manager()
     mgr.outputs_queue.put_nowait("reply")

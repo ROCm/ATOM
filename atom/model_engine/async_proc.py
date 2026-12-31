@@ -264,6 +264,14 @@ class AsyncIOProc:
                     # silent pass hides genuine leaks from anyone debugging one.
                     logger.debug(f"{self.label}: shm close failed: {e}")
 
+    def _side_kv_stopped(self) -> bool:
+        """Whether the side channel takes no more loads: "exit" came, or the process
+        or a runner is exiting. SIGTERM runs the runner's `exit` alone, as the runner
+        installs its handler after the process's (`init_exit_handler`)."""
+        return self._side_kv_closed or not all(
+            getattr(obj, "still_running", True) for obj in (self, *self.runners)
+        )
+
     def recv_side_kv(self, addr: str) -> None:
         """Run, on this thread, the KV connector metadata the engine sends
         beside the RPC stream: loads it starts while this worker is inside a
@@ -283,15 +291,13 @@ class AsyncIOProc:
                     continue
                 num_forwards, meta = pickle.loads(socket.recv())
                 while self._num_forwards < num_forwards:
-                    if self._side_kv_closed or not getattr(self, "still_running", True):
+                    if self._side_kv_stopped():
                         return
                     time.sleep(1e-4)
                 try:
                     with self._kv_meta_lock:
                         # Under the lock: a stop may arrive while this waits for it.
-                        if self._side_kv_closed or not getattr(
-                            self, "still_running", True
-                        ):
+                        if self._side_kv_stopped():
                             return
                         for runner in self.runners:
                             runner.process_kvconnector_output(meta)
