@@ -2193,6 +2193,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # predict loads with it and check it against an LMCache MP server's chunk
     # at registration.
     "LMCACHE_CHUNK_SIZE": lambda: _int_env("LMCACHE_CHUNK_SIZE", 256),
+    # At start, the first device's process of each machine warns about every AITER
+    # JIT module (module_*.so in AITER_JIT_DIR) older than its sources in the AITER
+    # git checkout (their last commit, or mtime where uncommitted): AITER reuses a
+    # built module whatever its sources, so such a module may run old code silently
+    # (utils/aiter_jit_check.py). Read-only, a 10 s budget; on by default, 0 skips it.
+    "ATOM_CHECK_AITER_JIT": lambda: _flag_env("ATOM_CHECK_AITER_JIT", "1"),
 }
 
 
