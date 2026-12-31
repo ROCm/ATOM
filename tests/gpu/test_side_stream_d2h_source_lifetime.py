@@ -59,7 +59,7 @@ _FORWARD_DONE = None
 
 class CopyResult(NamedTuple):
     is_stale: bool
-    reused: bool  # the overwrite landed on the source's storage
+    is_reused: bool  # the overwrite landed on the source's storage
 
 
 def _copy_stream():
@@ -131,11 +131,11 @@ def _stale_reads(trial):
         if not staged:
             _COPY_STREAM = None
             proc = _processor()
-        return staged, CopyResult(is_stale=not good, reused=reused)
+        return staged, CopyResult(is_stale=not good, is_reused=reused)
 
     tries = run_until_staged(run_trial, TRIALS)
     num_stale = sum(result.is_stale for _, result in tries)
-    num_reused = sum(staged and result.reused for staged, result in tries)
+    num_reused = sum(staged and result.is_reused for staged, result in tries)
     return num_stale, num_reused
 
 

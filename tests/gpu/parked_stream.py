@@ -17,8 +17,8 @@ import torch
 
 # ~20 ms on MI355X; the host work of one try takes well under 1 ms.
 SPIN_CYCLES = 50_000_000
-# A stall or a garbage collection spoils one try, so most tries count. With
-# four in five spoiled the host or the stream is at fault, not chance.
+# A stall or a garbage collection spoils one try, so most tries count. Allow
+# up to four unstaged tries per staged try before failing the test.
 MAX_TRIES_PER_STAGED = 5
 
 
@@ -55,7 +55,7 @@ def run_until_staged(trial, num_staged=1):
         if len(tries) == max_tries:
             pytest.fail(
                 f"the spin kernel ended before the try was staged in {num_unstaged} "
-                f"of {max_tries} tries ({num_staged} staged tries needed): the host "
+                f"of {max_tries} tries ({num_staged} needed): the host "
                 "stalls, or the parked stream shares the other stream's hardware "
                 f"queue. Results: {dict(Counter(result for _, result in tries))}"
             )
