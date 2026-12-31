@@ -248,6 +248,7 @@ class PresentationStage(PipelineStage):
 class Magi2Pipeline(ComposedPipeline):
     pipeline_name = "Magi2Pipeline"
     default_inference_steps = NUM_STEPS
+    moe_quants = ("mxfp8",)
     required_components = ("transformer", "video_vae", "audio_vae", "text_encoder")
     # 50 GB, used once per request.
     host_staged_components = ("text_encoder",)
@@ -277,7 +278,12 @@ class Magi2Pipeline(ComposedPipeline):
 
         self.register_component(
             "transformer",
-            build_dit(path("base"), device=self.device, ulysses=self.ulysses),
+            build_dit(
+                path("base"),
+                device=self.device,
+                ulysses=self.ulysses,
+                moe_quant=self.config.moe_quant,
+            ),
         )
         self.register_component(
             "video_vae",

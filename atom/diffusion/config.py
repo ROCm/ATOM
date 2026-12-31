@@ -61,6 +61,9 @@ class DiffusionConfig:
     log_level: str | None = None
     """The workers' atom log level (``ATOM_LOG_LEVEL`` as their interpreter
     starts); None: the one they inherit."""
+    moe_quant: str | None = None
+    """Precision of the MoE experts, quantized at load; None: the checkpoint's.
+    Only a pipeline that lists it in ``moe_quants`` takes it."""
     attention_backend: str | None = None
     """The workers' packed attention backend
     (``atom.diffusion.attention.resolve_attention_backend``); None: the one
@@ -88,6 +91,15 @@ class DiffusionConfig:
                 f"max_queued_jobs ({self.max_queued_jobs}) must be >= "
                 f"max_concurrent_jobs ({self.max_concurrent_jobs})"
             )
+        if self.moe_quant is not None:
+            from atom.diffusion.registry import resolve_pipeline_class
+
+            supported = resolve_pipeline_class(self.pipeline_class).moe_quants
+            if self.moe_quant not in supported:
+                raise ValueError(
+                    f"{self.pipeline_class} takes moe_quant in {supported}, "
+                    f"not {self.moe_quant!r}"
+                )
         if self.num_inference_steps is None:
             from atom.diffusion.registry import resolve_pipeline_class
 

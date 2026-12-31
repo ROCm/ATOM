@@ -65,6 +65,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", default="outputs")
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
+        "--moe-quant",
+        choices=["mxfp8"],
+        default=None,
+        help="quantize the MoE experts at load (MAGI-2 only); lossy",
+    )
+    parser.add_argument(
         "--attn-backend",
         choices=["asm", "triton", "sdpa"],
         default=None,
@@ -130,6 +136,7 @@ def config_from_args(args: argparse.Namespace) -> DiffusionConfig:
         # frozen when each model is constructed: one backend for every rank,
         # or a replica split across two kernels is silently inconsistent
         attention_backend=args.attn_backend or None,
+        moe_quant=args.moe_quant,
     )
 
 

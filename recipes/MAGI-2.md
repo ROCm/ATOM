@@ -61,6 +61,14 @@ must be multiples of 16. A clip is at most 10 s long and may not have more
 latent rows than 10 s at 720p and 25 fps; a frame may not have more than 720p.
 The prompt limit is 16,384 tokens.
 
+## MXFP8 experts
+
+`--moe-quant mxfp8` (for `tools/magi2`, `MAGI2_MOE_QUANT=mxfp8`) quantizes the
+MoE experts to FP8 with one power-of-two scale per 32 weights as they load.
+The router stays FP32 and rows go in and come out in BF16; inside the kernel
+the activations are rounded to FP8 as well. It changes the output; compare runs
+with `judge.py --lossy --blind`.
+
 ## Without a server
 
 One clip per seed, weights loaded once:

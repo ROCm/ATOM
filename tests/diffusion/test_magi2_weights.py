@@ -107,3 +107,18 @@ def test_unfit_gpus_are_refused_before_anything_is_allocated(
     (tmp_path / "config.json").write_text(json.dumps({}))
     with pytest.raises(ValueError, match=message):
         build_dit(str(tmp_path), device="cuda")
+
+
+def test_quantized_experts_are_given_this_ranks_bf16_slice(
+    tmp_path, state, monkeypatch
+):
+    got = {}
+    monkeypatch.setattr(
+        RoutedExperts,
+        "load_quantized",
+        lambda self, name, weight: got.update({name: weight.clone()}),
+    )
+    part = Magi2DiT(ARCH, SimpleNamespace(world_size=2, rank=1), "mxfp8")
+    assert load_weights(part, write(tmp_path, state)) == len(state)
+    assert got.keys() == {"W_gate_up", "W_down"}
+    assert torch.equal(got["W_down"], state[EXPERTS][ARCH.experts_per_head :])
