@@ -801,10 +801,13 @@ def test_keeping_worker_holds_spent_events_up_to_its_cap(monkeypatch):
     try:
         worker._transfer.hand_back(_Held())
         worker._transfer.hand_back(_Held())
-        worker._transfer.submit(lambda event: None, _Held())
+        req = object()
+        worker._transfer.submit(lambda req, event: None, req, _Held())
         assert worker._transfer.drain(5.0)
         worker.get_finished()
         assert _Held.dropped_on == [] and len(worker._kept) == 3
+        # The fence alone, not the submission's request.
+        assert all(isinstance(held, _Held) for held in worker._kept)
         assert worker._transfer.returned == 0
         worker._transfer.hand_back(_Held())
         worker.get_finished()

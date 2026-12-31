@@ -605,7 +605,8 @@ class LMCacheMPConnector(KVConnectorBase):
         if transfer is None:
             return
         if self._keep_ipc_events:
-            self._keep(transfer.take_spent())
+            # Only the fence: a submission's request would outlive it here.
+            self._keep([args[-1] for args in transfer.take_spent()])
             if transfer.returned:
                 self._keep(transfer.take_returned())
             transfer.raise_error()
