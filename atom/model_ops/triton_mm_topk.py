@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """Shared vision routing from ROCm/ATOM#2149 (35c9259501b9).
 
 One kernel selects text/image bias, top-k experts and unbiased routing weights.
@@ -10,7 +11,7 @@ V4.1 supplies its explicit image mask. Expert execution belongs to FusedMoE.
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from triton.language.extra.hip import libdevice
 
 
@@ -270,7 +271,7 @@ def mm_topk_triton(
         assert tid2eid.shape == (vocab_size, topk) and tid2eid.stride(1) == 1
     if num_tokens == 0:
         return
-    gfx = get_gfx()
+    gfx = get_gfx_runtime()
     # Measured on gfx950 at 1/256/2048/8192 rows. Keep the PR's launch
     # configuration for hash routing and other expert/device geometries.
     warps = (

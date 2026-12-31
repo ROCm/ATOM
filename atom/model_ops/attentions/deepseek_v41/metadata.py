@@ -118,6 +118,9 @@ class BatchStep:
     tentative: bool = False
     # A one-token prefill, parent or microbatch, must not select decode kernels.
     is_prefill: bool = False
+    # Queries per `packed_prefill` chunk of a step that prefills
+    # (`prefill_tile`), set by the metadata builder.
+    query_tile: int = 32
     # Where each request starts, on the host. Built for `prefill_positions`
     # anyway, and published so the state lifecycle compares against the same
     # array rather than walking the spans again per forward.

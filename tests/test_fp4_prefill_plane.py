@@ -7,7 +7,8 @@ sizes its one logits workspace to the larger of it and the decode plane, and
 that the FP4 prefill bands against the whole workspace.
 
 `_fp4_prefill_plane_capacity` sizes the FP4 prefill's plane (up to the logits
-budget per GPU, counted against the KV pool); `__init__` allocates one plane of
+budget per GPU, counted against the KV pool; under the prefill indexer's TP
+split, a TP rank's share of the rows); `__init__` allocates one plane of
 the larger of it and the decode plane, the decode rows cut to their own
 capacity's front of it; `_prefill_fp4_rows` decides which plane the prefill
 rows are banded against. A wrong answer is silent: an FP8-index deployment
@@ -24,6 +25,7 @@ host without a GPU (the CPU job), and with the real AITER on a GPU host.
 
 from __future__ import annotations
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -42,14 +44,15 @@ MAX_MODEL_LEN = (1 << 20) + 3
 MAX_TOKENS = 16384
 
 
-def _builder(*, fp4=True, kpool=1, dcp=1):
+def _builder(*, fp4=True, kpool=1, dcp=1, tp_world=1, max_model_len=MAX_MODEL_LEN):
     return SimpleNamespace(
         _indexer_fp4=fp4,
         index_kpool=kpool,
         dcp_world_size=dcp,
+        _index_prefill_tp_world=tp_world,
         max_num_batched_tokens=MAX_TOKENS,
         model_runner=SimpleNamespace(
-            config=SimpleNamespace(max_model_len=MAX_MODEL_LEN)
+            config=SimpleNamespace(max_model_len=max_model_len)
         ),
     )
 
@@ -84,6 +87,30 @@ def test_fp4_plane_holds_a_steps_rows_at_the_raw_model_length(pcp, pcp_world):
     # the raw model length wide.
     assert got == chunk.logits_rows(rows, MAX_MODEL_LEN) * MAX_MODEL_LEN
     assert got % MAX_MODEL_LEN == 0 and got > 0
+
+
+# Narrow enough that the logits budget holds a TP-8 rank's share of a step's
+# rows but not the whole step's, so the split's smaller plane shows.
+SPLIT_MODEL_LEN = 1 << 17
+
+
+@pytest.mark.parametrize("tp_world", [1, 2, 8])
+def test_fp4_plane_holds_a_tp_ranks_share_under_the_split(pcp, tp_world):
+    # Under the TP split a rank scores at most a cdiv of the step's rows
+    # (`_prefill_fp4_row_split`), so the plane holds that many, not the step.
+    rows = -(-MAX_TOKENS // tp_world)
+    got = Builder._fp4_prefill_plane_capacity(
+        _builder(tp_world=tp_world, max_model_len=SPLIT_MODEL_LEN)
+    )
+    assert got == chunk.logits_rows(rows, SPLIT_MODEL_LEN) * SPLIT_MODEL_LEN
+    unsplit = Builder._fp4_prefill_plane_capacity(
+        _builder(max_model_len=SPLIT_MODEL_LEN)
+    )
+    if tp_world == 8:
+        assert chunk.logits_rows(MAX_TOKENS, SPLIT_MODEL_LEN) > rows
+        assert got == rows * SPLIT_MODEL_LEN < unsplit
+    elif tp_world == 1:
+        assert got == unsplit
 
 
 def test_fp4_prefill_bands_against_its_own_plane(monkeypatch):
@@ -140,11 +167,13 @@ class _Buffer:
         pass
 
 
-def _init_planes(monkeypatch, max_bs):
+def _init_planes(monkeypatch, max_bs, tp_world=1):
     """Run AiterMLAMetadataBuilder.__init__ for an FP4 index cache at DCP 1
-    up to the layer wiring after the logits plane. The base builder's
-    __init__ pins host buffers, which a CPU runner cannot; AITER's work
-    buffer sizes and the attention kernels' head widths are stood in for."""
+    up to the layer wiring after the logits plane, the run's prefill TP split
+    width `tp_world`. The base builder's __init__ pins host buffers, which a
+    CPU runner cannot; AITER's work buffer sizes, the attention kernels' head
+    widths and the split's width and startup gather (read through AITER's TP
+    group) are stood in for."""
 
     def base_init(self, runner):
         self.model_runner = runner
@@ -165,8 +194,16 @@ def _init_planes(monkeypatch, max_bs):
         "sparse_indexer_fp4_enabled": lambda *a, **k: True,
         "kv_cache_torch_dtype": lambda dtype: torch.bfloat16,
         "CpuGpuBuffer": _Buffer,
+        "tp_indexer_qsplit_world": lambda config, **kwargs: tp_world,
+        "warm_qsplit_gather": lambda *args: None,
     }.items():
         monkeypatch.setattr(aiter_mla, name, value)
+    # The builder imports get_tp_group at call time when it splits.
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.dist.parallel_state",
+        SimpleNamespace(get_tp_group=lambda: None),
+    )
     monkeypatch.setattr(aiter_mla.CommonAttentionBuilder, "__init__", base_init)
     monkeypatch.setattr(Builder, "_persistent_work_buffer_sizes", lambda *a: sizes)
     monkeypatch.setattr(Builder, "_sparse_prefill_work_info", lambda *a: sizes)
@@ -226,3 +263,17 @@ def test_one_plane_of_the_larger_decode_a_view_of_its_front(monkeypatch, max_bs)
     view = builder.index_logits_workspace
     assert view.capacity == decode and view.nbytes == 4 * decode
     assert view.packed_logits().data_ptr() == plane.packed_logits().data_ptr()
+
+
+@pytest.mark.parametrize("tp_world", [1, 8], ids=["no-split", "tp8-split"])
+def test_init_sizes_the_prefill_plane_by_the_split(monkeypatch, tp_world):
+    # Under the TP split a rank's prefill rows are a cdiv of the step's, so the
+    # one plane shrinks with them while the decode view keeps its own size.
+    builder, made = _init_planes(monkeypatch, 4, tp_world)
+    assert builder._index_prefill_tp_world == tp_world
+    decode = 4 * INIT_MODEL_LEN
+    prefill = -(-INIT_TOKENS // tp_world) * INIT_MODEL_LEN
+    assert prefill == {1: 8192, 8: 1024}[tp_world]
+    assert made == [max(decode, prefill)]
+    assert builder.index_prefill_logits_workspace.capacity == max(decode, prefill)
+    assert builder.index_logits_workspace.capacity == decode

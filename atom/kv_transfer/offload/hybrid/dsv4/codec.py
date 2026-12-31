@@ -32,7 +32,6 @@ import torch
 
 from atom.kv_transfer.disaggregation.types import KVTransferRegion
 from atom.kv_transfer.offload.metadata import opaque_record_format, opaque_record_shape
-from atom.utils import upload_numpy
 
 logger = logging.getLogger("atom")
 
@@ -196,6 +195,29 @@ def _snapshot_region_set(
         regions=tuple(snapshots),
         bytes_per_item=sum(region.unit_bytes for region in snapshots),
     )
+
+
+def _upload_ids_async(
+    ids: np.ndarray, device: torch.device, *, non_blocking: bool = True
+) -> torch.Tensor:
+    """Block ids to ``device`` on the current stream without waiting for it.
+
+    A pageable copy returns only once the stream has run all the work queued
+    before it, and the save threads call this on the forward's stream, so it
+    waited for the in-flight forward step. The values are staged in pinned
+    memory and copied non-blocking; the caching host allocator keeps the block
+    until the copy completes, so it outlives the transfer.
+    """
+    host = torch.empty(ids.shape, dtype=torch.int64, pin_memory=True)
+    host.numpy()[:] = ids
+    return host.to(device=device, non_blocking=non_blocking)
+
+
+def upload_numpy(
+    ids: np.ndarray, device: torch.device, *, non_blocking: bool = True
+) -> torch.Tensor:
+    """Block ids to ``device`` through the codec's pinned upload path."""
+    return _upload_ids_async(ids, device, non_blocking=non_blocking)
 
 
 class DSV4PageSlotCodec:
@@ -1402,7 +1424,13 @@ class DSV4CheckpointStore:
             raise ValueError("engine.storage_manager must not be None")
 
         # LMCache is optional until an actual store is constructed.
-        from lmcache.utils import CacheEngineKey
+        from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+        CacheEngineKey = import_inprocess(
+            "lmcache.utils",
+            "lmcache.inprocess.utils",
+            "CacheEngineKey",
+        )
 
         if checkpoint_codec is not None and not isinstance(
             checkpoint_codec, DSV4CheckpointCodec

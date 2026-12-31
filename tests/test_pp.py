@@ -978,6 +978,19 @@ def test_the_ramps_own_probe_leaves_the_sizing_report_alone():
     assert not sched._dynamic_chunking_counts
 
 
+def test_the_dp_estimate_leaves_the_sizing_report_alone():
+    # The estimate and the head probe size the request as admission will, and
+    # must not count in the sizing report either.
+    sched = _calibrating_sched(max_num_batched_tokens=1024)
+    sched.add(_make_seq(10000))
+    _with_census(sched)
+
+    limits = sched._prefill_limits()
+    assert sched._estimate_prefill_work(limits)[1]
+    assert sched._can_admit_head_prefill(limits)
+    assert not sched._dynamic_chunking_counts
+
+
 def test_calibration_gives_up_when_the_sweep_arms_collapse():
     # min_chunk_size at the batch budget leaves one aligned size, so the fit
     # can never see two chunk sizes. Give up at init instead of sweeping.

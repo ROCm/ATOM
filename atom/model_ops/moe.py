@@ -13,7 +13,8 @@ import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.build_targets import is_gfx1250_family
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
@@ -61,6 +62,7 @@ from atom.model_ops.fused_moe.expert_layout import (
     expert_region,
     expert_shard_dim,
     expert_shard_view,
+    is_expert_parallel,
     physical_expert_id,
     shares_square_scale_block,
     zero_pad_tail,
@@ -656,6 +658,10 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     # Whether `place_experts` maps routes to EPLB's placement and records
     # their load; EPLB refuses to place the layers of a method that does not.
     places_experts: bool = False
+    # Whether the method's kernel reads the order of a GPU's slots
+    # (`EPLBConfig.slot_order`); EPLB refuses that key on the layers of a
+    # method that does not.
+    reads_slot_order: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()
@@ -1677,6 +1683,7 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
+    pad_align = 256
     apply_takes_out = True
     places_experts = True
 
@@ -1697,14 +1704,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.quant_method = quant_config.quant_method or ""
         self.static_input_scales = not quant_config.is_dynamic
         self.fp8_activations = moe.mxfp4_fp8_activations
-        gfx = get_gfx()
-        self.is_gfx1250 = gfx == "gfx1250"
+        gfx = get_gfx_runtime()
+        self.is_gfx1250 = is_gfx1250_family(gfx)
         # aiter's gfx1250 fused_moe rejects the separated gate/up layout for every
         # G1U1 MoE, so on gfx1250 GU interleave is required, not opt-in.
         self.is_guinterleave = (
             envs.ATOM_MOE_GU_ITLV or self.fp8_activations or self.is_gfx1250
         )
-        self.pad_align = 256
         self.block_quant = (
             self.quant_type == QuantType.per_1x128
             or self.quant_type == QuantType.per_1x32
@@ -2911,6 +2917,10 @@ def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
 
+    # MegaMoEV2's large-input kernel sends a destination's rows by their lowest
+    # local expert and claims GEMM1's m-tiles in slot order.
+    reads_slot_order = True
+
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:
         """Activation x weight format of the MegaMoEV2 instances. ``auto`` (the
@@ -2941,6 +2951,22 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             _log_draft_keeps_checkpoint_quant(checkpoint, quant)
         return checkpoint
 
+    @staticmethod
+    def mega_dims(layer: torch.nn.Module) -> tuple[int, int]:
+        """The ``(model_dim, inter_dim)`` ``layer``'s MegaMoEV2 is built with:
+        its sizes padded as ``create_weights`` pads the weights. Experts that
+        quantize online hold their source method until they do; the Mega method
+        they switch to keeps the class's alignment."""
+        method = layer.quant_method
+        if not isinstance(method, MegaMxfp4MoEMethod):
+            method = MegaMxfp4MoEMethod
+        return (
+            padded_partition_size(layer.hidden_size, method.pad_align),
+            padded_partition_size(
+                layer.intermediate_size_per_partition, method.pad_align
+            ),
+        )
+
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
         # Mega owns the weight layout and the complete routed-MoE execution.
@@ -2965,9 +2991,8 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # The shared expert's weights are loaded by now (their own processing
         # keeps their sizes and dtypes): AITER's limits decide whether the
         # routed call computes it.
-        check_mega_shared_expert(
-            layer, model_dim=self.hidden_size, inter_dim=self.intermediate_size
-        )
+        model_dim, inter_dim = self.mega_dims(layer)
+        check_mega_shared_expert(layer, model_dim=model_dim, inter_dim=inter_dim)
 
         # Mega reads only _mega_* weights. Release the raw AITER weight copies
         # and skip the standard shuffle so both layouts are not retained.
@@ -3000,10 +3025,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        model_dim, inter_dim = self.mega_dims(layer)
         self.fused_experts = MegaFusedExperts(
             layer,
-            model_dim=self.hidden_size,
-            inter_dim=self.intermediate_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
             mtpr=self.moe.max_num_tokens,
             quant=self.mega_quant(self.moe),
         )
@@ -3668,6 +3694,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         else:
             self._process_tensor_quant(layer)
 
+    def checkpoint_sync_refusal(self, layer: nn.Module) -> str | None:
+        """`atom.rollout.checkpoint_sync`: only the 128x128 block path keeps
+        its scales as loaded, leaving a layout `finish_checkpoint_sync` restores."""
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} FP8 experts are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles their scales"
+        return None
+
+    def finish_checkpoint_sync(self, layer: nn.Module) -> None:
+        """The shuffle `_process_block_quant` gives a per_1x128 layer."""
+        shuffle_weights(layer.w13_weight, layer.w2_weight)
+
     def _process_block_quant(self, layer: nn.Module) -> None:
         assert self.quant_config.is_dynamic
         self._normalize_weights_and_scales(layer)
@@ -3983,6 +4022,7 @@ class FusedMoE(torch.nn.Module):
         enable_comm_fused: bool = False,
         mxfp4_fp8_activations: bool = False,
         enable_eplb: bool = True,
+        swiglu_limit: float | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -4208,6 +4248,9 @@ class FusedMoE(torch.nn.Module):
             del self.e_score_correction_bias
             self.e_score_correction_bias = torch.zeros_like(e_score_correction_bias)
         self.activation = activation
+        # The SwiGLU clamp. Left unset without one: each reader has its own default.
+        if swiglu_limit is not None:
+            self.swiglu_limit = swiglu_limit
         if config is not None:
             self.activation_situ_beta = getattr(config, "activation_situ_beta", None)
             self.activation_situ_linear_beta = getattr(
@@ -4356,8 +4399,12 @@ class FusedMoE(torch.nn.Module):
             isinstance(self.quant_method, MegaMxfp4MoEMethod)
             or self._online_quant_method_cls() is MegaMxfp4MoEMethod
         ):
-            from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+            from atom.model_ops.fused_moe.flydsl_mega_experts import (
+                refuse_unsupported_mega_layer,
+                register_mega_layer,
+            )
 
+            refuse_unsupported_mega_layer(self)
             register_mega_layer(self)
 
         # Interleave the synthetic logits across the token-shard (DP) axis only
@@ -4443,6 +4490,36 @@ class FusedMoE(torch.nn.Module):
         if self.shared_expert_staging is not None:
             self.shared_expert_staging.fuse(self)
         self._validate_moe_backend()
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: what the expert layout at load
+        depends on that a sync does not redo."""
+        if is_expert_parallel(self):
+            return "expert-parallel or with redundant expert replicas"
+        if self.online_quant:
+            return (
+                "quantized online at load, which a checkpoint-format sync does not redo"
+            )
+        check = getattr(self.quant_method, "checkpoint_sync_refusal", None)
+        if not callable(check):
+            return f"{type(self.quant_method).__name__} experts have no checkpoint-format sync"
+        return check(self)
+
+    def prepare_checkpoint_sync(self) -> None:
+        """Restore the loaders lost when post-processing rewrapped the expert
+        parameters.
+
+        The shared gate bias also lives here but needs its default loader,
+        not the expert loader that requires a shard id.
+        """
+        for name, param in self.named_parameters(recurse=False):
+            if name.startswith(("w13_", "w2_")):
+                param.weight_loader = self.weight_loader
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the expert layout, once every
+        expert has been rewritten."""
+        self.quant_method.finish_checkpoint_sync(self)
 
     def _validate_moe_backend(self) -> None:
         config = get_current_atom_config()

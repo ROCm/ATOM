@@ -114,9 +114,14 @@ def _f32(t, spec):
 @layout("aiter.a8w4.moe")
 def _a8w4_moe(t, spec):
     e, n, kb = spec.shape
-    if n % 32 or (kb * 2) % 256:
+    params = dict(spec.params)
+    # ATOM's own tensors keep K % 128: a stored K that is not a multiple of 256 has its scale codes' K padded past the
+    # weights (``aiter_moe.scale_k_stored``), so their spec carries ``k_weights`` (``Experts.weight_specs``),
+    # ``GateMode.SEPARATED`` gate_up included
+    k_align = 128 if "k_weights" in params else 256
+    if n % 32 or (kb * 2) % k_align:
         raise LayoutError(
-            f"{spec.arg}: {spec.layout} needs N % 32 == 0 and K % 256 == 0, got {spec.shape}"
+            f"{spec.arg}: {spec.layout} needs N % 32 == 0 and K % {k_align} == 0, got {spec.shape}"
         )
     _moe_units(t, spec, e, n, kb * 2, "weights")
 
@@ -172,12 +177,15 @@ def _moe_units(t, spec, e, n_stored, k_stored, what):
         raise LayoutError(
             f"{spec.arg}: {spec.layout} needs params gate_up, n, k, got {spec.params}"
         )
-    want = aiter_moe.used_units(p["gate_up"], p["n"], p["k"], n_stored, k_stored)
+    # ATOM's own tensors (``k_weights``): the scale codes' K padding past the weights is aiter's E8M0 1.0, not
+    # zero; only the units the weights hold are compared
+    k_weights = p.get("k_weights", k_stored)
+    want = aiter_moe.used_units(p["gate_up"], p["n"], p["k"], n_stored, k_weights)
     for x in sorted({0, e - 1}):
         if what == "weights":
             got = aiter_moe.unit_mask(t, x).cpu()
         else:
-            got = aiter_moe.scale_mask(t, e, x).cpu()
+            got = aiter_moe.scale_mask(t, e, x).cpu()[:, : k_weights // 128]
         if not torch.equal(got, want):
             bad = (got != want).nonzero()[:4].tolist()
             raise LayoutError(

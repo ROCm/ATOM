@@ -1456,7 +1456,7 @@ class TestPagedCopyCheckpoint:
         """BlockManager wiring of `StateOffloadIndex.on_release`: the image a
         released request resumed from is retired from the Store tier only
         once the image it left there has landed."""
-        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+        from atom.kv_transfer.offload.mooncake_store.superseded_images import (
             SupersededImages,
         )
         from atom.model_engine.state_offload import StateOffloadIndex
@@ -1487,15 +1487,82 @@ class TestPagedCopyCheckpoint:
         bm.complete_previous_state_batch()
         bm.deallocate(second)
         # h2 is in HBM only: h1 stays the tier's fallback.
-        assert index.could_serve(h1) and policy.take_removes() == []
+        assert index.could_serve(h1) and not policy.retired
         index.note_stored(h2)
         assert not index.could_serve(h1)
-        assert policy.take_removes() == [h1]
+        assert list(policy.retired) == [h1]
+
+    def _resumed_under_retention(self, prompt_tokens=48):
+        """A request that resumed from HBM image `h1`, which the Store has too,
+        under the Store's retention policy: `(bm, index, policy, seq, h1)`."""
+        from atom.kv_transfer.offload.mooncake_store.superseded_images import (
+            SupersededImages,
+        )
+
+        bm = make_block_manager(paged_copy_config(), state_runtime=PAGED_COPY_RUNTIME)
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        index = StateOffloadIndex(verified_for_s=5.0)
+        policy = index.retention = SupersededImages()
+        index.note_stored(h1)
+        bm.state_offload = index
+        seq = stateful_seq(list(range(prompt_tokens)))
+        bm.allocate(seq, bm.can_allocate(seq))
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        return bm, index, policy, seq, h1
+
+    def test_an_image_hbm_evicted_still_supersedes_its_predecessor(self):
+        """What the Store holds decides, not what HBM still does at release."""
+        bm, index, policy, seq, h1 = self._resumed_under_retention()
+        bm.hash_blocks(seq, bm.checkpoint_limit(seq) - seq.num_cached_tokens)
+        h2 = boundary_hash(bm, seq)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        index.note_stored(h2)
+        bm.paged_state_checkpoints.unindex(h2)
+        assert not bm.paged_state_checkpoints.contains(h2)
+        bm.deallocate(seq)
+        assert list(policy.retired) == [h1] and not index.could_serve(h1)
+
+    def test_a_decode_boundary_image_supersedes_nothing(self):
+        """It is keyed over sampled tokens. A next turn that carries another
+        answer, or the prompt sent again, still resumes from the prompt's own."""
+        # The prompt ends inside a block, which two sampled tokens fill.
+        bm, index, policy, seq, h1 = self._resumed_under_retention(prompt_tokens=46)
+        bm.hash_blocks(seq, seq.num_prompt_tokens - seq.num_cached_tokens)
+        assert bm.take_state_maintenance_ops().checkpoint_stores == ()
+        while seq.num_tokens < 48:
+            seq.append_token(500 + seq.num_tokens)
+            bm.may_append(seq)
+        bm.hash_decode_blocks(seq, 48, next_forward_tokens=1, snapshot_step=0)
+        assert len(bm.take_state_maintenance_ops().checkpoint_stores) == 1
+        bm.complete_previous_state_batch()
+        decode_image = bm.kv.block(seq.block_table[48 // BLOCK - 1]).hash
+        assert decode_image in bm.paged_state_checkpoints._stored_by[id(seq)]
+        assert decode_image not in bm.full_prompt_chain(seq)
+        index.note_stored(decode_image)
+        bm.deallocate(seq)
+        assert index.could_serve(h1) and not policy.retired
+
+    def test_a_release_without_retention_reads_no_prompt_chain(self, monkeypatch):
+        """With ATOM_STORE_STATE_DROP_SUPERSEDED off a release hashes no prompt."""
+        bm, index, _policy, seq, _h1 = self._resumed_under_retention()
+        index.retention = None
+        bm.hash_blocks(seq, bm.checkpoint_limit(seq) - seq.num_cached_tokens)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        monkeypatch.setattr(bm, "full_prompt_chain", lambda seq: pytest.fail("read"))
+        bm.deallocate(seq)
+        assert index.hashes
 
     def test_a_joint_retreat_to_hbm_counts_its_restore_for_retention(self):
         """`retreat_joint_to_hbm` -> `_bind_existing_slot` -> `on_restore`:
         a request that falls back to its HBM hit resumed from that image."""
-        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+        from atom.kv_transfer.offload.mooncake_store.superseded_images import (
             SupersededImages,
         )
         from atom.model_engine.state_offload import StateOffloadIndex
@@ -1614,7 +1681,7 @@ class TestPagedCopyCheckpoint:
         def want_touch(self, h):
             pass
 
-        def on_release(self, req_id, resumed, stored, is_shared):
+        def on_release(self, req_id, resumed, stored, is_shared, prompt_chain):
             pass
 
         def on_restore(self, h):
@@ -2184,6 +2251,32 @@ class TestPagedCopyCheckpoint:
         bm._commit_joint_boundary(second, decision)
         with pytest.raises(AssertionError, match="No PAGE unit available"):
             bm.allocate(second, probe.num_cached_blocks)
+
+    def test_a_joint_must_fit_beside_what_an_admission_walk_took(self):
+        """A joint that fits the pool is skipped once a walk has taken the
+        room for the requests ahead."""
+        bm = self._joint_bm()
+        first, _ = self._prompt_with_a_rung_at(bm, 8)
+        bm.deallocate(first)
+        seq = stateful_seq(PROMPT)
+        decision = JointBoundaryDecision(
+            claim_tokens=0,
+            boundary_tokens=8 * BLOCK,
+            boundary_hash=bm._chain_to(seq, [], 8)[7],
+            state_from_hbm=True,
+        )
+        probe = AdmissionProbe(0, [], 1)
+        room = 1
+        while bm._has_page_units(room + 1, decision.boundary_hash):
+            room += 1
+        assert bm._fit_joint(decision, probe) == decision
+        other = Sequence([1] * BLOCK, BLOCK)
+        for taken, fits in ((room - 1, True), (room, False)):
+            with bm.admission_walk():
+                bm.take_for_walk(other, AdmissionProbe(0, [], taken))
+                fitted = bm._fit_joint(decision, probe)
+            assert (fitted == decision) is fits
+        assert fitted.skip_reason == "state_hbm_no_room"
 
     def test_a_joint_without_probe_demand_is_skipped_not_committed(self):
         """No demand means the joint never passed the fit: fail closed.
@@ -5244,7 +5337,7 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
         def want_touch(self, h):
             pass
 
-        def on_release(self, req_id, resumed, stored, is_shared):
+        def on_release(self, req_id, resumed, stored, is_shared, prompt_chain):
             pass
 
         def on_restore(self, h):
@@ -5618,6 +5711,12 @@ class _OffloadConnector:
 
     is_offload = True
     supports_early_load = False
+
+    def admission_ready(self, seq):
+        return True  # no admission gate, as `KVConnectorSchedulerBase`
+
+    def take_aborted_waiting(self):
+        return []  # as `KVConnectorSchedulerBase`
 
     def update_state_after_alloc(self, seq):
         pass

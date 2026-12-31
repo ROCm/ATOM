@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import logging
 import threading
@@ -1027,10 +1028,6 @@ class ForwardContext:
 _forward_context: ForwardContext | None = ForwardContext()
 _forward_kv_cache_context: ForwardContext | None = ForwardContext()
 
-# Cached once at module import — CUDA availability does not change at
-# runtime, so we don't pay torch.cuda.is_available() per set_forward_context().
-_CUDA_AVAILABLE: bool = torch.cuda.is_available()
-
 
 # Thread-local storage for TBO dual-thread execution
 
@@ -1189,7 +1186,9 @@ def set_forward_context(
         ubatch_slices=ubatch_slices,
         ub_max_tokens_across_dp=ub_max_tokens_across_dp,
         ub_tokens_across_dp=ub_tokens_across_dp,
-        main_stream=(torch.cuda.current_stream() if _CUDA_AVAILABLE else None),
+        main_stream=(
+            torch.cuda.current_stream() if torch.cuda.is_initialized() else None
+        ),
         in_hipgraph=in_hipgraph,
         tr_graph=(
             "replay" if forward_mode is not None and forward_mode.token_graph else None
