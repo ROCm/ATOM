@@ -43,6 +43,7 @@ def check(monkeypatch):
         config = {
             "kv_cache_dtype": "fp8",
             "index_cache_dtype": "fp8",
+            "kv_cache_block_size": 128,
             "kv_transfer_config": {},
             "speculative_config": None,
             "tensor_parallel_size": 1,
@@ -55,6 +56,15 @@ def check(monkeypatch):
     return run
 
 
+MORIIO = {"kv_connector": "moriio", "kv_role": "kv_producer"}
+FABRIC = {**MORIIO, "moriio_backend": "fabric"}
+STORE = {"kv_connector": "mooncake_store"}
+
+
+def _multi(*subs):
+    return {"kv_connector": "multi", "connectors": list(subs)}
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -64,7 +74,8 @@ def check(monkeypatch):
         {"tensor_parallel_size": 8, "enable_dp_attention": True},
         {"sequence_parallel_size": 4},
         {"index_cache_dtype": "bf16"},
-        {"kv_transfer_config": {"kv_connector": "moriio"}},
+        {"kv_transfer_config": FABRIC},
+        {"kv_transfer_config": _multi(FABRIC)},
     ],
 )
 def test_the_pool_is_admitted(check, fields):
@@ -90,6 +101,9 @@ def test_the_pool_is_admitted(check, fields):
         ({"kv_cache_dtype": "bf16"}, "needs --kv-cache-dtype fp8, got bf16"),
         ({"index_cache_dtype": "nvfp4"}, "got --index-cache-dtype nvfp4"),
         ({"text": {"use_index_cache": True, "index_topk_freq": 4}}, "top-k"),
+        # 256 is what the fp8 cache takes beside 128; 16 is the flag's default.
+        ({"kv_cache_block_size": 256}, "needs --block-size 128, got 256"),
+        ({"kv_cache_block_size": 16}, "needs --block-size 128, got 16"),
     ],
 )
 def test_startup_refuses_what_the_pool_does_not_cover(check, fields, why):
@@ -97,9 +111,31 @@ def test_startup_refuses_what_the_pool_does_not_cover(check, fields, why):
         check(**fields)
 
 
+@pytest.mark.parametrize(
+    "transfer, others",
+    [
+        (MORIIO, "moriio"),  # RDMA
+        ({"kv_connector": "mooncake"}, "mooncake"),
+        ({"kv_connector": "lmcache_offload"}, "lmcache_offload"),
+        (STORE, "mooncake_store"),
+        ({"kv_connector": "umbp_pool"}, "umbp_pool"),
+        # every leaf, not any
+        (_multi(FABRIC, STORE), "mooncake_store"),
+        (_multi(MORIIO, STORE), "mooncake_store, moriio"),
+    ],
+)
+def test_the_pool_is_refused_over_a_transport_no_run_has_covered(
+    check, transfer, others
+):
+    want = f"only under moriio_fabric, not under {others}$"
+    with pytest.raises(ValueError, match=f"ATOM_M3_SPARSE_KV_NVFP4: .*{want}"):
+        check(kv_transfer_config=transfer)
+
+
 def test_the_rules_apply_to_the_pool_alone(check, monkeypatch):
     monkeypatch.delenv("ATOM_M3_SPARSE_KV_NVFP4")
-    check(tensor_parallel_size=8, arch="gfx950")
+    check(tensor_parallel_size=8, arch="gfx950", kv_cache_block_size=256)
+    check(kv_transfer_config=_multi(MORIIO, STORE))
 
 
 # Four sparse layers out of six (layers 1 and 3 dense).

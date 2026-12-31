@@ -79,7 +79,7 @@ class MiniMaxM3SparsePrefillMetadata:
     nvfp4_row_info: tuple[torch.Tensor, torch.Tensor] | None = None
     """``(row_req_id, row_kv_lens)`` of every prefill row, int32: what the NVFP4 sparse
     PA takes per row. Built once with the step's metadata and read by every sparse layer;
-    None unless the KV cache is NVFP4 (``make_sparse_prefill_metadata(nvfp4_kv=True)``)."""
+    None but under ``--kv-cache-dtype nvfp4`` (``make_sparse_prefill_metadata(nvfp4_kv=True)``)."""
 
 
 @dataclass
@@ -154,7 +154,7 @@ def make_sparse_prefill_metadata(
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache); a prefill step uses only its score workspace, so the map
-    is dropped. ``nvfp4_kv`` (an NVFP4 KV cache) also builds the per-row request id and
+    is dropped. ``nvfp4_kv`` (``--kv-cache-dtype nvfp4``) also builds the per-row request id and
     key count the NVFP4 sparse PA reads, once here for every layer of the step.
     """
     query_lens = cu_seqlens_q[1 : num_prefills + 1] - cu_seqlens_q[:num_prefills]

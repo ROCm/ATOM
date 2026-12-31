@@ -979,9 +979,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         row = self.pool_rows[geometry][module]
 
         k_cache, v_cache = pool.kv_views(row)
-        # A layout with scale planes hands them over; an FP4 (MXFP4 / NVFP4) pool has
-        # none, its pages carry their own (the sparse impl takes the (data, scale)
-        # views of them, mxfp4_pages.page_views).
+        # A layout with scale planes hands them over; the pools of `--kv-cache-dtype
+        # fp4` / `nvfp4` have none, their pages carry their own (the sparse impl takes
+        # the (data, scale) views of them, mxfp4_pages.page_views).
         if pool.scale_fields:
             module.k_scale, module.v_scale = pool.scale_views(row)
 

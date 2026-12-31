@@ -265,3 +265,17 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
     assert not moves(multi(pd, {"kv_connector": "lmcache_mp"}))
     assert not moves({"kv_connector": "moriio"}) and not moves({})
     assert not moves(multi())  # unparsable: `_build_subconnectors` raises on it
+
+
+def test_nvfp4_planes_move_over_moriios_fabric_backend_only():
+    """`moves_nvfp4_planes` on the registration, of the backend `moriio` resolves to."""
+    moriio = {"kv_connector": "moriio", "kv_role": "kv_producer"}
+    fabric = {**moriio, "moriio_backend": "fabric"}
+
+    def moves(kv_transfer_config):
+        return KVConnectorFactory.topology_moves_nvfp4_planes(
+            _config(kv_transfer_config)
+        )
+
+    assert KVConnectorFactory.nvfp4_plane_connectors() == ("moriio_fabric",)
+    assert moves(fabric) and not moves(moriio) and not moves({})

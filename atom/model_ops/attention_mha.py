@@ -1867,9 +1867,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         return sparse_metadata.index_scorer
 
     def _selection_triple(self, selected):
-        """``(topk_idx, sparse_block_table, sparse_ctx)`` of the selector's result. With
-        an NVFP4 KV it emits only ``topk_idx`` (the attention reads the logical block ids,
-        no page-16 table), so the other two are None."""
+        """``(topk_idx, sparse_block_table, sparse_ctx)`` of the selector's result. Under
+        ``--kv-cache-dtype nvfp4`` it emits only ``topk_idx`` (that attention reads the
+        logical block ids, no page table), so the other two are None."""
         return (selected, None, None) if self.kv_cache_dtype == "nvfp4" else selected
 
     def _metadata_rows(self, q, covered: int) -> int:
@@ -2212,7 +2212,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
 
     def _fused_index_select(self, rows: int, sparse_metadata) -> bool:
         """Whether this decode step lets the NVFP4 attention select the top-16 itself:
-        an NVFP4 KV cache with a one-GPU NVFP4 index and a non-empty context, at a row
+        ``--kv-cache-dtype nvfp4`` with a one-GPU index and a non-empty context, at a row
         count aiter's ``decode_select_supported`` admits (it also enforces topk == 16).
         Anything else keeps scorer + selector, which also serves an all-empty step
         (an idle DP rank's eager decode has ``max_seq_len == 0``; the fused route needs
