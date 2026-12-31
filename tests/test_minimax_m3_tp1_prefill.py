@@ -264,9 +264,11 @@ def test_the_moe_route_mode_reaches_the_next_norm(
     shared_out = torch.zeros(m, h, dtype=torch.bfloat16)
     monkeypatch.setattr(tp1_prefill, "mlp_forward", lambda mlp, q8, s8: shared_out)
 
+    in_bucket = tp1_prefill.route_bucket(m)
+
     def forward_route_rows(x, logits, x_fp4, x_fp4_scale, routes, allow_routes):
         assert routes.shape == (m, 4, h)
-        assert allow_routes is (x_fp4 is not None) is tp1_prefill.route_bucket(m)
+        assert allow_routes is (x_fp4 is not None) is in_bucket
         return ran_routes and allow_routes
 
     experts = SimpleNamespace(forward_route_rows=forward_route_rows)
