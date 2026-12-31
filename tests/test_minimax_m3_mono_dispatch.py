@@ -102,6 +102,11 @@ def test_each_unsupported_setting_is_refused(native, overrides, reason):
     assert reason in dispatch._config_refusal(_atom_config(**overrides))
 
 
+def test_the_nvfp4_kv_pool_has_no_mono_kernels(native, monkeypatch):
+    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+    assert "sparse KV is NVFP4" in dispatch._config_refusal(_atom_config())
+
+
 @pytest.mark.parametrize("level", [0, 2, 3])
 def test_other_compilation_levels_are_not_refused(native, level):
     """Only level 1 wraps in `fullgraph`; 2 and 3 go through the decorator.

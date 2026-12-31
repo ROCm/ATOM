@@ -2,53 +2,103 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""MiniMax-M3 NVFP4 sparse KV: the startup refusal and the pool layout.
+"""MiniMax-M3's NVFP4 K/V pool (``ATOM_M3_SPARSE_KV_NVFP4``) without a GPU: what startup
+refuses, and the byte layout the kernels address."""
 
-Both run without a GPU. The refusal keeps a deployment the kernels cannot serve
-from starting (it would otherwise fail in the first forward); the pool test pins the byte layout the kernels address.
-"""
+import sys
+import types
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from atom.config import (
-    m3_nvfp4_stage_unsupported_reason,
-    m3_reuses_index_topk,
-    m3_sparse_kv_nvfp4_unsupported_reason,
-)
+import atom.config as config_module
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.pool_rows import KvGeometry
+from atom.model_ops.minimax_m3.nvfp4_pages import TOKEN_NVFP4, nvfp4_stage_refusal
+from atom.models.minimax_m3.config import validate_runtime_config
+from atom.models.minimax_m3.index_schedule import (
+    reuses_index_topk,
+    should_skip_index_topk,
+)
 
-# MiniMax-M3.1: 64 q heads, 4 kv heads.
-HEADS, KV_HEADS = 64, 4
+
+@pytest.fixture
+def check(monkeypatch):
+    """`validate_runtime_config` with the pool on, on M3.1's heads (64 query, 4 KV)."""
+    monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
+
+    def run(*, arch="gfx1250", plugin_mode=False, text=(), **fields):
+        chip = types.ModuleType("aiter.jit.utils.chip_info")  # the CPU job has no aiter
+        chip.get_gfx_runtime = lambda: arch
+        monkeypatch.setitem(sys.modules, "aiter.jit.utils.chip_info", chip)
+        monkeypatch.setattr(config_module, "is_plugin_mode", lambda: plugin_mode)
+        hf_config = SimpleNamespace(
+            num_attention_heads=64,
+            num_key_value_heads=4,
+            sparse_attention_config={"sparse_attention_freq": [1, 1, 1, 1]},
+            **dict(text),
+        )
+        config = {
+            "kv_cache_dtype": "fp8",
+            "index_cache_dtype": "fp8",
+            "kv_transfer_config": {},
+            "speculative_config": None,
+            "tensor_parallel_size": 1,
+            "enable_dp_attention": False,
+            "sequence_parallel_size": 1,
+            "hf_config": hf_config,
+        }
+        validate_runtime_config(SimpleNamespace(**{**config, **fields}))
+
+    return run
 
 
 @pytest.mark.parametrize(
-    "gfx, tp, reuses_topk, refused",
+    "fields",
     [
-        ("gfx1250", 4, False, None),  # TP4: 16 q heads per kv head
-        ("gfx1250", 1, False, None),  # TP1: 64 / 4 = 16
-        ("gfx950", 4, False, "needs gfx1250"),
-        ("gfx1250", 8, False, "got 8 at TP8"),  # kv heads replicate
-        ("gfx1250", 4, True, "top-k-reusing"),
+        {},
+        {"tensor_parallel_size": 4},
+        # Every rank of a DP attention group runs TP 1, whatever -tp says.
+        {"tensor_parallel_size": 8, "enable_dp_attention": True},
+        {"sequence_parallel_size": 4},
+        {"index_cache_dtype": "bf16"},
+        {"kv_transfer_config": {"kv_connector": "moriio"}},
     ],
 )
-def test_refusal(gfx, tp, reuses_topk, refused):
-    reason = m3_sparse_kv_nvfp4_unsupported_reason(
-        gfx, tp, HEADS, KV_HEADS, reuses_topk
-    )
-    if refused is None:
-        assert reason is None
-    else:
-        assert refused in reason
+def test_the_pool_is_admitted(check, fields):
+    check(**fields)
 
 
-def test_plugin_mode_refuses_the_nvfp4_pool():
-    # The vLLM / SGLang bridges bind their own caches: refused, not silently FP8.
-    reason = m3_sparse_kv_nvfp4_unsupported_reason(
-        "gfx1250", 4, HEADS, KV_HEADS, False, plugin=True
-    )
-    assert "plugin mode" in reason
+@pytest.mark.parametrize(
+    "fields, why",
+    [
+        ({"tensor_parallel_size": 8}, "got 8 and 1 .* over 8 ranks"),
+        ({"sequence_parallel_size": 8}, "got 8 and 1 .* over 8 ranks"),
+        (
+            {
+                "tensor_parallel_size": 4,
+                "enable_dp_attention": True,
+                "sequence_parallel_size": 8,
+            },
+            "got 8 and 1 .* over 8 ranks",
+        ),
+        ({"arch": "gfx950"}, "needs gfx1250, got gfx950"),
+        ({"plugin_mode": True}, "vLLM/SGLang bridges"),
+        ({"kv_cache_dtype": "nvfp4"}, "needs --kv-cache-dtype fp8, got nvfp4"),
+        ({"kv_cache_dtype": "bf16"}, "needs --kv-cache-dtype fp8, got bf16"),
+        ({"index_cache_dtype": "nvfp4"}, "got --index-cache-dtype nvfp4"),
+        ({"text": {"use_index_cache": True, "index_topk_freq": 4}}, "top-k"),
+    ],
+)
+def test_startup_refuses_what_the_pool_does_not_cover(check, fields, why):
+    with pytest.raises(ValueError, match=f"ATOM_M3_SPARSE_KV_NVFP4: .*{why}"):
+        check(**fields)
+
+
+def test_the_rules_apply_to_the_pool_alone(check, monkeypatch):
+    monkeypatch.delenv("ATOM_M3_SPARSE_KV_NVFP4")
+    check(tensor_parallel_size=8, arch="gfx950")
 
 
 # Four sparse layers out of six (layers 1 and 3 dense).
@@ -98,12 +148,8 @@ SPARSE = {"sparse_attention_config": {"sparse_attention_freq": [1, 0, 1, 0, 1, 1
 )
 def test_reuses_index_topk_follows_the_model_rule(fields, reuses):
     """The startup check's rule is the model's schedule over its sparse layers."""
-    from types import SimpleNamespace
-
-    from atom.models.minimax_m3.index_schedule import should_skip_index_topk
-
     cfg = SimpleNamespace(**SPARSE, **fields)
-    assert m3_reuses_index_topk(cfg) is reuses
+    assert reuses_index_topk(cfg) is reuses
     assert reuses is any(should_skip_index_topk(cfg, layer)[0] for layer in range(6))
 
 
@@ -113,84 +159,84 @@ def test_reuses_index_topk_follows_the_model_rule(fields, reuses):
         (2, 1, True),  # a 256-row capture bucket over a one-page pool
         (128, 127, True),
         (128, 128, False),
-        (128, 57011, False),  # M3.1 TP4 at --gpu-memory-utilization 0.9
+        (128, 57011, False),
     ],
 )
-def test_nvfp4_staging_must_fit_a_persistent_index_pool(
-    stage_pages, index_pages, refused
-):
-    """AITER's page-128 writer checks the index cache against the KV staging
-    pages it is given, and graph capture runs buckets larger than the pool, so
-    a pool smaller than the staging buffer is refused at bind time."""
-    reason = m3_nvfp4_stage_unsupported_reason(stage_pages, index_pages)
+def test_the_kv_pool_must_hold_the_staging_buffer(stage_pages, index_pages, refused):
+    reason = nvfp4_stage_refusal(stage_pages, index_pages)
     assert (reason is not None) is refused
     if refused:
         assert "one full step" in reason
 
 
-def test_nvfp4_pool_fields_and_views():
-    layers, block, heads, dim = 60, 128, 1, 128
-    pool = MhaKvPool(
+BLOCK, HEAD_DIM = 128, 128
+
+
+def _pool(heads, layers=2, layout=TOKEN_NVFP4):
+    return MhaKvPool(
         layers=layers,
-        block_size=block,
+        block_size=BLOCK,
         num_kv_heads=heads,
-        head_dim=dim,
+        head_dim=HEAD_DIM,
         kv_dtype=torch.float8_e4m3fn,
-        kv_format="nvfp4",
+        layout=layout,
     )
-    # Per (token, head): D/2 payload bytes and D/16 E4M3 scales, for K and V.
-    per_layer = 2 * heads * block * (dim // 2 + dim // 16)
-    assert pool.entry_bytes == layers * per_layer
-    fp8 = MhaKvPool(
-        layers=layers,
-        block_size=block,
-        num_kv_heads=heads,
-        head_dim=dim,
-        kv_dtype=torch.float8_e4m3fn,
-    )
-    assert pool.entry_bytes < 0.6 * fp8.entry_bytes
-
-    pool.allocate(3, "cpu")
-    k, v = pool.kv_views(5)
-    ks, vs = pool.scale_views(5)
-    assert k.shape == v.shape == (3, heads, block, dim // 2) and k.dtype == torch.uint8
-    assert ks.shape == vs.shape == (3, heads, block, dim // 16)
-    assert ks.dtype == torch.uint8
-    # Layers do not alias: a write to one layer's K leaves its neighbour alone.
-    k.fill_(7)
-    assert int(pool.kv_views(4)[0].sum()) == 0 and int(pool.kv_views(6)[0].sum()) == 0
-
-
-def test_geometry_name():
-    # The default name is what KV-transfer region roles were keyed on before.
-    assert str(KvGeometry(1, 128)) == "h1d128"
-    assert str(KvGeometry(1, 128, kv_format="nvfp4")) == "h1d128nvfp4"
 
 
 @pytest.mark.parametrize("heads", [1, 4])
-def test_nvfp4_pool_units_name_their_format_and_cut_by_head(heads):
-    """PD PAGE units of the pool: K/V and their scales are head-major per
-    128-token page (the page the sparse layers read them in), so each unit is
-    one run of this rank's heads, and each names its format: an e2m1 payload of
-    head_dim and E4M3 scales of head_dim / 16."""
-    block, dim = 128, 128
-    pool = MhaKvPool(
-        layers=2,
-        block_size=block,
-        num_kv_heads=heads,
-        head_dim=dim,
-        kv_dtype=torch.float8_e4m3fn,
-        kv_format="nvfp4",
+def test_the_pool_is_a_payload_and_a_scale_plane_for_k_and_v(heads):
+    layers = 60
+    pool = _pool(heads, layers)
+    # Per (token, head): 64 B of payload and 8 B of E4M3 scales, for K and V.
+    assert pool.entry_bytes == layers * 2 * heads * BLOCK * 72
+    assert _pool(heads, layers, layout=None).entry_bytes == (
+        layers * 2 * heads * BLOCK * 132
     )
     pool.allocate(3, "cpu")
-    pages = pool.transfer_pages("mha", "mha.x", [10, 11], [block, block])
-    formats = {(p.unit_spec.field, p.unit_spec.dim, p.unit_spec.dtype) for p in pages}
-    assert formats == {
-        ("k", dim, "nvfp4"),
-        ("v", dim, "nvfp4"),
-        ("k_scale", dim // 16, "e4m3"),
-        ("v_scale", dim // 16, "e4m3"),
+    k, v = pool.kv_views(5)
+    k_scale, v_scale = pool.scale_views(5)
+    assert k.shape == v.shape == (3, heads, BLOCK, 64) and k.dtype == torch.uint8
+    assert k_scale.shape == v_scale.shape == (3, heads, BLOCK, 8)
+    assert k_scale.dtype == torch.uint8
+    # Fields and layers do not alias: a write to one layer's K leaves the rest alone.
+    k.fill_(7)
+    for other in (v, k_scale, v_scale, pool.kv_views(4)[0], pool.kv_views(6)[0]):
+        assert not other.any()
+
+
+def test_a_page_the_kernels_do_not_read_is_refused():
+    with pytest.raises(ValueError, match="128 tokens of head_dim 128"):
+        MhaKvPool(
+            layers=1,
+            block_size=64,
+            num_kv_heads=1,
+            head_dim=HEAD_DIM,
+            kv_dtype=torch.float8_e4m3fn,
+            layout=TOKEN_NVFP4,
+        )
+
+
+def test_geometry_name():
+    # KV-transfer region roles carry it; the default is what they had before.
+    assert str(KvGeometry(1, 128)) == "h1d128"
+    assert str(KvGeometry(1, 128, TOKEN_NVFP4)) == "h1d128nvfp4"
+
+
+@pytest.mark.parametrize("heads", [1, 4])
+def test_transfer_units_name_the_format_and_cut_by_head(heads):
+    """A P/D unit is one run of this rank's heads, and names its format, so a peer whose
+    cache is fp8 does not pair with it."""
+    pool = _pool(heads)
+    pool.allocate(3, "cpu")
+    pages = pool.transfer_pages("mha", "mha.x", [10, 11], [16, 16])
+    units = {
+        (p.unit_spec.field, p.unit_spec.dim, p.unit_spec.dtype, p.head_major_runs)
+        for p in pages
+    }
+    assert units == {
+        ("k", 128, "nvfp4", (heads, (BLOCK * 64,))),
+        ("v", 128, "nvfp4", (heads, (BLOCK * 64,))),
+        ("k_scale", 8, "e4m3", (heads, (BLOCK * 8,))),
+        ("v_scale", 8, "e4m3", (heads, (BLOCK * 8,))),
     }
     assert {p.unit_spec.layer for p in pages} == {10, 11}
-    for page in pages:
-        assert page.head_major_runs[0] == heads
