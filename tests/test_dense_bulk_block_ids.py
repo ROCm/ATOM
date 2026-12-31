@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+
+from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
 
 
 class _CudaTensor(torch.Tensor):
@@ -196,6 +199,35 @@ def test_a_chunks_padding_reaches_the_kernels_and_the_size_check(staging):
     for pad in (4, -1):
         with pytest.raises(ValueError):
             module.fused_pack_chunk_major_prepared(prepared, 0, run, chunk_pad=pad)
+
+
+def test_a_slot_run_of_unequal_chunks_is_refused_before_any_copy(staging, monkeypatch):
+    """The stride gives every chunk one size: a shorter last chunk must not reach
+    the kernels, by the fill or by the restore."""
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    k_cache = _tensor(range(8), dtype=torch.uint8).view(4, 2)  # 4 blocks of 2 bytes
+    layer = SimpleNamespace(k_cache=k_cache, extra_planes=())
+    codec = DenseKVByteCodec({"l0": layer}, num_blocks=4)
+    codec._fused_kv_staging = staging.module
+    stream = SimpleNamespace(device=codec.device)
+    owner = codec.prepare_block_id_groups(
+        [[[0, 1], [2]]], device=codec.device, stream=stream
+    )
+    for copy in (
+        codec.gpu_to_chunk_major_strided_buffer_prepared,
+        codec.chunk_major_strided_buffer_to_gpu_prepared,
+    ):
+        with pytest.raises(ValueError, match="strided chunk geometry"):
+            copy(
+                _tensor(range(8), dtype=torch.uint8),
+                owner,
+                0,
+                stream=stream,
+                items_per_chunk=2,
+                chunk_stride_bytes=4,
+            )
+    assert not staging.launches
 
 
 @pytest.mark.parametrize(
