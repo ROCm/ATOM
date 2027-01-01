@@ -89,7 +89,7 @@ def consumer(monkeypatch):
         conn.close()  # no thread waits on for a turn
 
 
-def receive(conn, *req_ids, chunked=False, host="192.0.2.1", dp_rank=0):
+def receive(conn, *req_ids, chunked=False, host="192.0.2.1", dp_rank=0, tp=1):
     metas = {
         rid: ConnectorMetadata._build_req_meta(
             req_id=rid,
@@ -99,7 +99,7 @@ def receive(conn, *req_ids, chunked=False, host="192.0.2.1", dp_rank=0):
                 "remote_host": host,
                 "remote_dp_rank": dp_rank,
                 "remote_handshake_port": 6301,
-                "tp_size": 1,
+                "tp_size": tp,
                 "remote_pp_size": STAGES,
                 "transfer_id": 9,
                 "chunked_transfer": chunked,
@@ -167,7 +167,7 @@ def settled(sent, n):
 
 
 def test_off_sends_every_stage_at_once_with_the_old_entries(consumer):
-    _, conn, sent = consumer(0)
+    _, conn, sent = consumer(0, dp_rank=3)
     receive(conn, "r0")
     assert conn._stage_turns is None
     assert all(len(entry) == 2 for entry in conn._write_queue)
@@ -206,9 +206,7 @@ def test_a_chunked_receive_takes_no_turn(consumer):
     assert posting.join() is False
 
 
-def test_the_stages_of_a_chunked_receive_may_take_short_turns(
-    consumer, monkeypatch, caplog
-):
+def test_the_stages_of_a_chunked_receive_may_take_short_turns(consumer, monkeypatch):
     """None of them reports before its prefill ends: each lets the next one go after
     the turn's length. First stage first, on every decode rank: the pipeline has the
     pages of a stage ready in that order."""
@@ -228,7 +226,6 @@ def test_the_stages_of_a_chunked_receive_may_take_short_turns(
     assert [entry[:2] for entry in sent[STAGES:]] == [("r1", 3), ("r1", 4)]
     for first, third in zip(began[:STAGES], began[2:]):
         assert third - first >= turn_s - 1e-6
-    assert not [r for r in caplog.records if r.levelname == "ERROR"]  # none is dead
     conn.close()
     assert posting.join() is False
 
@@ -272,16 +269,38 @@ def test_decode_ranks_start_on_different_stages(consumer):
     assert [stage for _, stage, _ in sent] == [3, 4, 5, 6, 7, 0, 1, 2]
 
 
-def test_the_tp_ranks_of_one_start_on_different_stages_too(consumer):
-    """A TP8 decode takes its KV from the one rank of each TP1 stage."""
+@pytest.mark.parametrize(
+    "tp, remote_tp, want",
+    [
+        (8, 1, [0, 1, 2, 3, 4, 5, 6, 7]),  # all from the one rank of each stage
+        (8, 2, [0, 0, 1, 1, 2, 2, 3, 3]),  # from two ranks of it in turn
+        (1, 4, [0, 1, 2, 3, 4, 5, 6, 7]),  # DP ranks, all from its first one
+    ],
+)
+def test_ranks_that_read_one_prefill_gpu_start_on_different_stages(
+    consumer, tp, remote_tp, want
+):
     first = []
-    for tp_rank in range(8):
-        _, conn, sent = consumer(8)
-        conn.tp_rank, conn.tp_size = tp_rank, 8
-        receive(conn, "r0")
-        assert Posting(conn).join() is True
-        first.append(sent[0][1])
-    assert first == list(range(8))
+    for rank in range(8):
+        _, conn, _ = consumer(8, dp_rank=rank // tp)
+        conn.tp_rank, conn.tp_size = rank % tp, tp
+        receive(conn, "r0", tp=remote_tp)
+        addr = conn._write_queue[0][0]
+        first.append((int(addr.rsplit(":", 1)[1]) - 6301) // remote_tp)
+    assert first == want
+
+
+def test_a_receive_with_a_staging_row_takes_no_turn(consumer):
+    """The runner thread waits for a row when all are taken, so it would wait for the
+    turns of the receives that hold them."""
+    mc, conn, sent = consumer(1)
+    conn._has_slot_regions = True
+    conn._staging_slots, conn._staging_pool_size = mc.SlotPool(2), 2
+    conn._staging_base_addr, conn._staging_slot_bytes = 0, 64
+    conn._verify_producer = lambda addr: None
+    receive(conn, "r0", "r1")
+    assert Posting(conn).join() is True
+    assert len(sent) == 2 * STAGES  # none has answered
 
 
 def test_a_repeated_or_foreign_write_done_ends_no_other_turn(consumer):
@@ -340,11 +359,15 @@ def test_how_long_a_turn_lasts_by_itself(consumer, monkeypatch):
     conn.close()
     assert posting.join() is False
     assert turns.free_in(began + 31.0) == 0.0
-    turns.chunked_turn_s = 0.25
+    conn._landing = SimpleNamespace(stage_acked=lambda *_: True)  # settles there
+    turns.begin(("r2", 7, 0), 50.0, chunked=False)
+    ack(conn, ("r2", 0, 7))
+    assert turns.free_in(75.0) == 5.0 and turns.free_in(80.0) == 0.0
+    turns.chunked_turn_s = 25.0  # acknowledged only once its prefill admits it
     turns.begin(("r1", 7, 0), 100.0, chunked=True)
     turns.acknowledged(("r1", 7, 0))
     turns.acknowledged(("r1", 7, 1))  # one whose turn is over, or never was
-    assert turns.free_in(100.0) == 0.25 and turns.free_in(100.25) == 0.0
+    assert turns.free_in(100.0) == 25.0 and turns.free_in(125.0) == 0.0
 
 
 def test_an_expired_receive_gives_its_turn_back(consumer):

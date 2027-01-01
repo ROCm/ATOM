@@ -3228,8 +3228,12 @@ class MooncakeConnector(KVConnectorBase):
             # still computed: a turn to its write-done would hold this rank's other
             # receives until that prefill ends. It takes none, or short ones, in the
             # order of the pipeline, which has a stage's pages ready in that order.
+            # One that holds a staging row takes none: with all rows held by receives
+            # that wait for a turn, the runner thread would wait above for one.
             turns = self._stage_turns
-            if meta.chunked_transfer and turns is not None and not turns.chunked_turn_s:
+            if consumer_staging_pool_idx >= 0 or (
+                meta.chunked_transfer and turns is not None and not turns.chunked_turn_s
+            ):
                 turns = None
             stage_order = list(stage_addrs.items())
             if turns is not None and remote_pp_size > 1 and not meta.chunked_transfer:
@@ -3237,7 +3241,7 @@ class MooncakeConnector(KVConnectorBase):
                 # start on different stages, so they do not queue on one prefill
                 # GPU's NIC.
                 rank = self.dp_rank * self.tp_size + self.tp_rank
-                first = rank // remote_tp_size % remote_pp_size
+                first = rank // min(remote_tp_size, self.tp_size) % remote_pp_size
                 stage_order = stage_order[first:] + stage_order[:first]
             for stage, remote_addr in stage_order:
                 if stage == 0 and remote_pp_size > 1 and not meta.chunked_transfer:
@@ -5774,7 +5778,7 @@ class MooncakeConnector(KVConnectorBase):
                         try:
                             data = msgpack.loads(parts[2])
                             # First: whatever becomes of this message, that
-                            # rank writes no more for this request.
+                            # rank starts no more writes for this request.
                             self._end_stage_turn(
                                 data["request_id"],
                                 data.get("write_nonce", 0),
