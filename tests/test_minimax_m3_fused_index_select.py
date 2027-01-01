@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
-from region_graph_stub import replayed_in_place
 
 
 @pytest.fixture(scope="module")
@@ -20,9 +19,7 @@ def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             attention_mha=load("atom.model_ops.attention_mha"),
-            base=load("atom.model_ops.base_attention"),
             index_topk=load("atom.model_ops.minimax_m3.index_topk"),
-            region_graph=load("atom.utils.region_graph"),
         )
 
 
@@ -204,40 +201,6 @@ def test_fused_decode_select_reaches_attention_and_is_replayed_by_a_skip_layer(
         calls["kw"][1]
     )
     assert bool((out2 == 1).all())
-
-
-def test_a_replayed_decode_writes_the_next_segments_buffer(monkeypatch, m):
-    """The attention region over ``_sparse_decode``, recorded and replayed with
-    ATOM_TOKEN_GRAPH_DIRECT_OUTPUT: the decode writes its output into the next
-    segment's buffer, zeros in the pad rows."""
-    rows, pads = 4, 2
-    monkeypatch.setattr(
-        m.index_topk, "minimax_m3_index_split4_topk_decode", lambda *a, **kw: True
-    )
-    layer = _sparse_decode_layer(m, skip_index_topk=False)
-    layer._sparse_pa_nvfp4_decode = lambda *args, out, **kw: out.fill_(1)
-    layer._index_q_cache_key_info = None
-
-    def forward(query, **kw):  # the layer's, its cache write leaving the index query
-        layer._index_q = torch.zeros(rows + pads, 1, 8)
-        return layer._sparse_decode(query, *[None] * 6, _sparse_decode_ctx(rows))
-
-    layers = {"0": SimpleNamespace(impl=SimpleNamespace(forward=forward))}
-    config = SimpleNamespace(static_forward_context=layers)
-    monkeypatch.setattr(
-        m.base,
-        "get_current_atom_config",
-        lambda: SimpleNamespace(compilation_config=config),
-    )
-    q = torch.zeros(rows + pads, 1, 8)
-
-    out = replayed_in_place(
-        monkeypatch,
-        m.region_graph,
-        lambda: m.base._attention_region(q, *[None] * 4, "0", False, None),
-    )
-
-    assert bool((out[:rows] == 1).all()) and not out[rows:].any()
 
 
 @pytest.mark.parametrize(

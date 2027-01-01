@@ -1091,12 +1091,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TOKEN_GRAPH_DP_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_TOKEN_GRAPH_DP_MAX_TOKENS", "512")
     ),
-    # Token graphs: an eager region that takes its result tensor from
-    # `region_graph.region_output` (MiniMax-M3's sparse attention) writes it into
-    # the next segment's buffer, in place of a new tensor and a copy. Same bytes.
-    "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT": lambda: _flag_env(
-        "ATOM_TOKEN_GRAPH_DIRECT_OUTPUT"
-    ),
     # DeepSeek-V4.1's decoder on a bounded-replay prefill's tail, recorded as a
     # request graph (`models/deepseek_v41/decoder_graph.py`): the comma-separated
     # `running_bs` to record at. Any other runs the same tail eagerly; empty

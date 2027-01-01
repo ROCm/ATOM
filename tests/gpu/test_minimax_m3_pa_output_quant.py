@@ -20,12 +20,12 @@ import torch
 def test_fp8_output_is_bf16_pa_then_the_per_token_quant(monkeypatch, decode, rows):
     """Bit for bit, on the plan the FP8 output runs; two pad rows past q's (filled
     with a sentinel) come back zero with a unit descale, for decode and prefill."""
+    from aiter import dtypes
     from aiter.ops.quant import dynamic_per_token_scaled_quant
 
     from atom.model_ops import base_attention
     from atom.model_ops.minimax_m3 import sparse_attn
 
-    dtypes = base_attention.dtypes
     monkeypatch.setattr(base_attention.envs, "ATOM_PA_FLYDSL", True)
     torch.manual_seed(0)
     dev, pages, window, pad = "cuda", 4096, 2048, 2

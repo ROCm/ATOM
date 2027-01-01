@@ -37,8 +37,9 @@ def mod(load):
     + [("fp8", "fp4", True), ("fp8", "fp8", True)],
 )
 @pytest.mark.parametrize("q_rows", [6, 12])  # exactly the metadata's rows / padded
+@pytest.mark.parametrize("given", [True, False])  # the output is the caller's
 def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
-    load, monkeypatch, phase, indexer_cp, kv, index, fp8_out, q_rows
+    load, monkeypatch, phase, indexer_cp, kv, index, fp8_out, q_rows, given
 ):
     """A decode (under indexer CP too) and a prefill, with any index cache, give the
     scorer, selector and attention the rows the metadata covers; the pad rows past them
@@ -114,17 +115,15 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     q = v = torch.zeros(q_rows, 4, 8)
     if kv == "fp4":  # whose output takes the values' dtype
         v = v.double()
-    fp8 = {}
+    to = {"output": torch.full_like(v, 7)} if given or fp8_out else {}  # a sentinel
     if fp8_out:
-        # a sentinel, so the zero pad rows below are the PA's own writes
-        fp8 = {"quantized_output": torch.full_like(q, 7), "output_scale": q[:, 0, :1]}
+        to["output_scale"] = q[:, 0, :1]
     out = getattr(layer, f"_sparse_{phase}")(
-        q, None, v, None, None, None, None, ctx, **fp8
+        q, None, v, None, None, None, None, ctx, **to
     )
     assert out.shape == q.shape and out.dtype == v.dtype
-    if fp8_out:
-        assert out.data_ptr() == fp8["quantized_output"].data_ptr()
-        assert seen["fp8 rows"] == q_rows
+    assert not to or out.data_ptr() == to["output"].data_ptr()
+    assert seen.get("fp8 rows") == (q_rows if fp8_out else None)
     assert seen["scorer"] == (rows, batch, batch) and seen["attend"] == rows
     assert (out[:rows] == 1).all() and (out[rows:] == 0).all()
 

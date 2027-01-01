@@ -22,9 +22,8 @@ host value it cannot take from the device. Such a region is called at replay
 with the tensors it was recorded with -- graph-owned addresses -- and with
 its per-step arguments (``live``) read afresh, so it serves whatever step is
 running. Its result reaches the next segment through the address that segment
-was recorded reading: either it wrote one of its inputs in place (`out=`), or it
-took its result tensor from `region_output` (with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT),
-or the replay copies it there.
+was recorded reading: either it wrote one of its inputs in place (`out=`), or
+the replay copies it there.
 
 A region declared with a stream runs beside the main one: the replay forks to
 that stream before the call and the model's `join_stream` joins it back. Until
@@ -69,55 +68,10 @@ _local = threading.local()
 # Recordings under way in this process, on any thread (`_record_segments`):
 # a module global, so `takes_region` reads it without a thread-local lookup.
 _recordings = 0
-# What an eager region makes its result tensor with: `torch.empty_like`, until a region
-# of this process is recorded with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT (`_handing_out`), so
-# a replay without the switch calls what it always called. For the same reason it is
-# called through the module, never imported by name.
-region_output = torch.empty_like
 
 
 def _recorder() -> "_Recorder | None":
     return getattr(_local, "recorder", None)
-
-
-def _handed_output(
-    like: torch.Tensor, *, dtype: torch.dtype | None = None
-) -> torch.Tensor:
-    """`region_output` with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT.
-
-    In a region's replay, the buffer the next segment reads its result from, so
-    there is nothing left to copy. The recording allocated it after the region ran
-    and while the region's inputs were alive (`_Recorder._deliver`), so it overlaps
-    none of them; a region that writes its result over an input has no such buffer.
-    A replayed call hands it out once. Otherwise, and for a result of another size
-    or dtype, a new tensor."""
-    target = getattr(_local, "target", None)
-    if (
-        target is not None
-        and target.numel() == like.numel()
-        and target.dtype == (dtype or like.dtype)
-        and target.device == like.device
-        and target.is_contiguous()
-    ):
-        _local.target = None
-        return target.view(like.shape)
-    return torch.empty_like(like, dtype=dtype)
-
-
-def _handing_out(fn, target):
-    """``fn``, a region, with ``target`` as what `region_output` hands out while it
-    runs."""
-    global region_output
-    region_output = _handed_output
-
-    def call(**arguments):
-        _local.target = target
-        try:
-            return fn(**arguments)
-        finally:
-            _local.target = None
-
-    return call
 
 
 def _storage(t: torch.Tensor) -> int:
@@ -245,12 +199,6 @@ class _Recorder:
         # none of it: a step it held would keep that bucket's step-sized
         # tables alive, one set per bucket beside the shared pool.
         taken_live = () if live is None else live().keys()
-        target = None if delivered is None else weak_ref_tensor(delivered)
-        # Only a buffer `_deliver` allocated: a result written over an input is
-        # delivered in that input. Decided here, once, so a step recorded without
-        # the switch calls the region itself.
-        if delivered is not result and envs.ATOM_TOKEN_GRAPH_DIRECT_OUTPUT:
-            fn = _handing_out(fn, target)
         self._steps.append(
             _EagerStep(
                 fn,
@@ -261,7 +209,7 @@ class _Recorder:
                 },
                 live,
                 stream,
-                target,
+                None if delivered is None else weak_ref_tensor(delivered),
             )
         )
         if stream is not None:

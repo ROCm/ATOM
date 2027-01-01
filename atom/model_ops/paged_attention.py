@@ -4,6 +4,7 @@
 # from flash_attn import flash_attn_with_kvcache
 
 import torch
+from aiter import dtypes
 from aiter.dist.parallel_state import get_pcp_group
 from torch import nn
 
@@ -139,6 +140,10 @@ class Attention(BaseAttention):
             if sp_columns is not None
             else self.impl.supports_output_quant
         )
+        # Under SP the output is the head exchange's, not the impl's.
+        self.impl_writes_output = sp_columns is None and getattr(
+            self.impl, "writes_output", False
+        )
         compilation_config = atom_config.compilation_config
         default_name = f"MLA_{layer_num}" if self.use_mla else f"MHA_{layer_num}"
         self.layer_name = prefix if prefix is not None else default_name
@@ -156,16 +161,18 @@ class Attention(BaseAttention):
         qkv: torch.Tensor = None,
         **kwargs,
     ):
+        args = (query, key, value, positions, self.layer_name, qkv)
+        scale = None
+        # What an op writes is allocated outside it, in the compiled segment before it.
         if self.per_token_fp8_out:
-            # Allocated outside the op, in the compiled segment before it.
             scale = query.new_empty((query.shape[0], 1), dtype=torch.float32)
-            op = (
-                torch.ops.aiter.sp_attention_fp8
-                if self.sp_columns is not None
-                else torch.ops.aiter.unified_attention_fp8
-            )
-            output = op(query, key, value, positions, self.layer_name, qkv, scale)
-            return output, scale
+            if self.sp_columns is not None:
+                return torch.ops.aiter.sp_attention_fp8(*args, scale), scale
+        if self.impl_writes_output:
+            dtype = query.dtype if scale is None else dtypes.fp8
+            output = query.new_empty(query.shape, dtype=dtype)
+            torch.ops.aiter.unified_attention_into_output(*args, output, scale)
+            return output if scale is None else (output, scale)
         output = torch.ops.aiter.unified_attention_with_output_base(
             query, q_scale, key, value, positions, self.layer_name, self.use_mla, qkv
         )

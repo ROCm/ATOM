@@ -16,14 +16,13 @@ each method reads, so no device is needed: on a host without a usable AITER
 
 import ast
 import sys
-from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
-from region_graph_stub import replayed_in_place
+from test_region_graph_live_arguments import recording_without_a_gpu
 
 _BUDGET = 8192
 H, D = 2, 4  # query heads, head dim; one KV head and one index head
@@ -41,6 +40,7 @@ def m():
             eagle_proposer=load("atom.spec_decode.eagle_proposer"),
             forward_context=load("atom.utils.forward_context"),
             index_topk=load("atom.model_ops.minimax_m3.index_topk"),
+            paged=load("atom.model_ops.paged_attention"),
             region_graph=load("atom.utils.region_graph"),
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
         )
@@ -344,7 +344,6 @@ def _kernels(monkeypatch, m, slots):
     monkeypatch.setattr(
         torch, "empty_like", lambda t, **kw: torch.full_like(t, 7.0, **kw)
     )
-    monkeypatch.setattr(m.region_graph, "region_output", torch.empty_like)
 
 
 def _model_stub(monkeypatch, m):
@@ -410,22 +409,18 @@ def _layers(monkeypatch, m, impls):
     )
 
 
-@pytest.mark.parametrize("replayed", [False, True], ids=["eager", "replayed"])
 @pytest.mark.parametrize("fp8_out", [False, True], ids=["bf16_out", "fp8_out"])
 @pytest.mark.parametrize("bucket", [5, 8])
 def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
-    monkeypatch, m, bucket, fp8_out, replayed
+    monkeypatch, m, bucket, fp8_out
 ):
     """M3's attention regions on a prefill padded to its token-graph bucket,
     against the same prefill unpadded, over a layer that selects its top-k
     and one that reuses it: the same output rows (and FP8 descales), zeros
     (unit descales) past them, the same KV and index cache. The cache writes
     take the bucket's rows, the pads on -1 slots; the top-k and the attention
-    are sized to the rows the metadata covers. The FP8 output is the op's
-    (`unified_attention_fp8`). ``replayed``: the padded prefill's regions
-    recorded and replayed with ATOM_TOKEN_GRAPH_DIRECT_OUTPUT, either output
-    written into the next segment's buffer."""
-    base = m.base
+    are sized to the rows the metadata covers. The padded prefill is recorded, its
+    outputs erased, and replayed: the regions write them, nothing is copied."""
     rows, slots = 5, torch.tensor([9, 2, 7, 4, 11])
     _kernels(monkeypatch, m, slots)
     _model_stub(monkeypatch, m)
@@ -433,12 +428,15 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
     impls[1].skip_index_topk, impls[1].layer_num = True, 1
     impls[0].index_topk_cache_state = impls[1].index_topk_cache_state = {}
     _layers(monkeypatch, m, impls)
+    attn = SimpleNamespace(per_token_fp8_out=fp8_out, sp_columns=None)
+    attn.impl_writes_output, op = True, "unified_attention_into_output"
+    monkeypatch.setattr(torch.ops.aiter, op, getattr(m.base, op))
     torch.manual_seed(3)
     qkv = torch.randn(bucket, (H + 4) * D)
     qkv[rows:] = 1e4  # pad rows: they must reach neither the output nor a cache
     positions = torch.arange(bucket) + 7
 
-    def run(n, call=lambda region: region()):
+    def run(n):
         metadata = _prefill_metadata(rows)
         # the builder's slot mapping: the step's rows, -1 for the padding
         metadata.slot_mapping = torch.cat([slots, slots.new_full((n - rows,), -1)])
@@ -446,22 +444,22 @@ def test_a_padded_m3_prefill_attends_and_writes_like_the_eager_one(
         impls[0].index_cache = torch.zeros(16, D)
         q, k, v, _, _ = qkv[:n].split([H * D, D, D, D, D], dim=-1)
         outs = []
-        for layer in ("0", "1"):
-            if fp8_out:
-                scale = torch.full((n, 1), float("nan"))
-                args = q, k, v, positions[:n], layer, qkv[:n], scale
-                out = call(partial(base.unified_attention_fp8, *args))
-                assert out.dtype == base.dtypes.fp8
-                outs += [out.float(), scale]
-            else:
-                args = q, None, k, v, positions[:n], layer, False, qkv[:n]
-                outs.append(call(partial(base._attention_region, *args)))
+        for attn.layer_name in ("0", "1"):
+            out = m.paged.Attention.forward(attn, q, k, v, positions[:n], qkv=qkv[:n])
+            outs += out if fp8_out else [out]
         caches = [c for kv in ctx.kv_cache_data.values() for c in vars(kv).values()]
         return outs, [impls[0].index_cache, *caches[:2], *caches[4:6]]
 
     eager, eager_caches = run(rows)
-    in_place = partial(replayed_in_place, monkeypatch, m.region_graph)
-    padded, padded_caches = run(bucket, in_place) if replayed else run(bucket)
+    recorder = recording_without_a_gpu(monkeypatch, m.region_graph)
+    padded, padded_caches = run(bucket)
+    for out in padded:
+        out.fill_(3)
+    for step in recorder._steps:
+        step()
+        assert step._target is None  # what a replay would copy into
+    assert eager[0].dtype == (m.paged.dtypes.fp8 if fp8_out else qkv.dtype)
+    eager, padded = ([out.float() for out in outs] for outs in (eager, padded))
 
     assert all(out.abs().sum() > 0 for out in eager)
     for got, want in zip(padded, eager):

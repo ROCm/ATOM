@@ -20,7 +20,6 @@ def m():
     with atom_without_aiter() as load:
         base_attention = load("atom.model_ops.base_attention")
         yield SimpleNamespace(
-            dtypes=base_attention.dtypes,
             base_attention=base_attention,
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
         )

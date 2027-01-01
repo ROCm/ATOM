@@ -22,7 +22,7 @@ def m():
     with atom_without_aiter() as load:
         base_attention = load("atom.model_ops.base_attention")
         yield SimpleNamespace(
-            dtypes=base_attention.dtypes,  # the aiter it was imported against
+            dtypes=load("atom.model_ops.paged_attention").dtypes,
             attention_mha=load("atom.model_ops.attention_mha"),
             base_attention=base_attention,
             sparse_attn=load("atom.model_ops.minimax_m3.sparse_attn"),
@@ -58,11 +58,12 @@ def test_the_sparse_impl_writes_fp8_only_where_it_was_measured(
     impl = impl_cls(16, 128, 1.0, kv_heads, kv_cache_dtype=kv)
     assert impl.supports_output_quant is want
     assert attention_mha.PagedAttentionImpl.supports_output_quant is False
+    assert impl.writes_output and not attention_mha.PagedAttentionImpl.writes_output
 
 
 @pytest.mark.parametrize("dummy", [True, False])
-def test_the_fp8_op_returns_what_the_impl_wrote(monkeypatch, m, dummy):
-    """`unified_attention_fp8` -> impl.forward_impl: a dummy run writes inert rows;
+def test_the_op_has_the_impl_write_its_callers_output(monkeypatch, m, dummy):
+    """The op -> impl.forward_impl: a dummy run writes inert rows;
     otherwise the backend gets the FP8 output and its descales."""
     attention_mha, base_attention, dtypes = m.attention_mha, m.base_attention, m.dtypes
     seen = {}
@@ -73,7 +74,7 @@ def test_the_fp8_op_returns_what_the_impl_wrote(monkeypatch, m, dummy):
         if not kw:
             return q
         kw["output_scale"].fill_(2.0)
-        return kw["quantized_output"].fill_(1.0)
+        return kw["output"].fill_(1.0)
 
     impl = object.__new__(attention_mha.PagedAttentionImpl)
     torch.nn.Module.__init__(impl)
@@ -89,14 +90,14 @@ def test_the_fp8_op_returns_what_the_impl_wrote(monkeypatch, m, dummy):
     monkeypatch.setattr(attention_mha, "get_forward_context", lambda: ctx)
     q, kv = torch.randn(3, 8), torch.randn(3, 4)
     scale = torch.full((3, 1), float("nan"))
-    # the op's FP8 buffer starts as a sentinel, so its zeros are the impl's writes
-    empty = torch.empty
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: empty(*a, **kw).fill_(3))
-    out = base_attention.unified_attention_fp8(q, kv, kv, None, "L", None, scale)
-    assert out.dtype == dtypes.fp8 and out.shape == q.shape
+    out = torch.full(q.shape, 3.0, dtype=dtypes.fp8)
+    op = base_attention.unified_attention_into_output
+    assert op(q, kv, kv, None, "L", None, out, scale) is None
     want = 0.0 if dummy else 1.0
     assert (out.float() == want).all() and (scale == want + 1).all()
-    assert dummy or seen["quantized_output"].shape == (3, 2, 4)
+    assert dummy or seen["output"].shape == (3, 2, 4)
+    if dummy:  # a BF16 output has no descales, and its rows stay as they are
+        op(q, kv, kv, None, "L", None, q, None)
     # without the pair (every other layer) the backend gets the plain call
     impl.forward(query=q, key=kv, value=kv)
     assert dummy or seen == {}
@@ -111,21 +112,24 @@ def test_attention_hands_o_proj_the_fp8_pair(monkeypatch, m, sp):
     calls = []
 
     def op(name):
-        def run(q, k, v, positions, layer_name, qkv, scale):
+        def run(q, k, v, positions, layer_name, qkv, *written):
             calls.append(name)
             return q.to(dtypes.fp8)
 
         return run
 
-    for name in ("unified_attention_fp8", "sp_attention_fp8"):
+    base = "unified_attention_with_output_base"
+    for name in ("unified_attention_into_output", "sp_attention_fp8", base):
         monkeypatch.setattr(torch.ops.aiter, name, op(name))
     attn = object.__new__(Attention)
     torch.nn.Module.__init__(attn)
     attn.per_token_fp8_out, attn.layer_name = True, "L"
-    attn.sp_columns = object() if sp else None
+    attn.sp_columns, attn.impl_writes_output = object() if sp else None, not sp
     out, scale = attn.forward(torch.ones(3, 8), None, None)
-    assert calls == ["sp_attention_fp8" if sp else "unified_attention_fp8"]
+    assert calls == ["sp_attention_fp8" if sp else "unified_attention_into_output"]
     assert out.dtype == dtypes.fp8 and scale.shape == (3, 1)
+    attn.per_token_fp8_out = attn.impl_writes_output = attn.use_mla = False
+    assert attn.forward(torch.ones(3, 8), None, None).ndim and calls[1:] == [base]
 
 
 @pytest.mark.parametrize(
@@ -147,6 +151,8 @@ def test_attention_turns_the_fp8_output_on(
 
     class Impl(torch.nn.Module):
         supports_output_quant = impl_writes
+        if impl_writes:  # else it says nothing, as an MLA one
+            writes_output = True
 
         def __init__(self, **kw):
             super().__init__()
@@ -176,6 +182,7 @@ def test_attention_turns_the_fp8_output_on(
     )  # fmt: skip
     assert (attn.sp_columns is not None) is sp
     assert attn.per_token_fp8_out is want
+    assert attn.impl_writes_output is (impl_writes and not sp)
 
 
 def test_the_fp8_sparse_pa_hands_flydsl_the_fp8_output_alone(monkeypatch, m):
