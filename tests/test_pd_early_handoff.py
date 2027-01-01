@@ -1332,7 +1332,7 @@ def test_p_stall_past_the_lookup_timeout_releases_the_early_source(
     P must stop the prefill, and the source -- its blocks and its state slot
     -- must come back (before the fix: `released 0 of N`, `state: 128/128`
     and Running 0 for good). D must abort the receive and free its pages."""
-    from atom.model_engine.scheduler import ScheduledBatchOutput
+    from atom.model_engine.scheduler import KV_NOT_ARRIVED, ScheduledBatchOutput
     from atom.model_engine.sequence import SequenceStatus
     from atom.sampling_params import SamplingParams
 
@@ -1389,7 +1389,7 @@ def test_p_stall_past_the_lookup_timeout_releases_the_early_source(
     assert not pw._chunked_prefills and not pw._chunked_local_ids
     # D gives up on the receive and frees its reservation.
     d._update_from_kv_xfer_finished(dw.get_finished())
-    assert ds.leave_reason == "aborted"
+    assert ds.leave_reason == KV_NOT_ARRIVED
     assert d.block_manager.kv.num_free == d_free
 
     # The rank is not wedged: the next early request allocates (its state

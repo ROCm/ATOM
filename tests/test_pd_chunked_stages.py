@@ -34,7 +34,7 @@ from atom.kv_transfer.disaggregation.types import (
     MLA_KV_ROLE,
     ConnectorMetadata,
 )
-from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.scheduler import KV_NOT_ARRIVED, ScheduledBatchOutput, Scheduler
 from atom.sampling_params import SamplingParams
 
 STAGES, BLOCK = 8, 4
@@ -401,7 +401,8 @@ def test_a_transfer_that_ends_early_gives_all_back_once_no_write_can_come(
         assert not set(other.block_table) & set(blocks) and other.state_slot != slot
         pair.clock.skew += 61
         pair.step()
-    assert not seq.block_table and seq.leave_reason == "aborted"
+    assert not seq.block_table
+    assert seq.leave_reason == ("aborted" if client_left else KV_NOT_ARRIVED)
     assert not pair.sched.deferred_free_blocks
     held = 3 if wrote else 0  # the other request's
     assert pair.sched.block_manager.kv.num_free == free - held
@@ -432,4 +433,4 @@ def test_a_write_that_lands_after_its_transfer_failed_hits_no_other_request(pair
     assert pair.pages(3, [5, 1, 8], blocks)  # where it was sent, and nowhere else
     pair.clock.skew += 61
     pair.step()
-    assert not seq.block_table and seq.leave_reason == "aborted"
+    assert not seq.block_table and seq.leave_reason == KV_NOT_ARRIVED

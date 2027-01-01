@@ -32,6 +32,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferTensors,
     PageRegion,
 )
+from atom.model_engine.scheduler import KV_NOT_ARRIVED
 
 
 @pytest.fixture(autouse=True)
@@ -2051,7 +2052,7 @@ def test_d_transfer_failure_waits_for_write_hold_before_abort(
 
     now[0] += 2
     d._update_from_kv_xfer_finished(worker.get_finished())
-    assert seq.leave_reason == "aborted"
+    assert seq.leave_reason == ("aborted" if cancelled else KV_NOT_ARRIVED)
     assert not seq.block_table and d.block_manager.kv.num_free == 3
     deallocate.assert_called_once_with(seq)
     assert not d.waiting and not d.running and not d.deferred_free_blocks
@@ -2430,7 +2431,7 @@ def test_ready_but_capacity_blocked_timeout_preserves_decode_write_safety(
     assert not ds.block_table and d.block_manager.kv.num_free == 3
     if admission:
         assert not d.pd_admission.pending
-    assert ds.leave_reason == "aborted"
+    assert ds.leave_reason == ("aborted" if cancel_decode else KV_NOT_ARRIVED)
     batch, scheduled = d.schedule()
     assert not scheduled and batch.total_seqs_num_prefill == 0
     assert not d.waiting and not d.running and not d.deferred_free_blocks
