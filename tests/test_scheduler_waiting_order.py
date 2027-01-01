@@ -335,7 +335,7 @@ def test_context_cap_leaves_the_request_that_does_not_fit(
     assert list(scheduled.values()) == taken
     assert list(sched.waiting) == ([c] if cap else [])
     if cap:
-        sched._prefill_context_cap = 100
+        sched.context_cap.tokens = 100
         assert list(sched.schedule()[1].values()) == [c]
 
 

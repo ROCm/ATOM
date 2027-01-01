@@ -508,6 +508,46 @@ class ShortestFirstAdmission(ArrivalOrder):
         return reserve
 
 
+class ContextCap:
+    """ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS (0: none): the most context a prefill
+    step's requests may have together. It goes with any order above."""
+
+    def __init__(self, tokens: int = 0) -> None:
+        self.tokens = tokens
+
+    def exceeds(
+        self,
+        block: int,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        end: int,
+    ) -> bool:
+        """Whether a request whose chunk would end at `end` tokens takes the
+        step's contexts, each padded to whole hash blocks of `block` tokens,
+        past the cap. Never for a step's first request, so none starves: one
+        left out heads the queue of the next step."""
+        if not self.tokens or not scheduled_seqs:
+            return False
+        ends = [
+            seq.num_cached_tokens + chunk
+            for seq, chunk in zip(scheduled_seqs.values(), num_scheduled_tokens)
+        ]
+        padded = sum(-(-tokens // block) * block for tokens in (*ends, end))
+        return padded > self.tokens
+
+
+def choose_context_cap(config: Config) -> ContextCap:
+    """The `ContextCap` a scheduler runs with; refused where nothing would ask it."""
+    tokens = envs.ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS
+    if tokens and config.enable_rapidserve:
+        # Its prefill scheduler batches ready prompts without this admission.
+        raise ValueError(
+            "ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS does not apply with "
+            "--enable-rapidserve"
+        )
+    return ContextCap(tokens)
+
+
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with

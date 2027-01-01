@@ -717,7 +717,7 @@ def engine_scheduler(
             "kv_connector_extra_config": {"lmcache.chunk_size": 8},
         },
     }
-    config = MockConfig(**{**defaults, **overrides})
+    config = MockConfig(**{"enable_rapidserve": False, **defaults, **overrides})
     connector = LMCacheMPConnectorScheduler(config)
     monkeypatch.setattr(
         "atom.utils.forward_context.get_kvconnector", lambda _role, _config: connector
