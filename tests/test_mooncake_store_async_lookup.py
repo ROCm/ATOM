@@ -129,6 +129,11 @@ def test_a_waiting_request_is_looked_up_anew(monkeypatch):
         assert sched.get_num_new_matched_tokens(seq) == (512, True)
         held[0] = 3072
         assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        # A lookup that is not taken leaves the answer there was.
+        with monkeypatch.context() as m:
+            m.setattr(client, "submit", lambda *a, **k: False)
+            assert not sched.ask_tier_again(seq)
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
         gate.clear()
         assert sched.ask_tier_again(seq)
         assert not sched._load_specs and sid not in sched._lookup_results

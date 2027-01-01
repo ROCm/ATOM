@@ -732,3 +732,14 @@ def test_a_load_in_flight_counts_the_rows_it_replays(monkeypatch, seq_factory):
     second = _add(sched, seq_factory, 20_000, 1168, hit=1024)
     _step(sched)
     assert second.status == SequenceStatus.WAITING and not second.block_table
+
+
+def test_a_repeated_prompt_in_both_caches_is_not_held_back(monkeypatch, seq_factory):
+    """The pass placed it among those that run, and the connector still loads."""
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _sched(monkeypatch)
+    seq = _add(sched, seq_factory, 1000, 64)
+    order = sched.prefill_order
+    assert order.passes_over(sched, seq, True)
+    order._placed = {seq.id}
+    assert not order.passes_over(sched, seq, True)

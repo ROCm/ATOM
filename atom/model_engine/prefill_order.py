@@ -704,7 +704,9 @@ class ShortestFirstOrder(ArrivalOrder):
         if needs_remote_load:
             # With `ahead`, a load the ordering has not judged (its answer came
             # after `ASKS` ran out) waits a step for its distance.
-            return bool(self.ahead) and seq.id not in self._starts
+            # One the pass placed among those that run (its KV is in HBM too) is
+            # not a load the distance holds back.
+            return bool(self.ahead) and seq.id not in (self._starts | self._placed)
         if self._best is None or seq.id in self._placed:
             return False
         left = self._left(sched, seq)

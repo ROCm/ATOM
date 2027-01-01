@@ -844,14 +844,25 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             or sid in client.pending_ids()
         ):
             return False
+        memo = (self._tier_hit_memo or {}).get(sid)
+        looked_up_at = self._looked_up_at.get(sid)
         self.cancel_pending_load(seq)
         self._lookup_results.pop(sid, None)
         self._forget_tier_hit(sid)
         self._lookup_defer_since.pop(sid, None)
         self._perf_bump("lookup_asked_again")
-        # Not taken (a full queue): admission then asks by itself, as for a new request.
-        client.submit(self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq))
-        return True
+        if client.submit(
+            self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq)
+        ):
+            return True
+        # Not taken (a full queue, or closed): keep the answer there was.
+        if held is not None:
+            self._lookup_results[sid] = held
+        if memo is not None:
+            self._tier_hit_memo[sid] = memo
+        if looked_up_at is not None:
+            self._looked_up_at[sid] = looked_up_at
+        return False
 
     def _lookup_starting(self, sid: str) -> None:
         # Stamped before asking: the lease runs from the master's answer.
