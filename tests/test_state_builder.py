@@ -217,8 +217,7 @@ def test_the_owner_allocates_its_rings_and_only_it_warms(runner_module):
 
 @pytest.mark.parametrize("single", [True, False])
 def test_the_rings_end_a_single_allocation(runner_module, monkeypatch, single):
-    """A fabric registers that one and reaches nothing outside it. The connector is
-    told of the rings, no page moves for them, and none shares a byte with a page."""
+    """A fabric registers that one alone, and is told where the rings are in it."""
     tensors = KVTransferTensors()
     runner = _window_runner(runner_module, pool=True)
     runner._bind_draft_state()
@@ -249,7 +248,8 @@ def test_the_rings_end_a_single_allocation(runner_module, monkeypatch, single):
     assert pool.numel() == 1024 + (rings.pool_bytes(rings.entries) if single else 0)
     assert len(tensors.slot_regions) == 4  # K and V of two layers
     for ring in tensors.slot_regions:
-        assert (start + 1024 <= ring.base_addr <= end - ring.total_bytes) is single
+        assert not start <= ring.base_addr < start + 1024
+        assert (start < ring.base_addr + ring.total_bytes <= end) is single
 
 
 @pytest.mark.parametrize("window_state", [True, False])
