@@ -615,8 +615,8 @@ def _capped_step(sched):
     [
         (0, [0, 1, 2, 3]),
         (700, [0, 1]),  # 301 + 301 and no third: nor the one behind it
-        (607, [0]),  # each takes 304, whole blocks of 4
-        (608, [0, 1]),
+        (639, [0]),  # each takes 320, whole hash blocks of 32
+        (640, [0, 1]),
         (100, [0]),  # a step's first is taken however long it is
     ],
 )
@@ -625,6 +625,7 @@ def test_context_cap_ends_admission_at_what_does_not_fit(
 ):
     monkeypatch.setenv(CAP, str(cap))
     sched = _sched(4096)
+    sched.block_manager.hash_block_size = 32
     seqs = _prompts(sched, seq_factory, 301, 301, 301, 40)
     assert _capped_step(sched) == [seqs[i] for i in taken]
     assert list(sched.waiting) == seqs[len(taken) :]
@@ -642,7 +643,6 @@ def test_context_cap_counts_cached_prefixes(monkeypatch, seq_factory):
     bm.allocate(before)
     bm.hash_blocks(before, 316)
     first, cached = _prompts(sched, seq_factory, 100, 320)
-    sched._take_back_admission = None  # left out before it takes its blocks
     assert _capped_step(sched) == [first]
     assert _capped_step(sched) == [cached] and cached.prefix_cache_hit_tokens == 316
 
@@ -670,14 +670,24 @@ def test_context_cap_counts_the_prompts_in_progress(
     assert steps[:-1] == [[long]] * 7 and steps[-1][0] is head
 
 
-def test_context_cap_counts_a_prompt_in_progress_once(monkeypatch, seq_factory):
-    monkeypatch.setenv(CAP, "376")
+@pytest.mark.parametrize(
+    "length, cap, short_first",
+    [(1000, 376, False), (250, 372, True)],  # 256 or 252, and 120
+)
+def test_context_cap_counts_a_prompt_in_progress_once(
+    monkeypatch, seq_factory, length, cap, short_first
+):
+    """Up to its next chunk's end, never past its own."""
+    monkeypatch.setenv(CAP, str(cap))
+    if short_first:
+        monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_ROWS", "120")
+        monkeypatch.setenv("ATOM_PREFILL_SHORT_FIRST_LONG_ROWS", "128")
     sched = _sched(256, long_prefill_token_threshold=128)
-    (long,) = _prompts(sched, seq_factory, 1000)
+    (long,) = _prompts(sched, seq_factory, length)
     assert _capped_step(sched) == [long]
     head = seq_factory(list(range(50_000, 50_120)))
     sched.add(head)
-    assert _capped_step(sched) == [long, head]  # 256 + 120
+    assert set(_capped_step(sched)) == {long, head}
 
 
 def test_context_cap_ignores_a_prompt_that_cannot_run_yet(monkeypatch, seq_factory):
@@ -692,29 +702,45 @@ def test_context_cap_ignores_a_prompt_that_cannot_run_yet(monkeypatch, seq_facto
     assert list(sched.schedule()[1].values()) == [head]
 
 
-@pytest.mark.parametrize("parks", [True, False])
-def test_context_cap_counts_a_request_when_it_computes(monkeypatch, seq_factory, parks):
-    """Those that load first park beside a full step and count once their load is
-    done. One whose load is refused would compute now: it is taken back."""
+def test_context_cap_bounds_prompts_that_go_on_together(monkeypatch, seq_factory):
+    """Two whose first chunks fit would both grow: the second starts beside the
+    first one's last chunk."""
+    monkeypatch.setenv(CAP, "700")
+    sched = _sched(256, long_prefill_token_threshold=128)
+    long, other = _prompts(sched, seq_factory, 500, 500)
+    steps = [_capped_step(sched) for _ in range(7)]
+    assert steps == [[long]] * 3 + [[long, other]] + [[other]] * 3
+
+
+def test_no_tokens_are_kept_for_a_head_the_context_cap_leaves_out(
+    monkeypatch, seq_factory
+):
+    """Two heads of 60 tokens, 40 of them cached: one fits beside the 512."""
+    monkeypatch.setenv(CAP, "600")
+    sched = _sched(256, reserve=128)
+    (long,) = _prompts(sched, seq_factory, 2000)
+    assert _capped_step(sched) == [long]
+    _prompts(sched, seq_factory, 60, 60)
+    sched.block_manager.can_allocate_memoized = lambda seq: 10
+    assert _reserve(sched, 256) == 20
+
+
+@pytest.mark.parametrize("receives", [True, False])
+def test_context_cap_lets_receives_start(monkeypatch, seq_factory, receives):
+    """A P/D receive computes nothing here. A tier load is left out like the prefill
+    it becomes if the tier refuses it, before it takes blocks or a lookup's answer."""
     monkeypatch.setenv(CAP, "300")
-    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
     sched = _sched(4096)
-    first, *loads = _prompts(sched, seq_factory, 300, 300, 300)
+    first, loads = _prompts(sched, seq_factory, 300, 300)
     conn = sched.kv_connector = _Connector()
     conn.supports_early_load = False
-    conn.get_num_new_matched_tokens = lambda seq: (200 * (seq in loads), seq in loads)
+    conn.get_num_new_matched_tokens = lambda seq: (200 * (seq is loads), seq is loads)
     conn.should_park_partial_prefill_for_load = lambda seq: False
-    conn.parks = parks
+    conn.runs_no_prefill = lambda seq: receives and seq is loads
     assert _capped_step(sched) == [first]
-    assert [bool(seq.block_table) for seq in loads] == [parks, parks]
-    assert conn.cancelled == ([] if parks else [loads[0].id])
-    if parks:
-        for seq in loads:
-            assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-            seq.offload_loaded_tokens = 200
-            seq.replay_kv_load = True  # stays set after a replay's load
-            sched.finished_recving_kv_req_ids.append(seq.id)
-    assert [_capped_step(sched), _capped_step(sched)] == [[seq] for seq in loads]
+    assert (loads.id in conn.allocs, conn.cancelled) == (receives, [])
+    _capped_step(sched)
+    assert loads.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
 
 
 def test_context_cap_is_refused_with_rapidserve(monkeypatch):

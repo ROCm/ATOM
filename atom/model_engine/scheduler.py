@@ -3868,14 +3868,15 @@ class Scheduler:
             num_cached_blocks = decision.num_cached_blocks
             lookup_detachable = decision.is_lookup_detachable
 
-            # One that loads first computes nothing in this step: asked about below,
-            # once it is known whether it does.
-            may_load = needs_remote_load or (
-                seq.replay_kv_load and not decision.is_offload_resume
-            )
-            if not may_load and not self.step_limit.admits(
-                self, scheduled_seqs, num_scheduled_tokens, start + chunk
-            ):
+            # Asked of one with a tier load too, whose chunk runs here if the tier
+            # refuses the load once its blocks are allocated.
+            if not self.step_limit.admits(
+                self,
+                scheduled_seqs,
+                num_scheduled_tokens,
+                start + chunk,
+                seq.num_tokens,
+            ) and not self._runs_no_prefill(seq):
                 self.waiting.appendleft(seq)
                 break
 
@@ -4067,19 +4068,11 @@ class Scheduler:
             # path above requeues. `num_cached_tokens` is post-allocation, so
             # this stays correct even if the prefix was disowned.
             if (
-                (atomic_prefill and chunk < seq.num_tokens - seq.num_cached_tokens)
-                or self._waits_below_resume(
-                    seq, seq.num_cached_tokens, chunk, seq.replay_until
-                )
-                or not self.step_limit.admits(
-                    self,
-                    scheduled_seqs,
-                    num_scheduled_tokens,
-                    seq.num_cached_tokens + chunk,
-                )
+                atomic_prefill and chunk < seq.num_tokens - seq.num_cached_tokens
+            ) or self._waits_below_resume(
+                seq, seq.num_cached_tokens, chunk, seq.replay_until
             ):
-                # A replayed hit that cannot pass its hit this step waits too, and
-                # one whose load was refused when the step has no room for it.
+                # A replayed hit that cannot pass its hit this step waits too.
                 self._take_back_admission(seq)
                 self.waiting.appendleft(seq)
                 break
