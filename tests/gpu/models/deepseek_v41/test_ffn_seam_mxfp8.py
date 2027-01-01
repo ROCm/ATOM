@@ -135,8 +135,8 @@ def _s2_expert(monkeypatch, available=True, **w2):
 @pytest.mark.parametrize(
     "available, w2, expected",
     [
-        (True, {}, True),  # V4.1's native MXFP8 w2 on gfx950
-        (False, {}, False),  # not gfx950, or an AITER without the op
+        (True, {}, True),  # V4.1's native MXFP8 w2 on gfx950 / gfx1250
+        (False, {}, False),  # unsupported arch, or an AITER without the op
         (True, {"native_a8_group_rows": None}, False),  # per-channel / 128x128
         (True, {"runs_bf16": True}, False),  # BF16 fallback w2
         (True, {"weight": torch.empty(16, 64, dtype=torch.bfloat16)}, False),
@@ -613,7 +613,44 @@ def _combined(rows, width, seed, limit):
     return c.to(torch.bfloat16)
 
 
-@pytest.mark.arch("gfx950")  # AITER builds silu_and_mul_mxfp8 for gfx950 alone
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx1250-strict"])
+def test_silu_and_mul_mxfp8_gfx1250_fallback_on_older_aiter(monkeypatch, arch):
+    """On gfx1250, an older AITER exposes silu_and_mul_mxfp8 but rejects it at
+    runtime; the probe falls back cleanly to False instead of crashing."""
+    import aiter
+    from aiter.jit.utils import chip_info
+
+    from atom.model_ops import activation
+
+    activation._silu_and_mul_mxfp8_available.cache_clear()
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(
+        torch, "empty", lambda shape, dtype=None, device=None: SimpleNamespace()
+    )
+
+    def _reject_runtime(*_args):
+        raise RuntimeError("silu_and_mul_mxfp8 requires gfx950")
+
+    def _reject_attr(*_args):
+        raise AttributeError("module_activation has no attribute silu_and_mul_mxfp8")
+
+    try:
+        for reject in (_reject_runtime, _reject_attr):
+            activation._silu_and_mul_mxfp8_available.cache_clear()
+            monkeypatch.setattr(aiter, "silu_and_mul_mxfp8", reject, raising=False)
+            assert activation._silu_and_mul_mxfp8_available() is False
+        activation._silu_and_mul_mxfp8_available.cache_clear()
+        monkeypatch.setattr(
+            aiter, "silu_and_mul_mxfp8", lambda *_args: None, raising=False
+        )
+        assert activation._silu_and_mul_mxfp8_available() is True
+    finally:
+        activation._silu_and_mul_mxfp8_available.cache_clear()
+
+
+# Add "gfx1250" once ROCm/aiter#9936 rolls into the pinned wheel.
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize("limit", [10.0, 0.0])
 @pytest.mark.parametrize("width", [2304, 320, 576, 32])
 def test_silu_and_mul_mxfp8_is_silu_and_mul_then_quantize_fp8(width, limit):
