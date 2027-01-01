@@ -78,7 +78,7 @@ def norm():
 
 
 @pytest.mark.arch("gfx1250")
-@pytest.mark.parametrize("kv_heads", [1, 4])
+@pytest.mark.parametrize("kv_heads", [1, 2, 4])
 def test_a_layer_writes_a_step_at_its_slots(kv_heads, monkeypatch):
     """`rope_cache` over more than one stage page, on a pool smaller than the stage."""
     import aiter
@@ -210,10 +210,12 @@ def attention_case(kv_heads, rows=96, first=0, full_pages=128, topk=16):
 
 @pytest.mark.arch("gfx1250")
 @pytest.mark.parametrize(
-    "kv_heads, plan_rows", [(1, None), (4, None), (4, 25)], ids=["tp4", "tp1", "chunks"]
+    "kv_heads, plan_rows",
+    [(1, None), (2, None), (4, None), (4, 25)],
+    ids=["tp4", "tp2", "tp1", "chunks"],
 )
 def test_attention_matches_the_dequantized_reference(kv_heads, plan_rows, monkeypatch):
-    """One and four KV heads a rank (TP4, TP1), and rows past one plan's in chunks."""
+    """One, two and four KV heads a rank, and rows past one plan's in chunks."""
     from atom.model_ops import base_attention
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
 

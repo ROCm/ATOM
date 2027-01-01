@@ -101,3 +101,6 @@ class Mxfp4KvLayout:
 
     def bind(self, module, pool, config):
         pass
+
+    def bound_bytes(self, pool, config):
+        return 0

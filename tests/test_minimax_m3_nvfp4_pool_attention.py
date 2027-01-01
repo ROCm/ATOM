@@ -137,6 +137,8 @@ def test_the_layers_share_one_stage_of_the_pool_that_a_release_drops(bind):
     assert stage.shape == (5, 2, BLOCK, KV_HEADS, D) and stage.dtype == torch.float16
     assert torch.equal(first.kv_stage_slots, torch.arange(5 * BLOCK))
     assert second.kv_stage is stage
+    both = stage.nbytes + first.kv_stage_slots.nbytes
+    assert b.builder.kv_bound_bytes() == both  # what the KV budget leaves free
     b.builder.release_kv_pools()
     assert b.pool.layout_state is None
     with pytest.raises(ValueError, match="4 pages < 5 staging pages"):

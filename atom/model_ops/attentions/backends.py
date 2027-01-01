@@ -352,6 +352,11 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    def kv_bound_bytes(self) -> int:
+        """Bytes allocated beside the paged pool when the cache is bound, which
+        the KV budget leaves free."""
+        return 0
+
     def state_transfer(self) -> StateTransfer:
         """How this backend hands one request's state to another slot.
 

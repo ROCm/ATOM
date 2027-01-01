@@ -1490,8 +1490,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # The M3 paged kernels index it as page-16 SHUFFLE (each 128-block is 8
         # contiguous 16-pages, a zero-copy re-view done here, not at bind time). Under
         # `kv_cache_dtype` fp4 the pages are [N, nkv, 8704] uint8 (data + e8m0 scales),
-        # under nvfp4 [N, 2 * nkv * 9216] uint8 (K side then V side, data + e4m3 scales);
-        # both are used as they are.
+        # under nvfp4 [N, 2 * nkv * 9216] uint8 (K side then V side, data + e4m3 scales),
+        # and the NVFP4 K/V pool under fp8 has data and scale planes of its own
+        # (`TokenNvfp4Layout`); all three are used as they are.
         from atom.model_ops.minimax_m3.sparse_attn import to_page16_shuffle
 
         layer = kv_cache_data[f"layer_{self.layer_num}"]

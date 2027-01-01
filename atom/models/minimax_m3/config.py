@@ -178,6 +178,8 @@ def _nvfp4_pool_refusal(config) -> str | None:
         if getattr(config, f"{name}_parallel_size") > 1:
             flag = name.replace("_", "-")
             return f"it does not run with --{flag}-parallel-size > 1"
+    if config.dcp_config.indexer_dcp_only:
+        return "it does not run with indexer context parallelism (indexer_dcp_only)"
     if config.enable_tbo or config.enable_tbo_decode:
         # both micro-batches would write through the one staging buffer
         return "it does not run with --enable-tbo"

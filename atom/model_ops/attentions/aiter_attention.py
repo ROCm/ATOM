@@ -702,6 +702,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             if not self._is_swa_geometry(g)
         )
 
+    def kv_bound_bytes(self) -> int:
+        """Bytes the pools' layouts allocate beside them when the cache is bound."""
+        config = self.model_runner.config
+        pools = self._declare_kv_pools().values()
+        return sum(pool.layout.bound_bytes(pool, config) for pool in pools)
+
     def checkpoint_page_unit_bytes(self) -> int:
         """Bytes one block publishes, its fields without their alignment: the
         unit a draft's per-request state stores its checkpoints in."""

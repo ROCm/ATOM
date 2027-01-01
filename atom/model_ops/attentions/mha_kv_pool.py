@@ -131,6 +131,9 @@ class KvLayout(Protocol):
         serve `config`'s steps. What the layers share is kept in `pool.layout_state`.
         Most layouts need nothing."""
 
+    def bound_bytes(self, pool: MhaKvPool, config) -> int:
+        """Bytes `bind` allocates beside the pool, which the KV budget leaves free."""
+
 
 @dataclass(frozen=True)
 class ShuffleLayout:
@@ -203,6 +206,9 @@ class ShuffleLayout:
 
     def bind(self, module, pool, config):
         pass
+
+    def bound_bytes(self, pool, config):
+        return 0
 
 
 class MhaKvPool:

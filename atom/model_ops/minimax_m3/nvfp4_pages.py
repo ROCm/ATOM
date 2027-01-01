@@ -141,6 +141,9 @@ class Nvfp4KvLayout:
     def bind(self, module, pool, config):
         pass
 
+    def bound_bytes(self, pool, config):
+        return 0
+
 
 @dataclass(frozen=True)
 class TokenNvfp4Layout:
@@ -203,7 +206,7 @@ class TokenNvfp4Layout:
         The pool must hold that step too: AITER's page-128 writer checks the index cache,
         which has the pool's pages, against the K/V pages it is given."""
         if pool.layout_state is None:
-            pages = -(-int(config.max_num_batched_tokens) // SPARSE_BLOCK_SIZE)
+            pages = self._stage_pages(config)
             if pool.entries < pages:
                 raise ValueError(
                     "ATOM_M3_SPARSE_KV_NVFP4 needs the KV pool to hold one full step: "
@@ -218,6 +221,15 @@ class TokenNvfp4Layout:
                 torch.arange(pages * SPARSE_BLOCK_SIZE, device=device),
             )
         module.impl.kv_stage, module.impl.kv_stage_slots = pool.layout_state
+
+    def bound_bytes(self, pool, config):
+        row = 2 * pool.num_kv_heads * pool.head_dim * config.torch_dtype.itemsize
+        slot = torch.int64.itemsize
+        return self._stage_pages(config) * SPARSE_BLOCK_SIZE * (row + slot)
+
+    @staticmethod
+    def _stage_pages(config) -> int:
+        return -(-int(config.max_num_batched_tokens) // SPARSE_BLOCK_SIZE)
 
 
 # The one the sparse layers carry as ``kv_layout``: ``is`` tells them apart from every
