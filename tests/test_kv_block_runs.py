@@ -99,7 +99,7 @@ def test_an_image_that_is_not_ready_goes_with_its_hash(filed):
     keeper = stateful_seq([900] * BLOCK)
     admit(bm, keeper)
     if filed == "staged":
-        images.checkpoint_when_scheduled(keeper, h)
+        images.checkpoint_when_scheduled(keeper, h, BLOCK)
     else:
         images.checkpoint(keeper, 1, h)
     if filed == "copying":
