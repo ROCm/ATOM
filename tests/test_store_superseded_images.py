@@ -13,7 +13,7 @@ import pytest
 
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store import superseded_images
-from atom.model_engine import state_offload
+from atom.model_engine import state_offload, state_retention
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
@@ -364,7 +364,7 @@ def test_an_image_retired_again_is_held_anew(held):
 
 def test_a_retired_image_no_longer_remembered_is_not_removed(held, monkeypatch):
     """Past the cap a lookup may find it again; the removals held are bounded."""
-    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(state_retention, "_RETENTION_CAP", 2)
     index, policy = _index()
     for old in (4, 5, 6):
         _retire(index, old)
@@ -445,7 +445,7 @@ def test_the_prompt_chain_is_read_only_for_a_candidate(resumed, stored, shared):
 
 
 def test_the_policy_maps_are_bounded(monkeypatch):
-    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(state_retention, "_RETENTION_CAP", 2)
     index, policy = _index()
     for i in range(3):
         index.note_stored(i)
@@ -456,7 +456,7 @@ def test_the_policy_maps_are_bounded(monkeypatch):
 
 
 def test_every_policy_map_is_bounded(monkeypatch):
-    monkeypatch.setattr(superseded_images, "_RETENTION_CAP", 2)
+    monkeypatch.setattr(state_retention, "_RETENTION_CAP", 2)
     index, policy = _index()
     for i in range(3):
         index.on_restore(10 + i)  # HBM restores: _uses
@@ -468,8 +468,10 @@ def test_every_policy_map_is_bounded(monkeypatch):
         index.note_stored(30 + i)
         index.on_release(f"x{i}", 30 + i, (40 + i,), _shared(), _prompt)
         index.note_stored(40 + i)
-    assert len(policy._uses) == 2
-    assert len(policy._resumed_from) == 2
+    # The cap drops the oldest unindexed counts (10); the indexed images
+    # (20-22) keep theirs past it.
+    assert set(policy._uses) == {11, 12, 20, 21, 22}
+    assert len(policy._loaded) == 2
     assert len(policy.retired) == 2
 
 

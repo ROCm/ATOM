@@ -16,9 +16,8 @@ from math import inf
 
 from atom.kv_transfer.disaggregation.types import StateTouchId
 from atom.kv_transfer.offload.mooncake_store import client as store_client
+from atom.model_engine.state_retention import StateRetention
 
-# Requests, successors and retired images remembered at once.
-_RETENTION_CAP = 1 << 14
 # Seconds from an image's retirement to its removal. The Store refuses to remove
 # a key under a read lease, and one may be on the image: the releasing request's
 # own if it ran under 10 s, or the next turn's, whose lookup asked for the image
@@ -35,7 +34,7 @@ class StateProbeId(StateTouchId):
     asked_at: float
 
 
-class SupersededImages:
+class SupersededImages(StateRetention):
     """``ATOM_STORE_STATE_DROP_SUPERSEDED``: the Store tier's retention policy
     on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
 
@@ -66,9 +65,8 @@ class SupersededImages:
     """
 
     def __init__(self) -> None:
-        self._resumed_from: OrderedDict = OrderedDict()
-        # image -> requests that resumed from it (HBM restores + Store loads).
-        self._uses: OrderedDict[int, int] = OrderedDict()
+        # The landed loads and resume counts (`StateRetention`) share the cap.
+        super().__init__()
         # superseded image -> (successors any of which retires it, is_shared)
         self._waiting: OrderedDict[int, tuple[set[int], Callable]] = OrderedDict()
         self._by_successor: dict[int, set[int]] = {}
@@ -88,16 +86,8 @@ class SupersededImages:
 
     # -- index events ------------------------------------------------------
     def load_landed(self, index, req_id, h: int) -> None:
-        h = int(h)
-        self._resumed_from[req_id] = h
-        # A load that settles after its request was released is never taken.
-        while len(self._resumed_from) > _RETENTION_CAP:
-            self._resumed_from.popitem(last=False)
-        self._count_use(h)
-        self._resident(index, h)
-
-    def restored(self, index, h: int) -> None:
-        self._count_use(h)
+        super().load_landed(index, req_id, h)
+        self._resident(index, int(h))
 
     def stored(self, index, h: int) -> None:
         # Stored again: live, whatever was planned for it.
@@ -109,18 +99,15 @@ class SupersededImages:
     def released(
         self, index, req_id, resumed: int, stored, is_shared, prompt_chain
     ) -> None:
-        loaded = self._resumed_from.pop(req_id, -1)
-        if resumed == -1:
-            resumed = loaded
+        resumed = self.resumed_from(req_id, resumed)
         left = {int(h) for h in stored if h != resumed}
-        if resumed == -1 or not left or self._shared(resumed, is_shared):
+        if resumed == -1 or not left or self.is_shared(resumed, is_shared):
             return
         # Prompt images only, shallowest first: a decode boundary's prefix holds
         # sampled tokens, which the next turn need not repeat.
         newer = [h for h in prompt_chain() if h in left]
         if not newer:
             return
-        resumed = int(resumed)
         if any(self._is_fresh(index, h) for h in newer):
             self._retire(index, resumed)
             return
@@ -128,7 +115,7 @@ class SupersededImages:
         self._waiting[resumed] = (successors, is_shared)
         for h in newer:
             self._by_successor.setdefault(h, set()).add(resumed)
-        while len(self._waiting) > _RETENTION_CAP:
+        while len(self._waiting) > self._cap:
             self._drop_waiting(next(iter(self._waiting)))
         # Ask the Store for the deepest that landed: the next turn resumes from it.
         landed = next((h for h in reversed(newer) if h in index.hashes), None)
@@ -146,7 +133,7 @@ class SupersededImages:
             "probes_unanswered": self.probes_unanswered,
         }
 
-    def forgotten(self, h: int) -> None:
+    def forgotten(self, index, h: int) -> None:
         # Out of the index: earlier residency evidence no longer holds, and a
         # later discovery (`note_stored(found=True)`) does not restore it.
         self._fresh.pop(h, None)
@@ -199,17 +186,6 @@ class SupersededImages:
         return removes
 
     # -- internals ---------------------------------------------------------
-    def _count_use(self, h: int) -> None:
-        self._uses[h] = self._uses.pop(h, 0) + 1
-        while len(self._uses) > _RETENTION_CAP:
-            self._uses.popitem(last=False)
-
-    def _shared(self, h: int, is_shared) -> bool:
-        """More than one request resumed from `h`: the HBM restores and
-        Store loads this policy counted, or HBM's own record while it holds
-        the image."""
-        return self._uses.get(h, 0) > 1 or is_shared(h)
-
     def _is_fresh(self, index, h: int) -> bool:
         # Still indexed too: a failed load, or a touch or question that found it
         # gone since the evidence, has taken it out, and it is no fallback then.
@@ -230,11 +206,11 @@ class SupersededImages:
             return
         self._fresh[h] = time.monotonic()
         self._fresh.move_to_end(h)
-        while len(self._fresh) > _RETENTION_CAP:
+        while len(self._fresh) > self._cap:
             self._fresh.popitem(last=False)
         for old in list(self._by_successor.get(h, ())):
             entry = self._waiting.get(old)
-            if entry is not None and not self._shared(old, entry[1]):
+            if entry is not None and not self.is_shared(old, entry[1]):
                 self._retire(index, old)
             else:
                 self._drop_waiting(old)
@@ -260,7 +236,7 @@ class SupersededImages:
         self.retired.move_to_end(h)
         self._pending[h] = time.monotonic() + _REMOVE_DELAY_S
         self._pending.move_to_end(h)
-        while len(self.retired) > _RETENTION_CAP:
+        while len(self.retired) > self._cap:
             # A lookup may find it again from here on: it is not removed either.
             self._pending.pop(self.retired.popitem(last=False)[0], None)
         self.images_retired += 1

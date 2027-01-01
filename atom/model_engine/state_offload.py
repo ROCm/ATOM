@@ -13,11 +13,11 @@ lifetime.
 
 import logging
 import os
-from collections import OrderedDict
 from dataclasses import dataclass, replace
 from math import inf
 from time import monotonic
 
+from atom.model_engine.state_retention import DemotedFirstLRU, StateRetention
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -65,14 +65,16 @@ class StateOffloadIndex:
         # long-lived server that stored many distinct prefixes would grow it
         # without bound. Cap it: `hashes` stays a plain set -- membership stays
         # O(1) and every caller/test keeps `in` / `len` / `== set()` /
-        # `discard` -- and `_hash_lru` records insertion order beside it purely
-        # so the oldest hash can be dropped on overflow. The two move in
-        # lockstep (every add and every forget touches both), so `_hash_lru`
-        # never diverges in length from `hashes`. Dropping the oldest hash is
-        # safe for the same reason the index is optimistic: a false "not stored"
-        # only costs one recompute, never wrong output.
+        # `discard` -- and `_eviction` records the trim order beside it purely
+        # so the next hash can be dropped on overflow: hashes a retention
+        # policy demoted (`demote`) first, oldest demote first, then the least
+        # recently stored or used. The two move in lockstep (every add and
+        # every forget touches both), so `_eviction` never diverges in length
+        # from `hashes`. Dropping a hash is safe for the same reason the index
+        # is optimistic: a false "not stored" only costs one recompute, never
+        # wrong output.
         self.hashes: set[int] = set()
-        self._hash_lru: OrderedDict[int, None] = OrderedDict()
+        self._eviction = DemotedFirstLRU()
         # ~1M hashes -> a few tens of MB: the leak bound when no codec bound
         # is known.
         self._hash_cap = 1 << 20
@@ -125,11 +127,11 @@ class StateOffloadIndex:
         self.touch_misses = 0
         self.loads_deferred_for_verify = 0
         self.verify_holds_expired = 0
-        # A tier's own retention policy, told of landed loads, landed stores,
-        # HBM restores, released requests and forgotten hashes (`load_landed`,
-        # `stored`, `restored`, `released`, `forgotten`), and asked for its
-        # counters (`stats`); None for a tier without one.
-        self.retention = None
+        # A tier's own retention policy (a `StateRetention`), told of landed
+        # loads, landed stores, HBM restores, released requests, forgotten
+        # hashes, offered loads and touches that found their image, and asked
+        # for its counters (`stats`); None for a tier without one.
+        self.retention: StateRetention | None = None
 
     # ------------------------------- stores -------------------------------- #
     def note_stored(self, h: int, *, found: bool = False) -> None:
@@ -144,25 +146,46 @@ class StateOffloadIndex:
         h = int(h)
         self.hashes.add(h)
         # Reinsert at the young end whether or not it was already present, so a
-        # re-stored prefix is treated as freshly used, then trim the cold end.
-        self._hash_lru.pop(h, None)
-        self._hash_lru[h] = None
+        # re-stored prefix is treated as freshly used (a demoted one stays
+        # demoted until its policy's rewarm), then trim the cold end.
+        self._eviction.add(h)
         self._mark_verified(h)
         if self.retention is not None and not found:
             self.retention.stored(self, h)
-        while len(self._hash_lru) > self._hash_cap:
-            old, _ = self._hash_lru.popitem(last=False)
+        while len(self._eviction) > self._hash_cap:
+            old = self._eviction.next_victim()
+            self._eviction.discard(old)
             self.hashes.discard(old)
             self._drop_touch_state(old)
             self.hashes_evicted += 1
+            if self.retention is not None:
+                self.retention.forgotten(self, old)
 
     def forget(self, h: int) -> None:
         """Drop a hash whose load failed, so the next request does not retry."""
         self.hashes.discard(h)
-        self._hash_lru.pop(h, None)
+        self._eviction.discard(h)
         self._drop_touch_state(h)
         if self.retention is not None:
-            self.retention.forgotten(h)
+            self.retention.forgotten(self, h)
+
+    @property
+    def capacity(self) -> int:
+        """The most hashes the index holds."""
+        return self._hash_cap
+
+    def is_loading(self, h: int) -> bool:
+        """Whether a tier load of `h` is offered and not yet settled."""
+        return h in self.pending_loads.values()
+
+    def demote(self, h: int) -> bool:
+        """Have the cap trim `h` before every image not demoted, after those
+        demoted earlier; False if it is not indexed."""
+        return self._eviction.demote(h)
+
+    def move_to_warm_end(self, h: int) -> bool:
+        """Make `h` the last the cap trims; False if it is not indexed."""
+        return self._eviction.use(h)
 
     def _drop_touch_state(self, h: int) -> None:
         self._touch_wanted.discard(h)
@@ -220,8 +243,18 @@ class StateOffloadIndex:
         self.touches_sent += len(out)
         return out
 
+    def apply_sent_touches(self, hashes) -> None:
+        """The metadata carrying touches of `hashes` is built: move each to the
+        warm end now, as each worker codec does when the metadata reaches it,
+        after that metadata's demotes and rewarms, so the cap keeps trimming
+        what the codecs trim."""
+        for h in hashes:
+            self.move_to_warm_end(h)
+
     def apply_touch_verdict(self, h: int, resident: bool) -> None:
-        """A touch came back; gone drops `h` before a request parks on it."""
+        """A touch came back; gone drops `h` before a request parks on it.
+        Found only confirms `h`: its move was applied when it went out
+        (`apply_sent_touches`)."""
         if h not in self.hashes:
             return
         if not resident:
@@ -232,8 +265,8 @@ class StateOffloadIndex:
             self.forget(h)
             return
         self._mark_verified(h)
-        # The touch made it LMCache's youngest image; keep the cap's order.
-        self._hash_lru.move_to_end(h)
+        if self.retention is not None:
+            self.retention.touched(self, h)
 
     def publish_touches(self, connector) -> None:
         """Hand this pass's touches to `connector`. One that will not carry
@@ -324,6 +357,8 @@ class StateOffloadIndex:
             return False
         self.pending_loads[req_id] = int(h)
         self.loads_attempted += 1
+        if self.retention is not None:
+            self.retention.load_offered(self, int(h))
         return True
 
     def complete_load(self, req_id) -> None:
@@ -339,8 +374,7 @@ class StateOffloadIndex:
             self.loads_completed += 1
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
-            if h in self._hash_lru:
-                self._hash_lru.move_to_end(h)
+            if self.move_to_warm_end(h):
                 self._mark_verified(h)
 
     def fail_load(self, req_id) -> None:
@@ -407,7 +441,7 @@ class StateOffloadIndex:
             "loads_failed": self.loads_failed,
             "indexed": len(self.hashes),
             # Hashes dropped at `_hash_cap`, which tracks the worker codec's
-            # LRU state-entry bound (`OFFLOAD_STATE_CPU_SIZE`). Each one is an
+            # state-entry bound (`OFFLOAD_STATE_CPU_SIZE`). Each one is an
             # image the CPU tier has most likely dropped too; a value climbing
             # far past `indexed` means the state budget is smaller than the
             # reusable working set.

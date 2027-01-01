@@ -234,6 +234,8 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         "state_stores",
         "state_touches",
         "state_removes",
+        "state_demotes",
+        "state_rewarms",
     )
 
     def __init__(self) -> None:
@@ -263,6 +265,12 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # Prefix hashes of superseded state images each holding worker removes
         # from the Store (`ATOM_STORE_STATE_DROP_SUPERSEDED`); no report back.
         self.state_removes: list[int] = []
+        # Each worker's LMCache state codec applies both before this step's
+        # loads and stores, with no report back.
+        # Superseded state images it evicts first, in this order.
+        self.state_demotes: list[int] = []
+        # Demoted state images in use again, moved back to its warm end.
+        self.state_rewarms: list[int] = []
 
     def add_request(self, meta: LMCacheReqMeta) -> None:
         self.requests.append(meta)

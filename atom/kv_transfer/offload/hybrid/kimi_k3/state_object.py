@@ -14,12 +14,12 @@ from __future__ import annotations
 import enum
 import logging
 import threading
-from collections import OrderedDict
 from typing import Any
 
 import torch
 
 from atom.kv_transfer.offload.metadata import opaque_record_format, opaque_record_shape
+from atom.model_engine.state_retention import DemotedFirstLRU
 
 logger = logging.getLogger("atom")
 
@@ -109,7 +109,11 @@ class StateByteCodec:
         )
         if self._max_entries is not None and self._max_entries < 1:
             raise ValueError("state CPU budget must fit at least one checkpoint")
-        self._cache_keys: OrderedDict[Any, None] = OrderedDict()
+        # Held keys in the order the cap evicts them: those the engine demoted
+        # (`demote`) first, oldest demote first, then the least recently
+        # stored or used. The engine's `StateOffloadIndex` keeps the same
+        # order. Under `_cache_lock`.
+        self._eviction = DemotedFirstLRU()
         self._cache_lock = threading.Lock()
         self._store_lock = threading.Lock()
         # Never hard-code a size: V4 keeps six compressor fields across
@@ -177,7 +181,7 @@ class StateByteCodec:
         # unpacking, so removing its cache entry cannot free live bytes.
         if self._storage is None:
             return False
-        if self._touch_key(self.key(h)) is TouchResult.REFRESHED:
+        if self._touch_key(self.key(h), stored=True) is TouchResult.REFRESHED:
             # Same key, same bytes, already hot: a re-store is a D2H LocalCPU
             # refuses as a duplicate. One held only by disk is stored again.
             if on_source_released is not None:
@@ -188,17 +192,33 @@ class StateByteCodec:
         key = self.key(h)
         with self._store_lock:
             with self._cache_lock:
-                if key not in self._cache_keys:
-                    while len(self._cache_keys) >= self._max_entries:
-                        old = next(iter(self._cache_keys))
+                if key not in self._eviction:
+                    while len(self._eviction) >= self._max_entries:
+                        old = self._eviction.next_victim()
                         self._storage.remove(old)
-                        del self._cache_keys[old]
+                        self._eviction.discard(old)
             ok = self._put(h, unit_ids, on_source_released)
             if ok:
                 with self._cache_lock:
-                    self._cache_keys.pop(key, None)
-                    self._cache_keys[key] = None
+                    self._eviction.add(key)
             return ok
+
+    def demote(self, h: int) -> bool:
+        """The engine demoted `h` (its session moved two turns past it, and
+        nothing else resumed from it): evict it at this codec's cap after the
+        images demoted before it, ahead of every one not demoted. Not removed
+        -- a request that shares the prefix may still load it, which moves it
+        back to the warm end. False when it is not held."""
+        key = self.key(h)
+        with self._cache_lock:
+            return self._eviction.demote(key)
+
+    def rewarm(self, h: int) -> bool:
+        """Undo `demote`: the engine found `h` in use again. Moves it to the
+        warm end of this codec's order; False when it is not held."""
+        key = self.key(h)
+        with self._cache_lock:
+            return self._eviction.use(key)
 
     def touch(self, h: int) -> TouchResult:
         """Refresh `h`'s image in LMCache's LRU, as a KV lookup does for its
@@ -223,15 +243,20 @@ class StateByteCodec:
             )
         return result
 
-    def _touch_key(self, key) -> TouchResult:
+    def _touch_key(self, key, *, stored: bool = False) -> TouchResult:
+        """Refresh `key`; `stored`: for a re-store, which leaves a demoted key
+        demoted (`DemotedFirstLRU.add`), as the engine's index does."""
         result = self._refresh(key)
         with self._cache_lock:
-            if result is not TouchResult.GONE:
-                if key in self._cache_keys:
-                    self._cache_keys.move_to_end(key)
-            else:
+            if result is TouchResult.GONE:
                 # Evicted by LMCache: it no longer counts against the cap.
-                self._cache_keys.pop(key, None)
+                self._eviction.discard(key)
+            elif stored:
+                # Only a key it counts: `put` adds a new one after the cap.
+                if key in self._eviction:
+                    self._eviction.add(key)
+            else:
+                self._eviction.use(key)
         return result
 
     def _refresh(self, key) -> TouchResult:

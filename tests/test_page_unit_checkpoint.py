@@ -1055,6 +1055,20 @@ class TestRerankCheckpoints:
 
         assert c.checkpoints_demoted == 1
 
+    def test_an_image_hbm_dropped_is_still_returned(self):
+        """A CPU tier may hold it: its retention policy links it to 11."""
+        c = self.coordinator()
+        self.store_for(c, _seq(0), 11)
+        turn2 = _seq(1)
+        self.resume(c, turn2, 11)
+        self.store_for(c, turn2, 22)
+        c.unindex(22)
+
+        resumed, stored = c.rerank_checkpoints(turn2)
+
+        assert resumed == 11 and 22 in stored
+        assert not c.store.contains(22)
+
     def test_a_requests_own_image_is_rewarmed_when_it_finishes(self):
         c = self.coordinator()
         seq = _seq(0)

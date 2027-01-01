@@ -916,6 +916,9 @@ class BlockManager:
         are reserved up front. ``ref_count == 1`` blocks recycle their own unit
         and never fail.
         """
+        if self.paged_state_checkpoints is not None:
+            # It recomputes from 0, so it no longer resumes from its restore.
+            self.paged_state_checkpoints.forget_restore(seq)
         if not self.enable_prefix_caching:
             return True
         table = seq.block_table
@@ -2412,11 +2415,10 @@ class BlockManager:
             if self.state_offload is not None:
                 self.state_offload.abandon_load(seq.id)
             seq.offload_joint.load_hash = -1
-        if (
-            self.paged_state_checkpoints is not None
-            and getattr(seq, "state_slot", -1) >= 0
-        ):
-            self.paged_state_checkpoints.store.cancel_queued_restore(seq.state_slot)
+        if self.paged_state_checkpoints is not None:
+            self.paged_state_checkpoints.forget_restore(seq)
+            if seq.state_slot >= 0:
+                self.paged_state_checkpoints.store.cancel_queued_restore(seq.state_slot)
 
     def _bind_existing_slot(self, seq: Sequence, hit_hash: int) -> bool:
         """Point the slot `allocate` already took at `hit_hash`'s state."""

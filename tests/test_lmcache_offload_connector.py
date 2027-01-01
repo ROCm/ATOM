@@ -6594,6 +6594,20 @@ def test_completed_save_generation_does_not_age_its_successor():
     assert set(s._save_inflight_since) == {new_op}
 
 
+@pytest.mark.parametrize("found", ["PRESENT", "REFRESHED", "GONE"])
+def test_a_touch_takes_a_demoted_key_off_the_queue(lmcache_key, monkeypatch, found):
+    from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
+
+    codec = _codec("L", _FakeStorage())
+    for h in (1, 2, 3):
+        codec._eviction.add(codec.key(h))
+    assert codec.demote(1) and codec.demote(2)
+    monkeypatch.setattr(codec, "_refresh", lambda key: TouchResult[found])
+    codec.touch(1)
+    held = [codec.key(h) for h in ((2, 3) if found == "GONE" else (2, 3, 1))]
+    assert list(codec._eviction) == held
+
+
 def test_state_budget_evicts_cold_state_without_removing_kv(lmcache_key, monkeypatch):
     storage = _FakeStorage()
     storage.remove = lambda key: storage.objects.pop(key, None)
@@ -6615,9 +6629,11 @@ def test_state_budget_evicts_cold_state_without_removing_kv(lmcache_key, monkeyp
     assert codec.get(1, 0)  # Keep the recently loaded checkpoint.
     assert codec.put(3, [])
     assert set(storage.objects) == {"KV", codec.key(1), codec.key(3)}
-    assert len(codec._cache_keys) == 2
+    assert len(codec._eviction) == 2
     assert codec.put(3, [])  # Re-store does not evict an unrelated state.
     assert set(storage.objects) == {"KV", codec.key(1), codec.key(3)}
+    storage.objects[codec.key(4)] = object()  # held by LMCache, not counted
+    assert codec.put(4, []) and len(codec._eviction) == 2
 
 
 def test_a_state_key_cannot_collide_with_a_kv_chunk_key(lmcache_key):
@@ -7872,6 +7888,8 @@ class TestConnectorTouches:
         )
         s = _k3_scheduler()
         s._refresh_save_stall = lambda: None
+        index = SimpleNamespace(apply_sent_touches=list)  # the engine's
+        s._block_manager = SimpleNamespace(state_offload=index)
         return s
 
     def test_each_touch_is_a_distinct_identity_drained_once(self, monkeypatch):

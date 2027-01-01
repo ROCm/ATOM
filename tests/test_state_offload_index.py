@@ -131,9 +131,11 @@ class TestIndexTouches:
         assert idx.could_serve(7) is not dropped
         assert idx.stats()["touch_misses"] == int(dropped)
 
-    def test_a_resident_verdict_refreshes_the_cap_order(self, offload_clock):
+    def test_a_sent_touch_refreshes_the_cap_order(self, offload_clock):
+        # At the send, as the codec; a resident verdict only confirms.
         idx = _index(1, 2, 3, max_cpu_entries=19)  # cap 3
-        idx.apply_touch_verdict(1, True)
+        idx.apply_sent_touches([1])
+        idx.apply_touch_verdict(2, True)
         idx.note_stored(4)
         assert idx.could_serve(1) and not idx.could_serve(2)
 
