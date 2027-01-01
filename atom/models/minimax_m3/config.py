@@ -101,11 +101,9 @@ def _fp4_kv_refusal(config) -> str | None:
 def _mha_page_region_refusal(config) -> str | None:
     """Why MiniMax-M3 cannot run over a transport declaring
     ``restricts_mha_page_regions``, or None. Only fp8 KV with fp8 index keys is
-    admitted on that path, without a speculative draft except a DSpark draft that
-    keeps its window as per-request state, which MoRIIO's fabric moves as slots.
-    That one runs over the fabric alone so far, without an offload tier beside it
-    and with one TP rank per engine: a ring that landed wrong would fail no request,
-    only lower the draft's acceptance, so more waits for a run."""
+    admitted on that path, and no speculative draft but one whose window is
+    per-request state: the page regions are the target's, and a slot moves the
+    window where the transport can (`draft_window_refusal`)."""
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
     from atom.spec_decode.draft_window import draft_window
 
@@ -123,26 +121,11 @@ def _mha_page_region_refusal(config) -> str | None:
             f"--kv-cache-dtype {config.kv_cache_dtype} and "
             f"--index-cache-dtype {config.index_cache_dtype}"
         )
-    transports = [name for name, _ in KVConnectorFactory.leaf_connectors(config) or ()]
-    if config.speculative_config is not None and (
-        transports != ["moriio_fabric"] or draft_window(config) is None
-    ):
+    if config.speculative_config is not None and draft_window(config) is None:
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs without a "
-            "speculative draft, or with moriio_backend fabric as the only connector, "
-            "one TP rank per engine and a DSpark draft that keeps its window as "
+            "speculative draft, or with a DSpark draft that keeps its window as "
             "per-request state (draft_window_state)"
-        )
-    # DP attention runs every engine at TP1 (`engine_core_mgr`).
-    if (
-        config.speculative_config is not None
-        and not config.enable_dp_attention
-        and config.tensor_parallel_size > 1
-    ):
-        return (
-            f"MiniMax-M3 over {who} (--kv-transfer-config) with a DSpark draft: it "
-            "runs one TP rank per engine only, got --tensor-parallel-size "
-            f"{config.tensor_parallel_size}"
         )
     return None
 
@@ -163,9 +146,8 @@ def validate_runtime_config(config):
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
 
     Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
-    with fp8 index keys and no speculative draft (over its fabric backend, as the only
-    connector and with one TP rank per engine, also a draft window kept as per-request
-    state) is admitted; any other layout is refused at startup.
+    with fp8 index keys is admitted, and no speculative draft but one that keeps its
+    window as per-request state; any other layout is refused at startup.
     """
     why = _mha_page_region_refusal(config)
     if why is not None:

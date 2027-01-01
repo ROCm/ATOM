@@ -128,8 +128,8 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         """The rings and the null entry ahead of them; 0 without the draft."""
         if not self.has_pool:
             return 0
-        slots = int(entries.get(STATE_SLOT_CLASS, 0))
-        return self.kv_pool.pool_bytes(self.window.first_entry(slots))
+        num_state_slots = int(entries.get(STATE_SLOT_CLASS, 0))
+        return self.kv_pool.pool_bytes(self.window.first_entry(num_state_slots))
 
     def allocate_per_req_cache(self, entries: dict[str, int], buf=None) -> dict:
         """The rings: entry 0 is the null page, then `ring_blocks` a slot. In

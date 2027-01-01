@@ -756,8 +756,7 @@ def test_allocate_kv_cache_takes_its_barrier_only_when_asked(
     vars(runner).update(
         config=SimpleNamespace(num_kvcache_blocks=0, disagg_is_decode=False),
         _get_num_kv_heads=lambda: 1,
-        _back_paged_pools=lambda blocks: torch.empty(0),
-        _per_req_pool_bytes=lambda: 0,
+        _back_paged_pools=lambda blocks: (torch.empty(0), torch.empty(0)),
         _allocate_per_req_state=lambda buf: None,
         attn_metadata_builder=SimpleNamespace(
             get_kv_transfer_tensors=lambda: None, owned_pool_layout=lambda: None

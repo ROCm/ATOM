@@ -10,13 +10,18 @@ from transformers import PretrainedConfig
 from atom.models.minimax_m3.config import validate_runtime_config
 from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
+_HF = SimpleNamespace(architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096)
+DRAFT = SimpleNamespace(draft_model_hf_config=_HF, num_speculative_tokens=7)
 
-def check(**kw):
+
+def check(*, window_state=False, **kw):
     fields = {
         "kv_cache_dtype": "fp8",
         "index_cache_dtype": "fp8",
         "kv_transfer_config": {"kv_connector": "moriio"},
         "speculative_config": None,
+        "dspark": SimpleNamespace(draft_window_state=window_state),
+        "kv_cache_block_size": 128,
         "hf_config": PretrainedConfig(num_hidden_layers=4),
     }
     validate_runtime_config(SimpleNamespace(**{**fields, **kw}))
@@ -24,6 +29,7 @@ def check(**kw):
 
 def test_the_fp8_layout_over_moriio_is_admitted():
     check()
+    check(speculative_config=DRAFT, window_state=True)
 
 
 @pytest.mark.parametrize(
@@ -33,47 +39,12 @@ def test_the_fp8_layout_over_moriio_is_admitted():
         ({"index_cache_dtype": "bf16"}, "and --index-cache-dtype bf16"),
         ({"index_cache_dtype": "fp4"}, "and --index-cache-dtype fp4"),
         ({"index_cache_dtype": "nvfp4"}, "and --index-cache-dtype nvfp4"),
-        (
-            {"speculative_config": SimpleNamespace(draft_kv_dtype="bf16")},
-            "speculative draft",
-        ),
+        ({"speculative_config": DRAFT}, "speculative draft"),
     ],
 )
 def test_other_layouts_over_moriio_are_refused(kw, match):
     with pytest.raises(ValueError, match=match):
         check(**kw)
-
-
-FABRIC = {"kv_connector": "moriio", "moriio_backend": "fabric"}
-STORE = {"kv_connector": "mooncake_store", "kv_role": "offload"}
-BESIDE_A_STORE = {"kv_connector": "multi", "connectors": [FABRIC, STORE]}
-
-
-@pytest.mark.parametrize(
-    ("kw", "match"),
-    [
-        ({"tensor_parallel_size": 4}, "got --tensor-parallel-size 4"),
-        ({"dspark": SimpleNamespace(draft_window_state=False)}, "draft_window_state"),
-        ({"kv_transfer_config": BESIDE_A_STORE}, "as the only connector"),
-        ({"kv_transfer_config": {"kv_connector": "moriio"}}, "speculative draft"),
-    ],
-)
-def test_only_the_fabric_alone_admits_a_draft_window_kept_as_state(kw, match):
-    hf = SimpleNamespace(architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096)
-    draft = SimpleNamespace(draft_model_hf_config=hf, num_speculative_tokens=7)
-    fields = {
-        "kv_transfer_config": FABRIC,
-        "speculative_config": draft,
-        "dspark": SimpleNamespace(draft_window_state=True),
-        "kv_cache_block_size": 128,
-        "tensor_parallel_size": 1,
-        "enable_dp_attention": False,
-    }
-    check(**fields)
-    # DP attention runs each engine at TP1.
-    check(**{**fields, "tensor_parallel_size": 4, "enable_dp_attention": True})
-    with pytest.raises(ValueError, match=match):
-        check(**{**fields, **kw})
 
 
 @pytest.mark.parametrize(
@@ -104,5 +75,5 @@ def test_moriio_inside_multi_still_enforces_the_layout():
     with pytest.raises(ValueError, match="speculative draft"):
         check(
             kv_transfer_config=multi,
-            speculative_config=SimpleNamespace(draft_kv_dtype="bf16"),
+            speculative_config=DRAFT,
         )

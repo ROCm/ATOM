@@ -2964,9 +2964,8 @@ class ModelRunner:
         the imported pool on the P/D decode side; that side carves with the
         same walk rather than being told the offsets, so the two cannot drift.
         A builder that allocates its own answers zero and gets an empty region.
-
-        The state owner's per-request state follows the regions in memory that
-        has to be one allocation (`_per_req_pool_bytes`).
+        One more region ends the list: the state owner's per-request state,
+        empty where that has memory of its own (`_per_req_pool_bytes`).
         """
         builders = [self.attn_metadata_builder]
         if hasattr(self, "draft_kv_builder"):
@@ -2991,15 +2990,14 @@ class ModelRunner:
                     f"{type(builder).__name__} wants {size} B of the paged pool "
                     f"at {blocks} blocks but was charged {charged} B"
                 )
+        sizes.append(self._per_req_pool_bytes() if buf is None else 0)
         offsets, total = plan_regions(sizes)
         if buf is None:
             # Nothing to carve when every builder allocates its own (V4.1):
             # its arena comes from the same provider later, and asking for
             # zero bytes here would claim the provider's one pool for nothing.
             buf = (
-                self._kv_pool_memory().allocate(
-                    total + self._per_req_pool_bytes(), self.device
-                )
+                self._kv_pool_memory().allocate(total, self.device)
                 if total
                 else torch.zeros(0, dtype=torch.uint8, device=self.device)
             )
@@ -3028,15 +3026,16 @@ class ModelRunner:
         return memory
 
     def _per_req_pool_bytes(self) -> int:
-        """Bytes the state owner's per-request state takes at the end of the
-        paged pool's allocation; 0 where it has memory of its own."""
+        """Bytes the state owner's per-request state takes of the paged pool's
+        allocation; 0 where it has memory of its own."""
         nbytes = self.state_builder.per_req_pool_bytes(self.pool_plan.entries)
         if nbytes and self._kv_pool_memory().single_allocation:
             return nbytes
         return 0
 
     def _back_paged_pools(self, blocks: int, buf=None):
-        """Back every builder's paged pool and publish what comes back.
+        """Back every builder's paged pool and publish what comes back. Returns
+        the pool and the state owner's region of it (`_carve_paged_pool`).
 
         The one place, because there are two callers: this side allocates the
         buffer and the decode side of a P/D pair imports it. What the hook
@@ -3063,7 +3062,7 @@ class ModelRunner:
                 )
                 or "nothing",
             )
-        return pool
+        return pool, regions[-1]
 
     def _allocate_per_req_state(self, buf=None) -> None:
         """Per-request cache allocation (model-agnostic, delegated to the
@@ -3116,13 +3115,12 @@ class ModelRunner:
         # What comes back is only what a region cannot carry: scalars like
         # `aligned_index_dim` and the compact layer maps, setattr'd here so
         # their readers find them where they always have.
-        pool = self._back_paged_pools(num_kvcache_blocks)
+        pool, per_req = self._back_paged_pools(num_kvcache_blocks)
         # `_back_paged_pools` already bound it as `self.kv_cache`.
         if pool.numel():
             self._recapture.owns_shared_kv_pool = True
 
-        in_pool = self._per_req_pool_bytes()
-        self._allocate_per_req_state(pool[-in_pool:] if in_pool else None)
+        self._allocate_per_req_state(per_req if per_req.numel() else None)
 
         # Build KVCacheConfig
         # lirong TODO: This is a simple solution to build KVCacheConfig,
