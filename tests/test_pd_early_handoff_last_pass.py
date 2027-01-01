@@ -4,7 +4,7 @@
 """ATOM_PD_EARLY_HANDOFF_LAST_PASS: a P/D producer hands a request over from the pass on
 that ends its prompt. The parts one by one, on CPU: when P answers, what it says, what a
 decode asks for, how a stage and the last stage end their part, and which threads wait.
-`test_pd_early_handoff_stages.py` runs them together over eight stages."""
+They are checked one part at a time, on CPU."""
 
 from __future__ import annotations
 
