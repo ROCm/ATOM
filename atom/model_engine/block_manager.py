@@ -2123,6 +2123,14 @@ class BlockManager:
             count * paged.store.units_per_checkpoint, self.kv.num_usable_blocks // 16
         )
 
+    def tier_reach(self, seq: Sequence) -> int:
+        """Tokens of `seq` that the tier's KV hit (`offload_joint.kv_prefix_tokens`)
+        lets it skip: all of them, or, where a resume needs the state too, those up to
+        the last image among them (`_joint_kv_boundary`). Commits nothing."""
+        if self.state_offload is None or not seq.has_per_req_cache:
+            return seq.offload_joint.kv_prefix_tokens
+        return self._joint_kv_boundary(seq, 0, []).boundary_tokens
+
     def free_state_groups(self) -> int:
         """Requests whose per-request state the pool still has slots for."""
         return self.state.num_free() // self.state_slots_per_req

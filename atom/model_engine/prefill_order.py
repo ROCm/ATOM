@@ -101,8 +101,9 @@ class ArrivalOrder:
         in arrival order."""
         return num_seqs_prefill, num_batched_tokens
 
-    def on_tier_answer(self, seq: Sequence) -> None:
-        """The connector was asked about `seq`: in vain, if its lookup is still out."""
+    def on_tier_answer(self, sched: Scheduler, seq: Sequence) -> None:
+        """The connector was asked about `seq`: in vain, if its lookup is still out.
+        What it said is in `seq.offload_joint.kv_prefix_tokens`."""
 
 
 ARRIVAL_ORDER = ArrivalOrder()
@@ -617,9 +618,9 @@ class ShortestFirstOrder(ArrivalOrder):
         self.credit = credit
         self.ahead = ahead
         self.stale = stale
-        # When the connector was first asked for the answer it gives about a request,
-        # since that came or ran last.
-        self._answers: weakref.WeakKeyDictionary[Sequence, float] = (
+        # Requests the connector has been asked about since they came or ran last: when
+        # first for the answer it gives, and the tokens that lets each skip.
+        self._answers: weakref.WeakKeyDictionary[Sequence, tuple[float, int]] = (
             weakref.WeakKeyDictionary()
         )
         self._deferred: list[Sequence] = []
@@ -627,9 +628,10 @@ class ShortestFirstOrder(ArrivalOrder):
         self._now = 0.0
         self._asks = self._again = self._windows = 0
 
-    def on_tier_answer(self, seq: Sequence) -> None:
+    def on_tier_answer(self, sched: Scheduler, seq: Sequence) -> None:
         # A later read of the same answer makes it no younger.
-        self._answers.setdefault(seq, time.time())
+        asked = self._answers[seq][0] if seq in self._answers else time.time()
+        self._answers[seq] = asked, sched.block_manager.tier_reach(seq)
 
     def _key(self, seq: Sequence, left: int) -> float:
         return left - self.credit * max(0.0, self._now - seq.arrive_time)
@@ -726,12 +728,11 @@ class ShortestFirstOrder(ArrivalOrder):
     def _ask_again(self, sched: Scheduler, seq: Sequence, tokens: int) -> bool:
         """Send the lookup of `seq`, near its turn, anew if its answer is old and a
         longer one would save something; it then waits for that one."""
-        answered = self._answers.get(seq)
         if (
-            answered is None
+            seq not in self._answers
             or self._again <= 0
             or tokens < self.WORTH
-            or self._now - answered <= self.stale
+            or self._now - self._answers[seq][0] <= self.stale
             or not sched.kv_connector.ask_tier_again(seq)
         ):
             return False
@@ -749,7 +750,7 @@ class ShortestFirstOrder(ArrivalOrder):
         bm = sched.block_manager
         # No room for it now: `_Room` finds that out as well.
         hit = max(0, bm.can_allocate_memoized(seq)) * bm.hash_block_size
-        held = seq.offload_joint.kv_prefix_tokens if seq in self._answers else 0
+        _, held = self._answers.get(seq, (0.0, 0))
         if sched._local_prefill_coalescing and sched._wait_for_inflight_prefix(
             seq, max(hit, held)
         ):
@@ -800,7 +801,9 @@ class ShortestFirstOrder(ArrivalOrder):
         nothing would run again. So what is free is given out here, the best key
         first, and those left without go last, out of Phase 2's reach. So do the
         loads whose turn is far (`ahead`): of a better key, the prompts in progress,
-        the loads on their way and everybody with a place count as going before."""
+        the loads on their way and everybody with a place count as going before.
+        Those that a P/D decode has made no room for yet go behind all of `waiting`:
+        any number of them may stand in front of one it has."""
         ended: list[Sequence] = []
         # Each with its key, its place in `waiting`, the tokens it has left and
         # whether it loads first.
@@ -808,6 +811,7 @@ class ShortestFirstOrder(ArrivalOrder):
         takers: list[tuple[float, int, int, bool, Sequence]] = []
         # Out of Phase 2's reach: nobody waits for what cannot run.
         rest: list[Sequence] = []
+        gated: list[Sequence] = []
         head = list(itertools.islice(sched.waiting, self.SCAN))
         self._asks, self._again = self.ASKS, self.AGAIN
         self._windows = sched._prefix_bypass_limit()
@@ -841,27 +845,30 @@ class ShortestFirstOrder(ArrivalOrder):
                 before += work[done][2]
                 done += 1
             if (
-                before < self.ahead
-                and places.has_seat(load=loads)
-                and self._ask_again(sched, seq, left)
-            ) or (
+                (
+                    before < self.ahead
+                    and places.has_seat(load=loads)
+                    and self._ask_again(sched, seq, left)
+                )
                 # Its turn is far.
-                (loads and 0 < self.ahead <= before)
+                or (loads and 0 < self.ahead <= before)
                 # With any tier hit admission may still ask for a load's seat, and
                 # stops there, even when HBM turns out to hold it all.
                 or not places.has_seat(
                     load=loads or seq.offload_joint.kv_prefix_tokens > 0
                 )
-                or sched._held_at_admission_gate(seq)
-                or not places.take(seq, load=loads)
             ):
                 rest.append(seq)
-                continue  # nobody waits for what does not run
-            before += left
-            if loads:
-                starts.append(seq)  # takes no tokens: before those that do
-            else:
-                runs.append(entry)
+            elif sched._held_at_admission_gate(seq):
+                gated.append(seq)
+            elif not places.take(seq, load=loads):
+                rest.append(seq)
+            else:  # those without a place do not run before anybody
+                before += left
+                if loads:
+                    starts.append(seq)  # takes no tokens: before those that do
+                else:
+                    runs.append(entry)
         runs.sort(key=lambda entry: entry[:2])
         first = [entry for entry in runs if not partials or entry[0] < partials[0][0]]
         order = ended + starts + [entry[-1] for entry in first]
@@ -869,10 +876,11 @@ class ShortestFirstOrder(ArrivalOrder):
         order += [entry[-1] for entry in runs[len(first) :]]
         reach = len(order)
         order += rest
-        if any(a is not b for a, b in zip(head, order)):
+        if gated or any(a is not b for a, b in zip(head, order)):
             for _ in head:
                 sched.waiting.popleft()
             sched.waiting.extendleft(reversed(order))
+            sched.waiting.extend(gated)
         return ahead, reach, first
 
 
