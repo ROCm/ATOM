@@ -1,4 +1,6 @@
+import contextlib
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, NamedTuple, Union
 
@@ -9,6 +11,30 @@ if TYPE_CHECKING:
     from atom.model_ops.moe import FusedMoEParallelConfig
 
 logger = logging.getLogger("atom")
+
+# Depth of the open `draft_model_build` scopes; model construction is
+# single-threaded.
+_draft_model_build_depth = 0
+
+
+@contextlib.contextmanager
+def draft_model_build() -> Iterator[None]:
+    """Build a speculative-decoding draft (MTP / DSpark / EAGLE) inside this
+    scope: every ``FusedMoE`` constructed in it is a draft layer
+    (``FusedMoEConfig.is_draft``). The draft builders enter it (the native
+    ``Drafter`` and the plugin draft wrappers), so a model needs no flag of its
+    own and a layer prefix is never parsed."""
+    global _draft_model_build_depth
+    _draft_model_build_depth += 1
+    try:
+        yield
+    finally:
+        _draft_model_build_depth -= 1
+
+
+def building_draft_model() -> bool:
+    """Whether a ``draft_model_build`` scope is open."""
+    return _draft_model_build_depth > 0
 
 
 class _GroupShape(NamedTuple):
@@ -322,6 +348,11 @@ class FusedMoEConfig:
     # aiter has A8W4 kernels only for interleaved gate/up rows, so this also
     # interleaves the weights.
     mxfp4_fp8_activations: bool = False
+    # A speculative-decoding draft's layer (built in `draft_model_build`).
+    # Runtime overrides of the target's precision do not apply to it: the
+    # draft runs in the format its checkpoint ships (MegaMoE's
+    # ATOM_MEGA_MOE_QUANT, `MegaMxfp4MoEMethod.mega_quant`).
+    is_draft: bool = False
 
     static_scale: torch.Tensor | None = None
 

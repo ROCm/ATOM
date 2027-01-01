@@ -30,6 +30,7 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
 from aiter.ops.topk import top_k_per_row_prefill
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
     qsa_gfx1250_supports,
@@ -112,6 +113,18 @@ def _e8m0_value_hi(e):
 
 
 @triton.jit
+def _store_fp8_row(
+    cache_ptr, scale_ptr, cache_offset, scale_offset, x, mask, FP8_MAX_C: tl.constexpr
+):
+    """One FP8 cache row of FP32 `x` (zero where `mask` is off) and its FP32
+    scale, the row amax / FP8 max."""
+    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1.0e-12)
+    y = tl.clamp(x * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
+    tl.store(cache_ptr + cache_offset, y.to(cache_ptr.dtype.element_ty), mask=mask)
+    tl.store(scale_ptr + scale_offset, amax / FP8_MAX_C)
+
+
+@triton.jit
 def _qsa_store_rows_fp8_kernel(
     cache_ptr,
     scale_ptr,
@@ -152,14 +165,9 @@ def _qsa_store_rows_fp8_kernel(
         mask=dims < HEAD_DIM,
         other=0.0,
     ).to(tl.float32)
-    amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1.0e-12)
-    y = tl.clamp(x * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
-    tl.store(
-        cache_ptr + cache_offset,
-        y.to(cache_ptr.dtype.element_ty),
-        mask=dims < HEAD_DIM,
+    _store_fp8_row(
+        cache_ptr, scale_ptr, cache_offset, scale_offset, x, dims < HEAD_DIM, FP8_MAX_C
     )
-    tl.store(scale_ptr + scale_offset, amax / FP8_MAX_C)
     if HAS_SECOND:
         x = tl.load(
             second_values_ptr
@@ -169,14 +177,15 @@ def _qsa_store_rows_fp8_kernel(
             mask=dims < HEAD_DIM,
             other=0.0,
         ).to(tl.float32)
-        amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1.0e-12)
-        y = tl.clamp(x * (FP8_MAX_C / amax), -FP8_MAX_C, FP8_MAX_C)
-        tl.store(
-            second_cache_ptr + cache_offset,
-            y.to(second_cache_ptr.dtype.element_ty),
-            mask=dims < HEAD_DIM,
+        _store_fp8_row(
+            second_cache_ptr,
+            second_scale_ptr,
+            cache_offset,
+            scale_offset,
+            x,
+            dims < HEAD_DIM,
+            FP8_MAX_C,
         )
-        tl.store(second_scale_ptr + scale_offset, amax / FP8_MAX_C)
 
 
 @triton.jit
@@ -480,6 +489,11 @@ def _qsa_compressed_slots_kernel(
     tl.store(out_ptr + tokens, tl.where(closes_group, slot // RATIO, -1), mask)
 
 
+_qsa_compressed_slots = fast_launch(
+    _qsa_compressed_slots_kernel, by_specialization=True
+)
+
+
 def qsa_compressed_slots(
     slot_mapping: torch.Tensor,
     logical_positions: torch.Tensor,
@@ -505,7 +519,7 @@ def qsa_compressed_slots(
     if out.ndim != 1 or out.stride(0) != 1:
         raise ValueError("QSA compressed slots output must be contiguous")
     if tokens:
-        _qsa_compressed_slots_kernel[(triton.cdiv(tokens, 256),)](
+        _qsa_compressed_slots[(triton.cdiv(tokens, 256),)](
             slot_mapping,
             logical_positions,
             out,
@@ -516,6 +530,72 @@ def qsa_compressed_slots(
             BLOCK=256,
             num_warps=4,
         )
+
+
+@triton.jit
+def _interleaved_mrope_axis(freq, SECTION_H: tl.constexpr, SECTION_W: tl.constexpr):
+    """The position axis (0 T, 1 H, 2 W) of each frequency of interleaved
+    mRoPE: H and W take every third frequency inside their sections."""
+    axis = tl.where((freq % 3 == 1) & (freq < 3 * SECTION_H), 1, 0)
+    return tl.where((freq % 3 == 2) & (freq < 3 * SECTION_W), 2, axis)
+
+
+@triton.jit
+def _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM: tl.constexpr, x):
+    """The cos / sin of each frequency at its axis' position, rounded to
+    `x`'s (the activation's) dtype, as MRotaryEmbedding/HF cast them."""
+    half = ROTARY_DIM // 2
+    cos = tl.load(cos_ptr + position * half + freq).to(x.dtype).to(tl.float32)
+    sin = tl.load(sin_ptr + position * half + freq).to(x.dtype).to(tl.float32)
+    return cos, sin
+
+
+@triton.jit
+def _rotate_mrope(x, y, cos, sin, dims, ROTARY_DIM: tl.constexpr):
+    """Partial NeoX RoPE of one head: `x` in the activation dtype, `y` its
+    rotation partner (dim d +/- ROTARY_DIM / 2) in FP32, the result in `x`'s
+    dtype. Each product is rounded to the activation dtype, as
+    MRotaryEmbedding/HF do; keeping those roundings matters near
+    cancellation in BF16."""
+    half = ROTARY_DIM // 2
+    y = tl.where(dims < half, -y, y)
+    xc = (x.to(tl.float32) * cos).to(x.dtype).to(tl.float32)
+    ys = (y * sin).to(x.dtype).to(tl.float32)
+    return tl.where(dims < ROTARY_DIM, (xc + ys).to(x.dtype), x)
+
+
+@triton.jit
+def _gemma_norm_mrope_head(
+    src,
+    weight_ptr,
+    eps,
+    cos_ptr,
+    sin_ptr,
+    positions_ptr,
+    pos_axis_stride,
+    token_offset,
+    dims,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    SECTION_H: tl.constexpr,
+    SECTION_W: tl.constexpr,
+):
+    """Gemma RMSNorm (`1 + weight`) of the head at `src`, rounded to its
+    dtype, then partial interleaved mRoPE at the token's positions: axis `a`
+    of the token at `positions_ptr + a * pos_axis_stride + token_offset`."""
+    dmask = dims < HEAD_DIM
+    x = tl.load(src + dims, mask=dmask, other=0.0).to(tl.float32)
+    w = tl.load(weight_ptr + dims, mask=dmask, other=0.0).to(tl.float32) + 1.0
+    rstd = tl.rsqrt(tl.sum(x * x, 0) / HEAD_DIM + eps)
+    normed = (x * rstd * w).to(src.dtype.element_ty)
+    half = ROTARY_DIM // 2
+    freq = dims % half
+    axis = _interleaved_mrope_axis(freq, SECTION_H, SECTION_W)
+    position = tl.load(positions_ptr + axis * pos_axis_stride + token_offset)
+    cos, sin = _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM, normed)
+    paired = tl.where(dims < half, dims + half, dims - half)
+    partner = tl.gather(normed, paired, axis=0).to(tl.float32)
+    return _rotate_mrope(normed, partner, cos, sin, dims, ROTARY_DIM)
 
 
 @triton.jit
@@ -557,24 +637,34 @@ def _qsa_mrope_kernel(
     half = ROTARY_DIM // 2
     freq = dims % half
     if INTERLEAVED:
-        axis = tl.where((freq % 3 == 1) & (freq < 3 * SECTION_H), 1, 0)
-        axis = tl.where((freq % 3 == 2) & (freq < 3 * SECTION_W), 2, axis)
+        axis = _interleaved_mrope_axis(freq, SECTION_H, SECTION_W)
     else:
         axis = tl.where(
             freq < SECTION_T, 0, tl.where(freq < SECTION_T + SECTION_H, 1, 2)
         )
     position = tl.load(pos_ptr + axis * pos_axis_stride + token * pos_token_stride)
-    # MRotaryEmbedding/HF cast frequencies and EACH product to the activation
-    # dtype. Keeping those roundings is important near cancellation in BF16.
-    cos = tl.load(cos_ptr + position * half + freq).to(x.dtype).to(tl.float32)
-    sin = tl.load(sin_ptr + position * half + freq).to(x.dtype).to(tl.float32)
+    cos, sin = _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM, x)
     paired = tl.where(dims < half, dims + half, dims - half)
     y = tl.load(src + paired, dims < ROTARY_DIM, other=0).to(tl.float32)
-    y = tl.where(dims < half, -y, y)
-    xc = (x.to(tl.float32) * cos).to(x.dtype).to(tl.float32)
-    ys = (y * sin).to(x.dtype).to(tl.float32)
-    result = tl.where(dims < ROTARY_DIM, (xc + ys).to(x.dtype), x)
+    result = _rotate_mrope(x, y, cos, sin, dims, ROTARY_DIM)
     tl.store(dst + dims, result, dims < HEAD_DIM)
+
+
+_qsa_mrope = fast_launch(_qsa_mrope_kernel, by_specialization=True)
+
+
+def rope_axis_stride(positions: torch.Tensor, num_tokens: int) -> int:
+    """The stride between the T / H / W rows of `(3, num_tokens)` positions,
+    0 where every axis reads the one row of `(num_tokens,)` or `(1,
+    num_tokens)` positions. Refuses any other shape, and positions shorter
+    than the tokens (longer ones are fine)."""
+    if positions.ndim not in (1, 2) or (
+        positions.ndim == 2 and positions.shape[0] not in (1, 3)
+    ):
+        raise ValueError("QSA positions must be [tokens], [1, tokens] or [3, tokens]")
+    if positions.shape[-1] < num_tokens:
+        raise ValueError("QSA positions are shorter than Q/K")
+    return positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
 
 
 def qsa_apply_mrope(
@@ -606,17 +696,9 @@ def qsa_apply_mrope(
         return out_q, out_k
     rotary_dim = rotary_emb.rotary_dim
     sections = getattr(rotary_emb, "mrope_section", None) or [rotary_dim // 2, 0, 0]
-    if positions.ndim not in (1, 2) or (
-        positions.ndim == 2 and positions.shape[0] not in (1, 3)
-    ):
-        raise ValueError("QSA positions must be [tokens], [1, tokens] or [3, tokens]")
-    if positions.shape[-1] < tokens:
-        raise ValueError("QSA positions are shorter than Q/K")
-    axis_stride = (
-        positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
-    )
+    axis_stride = rope_axis_stride(positions, tokens)
     kv_heads = k.shape[1] if k is not None else 0
-    _qsa_mrope_kernel[(tokens * (heads + kv_heads),)](
+    _qsa_mrope[(tokens * (heads + kv_heads),)](
         q,
         k if k is not None else q,
         out_q,
@@ -691,6 +773,135 @@ def _qsa_store_rows_kernel(
     )
 
 
+_qsa_store_rows = fast_launch(_qsa_store_rows_kernel, by_specialization=True)
+
+
+@triton.jit
+def _qsa_store_window_rows_kernel(
+    cache_ptr,
+    slot_mapping_ptr,
+    token_to_request_ptr,
+    positions_ptr,
+    values_ptr,
+    stride_cache_slot,
+    stride_cache_head,
+    stride_cache_dim,
+    stride_value_row,
+    stride_value_head,
+    stride_value_dim,
+    num_rows,
+    num_slots,
+    rows_per_page,
+    page_size,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+) -> None:
+    """`_qsa_store_rows_kernel` for a windowed raw cache, the row's window
+    slot computed in place. A row is kept when its slot is valid and the row
+    `rows_per_page` later belongs to another request (or is past the step), so
+    each request keeps its newest `rows_per_page` rows of the step (a
+    request's rows are contiguous). Its slot is `(slot // page_size) *
+    rows_per_page + position % rows_per_page`."""
+    row = tl.program_id(0)
+    head = tl.program_id(1)
+    dims = tl.arange(0, BLOCK_D)
+
+    slot = tl.load(slot_mapping_ptr + row).to(tl.int64)
+    request = tl.load(token_to_request_ptr + row)
+    later_row = row + rows_per_page
+    later_request = tl.load(
+        token_to_request_ptr + later_row, mask=later_row < num_rows, other=-2
+    )
+    if (slot < 0) | (later_request == request):
+        return
+    position = tl.load(positions_ptr + row).to(tl.int64)
+    window_slot = (slot // page_size) * rows_per_page + position % rows_per_page
+    if window_slot >= num_slots:
+        return
+
+    values = tl.load(
+        values_ptr
+        + row * stride_value_row
+        + head * stride_value_head
+        + dims * stride_value_dim,
+        mask=dims < HEAD_DIM,
+        other=0,
+    )
+    tl.store(
+        cache_ptr
+        + window_slot * stride_cache_slot
+        + head * stride_cache_head
+        + dims * stride_cache_dim,
+        values,
+        mask=dims < HEAD_DIM,
+    )
+
+
+_qsa_store_window_rows = fast_launch(
+    _qsa_store_window_rows_kernel, by_specialization=True
+)
+
+
+def qsa_store_window_rows(
+    cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    token_to_request: torch.Tensor,
+    positions: torch.Tensor,
+    page_size: int,
+    values: torch.Tensor,
+) -> None:
+    """Store this step's raw index keys `values [rows, heads, dim]` into a
+    windowed raw cache `[pages, rows_per_page, heads, dim]`
+    (`qsa_cache_rules.qsa_raw_rows_per_page`) in one launch: token `t` of page `p`
+    (`slot_mapping`, on `page_size`-token pages) goes to row `t %
+    rows_per_page` of page `p`, and of a request's rows in the step only its
+    newest `rows_per_page` are written (rows of a request are contiguous)."""
+    if cache.ndim != 4 or values.ndim != 3:
+        raise ValueError(
+            "cache must be [pages, rows_per_page, heads, dim], values [rows, heads, dim]"
+        )
+    if values.shape[1] != cache.shape[2] or values.shape[2] != cache.shape[3]:
+        raise ValueError("values and cache disagree on heads/dim")
+    rows = values.shape[0]
+    if rows == 0:
+        return
+    if (
+        slot_mapping.shape[0] < rows
+        or token_to_request.shape[0] < rows
+        or positions.shape[-1] < rows
+    ):
+        raise ValueError("slot mapping is shorter than the value rows")
+    rows_per_page = cache.shape[1]
+    if page_size % rows_per_page:
+        raise ValueError("the cache's rows a page must divide page_size")
+    flat = cache.view(cache.shape[0] * rows_per_page, cache.shape[2], cache.shape[3])
+    head_dim = values.shape[2]
+    # The grid and warps of `qsa_store_rows`, which this replaces for a
+    # windowed cache: one (row, head) a program.
+    _qsa_store_window_rows[(rows, values.shape[1])](
+        flat,
+        slot_mapping,
+        token_to_request,
+        positions,
+        values,
+        flat.stride(0),
+        flat.stride(1),
+        flat.stride(2),
+        values.stride(0),
+        values.stride(1),
+        values.stride(2),
+        rows,
+        flat.shape[0],
+        rows_per_page,
+        page_size,
+        NUM_HEADS=values.shape[1],
+        HEAD_DIM=head_dim,
+        BLOCK_D=triton.next_power_of_2(head_dim),
+        num_warps=4,
+    )
+
+
 def qsa_store_rows(
     cache: torch.Tensor,
     slots: torch.Tensor,
@@ -716,7 +927,7 @@ def qsa_store_rows(
 
     flat = cache.view(cache.shape[0] * cache.shape[1], cache.shape[2], cache.shape[3])
     head_dim = values.shape[2]
-    _qsa_store_rows_kernel[(rows, values.shape[1])](
+    _qsa_store_rows[(rows, values.shape[1])](
         flat,
         slots,
         values,
@@ -738,6 +949,7 @@ def qsa_store_rows(
 @triton.jit
 def _qsa_compress_groups_kernel(
     raw_cache_ptr,
+    step_raw_key_ptr,
     position_cache_ptr,
     page_table_ptr,
     token_to_request_ptr,
@@ -748,6 +960,8 @@ def _qsa_compress_groups_kernel(
     stride_raw_page,
     stride_raw_token,
     stride_raw_dim,
+    stride_step_row,
+    stride_step_dim,
     stride_position_page,
     stride_position_token,
     stride_position_axis,
@@ -767,8 +981,14 @@ def _qsa_compress_groups_kernel(
     BLOCK_D: tl.constexpr,
     LOAD_POSITIONS: tl.constexpr,
     ROPE_POSITION_OFFSET: tl.constexpr,
+    RAW_ROWS_PER_PAGE: tl.constexpr,
+    HAS_STEP_RAW_KEY: tl.constexpr,
 ) -> None:
-    """Mean-pool the group that ends at each token, reading the paged raw cache."""
+    """Mean-pool the group that ends at each token, reading the paged raw cache
+    (``RAW_ROWS_PER_PAGE`` rows a page: token ``t`` in row ``t %
+    RAW_ROWS_PER_PAGE``) and, with ``HAS_STEP_RAW_KEY``, the group's rows that
+    this step itself carries from ``step_raw_key`` (the row ``k`` rows before
+    this one, when it is the same request's position ``k`` earlier)."""
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
 
@@ -791,7 +1011,6 @@ def _qsa_compress_groups_kernel(
         for offset in tl.range(0, COMPRESS_RATIO):
             position = end_position - (COMPRESS_RATIO - 1 - offset)
             logical_page = position // PAGE_SIZE
-            page_offset = position % PAGE_SIZE
             valid = logical_page < PAGE_TABLE_WIDTH
             physical_page = tl.load(
                 page_table_ptr
@@ -801,14 +1020,38 @@ def _qsa_compress_groups_kernel(
                 other=-1,
             )
             valid &= (physical_page >= 0) & (physical_page < num_pages)
-            accumulator += tl.load(
-                raw_cache_ptr
-                + tl.maximum(physical_page, 0).to(tl.int64) * stride_raw_page
-                + page_offset * stride_raw_token
-                + dims * stride_raw_dim,
-                mask=valid & (dims < HEAD_DIM),
-                other=0.0,
-            ).to(tl.float32)
+            if HAS_STEP_RAW_KEY:
+                step_row = tl.maximum(row - (COMPRESS_RATIO - 1 - offset), 0)
+                in_step = (
+                    (row >= COMPRESS_RATIO - 1 - offset)
+                    & (tl.load(token_to_request_ptr + step_row) == request)
+                    & (tl.load(logical_positions_ptr + step_row) == position)
+                )
+                cached = tl.load(
+                    raw_cache_ptr
+                    + tl.maximum(physical_page, 0).to(tl.int64) * stride_raw_page
+                    + (position % RAW_ROWS_PER_PAGE) * stride_raw_token
+                    + dims * stride_raw_dim,
+                    mask=valid & (in_step == 0) & (dims < HEAD_DIM),
+                    other=0.0,
+                ).to(tl.float32)
+                stepped = tl.load(
+                    step_raw_key_ptr
+                    + step_row.to(tl.int64) * stride_step_row
+                    + dims * stride_step_dim,
+                    mask=in_step & (dims < HEAD_DIM),
+                    other=0.0,
+                ).to(tl.float32)
+                accumulator += tl.where(in_step, stepped, cached)
+            else:
+                accumulator += tl.load(
+                    raw_cache_ptr
+                    + tl.maximum(physical_page, 0).to(tl.int64) * stride_raw_page
+                    + (position % RAW_ROWS_PER_PAGE) * stride_raw_token
+                    + dims * stride_raw_dim,
+                    mask=valid & (dims < HEAD_DIM),
+                    other=0.0,
+                ).to(tl.float32)
 
     tl.store(
         pooled_ptr + row * stride_pooled_row + dims * stride_pooled_dim,
@@ -854,6 +1097,9 @@ def _qsa_compress_groups_kernel(
         )
 
 
+_qsa_compress_groups = fast_launch(_qsa_compress_groups_kernel, by_specialization=True)
+
+
 def qsa_compress_groups(
     raw_key_cache: torch.Tensor,
     page_table: torch.Tensor,
@@ -863,8 +1109,17 @@ def qsa_compress_groups(
     compress_ratio: int,
     position_cache: torch.Tensor | None = None,
     rope_position_offset: int = 0,
+    page_size: int | None = None,
+    step_raw_key: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pool the group closed by each token; return `(pooled, first_positions)`.
+
+    `page_size` is the tokens a page of the block table holds; it defaults to
+    the raw cache's rows a page. A windowed raw cache (fewer rows a page,
+    `qsa_cache_rules.qsa_raw_rows_per_page`) keeps token `t` in row `t %
+    rows_per_page` and has not yet received this step's rows, so those are
+    read from `step_raw_key` `[rows, 1, head_dim]` (the step's raw keys, row
+    for row), the earlier steps' from the cache.
 
     `pooled` is `[rows, 1, head_dim]` in the raw cache's dtype and is only
     meaningful where `compressed_slots >= 0`; the caller stores it back under
@@ -875,7 +1130,7 @@ def qsa_compress_groups(
     not the logical positions used to address and group keys.
     """
     if raw_key_cache.ndim != 4 or raw_key_cache.shape[2] != 1:
-        raise ValueError("raw_key_cache must be [pages, page_size, 1, head_dim]")
+        raise ValueError("raw_key_cache must be [pages, rows_per_page, 1, head_dim]")
     if compress_ratio <= 0:
         raise ValueError("compress_ratio must be positive")
     rows = int(token_to_request.shape[0])
@@ -900,8 +1155,17 @@ def qsa_compress_groups(
         position_cache = raw_key_cache
         position_strides = (0, 0, 0)
 
-    _qsa_compress_groups_kernel[(rows,)](
+    page_size = page_size or raw_key_cache.shape[1]
+    rows_per_page = raw_key_cache.shape[1]
+    if page_size % rows_per_page:
+        raise ValueError("the raw cache's rows a page must divide page_size")
+    has_step_raw_key = step_raw_key is not None
+    if has_step_raw_key and step_raw_key.shape[0] < rows:
+        raise ValueError("step_raw_key has fewer rows than token_to_request")
+    step_source = step_raw_key if has_step_raw_key else raw_key_cache
+    _qsa_compress_groups[(rows,)](
         raw_key_cache,
+        step_source,
         position_cache,
         page_table,
         token_to_request,
@@ -912,6 +1176,8 @@ def qsa_compress_groups(
         raw_key_cache.stride(0),
         raw_key_cache.stride(1),
         raw_key_cache.stride(3),
+        step_source.stride(0) if has_step_raw_key else 0,
+        step_source.stride(-1) if has_step_raw_key else 0,
         *position_strides,
         page_table.stride(0),
         page_table.stride(1),
@@ -922,13 +1188,15 @@ def qsa_compress_groups(
         rows,
         raw_key_cache.shape[0],
         page_table.shape[0],
-        PAGE_SIZE=raw_key_cache.shape[1],
+        PAGE_SIZE=page_size,
         PAGE_TABLE_WIDTH=_table_width_bucket(page_table.shape[1]),
         COMPRESS_RATIO=compress_ratio,
         HEAD_DIM=head_dim,
         BLOCK_D=triton.next_power_of_2(head_dim),
         LOAD_POSITIONS=load_positions,
         ROPE_POSITION_OFFSET=0 if load_positions else rope_position_offset,
+        RAW_ROWS_PER_PAGE=rows_per_page,
+        HAS_STEP_RAW_KEY=has_step_raw_key,
         num_warps=4,
     )
     return pooled, first_positions
@@ -1277,6 +1545,9 @@ def _expand_selected_groups(
     )
 
 
+_expand_selected = fast_launch(_expand_selected_groups, by_specialization=True)
+
+
 @triton.jit
 def _qsa_paged_mqa_logits_mfma_kernel(
     q_ptr,
@@ -1347,7 +1618,8 @@ def _qsa_paged_mqa_logits_mfma_kernel(
     columns = col0 + tl.arange(0, BN)
     logical_page = columns // PAGE_SIZE
     page_offset = columns % PAGE_SIZE
-    page_ok = logical_page < PAGE_TABLE_WIDTH
+    # PAGE_TABLE_WIDTH is bucketed; mask the tail using the real score width.
+    page_ok = (columns < num_columns) & (logical_page < PAGE_TABLE_WIDTH)
     safe_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
     active = visible > 0
     req_lo = tl.min(tl.where(active, safe_request, num_requests), axis=0)
@@ -1526,7 +1798,8 @@ def _qsa_paged_mqa_logits_stacked_kernel(
         columns = tile * BN + tl.arange(0, BN)
         logical_page = columns // PAGE_SIZE
         page_offset = columns % PAGE_SIZE
-        page_ok = logical_page < PAGE_TABLE_WIDTH
+        # PAGE_TABLE_WIDTH is bucketed; mask the tail using the real score width.
+        page_ok = (columns < num_columns) & (logical_page < PAGE_TABLE_WIDTH)
         safe_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
         score = tl.zeros((BMT, BN), dtype=tl.float32)
         for req in range(req_lo, req_hi + 1):
@@ -1607,6 +1880,12 @@ _STACKED_DECODE_TILES = {
 # bs16 14.85 -> 11.66, bs64 45.82 -> 38.86.
 _STACKED_DECODE_TILES_GFX1250 = {_FMT_BF16: (4, 64, 2, None)}
 _STACKED_DECODE_PROGRAMS_PER_CU = 8
+
+
+_scorer_mfma = fast_launch(_qsa_paged_mqa_logits_mfma_kernel, by_specialization=True)
+_scorer_stacked = fast_launch(
+    _qsa_paged_mqa_logits_stacked_kernel, by_specialization=True
+)
 
 
 def _stacked_decode_tiles(key_fmt: int) -> tuple[int, int, int, int | None]:
@@ -1751,9 +2030,7 @@ def qsa_paged_mqa_logits(
         and head_dim & (head_dim - 1) == 0
         and head_dim >= 16
     ):
-        _qsa_paged_mqa_logits_stacked_kernel[
-            (row_programs, min(triton.cdiv(columns, bn), column_programs))
-        ](
+        _scorer_stacked[(row_programs, min(triton.cdiv(columns, bn), column_programs))](
             q,
             compressed_k_cache,
             scale,
@@ -1821,9 +2098,7 @@ def qsa_paged_mqa_logits(
             )
             return logits, visible_groups
         bmt, bn = 16, 128
-        _qsa_paged_mqa_logits_mfma_kernel[
-            (triton.cdiv(q.shape[0], bmt), triton.cdiv(columns, bn))
-        ](
+        _scorer_mfma[(triton.cdiv(q.shape[0], bmt), triton.cdiv(columns, bn))](
             q,
             compressed_k_cache,
             scale,
@@ -1983,7 +2258,7 @@ def qsa_expand_block_indices(
     if block_indices.shape[0] == 0:
         return out
 
-    _expand_selected_groups[(block_indices.shape[0], triton.cdiv(output_width, 128))](
+    _expand_selected[(block_indices.shape[0], triton.cdiv(output_width, 128))](
         block_indices,
         context_lens,
         query_positions,
@@ -2373,6 +2648,9 @@ def _qsa_sparse_paged_gqa_kernel(
 _GQA_TILES = {(True, False): (32, 4, 2, 0), (True, True): (32, 2, 2, 0)}
 
 
+_sparse_paged_gqa = fast_launch(_qsa_sparse_paged_gqa_kernel, by_specialization=True)
+
+
 def qsa_sparse_paged_gqa(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -2474,7 +2752,7 @@ def qsa_sparse_paged_gqa(
         return out.zero_()
     target, partial_max, partial_sum, widths = split_k_buffers(out, kv_splits)
     grid_y = k_cache.shape[2] * num_head_groups
-    _qsa_sparse_paged_gqa_kernel[(q.shape[0], grid_y, kv_splits)](
+    _sparse_paged_gqa[(q.shape[0], grid_y, kv_splits)](
         q,
         k_cache,
         v_cache,

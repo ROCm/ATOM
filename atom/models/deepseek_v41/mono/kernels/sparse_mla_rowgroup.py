@@ -46,6 +46,7 @@ from atom.models.deepseek_v41.mono.kernels.sparse_mla_rowgroup_ops import (
     swz,
     xlane4,
 )
+from atom.mono.device.halves import sub_sat_u2
 from atom.mono.device.mx import quantize_fp8_code
 from atom.mono.device.ops import (
     bf16_round,
@@ -75,7 +76,6 @@ from atom.mono.device.pointers import (
     row_bcast64,
     st64,
     st128,
-    sub_sat_u16x2,
     tr8,
     waitcnt_vm,
 )
@@ -681,7 +681,7 @@ def unit_emitter(heads: int):
                     # bf16(p) x 2^(code - 127): the biased exponent minus
                     # 254 - code, saturated at 0 (p = 0 or an underflow)
                     pp = Vec.from_elements(
-                        [sub_sat_u16x2(pw[e], dws[gi][e]) for e in range_constexpr(4)],
+                        [sub_sat_u2(pw[e], dws[gi][e]) for e in range_constexpr(4)],
                         fx.Int32,
                     ).bitcast(fx.BFloat16)
                     for db in range_constexpr(2):

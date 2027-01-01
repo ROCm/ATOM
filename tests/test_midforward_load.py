@@ -293,6 +293,7 @@ def test_it_is_installed_only_where_it_can_act(engine_core, monkeypatch, caplog,
         },
         pipeline_parallel_size=2 if what == "pp" else 1,
         parallel_config=SimpleNamespace(data_parallel_size=1),
+        enable_dwdp=False,
     )
     mgr = SimpleNamespace(
         side_kv_sockets=() if what == "no side channel" else ("rank 0",),

@@ -8,8 +8,8 @@ Every decision here is arithmetic over a step's metadata: no kernels, no TP
 group, no GPU. It sits apart from ``runner`` for that reason -- ``runner``
 binds the TP group and the FlyDSL launchers at import, so a test that imported
 it to reach ``step_shape`` could only run on a machine with AITER and FlyDSL,
-and ATOM's only automated test gate (``.github/scripts/run_unit_tests.sh``) is
-CPU-only. DeepSeek-V4.1 splits its per-step decisions out the same way
+which the CPU unit suite (``.github/scripts/run_unit_tests.sh``) does not have.
+DeepSeek-V4.1 splits its per-step decisions out the same way
 (``deepseek_v41/mono/*_plan.py``), each called by both the kernel and its CPU
 test.
 """
@@ -23,6 +23,14 @@ def width_refusal(rows: int) -> str:
     """Why the kernels have no build for an ``rows``-row step, or ''."""
     if not 0 < rows <= MAX_ROWS:
         return f"{rows} rows > the {MAX_ROWS}-row buffers"
+    return ""
+
+
+def qlen_refusal(qlen: int) -> str:
+    """Why the kernels have no build for a step of ``qlen`` tokens a
+    request, or ''."""
+    if not 0 < qlen <= MAX_QLEN:
+        return f"query length {qlen} > {MAX_QLEN}"
     return ""
 
 
@@ -70,16 +78,18 @@ def step_shape(metadata, rows: int) -> tuple[int | None, str]:
     if index.dtype != torch.int32 or index.stride(-1) != 1:
         return None, f"slot table {index.dtype} stride {index.stride(-1)}"
     qlen = index.size(-1)
-    if not 0 < qlen <= MAX_QLEN:
-        return None, f"query length {qlen} > {MAX_QLEN}"
+    refusal = qlen_refusal(qlen)
+    if refusal:
+        return None, refusal
     if metadata.num_spec_decodes * qlen != rows:
         return None, (
             f"{metadata.num_spec_decodes} requests x {qlen} tokens != {rows} rows"
         )
     if rows != metadata.num_actual_tokens:
         return None, f"{rows} rows != num_actual_tokens {metadata.num_actual_tokens}"
-    if width_refusal(rows):
-        return None, width_refusal(rows)
+    refusal = width_refusal(rows)
+    if refusal:
+        return None, refusal
     accepted = metadata.num_accepted_tokens
     if accepted is None or accepted.dtype != torch.int32:
         return None, "no int32 num_accepted_tokens"
@@ -101,8 +111,9 @@ def _plain_decode_shape(metadata, rows: int) -> tuple[int | None, str]:
         return None, f"{metadata.num_decodes} requests != {rows} rows"
     if rows != metadata.num_actual_tokens:
         return None, f"{rows} rows != num_actual_tokens {metadata.num_actual_tokens}"
-    if width_refusal(rows):
-        return None, width_refusal(rows)
+    refusal = width_refusal(rows)
+    if refusal:
+        return None, refusal
     return 1, ""
 
 

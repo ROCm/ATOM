@@ -18,16 +18,34 @@ import importlib
 import importlib.machinery
 import os
 import sys
+import threading
 import types
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import NonCallableMock
 
+# Before torch: rocprofiler-sdk exports this path when HIP initializes, and an
+# xdist worker inherits it. rocprofiler-register takes it as a request to load the
+# SDK at once, while torch is still being imported and its profiler tool cannot be
+# found yet; torch.profiler then records no HIP event in that process. Remove once
+# the image has ROCm/rocm-systems#17494.
+os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+os.environ.pop("HSA_TOOLS_ROCPROFILER_V1_TOOLS", None)
+
 import pytest
 import torch
 import unit_test_shard
-from aiter_stub import gpu_stack_missing
+from torch.overrides import _get_current_function_mode_stack
+
+# Checks shared by a CPU-suite test file and its tests/gpu twin live in these
+# modules; their asserts report their operands as a test module's do.
+pytest.register_assert_rewrite(
+    "pd_mla_helpers",
+    "qwen4_exp_sequence_parallel_helpers",
+    "rdma_weight_stream_multiprocess_harness",
+    "structured_output_helpers",
+)
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
@@ -38,6 +56,14 @@ if ATOM_ROOT not in sys.path:
 # Admission refuses sampled requests under ATOM_DP_LM_HEAD_MODE=argmax: run from
 # the default whatever the shell sets; a test of a mode sets it itself.
 os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
+# A prefill order's switch exported in the shell would change (or, beside
+# another order's, refuse) every Scheduler a test builds; a test of one sets it.
+for _name in (
+    "ATOM_PREFILL_SHORT_FIRST_ROWS",
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+):
+    os.environ.pop(_name, None)
 
 # ── 2. Import atom submodules ──────────────────────────────────────────────
 
@@ -50,44 +76,6 @@ from atom.sampling_params import SamplingParams
 from atom.utils.region_graph import ReqGraph
 
 # ── 3. MockConfig ──────────────────────────────────────────────────────────
-
-
-def require_gpu_stack(*packages: str, reason: str | None = None):
-    """Skip unless the aiter/triton GPU stack runs here (`gpu_stack_missing`);
-    at a test module's top level it skips the module. Then each of
-    `packages` is `pytest.importorskip`ed, and the last one returned.
-    `reason`, what needs them, heads either skip's line."""
-    # A skip reports the caller's line: one per test file, which pytest-xdist
-    # does not fold into another file's skip of the same message.
-    __tracebackhide__ = True
-    missing = gpu_stack_missing()
-    if missing is not None:
-        pytest.skip(
-            f"{reason}: {missing}" if reason else missing, allow_module_level=True
-        )
-    imported = None
-    for name in packages:
-        imported = pytest.importorskip(name, reason=reason)
-    return imported
-
-
-def gpu_stack_import(name):
-    """Import an atom module that may need the aiter/triton GPU stack.
-
-    Tries the import first, so a module that imports fine without the stack
-    still runs on the CPU-only CI runner. A failure is turned into a skip
-    where `gpu_stack_missing` says the stack cannot run here (no aiter /
-    triton, or no GPU for aiter's arch probe). At a test module's top level it
-    skips the module. On a GPU host any import error FAILS.
-    """
-    __tracebackhide__ = True  # as in `require_gpu_stack`
-    try:
-        return importlib.import_module(name)
-    except Exception:
-        missing = gpu_stack_missing()
-        if missing is None:
-            raise
-        pytest.skip(f"{name} {missing}", allow_module_level=True)
 
 
 class _MockHFConfig:
@@ -126,6 +114,7 @@ class MockConfig:
             "long_prefill_token_threshold": 0,
             "decode_context_parallel_size": 1,
             "pipeline_parallel_size": 1,
+            "enable_dwdp": False,
             "kv_transfer_config": {},
             "state_transfer_slots": 0,
             "max_model_len": 64,
@@ -247,6 +236,43 @@ def native(monkeypatch, aiter_shape):
     import mla_decode_layers
 
     return mla_decode_layers.native_config(monkeypatch)
+
+
+@pytest.fixture
+def refuse_next_thread(monkeypatch):
+    """Called, it makes the next `Thread.start` fail the way the OS refuses one,
+    after `first` ran. `ThreadPoolExecutor.submit` then raises with its job
+    already queued."""
+    real = threading.Thread.start
+
+    def refuse(first=lambda: None):
+        def start(_thread):
+            monkeypatch.setattr(threading.Thread, "start", real)
+            first()
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+
+    return refuse
+
+
+@pytest.fixture
+def refuse_once_taken(refuse_next_thread):
+    """Called with a pool of two threads and the event its next job sets as it
+    starts: the busy one of the two comes free and takes that job, and only then
+    the second is refused."""
+
+    def arrange(pool, started):
+        free = threading.Event()
+        pool.submit(free.wait, 60)
+
+        def first():
+            free.set()
+            assert started.wait(60)
+
+        refuse_next_thread(first)
+
+    return arrange
 
 
 @pytest.fixture(autouse=True)
@@ -543,8 +569,9 @@ def projection(monkeypatch):
     layer.layer_num = 0
     layer.kv_format = None
     layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
-    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
+    layer._absorb_q_pack_enabled = False
     layer.use_seg_mla = layer._fused_q_head_pad = False
+    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     layer.dcp_world_size, layer.padded_num_heads = 1, 4
     layer.is_sparse_mla = False
     layer._k_scale, layer._q_scale = torch.tensor(0.5), torch.tensor(2.0)
@@ -712,6 +739,23 @@ def kernel_stand_ins_stay_in_their_module(request):
     yield
     left = _stand_ins_left(before)
     assert not left, _leftover_message(f"the tests of {request.node.nodeid}", left)
+
+
+@pytest.fixture(autouse=True)
+def torch_function_modes_stay_in_their_test(request):
+    """Fail the test that ends with a torch function mode it entered still
+    active -- a default device (`torch.set_default_device`, which pushes one
+    even to set `cpu` back), a `torch.device` entered and never exited: every
+    later test in its process runs under it, and a mode re-dispatches each
+    tensor method it sees (a test patching `Tensor.cpu` then counts it twice).
+    Enter `with torch.device(...)` instead; it pops on exit."""
+    before = _get_current_function_mode_stack()
+    yield
+    after = _get_current_function_mode_stack()
+    assert [id(m) for m in after] == [id(m) for m in before], (
+        f"{request.node.nodeid} left torch function modes behind: "
+        f"{after[len(before):] or after}"
+    )
 
 
 # ── 6. CI shards ───────────────────────────────────────────────────────────

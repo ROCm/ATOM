@@ -88,6 +88,172 @@ class TestMaxSchedulableDecodeBs:
                     )
 
 
+def _config(capture_sizes, *, max_num_seqs=256, tokens=16384, eager=False):
+    return SimpleNamespace(
+        capture_sizes=capture_sizes,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=tokens,
+        enforce_eager=eager,
+    )
+
+
+class TestCapturedDecodeSizes:
+    """The batch sizes `capture_cudagraph` captures, which the mono runners'
+    AOT preloads build their kernels at too (`aot_keys.graph_rows`)."""
+
+    def test_the_ladder_within_the_schedulable_bound_widest_first(self, model_runner):
+        # mtp_k=3 under a 512-token budget: 128 sequences
+        config = _config([1, 2, 4, 8, 16, 32, 64, 128, 256], tokens=512)
+        assert model_runner.captured_decode_sizes(config, 4) == [
+            128,
+            64,
+            32,
+            16,
+            8,
+            4,
+            2,
+            1,
+        ]
+
+    def test_a_runners_own_ladder_replaces_the_configs(self, model_runner):
+        # (the SP ladder, `split_rows_graph_ladder`)
+        config = _config([1, 2, 4], max_num_seqs=30)
+        sizes = model_runner.captured_decode_sizes(config, 1, [4, 8, 16, 30, 32])
+        assert sizes == [30, 16, 8, 4]
+
+    def test_eager_captures_none(self, model_runner):
+        config = _config([1, 2, 4], eager=True)
+        assert model_runner.captured_decode_sizes(config, 1) == []
+
+
+def test_num_tokens_per_req(model_runner):
+    """A decode graph's tokens a request: the draft tokens and one where the
+    rank runs the drafter; one without a speculative config, or on a PP
+    stage without the drafter."""
+    spec = SimpleNamespace(num_speculative_tokens=5)
+    config = SimpleNamespace(speculative_config=spec)
+    assert model_runner.num_tokens_per_req(config) == 6
+    assert model_runner.num_tokens_per_req(config, has_drafter=False) == 1
+    plain = SimpleNamespace(speculative_config=None)
+    assert model_runner.num_tokens_per_req(plain) == 1
+
+
+class _CaptureSized(Exception):
+    """Raised at ``capture_cudagraph``'s first look at its buffers, past
+    its capture sizes."""
+
+
+class _StopAtBuffers:
+    def __contains__(self, name):
+        raise _CaptureSized
+
+
+def _capture_sizes(
+    monkeypatch,
+    load,
+    model_runner,
+    *,
+    tr_hybrid=False,
+    sp=1,
+    num_speculative_tokens=None,
+    has_drafter=False,
+    **config,
+):
+    """``capture_cudagraph``'s capture sizes and the sizes it warned it
+    dropped, stopped before it records anything: SP over ``sp`` ranks (none
+    at 1), a speculative config of ``num_speculative_tokens`` draft tokens
+    (none where None), and the runner with a drafter or not."""
+    monkeypatch.setattr(
+        load("atom.model_ops.dcp_ops"), "reset_dcp_mailbox_launches", lambda: None
+    )
+    monkeypatch.setattr(
+        load("atom.distributed.indexer_cp"), "warmup_exchange", lambda *a: None
+    )
+    monkeypatch.setattr(
+        model_runner, "torch_reserved_cap", SimpleNamespace(lift=lambda: None)
+    )
+    monkeypatch.setattr(model_runner, "sp_is_enabled", lambda: sp > 1)
+    monkeypatch.setattr(model_runner, "get_sp_world_size", lambda: sp)
+    warned = []
+    logger = SimpleNamespace(
+        info=lambda *args: None,
+        warning=lambda msg, dropped, *args: warned.append(dropped),
+    )
+    monkeypatch.setattr(model_runner, "logger", logger)
+    spec = None
+    if num_speculative_tokens is not None:
+        spec = SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+    runner = SimpleNamespace(
+        _recapture=SimpleNamespace(configure_custom_all_reduce=lambda: None),
+        config=SimpleNamespace(speculative_config=spec, **_config(**config).__dict__),
+        device="cpu",
+        capture_vote=None,
+        _tr_hybrid_active=lambda: tr_hybrid,
+        forward_vars=_StopAtBuffers(),
+    )
+    if has_drafter:
+        runner.drafter = SimpleNamespace(mtp_k=num_speculative_tokens)
+    with pytest.raises(_CaptureSized):
+        model_runner.ModelRunner.capture_cudagraph(runner)
+    return runner.capture_sizes, warned
+
+
+def test_capture_takes_the_sp_ladder_under_tr_hybrid(monkeypatch, load, model_runner):
+    """TR_HYBRID under SP captures the SP ladder (``split_rows_graph_ladder``):
+    each rung rounded up to whole SP shards, the top one clamped to the
+    schedulable bound, none dropped."""
+    ladder = [1, 2, 4, 8, 16, 32]
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        tr_hybrid=True,
+        sp=4,
+        capture_sizes=ladder,
+        max_num_seqs=30,
+    )
+    assert sizes == [30, 16, 8, 4] and warned == []
+    # without TR_HYBRID, the config's ladder within the bound; the warning
+    # names the sizes ``captured_decode_sizes`` dropped
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        tr_hybrid=False,
+        sp=4,
+        capture_sizes=ladder,
+        max_num_seqs=30,
+    )
+    assert sizes == [16, 8, 4, 2, 1] and warned == [[32]]
+
+
+@pytest.mark.parametrize(
+    "has_drafter, captured, dropped",
+    [
+        # 3 draft tokens: 4 tokens a request, 512 // 4 = 128 requests
+        (True, [128, 64, 32, 16, 8, 4, 2, 1], [[256]]),
+        # the same runner without the drafter (a PP stage short of the
+        # last): 1 token a request, max_num_seqs binds
+        (False, [256, 128, 64, 32, 16, 8, 4, 2, 1], []),
+    ],
+)
+def test_capture_charges_the_draft_tokens_where_the_rank_drafts(
+    monkeypatch, load, model_runner, has_drafter, captured, dropped
+):
+    """Under a speculative config, capture charges a request its draft
+    tokens and one only on a rank that runs the drafter."""
+    sizes, warned = _capture_sizes(
+        monkeypatch,
+        load,
+        model_runner,
+        num_speculative_tokens=3,
+        has_drafter=has_drafter,
+        capture_sizes=[1, 2, 4, 8, 16, 32, 64, 128, 256],
+        tokens=512,
+    )
+    assert sizes == captured and warned == dropped
+
+
 @pytest.mark.parametrize("sp", [2, 4, 8])
 @pytest.mark.parametrize("max_bs", [1, 2, 6, 12, 250, 512])
 def test_split_rows_graph_ladder_covers_every_schedulable_batch(
@@ -169,27 +335,126 @@ def test_sp_token_graphs_are_bucketed_by_step_rows(monkeypatch, load, model_runn
     model.model.__dict__["_token_graph"].release_graphs()
 
 
-def test_memory_guard_skips_a_bucket_any_pcp_rank_cannot_fit(monkeypatch, model_runner):
+@pytest.mark.parametrize("peer", ["get_dp_group", "get_tp_group", "get_pcp_group"])
+def test_memory_guard_skips_a_bucket_any_peer_cannot_fit(
+    monkeypatch, model_runner, peer
+):
     # A rank with ample free memory must still skip the bucket a peer skips,
     # or the peers' captured collectives pair mismatched buckets.
-    groups = {"get_dp_group": 1, "get_pcp_group": 4}
-    for name, size in groups.items():
-        group = SimpleNamespace(world_size=size, cpu_group=name)
+    for name in ("get_dp_group", "get_tp_group", "get_pcp_group"):
+        group = SimpleNamespace(world_size=4 if name == peer else 1, cpu_group=name)
         monkeypatch.setattr(model_runner, name, lambda group=group: group)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (40 << 30, 80 << 30))
     reduced = []
 
     def all_reduce(free, op, group):
+        # group_min reduces negated values with MAX.
+        assert op == torch.distributed.ReduceOp.MAX
+        assert free.item() == -(40 << 30)
         reduced.append(group)
-        free.fill_(5 << 30)
+        free.fill_(-(5 << 30))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    from atom.model_engine.recapture import RunnerRecapture
+
     runner = SimpleNamespace(
         rank=0,
+        _recapture=RunnerRecapture(),
         config=SimpleNamespace(
-            parallel_config=SimpleNamespace(data_parallel_size=1),
+            parallel_config=SimpleNamespace(
+                data_parallel_size=model_runner.get_dp_group().world_size
+            ),
             hf_config=SimpleNamespace(hidden_size=6144),
         ),
     )
     assert model_runner.ModelRunner._skip_token_bucket(runner, 1024)
-    assert reduced == ["get_pcp_group"]
+    assert reduced == [peer]
+
+
+def _runner(model_runner, limit=16384, **fields):
+    runner = model_runner.ModelRunner.__new__(model_runner.ModelRunner)
+    runner.__dict__.update(warmup_max_tokens=lambda: limit, **fields)
+    return runner
+
+
+def test_prefill_token_graphs_are_recorded_largest_first_and_their_cost_logged(
+    monkeypatch, model_runner
+):
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "1024,3072,2304,4096,2304,0")
+    passes, logged, filled = [], [], []
+    runner = _runner(
+        model_runner,
+        limit=3500,
+        rank=0,
+        running_tokens_per_dp_rank=SimpleNamespace(fill=filled.append),
+        attn_metadata_builder=SimpleNamespace(build_for_token_graph_capture=None),
+        _build_capture=lambda build, n: (n,),
+        capture_vote=lambda: None,
+        _run_capture_prefill=lambda n, mode: passes.append((n, filled[-1], mode)),
+    )
+    free = iter([10 << 30, 9 << 30])
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free), 0))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        model_runner, "logger", SimpleNamespace(info=lambda f, *a: logged.append(f % a))
+    )
+    runner._record_tr_graphs()
+    assert passes == [(n, n, m) for n in (3072, 2304, 1024) for m in (None, "record")]
+    assert len(logged) == 1
+    assert "free memory -1.00 GiB, torch reserved +0.00 GiB" in logged[0]
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "")
+    passes.clear()
+    runner._record_tr_graphs()
+    assert passes == [] and len(logged) == 1
+
+
+@pytest.mark.parametrize("tr_hybrid", [False, True])
+@pytest.mark.parametrize(
+    "supports, role, env, largest",
+    [
+        (True, None, None, 3072),  # the default buckets, scaled to 3072 rows
+        (True, "kv_producer", "512,256", 512),  # a P/D prefill one, the variable's
+        (True, None, "", 0),  # no bucket
+        (False, None, None, 0),  # a backend that records none
+        (True, "rapidserve", None, 0),  # a decode instance records nothing
+        (True, "kv_consumer", None, 0),  # nor does a P/D decode one
+    ],
+)
+def test_the_kv_budget_reserves_the_prefill_token_graphs_a_runner_records(
+    monkeypatch, model_runner, supports, role, env, largest, tr_hybrid
+):
+    monkeypatch.delenv("ATOM_TOKEN_GRAPH_SIZES", raising=False)
+    if env is not None:
+        monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", env)
+    gib, events = 1 << 30, []
+    stats = {"allocated_bytes.all.peak": 8 * gib, "allocated_bytes.all.current": 0}
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: stats)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 80 * gib))
+    runner = _runner(
+        model_runner,
+        config=SimpleNamespace(
+            disagg_is_decode=role == "rapidserve",
+            kv_transfer_config={"kv_connector": "mooncake", "kv_role": role},
+            enforce_eager=False,
+            compilation_config=SimpleNamespace(cudagraph_capture_sizes=[1]),
+            gpu_memory_utilization=0.9,
+            max_num_batched_tokens=16,
+            parallel_config=SimpleNamespace(data_parallel_size=1),
+        ),
+        attn_metadata_builder=SimpleNamespace(supports_token_graph=supports),
+        warmup_tokens=12000,  # the rows the warmup ran, under the budget
+        _tr_hybrid_active=lambda: tr_hybrid,
+        _token_graph_bytes_per_token=lambda: 0,
+        _record_tr_graphs=lambda: events.append("token"),
+        _record_prefill_req_graphs=lambda: events.append("request"),
+    )
+    buckets = {3072: 5, 512: 2, 0: 0}[largest]
+    reserve = int(2 * 8 * gib * largest / 12000 + buckets * 0.2 * gib)
+    decode = 0 if tr_hybrid else int(8 * gib * 0.2)  # FULL: 0.2 of the activations
+    assert runner._estimate_cudagraph_overhead() == decode + reserve
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    runner._record_prefill_graphs()
+    records = role not in ("rapidserve", "kv_consumer")
+    want = ["token"] * (records and supports) + ["request"] * records
+    assert events == [*want, "empty"]

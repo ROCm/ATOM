@@ -3,7 +3,7 @@
 An AMD-native post-training framework for large language models. AtomRL runs RL
 post-training (GRPO, DAPO, PPO, and FlowGRPO for diffusion models) and speculative-decoding
 draft distillation (SDDD) on AMD Instinct GPUs, with [ATOM](https://github.com/ROCm/ATOM)
-for rollout and [Lumen](Lumen) for training.
+for rollout and [Lumen](lumen) for training.
 
 <div align="center">
   <img src="figures/architecture.svg" alt="AtomRL Architecture" width="960">
@@ -226,7 +226,7 @@ bash examples/run.sh suite         # regression suite: unit tests and one-node s
 
 | Library | Package | Role |
 |---|---|---|
-| [Lumen](Lumen) | `atomrl.lumen` | Quantized training: FP8 / MXFP8, AITER kernels, MORI communication |
+| [Lumen](lumen) | `atomrl.lumen` | Quantized training: FP8 / MXFP8, AITER kernels, MORI communication |
 | [ATOM](https://github.com/ROCm/ATOM) | `atom` | Inference: FP8, MXFP4, MoE expert parallelism, speculative decoding |
 | [AITER](https://github.com/ROCm/aiter) | `amd-aiter` | GPU kernels: attention, GEMM, MoE, normalization |
 | [MORI](https://github.com/ROCm/mori) | `mori` | RDMA and GPU communication, MoE expert dispatch |

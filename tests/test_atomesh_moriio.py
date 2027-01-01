@@ -274,7 +274,7 @@ class LowLatencyDecodeCellsTest(unittest.TestCase):
 
 
 class KimiK3MoriIOCellTest(unittest.TestCase):
-    """Kimi-K3's PD gsm8k cells, over MoRI IO, with nothing the connector refuses."""
+    """Kimi-K3's PD gsm8k cells, over MoRI IO, without speculative decoding."""
 
     @classmethod
     def setUpClass(cls):
@@ -296,7 +296,7 @@ class KimiK3MoriIOCellTest(unittest.TestCase):
             self.assertIsNone(env["prefill"].get("PREFILL_KV_TRANSFER_CONFIG"))
             self.assertIsNone(env["decode"].get("DECODE_KV_TRANSFER_CONFIG"))
 
-    def test_nothing_the_connector_refuses_is_on(self):
+    def test_no_speculative_decoding_or_prefix_caching(self):
         for cell in self.each_cell():
             for role in ("common", "prefill", "decode"):
                 self.assertEqual(cell["env"][role]["ATOM_ENABLE_REPLAYSSM"], "0")
@@ -338,7 +338,13 @@ SPUR_NIGHTLY = "10 16 * * *"
 SPUR_MORIIO = "10 4 * * *"
 # atomesh-benchmark.yaml's model root for the Spur lane.
 SPUR_MODEL_ROOT = "/data/junyyang/models"
-MORIIO_MODELS = ("DeepSeek-V3", "DeepSeek-V4-Pro", "Kimi-K2.5-MXFP4", "Kimi-K3-MXFP4")
+MORIIO_MODELS = (
+    "DeepSeek-V3",
+    "DeepSeek-V4-Pro",
+    "Kimi-K2.5-MXFP4",
+    "Kimi-K3-MXFP4",
+    "MiniMax-M3-MXFP8",
+)
 
 
 def is_moriio(cell: dict) -> bool:

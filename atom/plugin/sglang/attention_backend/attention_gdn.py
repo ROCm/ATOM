@@ -22,8 +22,9 @@ from atom.model_ops.attentions.gdn_attn import (
 )
 from atom.model_ops.fla_ops import fused_recurrent_gated_delta_rule
 from atom.model_ops.fla_ops.chunk import pop_last_intermediate_states
+from atom.model_ops.fla_ops.gdn_prefill_front import FrontSchedule, try_prefill_front
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
-from atom.model_ops.mamba_ops.causal_conv1d import causal_conv1d_update
+from atom.model_ops.mamba_ops.causal_conv1d import GDNGating, causal_conv1d_update
 from atom.plugin.sglang.attention_backend.backend_resolver import (
     reconstruct_linear_metadata,
     resolve_attn_backend,
@@ -32,6 +33,7 @@ from atom.plugin.sglang.attention_backend.backend_resolver import (
 from atom.plugin.sglang.attention_backend.gdn_replayssm import (
     note_full_state_write,
     prepare_layer,
+    replay_runtime,
     replayssm_enabled,
 )
 from atom.plugin.sglang.patches.qwen4_exp_gdn_pad import (
@@ -281,6 +283,7 @@ def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
                 bs,
                 check_freed_slots=True,
             )
+            _track_ple_radix_slots(pool, cache_indices, track_mask, track_indices, bs)
         return
 
     track_mamba_states_if_needed(
@@ -291,6 +294,32 @@ def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
         track_indices,
         bs,
         check_freed_slots=True,
+    )
+    mamba_map = getattr(pool, "mamba_map", None)
+    if not mamba_map or layer_id == int(max(mamba_map.keys())):
+        _track_ple_radix_slots(pool, cache_indices, track_mask, track_indices, bs)
+
+
+def _track_ple_radix_slots(
+    pool: Any,
+    cache_indices: torch.Tensor,
+    track_mask: torch.Tensor | None,
+    track_indices: torch.Tensor,
+    bs: int,
+) -> None:
+    """Copy committed PLE windows into decode radix track slots beside GDN."""
+    ple = getattr(pool, "_atom_pd_ple", None)
+    if ple is None:
+        return
+    from atom.model_ops.qwen4_exp.ops.ple import copy_ple_state_slots
+
+    copy_ple_state_slots(
+        ple.ngram,
+        ple.conv,
+        cache_indices,
+        track_indices,
+        track_mask,
+        bs,
     )
 
 
@@ -388,7 +417,8 @@ class _GDNStep:
     `SGLangGDNForwardContext.build` makes one per forward and `bind` publishes
     it for the forward batch it was built from (`current`). For an extend with
     radix tracking it holds SGLang's linear backend, its track metadata and
-    the conv destination slots.
+    the conv destination slots; for an extend the prefill front runs on, the
+    batch's `FrontSchedule`.
     """
 
     __slots__ = (
@@ -396,6 +426,7 @@ class _GDNStep:
         "conv_slots",
         "decode_track",
         "forward_batch",
+        "front_schedule",
         "linear_backend",
         "metadata",
         "verify",
@@ -407,6 +438,7 @@ class _GDNStep:
         self.verify = bool(mode.is_target_verify())
         self.decode_track = False
         self.linear_backend = self.metadata = self.conv_idx = self.conv_slots = None
+        self.front_schedule = _NOT_TAKEN
         if self.verify or forward_batch.mamba_track_mask is None:
             return
         if mode.is_decode_or_idle():
@@ -440,6 +472,28 @@ class _GDNStep:
             return step
         return cls(forward_batch)
 
+    def prefill_front_schedule(
+        self, query_start_loc: torch.Tensor
+    ) -> FrontSchedule | None:
+        """The prefill front's schedule for this extend, taken once from the
+        scheduler's host lengths; None without them (no device-to-host read)
+        and under graph capture."""
+        if self.front_schedule is _NOT_TAKEN:
+            lengths = _host_prefill_lengths(
+                self.forward_batch, query_start_loc.shape[0] - 1
+            )
+            capturing = (
+                query_start_loc.is_cuda and torch.cuda.is_current_stream_capturing()
+            )
+            self.front_schedule = (
+                None
+                if lengths is None or capturing
+                else FrontSchedule(query_start_loc, lengths)
+            )
+        return self.front_schedule
+
+
+_NOT_TAKEN = object()
 
 _GDN_STEP: ContextVar[_GDNStep | None] = ContextVar(
     "atom_sglang_gdn_step", default=None
@@ -449,6 +503,54 @@ _GDN_STEP: ContextVar[_GDNStep | None] = ContextVar(
 class SGLangGatedDeltaNet(GatedDeltaNet):
     """ATOM GDN under SGLang. TARGET_VERIFY runs ReplaySSM, or the batched path
     with ``ATOM_ENABLE_REPLAYSSM=0``."""
+
+    # ReplaySSM verify computes the gates in the conv launch
+    # (ATOM_SGLANG_REPLAYSSM_FUSED_FRONT, read when the layer is built).
+    replayssm_fused_front = False
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.replayssm_fused_front = envs.ATOM_SGLANG_REPLAYSSM_FUSED_FRONT
+        # Eager extends run aiter's FlyDSL prefill front
+        # (ATOM_ENABLE_GDN_PREFILL_FRONT, read when the layer is built). The front
+        # has no conv bias and applies SiLU.
+        if (
+            envs.ATOM_ENABLE_GDN_PREFILL_FRONT
+            and self.conv1d.bias is None
+            and (self.activation is True or self.activation in ("silu", "swish"))
+        ):
+            self.prefill_front = self._run_prefill_front
+
+    def _run_prefill_front(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_weights: torch.Tensor,
+        conv_state: torch.Tensor,
+        gdn_metadata: GDNAttentionMetadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        from atom.plugin.sglang.runtime import get_current_forward_batch
+
+        forward_batch = get_current_forward_batch()
+        if forward_batch is None:
+            return None
+        query_start_loc = gdn_metadata.non_spec_query_start_loc
+        schedule = _GDNStep.current(forward_batch).prefill_front_schedule(
+            query_start_loc
+        )
+        if schedule is None:
+            return None
+        return try_prefill_front(
+            mixed_qkv,
+            conv_weights,
+            conv_state,
+            gdn_metadata.non_spec_state_indices_tensor,
+            gdn_metadata.non_spec_state_indices_in_tensor,
+            gdn_metadata.has_initial_state,
+            query_start_loc,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+            schedule,
+        )
 
     def forward(
         self,
@@ -661,6 +763,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             conv_weights=conv_weights,
             bs=bs,
             draft_token_num=draft_token_num,
+            fuse_gating=self.replayssm_fused_front,
         )
         buf_k, buf_u, buf_g, flush_arrivals, write_pos, flush_wait = prepare_layer(
             self.layer_num,
@@ -699,7 +802,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             max_query_len=draft_token_num,
             use_qk_l2norm_in_kernel=True,
             is_kda=False,
-            route=envs.ATOM_REPLAYSSM_ROUTE,
+            route=replay_runtime().route,
             o=output_blocks.view(bs * draft_token_num, *output_blocks.shape[2:]),
         )
 
@@ -835,20 +938,26 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         conv_weights: torch.Tensor,
         bs: int,
         draft_token_num: int,
+        fuse_gating: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Conv + gate for one verify window. q/k/v are `[1, tokens, heads, dim]`."""
+        """Conv + gate for one verify window. q/k/v are `[1, tokens, heads, dim]`.
+
+        With `fuse_gating` the conv launch also computes the gates.
+        """
         num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
         num_tokens = bs * draft_token_num
         conv_phys = self._spec_conv_window_phys(
             layer_cache.intermediate_conv_window[0], draft_token_num
         )
+        a = a_blocks.reshape(num_tokens, -1)
+        b = b_blocks.reshape(num_tokens, -1)
         # One wide-window spec call. It reads the history from the live conv
         # state and writes [history2..historyM, draft1..draftN] -- exactly the
         # physical row behind SGLang's dedup view, so every per-step window
         # materialises for free and the live conv state is only read, never
         # written.
-        query_all, key_all, value_all = causal_conv1d_update(
+        outputs = causal_conv1d_update(
             mixed_blocks.reshape(num_tokens, -1),
             conv_phys,
             conv_weights,
@@ -865,13 +974,13 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             ),
             max_query_len=draft_token_num,
             validate_data=False,
+            gating=GDNGating(self.A_log, a, b, self.dt_bias) if fuse_gating else None,
         )
-        g, beta = fused_gdn_gating(
-            self.A_log,
-            a_blocks.reshape(num_tokens, -1),
-            b_blocks.reshape(num_tokens, -1),
-            self.dt_bias,
-        )
+        if fuse_gating:
+            query_all, key_all, value_all, g, beta = outputs
+        else:
+            query_all, key_all, value_all = outputs
+            g, beta = fused_gdn_gating(self.A_log, a, b, self.dt_bias)
         return (
             query_all.view(1, num_tokens, num_k_heads, self.head_k_dim),
             key_all.view(1, num_tokens, num_k_heads, self.head_k_dim),

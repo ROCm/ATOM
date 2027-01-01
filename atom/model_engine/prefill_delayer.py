@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """
 PrefillDelayer — local TP or cross-DP prefill coalescing for ATOM.
 
@@ -73,6 +76,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
                     because the batch budget cannot take the next request
 
   if any_prefill_only_ran:                         arm decode interval
+                                                  (the when-queued one, local only,
+                                                  while >= 2 requests wait)
   # -- initial ramp (armed only), ahead of every admit policy (see below) --
   if G_running_dec == 0:                          re-arm the initial ramp
   elif n_full < dp_size or any_kv_high:           end the initial ramp
@@ -165,6 +170,8 @@ _STEP_EMA_WEIGHT = 0.2
 # The reduce buffer: these fixed slots, each rank's prefill cost, then the cost
 # gate's `_Gate` (`PrefillDelayer.__init__`).
 _FIXED_SLOTS = 15
+# Waiting requests on the arming tick that pick the when-queued decode interval.
+_MIN_QUEUED_REQUESTS = 2
 
 
 class _Gate(NamedTuple):
@@ -263,7 +270,7 @@ def _ema(avg: float, sample: float) -> float:
 # (the aftermath decays; a step at or below the mean, or no shorter than the
 # previous one, is back to plain decoding). Steps in a pass's aftermath stay
 # out of the decode mean. A pass sample weighs as the decisions of the cycle
-# it ends: the cycle a decision falls in is drawn by length, so this is the
+# it ends: the cycle a decision falls in is sampled by length, so this is the
 # expected cost of the pass a decision is waiting for, and a burst of
 # back-to-back passes (warm-up flood, a load spike) does not outweigh the
 # cycles that follow it by its count of passes.
@@ -544,6 +551,7 @@ class PrefillDelayer:
         "max_queue_ms",
         "partial_max_ticks",
         "prefill_decode_interval",
+        "prefill_decode_interval_when_queued",
         "prefill_ramp",
         "rank_prefill_costs",
         "stall_ticks",
@@ -565,6 +573,7 @@ class PrefillDelayer:
         token_usage_low_watermark: float | None = None,
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
+        prefill_decode_interval_when_queued: int = 0,
         prefill_ramp: bool = False,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
@@ -627,6 +636,16 @@ class PrefillDelayer:
             )
             prefill_decode_interval = 0
         self.prefill_decode_interval = prefill_decode_interval
+        # The interval armed instead while at least `_MIN_QUEUED_REQUESTS` requests wait
+        # on the arming tick (None: one interval). Local only: the queue length
+        # is this rank's, and DP ranks must arm the same countdown.
+        self.prefill_decode_interval_when_queued = (
+            min(prefill_decode_interval, prefill_decode_interval_when_queued)
+            if prefill_decode_interval_when_queued > 0
+            and prefill_decode_interval
+            and self.is_local
+            else None
+        )
         # Initial ramp: while admission's own probe on every rank counts a fresh
         # request into a free seq slot and fills target_fill of a prefill chunk
         # (or the batch budget cannot take the next request; partials alone never
@@ -782,6 +801,7 @@ class PrefillDelayer:
             f"token_usage_low_watermark={token_usage_low_watermark} "
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
+            f"prefill_decode_interval_when_queued={self.prefill_decode_interval_when_queued} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -930,10 +950,11 @@ class PrefillDelayer:
             read_kv_usage: reads the KV usage where the caller passed 0.0 for
                 its decode-protection window; the active ramp still ends on
                 high KV there.
-            partial_requests: (prefill_admit_policy adaptive) the resumable
-                mid-chunked-prefill seqs counted in `waiting_requests`; the
-                backlog flag counts only the fresh requests beyond them.
-                None falls back to 1 if `has_partial` else 0.
+            partial_requests: the resumable mid-chunked-prefill seqs counted
+                in `waiting_requests`. The fresh requests beyond them feed the
+                backlog flag (prefill_admit_policy adaptive) and pick the
+                when-queued interval (`prefill_decode_interval_when_queued`;
+                local, not reduced). None falls back to 1 if `has_partial` else 0.
             prefill_budget: the prefill tokens one step can admit on this rank
                 after reserving decode work. Mixed scheduling leaves a 1/8 token
                 floor when decode pages fit, or zero under page pressure.
@@ -996,6 +1017,9 @@ class PrefillDelayer:
         if queued_prefill_tokens is None:
             queued_prefill_tokens = pending_tokens
         self._reduce_np[14] = int(queued_prefill_tokens) if prefillable else 0
+        if partial_requests is None:
+            partial_requests = 1 if has_partial else 0
+        heads = int(waiting_requests) - int(partial_requests)
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
             self._reduce_np[_FIXED_SLOTS + self._rank] = int(prefill_cost)
@@ -1043,9 +1067,6 @@ class PrefillDelayer:
             # pass could not take this rank's work. Resumable partials are not
             # counted: a long prompt spans passes without a queue behind it.
             self._adapt_arr_since_fire += int(arrived_requests)
-            if partial_requests is None:
-                partial_requests = 1 if has_partial else 0
-            heads = int(waiting_requests) - int(partial_requests)
             buf[at + 4] = 1 if prefillable and heads > self._adapt_arr_since_fire else 0
             buf[at + 5] = int(self._adapt_dec.mean()) if fitted else 0
             buf[at + _ADAPT_FIXED : at + _ADAPT_FIXED + self.dp_size] = 0
@@ -1074,11 +1095,12 @@ class PrefillDelayer:
             float(c) for c in reduced[_FIXED_SLOTS : self._gate_at]
         ]
         return PrefillDecision(
-            allow=self._decide(reduced, step_s), prefillable_ranks=int(reduced[0])
+            allow=self._decide(reduced, step_s, heads),
+            prefillable_ranks=int(reduced[0]),
         )
 
-    def _decide(self, reduced: list[int], step_s: float) -> bool:
-        allow = self._decide_inner(reduced, step_s)
+    def _decide(self, reduced: list[int], step_s: float, heads: int) -> bool:
+        allow = self._decide_inner(reduced, step_s, heads)
         if allow and self.admit_policy == "adaptive":
             # every rank FIREs on the same decision: the arrival count restarts
             # and the backlog seen at this FIRE (left by the previous pass)
@@ -1087,8 +1109,9 @@ class PrefillDelayer:
             self._adapt_backlog_prev = reduced[self._adapt_at + 4] > 0
         return allow
 
-    def _decide_inner(self, reduced: list[int], step_s: float) -> bool:
-        """FIRE (True) or HOLD, from the group's reduced signals."""
+    def _decide_inner(self, reduced: list[int], step_s: float, heads: int) -> bool:
+        """FIRE (True) or HOLD, from the group's reduced signals; `heads` (this
+        rank's fresh waiting requests) picks the when-queued interval."""
         (
             n_prefillable,
             g_pending,
@@ -1127,7 +1150,15 @@ class PrefillDelayer:
         # Nor does a mixed step: it decoded beside its prefill. The cost gate
         # above still times it as the prefill step it is.
         if prefill_only_n > 0:
-            self._decode_interval_remaining = self.prefill_decode_interval
+            queued = (
+                self.prefill_decode_interval_when_queued is not None
+                and heads >= _MIN_QUEUED_REQUESTS
+            )
+            self._decode_interval_remaining = (
+                self.prefill_decode_interval_when_queued
+                if queued
+                else self.prefill_decode_interval
+            )
 
         # First call fires unconditionally (one-time warmup seed).
         if self._first:

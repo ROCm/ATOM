@@ -3,40 +3,59 @@
 use std::sync::Arc;
 
 use super::{
-    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyConfig,
+    session_affinity::SessionAffinityScope, AgenticConfig, AgenticCost, AgenticPolicy,
+    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, DpStickyMigration, LeastLoadPolicy,
     LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
     RoundRobinPolicy, SessionAffinityPolicy,
 };
-use crate::config::PolicyConfig;
+use crate::config::{PolicyConfig, SessionSettings};
 
 /// Factory for creating policy instances
 pub struct PolicyFactory;
 
 impl PolicyFactory {
-    /// Create the policy of a PD prefill pool. As [`Self::create_from_config`],
-    /// except that `dp_sticky` asks for the routing text to size prompts that
-    /// come without tokens.
-    pub fn create_prefill_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
+    /// Create a policy from configuration. A `dp_sticky` gets its own session
+    /// table, using `affinity` and reporting `scope`, so pools do not share
+    /// bindings. In the prefill scope `dp_sticky` places new sessions by
+    /// prefill load and asks for the routing text to size prompts that come
+    /// without tokens.
+    pub(crate) fn create_from_config(
+        config: &PolicyConfig,
+        affinity: &SessionSettings,
+        scope: SessionAffinityScope,
+    ) -> Arc<dyn LoadBalancingPolicy> {
         match config {
+            PolicyConfig::Random => Arc::new(RandomPolicy::new()),
+            PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
             PolicyConfig::DpSticky {
                 request_token_equivalent,
                 rebalance_factor,
                 rebalance_slack,
-            } => Arc::new(SessionAffinityPolicy::dp_sticky_prefill(DpStickyConfig {
-                request_token_equivalent: *request_token_equivalent,
-                rebalance_factor: *rebalance_factor,
-                rebalance_slack: *rebalance_slack,
-            })),
-            other => Self::create_from_config(other),
-        }
-    }
-
-    /// Create a policy from configuration
-    pub fn create_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        match config {
-            PolicyConfig::Random => Arc::new(RandomPolicy::new()),
-            PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
-            PolicyConfig::DpSticky { .. } => Arc::new(SessionAffinityPolicy::dp_sticky()),
+                ..
+            } => {
+                let affinity = affinity.clone();
+                if scope == SessionAffinityScope::Prefill {
+                    return Arc::new(SessionAffinityPolicy::dp_sticky_prefill_with(
+                        affinity,
+                        DpStickyConfig {
+                            request_token_equivalent: *request_token_equivalent,
+                            rebalance_factor: *rebalance_factor,
+                            rebalance_slack: *rebalance_slack,
+                        },
+                    ));
+                }
+                // Migration is a decode/regular pool setting: an encode pool
+                // that inherits the main policy keeps its bindings.
+                let migration = match scope {
+                    SessionAffinityScope::Decode | SessionAffinityScope::Regular => {
+                        config.dp_sticky_migration()
+                    }
+                    _ => None,
+                };
+                Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
+                    affinity, scope, migration,
+                ))
+            }
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
                 cache_threshold,
@@ -75,19 +94,39 @@ impl PolicyFactory {
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
             })),
+            PolicyConfig::LeastLoad {
+                request_token_equivalent,
+                order,
+            } => Arc::new(LeastLoadPolicy::with_order(
+                *request_token_equivalent,
+                *order,
+            )),
         }
     }
 
-    /// Create a policy by name (for dynamic loading)
-    pub fn create_by_name(name: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
+    /// Create a policy by name (for dynamic loading), a `dp_sticky` with its
+    /// own `affinity` table in the regular scope and `migration`: the main
+    /// policy's `dp_sticky` migration, None when the main policy is not
+    /// `dp_sticky` or has no migrate gap.
+    pub(crate) fn create_by_name(
+        name: &str,
+        affinity: &SessionSettings,
+        migration: Option<DpStickyMigration>,
+    ) -> Option<Arc<dyn LoadBalancingPolicy>> {
         match name.to_lowercase().as_str() {
             "random" => Some(Arc::new(RandomPolicy::new())),
             "round_robin" | "roundrobin" => Some(Arc::new(RoundRobinPolicy::new())),
-            "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky())),
+            "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
+                affinity.clone(),
+                SessionAffinityScope::Regular,
+                migration,
+            ))),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
             "agentic" => Some(Arc::new(AgenticPolicy::default())),
+            // No least_load: it places PD decode only (`config::policy_pools`), and the
+            // worker-label path refuses it before reaching here.
             _ => None,
         }
     }
@@ -97,33 +136,110 @@ impl PolicyFactory {
 mod tests {
     use super::*;
 
+    fn create(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
+        PolicyFactory::create_from_config(
+            config,
+            &SessionSettings::default(),
+            SessionAffinityScope::Regular,
+        )
+    }
+
+    fn by_name(name: &str) -> Option<Arc<dyn LoadBalancingPolicy>> {
+        PolicyFactory::create_by_name(name, &SessionSettings::default(), None)
+    }
+
     #[test]
-    fn only_a_prefill_dp_sticky_asks_for_request_text() {
+    fn dp_sticky_asks_for_request_text_only_where_it_can_move_sessions() {
         let dp_sticky = PolicyConfig::dp_sticky();
-        assert!(PolicyFactory::create_prefill_from_config(&dp_sticky).needs_request_text());
-        assert!(!PolicyFactory::create_from_config(&dp_sticky).needs_request_text());
-        let prefill = PolicyFactory::create_prefill_from_config(&PolicyConfig::RoundRobin);
+        let affinity = SessionSettings::default();
+        let scoped = |config, scope| PolicyFactory::create_from_config(config, &affinity, scope);
+        assert!(scoped(&dp_sticky, SessionAffinityScope::Prefill).needs_request_text());
+        assert!(!create(&dp_sticky).needs_request_text());
+        let mut gap = PolicyConfig::dp_sticky();
+        if let PolicyConfig::DpSticky { migrate_gap, .. } = &mut gap {
+            *migrate_gap = Some(4);
+        }
+        // The gap applies to decode and regular pools only, never to encode.
+        assert!(scoped(&gap, SessionAffinityScope::Regular).needs_request_text());
+        assert!(scoped(&gap, SessionAffinityScope::Decode).needs_request_text());
+        assert!(!scoped(&gap, SessionAffinityScope::Encode).needs_request_text());
+        let prefill = scoped(&PolicyConfig::RoundRobin, SessionAffinityScope::Prefill);
         assert_eq!(prefill.name(), "round_robin");
         assert!(!prefill.needs_request_text());
     }
 
+    /// A two-rank pool, and whether a session with a 3,000-token prompt on
+    /// rank 0 stays there while rank 0 carries 4 in-flight requests more than
+    /// rank 1.
+    async fn stays_four_above(policy: &Arc<dyn LoadBalancingPolicy>) -> bool {
+        use crate::core::{DPAwareWorkerBuilder, Worker};
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| {
+                Arc::new(DPAwareWorkerBuilder::new("http://worker:8000", rank, 2).build())
+                    as Arc<dyn Worker>
+            })
+            .collect();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-session-id", "session".parse().unwrap());
+        let prompt = vec![1u32; 3_000];
+        let info = crate::policies::SelectWorkerInfo {
+            headers: Some(&headers),
+            tokens: Some(&prompt),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&ranks, &info).await, Some(0));
+        (0..4).for_each(|_| ranks[0].increment_load());
+        policy.select_worker(&ranks, &info).await == Some(0)
+    }
+
+    #[tokio::test]
+    async fn dp_sticky_takes_the_migrate_prefix_tokens_where_it_takes_the_gap() {
+        let affinity = SessionSettings::default();
+        let mut gap = PolicyConfig::dp_sticky();
+        if let PolicyConfig::DpSticky { migrate_gap, .. } = &mut gap {
+            *migrate_gap = Some(2);
+        }
+        let mut weighed = gap.clone();
+        if let PolicyConfig::DpSticky {
+            migrate_prefix_tokens,
+            ..
+        } = &mut weighed
+        {
+            *migrate_prefix_tokens = std::num::NonZeroU32::new(1_000);
+        }
+        // Four above is past the gap of 2 and within the 5 that 3,000 cached
+        // tokens make.
+        for scope in [SessionAffinityScope::Regular, SessionAffinityScope::Decode] {
+            let plain = PolicyFactory::create_from_config(&gap, &affinity, scope);
+            assert!(!stays_four_above(&plain).await, "{scope:?}");
+            let policy = PolicyFactory::create_from_config(&weighed, &affinity, scope);
+            assert!(stays_four_above(&policy).await, "{scope:?}");
+        }
+        let labelled = |config: &PolicyConfig| {
+            PolicyFactory::create_by_name("dp_sticky", &affinity, config.dp_sticky_migration())
+                .unwrap()
+        };
+        assert!(!stays_four_above(&labelled(&gap)).await);
+        assert!(stays_four_above(&labelled(&weighed)).await);
+    }
+
     #[tokio::test]
     async fn test_create_from_config() {
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::Random);
+        let policy = create(&PolicyConfig::Random);
         assert_eq!(policy.name(), "random");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
+        let policy = create(&PolicyConfig::RoundRobin);
         assert_eq!(policy.name(), "round_robin");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::dp_sticky());
+        let policy = create(&PolicyConfig::dp_sticky());
         assert_eq!(policy.name(), "dp_sticky");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::PowerOfTwo {
+        let policy = create(&PolicyConfig::PowerOfTwo {
             load_check_interval_secs: 60,
         });
         assert_eq!(policy.name(), "power_of_two");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::CacheAware {
+        let policy = create(&PolicyConfig::CacheAware {
             cache_threshold: 0.7,
             balance_abs_threshold: 10,
             balance_rel_threshold: 1.5,
@@ -135,22 +251,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_by_name() {
-        assert!(PolicyFactory::create_by_name("random").is_some());
-        assert!(PolicyFactory::create_by_name("RANDOM").is_some());
-        assert!(PolicyFactory::create_by_name("round_robin").is_some());
-        assert!(PolicyFactory::create_by_name("RoundRobin").is_some());
-        assert!(PolicyFactory::create_by_name("dp_sticky").is_some());
-        assert!(PolicyFactory::create_by_name("DpSticky").is_some());
-        assert!(PolicyFactory::create_by_name("power_of_two").is_some());
-        assert!(PolicyFactory::create_by_name("PowerOfTwo").is_some());
-        assert!(PolicyFactory::create_by_name("cache_aware").is_some());
-        assert!(PolicyFactory::create_by_name("CacheAware").is_some());
-        assert!(PolicyFactory::create_by_name("unknown").is_none());
+        assert!(by_name("random").is_some());
+        assert!(by_name("RANDOM").is_some());
+        assert!(by_name("round_robin").is_some());
+        assert!(by_name("RoundRobin").is_some());
+        assert!(by_name("dp_sticky").is_some());
+        assert!(by_name("DpSticky").is_some());
+        assert!(by_name("power_of_two").is_some());
+        assert!(by_name("PowerOfTwo").is_some());
+        assert!(by_name("cache_aware").is_some());
+        assert!(by_name("CacheAware").is_some());
+        assert!(by_name("least_load").is_none());
+        assert!(by_name("unknown").is_none());
     }
 
     #[tokio::test]
     async fn test_create_prefix_hash_from_config() {
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::PrefixHash {
+        let policy = create(&PolicyConfig::PrefixHash {
             prefix_token_count: 128,
             load_factor: 1.5,
         });
@@ -159,18 +276,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_by_name_prefix_hash() {
-        let p1 = PolicyFactory::create_by_name("prefix_hash");
+        let p1 = by_name("prefix_hash");
         assert!(p1.is_some());
         assert_eq!(p1.unwrap().name(), "prefix_hash");
 
-        let p2 = PolicyFactory::create_by_name("PrefixHash");
+        let p2 = by_name("PrefixHash");
         assert!(p2.is_some());
         assert_eq!(p2.unwrap().name(), "prefix_hash");
     }
 
     #[tokio::test]
     async fn test_create_by_name_returns_none_for_empty() {
-        assert!(PolicyFactory::create_by_name("").is_none());
+        assert!(by_name("").is_none());
     }
 
     #[tokio::test]
@@ -210,10 +327,17 @@ mod tests {
                     max_tree_size: 500,
                 },
             ),
+            (
+                "least_load",
+                PolicyConfig::LeastLoad {
+                    request_token_equivalent: 512,
+                    order: Default::default(),
+                },
+            ),
         ];
 
         for (expected_name, config) in configs {
-            let policy = PolicyFactory::create_from_config(&config);
+            let policy = create(&config);
             assert_eq!(
                 policy.name(),
                 expected_name,
@@ -246,7 +370,7 @@ mod tests {
         ];
 
         for (input, expected_name) in cases {
-            let policy = PolicyFactory::create_by_name(input);
+            let policy = by_name(input);
             assert!(
                 policy.is_some(),
                 "create_by_name('{}') should return Some",
@@ -259,6 +383,62 @@ mod tests {
                 input,
                 expected_name
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn affinity_off_keeps_dp_sticky_on_x_session_id_only() {
+        let off = crate::config::SessionAffinityConfig {
+            session_id_headers: Vec::new(),
+            parent_mode: crate::config::SessionParentMode::Group,
+            ..Default::default()
+        }
+        .settings();
+        let dp_sticky = PolicyFactory::create_from_config(
+            &PolicyConfig::dp_sticky(),
+            &off,
+            SessionAffinityScope::Regular,
+        );
+        let workers: Vec<Arc<dyn crate::core::Worker>> = ["http://w1:8000", "http://w2:8000"]
+            .into_iter()
+            .map(|url| {
+                Arc::new(crate::core::BasicWorkerBuilder::new(url).build())
+                    as Arc<dyn crate::core::Worker>
+            })
+            .collect();
+        // Children of one parent do not share a binding: parent groups are off too.
+        for (header, session, branch) in [
+            ("x-session-id", "session-1", "new"),
+            ("x-session-affinity", "session-2", "no_session"),
+            ("x-session-id", "session-3", "new"),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(header, session.parse().unwrap());
+            headers.insert("x-dynamo-parent-session-id", "root".parse().unwrap());
+            let info = crate::policies::SelectWorkerInfo {
+                headers: Some(&headers),
+                ..Default::default()
+            };
+            let (_, decision) = dp_sticky.select_with_decision(&workers, &info).await;
+            assert_eq!(decision.branch, branch, "{header}");
+        }
+    }
+
+    #[test]
+    fn each_pool_table_keeps_its_scope() {
+        let affinity = SessionSettings::default();
+        for (scope, label) in [
+            (SessionAffinityScope::Prefill, "prefill"),
+            (SessionAffinityScope::Decode, "decode"),
+            (SessionAffinityScope::Encode, "encode"),
+        ] {
+            let policy =
+                PolicyFactory::create_from_config(&PolicyConfig::dp_sticky(), &affinity, scope);
+            let dp_sticky = policy
+                .as_any()
+                .downcast_ref::<SessionAffinityPolicy>()
+                .unwrap();
+            assert_eq!(dp_sticky.scope_label(), label);
         }
     }
 }

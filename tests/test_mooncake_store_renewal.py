@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Keys-based renewal on `AsyncStoreLookup`, with the native RPC controlled."""
 
 import threading
-import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.offload.mooncake_store import async_lookup
 from atom.kv_transfer.offload.mooncake_store.async_lookup import AsyncStoreLookup
@@ -33,6 +35,18 @@ class _Executor:
 def _renew(client, sid, ident):
     """`renew_async` whose keys are the ident itself."""
     return client.renew_async(sid, ident, lambda: ident)
+
+
+def _settled_renewal(client, sid, ident):
+    """`_renew` asked until its renewal is no longer pending; its last state."""
+    states = []
+
+    def settled():
+        states.append(_renew(client, sid, ident))
+        return states[-1] != "pending"
+
+    wait_until(settled, f"{sid}'s renewal settled")
+    return states[-1]
 
 
 @pytest.fixture
@@ -167,20 +181,17 @@ def test_real_executor_pending_while_the_rpc_runs_then_ready_after_close_rejects
     def renew_keys(keys):
         calls.append(keys)
         entered.set()
-        release.wait(5)
+        release.wait(WAIT_S)
         return len(keys)
 
     client = AsyncStoreLookup(
         SimpleNamespace(renew_keys=renew_keys, close=lambda: None)
     )
     assert _renew(client, "a", ("k1", "k2")) == "pending"
-    assert entered.wait(5)
+    assert entered.wait(WAIT_S)
     assert _renew(client, "a", ("k1", "k2")) == "pending"
     release.set()
-    deadline = time.monotonic() + 5
-    while (state := _renew(client, "a", ("k1", "k2"))) == "pending":
-        assert time.monotonic() < deadline
-        time.sleep(0.001)
+    state = _settled_renewal(client, "a", ("k1", "k2"))
     assert state == "ready" and calls == [("k1", "k2")]
     client.close()
     assert _renew(client, "b", ("k3",)) == "rejected"
@@ -250,7 +261,7 @@ def test_a_full_renewal_queue_rejects_new_submissions_then_recovers():
 
     def renew_keys(keys):
         entered.set()
-        return release.wait(5) and 1
+        return release.wait(WAIT_S) and 1
 
     backend = SimpleNamespace(renew_keys=renew_keys, close=lambda: None)
     client = AsyncStoreLookup(backend, capacity=2)
@@ -259,18 +270,14 @@ def test_a_full_renewal_queue_rejects_new_submissions_then_recovers():
         # taken s0 before filling the two queue slots: otherwise s0 may still
         # sit in the queue and only one of the later submissions is refused.
         assert _renew(client, "s0", ("k0",)) == "pending"
-        assert entered.wait(5)
+        assert entered.wait(WAIT_S)
         states = [_renew(client, f"s{i}", (f"k{i}",)) for i in range(1, 5)]
         assert states == ["pending", "pending", "rejected", "rejected"]
         assert not {"s3", "s4"} & set(client._renewals)
         release.set()
-        deadline = time.monotonic() + 5
         for i in range(3):
             # Drain each accepted renewal once it has finished.
-            while (state := _renew(client, f"s{i}", (f"k{i}",))) == "pending":
-                assert time.monotonic() < deadline
-                time.sleep(0.005)
-            assert state == "ready"
+            assert _settled_renewal(client, f"s{i}", (f"k{i}",)) == "ready"
         assert _renew(client, "s4", ("k4",)) in ("pending", "ready")
     finally:
         release.set()

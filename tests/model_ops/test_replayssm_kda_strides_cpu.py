@@ -90,6 +90,8 @@ class TestKdaStrides(unittest.TestCase):
                             ((HV, 8, 4), (HV, 8, 4), (HV, 8)) if enabled else None
                         )
                         builder._assert_checkpoint_geometry_still_holds = lambda: None
+                        # The verify route is pinned in test_replayssm_launch_config.
+                        builder._resolve_replayssm_route = lambda *args: None
                         zeros = torch.zeros
 
                         def cpu_zeros(*args, zeros=zeros, **kwargs):

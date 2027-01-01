@@ -69,13 +69,29 @@ def _warn_if_many_fp32_packed_segments(segment_count: int) -> None:
 
 _cu_seqlens: torch.Tensor | None = None
 _max_seqlen: int = 0
+_sequence_boundaries: tuple[int, ...] | None = None
 
 
 def set_packing_context(cu_seqlens: torch.Tensor, max_seqlen: int) -> None:
     """Store packing metadata (used by attention patch during forward)."""
-    global _cu_seqlens, _max_seqlen
+    global _cu_seqlens, _max_seqlen, _sequence_boundaries
     _cu_seqlens = cu_seqlens
     _max_seqlen = max_seqlen
+    # The host copy is a device sync, and only the Qwen3.5 GDN patch reads it:
+    # taken on first use, not on every packed micro-batch of every model.
+    _sequence_boundaries = None
+
+
+def _boundaries() -> tuple[int, ...]:
+    """The packed sequence boundaries on the host (``cu_seqlens``)."""
+    global _sequence_boundaries
+    if _sequence_boundaries is None:
+        if _cu_seqlens is None:
+            return ()
+        _sequence_boundaries = tuple(
+            int(value) for value in _cu_seqlens.detach().cpu().tolist()
+        )
+    return _sequence_boundaries
 
 
 def get_packing_context() -> tuple[torch.Tensor, int] | None:
@@ -86,9 +102,10 @@ def get_packing_context() -> tuple[torch.Tensor, int] | None:
 
 
 def clear_packing_context() -> None:
-    global _cu_seqlens, _max_seqlen
+    global _cu_seqlens, _max_seqlen, _sequence_boundaries
     _cu_seqlens = None
     _max_seqlen = 0
+    _sequence_boundaries = None
 
 
 class PackingContext:
@@ -108,6 +125,58 @@ class PackingContext:
 
     def __exit__(self, *args: object) -> None:
         clear_packing_context()
+
+
+def patch_qwen35_gdn_for_packing() -> None:
+    """Pass packed sequence boundaries into Qwen3.5 recurrent GDN layers."""
+    try:
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+    except ImportError:
+        # This transformers build has no Qwen3.5: nothing to patch, and every
+        # other architecture must still construct its engine.
+        return
+
+    original = Qwen3_5GatedDeltaNet.forward
+    if getattr(original, "_atomrl_packing_patch", False):
+        return
+
+    @functools.wraps(original)
+    def packed_forward(self, *args, **kwargs):
+        context = get_packing_context()
+        if context is None or kwargs.get("cu_seq_lens_q") is not None:
+            return original(self, *args, **kwargs)
+
+        if "hidden_states" in kwargs:
+            hidden_states = kwargs["hidden_states"]
+            positional = False
+        elif args:
+            hidden_states = args[0]
+            positional = True
+        else:
+            raise TypeError("Qwen3.5 GDN forward requires hidden_states")
+        if hidden_states.shape[0] != 1:
+            raise ValueError(
+                "packed Qwen3.5 GDN expects batch dimension 1, got "
+                f"{hidden_states.shape[0]}"
+            )
+
+        outputs = []
+        for start, end in itertools.pairwise(_boundaries()):
+            segment = hidden_states[:, start:end]
+            segment_kwargs = dict(kwargs)
+            attention_mask = segment_kwargs.get("attention_mask")
+            if attention_mask is not None:
+                segment_kwargs["attention_mask"] = attention_mask[:, start:end]
+            if positional:
+                segment_args = (segment, *args[1:])
+            else:
+                segment_args = args
+                segment_kwargs["hidden_states"] = segment
+            outputs.append(original(self, *segment_args, **segment_kwargs))
+        return torch.cat(outputs, dim=1)
+
+    packed_forward._atomrl_packing_patch = True
+    Qwen3_5GatedDeltaNet.forward = packed_forward
 
 
 # ---------------------------------------------------------------------------
@@ -233,6 +302,89 @@ def reset_env_cache() -> None:
     _consistency_env.cache_clear()
 
 
+def configure_sampled_logprob_vocab(vocab_size: int) -> None:
+    """Configure the real vocabulary used by sampled-token log-prob scoring."""
+    if (
+        isinstance(vocab_size, bool)
+        or not isinstance(vocab_size, int)
+        or vocab_size <= 0
+    ):
+        raise ValueError("sampled logprob vocabulary must be a positive integer")
+    os.environ["ATOMRL_TRAIN_VOCAB_MASK"] = str(vocab_size)
+    reset_env_cache()
+
+
+def _sampled_logprob_settings(logits_width: int) -> tuple[bool, int, bool]:
+    consistent, vocab_mask = _consistency_env()
+    if vocab_mask < 0 or vocab_mask > logits_width:
+        raise ValueError(
+            f"sampled logprob vocabulary {vocab_mask} exceeds logits width "
+            f"{logits_width}"
+        )
+    use_masked_scoring = 0 < vocab_mask < logits_width
+    return consistent, vocab_mask if use_masked_scoring else 0, use_masked_scoring
+
+
+def sampled_token_log_softmax(
+    logits: torch.Tensor, *, temperature: float = 1.0, owned: bool = False
+) -> torch.Tensor:
+    """Log-softmax with the same precision and effective vocabulary as rollout.
+
+    ``owned``: ``logits`` is a private buffer the caller no longer needs, so a
+    masked run may blank its tail in place instead of cloning it.
+    """
+    consistent, vocab_mask, use_masked_scoring = _sampled_logprob_settings(
+        logits.shape[-1]
+    )
+    values = logits.float() if consistent or use_masked_scoring else logits
+    if temperature != 1.0:
+        values = values / temperature
+    if use_masked_scoring:
+        if values is logits and not owned:  # never blank the caller's logits
+            values = values.clone()
+        values[..., vocab_mask:] = float("-inf")
+    return F.log_softmax(values, dim=-1)
+
+
+def sampled_vocab_mask_from(logits_width: int) -> int:
+    """First blanked column when scoring over ``logits_width`` columns, else 0."""
+    return _sampled_logprob_settings(logits_width)[1]
+
+
+def sampled_token_log_probs(
+    logits: torch.Tensor, labels: torch.Tensor, *, temperature: float = 1.0
+) -> torch.Tensor:
+    """``log_softmax(logits)[labels]`` over the vocabulary rollout sampled from."""
+    log_probs = sampled_token_log_softmax(logits, temperature=temperature)
+    return log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
+
+def chunked_sampled_token_log_probs(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    chunk_rows: int = 4096,
+) -> torch.Tensor:
+    """``log_softmax(logits)[labels]`` over the vocabulary rollout sampled from.
+
+    ``logits`` is ``[R, V]`` and ``labels`` ``[R]``. Differentiable (only the
+    input and one log-sum-exp per row are saved, the softmax is recomputed per
+    chunk in backward); a caller that does not need the gradient runs it under
+    ``torch.no_grad()``. The fp32 workspace is ``chunk_rows x V`` at a time,
+    where :func:`sampled_token_log_probs` upcasts and normalizes all ``R`` rows
+    at once: use this for many rows. A row count up to ``chunk_rows`` is one
+    chunk.
+    """
+    return selected_log_probs(
+        logits,
+        labels.unsqueeze(-1),
+        vocab_size=None,
+        temperature=temperature,
+        chunk_rows=chunk_rows,
+    ).squeeze(-1)
+
+
 def packed_token_log_probs(
     logits: torch.Tensor,
     packed_ids: torch.Tensor,
@@ -278,12 +430,13 @@ def packed_token_log_probs(
 
     # ATOM rollout records torch.log_softmax(logits.float()) after blanking the
     # padded lm_head tail (logits[..., true_vocab_size:] = -inf; 151669 of 151936
-    # rows on Qwen3-8B). The fused cross-entropy rounds about 1e-6 away from that
-    # and keeps the tail in its denominator, so consistency runs take the
-    # chunked float32 path with the same mask.
-    consistent, vocab_mask = _consistency_env()
-    if not consistent or vocab_mask >= logits.shape[-1]:
-        vocab_mask = 0
+    # rows on Qwen3-8B). Bit-exact consistency runs take the chunked float32
+    # path with the same mask. Otherwise the fused kernel is kept: it rounds
+    # about 1e-6 away from the float32 reference, and a masked run blanks the
+    # tail in its (private or consumable) input so the denominator matches.
+    consistent, vocab_mask, use_masked_scoring = _sampled_logprob_settings(
+        logits.shape[-1]
+    )
 
     if logits.is_cuda and not consistent:
         # Fused path: AITER's Triton cross-entropy over the full (total_tokens, V)
@@ -304,6 +457,8 @@ def packed_token_log_probs(
             kernel_input = logits
         else:
             kernel_input = logits.clone()
+        if use_masked_scoring:
+            kernel_input[:, vocab_mask:] = float("-inf")
         targets = torch.empty_like(packed_ids)
         targets[:-1] = packed_ids[1:]
         targets[-1] = 0  # position is dropped by not_last
@@ -328,13 +483,7 @@ def packed_token_log_probs(
     for start in range(0, shifted_logits.shape[0], chunk_size):
         end = min(start + chunk_size, shifted_logits.shape[0])
         z = shifted_logits[start:end]
-        if consistent:
-            z = z.float()
-        if temperature != 1.0:
-            z = z / temperature
-        if vocab_mask:
-            z[..., vocab_mask:] = float("-inf")
-        row_lp = F.log_softmax(z, dim=-1)
+        row_lp = sampled_token_log_softmax(z, temperature=temperature)
         lp_parts.append(row_lp.gather(-1, shifted_targets[start:end]).squeeze(-1))
     return torch.cat(lp_parts, dim=0).float()  # (total - B,)
 
@@ -399,7 +548,7 @@ class _SelectedLogProbs(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, logits, ids, temperature, chunk_rows):
+    def forward(ctx, logits, ids, temperature, chunk_rows, mask_from=0):
         rows = logits.shape[0]
         cdt = torch.promote_types(logits.dtype, torch.float32)
         out = torch.empty(ids.shape, dtype=cdt, device=logits.device)
@@ -409,17 +558,24 @@ class _SelectedLogProbs(torch.autograd.Function):
             z = logits[start:end].to(cdt)
             if temperature != 1.0:
                 z = z / temperature
+            if mask_from:
+                # The padded lm_head tail rollout never sampled from. ``z`` may
+                # still be a view of the caller's logits.
+                if temperature == 1.0 and logits.dtype == cdt:
+                    z = z.clone()
+                z[:, mask_from:] = float("-inf")
             lse[start:end] = torch.logsumexp(z, dim=-1)
             out[start:end] = z.gather(-1, ids[start:end]) - lse[start:end, None]
         ctx.save_for_backward(logits, ids, lse)
         ctx.temperature = temperature
         ctx.chunk_rows = chunk_rows
+        ctx.mask_from = mask_from
         return out
 
     @staticmethod
     def backward(ctx, g_out):
         logits, ids, lse = ctx.saved_tensors
-        t, chunk_rows = ctx.temperature, ctx.chunk_rows
+        t, chunk_rows, mask_from = ctx.temperature, ctx.chunk_rows, ctx.mask_from
         grad = torch.empty_like(logits)
         rows = logits.shape[0]
         for start in range(0, rows, chunk_rows):
@@ -427,6 +583,10 @@ class _SelectedLogProbs(torch.autograd.Function):
             z = logits[start:end].to(lse.dtype)
             if t != 1.0:
                 z = z / t
+            if mask_from:
+                if t == 1.0 and logits.dtype == lse.dtype:
+                    z = z.clone()
+                z[:, mask_from:] = float("-inf")
             g = g_out[start:end].to(lse.dtype)
             # d/dz_j sum_m g_m (z_{id_m} - lse) = sum_m g_m 1[j=id_m] - softmax_j sum_m g_m
             # One chunk-sized buffer: reuse z when it is already a private copy.
@@ -437,7 +597,7 @@ class _SelectedLogProbs(torch.autograd.Function):
             if t != 1.0:
                 gz.div_(t)
             grad[start:end] = gz.to(grad.dtype)
-        return grad, None, None, None
+        return grad, None, None, None, None
 
 
 def selected_log_probs(
@@ -467,8 +627,11 @@ def selected_log_probs(
             f"{int(vocab_size)}-token vocab: these logits are not full-vocab "
             "(parallel_output=True?)."
         )
+    # The same effective vocabulary rollout sampled from as the other scoring
+    # paths (the padded tail is blanked), whatever ``vocab_size`` checks.
+    _, mask_from, _ = _sampled_logprob_settings(logits.shape[-1])
     return _SelectedLogProbs.apply(
-        logits, ids.long(), float(temperature), int(chunk_rows)
+        logits, ids.long(), float(temperature), int(chunk_rows), mask_from
     )
 
 
@@ -854,7 +1017,10 @@ def patch_attention_for_packing() -> bool:
         return False
 
     # Save the current sdpa function (should be Lumen's _lumen_aiter_attention_forward)
-    _original_attn_fn = ALL_ATTENTION_FUNCTIONS.get("sdpa")
+    current = ALL_ATTENTION_FUNCTIONS.get("sdpa")
+    if current is _varlen_attention_forward:
+        return False
+    _original_attn_fn = current
     if _original_attn_fn is None:
         logger.warning(
             "No 'sdpa' attention function registered; packing patch skipped."

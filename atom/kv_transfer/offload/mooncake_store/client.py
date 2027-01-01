@@ -71,6 +71,11 @@ _ERROR_NAMES = {
 # wait_for_completion; timed on the wall clock).
 BATCH_WAIT_S = 60.0
 
+# Seconds the read lease lasts that a get, or an `exists` that found the key,
+# grants on the master: `--default_kv_lease_ttl=10000`, as the offload README and
+# the ATOMesh launcher start it. The client has no call that reads it.
+READ_LEASE_S = 10.0
+
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
@@ -166,7 +171,8 @@ class MooncakeStoreClient:
     """One ``MooncakeDistributedStore`` set up as a pure, zero-copy client.
 
     Implements :class:`~atom.kv_transfer.offload.kv_store.client.KVStoreClient`
-    with Mooncake's own per-key codes, plus ``put_marker`` and ``remove``.
+    with Mooncake's own per-key codes, plus ``put_marker``, ``remove``,
+    ``remove_many`` and the lease-free ``probe``.
     """
 
     def __init__(
@@ -177,6 +183,7 @@ class MooncakeStoreClient:
         master_server_addr: str,
         protocol: str,
         rdma_devices: str,
+        metrics_port: int | None = None,
     ) -> None:
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
@@ -192,6 +199,16 @@ class MooncakeStoreClient:
             protocol,
             rdma_devices,
             master_server_addr,
+            # Mooncake goes on without the endpoint, with a warning in its own
+            # log, when it cannot listen on the port.
+            **(
+                {}
+                if metrics_port is None
+                else {
+                    "enable_client_http_server": True,
+                    "client_http_port": metrics_port,
+                }
+            ),
         )
         if rc != 0:
             # The client exists from before `setup`, and so does whatever it
@@ -253,6 +270,22 @@ class MooncakeStoreClient:
             require_answer_per_key("Mooncake Store", "batch_is_exist", codes, batch)
             results.extend(int(code) for code in codes)
             self._count("exists", batch, None, codes, failed=lambda code: code < 0)
+        return results
+
+    def probe(self, keys: list[str]) -> list[int]:
+        """:meth:`exists` without the read lease: per key 1, 0 or negative.
+
+        ``batch_probe_key(keys, "none")`` asks the master's ``BatchProbeKey``
+        with no lease mode: a point-in-time answer that leaves every key's
+        lease deadline, and with it its place in the eviction order, as it was.
+        """
+        results: list[int] = []
+        for start in range(0, len(keys), _LOOKUP_BATCH_KEYS):
+            batch = keys[start : start + _LOOKUP_BATCH_KEYS]
+            codes = list(self._store.batch_probe_key(batch, "none", 1))
+            require_answer_per_key("Mooncake Store", "batch_probe_key", codes, batch)
+            results.extend(int(code) for code in codes)
+            self._count("probe", batch, None, codes, failed=lambda code: code < 0)
         return results
 
     def put(
@@ -333,6 +366,19 @@ class MooncakeStoreClient:
     def remove(self, key: str, *, force: bool = False) -> int:
         """Remove one object; ``force`` ignores the read leases lookups grant."""
         return int(self._store.remove(key, force))
+
+    def remove_many(self, keys: list[str], *, force: bool = False) -> list[int]:
+        """Remove each key; per key 0 or a negative code, order kept.
+
+        One ``batch_remove``. Without ``force`` a key under a read lease is
+        refused (OBJECT_HAS_LEASE) and stays.
+        """
+        if not keys:
+            return []
+        codes = [int(code) for code in self._store.batch_remove(list(keys), force)]
+        require_answer_per_key("Mooncake Store", "batch_remove", codes, keys)
+        self._count("remove", keys, None, codes, failed=lambda code: code != 0)
+        return codes
 
     def close(self) -> None:
         store = self.__dict__.pop("_store", None)

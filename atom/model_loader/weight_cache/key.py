@@ -47,6 +47,9 @@ _CONFIG_FIELDS = (
     # How many expert slots a rank holds, and whether its servers move them.
     "eplb_enable",
     "eplb_config.num_redundant_experts",
+    # Whether its servers move the drafter's experts too: a drafter they
+    # moved is held moved, which a launch not placing it would misread.
+    "eplb_config.include_draft_layers",
 )
 # The environment variables that do, under the same rule.
 _ENV_VARS = (
@@ -89,6 +92,8 @@ _ENV_VARS = (
     # Whether loading realigns a fused norm's quantization to the layer after.
     "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
+    # Whether loading gives a Qwen3.8 hyper-connection its MFMA mix record.
+    "ATOM_QWEN4_EXP_HC_MFMA",
     # Read by the MoE method online quantization swaps in while loading.
     "AITER_FLYDSL_USE_HERD",
     "ATOM_MORI_FP4_DISPATCH",

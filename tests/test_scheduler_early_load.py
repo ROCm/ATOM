@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Scheduler._early_load_tier_prefixes.
 
@@ -16,11 +17,8 @@ import pytest
 from conftest import MockConfig
 from test_lmcache_mp import _config, fake_lmcache_modules  # noqa: F401
 from test_lmcache_mp_async_lookup import CHUNK, _Adapter
-from test_lmcache_mp_async_threads import (
-    _driven_client,
-    _PerRequestClient,
-    _wait_until,
-)
+from test_lmcache_mp_async_threads import _driven_client, _PerRequestClient
+from wait_helpers import wait_until
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
@@ -594,10 +592,10 @@ def test_lookup_ready_in_lookup_thread_mode(fake_lmcache_modules):  # noqa: F811
             status=SequenceStatus.WAITING,
         )
         sched.offer_lookups([seq])
-        assert _wait_until(lambda: "1" in client._async_tokens)
+        wait_until(lambda: "1" in client._async_tokens, "the lookup submitted")
         assert not sched.lookup_ready(seq)  # submitted, unanswered
         fake.ready.set()
-        assert _wait_until(lambda: "1" in client._async_hits)
+        wait_until(lambda: "1" in client._async_hits, "the driver's answer")
         assert client.driving
         # No scheduler pump ran: the driver thread alone answered it.
         assert sched.lookup_ready(seq)
@@ -697,7 +695,7 @@ def test_early_loads_in_flight_do_not_use_up_the_probe_budget(monkeypatch, seq_f
         sched._early_load.entries[seq.id] = (seq, 0.0)
         sched.waiting.append(seq)
     sched.waiting.append(seq_factory(list(range(16))))  # a fifth, ready to admit
-    assert sched._can_admit_head_prefill()
+    assert sched._can_admit_head_prefill(sched._prefill_limits())
 
 
 # -- slots, age and failed loads -------------------------------------
@@ -973,6 +971,6 @@ def test_early_loads_in_flight_do_not_spend_the_lookup_bypass_budget(
     early = _parked(sched, seq_factory, sched._prefix_bypass_limit())
     ready = seq_factory(list(range(16)))
     sched.waiting.extend([waiter, *early, ready])
-    assert sched._can_admit_head_prefill()
+    assert sched._can_admit_head_prefill(sched._prefill_limits())
     _, scheduled = sched.schedule()
     assert list(scheduled) == [ready.id]

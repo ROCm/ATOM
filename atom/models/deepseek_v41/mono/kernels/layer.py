@@ -48,7 +48,6 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Int32, Int64
 
-from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import compress as cp
@@ -68,8 +67,6 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     attn_pre_args,
     attn_pre_context,
     attn_pre_smem,
-    lds_struct,
-    lds_union,
     run_attn_pre,
     shard_seam,
 )
@@ -107,6 +104,8 @@ from atom.mono.device.ops import (
     CM_DEV,
     kernel_symbol,
     launcher,
+    lds_struct,
+    lds_union,
     own_kernarg_s32,
     own_kernarg_s64,
     rsrc,
@@ -114,6 +113,7 @@ from atom.mono.device.ops import (
     uniform,
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
+from atom.mono.dsa_indexer import plan as ip
 from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
