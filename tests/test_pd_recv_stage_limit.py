@@ -35,6 +35,8 @@ def consumer(monkeypatch):
         from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
         monkeypatch.setenv("ATOM_PD_RECV_STAGE_LIMIT", str(limit))
+        # The test answers for the stages, as late as a busy machine makes it.
+        monkeypatch.setattr(mc, "STAGE_ACK_MAX_S", 30.0)
         monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "0")
         monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "0")
         monkeypatch.setenv("ATOM_HOST_IP", "192.0.2.2")
@@ -312,77 +314,37 @@ def test_a_failed_stage_passes_the_turn_on_and_fails_only_its_receive(consumer):
     assert out.failed_recving == {"r0"} and out.finished_recving == {"r1"}
 
 
-def test_a_dead_prefill_holds_the_others_for_one_turn(consumer, monkeypatch, caplog):
-    """None of its stages ever reports: the first one's turn runs out, and no other
-    request to it takes one. Those to another prefill go on in turns."""
+def test_a_prefill_that_is_gone_holds_the_others_up_for_a_moment(consumer, monkeypatch):
+    """None of its stages answers: each loses its turn."""
     mc, conn, sent = consumer(1)
-    monkeypatch.setattr(mc, "STAGE_TURN_MAX_S", 0.05)
-    receive(conn, "dead0", "dead1")
-    posting = Posting(conn)
-    assert posting.join() is True
-    assert len(sent) == 2 * STAGES
-    assert len([m for m in caplog.messages if "has not answered" in m]) == 1
-    assert conn._pending_recv_expected["dead0"] == STAGES  # still awaited
-    monkeypatch.setattr(mc, "STAGE_TURN_MAX_S", 30.0)
-    receive(conn, "dead2")
+    monkeypatch.setattr(mc, "STAGE_ACK_MAX_S", 0.005)
+    receive(conn, "gone")
     receive(conn, "alive", host="192.0.2.9")
-    receive(conn, "dead3")
+    assert Posting(conn).join() is True
+    assert [rid for rid, _, _ in sent[:STAGES]] == ["gone"] * STAGES
+    assert conn._pending_recv_expected["gone"] == STAGES  # still awaited
+
+
+def test_how_long_a_turn_lasts_by_itself(consumer, monkeypatch):
+    """A while, and 30 s once its rank has acknowledged; a chunked one as long as set."""
+    mc, conn, sent = consumer(1)
+    monkeypatch.setattr(mc, "STAGE_ACK_MAX_S", 20.0)
+    receive(conn, "r0")
     posting = Posting(conn)
-    settled(sent, 3 * STAGES + 1)  # `alive` waits for the write-done of its first
-    for i in range(STAGES - 1):
-        wait_for(lambda i=i: len(sent) > 3 * STAGES + i)
-        write_done(conn, sent[3 * STAGES + i])
-    assert posting.join() is True  # `dead3` did not wait for the last of `alive`
-
-
-def test_an_answer_speaks_for_its_own_prefill(consumer):
-    mc, conn, _ = consumer(1)
+    settled(sent, 1)
     turns = conn._stage_turns
-    turns.begin(("r0", 1, 0), 0.0, False, ("a",))
-    turns.begin(("r1", 1, 0), 0.0, False, ("b",))
-    turns.heard(("r0", 1, 0))
-    assert turns.free_in(mc.STAGE_TURN_MAX_S, ("b",)) == 0.0
-    assert turns._dead == {("b",)}
-
-
-@pytest.mark.parametrize("answer", [ack, write_done])
-def test_a_prefill_takes_turns_again_once_it_answers(consumer, monkeypatch, answer):
-    """One answer does, whatever else it was asked while it was silent."""
-    mc, conn, sent = consumer(1)
-    monkeypatch.setattr(mc, "STAGE_TURN_MAX_S", 0.05)
-    receive(conn, "r0")
-    assert Posting(conn).join() is True
-    time.sleep(0.06)  # all of them have run out
-    answer(conn, sent[3])
-    monkeypatch.setattr(mc, "STAGE_TURN_MAX_S", 30.0)
-    receive(conn, "r1")
-    Posting(conn)
-    settled(sent, STAGES + 1)
-
-
-def test_a_slow_prefill_is_not_dead(consumer, monkeypatch, caplog):
-    """It acknowledges what it is asked: its turns run out one by one."""
-    mc, conn, sent = consumer(1)
-    monkeypatch.setattr(mc, "STAGE_TURN_MAX_S", 0.05)
-    receive(conn, "r0")
-    posting = Posting(conn)
-    for i in range(STAGES):
-        wait_for(lambda i=i: len(sent) > i)
-        assert len(sent) == i + 1
-        ack(conn, sent[i])
-    assert posting.join() is True
-    assert not [r for r in caplog.records if r.levelname == "ERROR"]
-
-
-def test_the_ranks_of_another_dp_replica_are_not_dead_with_one(consumer, monkeypatch):
-    mc, conn, sent = consumer(1)
-    monkeypatch.setattr(mc, "STAGE_TURN_MAX_S", 0.05)
-    receive(conn, "r0")
-    assert Posting(conn).join() is True
-    monkeypatch.setattr(mc, "STAGE_TURN_MAX_S", 30.0)
-    receive(conn, "r1", dp_rank=1)
-    Posting(conn)
-    settled(sent, STAGES + 1)
+    ((end, _),) = turns._open.values()
+    began = end - 20.0
+    ack(conn, sent[0])
+    assert turns.free_in(began + 29.0) == pytest.approx(1.0)
+    conn.close()
+    assert posting.join() is False
+    assert turns.free_in(began + 31.0) == 0.0
+    turns.chunked_turn_s = 0.25
+    turns.begin(("r1", 7, 0), 100.0, chunked=True)
+    turns.acknowledged(("r1", 7, 0))
+    turns.acknowledged(("r1", 7, 1))  # one whose turn is over, or never was
+    assert turns.free_in(100.0) == 0.25 and turns.free_in(100.25) == 0.0
 
 
 def test_an_expired_receive_gives_its_turn_back(consumer):
