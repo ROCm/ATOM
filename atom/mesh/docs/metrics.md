@@ -119,9 +119,9 @@ Defaults are the CLI defaults.
 | | `no_tokens` | The request has no tokens: no worker. | |
 | `dp_sticky` | `hit`, `new`, `inherit`, `rebind`, `expired`, `rebalance` | See [session affinity](#session-affinity). | |
 | | `no_session` | No session key: the least-loaded worker (in a prefill pool, the least prefill load). | |
-| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
-| | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
-| | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
+| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless what its engine loads from its store is not known |
+| | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless what its engine loads from its store is not known |
+| | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless what its engine loads from its store is not known |
 | | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
@@ -347,6 +347,11 @@ the policy chose, because DP ranks keep separate KV caches; under
 between planning and reservation.
 `kind="actual"` repeats the engine count for exactly those requests, so
 `estimated` and `actual` compare like for like.
+`agentic` estimates what the selected worker holds on its device and loads
+from its store, at one token each whatever the store's weight: the weight
+ranks the workers, and an engine reports a token it loaded cached like any
+other. Its decision has no estimate where `cache_aware`'s has none: what the
+engine loads from its store is not known.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine
@@ -361,9 +366,9 @@ negative one means the engine reused more than predicted.
 
 ### Store lookups
 
-With `--kv-storage-weight` above 0, `cache_aware` asks each Mooncake Store its
-candidate workers read what it holds of the prompt, by ATOM's keys, before
-choosing. `result` says how a lookup ended:
+With `--kv-storage-weight` above 0, `cache_aware` and `agentic` ask each Mooncake
+Store their candidate workers read what it holds of the prompt, by ATOM's keys,
+before choosing. `result` says how a lookup ended:
 
 - `skipped`: not asked, as the engine would load nothing past the device
   cache's hit even if the store held the whole prompt.

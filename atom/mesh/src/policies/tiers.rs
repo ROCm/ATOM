@@ -43,6 +43,19 @@ impl KvTiers {
         &self.weights
     }
 
+    /// These tiers with a worker's share group counting for nothing, whatever
+    /// `--kv-share-weight` is: the index leaves the groups out of its walk, and a store
+    /// is asked for what it adds to the worker's own device cache.
+    pub(crate) fn without_shared(&self) -> Self {
+        Self {
+            weights: TierWeights {
+                shared: 0.0,
+                ..self.weights
+            },
+            ..self.clone()
+        }
+    }
+
     /// What each worker's engine will take the leading tokens of `tokens` from, in the
     /// order of `workers`; None for a worker the index knows nothing of. A tier the weights
     /// count for nothing is not asked, and holds no tokens: the index leaves it out of its
@@ -57,11 +70,6 @@ impl KvTiers {
             ask_stores(stores, tokens, workers, &mut hits).await;
         }
         hits
-    }
-
-    /// The KV event index alone, for a policy that counts a worker's device cache only.
-    pub(crate) fn index(&self) -> Arc<dyn PrefixMatchProvider> {
-        self.index.clone()
     }
 
     /// Predicts that `worker` will hold `tokens`, routed to it.
