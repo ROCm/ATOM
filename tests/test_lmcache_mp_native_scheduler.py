@@ -3,6 +3,7 @@
 """Native-state MP admission and PAGE-image lifetime contracts."""
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -1849,3 +1850,15 @@ def test_loadable_tier_hit_passes_through_the_shell_and_the_composite():
     assert MultiConnectorScheduler.loadable_tier_hit(composite, seq, 8) == 16
     composite._load_owner = lambda seq: None
     assert MultiConnectorScheduler.loadable_tier_hit(composite, seq, 8) == 0
+
+
+def test_no_context_cap_no_tier_probe(monkeypatch):
+    engine, connector, _, delayer = _switched_engine(monkeypatch)
+    delayer.allow = True
+    probe = MagicMock(return_value=0)
+    monkeypatch.setattr(connector._require_impl(), "loadable_tier_hit", probe)
+    for start in (0, 100):
+        engine.add(Sequence(list(range(start, start + 24)), 4, has_per_req_cache=True))
+    for _ in range(3):
+        engine.schedule()
+    probe.assert_not_called()

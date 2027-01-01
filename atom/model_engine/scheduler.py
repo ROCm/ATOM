@@ -3868,16 +3868,16 @@ class Scheduler:
 
             # One that parks for a load computes nothing in this step. The
             # decision says so of every tier hit, also of one HBM serves as far.
-            if not (
-                needs_remote_load
-                and self.kv_connector.loadable_tier_hit(
-                    seq, num_cached_blocks * self.block_manager.hash_block_size
-                )
-            ) and self.context_cap.exceeds(
+            if self.context_cap.exceeds(
                 self.block_manager.hash_block_size,
                 scheduled_seqs,
                 num_scheduled_tokens,
                 start + chunk,
+            ) and not (
+                needs_remote_load
+                and self.kv_connector.loadable_tier_hit(
+                    seq, num_cached_blocks * self.block_manager.hash_block_size
+                )
             ):
                 # Back at the head after the pass; those behind are still tried.
                 prefix_waiters.append(seq)
