@@ -718,6 +718,9 @@ class ShortestFirstOrder(ArrivalOrder):
         if waiter is not None:
             # From where the forward starts, below the load's end on a replay.
             return seq.num_tokens - waiter[1], False
+        if seq.offload_load_failed:
+            # Its blocks went with the load, which the connector does not repeat.
+            self._answers[seq] = seq.offload_joint.kv_prefix_tokens = 0
         bm = sched.block_manager
         # No room for it now: `_Room` finds that out as well.
         hit = max(0, bm.can_allocate_memoized(seq)) * bm.hash_block_size
@@ -727,16 +730,20 @@ class ShortestFirstOrder(ArrivalOrder):
         ):
             return None
         chunk = sched.kv_connector.chunk_size
-        # Admission lowers what HBM holds to a whole chunk and loads from there, but
-        # for a state that only a checkpoint restores (`lower_hit_to_chunk`).
-        lowers = not seq.has_per_req_cache or bm.state.transfer.replays
-        # A hit that HBM covers, or too small for the connector, is computed.
-        loads = tier_load_tokens(
-            chunk_floor(hit, chunk) if lowers else hit,
-            held,
-            chunk,
-            sched.config.offload_min_load_tokens or 0,
-        )
+        if seq.has_per_req_cache and bm.state_offload is not None:
+            # State and KV come together, however little KV that is (`tier_reach`).
+            loads = held > hit
+        else:
+            # Admission lowers what HBM holds to a whole chunk and loads from there,
+            # but for a state that only a checkpoint restores (`lower_hit_to_chunk`).
+            lowers = not seq.has_per_req_cache or bm.state.transfer.replays
+            # A hit that HBM covers, or too small for the connector, is computed.
+            loads = tier_load_tokens(
+                chunk_floor(hit, chunk) if lowers else hit,
+                held,
+                chunk,
+                sched.config.offload_min_load_tokens or 0,
+            )
         start = (
             sched._resume_start_after_tier_load(seq, held)
             if loads
