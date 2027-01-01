@@ -944,7 +944,7 @@ flowchart LR
 
     subgraph WORK["WORKER · one per TP rank"]
         direction TB
-        LK["LookupServer<br/>(rank 0 authoritative)"]
+        LK["LookupServer<br/>(the shortest hit of all ranks counts)"]
         SL["start_load_kv() — enqueue work<br/>DSV4 snapshots SLOT before return"]
         CE["CacheEngine.retrieve() / .store()<br/>BlockGPUConnector + DenseKVByteCodec"]
         SL --> CE
@@ -1062,7 +1062,7 @@ Active SLOT directly and later native checkpoints again use PAGE units.
 Runs in the EngineCore process. It decides **what** to load/save; it never
 touches GPU memory.
 
-- **`get_num_new_matched_tokens(seq)`** — on a new request, queries the worker's
+- **`get_num_new_matched_tokens(seq)`** — on a new request, queries every rank's
   `LookupServer` over ZMQ for how many prompt tokens LMCache holds. The query is
   the expensive part (prompt copy, chunk hashing, blocking round trip on the
   scheduler thread) and the call runs *before* allocation, so a request that
@@ -1104,7 +1104,7 @@ Runs in each TP-rank worker. It does the actual byte movement.
 
 - **`register_kv_caches`** — builds `DenseKVByteCodec` for dense KV or one
   `DSV4PageSlotCodec` for DSV4 PAGE and SLOT regions, then creates the LMCache
-  engine and (on rank 0) the `LookupServer`. Stateful PAGE registration also
+  engine and this rank's `LookupServer`. Stateful PAGE registration also
   requires complete SLOT geometry and creates its checkpoint codec/store,
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
@@ -1131,12 +1131,12 @@ Runs in each TP-rank worker. It does the actual byte movement.
 Following one request end to end ties the pieces together:
 
 1. **Lookup.** A new request arrives; the scheduler's
-   `get_num_new_matched_tokens` asks the rank-0 `LookupServer` over ZMQ how many
-   prompt tokens LMCache holds — once per request, not once per step: if
-   allocation fails the request comes back at the same frontier and the
-   remembered hit answers it (see the scheduler-side description above). If that
-   hit exceeds the HBM prefix cache, it records a `LoadSpec` and **parks** the
-   sequence in `WAITING_FOR_REMOTE_KVS`.
+   `get_num_new_matched_tokens` asks every rank's `LookupServer` over ZMQ how many
+   prompt tokens LMCache holds, and takes the shortest answer — once per request,
+   not once per step: if allocation fails the request comes back at the same
+   frontier and the remembered hit answers it (see the scheduler-side description
+   above). If that hit exceeds the HBM prefix cache, it records a `LoadSpec` and
+   **parks** the sequence in `WAITING_FOR_REMOTE_KVS`.
 2. **Decide.** After blocks are allocated, `_decide_load_after_alloc` re-checks the
    *real* HBM floor and chooses load vs. recompute (see
    [When Does a Reload Actually Happen?](#when-does-a-reload-actually-happen)).
@@ -1608,11 +1608,13 @@ corrupt write:
 
 ## TP > 1 Notes
 
-- **Lookup is rank-0-authoritative** (`cfg.lookup_server_worker_ids = [0]`). The
-  connector saves on **all** ranks in lockstep, so rank 0's "is it offloaded?"
-  answer is correct for the whole group; each rank then loads its own KV shard.
-  Without this, the client took `min()` over per-rank lookups and a single rank
-  returning 0 made the scheduler always recompute.
+- **Every rank answers a lookup, and the shortest hit counts**
+  (`cfg.lookup_server_worker_ids = []`). Each rank loads its own KV shard from its
+  own pool, and each pool evicts on its own. A prefix that one rank has evicted
+  cannot be restored, whatever rank 0 still holds, so one rank that answers 0 makes
+  the scheduler recompute. The lookup also pins the chunks and refreshes their LRU
+  order on every rank that it asks. `LMCACHE_LOOKUP_SERVER_WORKER_IDS` limits it to
+  the ranks it names.
 - **Load is all-or-nothing.** If any rank's shard is missing, `_do_load_req`
   reports `failed_loading` and the scheduler recomputes — no half-loaded state.
 - **AOS1 is rank-local.** Its key and header contain TP size/rank, and its
@@ -1795,9 +1797,9 @@ env var. This per-thread isolation is exactly why load and save never contend.
 ### `config.py` & `metadata.py` — wiring and descriptors
 
 - **`config.py`** — `build_lmcache_config()` reads `LMCACHE_*` env, forces
-  `use_gds=False` (cufile hangs without NVMe-GDS hardware), and sets
-  `lookup_server_worker_ids=[0]` so rank 0 is the authoritative lookup answerer at
-  TP>1. `build_lmcache_metadata()` fills `kv_shape` from `hf_config` and pins a
+  `use_gds=False` (cufile hangs without NVMe-GDS hardware), and lets every rank
+  answer a lookup unless `lookup_server_worker_ids` is set.
+  `build_lmcache_metadata()` fills `kv_shape` from `hf_config` and pins a
   shared `engine_id` so the scheduler's lookup client and the workers' lookup
   servers derive the **same** ZMQ socket path, one per server
   (`server_instance_id`) and DP rank.
@@ -1844,7 +1846,6 @@ LMCache version, these are what to re-check.**
 | **`DSV4CheckpointCodec` / `DSV4CheckpointStore`** | *(separate request-state checkpoint)* | Request state is one boundary snapshot, not token-chunked PAGE data | AOS1 uses the engine's `StorageManager` directly; it does not replace or fork `LMCacheEngine.store/retrieve` |
 | `engine.fmt = opaque_record_format()` (`EC_TD`) + `post_init()` | the format LMCache would pick for allocation | Each opaque uint8 blob has shape `(1, nbytes)` so allocator and cleanup share a valid record dimension; token coverage comes from the token database | `_offload_common.py` `build_offload_engine`; the record itself is defined in `metadata.py` |
 | `get_or_create(…, lambda t,s: None, lambda o,s: o)` | LMCache's trailing token-processing / output-transform callbacks | We don't use LMCache's token-shaping hooks — our codec moves raw bytes | Passed as no-op / identity callables |
-| `cfg.lookup_server_worker_ids = [0]` | default: every rank answers lookup, client takes `min()` | At TP>1 a non-rank-0 shard returning 0 would zero out a real hit; rank 0 is made authoritative | `config.py` (see [TP > 1 Notes](#tp--1-notes)) |
 | `cfg.use_gds = False` | LMCache may enable cufile GDS | cufile init hangs without NVMe-GDS hardware here | `config.py` |
 | `StateByteCodec.touch` | `LocalCPUBackend.touch_cache()` after `contains(pin=True)` | A pin needs a paired unpin, and `keys_in_request` belongs to the concurrent KV lookup | `cache_policy.update_on_hit(key, hot_cache)` under `cpu_lock`, resolved once at bind; if one is missing it warns and touches only confirm presence |
 
@@ -2116,13 +2117,15 @@ Common diagnostics:
   `block_regions`, or startup rejected incomplete PAGE/SLOT geometry, PP, or
   an invalid staging count. Treat startup exceptions as
   configuration errors; do not force PAGE-only stateful operation.
-- **`SLOT sidecar load missing`:** PAGE may exist, but the boundary is not
-  restorable. Expected causes include a failed earlier sidecar save and
-  scheduler restart (version-1 discovery is session-local). Recompute is the
-  correct outcome.
-- **Fingerprint, TP, boundary, payload-size, or CRC failure:** the object is
-  stale, from different geometry/rank, truncated, or corrupt. Start a fresh
-  cache generation; do not bypass validation.
+- **`SLOT sidecar load failed` with `reason=sidecar_unavailable`:** PAGE was
+  loaded, but the tier has evicted the boundary's sidecar, or the sidecar failed
+  validation and was dropped. Recompute is the correct outcome. (A boundary whose
+  sidecar save failed, or that an earlier scheduler stored, is not offered for a
+  load at all: version-1 discovery is session-local.)
+- **Fingerprint, TP, boundary, payload-size, or CRC failure:** the log does not
+  name the failed check; the load ends with `reason=sidecar_unavailable`, as
+  above. The object is stale, from different geometry/rank, truncated, or
+  corrupt. Start a fresh cache generation; do not bypass validation.
 - **`SLOT sidecar load failed` with `reason=staging_or_submission`, or `SLOT
   sidecar save failed` with `reason=no_staging_row`:** no full-SLOT row is free;
   `held_by` says what holds them (`loads`, `saves` or `loads+saves`). PAGE save
