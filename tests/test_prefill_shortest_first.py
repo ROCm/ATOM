@@ -172,6 +172,12 @@ def _step(sched):
     return taken
 
 
+def _left(sched, seq):
+    """What `seq` has to compute, and whether it loads first."""
+    left, _, loads = sched.prefill_order._left(sched, seq)
+    return left, loads
+
+
 def _land(sched, seq):
     """The tier load of `seq` is done."""
     seq.offload_loaded_tokens = sched.kv_connector.hits[seq.id]
@@ -597,7 +603,7 @@ def test_a_landed_load_is_sized_from_where_its_forward_starts(monkeypatch, seq_f
     sched = _sched(monkeypatch)
     seq = _add(sched, seq_factory, 1000, 1040)
     monkeypatch.setattr(sched, "_tier_waiter_resume", lambda _: (1024, 896))
-    assert sched.prefill_order._left(sched, seq) == (144, False)
+    assert _left(sched, seq) == (144, False)
 
 
 def test_room_for_images_once_a_second_request_has_its_place(monkeypatch, seq_factory):
@@ -669,10 +675,10 @@ def test_a_hit_too_small_to_load_is_computed(monkeypatch, seq_factory):
     seq = _add(sched, seq_factory, 1000, 256)
     seq.offload_joint.kv_prefix_tokens = 64
     sched.prefill_order.on_tier_answer(sched, seq)
-    assert sched.prefill_order._left(sched, seq) == (256, False)
+    assert _left(sched, seq) == (256, False)
     seq.offload_joint.kv_prefix_tokens = 128
     sched.prefill_order.on_tier_answer(sched, seq)
-    assert sched.prefill_order._left(sched, seq) == (128, True)
+    assert _left(sched, seq) == (128, True)
 
 
 def test_a_pending_send_counts_as_kv_in_the_pool(monkeypatch, seq_factory):
@@ -941,6 +947,39 @@ def test_a_prompt_that_runs_whole_is_not_counted_as_cut(monkeypatch, seq_factory
     assert _step(sched) == [(whole, 230)]
 
 
+def test_the_rows_a_prompt_in_progress_replays_count(monkeypatch, seq_factory):
+    """Its last forward starts 64 tokens below what it has, 214 rows for the 150 it
+    lacks: not all fit, and the short request goes first."""
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 406)
+    assert _step(sched) == [(a, 256)]
+    monkeypatch.setattr(
+        sched.block_manager,
+        "replay_start",
+        lambda seq, start, hit: start - 64 * (seq is a),
+    )
+    short = _add(sched, seq_factory, 20_000, 60)
+    assert _step(sched) == [(short, 60), (a, 192)]
+
+
+def test_replayed_rows_ride_on_top_of_the_cap(monkeypatch, seq_factory):
+    """A prompt in progress at 64, inside a replay that ends at 192, asks for 128 rows
+    and its cap of 64. A waiting one whose hit of 128 starts at 64 asks for 64 and 64.
+    """
+    sched = _sched(monkeypatch, long_prefill_token_threshold=64)
+    order, bm = sched.prefill_order, sched.block_manager
+    a = _add(sched, seq_factory, 1000, 2000)
+    assert _step(sched) == [(a, 64)]
+    a.replay = SimpleNamespace(until=192, rebuilds=False, start=0)
+    _add(sched, seq_factory, 20_000, 64)
+    order.resume(sched, {}, [], 0, 0, 256)
+    assert order._deferred == [a]  # together they fill the step
+    seq = _add(sched, seq_factory, 30_000, 1000)
+    monkeypatch.setattr(bm, "can_allocate_memoized", lambda *_: 32)
+    monkeypatch.setattr(bm, "replay_start", lambda seq, start, hit: start - 64 * hit)
+    assert order._left(sched, seq) == (936, 128, False)
+
+
 def test_a_hit_without_a_state_image_is_computed_in_its_turn(monkeypatch, seq_factory):
     """The tier has the KV of a prefix and no state to resume it from: nothing is
     loaded, and the long prompt goes behind the short one."""
@@ -959,10 +998,10 @@ def test_a_state_is_loaded_with_however_little_kv(monkeypatch, seq_factory):
     sched.kv_connector.chunk_size = sched.config.offload_min_load_tokens = 256
     seq = _add(sched, seq_factory, 1000, 384)
     sched.prefill_order._answers[seq] = 0.0, 192
-    assert sched.prefill_order._left(sched, seq) == (384, False)
+    assert _left(sched, seq) == (384, False)
     bm = sched.block_manager
     seq.has_per_req_cache, bm.state_offload = True, object()
-    assert sched.prefill_order._left(sched, seq) == (192, True)
+    assert _left(sched, seq) == (192, True)
     # All of that KV is in HBM: the state alone may still have to be loaded.
     sched.prefill_order._answers[seq] = 0.0, 0
     monkeypatch.setattr(bm, "can_allocate_memoized", lambda *_: 48)
@@ -970,7 +1009,7 @@ def test_a_state_is_loaded_with_however_little_kv(monkeypatch, seq_factory):
         monkeypatch.setattr(
             bm, "state_off_hbm", lambda _, n, off=off_hbm: off and n == 48
         )
-        assert sched.prefill_order._left(sched, seq) == (192, off_hbm)
+        assert _left(sched, seq) == (192, off_hbm)
 
 
 def test_one_whose_load_failed_is_ordered_by_what_it_computes(monkeypatch, seq_factory):
@@ -1056,12 +1095,12 @@ def test_a_load_is_measured_from_the_chunk_hbm_ends_in(monkeypatch, seq_factory)
     seq.offload_joint.kv_prefix_tokens = 24
     sched.prefill_order.on_tier_answer(sched, seq)
     monkeypatch.setattr(sched.block_manager, "can_allocate_memoized", lambda *_: 3)
-    assert sched.prefill_order._left(sched, seq) == (40, True)
+    assert _left(sched, seq) == (40, True)
     seq.has_per_req_cache = True  # admission cannot lower the state's checkpoint
-    assert sched.prefill_order._left(sched, seq) == (52, False)
+    assert _left(sched, seq) == (52, False)
     # A state that is rebuilt by replay can be: it runs the last 4 loaded again.
     sched.block_manager.state.transfer = StateTransfer(kind=REPLAY)
-    assert sched.prefill_order._left(sched, seq) == (44, True)
+    assert _left(sched, seq) == (44, True)
 
 
 AHEAD = "ATOM_PREFILL_LOAD_AHEAD_TOKENS"
