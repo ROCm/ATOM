@@ -357,10 +357,9 @@ required/named `tool_choice` still applies.
   `{"backend": "llguidance", "formats": ["json_object", "json_schema"]}`. A
   request can still be refused at admission on a topology that cannot run it.
 
-The V4.1 adapter advertises `low`, `high`, and `max` thinking effort. The output
-cap is also bounded by its 393,216-token API limit. Returning model metadata does
-not qualify inference at that context length; context retrieval and capacity
-need their own acceptance tests.
+The V4.1 adapter advertises `low`, `high`, and `max` thinking effort. Returning
+model metadata does not qualify inference at the advertised context length;
+context retrieval and capacity need their own acceptance tests.
 
 ## Flash and web search
 

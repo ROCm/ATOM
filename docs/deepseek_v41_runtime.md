@@ -231,7 +231,14 @@ this rank's heads and reads their rows (`engram_snapshot`'s `gather`), and
 staging publishes them on the compute stream (`EngramStaging.start`). A forked
 lookup (a prefill overlapping the early layers, and the vLLM plugin's every
 step) hashes the row ids in the snapshot and reads them with the UVA gather on
-the side stream. A step the decode round serves only advances the cursor.
+the side stream. Under TP with the private collective the all-gather has to
+take the same place among the forward's TP collectives on every rank
+(unordered, the two deadlock the group). So only the lookup forks: `start`
+leaves the all-gather to the step's first `consume` (the first Engram layer),
+which waits for the lookup and issues it on the compute stream, ahead of that
+layer's TP collectives. Every path takes it there: eager and token-graph
+prefill, decode, and the vLLM plugin. A step the decode round serves only
+advances the cursor.
 
 ## Verify steps
 
@@ -434,7 +441,8 @@ attention and FFN through layer 39 -- records once per bucket as a `ReqGraph`
 with no Python; any other `running_bs`, a step with image rows, an FP8 index
 plane, or a decoder reading a selection carried off the encoder runs the same
 layout eagerly. The runner records the buckets after the token graphs
-(`ModelRunner._record_prefill_req_graphs`).
+(`ModelRunner._record_prefill_req_graphs`), and none on a decode instance
+(`ModelRunner._records_prefill_graphs`).
 
 Under DP attention a prefill replays too. The decoder's MoE collectives are
 sized by every rank's rows, which a tail changes. `running_bs` is the group's,
