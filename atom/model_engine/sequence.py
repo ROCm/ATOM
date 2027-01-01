@@ -225,6 +225,10 @@ class OffloadJointRecord:
     # `kv_prefix_tokens`. Asked only where a bounded replay could use it
     # (`Sequence.replay_kv_load`). 0 = not asked or not answered.
     kv_only_tokens: int = 0
+    # `kv_prefix_tokens` when the hit ends in a Store tail object
+    # (``ATOM_STORE_PROMPT_TAIL``): inside a chunk, whose object the KV leg
+    # loads whole. 0 = the hit is whole chunks. Set with `kv_prefix_tokens`.
+    kv_tail_end: int = 0
     # The boundary both legs of a joint load are aimed at, or 0. Chosen by
     # `can_allocate`: the rightmost checkpoint rung the LMCache KV prefix
     # covers. An aligned hit leaves `num_cached_tokens` at the HBM prefix

@@ -37,6 +37,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import (  # noqa: F401  # re-ex
     monotonic_clock_id,
     pause_lookups,
     prompt_chunk_hashes,
+    tail_chunk_hashes,
 )
 from atom.kv_transfer.offload.lookup_client import LookupPinStatus
 from atom.kv_transfer.offload.metadata import LoadSpec
@@ -54,7 +55,9 @@ from atom.kv_transfer.offload.mooncake_store.config import (
 from atom.kv_transfer.offload.mooncake_store.keys import (
     DIGEST_BYTES,
     STORE_TAINT_KEY,
+    chunk_digest,
     store_namespace,
+    tail_digest,
 )
 from atom.model_engine.sequence import SequenceStatus
 from atom.utils import envs
@@ -205,6 +208,12 @@ class _StoreLookup(StoreLookupBase):
         self.image_probes = 0
         self.image_keys_leased = 0
         self.image_fallbacks = 0
+        # ATOM_STORE_PROMPT_TAIL: the hash block a tail ends on, 0 for off (set
+        # by the state tier's scheduler); tail asks, tails found, their tokens.
+        self.prompt_tail_block = 0
+        self.tail_probes = 0
+        self.tail_hits = 0
+        self.tail_tokens = 0
         # Hole key -> (first, last) time.monotonic() it was seen truncating a hit.
         self._holes: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._next_coevict_warning_at = 0.0
@@ -233,7 +242,68 @@ class _StoreLookup(StoreLookupBase):
             )
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
-        """Tokens of ``seq``'s prompt prefix the Store holds on every rank.
+        """Tokens of ``seq``'s prompt prefix the Store holds on every rank:
+        whole chunks (`_lookup_chunks`), then a tail object past them
+        (`_with_tail`)."""
+        hit = self._lookup_chunks(seq, lookup_id)
+        if hit is None or not self.prompt_tail_block:
+            return hit
+        return self._with_tail(seq, hit, lookup_id)
+
+    def _with_tail(self, seq: Any, hit: int, lookup_id: str | None) -> int:
+        """``hit`` extended by the longest tail object every rank holds in the
+        chunk the hit stops at (``ATOM_STORE_PROMPT_TAIL``), with the state
+        images at the tails' ends, in one more RPC.
+
+        A tail ends on the hash-block grid and short of this prompt's end, so a
+        hit with one is never a whole number of chunks, nor the whole prompt.
+        No tail is asked for in the first chunk: an anchor under one chunk is
+        never floored, and never stored as a tail.
+        """
+        chunk, step = self._chunk_tokens, self.prompt_tail_block
+        index, num_prompt = hit // chunk, int(seq.num_prompt_tokens)
+        start = index * chunk
+        # Deepest first.
+        ends = [
+            start + n for n in range(chunk - step, 0, -step) if start + n < num_prompt
+        ]
+        if not index or hit % chunk or not ends:
+            return hit
+        link = chunk_digest(prompt_chunk_hashes(seq, chunk), index - 1)
+        tails = b"".join(tail_digest(link, seq.token_ids[start:end]) for end in ends)
+        keys = self._rank_keys(tails, 0, len(ends))
+        probe = self.image_probe
+        images, image_keys, image_end = (
+            probe.keys_at(seq, ends) if probe is not None else ([], [], {})
+        )
+        self.tail_probes += 1
+        merged = self._ask(keys + image_keys, len(ends))
+        if merged is None:
+            return hit
+        n = len(ends)
+        held = [
+            end
+            for k, end in enumerate(ends)
+            if all(merged[rank * n + k] == 1 for rank in range(self._world))
+        ]
+        if not held:
+            return hit
+        end = held[0]
+        self.tail_hits += 1
+        self.tail_tokens += end - start
+        if probe is not None and lookup_id is not None:
+            found = [
+                h
+                for h in probe.present(images, merged[len(keys) :])
+                if image_end[h] <= end
+            ]
+            with self._found_lock:  # shallowest first, after the chunks' images
+                self._found_images.setdefault(lookup_id, []).extend(found[::-1])
+        return end
+
+    def _lookup_chunks(self, seq: Any, lookup_id: str | None = None) -> int | None:
+        """Tokens of ``seq``'s prompt prefix the Store holds on every rank, in
+        whole chunks.
 
         None, not 0, when the Store did not answer -- no pool reached, or the
         keys no pool answered decide the hit: the scheduler retries a
@@ -642,6 +712,13 @@ class _StoreLookup(StoreLookupBase):
                 self.image_keys_leased,
                 self.image_fallbacks,
             )
+        if self.prompt_tail_block and self._next_stats_at != logged_at:
+            logger.info(
+                "[OFFLOAD-LOOKUP-STATS] tail_probes=%d tail_hits=%d tail_tokens=%d",
+                self.tail_probes,
+                self.tail_hits,
+                self.tail_tokens,
+            )
         if self._coevict and self._next_stats_at != logged_at:
             with self._coevict_lock:
                 counts = (
@@ -673,8 +750,17 @@ class _StoreLookup(StoreLookupBase):
 
     def renewal(self, seq: Any, start: int, end: int) -> Callable[[], int]:
         """`renew` as a call another thread may make: it reads nothing of ``seq``."""
-        hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
+        hashes = self._load_hashes(seq)
         return functools.partial(self._renew_chunks, hashes, start, end)
+
+    def _load_hashes(self, seq: Any) -> bytes:
+        """The chain a load of ``seq`` reads: the prompt's, its last digest a
+        tail's when the hit ends in one (`kv_store.scheduler.load_chunk_hashes`)."""
+        joint = getattr(seq, "offload_joint", None)
+        tail_end = int(getattr(joint, "kv_tail_end", 0) or 0)
+        if tail_end % self._chunk_tokens:
+            return tail_chunk_hashes(seq, self._chunk_tokens, tail_end)
+        return prompt_chunk_hashes(seq, self._chunk_tokens)
 
     def _renew_chunks(self, hashes: bytes, start: int, end: int) -> int:
         first = int(start) // self._chunk_tokens
@@ -689,7 +775,7 @@ class _StoreLookup(StoreLookupBase):
     def renew_key_snapshot(self, seq: Any, start: int, end: int) -> tuple[str, ...]:
         """Snapshot keys on the scheduler thread before background renewal."""
         # `_renew_chunks`' range math.
-        hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
+        hashes = self._load_hashes(seq)
         first = int(start) // self._chunk_tokens
         last = min(int(end) // self._chunk_tokens, len(hashes) // DIGEST_BYTES)
         return tuple(self._rank_keys(hashes, first, last))

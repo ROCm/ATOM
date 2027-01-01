@@ -30,6 +30,7 @@ from atom.kv_transfer.offload.kv_store.keys import (
     chunk_digest,
     chunk_hash_chain,
     rank_key_prefix,
+    tail_digest,
 )
 from atom.kv_transfer.offload.lookup_client import LookupClient
 from atom.kv_transfer.offload.metadata import LMCacheReqMeta, LoadSpec, SaveSpec
@@ -150,6 +151,46 @@ def prompt_chunk_hashes(seq: Any, chunk_tokens: int) -> bytes:
     )
     seq._kv_store_chunk_hashes = hashes
     return hashes
+
+
+def tail_chunk_hashes(seq: Any, chunk_tokens: int, tail_end: int) -> bytes:
+    """The chain of a load or save that ends in a prompt tail at ``tail_end``
+    tokens (``ATOM_STORE_PROMPT_TAIL``): the whole chunks below it, then the
+    tail's digest in place of the chunk covering it.
+
+    The tail object is one chunk's size: its first ``tail_end % chunk_tokens``
+    tokens are the tail, the rest is whatever the saving request's blocks held,
+    which a load writes only into blocks its forward computes again.
+    """
+    index = int(tail_end) // int(chunk_tokens)
+    hashes = prompt_chunk_hashes(seq, chunk_tokens)[: index * DIGEST_BYTES]
+    link = (
+        hashes[-DIGEST_BYTES:]
+        if index
+        else chain_seed(getattr(seq, "cache_seed", None))
+    )
+    start = index * int(chunk_tokens)
+    return hashes + tail_digest(link, seq.token_ids[start : int(tail_end)])
+
+
+def load_chunk_hashes(seq: Any, chunk_tokens: int) -> bytes:
+    """`prompt_chunk_hashes`, unless the lookup's hit ends in a tail
+    (`OffloadJointRecord.kv_tail_end`): then `tail_chunk_hashes` up to it."""
+    joint = getattr(seq, "offload_joint", None)
+    tail_end = int(getattr(joint, "kv_tail_end", 0) or 0)
+    if tail_end % int(chunk_tokens):
+        return tail_chunk_hashes(seq, chunk_tokens, tail_end)
+    return prompt_chunk_hashes(seq, chunk_tokens)
+
+
+def _cover_blocks(block_ids: list[int], blocks: int) -> list[int]:
+    """``block_ids`` long enough for ``blocks`` blocks: a tail object's chunk
+    can run past the prompt's last block, which stands in for the rest (it
+    lies past the tail, where a load's forward writes again)."""
+    block_ids = list(block_ids)
+    if block_ids and len(block_ids) < blocks:
+        block_ids += [block_ids[-1]] * (blocks - len(block_ids))
+    return block_ids
 
 
 class StoreLookupBase(LookupClient):
@@ -308,6 +349,63 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
     def _lookup_starting(self, sid: str) -> None:
         """Called right before the store is asked about request ``sid``."""
 
+    # -- ATOM_STORE_PROMPT_TAIL ---------------------------------------------
+    # Set by a backend whose engine resumes at a prompt-end anchor between two
+    # chunk boundaries (the Mooncake Store state tier).
+    _prompt_tail = False
+
+    def _prompt_tail_end(self, seq: Any) -> int:
+        """Where this request's own tail ends, or 0: its prompt-end anchor
+        (`BlockManager._record_checkpoint_end`) when it lies inside a chunk
+        that runs past the prompt, so no whole chunk of this prompt holds it.
+        Any other anchor is on the chunk grid or under one chunk."""
+        if not self._prompt_tail:
+            return 0
+        end = int(getattr(seq, "checkpoint_end_pos", 0) or 0)
+        chunk = self.chunk_size
+        if end < chunk or not end % chunk:
+            return 0
+        if -(-end // chunk) * chunk <= int(seq.num_prompt_tokens):
+            return 0
+        return end
+
+    def _is_tail_hit(self, hit: int, num_prompt: int) -> bool:
+        """A lookup hit that ends in a tail object (`_StoreLookup` reports one
+        only short of the prompt's end): never a whole number of chunks."""
+        return self._prompt_tail and bool(hit % self.chunk_size) and hit < num_prompt
+
+    def _loadable_hit(self, hit: int, num_prompt: int) -> int:
+        if self._is_tail_hit(hit, num_prompt):
+            return int(hit)
+        return super()._loadable_hit(hit, num_prompt)
+
+    def _get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:
+        joint = getattr(seq, "offload_joint", None)
+        if self._prompt_tail and joint is not None:
+            joint.kv_tail_end = 0  # set again below for this answer only
+        return super()._get_num_new_matched_tokens(seq)
+
+    def _answer_from_tier_hit(self, seq: Any, sid: str, hit: int) -> tuple[int, bool]:
+        matched = super()._answer_from_tier_hit(seq, sid, hit)
+        joint = getattr(seq, "offload_joint", None)
+        if (
+            matched[0]
+            and joint is not None
+            and self._is_tail_hit(hit, int(seq.num_prompt_tokens))
+        ):
+            joint.kv_tail_end = int(hit)
+        return matched
+
+    def _save_frontier(self, seq: Any) -> int:
+        """With a tail of its own, a request's saves reach the end of the chunk
+        holding it once the tail is computed, and the tail is put then."""
+        frontier = super()._save_frontier(seq)
+        tail = self._prompt_tail_end(seq)
+        if tail and self._save_computed_tokens(seq) >= tail:
+            chunk = self.chunk_size
+            return max(frontier, -(-tail // chunk) * chunk)
+        return frontier
+
     def _ensure_lookup_pin(self, seq: Any, sid: str, spec: LoadSpec) -> bool:
         """Always dispatch the load: a store lookup pins nothing to re-take.
 
@@ -369,6 +467,11 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         the same CLOCK_MONOTONIC (the reclaim stamps the save just after).
         """
         hashes = prompt_chunk_hashes(seq, self.chunk_size)
+        tail = self._prompt_tail_end(seq)
+        if tail and aligned > tail:
+            # The save reaches the chunk holding the tail: put the tail there.
+            hashes = tail_chunk_hashes(seq, self.chunk_size, tail)
+            block_ids = _cover_blocks(block_ids, aligned // self.virtual_block_size)
         return LMCacheReqMeta(
             req_id=seq.id,
             token_ids=[],
@@ -388,12 +491,21 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         load_operation: LoadOperationId,
         transfer_end: int,
     ) -> LMCacheReqMeta:
-        """Load ``[hbm, transfer_end)``: the digests of ``[0, transfer_end)``."""
-        hashes = prompt_chunk_hashes(seq, self.chunk_size)
+        """Load ``[hbm, transfer_end)``: the digests of ``[0, transfer_end)``,
+        the last a tail's when the hit ends in one (`load_chunk_hashes`)."""
+        hashes = load_chunk_hashes(seq, self.chunk_size)
+        block_ids = list(seq.block_table)
+        joint = getattr(seq, "offload_joint", None)
+        tail_end = int(getattr(joint, "kv_tail_end", 0) or 0)
+        if tail_end % self.chunk_size and transfer_end > tail_end:
+            # The load reaches the tail's chunk, which may run past the prompt.
+            block_ids = _cover_blocks(
+                block_ids, transfer_end // self.virtual_block_size
+            )
         return LMCacheReqMeta(
             req_id=seq.id,
             token_ids=[],
-            block_ids=list(seq.block_table),
+            block_ids=block_ids,
             load_spec=load_spec,
             load_operation=load_operation,
             chunk_hashes=hashes[: (transfer_end // self.chunk_size) * DIGEST_BYTES],
@@ -412,7 +524,9 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
 __all__ = [
     "KVStoreOffloadScheduler",
     "StoreLookupBase",
+    "load_chunk_hashes",
     "monotonic_clock_id",
     "prompt_chunk_hashes",
     "require_monotonic_clock_id",
+    "tail_chunk_hashes",
 ]

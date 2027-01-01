@@ -2576,6 +2576,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_IMAGE_PROBE_LASTHIT": lambda: _flag_env(
         "ATOM_STORE_IMAGE_PROBE_LASTHIT"
     ),
+    # Opt-in (default off). Mooncake Store state tier only: a prompt-end anchor
+    # stays on the hash-block grid instead of the Store's chunk grid, and the
+    # prompt's KV from the last chunk boundary to that anchor is stored as one
+    # tail object of its own key; a lookup that stops at a chunk boundary also
+    # asks for the tails of the next chunk, so a continuation resumes there.
+    "ATOM_STORE_PROMPT_TAIL": lambda: _flag_env("ATOM_STORE_PROMPT_TAIL"),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.

@@ -287,6 +287,19 @@ class StoreImageProbe:
         hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
         return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
 
+    def keys_at(
+        self, seq, ends: list[int]
+    ) -> tuple[list[int], list[str], dict[int, int]]:
+        """`keys` at the token positions ``ends`` (hash-block multiples), and
+        the position of each hash: where prompt tails end."""
+        hbs = self._hash_block_size
+        chain = chained_block_hashes(
+            seq.token_ids, hbs, 0, max(ends) // hbs, seq.cache_seed
+        )
+        at = {chain[end // hbs - 1]: end for end in ends}
+        hashes = [h for h in at if h not in self.skip]
+        return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes], at
+
     def holder_slices(self, start: int) -> list[tuple[int, slice]]:
         """Each holder's rank, and where its keys are in a list that ends with
         `keys`' from place `start` on: every `len(holders)`-th of them."""
@@ -1143,6 +1156,7 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                 self._retired = self._superseded.retired
         elif index is not None and index.superseded is not None:
             self._retired = index.superseded.retired
+        self._bind_prompt_tail(block_manager)
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size
@@ -1168,6 +1182,38 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         )
         self._lookup_client.backend.image_probe = probe
         probe.skip = self._retired
+
+    def _bind_prompt_tail(self, block_manager) -> None:
+        """``ATOM_STORE_PROMPT_TAIL``: prompt-end anchors stay on the hash
+        block, each prompt's tail is saved, and lookups ask for tails. Only
+        where a joint load resumes from the Store at all."""
+        if not envs.ATOM_STORE_PROMPT_TAIL:
+            return
+        hbs = block_manager.hash_block_size
+        chunk = self.chunk_size
+        if (
+            block_manager.paged_state_checkpoints is None
+            or block_manager.state_offload is None
+            or chunk <= hbs
+            or chunk % hbs
+        ):
+            logger.warning(
+                "Mooncake Store state tier: ATOM_STORE_PROMPT_TAIL is off: no joint "
+                "load of KV chunks (%d tokens) and state images on hash blocks of %d",
+                chunk,
+                hbs,
+            )
+            return
+        self._prompt_tail = True
+        self._lookup_client.backend.prompt_tail_block = hbs
+        block_manager.keep_anchor_in_tail(chunk)
+        logger.info(
+            "Mooncake Store state tier: ATOM_STORE_PROMPT_TAIL on: prompt-end "
+            "anchors stay on the %d-token hash block, and the prompt's KV from the "
+            "last %d-token chunk boundary to its anchor is stored as a tail object",
+            hbs,
+            chunk,
+        )
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)

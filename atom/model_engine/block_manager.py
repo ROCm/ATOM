@@ -621,6 +621,10 @@ class BlockManager:
         # MP server's chunk, set when the native-state scheduler binds
         # (`align_anchor_to_tier_chunk`, `ATOM_SCHED_ANCHOR_TIER_CHUNK`).
         self._anchor_chunk_tokens = 0
+        # ATOM_STORE_PROMPT_TAIL: the Store chunk whose last partial chunk of a
+        # prompt is saved as a tail object, so the anchor there is not floored
+        # (`keep_anchor_in_tail`); 0 for off.
+        self._tail_chunk_tokens = 0
         self.state_offload: StateOffloadIndex | None = None
         # (req_id, hash, target_group) admitted this pass and not yet handed to
         # the connector. Kept here rather than in the index because the slot
@@ -1393,7 +1397,12 @@ class BlockManager:
         # covering-chunk check becomes true by construction rather than by
         # luck. (`get_num_new_matched_tokens` withholds one token on a
         # full-prompt hit, which takes the lookup off the grid.)
-        lmc_tokens = (lmc_tokens // chunk) * chunk
+        # A hit ending in a tail object (`OffloadJointRecord.kv_tail_end`) keeps
+        # its end: the KV leg loads the tail's chunk-sized object there.
+        tail_end = int(seq.offload_joint.kv_tail_end or 0)
+        if not (tail_end % chunk and lmc_tokens == tail_end):
+            tail_end = 0
+            lmc_tokens = (lmc_tokens // chunk) * chunk
         hbm_tokens = hbm_boundary * hbs
         if lmc_tokens <= hbm_tokens:
             return self._no_joint("lmcache_within_hbm")
@@ -1424,7 +1433,8 @@ class BlockManager:
         h = chain[candidate - 1]
         # Cannot fail given the two premises above; kept as their assertion.
         kv_tokens = -(-tokens // chunk) * chunk
-        if kv_tokens > lmc_tokens:
+        # A tail's object covers the chunk it ends in.
+        if kv_tokens > (-(-lmc_tokens // chunk) * chunk if tail_end else lmc_tokens):
             return self._no_joint("covering_chunk_beyond_lookup")
         # Everything up to the compressed hit is this prompt's KV and is still
         # in the pool -- what `_gated_hit` cut was resumability, not residency.
@@ -3685,7 +3695,20 @@ class BlockManager:
         # checkpoint sits on the chunk grid, so an off-grid anchor is never
         # stored and the next turn recomputes everything once its HBM copy is
         # gone. `_anchor_chunk_tokens` applies the same floor for that tier.
-        end = anchor_floor(end, self._anchor_grid_tokens(), self.hash_block_size)
+        #
+        # Except where the tier stores the prompt's tail (`keep_anchor_in_tail`):
+        # an anchor in a chunk that runs past the prompt keeps its hash block,
+        # and the tail object holds the KV from the chunk's start up to it. A
+        # chunk this prompt fills holds no tail (its whole chunk is saved and the
+        # next turn may differ inside it), so that anchor is floored as before.
+        tail = self._tail_chunk_tokens
+        if not (
+            tail
+            and end > tail
+            and end % tail
+            and -(-end // tail) * tail > seq.num_prompt_tokens
+        ):
+            end = anchor_floor(end, self._anchor_grid_tokens(), self.hash_block_size)
         if end > 0:
             seq.checkpoint_end_pos = end
 
@@ -3704,6 +3727,14 @@ class BlockManager:
             return False
         self._anchor_chunk_tokens = chunk
         return True
+
+    def keep_anchor_in_tail(self, chunk_tokens: int) -> None:
+        """The Store saves each prompt's tail in its last, partial chunk
+        (``ATOM_STORE_PROMPT_TAIL``): a prompt-end anchor in that chunk stays on
+        its hash block. `_anchor_grid_tokens` is unchanged, so DP routing
+        credit and demand rungs still use the chunk grid (credit under one
+        chunk low for a tail resume)."""
+        self._tail_chunk_tokens = int(chunk_tokens)
 
     def _extend_hash_chain(self, seq: Sequence, block_hashes: list[int]) -> None:
         """Cache the chained hash of *every* block of the prompt on `seq`.

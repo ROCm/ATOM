@@ -33,6 +33,7 @@ from atom.kv_transfer.offload.kv_store.keys import (
     pp_stage_layer_spans,
     probe_key,
     rank_key_prefix,
+    tail_digest,
 )
 from atom.kv_transfer.offload.mooncake_store.layouts import mooncake_codec_id
 
@@ -85,4 +86,5 @@ __all__ = [
     "probe_key",
     "rank_key_prefix",
     "store_namespace",
+    "tail_digest",
 ]

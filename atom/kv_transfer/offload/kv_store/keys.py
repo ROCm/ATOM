@@ -41,6 +41,7 @@ from atom.utils import envs
 DIGEST_BYTES = 16
 _CHAIN_PERSON = b"atom-kv-chain-v1"
 _MEDIA_SEED_PERSON = b"atom-kv-media-v1"
+_TAIL_PERSON = b"atom-kv-tail-v1"
 
 
 def pp_stage_layer_spans(config: Any) -> list[tuple[int, int]]:
@@ -208,6 +209,18 @@ def chunk_hash_chain(
         link = digest.digest()
         out += link
     return bytes(out)
+
+
+def tail_digest(link: bytes, token_ids: Any) -> bytes:
+    """The digest naming a prompt's tail: the tokens after its last chunk
+    boundary, chained from that boundary's ``link`` like a chunk, under a
+    person of its own with the tail's length, so no tail is a chunk's digest
+    and no two lengths share one (``ATOM_STORE_PROMPT_TAIL``)."""
+    tokens = np.asarray(token_ids, dtype="<i4")
+    digest = hashlib.blake2b(link, digest_size=DIGEST_BYTES, person=_TAIL_PERSON)
+    digest.update(len(tokens).to_bytes(4, "little"))
+    digest.update(tokens.tobytes())
+    return digest.digest()
 
 
 def chunk_digest(hashes: bytes, index: int) -> bytes:

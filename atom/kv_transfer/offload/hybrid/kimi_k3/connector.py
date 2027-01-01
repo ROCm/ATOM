@@ -1000,7 +1000,11 @@ class KimiK3StateScheduling(StateOffloadFace):
             return False, "joint_unaligned_hbm_prefill", start, lmc, lmc - start, chunk
         # Transfer the chunk covering the boundary, claim only the boundary.
         kv_target = int(seq.offload_joint.kv_tokens or 0) or joint
-        if joint > lmc or kv_target > lmc:
+        # A hit ending in a tail object reaches the end of the tail's chunk.
+        reach = lmc
+        if lmc % chunk and lmc == int(seq.offload_joint.kv_tail_end or 0):
+            reach = -(-lmc // chunk) * chunk
+        if joint > lmc or kv_target > reach:
             return False, "joint_boundary_above_lookup", start, lmc, lmc - start, chunk
         if kv_target <= start:
             # The whole boundary is already resident. Unreachable while
