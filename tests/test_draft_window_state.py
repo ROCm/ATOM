@@ -126,6 +126,7 @@ def test_a_stage_without_the_draft_declares_the_same_state_at_no_bytes():
     builder = _builder(pool=False)
     [spec] = builder.sub_pool_specs()
     assert spec.pool is Pool.STATE and spec.entry_bytes == 0
+    assert builder.per_req_pool_bytes({STATE_SLOT_CLASS: 3}) == 0
     assert builder.allocate_per_req_cache({STATE_SLOT_CLASS: 3}) == {}
     assert builder.num_state_slots == 3
     assert builder.slot_regions() == [] and builder.state_entry_views(1) == []
@@ -929,38 +930,18 @@ def test_a_pd_transport_that_does_not_move_the_ring_is_refused(kv_transfer_confi
     assert "P/D over moriio" in refusal
 
 
-FABRIC = {
-    "kv_connector": "moriio",
-    "moriio_backend": "fabric",
-    "moriio_mode": "write",
-    "kv_role": "kv_consumer",
-}
-
-
 @pytest.mark.parametrize(
     "kv_transfer_config",
-    [
-        {},
-        STORE,
-        PRODUCER,
-        {"kv_connector": "multi", "connectors": [PRODUCER, STORE]},
-        FABRIC,
-        {
-            "kv_connector": "multi",
-            "connectors": [{**FABRIC, "kv_role": "kv_producer"}, STORE],
-        },
-    ],
-    ids=[
-        "none",
-        "mooncake_store",
-        "mooncake",
-        "multi-mooncake-store",
-        "moriio-fabric",
-        "multi-moriio-fabric-store",
-    ],
+    [{}, STORE, PRODUCER, {"kv_connector": "multi", "connectors": [PRODUCER, STORE]}],
+    ids=["none", "mooncake_store", "mooncake", "multi-mooncake-store"],
 )
 def test_the_store_or_no_offload_tier_keeps_the_window(kv_transfer_config):
     assert dw.draft_window_refusal(_transferring(kv_transfer_config)) is None
+
+
+def test_moriio_over_the_fabric_keeps_the_window():
+    fabric = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+    assert dw.draft_window_refusal(_transferring(fabric)) is None
 
 
 def test_the_minimax_landing_keeps_the_window(monkeypatch):

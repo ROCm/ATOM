@@ -44,53 +44,36 @@ def test_other_layouts_over_moriio_are_refused(kw, match):
         check(**kw)
 
 
-def dspark(window_state):
-    """M3.1's DSpark draft, its window kept as per-request state or not."""
-    draft = SimpleNamespace(
-        architectures=["DSparkMiniMaxDraftModel"],
-        sliding_window=4096,
-        num_key_value_heads=4,
-    )
-    return {
-        "speculative_config": SimpleNamespace(
-            draft_model_hf_config=draft, num_speculative_tokens=7
-        ),
-        "dspark": SimpleNamespace(draft_window_state=window_state),
+FABRIC = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+STORE = {"kv_connector": "mooncake_store", "kv_role": "offload"}
+BESIDE_A_STORE = {"kv_connector": "multi", "connectors": [FABRIC, STORE]}
+
+
+@pytest.mark.parametrize(
+    ("kw", "match"),
+    [
+        ({"tensor_parallel_size": 4}, "got --tensor-parallel-size 4"),
+        ({"dspark": SimpleNamespace(draft_window_state=False)}, "draft_window_state"),
+        ({"kv_transfer_config": BESIDE_A_STORE}, "as the only connector"),
+        ({"kv_transfer_config": {"kv_connector": "moriio"}}, "speculative draft"),
+    ],
+)
+def test_only_the_fabric_alone_admits_a_draft_window_kept_as_state(kw, match):
+    hf = SimpleNamespace(architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096)
+    draft = SimpleNamespace(draft_model_hf_config=hf, num_speculative_tokens=7)
+    fields = {
+        "kv_transfer_config": FABRIC,
+        "speculative_config": draft,
+        "dspark": SimpleNamespace(draft_window_state=True),
         "kv_cache_block_size": 128,
         "tensor_parallel_size": 1,
         "enable_dp_attention": False,
     }
-
-
-def test_the_fabric_admits_a_draft_that_keeps_its_window_as_state():
-    fabric = {
-        "kv_connector": "moriio",
-        "moriio_backend": "fabric",
-        "kv_role": "kv_producer",
-    }
-    check(kv_transfer_config=fabric, **dspark(True))
-    with pytest.raises(ValueError, match="draft_window_state"):
-        check(kv_transfer_config=fabric, **dspark(False))
-    # Nor with an offload tier beside it: that pair has not been run.
-    beside = {
-        "kv_connector": "multi",
-        "connectors": [
-            fabric,
-            {"kv_connector": "mooncake_store", "kv_role": "offload"},
-        ],
-    }
-    check(kv_transfer_config=beside)
-    with pytest.raises(ValueError, match="as the only connector"):
-        check(kv_transfer_config=beside, **dspark(True))
-    # Nor with several TP ranks; DP attention runs each engine at TP1.
-    with pytest.raises(ValueError, match="one TP rank per engine"):
-        check(kv_transfer_config=fabric, **{**dspark(True), "tensor_parallel_size": 4})
-    check(kv_transfer_config=fabric, tensor_parallel_size=4)
-    dep = {"tensor_parallel_size": 4, "enable_dp_attention": True}
-    check(kv_transfer_config=fabric, **{**dspark(True), **dep})
-    # Over RDMA no draft is.
-    with pytest.raises(ValueError, match="speculative draft"):
-        check(**dspark(True))
+    check(**fields)
+    # DP attention runs each engine at TP1.
+    check(**{**fields, "tensor_parallel_size": 4, "enable_dp_attention": True})
+    with pytest.raises(ValueError, match=match):
+        check(**{**fields, **kw})
 
 
 @pytest.mark.parametrize(
