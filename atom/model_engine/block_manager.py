@@ -720,6 +720,8 @@ class BlockManager:
         # floored anchor leaves the next turn, and also a real fork under one
         # chunk above a grid rung (`_record_checkpoint_demand`).
         self.demands_dropped_at_grid_hit: int = 0
+        # Dropped by ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS.
+        self.demands_dropped_under_min: int = 0
         # The anchor's own cut counter, kept separate from the demand's: the
         # anchor fires on nearly every prompt and would drown the convergence
         # signal `chunks_cut_for_demand` exists to expose.
@@ -3462,6 +3464,16 @@ class BlockManager:
             return 0
         return max(int((seq.num_prompt_tokens - room) // interval) * interval, 0)
 
+    def _drop_demand_under_min(self, seq: Sequence, pos: int) -> bool:
+        """Whether the demand of `seq`, kept at `pos`, saves too little to be worth
+        an image (the gap is recomputed instead); counted once per `seq`."""
+        least = self.state_checkpoint_demand_min_tokens
+        if not least or pos - seq.checkpoint_demand_hit_tokens >= least:
+            return False
+        self.demands_dropped_under_min += not seq.checkpoint_demand_dropped
+        seq.checkpoint_demand_dropped = True
+        return True
+
     def _record_checkpoint_demand(
         self,
         seq: Sequence,
@@ -3501,8 +3513,7 @@ class BlockManager:
         The shape that pays for this is a template header whose checkpoint is
         invalidated before anyone reaches it — there each request cuts a chunk
         and none collects. What bounds that is convergence rather than a
-        threshold (`ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS` adds one): found
-        once, filled once, gone. On the LMCache chunk grid
+        threshold: found once, filled once, gone. On the LMCache chunk grid
         the rung can settle at the header's chunk floor rather than at the
         header, and every fork then recomputes the gap (below).
         `chunks_cut_for_demand` against `demands_recorded` is where it would
@@ -3577,9 +3588,8 @@ class BlockManager:
                 self.demands_dropped_at_grid_hit += not seq.checkpoint_demand_dropped
                 seq.checkpoint_demand_dropped = True
                 demand = 0
-        # A rung stores one image whatever it saves, so a gap under the minimum
-        # is recomputed instead.
-        if demand - hit_tokens < self.state_checkpoint_demand_min_tokens:
+        seq.checkpoint_demand_hit_tokens = hit_tokens
+        if demand and self._drop_demand_under_min(seq, demand):
             demand = 0
         # A demand is an instruction to cut a prefill chunk onto a rung, and
         # that cut costs the request a forward. Buying one for a store
@@ -3610,7 +3620,6 @@ class BlockManager:
             seq.checkpoint_demand_declined = True
             demand = 0
         seq.checkpoint_demand_pos = demand
-        seq.checkpoint_demand_from = hit_tokens
         # Counted when the demand first appears rather than once per attempt —
         # otherwise one deferred request inflates the denominator the
         # convergence check above is read against. A separate marker from the
@@ -3848,13 +3857,10 @@ class BlockManager:
             if nblocks > len(hashes):
                 continue
             # The demand's minimum was held against `pos`; snapping moved it.
-            if (
-                self.state_checkpoint_demand_min_tokens
-                and pos == seq.checkpoint_demand_pos
-                and pos not in (rung, seq.checkpoint_end_pos)
-                and snapped - seq.checkpoint_demand_from
-                < self.state_checkpoint_demand_min_tokens
-            ):
+            if pos not in (
+                rung,
+                seq.checkpoint_end_pos,
+            ) and self._drop_demand_under_min(seq, snapped):
                 continue
             out[snapped] = hashes[nblocks - 1]
         return sorted(out.items())
@@ -4077,6 +4083,7 @@ class BlockManager:
             "demands_recorded": self.demands_recorded,
             "demands_declined_no_room": self.demands_declined_no_room,
             "demands_dropped_at_grid_hit": self.demands_dropped_at_grid_hit,
+            "demands_dropped_under_min": self.demands_dropped_under_min,
             "chunks_cut_for_demand": self.chunks_cut_for_demand,
             "chunks_cut_for_end": self.chunks_cut_for_end,
             "midstep_positions_unreadable": self.midstep_positions_unreadable,

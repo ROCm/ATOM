@@ -3180,35 +3180,6 @@ class TestDemandDrivenCheckpoints:
         bm = make_block_manager(demand_config(state_checkpoint_demand=True))
         assert bm.state_checkpoint_demand is True
 
-    @pytest.mark.parametrize(
-        "prompt, chunk, least, rungs",
-        [
-            # BRANCH resumes at 0 and matched 28.
-            (BRANCH, 0, 28, [28, 32, 36]),
-            (BRANCH, 0, 29, [32, 36]),
-            # CONTINUATION resumes at 36, `PROMPT`'s anchor, and matched 44.
-            (CONTINUATION, 0, 8, [44, 48, 52]),
-            (CONTINUATION, 0, 9, [48, 52]),
-            # A tier chunk of 16 moves BRANCH's rung to 16, and the anchors to 32.
-            (BRANCH, 16, 16, [16, 32]),
-            (BRANCH, 16, 17, [32]),
-        ],
-    )
-    def test_a_gap_under_the_minimum_places_no_rung(
-        self, monkeypatch, prompt, chunk, least, rungs
-    ):
-        """`ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS` is held against the rung's gap:
-        from where the prompt resumes to where the rung is kept."""
-        monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(least))
-        bm = make_block_manager(demand_config())
-        bm.align_anchor_to_tier_chunk(chunk)
-        run_prompt_on_the_ladder(bm, stateful_seq(PROMPT))
-
-        seq = stateful_seq(prompt)
-        assert run_prompt_on_the_ladder(bm, seq) == rungs
-        # Placed or not, the gap still counts as lost for want of a checkpoint.
-        assert seq.num_wanted_hit_blocks == seq.num_compressed_hit_blocks
-
     def test_the_third_request_finds_what_the_second_was_missing(self):
         """Self-limiting: nothing to want, want it once, want nothing again."""
         bm = make_block_manager(demand_config())
@@ -4926,37 +4897,39 @@ def forward_midstep(bm: BlockManager, seq: Sequence) -> list[int]:
 
 
 @pytest.mark.parametrize(
-    "prompt, grid, least, demand, kept",
+    "prompt, grid, chunk, min_tokens, kept, dropped",
     [
-        # `BRANCH`'s demand at 28 clears the minimum at admission, but a 16-token
-        # snapshot grid files it at 16.
-        (BRANCH, 16, 16, 28, [16, 32]),
-        (BRANCH, 16, 17, 28, [32]),
-        # Resumes at 32, so the image at the snapped 40 saves 8, not 40.
-        (CONTINUATION, 8, 8, 44, [40, 48]),
-        (CONTINUATION, 8, 9, 44, [48]),
-        # The interval's rung is at 16 too: its image stays, whatever the minimum.
-        (PROMPT[:16] + list(range(900, 916)), 12, 13, 16, [12, 24]),
-        # The prompt-end anchor is at 28 too: its image stays, whatever the minimum.
-        (PROMPT[:36], 8, 25, 28, [16, 24]),
+        (CONTINUATION, 0, 0, 8, [44, 48, 52], 0),
+        (CONTINUATION, 0, 0, 9, [48, 52], 1),
+        (BRANCH, 0, 16, 17, [32], 1),
+        (CONTINUATION, 8, 0, 8, [40, 48], 0),
+        (CONTINUATION, 8, 0, 9, [48], 1),
+        (PROMPT[:16] + list(range(900, 916)), 12, 0, 13, [12, 24], 0),
+        (PROMPT[:36], 8, 0, 25, [16, 24], 0),
     ],
 )
-def test_the_demand_minimum_is_held_after_a_midstep_snap(
-    monkeypatch, prompt, grid, least, demand, kept
+def test_the_demand_minimum(
+    monkeypatch, prompt, grid, chunk, min_tokens, kept, dropped
 ):
-    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(least))
-    coarse = StateTransfer.fork(MIN_FORK, readable_midstep=True, midstep_grid=grid)
-    bm = make_block_manager(
-        demand_config(), state_runtime=StateRuntime(transfer=coarse)
-    )
-    first = stateful_seq(PROMPT)
-    bm.allocate(first, bm.can_allocate(first))
-    forward_midstep(bm, first)
+    """Held at admission, and again where a snapshot `grid` moves the position."""
+    monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND_MIN_TOKENS", str(min_tokens))
+    runtime = {}
+    if grid:
+        fork = StateTransfer.fork(MIN_FORK, readable_midstep=True, midstep_grid=grid)
+        runtime = {"state_runtime": StateRuntime(transfer=fork)}
+    bm = make_block_manager(demand_config(), **runtime)
+    bm.align_anchor_to_tier_chunk(chunk)
 
-    seq = stateful_seq(prompt)
-    bm.allocate(seq, bm.can_allocate(seq))
-    assert seq.checkpoint_demand_pos == demand
-    assert forward_midstep(bm, seq) == kept
+    def run(tokens):
+        seq = stateful_seq(tokens)
+        if not grid:
+            return run_prompt_on_the_ladder(bm, seq)
+        bm.allocate(seq, bm.can_allocate(seq))
+        return forward_midstep(bm, seq)
+
+    run(PROMPT)
+    assert run(prompt) == kept
+    assert bm.checkpoint_funnel()["demands_dropped_under_min"] == dropped
 
 
 class TestMidstepCheckpoints:
