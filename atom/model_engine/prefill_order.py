@@ -101,8 +101,9 @@ class ArrivalOrder:
         in arrival order."""
         return num_seqs_prefill, num_batched_tokens
 
-    def on_tier_answer(self, seq: Sequence) -> None:
-        """The connector was asked about `seq`: in vain, if its lookup is still out."""
+    def on_tier_answer(self, sched: Scheduler, seq: Sequence) -> None:
+        """The connector was asked about `seq`: in vain, if its lookup is still out.
+        What it said is in `seq.offload_joint.kv_prefix_tokens`."""
 
 
 ARRIVAL_ORDER = ArrivalOrder()
@@ -604,15 +605,18 @@ class ShortestFirstOrder(ArrivalOrder):
 
     def __init__(self, credit: float) -> None:
         self.credit = credit
-        # Requests the connector has been asked about since they came or ran last.
-        self._answers: weakref.WeakSet[Sequence] = weakref.WeakSet()
+        # Requests the connector has been asked about since they came or ran last, and
+        # the tokens its answer lets each skip.
+        self._answers: weakref.WeakKeyDictionary[Sequence, int] = (
+            weakref.WeakKeyDictionary()
+        )
         self._deferred: list[Sequence] = []
         # Of the step under way.
         self._now = 0.0
         self._asks = self._windows = 0
 
-    def on_tier_answer(self, seq: Sequence) -> None:
-        self._answers.add(seq)
+    def on_tier_answer(self, sched: Scheduler, seq: Sequence) -> None:
+        self._answers[seq] = sched.block_manager.tier_reach(seq)
 
     def _key(self, seq: Sequence, left: int) -> float:
         return left - self.credit * max(0.0, self._now - seq.arrive_time)
@@ -669,7 +673,8 @@ class ShortestFirstOrder(ArrivalOrder):
         budget: int,
     ) -> tuple[int, int]:
         # A victim of preemption asks the tier again: what it computed may be there.
-        self._answers.difference_update(scheduled_seqs.values())
+        for seq in scheduled_seqs.values():
+            self._answers.pop(seq, None)
         counts = num_seqs_prefill, num_batched_tokens
         deferred, self._deferred = self._deferred, []
         if deferred and num_batched_tokens < budget:
@@ -714,7 +719,7 @@ class ShortestFirstOrder(ArrivalOrder):
         bm = sched.block_manager
         # No room for it now: `_Room` finds that out as well.
         hit = max(0, bm.can_allocate_memoized(seq)) * bm.hash_block_size
-        held = seq.offload_joint.kv_prefix_tokens if seq in self._answers else 0
+        held = self._answers.get(seq, 0)
         if sched._local_prefill_coalescing and sched._wait_for_inflight_prefix(
             seq, max(hit, held)
         ):
@@ -751,7 +756,9 @@ class ShortestFirstOrder(ArrivalOrder):
         request without them in front of it therefore costs the step the tokens of
         every finished load behind it, and with all of them held by finished loads
         nothing would run again. So what is free is given out here, the best key
-        first, and those left without go last, out of Phase 2's reach."""
+        first, and those left without go last, out of Phase 2's reach. Those that a P/D
+        decode has made no room for yet go behind all of `waiting`: any number of them
+        may stand in front of one it has."""
         ended: list[Sequence] = []
         # Each with its key, its place in `waiting`, the tokens it has left and
         # whether it loads first.
@@ -759,6 +766,7 @@ class ShortestFirstOrder(ArrivalOrder):
         takers: list[tuple[float, int, int, bool, Sequence]] = []
         # Out of Phase 2's reach: nobody waits for what cannot run.
         rest: list[Sequence] = []
+        gated: list[Sequence] = []
         head = list(itertools.islice(sched.waiting, self.SCAN))
         self._asks = self.ASKS
         self._windows = sched._prefix_bypass_limit()
@@ -786,13 +794,15 @@ class ShortestFirstOrder(ArrivalOrder):
         starts: list[Sequence] = []
         for entry in takers:
             *_, loads, seq = entry
-            if not (
-                # With any tier hit admission may still ask for a load's seat, and
-                # stops there, even when HBM turns out to hold it all.
-                places.has_seat(load=loads or seq.offload_joint.kv_prefix_tokens > 0)
-                and not sched._held_at_admission_gate(seq)
-                and places.take(seq, load=loads)
+            # With any tier hit admission may still ask for a load's seat, and stops
+            # there, even when HBM turns out to hold it all.
+            if not places.has_seat(
+                load=loads or seq.offload_joint.kv_prefix_tokens > 0
             ):
+                rest.append(seq)
+            elif sched._held_at_admission_gate(seq):
+                gated.append(seq)
+            elif not places.take(seq, load=loads):
                 rest.append(seq)
             elif loads:
                 starts.append(seq)  # takes no tokens: before those that do
@@ -805,10 +815,11 @@ class ShortestFirstOrder(ArrivalOrder):
         order += [entry[-1] for entry in runs[len(first) :]]
         reach = len(order)
         order += rest
-        if any(a is not b for a, b in zip(head, order)):
+        if gated or any(a is not b for a, b in zip(head, order)):
             for _ in head:
                 sched.waiting.popleft()
             sched.waiting.extendleft(reversed(order))
+            sched.waiting.extend(gated)
         return ahead, reach, first
 
 

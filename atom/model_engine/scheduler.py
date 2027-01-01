@@ -4984,7 +4984,6 @@ class Scheduler:
         ext_tokens, needs_remote_load = self.kv_connector.get_num_new_matched_tokens(
             seq
         )
-        self.prefill_order.on_tier_answer(seq)
         # Keep the lookup's answer, not just the park flag: `can_allocate` runs
         # next and a hybrid's two legs have to be aimed at one boundary, for
         # which this is the KV leg's ceiling. In tokens, and absolute -- the
@@ -4992,6 +4991,7 @@ class Scheduler:
         seq.offload_joint.kv_prefix_tokens = int(ext_tokens) + int(
             seq.num_cached_tokens
         )
+        self.prefill_order.on_tier_answer(self, seq)
         return needs_remote_load
 
     def _refuse_prefill_without_media(self, seq: Sequence) -> bool:

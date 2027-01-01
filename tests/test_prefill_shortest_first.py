@@ -26,6 +26,7 @@ from atom.model_engine.prefill_order import (
 )
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
+from atom.model_engine.state_runtime import REPLAY, StateTransfer
 
 SWITCH = "ATOM_PREFILL_SHORTEST_FIRST_CREDIT"
 
@@ -659,9 +660,10 @@ def test_a_hit_too_small_to_load_is_computed(monkeypatch, seq_factory):
     sched.config.offload_min_load_tokens = 128
     seq = _add(sched, seq_factory, 1000, 256)
     seq.offload_joint.kv_prefix_tokens = 64
-    sched.prefill_order.on_tier_answer(seq)
+    sched.prefill_order.on_tier_answer(sched, seq)
     assert sched.prefill_order._left(sched, seq) == (256, False)
     seq.offload_joint.kv_prefix_tokens = 128
+    sched.prefill_order.on_tier_answer(sched, seq)
     assert sched.prefill_order._left(sched, seq) == (128, True)
 
 
@@ -931,6 +933,53 @@ def test_a_prompt_that_runs_whole_is_not_counted_as_cut(monkeypatch, seq_factory
     assert _step(sched) == [(whole, 230)]
 
 
+def test_a_hit_without_a_state_image_is_computed_in_its_turn(monkeypatch, seq_factory):
+    """The tier has the KV of a prefix and no state to resume it from: nothing is
+    loaded, and the long prompt goes behind the short one."""
+    sched = _sched(monkeypatch)
+    monkeypatch.setattr(sched.block_manager, "tier_reach", lambda seq: 0)
+    sched.kv_connector.should_park_for_load_after_alloc = lambda seq: False
+    long = _add(sched, seq_factory, 1000, 3000, hit=1000)
+    short = _add(sched, seq_factory, 20_000, 300)
+    assert _step(sched) == [(short, 256)]
+    assert long.status == SequenceStatus.WAITING
+
+
+def test_requests_held_at_the_gate_do_not_fill_the_scan(monkeypatch, seq_factory):
+    """The decode has made room for the last one alone."""
+    sched = _sched(monkeypatch)
+    monkeypatch.setattr(sched.prefill_order, "SCAN", 4)
+    held = [_add(sched, seq_factory, 10_000 * i, 64) for i in range(1, 6)]
+    ready = _add(sched, seq_factory, 90_000, 64)
+    monkeypatch.setattr(sched, "_held_at_admission_gate", lambda seq: seq in held)
+    assert [_step(sched), _step(sched)] == [[], [(ready, 64)]]
+    assert set(sched.waiting) == set(held) and len(sched.waiting) == 5
+
+
+def test_a_drain_gives_no_place_to_what_it_holds(monkeypatch, seq_factory):
+    """`admission_closed`: one that has begun to answer may run, a new one not."""
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    _add(sched, seq_factory, 20_000, 64)
+    begun = _add(sched, seq_factory, 1000, 200)
+    begun.append_token(7)
+    sched.admission_closed = True
+    assert _step(sched) == [(begun, 201)]
+
+
+def test_a_prompt_that_waits_for_its_checkpoint_leaves_the_step(
+    monkeypatch, seq_factory
+):
+    """Pipeline parallelism (`_checkpoint_holds`): it cannot run in this step, so those
+    that go after it can."""
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 640)
+    assert _step(sched) == [(a, 256)]
+    sched._checkpoint_holds[a.id] = 256
+    short = _add(sched, seq_factory, 20_000, 64)
+    long = _add(sched, seq_factory, 30_000, 2000)
+    assert _step(sched) == [(short, 64), (long, 192)]
+
+
 def test_followers_of_a_prefix_in_progress_hold_no_places(monkeypatch, seq_factory):
     sched = _sched(monkeypatch, max_num_seqs=2)
     followers = [_add(sched, seq_factory, 10_000 * i, 64) for i in (1, 2)]
@@ -949,8 +998,11 @@ def test_a_load_is_measured_from_the_chunk_hbm_ends_in(monkeypatch, seq_factory)
     sched.config.offload_min_load_tokens = 16
     seq = _add(sched, seq_factory, 1000, 64)
     seq.offload_joint.kv_prefix_tokens = 24
-    sched.prefill_order.on_tier_answer(seq)
+    sched.prefill_order.on_tier_answer(sched, seq)
     monkeypatch.setattr(sched.block_manager, "can_allocate_memoized", lambda *_: 3)
     assert sched.prefill_order._left(sched, seq) == (40, True)
     seq.has_per_req_cache = True  # admission cannot lower the state's checkpoint
     assert sched.prefill_order._left(sched, seq) == (52, False)
+    # A state that is rebuilt by replay can be: it runs the last 4 loaded again.
+    sched.block_manager.state.transfer = StateTransfer(kind=REPLAY)
+    assert sched.prefill_order._left(sched, seq) == (44, True)

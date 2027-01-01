@@ -809,7 +809,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         )
 
     def offer_lookups(self, seqs):
-        # Called on arrival after tokenization, before admission/prefill.
+        # Called on arrival after tokenization, before admission/prefill, and by
+        # `ShortestFirstOrder`, on the scheduler thread, for a waiting request whose
+        # lookup was not sent then.
         if not self._do_load:
             return
         offered = 0

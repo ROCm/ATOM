@@ -581,7 +581,8 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
                 prefetch(seqs)
 
     def offer_lookups(self, seqs: Any) -> None:
-        """Let each sub start lookups for arrived requests (input IO thread)."""
+        """Let each sub start lookups for arrived requests (input IO thread), or for
+        waiting ones without one (`ShortestFirstOrder`, scheduler thread)."""
         seqs = list(seqs)
         for connector in self._connectors:
             offer = getattr(connector, "offer_lookups", None)
