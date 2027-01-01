@@ -953,12 +953,14 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
 
     def _host_window_ok(self, seq, boundary: int) -> bool:
         """Whether the Store holds the SWA tail of `seq`'s prompt at `boundary` tokens: a chunk boundary whose tail every rank stored."""
+        return self._held_tail(seq, boundary) is not None
+
+    def _held_tail(self, seq, boundary: int) -> bytes | None:
+        """The digest of the SWA tail of `seq`'s prompt at `boundary` tokens, None if the index has none there."""
         if boundary <= 0 or boundary % self.chunk_size:
-            return False
-        return (
-            self._digest(prompt_chunk_hashes(seq, self.chunk_size), boundary)
-            in self._swa_tails
-        )
+            return None
+        digest = self._digest(prompt_chunk_hashes(seq, self.chunk_size), boundary)
+        return digest if digest in self._swa_tails else None
 
     def _tail_boundary(self, seq) -> int:
         """The chunk boundary whose tail a prompt's save carries: its last full chunk, short of the prompt's final block, which no hit covers
@@ -1288,23 +1290,17 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         """The tail at the load's boundary, whose lease its renewal renews too: the lookup's may have run out in the wait."""
         keys = super()._keys_beside_chunks(seq, spec, leased)
         if self._swa_on:
-            digest = self._load_tail_digest(seq, spec)
+            digest = self._held_tail(seq, int(spec.lmcache_cached_tokens))
             if digest is not None and digest not in leased:
                 keys += self._lookup_client.backend.window_probe.tail(digest)
         return keys
-
-    def _load_tail_digest(self, seq, spec) -> bytes | None:
-        """The tail that the load of `spec` reads, None if it reads none."""
-        boundary = int(spec.lmcache_cached_tokens)
-        digest = self._digest(prompt_chunk_hashes(seq, self.chunk_size), boundary)
-        return digest if boundary > 0 and digest in self._swa_tails else None
 
     def _build_load_request(self, seq, load_spec, load_operation, transfer_end):
         req = super()._build_load_request(seq, load_spec, load_operation, transfer_end)
         if not self._swa_on:
             return req
         boundary = int(load_spec.lmcache_cached_tokens)
-        digest = self._load_tail_digest(seq, load_spec)
+        digest = self._held_tail(seq, boundary)
         self.swa_stats["loads"] += 1
         if digest is None:
             self.swa_stats["load_no_tail"] += 1

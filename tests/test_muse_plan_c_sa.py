@@ -291,13 +291,14 @@ def test_the_scheduler_adopts_the_tails_a_lookup_found_into_its_index(monkeypatc
     scheduler._swa_inflight = set()
     scheduler.swa_stats = {}
     scheduler._swa_tails = muse_swa.OrderedDict()
-    found = [b"\x07" * 16]
+    known, found = b"\x06" * 16, b"\x07" * 16
+    scheduler._swa_tails[known] = 0.0
     scheduler._lookup_client = SimpleNamespace(
-        backend=SimpleNamespace(take_found_windows=lambda sid: found)
+        backend=SimpleNamespace(take_found_windows=lambda sid: [known, found])
     )
     scheduler._adopt_found_tails(SimpleNamespace(id=5))
-    assert b"\x07" * 16 in scheduler._swa_tails
-    assert scheduler.swa_stats["tail_found"] == 1
+    assert found in scheduler._swa_tails
+    assert scheduler.swa_stats["tail_found"] == 1  # the known one is not counted
 
 
 # ------------------------------------------------------------------------------------------------------------------------ the checkpoint ladder
