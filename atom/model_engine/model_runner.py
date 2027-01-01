@@ -3733,6 +3733,7 @@ class ModelRunner:
                 query_tokens,
                 forward_mode.decode_ubatch_slices,
                 is_padding,
+                is_prefill=forward_mode.is_prefill and not batch.is_mixed,
             )
         )
         spec_group = self.h2d_groups.get("spec_decode")
@@ -5965,7 +5966,8 @@ class ModelRunner:
         layers it runs per request bucket (`_records_prefill_graphs`)."""
         if self._records_prefill_graphs():
             if self.attn_metadata_builder.supports_token_graph:
-                self._record_tr_graphs()
+                with self.attn_metadata_builder.token_graph_recording():
+                    self._record_tr_graphs()
             self._record_prefill_req_graphs()
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the

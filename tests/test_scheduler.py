@@ -478,6 +478,62 @@ class TestGroupPrefillTick:
         assert batch.total_tokens_num_prefill == 8 * len(prefills)
         assert batch.total_tokens_num_decode == len(decodes)
 
+    @pytest.mark.parametrize("rapidserve", [False, True])
+    @pytest.mark.parametrize("delayer_env", ["1", "0"])
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_decode_yield_rule_is_the_scheduler_and_engine_halves(
+        self, monkeypatch, seq_factory, mixed, delayer_env, rapidserve
+    ):
+        """DeepSeek V4.1 captures bounded-prefill preparation under DP attention
+        only if a decode-only rank never shares a prefill replay: the whole rule
+        the scheduler (separate phases) and the engine (a delayer) each take a
+        half of from `prefill_delayer`. A decode-only rank yields to a peer's
+        group prefill exactly when that rule says so."""
+        from aiter_stub import atom_without_aiter
+
+        from atom.model_engine import prefill_delayer
+        from atom.model_engine.prefill_delayer import (
+            decode_yields_to_group_prefill,
+            phases_are_separate,
+            prefill_delayer_enabled,
+        )
+
+        with atom_without_aiter():
+            from atom.model_engine.engine_core import EngineCore
+
+        monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", delayer_env)
+        config = MockConfig(
+            enable_mixed_prefill_decode=mixed,
+            enable_rapidserve=rapidserve,
+            parallel_config=SimpleNamespace(data_parallel_size=2),
+        )
+        sched = Scheduler(config, prefill_token_graphs=True)
+        assert sched._yields_decode_to_group_prefill is phases_are_separate(config)
+        assert prefill_delayer_enabled(config) is (
+            delayer_env == "1" and not rapidserve
+        )
+        assert decode_yields_to_group_prefill(config) is (
+            not mixed and delayer_env == "1" and not rapidserve
+        )
+
+        decode = seq_factory([10] * 4)
+        sched.add(decode)
+        batch, _ = sched.schedule()
+        _step(sched, batch, batch.req_ids)
+
+        def group_delayer(**_):
+            delayer = mock.Mock(spec=PrefillDelayer, is_local=False, max_queue_ms=None)
+            delayer.protects_decode.return_value = False
+            delayer.should_allow_prefill.return_value = PrefillDecision(
+                allow=True, prefillable_ranks=1
+            )
+            return delayer
+
+        monkeypatch.setattr(prefill_delayer, "PrefillDelayer", group_delayer)
+        EngineCore._init_prefill_delayer(SimpleNamespace(scheduler=sched), config)
+        # A peer rank may prefill; this rank has only its decode.
+        assert (sched.schedule() is None) is decode_yields_to_group_prefill(config)
+
 
 # ── add / extend / query ───────────────────────────────────────────────────
 

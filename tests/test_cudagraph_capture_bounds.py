@@ -10,6 +10,7 @@ forward buffers (sized `max_num_batched_tokens`) and surfaced as a bare
 `could not broadcast input array from shape (1024,) into shape (512,)`.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -442,7 +443,9 @@ def test_the_kv_budget_reserves_the_prefill_token_graphs_a_runner_records(
             max_num_batched_tokens=16,
             parallel_config=SimpleNamespace(data_parallel_size=1),
         ),
-        attn_metadata_builder=SimpleNamespace(supports_token_graph=supports),
+        attn_metadata_builder=SimpleNamespace(
+            supports_token_graph=supports, token_graph_recording=nullcontext
+        ),
         warmup_tokens=12000,  # the rows the warmup ran, under the budget
         _tr_hybrid_active=lambda: tr_hybrid,
         _token_graph_bytes_per_token=lambda: 0,

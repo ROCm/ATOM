@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Fused FP8 attention through ATOM's cache and output projections."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 import torch
 
+from atom.model_ops.attentions.deepseek_v41.backend import DeepseekV41MetadataBuilder
 from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_attention_available,
@@ -60,6 +62,7 @@ def fused_factory(single_rank):
         q_lora_rank=256,
         o_lora_rank=128,
         norm_eps=1e-6,
+        require_fused=True,
         prefix_context=None,
         speculative_tokens=0,
     ):
@@ -82,7 +85,8 @@ def fused_factory(single_rank):
             0 if ratio else None,
         )
         model = Attention(config, spec).cuda().eval()
-        assert model.fused_attn
+        if require_fused:
+            assert model.fused_attn
         with torch.no_grad():
             model.q_norm.weight.fill_(1)
             model.kv_norm.weight.fill_(1)
@@ -164,6 +168,7 @@ def make_step(
     bounded=False,
     slot_order=None,
     cached_until=None,
+    metadata_bs=None,
     floors=None,
 ):
     position = case.context if position is None else position
@@ -198,7 +203,7 @@ def make_step(
         requests,
         is_prefill=prefill,
         tentative=tentative,
-        running_bs=case.cache.num_slots,
+        running_bs=case.cache.num_slots if metadata_bs is None else metadata_bs,
         running_tokens=width,
         buffers=buffers,
         state_slot_out=case.slot_ids,
@@ -615,22 +620,66 @@ def test_fused_forward_t32_small_heads(
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("kind", ["token", "request", "fused_prefill"])
-@pytest.mark.parametrize("idle", [False, True])
+@pytest.mark.parametrize(
+    "kind,idle",
+    [
+        ("token", False),
+        ("token", True),
+        ("request", False),
+        ("request", True),
+        ("bounded_prefill", False),
+        ("bounded_prefill", True),
+        ("bounded_prefill_unfused", False),
+        ("bounded_prefill_unfused", True),
+        ("fused_prefill", False),
+        ("fused_prefill", True),
+    ],
+)
+@pytest.mark.parametrize("mla", [False, True], ids=["mla-eager", "mla-graph"])
 @needs_fused
-def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
-    fusing = kind == "fused_prefill"
-    case = fused_factory(64, slots=8)
+def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle, mla):
+    """`mla` records the MLA too, as a TP recording does (an idle DPA rank keeps
+    it eager): it reads the graph's fixed CSR lists and must match the eager
+    forward for every request composition."""
+    unfused = kind == "bounded_prefill_unfused"
+    bounded = kind == "bounded_prefill" or unfused
+    if mla and not (bounded and not idle):
+        pytest.skip("only a TP bounded-prefill recording captures the MLA")
+    capture_prefill = bounded
+    trace_prefill = capture_prefill or kind == "fused_prefill"
+    case = fused_factory(
+        8 if unfused else 64,
+        slots=8,
+        q_lora_rank=1280 if unfused else 256,
+        require_fused=not unfused,
+    )
     model, cache, rope = case.model, case.cache, case.rope
-    assert model.fused_attn
     buffers = metadata_buffers(8, 8, cache.num_pages, "cuda", cache.geometry)
     lengths = () if idle else (3, 5)
     step, _ = make_step(case, lengths, buffers=buffers, running_tokens=8)
-    step.prefill_window_fusion = fusing and step.is_prefill
+
+    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder.model_runner = SimpleNamespace(forward_vars=buffers, model=model)
+    builder._bounded_producer_end = model.spec.layer_id + 1 if bounded else 0
+    builder._prefill_mla_graph = mla
+
+    def set_graph_layout(step):
+        step.prefill_window_fusion = trace_prefill and step.is_prefill
+        step.prefill_mla_graph = mla and step.is_prefill
+        if step.prefill_window_fusion or (
+            builder._bounded_producer_end and step.is_prefill
+        ):
+            step.swa_replay_start, step.swa_cached_until = (
+                builder._stage_prefill_replay_layout(
+                    step.request_floors, step.request_cached_until, cache.num_slots
+                )
+            )
+
+    set_graph_layout(step)
     held_steps = [step]
 
-    # Device counters replay with the actual norm/window and AITER calls; the
-    # host flags show that the live fused producer ran outside the capture.
+    # Device counters replay with the actual norm/window and AITER calls;
+    # host flags distinguish those captured launches from an eager fallback.
     from atom.model_ops.attentions.deepseek_v41 import cache as cache_module
     from atom.models.deepseek_v41 import attention
 
@@ -647,9 +696,13 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
 
         monkeypatch.setattr(module, name, tracked)
 
-    if fusing:
-        track(cache_module, "norm_rope_quant_window", 0)
-        track(attention, "fused_sparse_attn_v41_paged_2src", 1)
+    if trace_prefill:
+        if unfused:
+            track(cache_module, "rope_quant_window", 0)
+            track(attention, "sparse_attn_v41_paged_2src", 1)
+        else:
+            track(cache_module, "norm_rope_quant_window", 0)
+            track(attention, "fused_sparse_attn_v41_paged_2src", 1)
     ctx = SimpleNamespace(
         in_hipgraph=False,
         main_stream=torch.cuda.current_stream(),
@@ -666,11 +719,14 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         return model(hidden, None, cache, live, rope)
 
     hidden = torch.randn(1, 8, 256, device="cuda", dtype=torch.bfloat16)
+    assert model._use_fused_attention(hidden, cache, rope) == (not unfused)
     graph = ReqGraph() if kind == "request" else TokenGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
+    recording = builder.token_graph_recording() if bounded else nullcontext()
+    with torch.cuda.stream(stream), recording:
         ctx.main_stream = stream
+        ctx.in_hipgraph = capture_prefill
         for _ in range(3):
             restore_windows(cache, case.initial)
             forward(hidden)
@@ -678,8 +734,15 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         ctx.in_hipgraph = True
         host_calls.clear()
         graph.record(forward, (hidden,), {}, key="attention", phase="prefill")
-        if fusing:
-            assert host_calls == ([] if idle else [(0, False), (1, False)])
+        if trace_prefill:
+            # The preparation records, also over a padding-only step; the MLA
+            # runs live, and has nothing to run without requests, unless a TP
+            # recording captures it too.
+            assert host_calls == (
+                ([(0, True)] if capture_prefill else [])
+                if idle
+                else [(0, capture_prefill), (1, mla)]
+            )
         ctx.in_hipgraph = False
     torch.cuda.current_stream().wait_stream(stream)
     ctx.main_stream = torch.cuda.current_stream()
@@ -690,16 +753,22 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
                 (True, (8,)),
                 (True, (3, 5)),
                 (True, (4, 4)),
-                (False, (1,) * 8),
-                (True, ()),
             ]
-            if fusing:
+            if unfused:
+                phases += [(True, (1,) * 8), (True, (2, 4))]
+            if capture_prefill:
+                # An idle DPA rank replays the recorded preparation over padding
+                # only, then serves real rows again; a TP recording has no idle
+                # rank, so its captured MLA is never replayed over padding only.
+                phases += [] if mla else [(True, ())]
                 phases += [(True, (2, 6))]
+            else:
+                phases += [(False, (1,) * 8), (True, ()), (True, (2, 6))]
         previous = None
         for i, (prefill, lengths) in enumerate(phases):
             position = case.context + i * 16
             cached_until = floors = None
-            if fusing and i == 3:
+            if trace_prefill and i == 3:
                 # A resumed request, as `_replay_layout` publishes it.
                 cached_until = np.zeros(len(lengths), dtype=np.int32)
                 floors = np.zeros(len(lengths), dtype=np.int32)
@@ -720,7 +789,7 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
             if cached_until is not None:
                 # The nonzero bound reaches the device, as a resume publishes it.
                 assert step.swa_cached_until[0].item() == position + 2
-            step.prefill_window_fusion = fusing and prefill
+            set_graph_layout(step)
             ctx.attn_metadata.step = step
             ctx.context.is_prefill = prefill
             fresh = torch.randn_like(hidden)
@@ -731,20 +800,35 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
                 (fresh,), {}, key="attention", phase="prefill"
             ).clone()
             actual_cache = window_bytes(cache)
-            if fusing:
-                assert launches.tolist() == [int(bool(lengths))] * 2
-                assert host_calls == ([(0, False), (1, False)] if lengths else [])
+            if trace_prefill:
+                assert launches.tolist() == [
+                    1 if capture_prefill else int(bool(lengths)),
+                    int(bool(lengths)),
+                ]
+                expected_calls = []
+                if lengths and not capture_prefill:
+                    expected_calls.append((0, False))
+                if lengths and not mla:
+                    expected_calls.append((1, False))
+                assert host_calls == expected_calls
             restore_windows(cache, case.initial)
             # Independent oracle: staged history and a deferred SWA write.
             step.prefill_window_fusion = False
             expected = forward(fresh)
             if lengths:
-                assert_output(actual, expected)
+                valid_rows = sum(lengths)
+                assert_output(actual[:, :valid_rows], expected[:, :valid_rows])
                 if previous is not None:
                     assert not torch.equal(actual, previous)
                 previous = actual
             else:
-                assert torch.equal(actual, torch.zeros_like(actual))
+                if unfused:
+                    # An idle unfused `_attend` returns its Q input unchanged, so
+                    # the output is the eager idle result, not zeros.
+                    assert_output(actual, expected)
+                else:
+                    # An idle fused `_attend` zeroes its MXFP8 output planes.
+                    assert torch.equal(actual, torch.zeros_like(actual))
                 assert torch.equal(actual_cache, case.initial)
             assert torch.equal(actual_cache, window_bytes(cache))
     finally:

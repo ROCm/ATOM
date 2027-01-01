@@ -64,6 +64,9 @@ def test_prefill_window_fusion_policy(
     fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
     runner = SimpleNamespace(
         block_size=256,
+        # Fusion alone: no capture, so the builder reads no token-graph sizes
+        # or model layers.
+        enforce_eager=True,
         forward_vars=metadata_buffers(2, 16, 8, "cpu"),
         config=SimpleNamespace(
             hf_config=normalize_hf_config(json.loads(fixture.read_text())),
@@ -139,12 +142,12 @@ def _handoff_builder(flag):
     )
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
-    from tests.attentions.deepseek_v41.helpers import metadata_buffers
+    from tests.attentions.deepseek_v41.helpers import metadata_buffers, metadata_builder
 
     geo = V41PoolGeometry(
         1, (), 32, 4, 512, 32, kv_dtype="fp8", speculative_tokens=2, layer_ratios=(0,)
     )
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry, builder.device, builder.block_size = geo, "cpu", 32
     builder.max_bs = 4
     builder.score_workspace = None
@@ -206,10 +209,10 @@ def test_decoder_tail_step_stays_unfused(flag):
     )
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
-    from tests.attentions.deepseek_v41.helpers import metadata_buffers
+    from tests.attentions.deepseek_v41.helpers import metadata_buffers, metadata_builder
 
     geom = V41PoolGeometry(2, (), 32, 128, 512, 32, kv_dtype="fp8", layer_ratios=(0, 0))
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry, builder.device, builder.block_size = geom, "cpu", 32
     builder.max_bs, builder.max_num_batched_tokens = 8, 256
     builder._decoder_replays = True
