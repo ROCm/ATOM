@@ -1,66 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798818026818,
+  "lastUpdate": 1798822639321,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "ZhangLirong",
-            "username": "ZhangLirong-amd",
-            "email": "lirzhang@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "f74a2976a8f7072959a3da68906dea131e411ee4",
-          "message": "perf(engram): cap the side-stream UVA lookup grid at 32 programs per layer (#4402)\n\n## Problem\n\nDuring prefill, `EngramStaging.start` forks the Engram hash/UVA lookup\nonto a side stream so it overlaps the early layers. The UVA gather\n(`UvaGather.__call__`) sizes its persistent grid as `min(ceil(num_rows /\n16), multi_processor_count)` programs per layer. At 16K tokens on MI355X\nthat is 256 x 2 layers = 512 persistent programs, which occupy nearly\nevery CU for the ~2.7 ms the gather takes. The compute stream it is\nmeant to overlap cannot get CUs: the first kernels of the forward stall\nbehind it.\n\n## Mechanism\n\nThe lookup reads rows from page-locked host memory over UVA. It is bound\nby host-memory latency and bandwidth, not by CU count, so most of those\nprograms sit waiting on the bus while holding a CU. `_uva_lookup_kernel`\nis a grid-stride loop (`tl.range(program_id(0) * BLOCK_R, num_rows,\nnum_programs(0) * BLOCK_R)`), so a smaller grid covers exactly the same\nrows with the same results; it only changes how many CUs the gather\nholds.\n\n## Change\n\n- `UvaGather.__call__` takes `max_programs: int = 0` (grid computed by a\nsmall `uva_grid` helper); `0` keeps the current grid, a positive value\ncaps the programs per layer.\n- `EngramStaging._lookup` takes `max_programs` from its caller. Only\ncore's prefill fork in `EngramStaging.start` passes\n`self.side_programs`; it is the one caller that knows the lookup\noverlaps compute.\n- The inline path (decode steps, or a graph window under\n`ATOM_GRAPH_SIDE_STREAMS=0` / `graph_records_single_stream()`) and the\nvLLM plugin's `_prefetch` (which forks on every step, decode included)\npass no cap, so their grid is unchanged.\n- New env `ATOM_ENGRAM_UVA_SIDE_PROGRAMS` (default `32`; `0` removes the\ncap and restores the old grid; a negative or non-integer value warns and\nkeeps 32), read once in `EngramStaging.__init__`. Documented in\n`docs/environment_variables.md`.\n- The cap only bounds the grid when a layer has more than 32 blocks of\n16 rows (more than 512 rows); smaller steps are untouched.\n\n## Measurements\n\nMI355X, DEP4, DeepSeek-V4.1-Flash, 4 concurrent 16K-token prefills, rank\n0 trace.\n\nUVA lookup kernel alone: 2.69 ms (256 programs/layer) -> 2.77 ms (32\nprograms/layer).\n\n| | uncapped (256 programs/layer) | cap 32 |\n|---|---|---|\n| `_stream_state_kernel` (compute stream, overlapped with the lookup) |\n2.2 ms | 0.07 ms |\n| first attention starts | 3.2 ms | 1.4 ms |\n| 16K forward (two chunks), per run | 213.3 / 213.9 / 214.3 / 214.4 ms |\n211.3 / 211.4 / 211.6 ms |\n| exposed Engram time | ~5.7 ms | ~3.1 ms |\n\nThe first consumer of the rows, `_engram_post_wkv`, starts ~6.6 ms into\nthe forward, so the slightly slower capped lookup still finishes well\nbefore it is needed.\n\nSweep of the cap (two runs each):\n- 16: the lookup itself slows to 4.2 ms (too few programs to cover host\nlatency); forward 212.0 / 212.2 ms.\n- 32: best (table above).\n- 48 / 64: smaller and less stable gains than 32.\n\nAlternative tried: giving the side stream its own hardware queue (the\nidea of #3441) was worse: ~218 ms per 16K forward in the same setup,\nwith or without the cap.\n\nRelated: #3441 (closed, own HW queue), #3440 (closed, HBM row cache),\n#3748 (merged, single-stream graph switch), #3188 (open, gfx1250\nquantized geometry for the uncapped grid; orthogonal). No earlier PR\ncaps the side-stream grid.\n\n## Decode / inline path\n\nUnchanged. Decode steps and single-stream graph windows look the rows up\ninline on the compute stream and keep one program per CU; there the\ngather is the compute stream's own work, so freeing CUs buys nothing.\nThe vLLM plugin's fork keeps the old grid too.\n\n## Risk\n\n- The value 32 is tuned on MI355X (gfx950, 256 CUs) with\nDeepSeek-V4.1-Flash at DEP4 and 16K prefills. Other GPUs / CU counts /\ntable shapes may prefer a different cap;\n`ATOM_ENGRAM_UVA_SIDE_PROGRAMS=0` restores the previous grid exactly.\n- Correctness risk is low: the kernel is a grid-stride loop, so any grid\n>= 1 writes every row exactly once with the same values.\n\n## Test plan\n\n- `tests/model_ops/engram/test_uva_side_grid.py`, loaded through\n`tests/aiter_stub.py` so the CPU lane runs it without Triton/AITER:\n- env parsing: default 32, empty -> 32, integers, `0`, negative /\nnon-integer warn and fall back to 32;\n- `uva_grid`: default is one program per CU, the cap bounds it, `0` is\nuncapped, never above the block count or CU count;\n- a Python emulation of the kernel's grid-stride loop writes every row\nexactly once and gives identical output for the default and the capped\ngrid;\n- `UvaGather.__call__` launches `(capped grid, layers)` with the Triton\nlaunch mocked;\n- `EngramStaging` built through `__init__` reads the env and its forked\nprefill lookup passes that cap; decode and single-stream graph windows\nrun inline uncapped; `_lookup` caps only when its caller asks; the vLLM\nplugin's `_prefetch` passes no cap.\n- `tests/model_ops/engram`, `tests/test_envs.py`,\n`tests/attentions/deepseek_v41/test_runtime_contract.py`.\n- `ruff check` and `black --check` on the changed files.\n\n---------\n\nCo-authored-by: Lirong Zhang <lirzhang@crsuse2-slog-005.us-east2-a.compute.internal>\nCo-authored-by: Lirong Zhang <lirzhang@crsuse2-slog-006.us-east2-a.compute.internal>",
-          "timestamp": "2026-12-10T14:53:44Z",
-          "url": "https://github.com/ROCm/ATOM/commit/f74a2976a8f7072959a3da68906dea131e411ee4"
-        },
-        "date": 1796944090639,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 MTP TP4 accuracy (GSM8K)",
-            "value": 0.9515,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9515 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 PTPC TP4 accuracy (GSM8K)",
-            "value": 0.9477,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9469 | fewshot: 20 | Model: /models/amd/DeepSeek-V3.2-mtp-ptpc"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 TP4 accuracy (GSM8K)",
-            "value": 0.9538,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9538 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 TP8 accuracy (GSM8K)",
-            "value": 0.956,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Baseline: 0.956 | BaselineModel: deepseek-ai/DeepSeek-V3.2 | BaselineNote: 20-shot gsm8k reference from DeepSeek-V3.2 usage docs; nightly uses 20-shot to exercise sparse MLA. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9568 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
-          },
-          {
-            "name": "ATOM-vLLM::MiniMax-M2.5 TP2 accuracy (GSM8K)",
-            "value": 0.9303,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9303 | fewshot: 3 | Model: /models/MiniMaxAI/MiniMax-M2.5"
-          },
-          {
-            "name": "ATOM-vLLM::MiniMax-M2.5 TP4 accuracy (GSM8K)",
-            "value": 0.9333,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.928 | fewshot: 3 | Model: /models/MiniMaxAI/MiniMax-M2.5"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -223557,6 +223499,40 @@ window.BENCHMARK_DATA = {
             "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=8 _tp",
             "value": 4,
             "unit": ""
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Wang, Yiting",
+            "username": "yitingw1",
+            "email": "yitiwang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3bdd51ef95fac8cc5e50a3b165d343c45bfadaa9",
+          "message": "docs(offload): every rank answers an LMCache lookup by default (#5036)\n\n## Motivation\n\nThe offload README, a comment in `config.py` and the MiniMax-M3 recipe say that only rank 0 answers an LMCache lookup, and the GLM-5.2 recipe sets a variable to get what is the default by now. Since the default changed, every rank answers and the shortest hit counts. A reader who follows the old text looks at the wrong server, or sets `LMCACHE_LOOKUP_SERVER_WORKER_IDS` because the recipe says that lookup falls back to rank 0 without it.\n\n## Technical Details\n\n- **Lookup scope.** `build_lmcache_config` leaves `lookup_server_worker_ids` empty unless the user sets it. LMCache then starts a lookup server on every worker, and its client takes the smallest answer. Each rank has its own pool and evicts on its own, so a prefix that one rank has lost cannot be restored, whatever rank 0 still holds. The README now says this in the overview, the request walk-through and the TP notes. The row that listed `[0]` as an ATOM override is gone, because there is no such override.\n- **SLOT diagnostics.** The README explained two log lines that no code writes, `SLOT sidecar load missing` and `SLOT ... staging exhausted`. It now names the real ones: `SLOT sidecar load failed` with `reason=sidecar_unavailable` or `reason=staging_or_submission`, and `SLOT sidecar save failed` with `reason=operation`. It also says which boundaries are not offered for a load at all.\n- **Session header.** With `ATOM_DP_SESSION_AFFINITY` the OpenAI server reads `X-Dynamo-Session-ID`, then `X-Session-ID`, then `X-Correlation-ID`. The distributed guide left the second one out, and a DeepSeek-V4 recipe and a comment in the AIPerf script (`.github/scripts/aiperf_agentic.sh`) said that ATOM does not read it.\n\n## Test Plan\n\nDocs and comments only.",
+          "timestamp": "2027-01-01T14:43:09Z",
+          "url": "https://github.com/ROCm/ATOM/commit/3bdd51ef95fac8cc5e50a3b165d343c45bfadaa9"
+        },
+        "date": 1798822638057,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-SGLang::Kimi-K2.6-MXFP4 TP4 accuracy (GSM8K)",
+            "value": 0.9356,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/53162744383 | Threshold: 0.91 | BaselineModel: amd/Kimi-K2.6-MXFP4 | BaselineNote: HF model card reports Kimi-K2.6-MXFP4 GSM8K flexible-extract=0.9325; threshold leaves headroom for SGLang CI noise. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261231 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9363 | fewshot: 3 | Model: /models/amd/Kimi-K2.6-MXFP4"
+          },
+          {
+            "name": "ATOM-SGLang::Kimi-K2.6-MXFP4 TP8 accuracy (GSM8K)",
+            "value": 0.9257,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/53162744383 | Threshold: 0.91 | BaselineModel: amd/Kimi-K2.6-MXFP4 | BaselineNote: TP8 coverage for the Kimi-K2.6-MXFP4 SGLang accuracy validation target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261231 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9257 | fewshot: 3 | Model: /models/amd/Kimi-K2.6-MXFP4"
           }
         ]
       }
