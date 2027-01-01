@@ -44,10 +44,12 @@ class DemotedFirstLRU:
         yield from (key for key in self._lru if key not in demoted)
 
     def add(self, key) -> None:
-        """Insert `key`, or store it again, at the warm end; not demoted."""
+        """Insert `key`, or store it again, at the warm end of the LRU. A
+        demoted key stays demoted until it is used (`use`): a re-store and the
+        engine's demote may reach a worker codec in either order, and the
+        engine's index sees the store only at its report."""
         self._lru.pop(key, None)
         self._lru[key] = None
-        self._demoted.pop(key, None)
 
     def use(self, key) -> bool:
         """Move `key` to the warm end, no longer demoted; False if absent."""

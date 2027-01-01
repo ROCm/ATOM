@@ -181,7 +181,7 @@ class StateByteCodec:
         # unpacking, so removing its cache entry cannot free live bytes.
         if self._storage is None:
             return False
-        if self._touch_key(self.key(h)) is TouchResult.REFRESHED:
+        if self._touch_key(self.key(h), stored=True) is TouchResult.REFRESHED:
             # Same key, same bytes, already hot: a re-store is a D2H LocalCPU
             # refuses as a duplicate. One held only by disk is stored again.
             if on_source_released is not None:
@@ -243,14 +243,18 @@ class StateByteCodec:
             )
         return result
 
-    def _touch_key(self, key) -> TouchResult:
+    def _touch_key(self, key, *, stored: bool = False) -> TouchResult:
+        """Refresh `key`; `stored`: for a re-store, which leaves a demoted key
+        demoted (`DemotedFirstLRU.add`), as the engine's index does."""
         result = self._refresh(key)
         with self._cache_lock:
-            if result is not TouchResult.GONE:
-                self._eviction.use(key)
-            else:
+            if result is TouchResult.GONE:
                 # Evicted by LMCache: it no longer counts against the cap.
                 self._eviction.discard(key)
+            elif stored:
+                self._eviction.add(key)
+            else:
+                self._eviction.use(key)
         return result
 
     def _refresh(self, key) -> TouchResult:

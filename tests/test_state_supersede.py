@@ -351,11 +351,14 @@ _CASES = [
     f"{_D} send load:11 send -> 9 22 33 11 ; 1 1",
     "turns:1,2,3,4 send use:2 use:1 send -> 3 4 2 1 ; 2 2",
     f"{_D} send turn:22,34 send use:11 send -> 9 22 33 34 11 ; 1 1",
-    # A re-store: the codec's put already warmed it, so no rewarm.
-    f"{_D} send store:11 store:44 send -> 9 22 33 11 44 ; 1 0",
-    f"{_D} send use:11 store:11 store:44 send -> 9 22 33 11 44 ; 1 0",
+    # A re-store: a use, whose rewarm both sides apply with the next
+    # metadata; until then both keep the demote, also when the worker put it
+    # before the demote reached the codec and reported it after.
+    f"cap:4 {_D} put:11 send store:11 store:44 send -> 9 22 33 44 ; 1 0",
+    f"{_D} send store:11 store:44 send -> 9 22 33 44 11 ; 1 1",
+    f"{_D} send use:11 store:11 store:44 send -> 9 22 33 44 11 ; 1 1",
     f"{_D} send store:11 turn:22,34 send -> 11 9 22 33 34 ; 2 0",
-    f"{_D} send turn:9,11 send -> 9 22 33 11 ; 2 0",
+    f"{_D} send turn:9,11 send -> 9 22 33 11 ; 2 1",
     # A forget: a live successor gone makes the ancestor the fallback.
     f"{_D} send forget:22 send -> 9 33 11 ; 1 1",
     f"{_D} send forget:33 send -> 9 22 11 ; 1 1",

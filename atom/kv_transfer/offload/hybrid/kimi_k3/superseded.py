@@ -68,16 +68,15 @@ class DemoteSuperseded(StateRetention):
 
     # -- index events ------------------------------------------------------
     def stored(self, index, h: int) -> None:
-        # A fresh image of a demoted hash is warm again: a use, so it is not
-        # demoted again for this store.
+        # A fresh image of a demoted hash is a use, so it is not demoted again
+        # for this store, and its rewarm goes out with the next metadata: a
+        # re-store leaves a demote in place on both sides, since the worker's
+        # put and the demote can reach a codec in either order while the
+        # index sees the store only at its report. A queued demote left by an
+        # image trimmed before it went out is dropped.
         used = h in self._demoted
-        # No rewarm: the codec's `put` already moved its copy to the warm
-        # end, as `note_stored` just did here, and one applied next step
-        # would move it past the stores landed since. A queued demote (also
-        # one left by an image trimmed before it went out) is dropped too.
-        self._demoted.discard(h)
         self._demote_wanted.pop(h, None)
-        self._rewarm_wanted.pop(h, None)
+        self._undemote(h)
         self._demote_around(index, h, itself=not used)
 
     def forgotten(self, index, h: int) -> None:

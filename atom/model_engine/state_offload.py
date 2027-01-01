@@ -146,7 +146,8 @@ class StateOffloadIndex:
         h = int(h)
         self.hashes.add(h)
         # Reinsert at the young end whether or not it was already present, so a
-        # re-stored prefix is treated as freshly used, then trim the cold end.
+        # re-stored prefix is treated as freshly used (a demoted one stays
+        # demoted until its policy's rewarm), then trim the cold end.
         self._eviction.add(h)
         self._mark_verified(h)
         if self.retention is not None and not found:
