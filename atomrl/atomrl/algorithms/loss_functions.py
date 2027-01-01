@@ -30,6 +30,7 @@ __all__ = [
     "asymmetric_clip_loss",
     "entropy_bonus",
     "gmpo_loss",
+    "gspo_loss",
     "hidden_state_loss",
     "opd_kl_divergence",
     "policy_gradient_loss",
@@ -271,6 +272,66 @@ def asymmetric_clip_loss(
     )
 
 
+def gspo_loss(
+    logprobs: Tensor,
+    old_logprobs: Tensor,
+    advantages: Tensor,
+    clip_ratio: float,
+    *,
+    clip_low: float | None = None,
+    clip_high: float | None = None,
+    mask: Tensor | None = None,
+    rollout_is_weights: Tensor | None = None,
+    dp_size: int = 1,
+    global_batch_size: int | None = None,
+    metric_sums: dict[str, float] | None = None,
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Lumen-RL GSPO (arXiv:2507.18071), selected by algorithm.loss_mode=gspo.
+
+    Each response shares one geometric-mean ratio in the forward pass.
+    Keep the gradient local to each token even with token-wise rollout IS.
+    """
+    if mask is None:
+        mask = torch.ones_like(logprobs)
+    delta = logprobs - old_logprobs
+    length = mask.sum(-1, keepdim=True).clamp_min(1)
+    mean_delta = (delta * mask).sum(-1, keepdim=True) / length
+    log_ratio = logprobs - logprobs.detach() + mean_delta.detach()
+    ratio = log_ratio.clamp_max(10.0).exp()
+    low = clip_ratio if clip_low is None else clip_low
+    high = clip_ratio if clip_high is None else clip_high
+    clipped = ratio.clamp(1 - low, 1 + high)
+    raw = -advantages * ratio
+    bounded = -advantages * clipped
+    pg = torch.maximum(raw, bounded)
+    if rollout_is_weights is not None:
+        pg = pg * rollout_is_weights.to(dtype=pg.dtype)
+    loss = agg_loss(
+        pg,
+        mask,
+        "seq-mean-token-mean",
+        dp_size=dp_size,
+        global_batch_size=global_batch_size,
+    )
+    with torch.no_grad():
+        tokens = mask.float().sum()
+        clipped_tokens = ((bounded > raw).float() * mask).sum()
+        if metric_sums is not None:
+            # Reduce counts before dividing across uneven rows, microbatches and ranks.
+            for key, value in (
+                ("gspo_clip_sum", clipped_tokens),
+                ("gspo_clip_tok", tokens),
+            ):
+                metric_sums[key] = metric_sums.get(key, 0.0) + float(value)
+        count = tokens.clamp_min(1)
+        stats = {
+            "actor/pg_clipfrac": clipped_tokens / count,
+            "actor/ppo_kl": -(delta * mask).sum() / count,
+            "actor/pg_clipfrac_lower": loss.new_zeros(()),
+        }
+    return loss, stats
+
+
 def gmpo_loss(
     logprobs: Tensor,
     old_logprobs: Tensor,
@@ -478,6 +539,9 @@ def reference_kl_penalty(
         value = ((kl * w).sum(dim=-1) / w.sum(dim=-1).clamp(min=1.0)).mean()
         return ReferenceKL(coeff, value, kl_type)
     if name == AlgorithmName.GRPO.value:
+        # GSPO gives each response equal weight, including its reference KL.
+        if cfg("loss_mode", "") == "gspo":
+            loss_agg_mode = "seq-mean-token-mean"
         reduction = {
             "loss_agg_mode": loss_agg_mode,
             "dp_size": dp_size,

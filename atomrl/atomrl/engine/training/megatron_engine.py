@@ -35,6 +35,7 @@ import torch.nn.functional as F
 
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
+    gspo_loss,
     policy_gradient_loss,
     reference_kl_penalty,
 )
@@ -2306,6 +2307,7 @@ class MegatronEngine(BaseEngine):
         dp_size: int,
         loss_agg_mode: str,
         global_batch_size: int | None,
+        gspo_metrics: dict[str, float] | None = None,
     ) -> torch.Tensor:
         """One row's loss in each of this engine's update loops: the
         algorithm's policy-gradient loss on its grad-carrying ``token_lp``,
@@ -2321,6 +2323,22 @@ class MegatronEngine(BaseEngine):
                 clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
                 batch_num_tokens=batch_num_tokens,
                 dp_size=dp_size,
+                rollout_is_weights=rollout_is_weights,
+            )
+        elif (
+            algo_name == AlgorithmName.GRPO.value and cfg_fn("loss_mode", "") == "gspo"
+        ):
+            loss, _ = gspo_loss(
+                token_lp,
+                old_lp,
+                adv,
+                cfg_fn("clip_ratio", 0.2),
+                clip_low=cfg_fn("clip_ratio_low", None),
+                clip_high=cfg_fn("clip_ratio_high", None),
+                mask=mask,
+                dp_size=dp_size,
+                global_batch_size=global_batch_size,
+                metric_sums=gspo_metrics,
                 rollout_is_weights=rollout_is_weights,
             )
         elif algo_name == AlgorithmName.GRPO.value:
@@ -2383,6 +2401,7 @@ class MegatronEngine(BaseEngine):
             n_iters = int(cnt.item())
 
         loss_accum = 0.0
+        gspo_metrics: dict[str, float] = {}
         ppo_kl_sum = 0.0
         ppo_kl_tok = 0.0
         rc_kl_sum = 0.0
@@ -2449,6 +2468,7 @@ class MegatronEngine(BaseEngine):
                 token_lp,
                 old_lp,
                 adv,
+                gspo_metrics=gspo_metrics,
                 mask=mask,
                 rollout_is_weights=ris,
                 ref_lp=ref_lp,
@@ -2483,6 +2503,7 @@ class MegatronEngine(BaseEngine):
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
+        metrics.update(gspo_metrics)
         return metrics
 
     def _engine_update_policy_packed(
@@ -2540,6 +2561,7 @@ class MegatronEngine(BaseEngine):
             )
 
         loss_accum = 0.0
+        gspo_metrics: dict[str, float] = {}
         ppo_kl_sum = 0.0
         ppo_kl_tok = 0.0
         pg_clip_sum = 0.0
@@ -2671,6 +2693,7 @@ class MegatronEngine(BaseEngine):
                     row_lp_t,
                     old_lp,
                     adv,
+                    gspo_metrics=gspo_metrics,
                     mask=mask,
                     rollout_is_weights=ris,
                     ref_lp=ref_lp,
@@ -2688,33 +2711,36 @@ class MegatronEngine(BaseEngine):
                         tok = float(mask.sum())
                         ppo_kl_sum += float(((old_lp - row_lp_t) * mask).sum())
                         ppo_kl_tok += tok
-                        neg_kl = torch.clamp(row_lp_t - old_lp, min=-20.0, max=20.0)
-                        ratio = torch.exp(neg_kl)
-                        clip_low = float(
-                            _cfg(
-                                "clip_ratio_low",
-                                (
-                                    _cfg("clip_ratio", 0.2)
-                                    if algo_name == AlgorithmName.GRPO.value
-                                    else 0.2
-                                ),
+                        if not gspo_metrics:
+                            neg_kl = torch.clamp(row_lp_t - old_lp, min=-20.0, max=20.0)
+                            ratio = torch.exp(neg_kl)
+                            clip_low = float(
+                                _cfg(
+                                    "clip_ratio_low",
+                                    (
+                                        _cfg("clip_ratio", 0.2)
+                                        if algo_name == AlgorithmName.GRPO.value
+                                        else 0.2
+                                    ),
+                                )
                             )
-                        )
-                        clip_high = float(_cfg("clip_ratio_high", 0.28))
-                        pg1 = -adv * ratio
-                        pg2 = -adv * torch.clamp(
-                            ratio,
-                            1.0 - clip_low,
-                            1.0 + clip_high,
-                        )
-                        clip1 = torch.maximum(pg1, pg2)
-                        pg_clip_sum += float(((pg2 > pg1).float() * mask).sum())
-                        clip_c = float(_cfg("clip_ratio_c", 0.0))
-                        if clip_c > 0.0:
-                            pg3 = -adv * clip_c
-                            pg_clip_lower_sum += float(
-                                ((clip1 > pg3).float() * (adv < 0).float() * mask).sum()
+                            clip_high = float(_cfg("clip_ratio_high", 0.28))
+                            pg1 = -adv * ratio
+                            pg2 = -adv * torch.clamp(
+                                ratio,
+                                1.0 - clip_low,
+                                1.0 + clip_high,
                             )
+                            clip1 = torch.maximum(pg1, pg2)
+                            pg_clip_sum += float(((pg2 > pg1).float() * mask).sum())
+                            clip_c = float(_cfg("clip_ratio_c", 0.0))
+                            if clip_c > 0.0:
+                                pg3 = -adv * clip_c
+                                pg_clip_lower_sum += float(
+                                    (
+                                        (clip1 > pg3).float() * (adv < 0).float() * mask
+                                    ).sum()
+                                )
                         if rlp is not None:
                             rc_kl_sum += float(((rlp - row_lp_t) * mask).sum())
                             rc_kl_tok += tok
@@ -2757,11 +2783,13 @@ class MegatronEngine(BaseEngine):
         if ppo_kl_tok > 0:
             metrics["ppo_kl_sum"] = ppo_kl_sum
             metrics["ppo_kl_tok"] = ppo_kl_tok
-            metrics["actor/pg_clipfrac"] = pg_clip_sum / ppo_kl_tok
+            if not gspo_metrics:
+                metrics["actor/pg_clipfrac"] = pg_clip_sum / ppo_kl_tok
             metrics["actor/pg_clipfrac_lower"] = pg_clip_lower_sum / ppo_kl_tok
         if rc_kl_tok > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl_sum
             metrics["rollout_corr_kl_tok"] = rc_kl_tok
+        metrics.update(gspo_metrics)
         return metrics
 
     def _engine_update_policy_pp(
@@ -2801,6 +2829,7 @@ class MegatronEngine(BaseEngine):
 
         loss_accum = [0.0]
         n_rows = [0]
+        gspo_metrics: dict[str, float] = {}
         ppo_kl = [0.0, 0.0]  # sum, tok
         rc_kl = [0.0, 0.0]  # sum, tok
 
@@ -2867,6 +2896,7 @@ class MegatronEngine(BaseEngine):
                 token_lp,
                 old_lp,
                 adv,
+                gspo_metrics=gspo_metrics,
                 mask=mask,
                 rollout_is_weights=ris,
                 ref_lp=ref_lp,
@@ -2986,6 +3016,7 @@ class MegatronEngine(BaseEngine):
         if rc_kl[1] > 0:
             metrics["rollout_corr_kl_sum"] = rc_kl[0]
             metrics["rollout_corr_kl_tok"] = rc_kl[1]
+        metrics.update(gspo_metrics)
         return metrics
 
     def _engine_update_sft(self, batch: DataProto) -> dict[str, float]:

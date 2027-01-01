@@ -7241,6 +7241,7 @@ class RLTrainer:
             # force_on_policy_ratio: what the skipped old-log-prob pass reports
             # and the importance weights formed in the loss; the reference KL.
             for _src, _dst in (
+                ("gspo_clip", "actor/pg_clipfrac"),
                 ("tmpe", "rollout_corr/token_mult_prob_error"),
                 ("ent", "entropy"),
                 ("ris", "rollout_corr/rollout_is_mean"),
