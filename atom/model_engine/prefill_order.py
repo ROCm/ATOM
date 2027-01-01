@@ -718,9 +718,10 @@ class ShortestFirstOrder(ArrivalOrder):
         if waiter is not None:
             # From where the forward starts, below the load's end on a replay.
             return seq.num_tokens - waiter[1], False
-        if seq.offload_load_failed:
-            # Its blocks went with the load, which the connector does not repeat.
-            self._answers[seq] = seq.offload_joint.kv_prefix_tokens = 0
+        if seq.offload_load_failed and seq in self._answers:
+            # The load this answer led to failed and took the blocks with it: the
+            # connector answers differently now.
+            sched._query_connector_prefill_match(seq, skip=False)
         bm = sched.block_manager
         # No room for it now: `_Room` finds that out as well.
         hit = max(0, bm.can_allocate_memoized(seq)) * bm.hash_block_size
