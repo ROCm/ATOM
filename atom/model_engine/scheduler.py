@@ -3373,8 +3373,7 @@ class Scheduler:
         # blocks, while the pool is sized and drawn per-rank. Under dcp>1 the
         # two differ by `dcp_world_size`. With the draft's lookahead, as admission
         # charges it.
-        pool_blocks = bm.num_pool_blocks(num_tokens)
-        pool_blocks += bm.draft_lookahead_blocks(num_tokens)
+        pool_blocks = bm.num_pool_blocks(num_tokens + bm.draft_lookahead)
         if pool_blocks > total_blocks:
             scope = (
                 f" (per-rank, dcp={bm.dcp_world_size})" if bm.dcp_world_size > 1 else ""

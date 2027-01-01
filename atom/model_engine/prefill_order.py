@@ -26,8 +26,9 @@ prefill left ahead of the long prompts, inside a step the DP group has already
 agreed on: the delayer's decision, the step's cost target and the long-prefill
 cap are not its to change.
 
-`ReservedOrder` (ATOM_POOL_RESERVE_PASSES), the default with a pool that copies
-prefixes from other ranks, has waiting requests reserve their place in it.
+`ReservedOrder` (ATOM_POOL_RESERVE_PASSES) has waiting requests reserve their
+place in a pool that copies prefixes from other ranks. It is the default with such
+a pool, but over the fabric only when set.
 """
 
 from __future__ import annotations
@@ -613,8 +614,9 @@ class ReservedOrder(ArrivalOrder):
 
 
 def _reserved_order(config: Config, others: list[str]) -> ReservedOrder | None:
-    """`ReservedOrder` on a server it is for, None on any other or with
-    ATOM_POOL_RESERVE_PASSES=0. Refuses a value set on a server it is not for."""
+    """`ReservedOrder` on a server it is for, None on any other, with
+    ATOM_POOL_RESERVE_PASSES=0, or with it unset and a pool over the fabric.
+    Refuses a value set on a server it is not for."""
     passes = envs.ATOM_POOL_RESERVE_PASSES
     if passes == 0:
         return None
@@ -671,9 +673,10 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
     """The order `sched` gives prefill out in: `ShortFirstOrder` with
     ATOM_PREFILL_SHORT_FIRST_ROWS set, `ShortestFirstAdmission` with
     ATOM_SCHED_SHORTEST_FIRST_AGE_S or ATOM_SCHED_PARTIAL_RESERVE_TOKENS set,
-    `ReservedOrder` with a pool that copies prefixes from other ranks
-    (`_reserved_order`), `ARRIVAL_ORDER` otherwise. Refuses at startup a setting
-    that cannot work, and a server the order is not for."""
+    `ReservedOrder` with a pool that copies prefixes from other ranks, over the
+    fabric only when asked for (`_reserved_order`), `ARRIVAL_ORDER` otherwise.
+    Refuses at startup a setting that cannot work, and a server the order is not
+    for."""
     rows = envs.ATOM_PREFILL_SHORT_FIRST_ROWS
     age_s = envs.ATOM_SCHED_SHORTEST_FIRST_AGE_S
     reserve_tokens = envs.ATOM_SCHED_PARTIAL_RESERVE_TOKENS
