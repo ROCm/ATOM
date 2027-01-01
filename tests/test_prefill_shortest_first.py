@@ -17,7 +17,7 @@ from conftest import MockConfig
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortestFirstOrder
+from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortestFirstOrder, _Room
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
@@ -224,7 +224,7 @@ def test_a_cold_long_prompt_waits_for_its_place(monkeypatch, seq_factory):
     b = _add(sched, seq_factory, 20_000, 2048)
     for _ in range(3):
         assert _step(sched) == [(a, 256)]
-        assert b.tier_asked and b.status == SequenceStatus.WAITING
+        assert b in sched.prefill_order._answers and b.status == SequenceStatus.WAITING
     assert _step(sched) == [(b, 256)]
     # Alone it starts at once, asked and admitted in one step.
     sched = _sched(monkeypatch)
@@ -475,7 +475,7 @@ def test_a_load_waits_until_its_turn_is_near(monkeypatch, seq_factory):
     for _ in range(2):
         assert _step(sched) == [(a, 256)]
         assert b.status == SequenceStatus.WAITING and not b.block_table
-        assert b.tier_asked
+        assert b in sched.prefill_order._answers
     assert _step(sched) == [(a, 256)]  # 344 of `a` were left before it, 88 after it
     assert b.status == SequenceStatus.WAITING
     assert _step(sched) == [(a, 88)]
@@ -525,7 +525,7 @@ def test_an_old_answer_is_asked_for_again(monkeypatch, seq_factory, cold):
     # No seat for it: the second one is the last, and `a` runs in the first.
     monkeypatch.setattr(sched, "max_num_seqs", 1)
     assert _step(sched) == [(a, 256)]
-    assert b.tier_asked and tier.asked_again == []
+    assert b in sched.prefill_order._answers and tier.asked_again == []
     tier.hits[b.id] = 2000
     assert _step(sched) == [(a, 256)]  # still fresh
     assert tier.asked_again == []
@@ -533,7 +533,7 @@ def test_an_old_answer_is_asked_for_again(monkeypatch, seq_factory, cold):
     monkeypatch.setattr(sched, "max_num_seqs", 2)
     tier.silent.add(b.id)
     assert _step(sched) == [(a, 256)]
-    assert tier.asked_again == [b] and not b.tier_asked
+    assert tier.asked_again == [b] and b not in sched.prefill_order._answers
     assert b.status == SequenceStatus.WAITING and not b.block_table
     tier.silent.clear()
     _step(sched)
@@ -616,3 +616,22 @@ def test_every_request_runs_whatever_the_distance(monkeypatch, seq_factory, ahea
             break
     assert not todo
     assert tier.asked_again
+
+
+def test_a_landed_load_is_sized_from_where_its_forward_starts(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    seq = _add(sched, seq_factory, 1000, 1040)
+    monkeypatch.setattr(sched, "_tier_waiter_resume", lambda _: (1024, 896))
+    assert sched.prefill_order._left(sched, seq) == 144
+
+
+def test_room_for_images_once_a_second_request_has_its_place(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    bm = sched.block_manager
+    monkeypatch.setattr(bm, "state_image_units", lambda count: 100)
+    monkeypatch.setattr(bm, "admission_need", lambda seq: 300)
+    monkeypatch.setattr(bm, "admission_fits", lambda units: units <= 600)
+    first, second = (_add(sched, seq_factory, i, 64) for i in (1000, 2000))
+    room = _Room(sched)
+    assert room.take(first, load=False)
+    assert not room.take(second, load=False)
