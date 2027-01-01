@@ -2045,9 +2045,12 @@ class Scheduler:
                 # place while the receives behind it may start. A landed one
                 # is recorded once on its admission entry and leaves the
                 # completion list: the readers check that record instead.
-                if self._has_req_id(
-                    self.finished_recving_kv_req_ids, seq.id
-                ) and self.pd_admission.mark_landed_waiting(seq):
+                # A duplicate completion for a receive already on record is
+                # consumed here too, so it cannot be rescanned every tick.
+                if self._has_req_id(self.finished_recving_kv_req_ids, seq.id) and (
+                    self.pd_admission.mark_landed_waiting(seq)
+                    or self.pd_admission.is_landed_waiting(seq)
+                ):
                     self._pop_req_id(self.finished_recving_kv_req_ids, seq.id)
                 return _PARK_COUNTED
         if seq.id in self._early_load.entries and self._still_loading(seq):
