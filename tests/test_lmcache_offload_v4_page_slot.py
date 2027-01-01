@@ -1637,8 +1637,7 @@ def test_an_unconfirmed_row_is_not_joined(monkeypatch, caplog, staging_slots, lo
     assert connector._slot_admission.quarantined == []  # 24 still holds it
     while loads.calls:
         loads.run_next()
-    assert connector._done_load == loaded
-    assert connector._failed_load == {23, 24, 25} - loaded
+    assert loaded == connector._done_load == {23, 24, 25} - connector._failed_load
     assert connector._slot_admission.quarantined == [0]
     assert loaded or "error_type=none held_by=loads" in caplog.text
 
@@ -1959,7 +1958,7 @@ def test_connector_init_rejects_nonfinite_config_before_starting_executors(
 def test_slot_load_executor_stays_serial_regardless_of_env(monkeypatch, caplog):
     """OFFLOAD_LOAD_WORKERS must not widen the DSV4 load pool.
 
-    `start_load_kv` hands every SLOT load in a worker batch the *same*
+    `start_load_kv` hands the SLOT loads of consecutive steps the *same*
     `_SlotLoadReservation` -- one staging row, shared -- and that is only
     sound because the load executor runs them in submission order. A second
     load thread would drive two loads through one staging row at once and
