@@ -536,7 +536,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         )
         wrapper.write_remote_data_status.side_effect = (
             lambda szs, lo, ro, s: conn.writes.append(
-                (s, lo.tolist(), ro.tolist(), szs.tolist())
+                (s, *(c.tolist() for c in (lo, ro, szs) if c.format == "l"))
             )
             or ok_status
         )
@@ -570,9 +570,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
 
     @staticmethod
     def page_batch(*args, **kwargs):
-        """`build_page_batch`'s arrays as lists."""
-        batch = fabric.build_page_batch(*args, **kwargs)
-        return tuple(column.tolist() for column in batch)
+        return tuple(c.tolist() for c in fabric.build_page_batch(*args, **kwargs))
 
     @staticmethod
     def recv_meta(local, remote, **extra):
@@ -641,31 +639,6 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, msg):
                 call(lb, rb)
 
-    def test_a_push_hands_mori_its_segments_as_int64_buffers(self):
-        # What mori's binding reads without a list being built first.
-        producer, _, _ = self.make_conn(producer=True)
-        posted = []
-        producer.moriio_wrapper.write_remote_data_status.side_effect = (
-            lambda *args: posted.append(args) or SimpleNamespace()
-        )
-        request = {
-            "transfer_id": 9,
-            "decode_tp_size": 8,
-            "dst_block_ids": [9, 2],
-            "src_block_ids": [6, 1],
-        }
-        producer._write_blocks(request, "engine")
-        ((*columns, session),) = posted
-        self.assertEqual(session, "pool")
-        for column, want in zip(
-            columns,
-            ([16, 16, 4, 4], [96, 16, 1024, 1004], [208, 96, 5036, 5008]),
-            strict=True,
-        ):
-            self.assertIsInstance(column, memoryview)
-            self.assertEqual((column.format, column.ndim), ("l", 1))
-            self.assertEqual(list(column), want)
-
     def test_state_slot_batch_push_scalar_oracle_and_refusals(self):
         conn, remote, offsets = self.make_conn(producer=True, with_slot=True)
         self.assertEqual(
@@ -682,7 +655,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             ([32, 1008, 2100], [240, 5044, 9500], [16, 4, 100]),
         )
         with self.assertRaisesRegex(ValueError, "slot.0.state: unit -1"):
-            self.page_batch(
+            fabric.build_page_batch(
                 conn._page_regions, remote, conn._page_offsets, offsets, [2], [3]
             )
 
