@@ -919,10 +919,23 @@ def test_what_a_load_left_is_not_cut_to_the_cap(monkeypatch, seq_factory):
     sched = _sched(monkeypatch, "1000", long_prefill_token_threshold=64)
     a = _add(sched, seq_factory, 1000, 2000)
     assert _step(sched) == [(a, 64)]
-    loaded = _add(sched, seq_factory, 20_000, 1240, hit=1000, age=100.0)
+    loaded = _add(sched, seq_factory, 20_000, 1600, hit=1000, age=100.0)
     assert _step(sched) == [(a, 64)]
     _land(sched, loaded)
-    assert _step(sched) == [(loaded, 240)]
+    assert _step(sched) == [(loaded, 256)]
+    # A prompt in progress by now, and as such cut: `short` fits beside both.
+    short = _add(sched, seq_factory, 30_000, 60, age=200.0)
+    assert _step(sched) == [(loaded, 64), (a, 64), (short, 60)]
+
+
+def test_a_prompt_that_runs_whole_is_not_counted_as_cut(monkeypatch, seq_factory):
+    """Media without its spans cannot be split: the cap is not for it."""
+    sched = _sched(monkeypatch, long_prefill_token_threshold=64)
+    a = _add(sched, seq_factory, 1000, 300)
+    assert _step(sched) == [(a, 64)]
+    whole = _add(sched, seq_factory, 20_000, 230)
+    whole.multimodal_data = {"pixel_values": 1}
+    assert _step(sched) == [(whole, 230)]
 
 
 def test_followers_of_a_prefix_in_progress_hold_no_places(monkeypatch, seq_factory):
