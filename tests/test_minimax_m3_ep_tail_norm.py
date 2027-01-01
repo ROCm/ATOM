@@ -13,6 +13,7 @@
 The launches are stubbed; the kernels themselves are ``test_minimax_m3_ep_tail_norm_gpu.py``'s.
 """
 
+import itertools
 import sys
 import types
 from unittest.mock import MagicMock
@@ -256,10 +257,14 @@ def _decoder_layer(moe=None):
     return layer
 
 
+_moe_ids = itertools.count()
+
+
 def _ep_moe(ep=True, glue=True):
+    prefix = f"model.layers.{next(_moe_ids)}.block_sparse_moe.experts"
     return types.SimpleNamespace(
         reduce_adds_shared=glue,
-        experts=types.SimpleNamespace(use_ep=ep),
+        experts=types.SimpleNamespace(use_ep=ep, prefix=prefix),
         _ep_tail_next=False,
         _ep_tail_owner=None,
         _ep_tail_nxt=None,
@@ -296,6 +301,9 @@ def test_model_pairs_ep_moe_layers_with_the_next_norm(monkeypatch, on, tp, expec
     assert [m._ep_tail_next for m in moes] == [expect, False, False, False]
     # the paired block is found under its name by `minimax_m3_moe_ep_tail`
     assert (context.get(moes[0]._ep_tail_name) is moes[0]) == expect
+    # ... a name the compiled graph can carry across processes (no object id)
+    if expect:
+        assert moes[0]._ep_tail_name == f"{moes[0].experts.prefix}.ep_tail"
     assert (moes[0]._ep_tail_owner is not None) == expect
     assert [layer._ep_tail_norm for layer in layers] == [
         False,

@@ -4679,6 +4679,17 @@ class Config:
         # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
         # switch is on.
         factors.append(("m3_tp_small_moe", envs.ATOM_M3_TP_SMALL_MOE))
+        # MiniMax-M3 EP combine tail: with both switches on, the paired MoE layers
+        # call `minimax_m3_moe_ep_tail` and the next layers' input norm
+        # `minimax_m3_ep_tail_input_norm`, other ops in the traced graph
+        # (`MiniMaxM3Model._bind_ep_tail_norm`).
+        factors.append(
+            (
+                "m3_ep_tail",
+                envs.ATOM_MINIMAX_M3_EP_COMBINE_TAIL,
+                envs.ATOM_MINIMAX_M3_EP_TAIL_NORM,
+            )
+        )
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)

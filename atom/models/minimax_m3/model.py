@@ -1791,7 +1791,9 @@ class MiniMaxM3Model(nn.Module):
                 continue
             moe._ep_tail_owner = weakref.ref(layer)
             moe._ep_tail_nxt = weakref.ref(nxt)
-            moe._ep_tail_name = f"minimax_m3_ep_tail.{id(self)}.{idx}"
+            # the compiled graph carries this name and the compile cache outlives the
+            # process: a name fixed by the layer's prefix, not by an object id
+            moe._ep_tail_name = f"{moe.experts.prefix}.ep_tail"
             context = (
                 get_current_atom_config().compilation_config.static_forward_context
             )
