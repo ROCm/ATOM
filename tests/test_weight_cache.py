@@ -38,6 +38,7 @@ from wait_helpers import WAIT_S, wait_until
 
 import atom.model_loader.weight_cache.__main__ as cli
 from atom.config import Config, ParallelConfig
+from atom.entrypoints.openai import api_server
 from atom.model_engine import engine_core_mgr
 from atom.model_engine.request import server_abort
 from atom.model_loader import weight_utils
@@ -221,10 +222,55 @@ def test_the_daemons_key_names_the_files_it_found_before_loading(tmp_path, monke
     with atom_without_aiter() as load_module:
         daemon = load_module("atom.model_loader.weight_cache.daemon")
         monkeypatch.setattr(daemon, "_load_and_export", load)
-        loader = daemon._DaemonLoad(0)
+        loader = daemon._DaemonLoad(0, False)
         loader(config, None, torch.device("cpu"))
     # No server's files give this key, so none takes these weights for them.
     assert loader.key == before != key.compute_key(config, 0)
+
+
+def test_placeholders_are_built_and_loaded_under_the_checkpoints_key(
+    tmp_path, monkeypatch
+):
+    # What the rank's own Config says at each step: a model's code asks the
+    # process's, not the one it is handed.
+    did, own = [], []
+
+    def build(config, model_class, device):
+        did.append(("build", own[-1].load_dummy))
+        return nn.Linear(1, 1)
+
+    with atom_without_aiter() as load_module:
+        daemon = load_module("atom.model_loader.weight_cache.daemon")
+        key_of = lambda config, rank: {"dummy": config.load_dummy}
+        monkeypatch.setattr(daemon, "compute_key", key_of)
+        monkeypatch.setattr(daemon, "build_model", build)
+
+        def loaded(model, config):
+            did.append(("load", own[-1].load_dummy))
+            model.made = nn.Parameter(torch.zeros(1))  # as processing makes one
+            return {"weight"}
+
+        monkeypatch.setattr(daemon, "load_weights", loaded)
+        draft = lambda *a: did.append(("draft", own[-1].load_dummy))
+        monkeypatch.setattr(daemon, "_build_draft", draft)
+        monkeypatch.setattr(daemon, "_load_draft", draft)
+        for placeholders, dummy in ((False, "empty"), (True, None)):
+            config = _checkpoint_config(tmp_path)
+            config.load_dummy, config.speculative_config = dummy, object()
+            own.append(config)
+            loader = daemon._DaemonLoad(0, placeholders)
+            loader(config, None, torch.device("cpu"))
+            # A restart finds what a parallel first start's daemon holds.
+            assert loader.key == {"dummy": dummy}
+            # Placeholders are over every parameter the model is built with:
+            # each is said written, so a fill that leaves one fails (`lacks`).
+            names = {"weight", "bias"} if placeholders else set()
+            assert loader.rec.loaded == {"weight"} | names
+    # Any other daemon loads as its launch says (`--load_dummy`), drafter too.
+    assert did[:4] == [("build", "empty"), ("load", "empty")] + [("draft", "empty")] * 2
+    # A dummy load to what builds the model too, not to the loader alone; its
+    # drafter builds and loads as ever: what it loaded decides what it shares.
+    assert did[4:] == [("build", "xavier"), ("load", "xavier")] + [("draft", None)] * 2
 
 
 def test_what_decides_fused_moe_communication_is_in_the_key(tmp_path, monkeypatch):
@@ -284,7 +330,7 @@ def _load_of(tmp_path, monkeypatch, model=None, **checkpoint) -> list[str]:
     # which has its own test).
     built = lambda *a, **k: pytest.fail("built")
     monkeypatch.setattr(daemon, "prepare_config", built)
-    why = daemon._load(held, model or other, server, ["g0", "g1"], keys, [])
+    why = daemon._load(held, model or other, server, ["g0", "g1"], keys, [], fill=None)
     # Before any server stops: nothing is written, the held keys stay.
     assert keys[0]["checkpoint"] == "a"
     return why
@@ -885,7 +931,7 @@ def test_a_daemon_rank_loads_without_communicators_or_moe_setup(monkeypatch):
         ready, locked, setups = queue.Queue(), [], []
         config = SimpleNamespace(model="m", master_addr="127.0.0.1", port=8006)
         with pytest.raises(Stop):
-            daemon._serve_rank(0, config, ready, 0, None, {})
+            daemon._serve_rank(0, config, ready, 0, None, {}, False)
         # Its rendezvous is set at its entry, before it joins its group.
         assert setups == [{"master_addr": "127.0.0.1", "master_port": "8006"}]
         # It holds its GPU first, and says there where the daemon's socket is
@@ -906,8 +952,9 @@ def test_a_daemon_rank_loads_without_communicators_or_moe_setup(monkeypatch):
         did, key = [], {"rank": 0}
         lock = SimpleNamespace(release=lambda: did.append("released"))
 
-        def load_and_serve(config, rank, device, conn, held, t0, launch_key):
-            assert (held, launch_key) == (lock, key)
+        def load_and_serve(config, rank, device, conn, held, t0, launch_key, fills):
+            # A parallel first start's rank is told so as its process starts.
+            assert (held, launch_key, fills) == (lock, key, True)
             serve = lambda stopped: did.append(ready.get_nowait())
             return SimpleNamespace(serve=serve), None
 
@@ -915,7 +962,7 @@ def test_a_daemon_rank_loads_without_communicators_or_moe_setup(monkeypatch):
         monkeypatch.setattr(daemon, "_init_env", lambda config, rank: "cpu")
         monkeypatch.setattr(daemon, "_load_and_serve", load_and_serve)
         monkeypatch.setattr(signal, "signal", lambda *a: None)  # this process's own
-        daemon._serve_rank(0, config, ready, 0, None, key)
+        daemon._serve_rank(0, config, ready, 0, None, key, True)
         assert did == [("holds", 0, "gpu.sock"), "released"]
         assert ready.get_nowait() == ("serves", 0, None)
 
@@ -1219,7 +1266,10 @@ def test_process_helpers():
     assert preload._ancestors(os.getpid())[0] == os.getppid()
 
 
-def test_record_launch_saves_the_environment_from_exec(cache_dir, tmp_path):
+@pytest.mark.parametrize("placeholders", [False, True])
+def test_record_launch_saves_the_environment_from_exec(
+    cache_dir, tmp_path, placeholders
+):
     """In a process exec'd with a known environment (not this one: how pytest
     was exec'd decides what /proc/self/environ holds here), a variable set
     after exec -- as an import sets one -- is not saved, a setting loading goes
@@ -1233,13 +1283,15 @@ def test_record_launch_saves_the_environment_from_exec(cache_dir, tmp_path):
         "os.environ['WC_TEST_SET_AT_RUNTIME'] = '1'\n"
         "del os.environ['CUDA_VISIBLE_DEVICES'], os.environ['ATOM_MOE_GU_ITLV']\n"
         "before = dict(os.environ)\n"
-        "path = preload._launch_path(preload.record_launch('m', {'tp': 2}))\n"
+        f"record = preload.record_launch('m', {{'tp': 2}}, {placeholders})\n"
+        "path = preload._launch_path(record)\n"
         "with open(path) as f:\n"
         "    launch = json.load(f)\n"
         "launch['mode'] = stat.S_IMODE(os.stat(path).st_mode)\n"
         "launch['path'], launch['environ_kept'] = path, dict(os.environ) == before\n"
         "engine = preload.launch_engine(path)\n"
         "launch['read_back'] = [engine.model, engine._get_engine_kwargs()]\n"
+        "launch['placeholders'] = engine.placeholders\n"
         "print(json.dumps(launch))\n"
     )
     env = dict(os.environ)
@@ -1269,6 +1321,8 @@ def test_record_launch_saves_the_environment_from_exec(cache_dir, tmp_path):
         launch["path"],
     ]
     assert launch["read_back"] == ["m", {"tp": 2}]
+    # And whether the launch asked for a parallel first start: not its environment.
+    assert launch["placeholders"] is placeholders
 
 
 def test_a_launch_records_the_settings_loading_goes_by_as_they_are(
@@ -1280,7 +1334,7 @@ def test_a_launch_records_the_settings_loading_goes_by_as_they_are(
     # And the GPUs it runs on, which its daemon is to load on.
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,3")
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    with open(preload._launch_path(preload.record_launch("m", {}))) as f:
+    with open(preload._launch_path(preload.record_launch("m", {}, False))) as f:
         env = json.load(f)["env"]
     assert env["ATOM_MOE_GU_ITLV"] == "wc-test" and env["HIP_VISIBLE_DEVICES"] == "2,3"
     assert "CUDA_VISIBLE_DEVICES" not in env
@@ -1295,7 +1349,7 @@ def test_recording_a_launch_removes_what_launches_that_are_gone_left(cache_dir):
     mine = cache_dir / f"launch_{os.getpid()}_1.0.json.daemon"  # of one that runs
     for path in (*gone, mine):
         path.write_text("{}")
-    assert preload.record_launch("m", {}) is not None
+    assert preload.record_launch("m", {}, False) is not None
     assert not any(path.exists() for path in gone) and mine.exists()
 
 
@@ -1333,6 +1387,66 @@ def test_a_spawned_daemon_is_detached(cache_dir, tmp_path):
         assert os.getsid(first["pid"]) != os.getsid(0)  # and a Ctrl-C to our group
     finally:
         os.kill(first["pid"], signal.SIGKILL)
+
+
+@pytest.fixture
+def stop_fakes(monkeypatch):
+    """A stop in `preload` whose signals are only recorded and whose clock
+    only its own sleeps move: (now, sent)."""
+    now, sent = [0.0], []
+    clock = SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)
+    )
+    monkeypatch.setattr(preload, "time", clock)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
+    return now, sent
+
+
+def test_a_pid_that_no_longer_names_the_daemon_started_is_not_signalled(stop_fakes):
+    now, sent = stop_fakes
+    # Gone as it was started, or since: this process stands for whatever has
+    # its pid now (it runs, and was not started when that daemon was).
+    preload.stop_started({"pid": os.getpid(), "created": None})
+    preload.stop_started({"pid": os.getpid(), "created": 1.0})
+    assert not sent and now[0] == 0
+
+
+def test_a_daemon_started_that_does_not_go_is_an_error_at_the_deadline(
+    stop_fakes, monkeypatch
+):
+    now, sent = stop_fakes
+    # Up for more looks than a wait takes (not for ever: this test ends).
+    up = iter([True] * 1000)
+    monkeypatch.setattr(preload, "_pid_running", lambda pid, created: next(up, False))
+    with pytest.raises(RuntimeError, match=r"\(pid 7\) has not exited 180s"):
+        preload.stop_started({"pid": 7, "created": 1.0})
+    # Told once, and waited for as long as `stop_daemon` waits.
+    assert sent == [(7, signal.SIGTERM)] and 180 <= now[0] <= 181
+
+
+def test_a_daemon_its_launch_goes_without_is_stopped_and_waited_for(
+    cache_dir, tmp_path
+):
+    out = tmp_path / "out"
+    # One that takes a while to go, as a daemon's main does while its ranks exit.
+    code = (
+        "import os, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), sys.exit(0)))\n"
+        "open(os.environ['WC_OUT'], 'w').write('up')\n"
+        "time.sleep(600)\n"
+    )
+    started = preload._spawn_daemon(
+        _saved_launch(cache_dir, tmp_path, code, WC_OUT=str(out))
+    )
+    try:
+        wait_until(lambda: out.exists() and out.read_text(), "the daemon's handler")
+        assert preload._pid_running(started["pid"], started["created"])  # known as it
+        preload.stop_started(started)
+        # Gone by the time it returns: the launch's ranks load on its GPUs next.
+        assert not preload._pid_running(started["pid"])
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(started["pid"], signal.SIGKILL)
 
 
 def test_a_launch_that_cannot_be_started_as_a_daemon_goes_without(
@@ -1679,9 +1793,11 @@ def test_a_hold_whose_holder_went_before_the_reply_is_let_go(
 def daemon_launch(cache_dir, monkeypatch):
     """run_daemon with its rank processes replaced by ones that never run:
     ``exits`` is each one's exit code, by name, for those that end at once;
-    ``ready``: what the ranks say on the way; ``waits``: none ends by itself."""
+    ``ready``: what the ranks say on the way; ``waits``: none ends by itself;
+    ``at_start``: called as each one starts."""
     launch = SimpleNamespace(exits={}, procs=[], unsupported=[], ready=[])
     launch.eplb = launch.waits = False
+    launch.at_start = lambda: None
 
     class Proc:
         pid = None
@@ -1691,6 +1807,7 @@ def daemon_launch(cache_dir, monkeypatch):
             launch.procs.append(self)
 
         def start(self):
+            launch.at_start()
             self.exitcode = launch.exits.get(self.name)
             # HIP's pageable-copy threshold as the rank process would start.
             self.pinned_min_xfer = os.environ.get("GPU_PINNED_MIN_XFER_SIZE")
@@ -1755,7 +1872,7 @@ def daemon_launch(cache_dir, monkeypatch):
         for name in ("layout_engines", "engine_config"):
             m.setattr(engine_core_mgr, name, getattr(engine, name))
         args = SimpleNamespace(model="m", _get_engine_kwargs=dict)
-        launch.run = lambda: daemon.run_daemon(args)
+        launch.run = lambda placeholders=False: daemon.run_daemon(args, placeholders)
         yield launch
 
 
@@ -1786,6 +1903,137 @@ def test_a_daemon_whose_rank_fails_exits_with_an_error(daemon_launch):
     assert exit_.value.code == 1
 
 
+@pytest.mark.parametrize("placeholders", [False, True])
+def test_only_a_parallel_first_starts_daemon_hands_out_placeholders(
+    daemon_launch, monkeypatch, placeholders
+):
+    launch, fills, held_all, held_at_start = daemon_launch, [], [], []
+    ran_as = []
+    # Not its environment's to say: the launch that starts it told it.
+    monkeypatch.setenv("ATOM_PRELOAD", "1" if placeholders else "parallel")
+
+    def fill(held, server, gpus, keys, loaders, all_serving):
+        ran_as.append(threading.current_thread().name)
+        fills.append((held, server, gpus, keys, loaders))
+        held_all.append(all_serving.wait(WAIT_S))
+
+    def last_rank_exits():  # once the main process has heard every rank
+        try:
+            wait_until(lambda: not launch.ready, "every rank heard")
+        finally:
+            launch.procs[1].exitcode = 0
+
+    monkeypatch.setattr(launch.daemon, "_fill", fill)
+    names = [f"gpu{i}" for i in range(4)]
+    launch.server.add = launch.server.serves = lambda *a: None
+    launch.server._changing = threading.Lock()
+    fills_now = lambda: "weight-cache-fill" in [t.name for t in threading.enumerate()]
+    at_start = lambda: (launch.server._changing.locked(), fills_now())
+    launch.at_start = lambda: held_at_start.append(at_start())
+    launch.ready = [("holds", i, gpu) for i, gpu in enumerate(names)]
+    launch.ready += [("serves", i, None) for i in range(4)]
+    launch.waits = True
+    threading.Thread(target=last_rank_exits, daemon=True).start()
+    launch.run(placeholders)
+    # Its ranks are told as their processes start, each in its arguments.
+    assert [p.args[-1] for p in launch.procs] == [placeholders] * 4
+    # They hand out placeholders, and it writes their checkpoint meanwhile:
+    # held for it from before any rank runs, so nothing else changes them.
+    # Its thread starts after they have: their environment is one thread's.
+    assert held_at_start == [(placeholders, False)] * 4
+    assert launch.server.filling == launch.server._changing.locked() == placeholders
+    if not placeholders:
+        assert not fills
+        return
+    wait_until(lambda: held_all, "the fill told that every rank holds")
+    assert ran_as == ["weight-cache-fill"]  # the name `fills_now` asks by
+    ((held, server, gpus, keys, loaders),) = fills
+    assert server is launch.server and held.config is launch.config
+    assert keys == [{"rank": rank} for rank in (0, 1, 0, 1)]
+    # What it writes into: the GPU each rank said it holds, once all serve
+    # their placeholders; with the list a `load`'s write processes are kept in.
+    assert gpus == names and held_all == [True] and loaders == []
+
+
+def test_a_daemon_that_stops_leaves_a_loads_write_processes_to_it(
+    daemon_launch, monkeypatch
+):
+    launch, reaped, seen = daemon_launch, threading.Event(), []
+
+    class Writer:
+        """A write process of `_load` as the daemon's shutdown may find it:
+        not started (no pid), running, or closed by `_load`, which reaps its
+        own (`multiprocessing.Process` then raises on any use)."""
+
+        def __init__(self, pid, closed=False):
+            self._pid, self.closed, self.ended = pid, closed, threading.Event()
+
+        def _open(self):
+            if self.closed:
+                raise ValueError("process object is closed")
+
+        @property
+        def pid(self):
+            self._open()
+            return self._pid
+
+        def is_alive(self):
+            self._open()
+            return self._pid is not None and not self.ended.is_set()
+
+        def terminate(self):
+            self._open()
+            # By then the daemon takes no load: one that starts its write
+            # processes past this finds that out (`_load`).
+            seen.append(getattr(launch.server, "stopping", False))
+            self.ended.set()
+
+        def join(self, timeout=None):
+            self._open()
+            assert self._pid is not None, "can only join a started process"
+
+        def close(self):
+            self.closed = True
+
+    running, unstarted, closed = Writer(7), Writer(None), Writer(8, closed=True)
+
+    def load(held, model, server, gpus, keys, loaders, only, said, fill):
+        loaders += [closed, unstarted, running]  # as `_load` lists its own
+        # The ranks take as long to go as `_load` takes to reap its own.
+        joining = threading.Event()
+        launch.procs[0].join = lambda timeout=None: joining.set() or reaped.wait(WAIT_S)
+        # A rank ends, also one that only starts now: the daemon stops.
+        launch.exits["WeightCache1"] = 0
+        launch.procs[1].exitcode = 0
+        seen.append(running.ended.wait(WAIT_S))  # only told to end
+        seen.append(joining.wait(WAIT_S))
+        running.close()
+        del loaders[:]
+        reaped.set()
+        return []
+
+    def asked():  # a `load`, once the daemon runs its ranks
+        try:
+            wait_until(
+                lambda: launch.procs and hasattr(launch.server, "load"),
+                "the daemon running its ranks",
+            )
+            launch.server.load("/c")
+        finally:
+            launch.procs[1].exitcode = 0  # whatever happened: the daemon stops
+
+    monkeypatch.setattr(launch.daemon, "_load", load)
+    launch.waits = True
+    threading.Thread(target=asked, daemon=True).start()
+    launch.run()
+    # Stopped as ever: its ranks ended, its socket closed. The write process
+    # that ran was ended, once the daemon took no more loads, and left to its
+    # load; the others were not touched.
+    assert launch.server.stopping and launch.closed and reaped.is_set()
+    assert seen == [True, True, True]
+    assert not unstarted.ended.is_set() and not closed.ended.is_set()
+
+
 def test_a_daemon_refuses_a_launch_the_cache_does_not_serve(daemon_launch):
     daemon_launch.unsupported = ["pipeline parallelism"]
     with pytest.raises(ValueError, match="pipeline parallelism"):
@@ -1805,9 +2053,8 @@ def test_a_daemons_main_process_serves_what_its_ranks_hold(daemon_launch, monkey
     launch.ready = [("holds", i, gpu) for i, gpu in enumerate(gpus)]
     launch.ready += [("serves", i, None) for i in range(4)]
     for name in ("_load", "_restore"):
-        monkeypatch.setattr(
-            launch.daemon, name, lambda *a, name=name: asked.append((name, a)) or ["no"]
-        )
+        said = lambda *a, name=name, **k: asked.append((name, a, k)) or ["no"]
+        monkeypatch.setattr(launch.daemon, name, said)
     ran = threading.Thread(target=launch.run, daemon=True)
     ran.start()
     try:
@@ -1824,9 +2071,10 @@ def test_a_daemons_main_process_serves_what_its_ranks_hold(daemon_launch, monkey
                 conn.connect(launch.socket)
                 transport._send(conn, {"v": transport.PROTOCOL, **cmd})
                 assert transport._recv(conn)["why"] == ["no"]
-        (load, loaded), (restore, restored) = asked
+        (load, loaded, how), (restore, restored, _) = asked
         assert (load, restore) == ("_load", "_restore")
         assert loaded[1:5] == ("/b", server, gpus, keys) and loaded[6] is None
+        assert how == {"fill": None}  # a `load` asked of it is no fill
         assert restored[:2] == (server, gpus)
     finally:
         launch.procs[0].exitcode = 0  # one rank goes: the daemon stops
@@ -1863,7 +2111,7 @@ def test_a_daemon_lays_a_load_out_from_the_config_it_started_with(
 
 def test_a_recorded_launchs_engine_arguments_are_given_as_a_copy():
     spec = SimpleNamespace(model="/d")
-    engine = preload._Engine("/a", {"speculative_config": spec})
+    engine = preload._Engine("/a", {"speculative_config": spec}, False)
     # A Config keeps and fills what it is given: the record stays as it is.
     given = engine._get_engine_kwargs()["speculative_config"]
     assert given is not spec and given.model == "/d"
@@ -1956,7 +2204,7 @@ def test_a_daemon_rank_gives_its_holder_what_it_loaded(monkeypatch):
             monkeypatch.setattr(daemon, name, fake)
         lock = SimpleNamespace(set_state=lambda state, **info: None)
         cpu = torch.device("cpu")
-        daemon._load_and_serve(SimpleNamespace(), 0, cpu, "conn", lock, 0.0, {})
+        daemon._load_and_serve(SimpleNamespace(), 0, cpu, "conn", lock, 0.0, {}, False)
     ((conn, payload, views, label, its_lock, places),) = served
     # For a server's KV budget, which counts only the weights.
     assert payload["load_extra"] == 5 << 20 and set(views) == {1}
@@ -2009,7 +2257,7 @@ def test_a_daemon_rank_follows_eplb_moves_of_its_drafter(monkeypatch, cache_dir)
             monkeypatch.setattr(daemon, name, fake)
         lock = SimpleNamespace(set_state=lambda state, **info: None)
         daemon._load_and_serve(
-            SimpleNamespace(), 0, torch.device("cpu"), "conn", lock, 0.0, {}
+            SimpleNamespace(), 0, torch.device("cpu"), "conn", lock, 0.0, {}, False
         )
         at = f"{daemon.DRAFT_PLACE}.layers.0"
     ((_, payload, views, _, _, places),) = served
@@ -2025,6 +2273,37 @@ def test_a_daemon_rank_follows_eplb_moves_of_its_drafter(monkeypatch, cache_dir)
     holder._moves({"moved": {43: at}})
     assert holder._check() == [] and not holder._unknown
     holder.lock.release()
+
+
+def test_a_parallel_first_starts_rank_holds_placeholders(monkeypatch):
+    loads = []
+
+    def get_model(config, device, load):
+        loads.append(load.placeholders)
+        load.key = {"rank": 0}
+        export = {"unshippable": [], "plan": {}, "views": {}}
+        process = {"changes": [], "views": {}}
+        load.rec = SimpleNamespace(export=export, process=process, built={}, model=None)
+        load.rec.loaded = set()
+
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        for name, fake in (
+            ("get_model", get_model),
+            ("worker_process_name", lambda config, rank: "TP0"),
+            ("_release_other_memory", lambda views, device, label: None),
+            ("share_storages", lambda views: dict.fromkeys(views)),
+            ("_own_device_memory", lambda device: 0),
+        ):
+            monkeypatch.setattr(daemon, name, fake)
+        lock = SimpleNamespace(set_state=lambda state, **info: None)
+        # Whatever the environment says: the daemon's main process tells it.
+        monkeypatch.setenv("ATOM_PRELOAD", "parallel")
+        for placeholders in (False, True):
+            args = (SimpleNamespace(), 0, torch.device("cpu"), None, lock, 0, {})
+            holder, _ = daemon._load_and_serve(*args, placeholders)
+            # Loaded as placeholders, and handed out unchecked until written.
+            assert loads[-1] == holder.filling == placeholders
 
 
 def test_dp_attention_gives_every_tp_rank_an_engine_config_of_its_own():
@@ -2418,6 +2697,7 @@ def test_preload_reads_on_and_off_as_a_flag_does(monkeypatch):
         ("1", "server"),
         ("true", "server"),
         ("daemon", "daemon"),
+        (" Parallel", "parallel"),
     ):
         monkeypatch.setenv("ATOM_PRELOAD", value)
         assert envs.ATOM_PRELOAD == mode
@@ -2434,7 +2714,7 @@ def test_a_launch_that_cannot_be_recorded_goes_without_the_cache(
 
     monkeypatch.setattr(preload, "socket_dir", taken)
     # No launch: the server starts all the same.
-    assert preload.record_launch("m", {"tp": 2}) is None
+    assert preload.record_launch("m", {"tp": 2}, False) is None
 
 
 def test_socket_dir_must_be_private(monkeypatch):
@@ -2547,7 +2827,7 @@ def test_a_server_that_is_its_containers_init_goes_without_the_cache(
 ):
     # Its exit stops the container, and the daemon in it.
     monkeypatch.setattr(os, "getpid", lambda: 1)
-    assert preload.record_launch("m", {"tp": 2}) is None
+    assert preload.record_launch("m", {"tp": 2}, False) is None
     assert not list(cache_dir.glob("launch_*"))
 
 
@@ -2568,12 +2848,17 @@ def _launch_config(**settings):
     return config
 
 
-def test_a_launch_the_cache_does_not_serve_loads_from_disk(launch, monkeypatch):
+@pytest.mark.parametrize("placeholders", [False, True])
+def test_a_launch_the_cache_does_not_serve_loads_from_disk(
+    launch, monkeypatch, placeholders
+):
     monkeypatch.setattr(session, "unsupported", preload.unsupported)
     monkeypatch.setattr(session, "_ranks", lambda c: pytest.fail("looked for one"))
     # Nor is it recorded: there is no daemon to start with the record.
     monkeypatch.setattr(session, "record_launch", lambda *a: pytest.fail("recorded"))
-    assert session.open_session(_launch_config(is_multinode_tp=True), "m", {}) is False
+    # Asked first: what a parallel first start does not take is not, with EPLB.
+    config = _launch_config(is_multinode_tp=True, eplb_enable=True)
+    assert session.open_session(config, "m", {}, placeholders) is False
     assert "tensor parallelism across nodes" in launch.off[0] and launch.spawned == 0
     assert preload.unsupported(_launch_config()) == []
     both = _launch_config(runner_qualname="x.Runner", fake_eplb=True)
@@ -2734,12 +3019,44 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
 def test_uncacheable_loads_are_remembered_until_shutdown(cache_dir, capsys):
     key_a, key_b = {"rank": 0, "quant": "a"}, {"rank": 0, "quant": "b"}
     why = ["layers.0.workspace: a dataclass with __slots__"]
-    assert preload.uncacheable(key_a) is None
+    assert preload.uncacheable(key_a) is None and preload.uncacheable_marks() == []
     preload.mark_uncacheable(key_a, why)
     assert preload.uncacheable(key_a) == why and preload.uncacheable(key_b) is None
+    assert len(preload.uncacheable_marks()) == 1  # whichever load's
     assert cli.main(["shutdown"]) == 0
     assert "forgot" in capsys.readouterr().out
-    assert preload.uncacheable(key_a) is None
+    assert preload.uncacheable(key_a) is None and preload.uncacheable_marks() == []
+
+
+def test_a_launch_starts_its_daemon_first_only_with_nothing_in_the_cache_directory(
+    cache_dir, monkeypatch
+):
+    did = []
+    started = {"pid": _NO_PID, "log": None, "created": 1.0}
+    monkeypatch.setattr(session, "_mine", [])
+    monkeypatch.setattr(
+        session, "_spawn_daemon", lambda launch: did.append("started") or started
+    )
+    monkeypatch.setattr(session, "_ranks", lambda config: did.append("ranks") or [])
+
+    def order():
+        del did[:]
+        assert session._launch_session(None, "1_1.0")["started"]
+        return did
+
+    assert order() == ["started", "ranks"]
+    # A mark of any load: whether it is this launch's, its keys tell.
+    preload.mark_uncacheable({"rank": 9}, ["layers.0.workspace"])
+    assert order() == ["ranks", "started"]
+    assert preload.forget_uncacheable() == 1 and order() == ["started", "ranks"]
+    # A daemon on any GPU: whether that is one of the launch's, its GPUs tell.
+    path = os.path.join(transport.socket_dir(), "gpu_other.sock")
+    lock = transport._DaemonLock(path, name="TP0", model="m", daemon_pid=_NO_PID)
+    try:
+        assert order() == ["ranks", "started"]
+    finally:
+        lock.release()
+    assert order() == ["started", "ranks"]
 
 
 def test_a_daemon_whose_load_cannot_be_shared_records_it_and_exits(
@@ -2758,7 +3075,7 @@ def test_a_daemon_whose_load_cannot_be_shared_records_it_and_exits(
         monkeypatch.setattr(daemon, "worker_process_name", lambda config, rank: "TP0")
         with pytest.raises(SystemExit) as exit_:
             daemon._load_and_serve(
-                SimpleNamespace(), 0, torch.device("cpu"), None, None, 0.0, key
+                SimpleNamespace(), 0, torch.device("cpu"), None, None, 0.0, key, False
             )
     # By design, so the daemon's main process reports no failure (run_daemon).
     assert exit_.value.code == 0
@@ -2772,6 +3089,7 @@ def test_a_daemon_whose_load_cannot_be_shared_records_it_and_exits(
 
 _GPUS = ["/x/gpu0.sock", "/x/gpu1.sock"]
 _STATE = {"daemon_pid": 7, "socket": "/x/daemon_7.sock", "log": "d.log", "bytes": 4}
+_AHEAD = {"pid": _NO_PID, "log": "daemon.log", "created": 1.0}  # what `launch` starts
 
 
 @pytest.fixture
@@ -2784,24 +3102,39 @@ def launch(monkeypatch):
         held={}, unfit=[], in_use=None, marks={}, spawned=0, stopped=[], off=[]
     )
     calls.attached = []  # the sockets it asked
+    calls.recorded = []  # whether each launch it recorded asked for a parallel start
+    calls.did = []  # in order: a daemon started, the launch's ranks asked for
+    calls.ended = []  # the daemons it started and then went without
     # The engine's Config: where the launch's ranks find what it decided.
     calls.config = atom_config_double()
+    # No mono kernels: a launch a parallel first start takes.
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
     ranks = [
         session._Rank(_GPUS[i], f"gpu{i}|0000:0{i}:00", {"rank": i}) for i in range(2)
     ]
 
     def spawn(launch):
         calls.spawned += 1
-        return {"pid": _NO_PID, "log": "daemon.log", "created": 1.0}
+        calls.did.append("started")
+        return dict(_AHEAD)
 
-    def attach(sock, ranks, launch):
+    def attach(sock, ranks, launch, until_written):
+        assert not until_written  # a daemon it finds: asked as any launch asks
         calls.attached.append(sock)
         return calls.unfit
 
+    def record(model, kwargs, placeholders):
+        calls.recorded.append(placeholders)
+        return "1_1.0"
+
     for name, fn in {
-        "record_launch": lambda model, kwargs: "1_1.0",
+        "record_launch": record,
         "unsupported": lambda config: [],
-        "_ranks": lambda config: ranks,
+        "_ranks": lambda config: calls.did.append("ranks") or ranks,
+        # Any GPU here, the launch's or not; any load's mark.
+        "running_daemons": lambda: list(calls.held),
+        "uncacheable_marks": lambda: list(calls.marks),
+        "stop_started": calls.ended.append,
         "daemon_alive": lambda path: path in calls.held,
         "daemon_state": lambda path: calls.held.get(path),
         "_attach": attach,
@@ -2820,18 +3153,174 @@ def launch(monkeypatch):
 
 
 def test_a_launch_with_no_daemon_on_its_gpus_starts_one(launch):
-    assert session.open_session(launch.config, "m", {}) is True
+    assert session.open_session(launch.config, "m", {}, False) is True
     found = launch.config.weight_cache_session  # for its ranks
     assert launch.spawned == 1 and not launch.stopped and not launch.off
     assert found["started"] and found["paths"] == _GPUS and found["launch"] == "1_1.0"
     assert (found["pid"], found["socket"]) == (_NO_PID, f"/x/daemon_{_NO_PID}.sock")
+    # Nothing here to find: started before the launch's GPUs and keys are asked.
+    assert launch.did == ["started", "ranks"] and not launch.ended
+
+
+@pytest.mark.parametrize("here", ["a daemon on other GPUs", "another load's mark"])
+def test_a_launch_looks_before_it_starts_one_where_something_is_here(launch, here):
+    if here == "a daemon on other GPUs":
+        launch.held = {"/x/gpu9.sock": _STATE}
+    else:
+        launch.marks = {9: ["layers.0.workspace: a dataclass with __slots__"]}
+    assert session.open_session(launch.config, "m", {}, False) is True
+    # Whether it is on the launch's GPUs, or of its load, its ranks tell.
+    assert launch.did == ["ranks", "started"] and launch.spawned == 1
+    assert launch.config.weight_cache_session["started"] and not launch.attached
+
+
+@pytest.mark.parametrize("placeholders", [False, True])
+def test_a_daemon_started_ahead_is_not_looked_for_on_the_gpus_it_takes(
+    launch, monkeypatch, placeholders
+):
+    # By the time the launch's GPUs are known its own daemon may hold them.
+    monkeypatch.setattr(session, "daemon_alive", lambda path: True)
+    monkeypatch.setattr(session, "daemon_state", lambda path: _STATE)
+    assert session.open_session(launch.config, "m", {}, placeholders) is True
+    found = launch.config.weight_cache_session
+    assert launch.spawned == 1 and not launch.attached and not launch.stopped
+    # The one it started: a parallel first start takes its placeholders.
+    takes = found.get("placeholders")
+    assert found["pid"] == _NO_PID and takes is (placeholders or None)
+
+
+@pytest.mark.parametrize("placeholders", [False, True])
+@pytest.mark.parametrize("ahead", [True, False])
+@pytest.mark.parametrize("why", ["no GPU could be asked", "cannot share"])
+def test_a_daemon_started_ahead_is_stopped_when_the_launch_goes_without(
+    launch, monkeypatch, caplog, why, ahead, placeholders
+):
+    ranks = session._ranks
+
+    def meanwhile(config):
+        if why == "no GPU could be asked":
+            raise RuntimeError(why)
+        # Its load is found uncacheable by another's daemon since it looked.
+        launch.marks[1] = ["layers.0.workspace: a dataclass with __slots__"]
+        return ranks(config)
+
+    monkeypatch.setattr(session, "_ranks", meanwhile)
+    if not ahead:
+        launch.held = {"/x/gpu9.sock": _STATE}  # looked for first: none started
+    with caplog.at_level("WARNING", logger="atom"):
+        assert session.open_session(launch.config, "m", {}, placeholders) is False
+    # Its disk load needs the GPUs that daemon would take.
+    assert launch.ended == [_AHEAD] * ahead and launch.spawned == ahead
+    assert launch.config.weight_cache_session is None and len(launch.off) == 1
+    # Said with its pid, its log and why; and not that none could be started.
+    said = [r.getMessage() for r in caplog.records if "it started" in r.getMessage()]
+    assert len(said) == ahead and why in launch.off[0]
+    assert all(f"(pid {_NO_PID}, log daemon.log)" in s and why in s for s in said)
+    assert "started" not in launch.off[0]
+
+
+def test_a_launch_fails_when_the_daemon_it_started_ahead_cannot_be_stopped(
+    launch, monkeypatch, caplog
+):
+    def no_ranks(config):  # any error of the launch, not one kind of it
+        raise OSError("no GPU could be asked")
+
+    def stuck(started):
+        assert "it started" in caplog.text  # said before the wait
+        raise RuntimeError("it has not exited")
+
+    monkeypatch.setattr(session, "_ranks", no_ranks)
+    monkeypatch.setattr(session, "stop_started", stuck)
+    # It may hold the launch's GPUs: a disk load would not fit beside it.
+    # Named by pid and log: `shutdown` finds a daemon by the GPUs it holds.
+    told = rf"it started \(pid {_NO_PID}\): it has not exited\. End that process"
+    caplog.set_level("WARNING", logger="atom")
+    with pytest.raises(preload._InUse, match=told) as failed:
+        session.open_session(launch.config, "m", {}, False)
+    assert "its log: daemon.log" in str(failed.value)
+    assert str(failed.value.__cause__) == "no GPU could be asked"
+    assert not launch.off and launch.config.weight_cache_session is None
+
+
+def test_an_interrupt_stays_one_when_the_daemon_started_ahead_cannot_be_stopped(
+    launch, monkeypatch, caplog
+):
+    def interrupted(config):
+        raise KeyboardInterrupt
+
+    def stuck(started):
+        raise RuntimeError("it has not exited")
+
+    monkeypatch.setattr(session, "_ranks", interrupted)
+    monkeypatch.setattr(session, "stop_started", stuck)
+    with caplog.at_level("ERROR", logger="atom"), pytest.raises(KeyboardInterrupt):
+        session.open_session(launch.config, "m", {}, False)
+    assert f"it started (pid {_NO_PID}): it has not exited" in caplog.text
+
+
+def test_an_interrupted_launch_stops_the_daemon_it_started_ahead(launch, monkeypatch):
+    def interrupted(config):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(session, "_ranks", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        session.open_session(launch.config, "m", {}, False)
+    # Detached, it would outlive the launch: a Ctrl-C does not reach it.
+    assert launch.ended == [_AHEAD] and not launch.off
+
+
+@pytest.mark.parametrize("placeholders", [False, True])
+@pytest.mark.parametrize("finds", [False, True])
+def test_a_launch_tells_the_daemon_it_starts_that_it_asked_to_start_parallel(
+    launch, placeholders, finds
+):
+    if finds:
+        launch.held = dict.fromkeys(_GPUS, _STATE)
+    assert session.open_session(launch.config, "m", {}, placeholders) is True
+    # In its record, for the daemon it starts, which reads no switch; and in
+    # its session, for itself once its ranks serve (`serve_notices`). On a
+    # daemon it found it is as any launch.
+    assert launch.recorded == [placeholders] and launch.spawned == (not finds)
+    found = launch.config.weight_cache_session
+    assert found.get("placeholders") is (True if placeholders and not finds else None)
+
+
+@pytest.mark.parametrize("placeholders", [False, True])
+@pytest.mark.parametrize(
+    "what", ["EPLB", "mono kernels", "--load_dummy", "its drafter", "its KV connector"]
+)
+def test_a_parallel_first_start_is_refused_for_what_it_does_not_take(
+    launch, monkeypatch, placeholders, what
+):
+    launch.config.speculative_config = _spec()  # in the model's checkpoint
+    assert preload.parallel_unsupported(launch.config) == []
+    if what == "EPLB":
+        launch.config.eplb_enable = True
+    elif what == "mono kernels":
+        monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    elif what == "--load_dummy":
+        launch.config.load_dummy = "zero"
+    elif what == "its drafter":
+        launch.config.speculative_config = _spec(standalone=True)
+    else:
+        launch.config.kv_transfer_config = {"kv_connector": "moriio"}
+    if not placeholders:  # as ever: EPLB's moves go through the daemon
+        assert session.open_session(launch.config, "m", {}, False) is True
+        assert launch.spawned == 1
+        return
+    # Said before a daemon is recorded, looked for or started.
+    told = f"ATOM_PRELOAD=parallel does not take this launch: {what}"
+    with pytest.raises(RuntimeError, match=told):
+        session.open_session(launch.config, "m", {}, True)
+    assert not launch.recorded and launch.spawned == 0 and not launch.off
+    assert session._session is None
 
 
 def test_a_launch_uses_the_daemon_that_serves_it(launch, monkeypatch):
     launch.held = dict.fromkeys(_GPUS, _STATE)
     # Where the launch before left the experts it moved, as the daemon said.
     monkeypatch.setattr(session, "_placement", {3: [1, 0]})
-    session.open_session(launch.config, "m", {})
+    session.open_session(launch.config, "m", {}, False)
     found = {"socket": "/x/daemon_7.sock", "pid": 7, "log": "d.log", "paths": _GPUS}
     assert launch.config.weight_cache_session == {
         **found,
@@ -2845,26 +3334,26 @@ def test_a_launch_uses_the_daemon_that_serves_it(launch, monkeypatch):
 def test_a_daemon_that_does_not_serve_the_launch_is_replaced(launch, monkeypatch):
     launch.held = dict.fromkeys(_GPUS, _STATE)
     launch.unfit = ["env X: daemon=1 client=2"]
-    session.open_session(launch.config, "m", {})
+    session.open_session(launch.config, "m", {}, False)
     assert launch.stopped == _GPUS and launch.spawned == 1
     assert launch.config.weight_cache_session["started"]
     # One of another layout holds only some of the GPUs: not even asked.
     launch.held, launch.stopped = {_GPUS[0]: _STATE}, []
     monkeypatch.setattr(session, "_attach", lambda *a: pytest.fail("asked it"))
     session.close_session()  # the next launch of this process
-    session.open_session(launch.config, "m", {})
+    session.open_session(launch.config, "m", {}, False)
     assert launch.stopped == _GPUS[:1] and launch.spawned == 2
     # Nor are two launches' daemons, each on one of its GPUs: both stopped,
     # and named by no pid where they cannot be.
     other = {**_STATE, "daemon_pid": 8, "socket": "/x/daemon_8.sock"}
     launch.held, launch.stopped = {_GPUS[0]: _STATE, _GPUS[1]: other}, []
     session.close_session()
-    session.open_session(launch.config, "m", {})
+    session.open_session(launch.config, "m", {}, False)
     assert launch.stopped == _GPUS and launch.spawned == 3
     launch.in_use = "1 other running server(s) use it"
     session.close_session()
     with pytest.raises(preload._InUse, match="daemons of several launches") as no:
-        session.open_session(launch.config, "m", {})
+        session.open_session(launch.config, "m", {}, False)
     assert "(pid" not in str(no.value)
 
 
@@ -2880,7 +3369,7 @@ def test_a_launch_fails_when_the_daemon_to_replace_cannot_be_stopped(
     monkeypatch.setattr(session, "stop_daemon", stuck)
     # It still holds the GPUs: a disk load would not fit beside it.
     with pytest.raises(preload._InUse, match="could not stop the daemon: it has not"):
-        session.open_session(launch.config, "m", {})
+        session.open_session(launch.config, "m", {}, False)
     assert launch.spawned == 0 and launch.config.weight_cache_session is None
 
 
@@ -2899,7 +3388,7 @@ def test_a_daemon_of_another_version_is_not_replaced_unasked(cache_dir, monkeypa
     monkeypatch.setattr(session, "_mine", [])
     try:
         with pytest.raises(preload._InUse) as refused:
-            session._find_or_start([rank], "1_1.0")
+            session._find_or_start([rank], "1_1.0", None)
         assert "another version of ATOM started it" in str(refused.value)
         assert "shutdown --force" in str(refused.value)
         assert transport.daemon_alive(path)
@@ -2912,7 +3401,7 @@ def test_a_launch_fails_when_the_daemon_to_replace_is_in_use(launch):
     launch.unfit = ["atom/model_loader/loader.py:load_model"]
     launch.in_use = "1 other running server(s) use it"
     with pytest.raises(RuntimeError, match="other running server"):
-        session.open_session(launch.config, "m", {})
+        session.open_session(launch.config, "m", {}, False)
     assert not launch.stopped and launch.spawned == 0
     assert launch.config.weight_cache_session is None
 
@@ -2927,43 +3416,43 @@ def test_a_launch_loads_from_disk_when_no_daemon_can_start(launch, monkeypatch, 
 
     monkeypatch.setattr(session, "_spawn_daemon", no_spawn)
     # The server starts all the same.
-    assert session.open_session(launch.config, "m", {}) is False
+    assert session.open_session(launch.config, "m", {}, False) is False
     assert launch.config.weight_cache_session is None and len(launch.off) == 1
 
 
 def test_a_load_a_daemon_found_uncacheable_starts_no_daemon(launch):
     # Whichever rank's load left the state: the launch's main has every key.
     launch.marks = {1: ["layers.0.workspace: a dataclass with __slots__"]}
-    session.open_session(launch.config, "m", {})  # a disk load, at once
+    session.open_session(launch.config, "m", {}, False)  # a disk load, at once
     assert launch.spawned == 0 and not launch.stopped
     assert launch.config.weight_cache_session is None
     assert "cannot share" in launch.off[0] and "layers.0.workspace" in launch.off[0]
     # A daemon of another launch on these GPUs is stopped for the disk load.
     launch.held = dict.fromkeys(_GPUS, _STATE)
     launch.unfit = ["options.moe_backend: daemon=standard client=mega"]
-    session.open_session(launch.config, "m", {})
+    session.open_session(launch.config, "m", {}, False)
     assert launch.spawned == 0 and launch.stopped == _GPUS
     assert launch.config.weight_cache_session is None
 
 
 def test_outside_a_recorded_launch_no_daemon_is_looked_for(launch, monkeypatch):
     # E.g. a server that is its container's PID 1.
-    monkeypatch.setattr(session, "record_launch", lambda model, kwargs: None)
+    monkeypatch.setattr(session, "record_launch", lambda model, kwargs, parallel: None)
     monkeypatch.setattr(session, "_ranks", lambda c: pytest.fail("looked for one"))
-    assert session.open_session(launch.config, "m", {}) is False
+    assert session.open_session(launch.config, "m", {}, False) is False
     assert launch.config.weight_cache_session is None and not launch.off
 
 
 def test_a_second_engine_of_a_process_loads_from_disk(launch, monkeypatch):
     # The session is the engine's that opened it.
-    assert session.open_session(launch.config, "m", {}) is True
+    assert session.open_session(launch.config, "m", {}, False) is True
     found = launch.config.weight_cache_session
     # Its ranks would take, or stop, the daemon the first one's have: it goes
     # without (its own Config names no daemon), and the first one's session
     # is as it was.
     second = atom_config_double()
     monkeypatch.setattr(session, "record_launch", lambda *a: pytest.fail("named"))
-    assert session.open_session(second, "m2", {}) is False
+    assert session.open_session(second, "m2", {}, False) is False
     assert second.weight_cache_session is None and launch.spawned == 1
     assert "another engine" in launch.off[0] and session._session is found
 
@@ -2977,17 +3466,19 @@ def test_a_launchs_main_process_stays_connected_to_its_daemon(daemons, monkeypat
     # Its ranks are still taking their GPUs: asked again until they have.
     d.server.ranks = 3
     monkeypatch.setattr(session.time, "sleep", lambda s: setattr(d.server, "ranks", 2))
-    assert session._attach(d.socket, ranks, "1_1.0") == []
+    assert session._attach(d.socket, ranks, "1_1.0", False) == []
     assert d.server.users == {"1_1.0": 1}  # in use, before any rank maps
     session._control.close()
     wait_until(lambda: not d.server._users(), "the daemon without users")
     # Another checkpoint: why, and no connection is kept.
     other = [ranks[0], ranks[1]._replace(key={"rank": 7})]
-    assert session._attach(d.socket, other, "1_1.0") == ["rank: daemon=1 client=7"]
+    assert session._attach(d.socket, other, "1_1.0", False) == [
+        "rank: daemon=1 client=7"
+    ]
     assert not d.server._users()
     d.close()
     # It has gone.
-    assert "does not answer" in session._attach(d.socket, ranks, "1_1.0")[0]
+    assert "does not answer" in session._attach(d.socket, ranks, "1_1.0", False)[0]
 
 
 # --------------------------------------------------------------------------
@@ -3075,7 +3566,7 @@ def test_stop_and_load_reach_the_servers_that_have_the_weights(daemons, monkeypa
         if rewrite:
             raise RuntimeError("mono kernels keep copies")
 
-    assert session._attach(d.socket, [rank], "1_1.0") == []
+    assert session._attach(d.socket, [rank], "1_1.0", False) == []
     # Its servers do not serve yet: they cannot be told, so nothing stops.
     assert "still starting" in d.server.stop()[0] and not d.server.stopped
     session.serve_notices(_engines(stop, lambda changed: told.append(("use", changed))))
@@ -3364,7 +3855,7 @@ def test_a_server_that_could_not_go_on_with_other_weights_is_told_again(
             broken.clear()
             raise RuntimeError("kept the old ones")
 
-    assert session._attach(d.socket, [rank], "1_1.0") == []
+    assert session._attach(d.socket, [rank], "1_1.0", False) == []
     session.serve_notices(_engines(lambda rewrite, why: None, use))
     wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     assert d.server.stop() == []
@@ -3397,7 +3888,7 @@ def test_a_launch_asks_its_own_daemon_until_its_engines_close(daemons, monkeypat
 
     def serve():
         _opened(monkeypatch, {"socket": d.socket, "paths": [d.path]})
-        assert session._attach(d.socket, [rank], "1_1.0") == []
+        assert session._attach(d.socket, [rank], "1_1.0", False) == []
         session.serve_notices(tell)
         wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
         # Another daemon holds its GPU by now: that one is not this launch's.
@@ -3450,7 +3941,7 @@ def test_a_daemon_that_goes_during_a_restore_leaves_the_launch_as_it_was(
         if broken:
             raise RuntimeError("its engines have gone")
 
-    assert session._attach(d.socket, [rank], "1_1.0") == []
+    assert session._attach(d.socket, [rank], "1_1.0", False) == []
     session.serve_notices(_engines(stop, use))
     wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     if case == "stopped before":  # as a load that failed once it wrote leaves it
@@ -3490,7 +3981,7 @@ def test_a_launch_that_started_its_daemon_attaches_once_its_engines_serve(
         ("daemon_socket", lambda pid: d.socket),
     ):
         monkeypatch.setattr(session, name, fake)
-    found = session._find_or_start([rank], "1_1.0")
+    found = session._find_or_start([rank], "1_1.0", None)
     assert found["started"] and found["paths"] == [d.path]
     told = []
     stop = lambda rewrite, why: told.append(("stop", rewrite))
@@ -3521,6 +4012,110 @@ def test_a_launch_that_started_its_daemon_attaches_once_its_engines_serve(
     assert session.weights_status() is None
 
 
+@pytest.mark.parametrize(
+    "until_written, then", [(False, "fits"), (True, "fits"), (True, "gone")]
+)
+def test_only_the_launch_that_started_a_daemon_outwaits_its_first_load(
+    monkeypatch, until_written, then
+):
+    class Conn:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    # What `_answered` returns once it gave up on a daemon that still writes
+    # (after its 15 minutes); then the daemon's yes, or no daemon to ask.
+    busy, fits = Conn(), Conn()
+    answers = [(busy, {"error": "being loaded", "changing": True})]
+    answers += [(fits, {"fits": True})]
+
+    def answered(ask):
+        if then == "gone" and len(answers) == 1:
+            raise ConnectionRefusedError("gone")
+        return answers.pop(0)
+
+    monkeypatch.setattr(session, "_answered", answered)
+    monkeypatch.setattr(session, "_control", None)
+    monkeypatch.setattr(session, "_placement", {})
+    why = session._attach("/x/daemon.sock", [], "1_1.0", until_written)
+    if not until_written:
+        assert why == ["being loaded"] and session._control is None
+    elif then == "fits":  # asked again, for as long as it writes
+        assert why == [] and session._control is fits and not answers
+    else:  # as of any daemon that does not answer: the launch has the reason
+        assert why == ["it does not answer: ConnectionRefusedError('gone')"]
+        assert session._control is None
+    assert busy.closed
+
+
+@pytest.mark.parametrize("placeholders", [False, True])
+@pytest.mark.parametrize("written", [True, False])
+def test_a_parallel_first_start_serves_only_on_what_its_daemon_wrote(
+    daemons, monkeypatch, placeholders, written
+):
+    d = daemons("pd", {"gpu_a": ({"key": "a"}, {})})
+    rank = session._Rank(d.path, "gpu0|0000:00:00", {"rank": 0})
+    monkeypatch.setattr(session, "_mine", [])
+    # Not its environment's to say, by now: what its session was opened with.
+    monkeypatch.setenv("ATOM_PRELOAD", "1" if placeholders else "parallel")
+    for name, fake in (
+        ("daemon_alive", lambda path: False),
+        ("uncacheable", lambda key: None),
+        ("_spawn_daemon", lambda launch: {"pid": 7, "log": None, "created": 1.0}),
+        ("daemon_socket", lambda pid: d.socket),
+    ):
+        monkeypatch.setattr(session, name, fake)
+    found = session._find_or_start([rank], "1_1.0", None)
+    _opened(monkeypatch, {**found, **({"placeholders": True} if placeholders else {})})
+    # Its ranks took the daemon's weights before its main process attaches:
+    # only a parallel start's were placeholders. Those not written are stopped
+    # for good (daemon._fill), so its attach is refused.
+    d.server.stopped = not written
+    told, waits, attach = [], [], session._attach
+    asked = lambda *a: waits.append(a[-1]) or attach(*a)
+    monkeypatch.setattr(session, "_attach", asked)
+    use = lambda changed: told.append(("use", changed))
+    tell = _engines(lambda *a: told.append("stop"), use)
+    if written:
+        # Followed as a load is, where any launch has its engines go on.
+        assert session.serve_notices(tell) and told == ["stop", ("use", placeholders)]
+    elif placeholders:
+        with pytest.raises(RuntimeError, match="stopped, until a load") as e:
+            session.serve_notices(tell)
+        assert "ATOM_PRELOAD=1, or without ATOM_PRELOAD" in str(e.value)
+        assert not told and session._control is None
+    else:  # its ranks keep what they mapped: said, and it serves
+        assert session.serve_notices(tell) is False and not told
+    # Only a parallel first start outwaits the 15 minutes any attach is given.
+    assert waits == [placeholders]
+
+
+@pytest.mark.parametrize("placeholders", [False, True])
+def test_a_parallel_first_start_whose_engines_cannot_follow_serves_nothing(
+    daemons, monkeypatch, placeholders
+):
+    d = daemons("pr", {"gpu_a": ({"key": "a"}, {})})
+    rank = session._Rank(d.path, "gpu0|0000:00:00", {"rank": 0})
+    monkeypatch.setattr(session, "_mine", [rank])
+    found = {"socket": d.socket, "paths": [d.path], "log": "/d.log"}
+    _opened(monkeypatch, {**found, **({"placeholders": True} if placeholders else {})})
+    told = []
+
+    def stop(rewrite, why):  # asked whether they could go on with other values
+        raise RuntimeError("mono kernels may serve")
+
+    tell = _engines(stop, lambda changed: told.append(("use", changed)))
+    if placeholders:
+        # What they made of the placeholders is not made again: it must not serve.
+        with pytest.raises(RuntimeError, match="mono kernels may serve") as e:
+            session.serve_notices(tell)
+        assert "a parallel first start" in str(e.value) and not told
+    else:  # any other launch serves, and its daemon refuses a load for it
+        assert session.serve_notices(tell) and told == [("use", False)]
+        wait_until(lambda: d.server.cannot_stop(rewrite=True), "its refusal heard")
+
+
 @pytest.mark.parametrize("holds_a_gpu", ["no daemon", "another daemon"])
 def test_a_launch_whose_daemon_holds_its_gpus_no_more_has_no_daemons_weights(
     daemons, monkeypatch, caplog, holds_a_gpu
@@ -3536,7 +4131,7 @@ def test_a_launch_whose_daemon_holds_its_gpus_no_more_has_no_daemons_weights(
     # stopped it, or it went after they took them: one of the launch's
     # GPUs is that daemon's no more (the next launch's may hold it by now).
     _opened(monkeypatch, {"socket": d.socket, "paths": [r.path for r in ranks]})
-    assert session._attach(d.socket, ranks, "1_1.0") == []
+    assert session._attach(d.socket, ranks, "1_1.0", False) == []
     if holds_a_gpu == "no daemon":
         held = lambda path: path != lost and alive(path)
         monkeypatch.setattr(preload, "daemon_alive", held)
@@ -3914,6 +4509,7 @@ def test_status_says_when_a_daemons_weights_are_not_in_use(monkeypatch, capsys):
         "poisoned": "WEIGHTS NOT AS LOADED",
         "stopped": "STOPPED (until a load or a restore)",
         "unfollowed": "A SERVER COULD NOT GO ON",
+        "filling": "PLACEHOLDERS (its first load is being written)",
     }
     for flag, note in notes.items():
         said.clear()
@@ -3953,18 +4549,40 @@ def test_the_command_line_does_not_change_weights(cache_dir):
             cli.main(argv)
 
 
+@pytest.mark.parametrize("asked", [False, True])
 def test_the_command_line_runs_a_daemon_with_what_a_launch_recorded(
-    cache_dir, monkeypatch
+    cache_dir, monkeypatch, asked
 ):
     monkeypatch.setenv("ATOM_PRELOAD", "1")
-    record = preload._launch_path(preload.record_launch("m", {"tp": 2}))
+    record = preload._launch_path(preload.record_launch("m", {"tp": 2}, asked))
     ran = []
     with atom_without_aiter() as load:
         daemon = load("atom.model_loader.weight_cache.daemon")
-        monkeypatch.setattr(daemon, "run_daemon", ran.append)
+        monkeypatch.setattr(daemon, "run_daemon", lambda *args: ran.append(args))
         assert cli.main(["daemon", record]) == 0
-    (engine,) = ran
+    ((engine, placeholders),) = ran
     assert (engine.model, engine._get_engine_kwargs()) == ("m", {"tp": 2})
+    # A parallel first start or not, as the launch recorded it.
+    assert placeholders is asked
+
+
+def test_the_api_server_runs_a_daemon_started_by_hand_without_placeholders(
+    monkeypatch,
+):
+    ran = []
+    monkeypatch.setenv("ATOM_PRELOAD", "daemon")
+    monkeypatch.setattr(sys, "argv", ["api_server", "--model", "m"])
+    monkeypatch.setattr(api_server, "_setup_frontend", lambda args: ran.append("up"))
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        monkeypatch.setattr(
+            daemon,
+            "run_daemon",
+            lambda engine, placeholders: ran.append((engine.model, placeholders)),
+        )
+        api_server.main()
+    # No launch asked it for a parallel first start; and it serves no requests.
+    assert ran == [("m", False)]
 
 
 def test_what_a_launch_decided_reaches_its_ranks(launch):
@@ -3973,7 +4591,7 @@ def test_what_a_launch_decided_reaches_its_ranks(launch):
     assert field.default is None and not field.init
     config = Config.__new__(Config)  # a real one, with no checkpoint to read
     config.parallel_config = ParallelConfig()
-    assert session.open_session(config, "m", {}) is True
+    assert session.open_session(config, "m", {}, False) is True
     # Each engine's processes get a copy of that Config, pickled to them.
     theirs = pickle.loads(pickle.dumps(engine_core_mgr.engine_config(config, 1, 0)))
     assert isinstance(theirs, Config) and theirs is not config
@@ -4026,6 +4644,37 @@ def test_a_stopped_daemons_memory_is_waited_for(launch, monkeypatch):
     monkeypatch.setattr(session, "stop_daemon", lambda path: None)
     session._stop_daemon(ranks, held, [], 7, "1_1.0")
     assert len(waited) == 2
+
+
+def test_a_stopped_daemon_is_waited_for_until_it_is_off_its_gpu(
+    stop_fakes, monkeypatch
+):
+    now, sent = stop_fakes
+    state = {"pid": 5, "daemon_pid": 7}
+    gone = {}  # when it lets go of the GPU's lock, when its process there exits
+
+    # Its main process gone already: the one on the GPU is waited for all the same.
+    def main_gone(pid, sig):
+        sent.append((pid, sig))
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "kill", main_gone)
+    monkeypatch.setattr(preload, "daemon_state", lambda path: state)
+    monkeypatch.setattr(preload, "_ancestors", lambda pid: [7])
+    monkeypatch.setattr(preload, "daemon_alive", lambda path: now[0] <= gone["lock"])
+    monkeypatch.setattr(
+        preload, "_pid_running", lambda pid, created=None: now[0] <= gone["process"]
+    )
+    # Its main pid, once both have: whichever is the later.
+    for lock, process in ((1, 3), (3, 1)):
+        now[0], gone["lock"], gone["process"] = 0.0, lock, process
+        assert preload.stop_daemon("/x.sock") == 7 and 3 < now[0] < 4
+    # One whose process stays there is an error at the deadline, told once.
+    now[0], gone["process"] = 0.0, 1e4
+    del sent[:]
+    with pytest.raises(RuntimeError, match=r"\(pid 7\) has not .* this GPU 180s"):
+        preload.stop_daemon("/x.sock")
+    assert sent == [(7, signal.SIGTERM)] and 180 <= now[0] <= 181
 
 
 def test_a_daemon_that_exits_by_itself_while_it_is_stopped_is_gone(monkeypatch):
@@ -4115,7 +4764,7 @@ def test_the_daemons_load_runs_no_post_load_hook(monkeypatch, tmp_path):
         daemon = load("atom.model_loader.weight_cache.daemon")
         monkeypatch.setattr(daemon, "compute_key", lambda config, rank: {})
         monkeypatch.setattr(daemon, "build_model", build)
-        loader = daemon._DaemonLoad(0)
+        loader = daemon._DaemonLoad(0, False)
         model = loader(_checkpoint_config(tmp_path), _Hooked, torch.device("cpu"))
     assert model is built[0]
     assert model.post_loads == 0
@@ -4140,7 +4789,7 @@ def test_a_drafter_the_daemon_cannot_build_or_load_goes_uncached(
         monkeypatch.setattr(daemon, "worker_process_name", lambda c, rank: "TP0")
         monkeypatch.setattr(daemon, "_build_draft", steps["build"])
         monkeypatch.setattr(daemon, "_load_draft", steps["load"])
-        loader = daemon._DaemonLoad(0)
+        loader = daemon._DaemonLoad(0, False)
         model = loader(config, _Hooked, torch.device("cpu"))
     # The model is held all the same; the servers load that drafter from disk.
     assert model is loader.rec.model and loader.draft is None
@@ -4167,7 +4816,7 @@ def test_a_daemon_holds_the_drafter_it_loaded_for_its_model(monkeypatch, tmp_pat
         monkeypatch.setattr(daemon, "build_model", lambda c, cls, d: _Hooked())
         monkeypatch.setattr(daemon, "_build_draft", build)
         monkeypatch.setattr(daemon, "_load_draft", loaded)
-        loader = daemon._DaemonLoad(3)
+        loader = daemon._DaemonLoad(3, False)
         model = loader(config, _Hooked, torch.device("cpu"))
     # What its servers map and a `load` writes: the record of that load, of
     # the drafter built on this rank for the model this load built.
@@ -4481,7 +5130,7 @@ def test_layers_are_not_loaded_again_from_files_that_changed_since(
     launch = lambda args, model: (None, [(0, now), (1, now)], [now] * 2)
     _laid_out(monkeypatch, daemon, launch)
     d.server.load = lambda model, only=None, said=None: daemon._load(
-        _HELD, model, d.server, [a, b], keys, [], only, said
+        _HELD, model, d.server, [a, b], keys, [], only, said, fill=None
     )
     errors = []
     monkeypatch.setattr(transport.logger, "error", errors.append)
@@ -4600,7 +5249,7 @@ def test_what_a_load_wrote_is_where_a_load_leaves_it(daemons, monkeypatch, tmp_p
     launch = lambda args, model: (None, ranks(model), [key_of(model)] * 2)
     _laid_out(monkeypatch, daemon, launch)
     load = lambda model, only=None, said=None: daemon._load(
-        _HELD, model, d.server, [a, b], keys, loaders, only, said
+        _HELD, model, d.server, [a, b], keys, loaders, only, said, fill=None
     )
     d.server.load = load
 
@@ -4778,7 +5427,7 @@ def test_a_restore_that_cannot_undo_leaves_stopped_weights_unfit_too(
     launch = lambda args, model: (None, [(0, keys[0])], [dict(keys[0])])
     _laid_out(monkeypatch, daemon, launch)
     d.server.load = lambda model, only=None, said=None: daemon._load(
-        _HELD, model, d.server, [gpu], keys, [], only, said
+        _HELD, model, d.server, [gpu], keys, [], only, said, fill=None
     )
     d.server.restore = lambda said: daemon._restore(d.server, [gpu], said)
     cannot_undo = lambda event: "no EP group" * (event["event"] == "undo")
@@ -4826,7 +5475,7 @@ def test_a_restore_writes_no_group_from_files_that_changed_since(monkeypatch):
         stopped=False,
     )
     server.load = lambda model, only=None, said=None: daemon._load(
-        _HELD, model, server, ["g0"], keys, [], only, said
+        _HELD, model, server, ["g0"], keys, [], only, said, fill=None
     )
     said: dict = {}
     # Its group from these files beside the others' old values would be
@@ -4859,7 +5508,7 @@ def test_a_load_is_refused_before_a_write_process_starts(monkeypatch, tmp_path):
         daemon.multiprocessing, "get_context", lambda kind: started.append(kind)
     )
     # A rank of the daemon has not taken its GPU yet.
-    why = daemon._load(None, None, server, ["g0", None], [], [])
+    why = daemon._load(None, None, server, ["g0", None], [], [], fill=None)
     assert why == ["the daemon's ranks have not all taken their GPUs yet"]
 
     # A checkpoint this daemon's launch cannot be laid out for.
@@ -4867,7 +5516,7 @@ def test_a_load_is_refused_before_a_write_process_starts(monkeypatch, tmp_path):
         raise ValueError("no config.json")
 
     _laid_out(monkeypatch, daemon, launch)
-    (why,) = daemon._load(None, str(tmp_path), server, ["g0"], [], [])
+    (why,) = daemon._load(None, str(tmp_path), server, ["g0"], [], [], fill=None)
     assert "cannot be laid out for it" in why and "no config.json" in why
 
     # Another checkpoint for a launch whose drafter is a checkpoint of its own;
@@ -4879,7 +5528,7 @@ def test_a_load_is_refused_before_a_write_process_starts(monkeypatch, tmp_path):
     for found, said in (("d", "a drafter from a checkpoint of its own"), ("c", None)):
         laid = (None, [(0, None)], [{"checkpoint": found}])
         _laid_out(monkeypatch, daemon, lambda args, model, laid=laid: laid)
-        why = daemon._load(held, str(tmp_path), server, ["g0"], keys, [])
+        why = daemon._load(held, str(tmp_path), server, ["g0"], keys, [], fill=None)
         assert said in why[0] if said else why == []
     assert not started
 
@@ -5028,6 +5677,82 @@ def test_a_write_process_loads_a_checkpoint_where_its_rank_holds_the_model(
     assert len(w.passes) == 4
     # MoE communication setup is the servers': it has no communicators.
     assert w.daemon.loader.MOE_PREPARE_FINALIZE is False
+
+
+def test_a_write_process_writes_placeholders_as_a_load_of_the_checkpoint_does(
+    write_process,
+):
+    from safetensors.torch import load_file, save_file
+
+    class Counted(_Stack):  # with a buffer: no parameter, none to write
+        def __init__(self, config=None):
+            super().__init__()
+            self.register_buffer("seen", torch.zeros(1))
+
+    w = write_process
+    w.model_class = Counted
+    # What a parallel first start's rank holds, and says written: the
+    # loader's dummy values, processed as a load processes the checkpoint's.
+    config = SimpleNamespace(**vars(w.config))
+    rank = w.daemon._DaemonLoad(0, True)
+    placeholders = rank(config, Counted, torch.device("cpu"))
+    w.payload["loaded"] = sorted(rank.rec.loaded)
+    plan, held = _held_plan(placeholders)
+    w.held.clear()
+    w.held.update(held)
+    w.payload["export"] = {"plan": plan}
+    built = key.structure(Counted())
+    w.payload["structure"] = key.exported_structure(built, {"plan": plan})
+    assert placeholders.layers[2].processed == 1
+    assert not any(t.eq(7).all() for t in w.held.values())
+    wrote = (None, ({"checkpoint": w.config.model}, None))
+    assert w.run() == [(None, None), wrote]
+    # Held as a load of the checkpoint from disk leaves them.
+    direct = Counted()
+    w.daemon.load_weights(direct, w.config)
+    _, read = _held_plan(direct)
+    assert [(t.dtype, t.tolist()) for t in w.held.values()] == [
+        (t.dtype, t.tolist()) for t in read.values()
+    ]
+    # A parameter the checkpoint does not write would keep its placeholder
+    # value: the whole write fails.
+    path = os.path.join(w.config.model, "model.safetensors")
+    tensors = load_file(path)
+    del tensors["layers.1.bias"]
+    save_file(tensors, path)
+    failure, wrote = w.run()[1]
+    assert wrote is None and "layers.1.bias: not written" in str(failure)
+
+
+def test_a_parameter_built_under_two_names_is_written_under_either(
+    write_process,
+):
+    from safetensors.torch import load_file, save_file
+
+    class Tied(_Stack):  # its head under a second name, as tied weights are
+        def __init__(self, config=None):
+            super().__init__()
+            self.out = self.head
+
+    w = write_process
+    w.model_class = Tied
+    plan = w.payload["export"]["plan"]
+    w.payload["structure"] = key.exported_structure(
+        key.structure(Tied()), {"plan": plan}
+    )
+    # A placeholder rank says it written by its first name (`named_parameters`);
+    # the checkpoint, and so the loader's record, names it by the other one.
+    rank = w.daemon._DaemonLoad(0, True)
+    rank(SimpleNamespace(**vars(w.config)), Tied, torch.device("cpu"))
+    assert {"head.weight", "out.weight"} & rank.rec.loaded == {"head.weight"}
+    w.payload["loaded"] = sorted(rank.rec.loaded)
+    path = os.path.join(w.config.model, "model.safetensors")
+    tensors = load_file(path)
+    tensors["out.weight"] = tensors.pop("head.weight")
+    save_file(tensors, path)
+    wrote = (None, ({"checkpoint": w.config.model}, None))
+    assert w.run() == [(None, None), wrote]
+    assert all(t.eq(7).all() for t in w.held.values())
 
 
 def _draft_model(value, bias=2) -> nn.Module:
@@ -5437,10 +6162,10 @@ def test_a_server_that_takes_no_other_weights_is_refused_before_any_is_written(
     launch = lambda args, model: (None, [(0, None)], [key_of(model)])
     _laid_out(monkeypatch, daemon, launch)
     d.server.load = lambda model, only=None, said=None: daemon._load(
-        _HELD, model, d.server, [gpu], keys, loaders, only, said
+        _HELD, model, d.server, [gpu], keys, loaders, only, said, fill=None
     )
     d.server.restore = lambda said: daemon._restore(d.server, [gpu], said)
-    assert session._attach(d.socket, [rank], "1_1.0") == []
+    assert session._attach(d.socket, [rank], "1_1.0", False) == []
     with caplog.at_level("INFO", logger="atom"):
         session.serve_notices(
             _engines(stop, lambda changed: told.append(("use", changed)))
@@ -5493,9 +6218,10 @@ def _write_threads(monkeypatch, daemon, write, dies=()):
     a rank its key as its Config): ``ready(needs)`` says it is ready and
     returns the groups to write once the servers are stopped; it returns the
     storages it wrote (None: all). ``dies``: the processes, by name, that
-    exit before they read anything. Returns ``GPU_PINNED_MIN_XFER_SIZE`` as
-    each process saw it at ``start()``, in start order."""
-    pinned_min_xfer = []
+    exit before they read anything. Returns (the names of the processes
+    started, ``GPU_PINNED_MIN_XFER_SIZE`` as each saw it at ``start()``), in
+    start order."""
+    started, pinned_min_xfer = [], []
 
     class Key(dict):
         """A rank's key as its Config, with the rendezvous its entry reads."""
@@ -5511,6 +6237,7 @@ def _write_threads(monkeypatch, daemon, write, dies=()):
             self.name, self.target, self.args = name, target, (rank, Key(key), mine)
 
         def start(self):
+            started.append(self.name)
             pinned_min_xfer.append(os.environ.get("GPU_PINNED_MIN_XFER_SIZE"))
             if self.name in dies:
                 self.args[-1].close()
@@ -5550,7 +6277,7 @@ def _write_threads(monkeypatch, daemon, write, dies=()):
     monkeypatch.setattr(daemon.loader, "MOE_PREPARE_FINALIZE", True)
     ctx = SimpleNamespace(Pipe=multiprocessing.Pipe, Process=Process)
     monkeypatch.setattr(daemon.multiprocessing, "get_context", lambda kind: ctx)
-    return pinned_min_xfer
+    return started, pinned_min_xfer
 
 
 def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
@@ -5598,7 +6325,7 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
         return only
 
     daemon = _daemon_module()
-    pinned_min_xfer = _write_threads(monkeypatch, daemon, write, died)
+    _, pinned_min_xfer = _write_threads(monkeypatch, daemon, write, died)
     key_of = lambda model: {"checkpoint": os.path.basename(model)}
     launch = lambda args, model: (None, [(0, key_of(model))], [key_of(model)])
     _laid_out(monkeypatch, daemon, launch)
@@ -5606,11 +6333,11 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
     # written as any other.
     drafted = SimpleNamespace(config=SimpleNamespace(speculative_config=_spec()))
     d.server.load = lambda model, only=None, said=None: daemon._load(
-        drafted, model, d.server, [gpu], keys, loaders, only, said
+        drafted, model, d.server, [gpu], keys, loaders, only, said, fill=None
     )
     d.server.restore = lambda said: daemon._restore(d.server, [gpu], said)
     ended, said = ("stop", session._ENDED_BY_LOAD), {}
-    assert session._attach(d.socket, [rank], "1_1.0") == []
+    assert session._attach(d.socket, [rank], "1_1.0", False) == []
     session.serve_notices(_engines(stop, use))
     wait_until(lambda: not d.server.cannot_stop(), "every launch able to stop")
     del told[:]
@@ -5715,6 +6442,272 @@ def test_a_load_writes_with_the_servers_stopped_and_they_go_on_with_it(
     assert not d.server.stopped and not d.server._changing.locked()
 
 
+def test_a_load_ends_and_reaps_its_write_processes_once_the_daemon_stops(
+    daemons, monkeypatch
+):
+    key, made, wrote = {"checkpoint": "c"}, [], []
+    held = {"gpu_a": dict(key)}
+    d = daemons("ls", {"gpu_a": ({"key": dict(key)}, {})}, keys=held)
+    d.server.model = "/c"  # as run_daemon names what it loads
+    daemon = _daemon_module()
+    write = lambda key, payload, only, ready: wrote.append(ready(None))
+    _write_threads(monkeypatch, daemon, write)
+    _laid_out(monkeypatch, daemon, lambda held, model: (None, [(0, key)], [dict(key)]))
+    ctx = daemon.multiprocessing.get_context("spawn")
+
+    class Started(ctx.Process):
+        """A write process with a process to shut down, and what is done to it."""
+
+        pid = 7
+
+        def __init__(self, target, args, name):
+            super().__init__(target, args, name)
+            self.done = []
+            made.append(self)
+
+        def start(self):
+            super().start()
+            self.done.append("start")
+
+        def is_alive(self):
+            return "terminate" not in self.done
+
+        def terminate(self):
+            self.done.append("terminate")
+
+        def join(self, timeout=None):
+            self.done.append("join")
+
+        def close(self):
+            self.done.append("close")
+
+    ctx.Process = Started
+    loaders = []
+    # The daemon was told to stop as the load's write processes start
+    # (`run_daemon` only ends the ones it finds listed): the load goes no
+    # further, and ends, waits for and closes each one it started.
+    d.server.stopping = True
+    gpus = [os.path.basename(d.path)]
+    why = daemon._load(_HELD, None, d.server, gpus, [dict(key)], loaders, fill=None)
+    assert why == ["the daemon is shutting down"]
+    assert [p.name for p in made] == ["WeightLoad0"]
+    assert made[0].done == ["start", "terminate", "join", "close"]
+    assert not loaders and not wrote and not d.server.stopped
+
+
+def _parallel_start(daemons, monkeypatch, name, views, write):
+    """A parallel first start's daemon as `run_daemon` leaves it: one GPU's
+    placeholders (``views``) handed out, its write process a thread doing
+    ``write``. Returns (the daemon, its `_fill`, its GPUs, the processes started)."""
+    key = {"checkpoint": "c"}
+    payload = {"key": dict(key)}
+    d = daemons(name, {"gpu_a": (payload, views)}, keys={"gpu_a": dict(key)})
+    d.server.model, d.server.filling = "/c", True
+    d.server._changing.acquire()  # as `run_daemon` does, for `_fill`
+    d.holders["gpu_a"].filling = True
+    found = {"socket": d.socket, "paths": [d.path], "log": "/d.log"}
+    _opened(monkeypatch, {**found, "placeholders": True})
+    daemon = _daemon_module()
+    started, _ = _write_threads(monkeypatch, daemon, write)
+    _laid_out(monkeypatch, daemon, lambda held, model: (None, [(0, key)], [dict(key)]))
+    gpus = [None]
+    args = (_HELD, d.server, gpus, [dict(key)], [])
+    return d, lambda held_all: daemon._fill(*args, held_all), gpus, started
+
+
+def test_a_parallel_first_start_serves_once_its_placeholders_are_written(
+    daemons, monkeypatch
+):
+    views = {k: torch.zeros(4, dtype=torch.uint8) for k in (1, 2)}
+    told, half, rest = [], threading.Event(), threading.Event()
+
+    def write(key, payload, only, ready):
+        told.append(("go", ready(None), d.server.stopped))
+        views[1].fill_(7)
+        half.set()
+        assert rest.wait(WAIT_S)
+        views[2].fill_(7)
+
+    d, fill, gpus, started = _parallel_start(daemons, monkeypatch, "pf", views, write)
+    holder, held_all = d.holders["gpu_a"], threading.Event()
+    gpu = os.path.basename(d.path)
+    rank = session._Rank(d.path, "gpu0|0000:00:00", {"checkpoint": "c"})
+    monkeypatch.setattr(session, "_mine", [rank])
+    # A rank of the launch that started it has them before anything is
+    # written: unchecked, and no reason not to write them (its servers start).
+    conn, payload = d.ask(cmd="get", gpu=gpu, launch="1_1.0")
+    assert payload["key"] == {"checkpoint": "c"} and not holder.poisoned
+    filling = threading.Thread(target=fill, args=(held_all,), daemon=True)
+    filling.start()
+    # Its write processes start while the ranks still load their placeholders,
+    # and write nothing before every rank holds its own.
+    wait_until(lambda: started, "a write process started")
+    assert started == ["WeightLoad0"] and not told
+    gpus[0] = gpu
+    held_all.set()
+    assert half.wait(WAIT_S)
+    # Half written, and no server was asked or stopped for it.
+    assert told == [("go", None, False)]
+    # No other launch gets any of it: it has no session before its main
+    # process attaches, which is told to ask again, as while a load writes.
+    # So is the main process of the launch that started the daemon.
+    attach = {"cmd": "attach", "keys": {gpu: rank.key}}
+    for launch in ("0_0.0", "1_1.0"):
+        other, reply = d.ask(launch=launch, **attach)
+        other.close()
+        assert "being stopped, loaded or restored" in reply["error"]
+        assert reply["changing"]
+    # Its ranks get them still, half written and unchecked.
+    late, payload = d.ask(cmd="get", gpu=gpu, launch="1_1.0")
+    late.close()
+    assert payload["key"] == {"checkpoint": "c"} and not holder.poisoned
+    # A ping says that they are still written (`status` shows it).
+    pinged, reply = d.ask(cmd="ping")
+    pinged.close()
+    assert reply["filling"]
+    # Nothing else changes the weights meanwhile.
+    for cmd in ("stop", "load", "restore"):
+        asking, reply = d.ask(cmd=cmd, model="/c")
+        asking.close()
+        busy = ["another stop, load or restore is under way"]
+        assert reply == {"why": busy, "busy": True}
+    # Its engines are up: it serves nothing before the checkpoint is written,
+    # its own attach asked again like any other.
+    asks, answered = [], session._answered
+    asked = lambda ask: answered(lambda: asks.append(1) or ask())
+    monkeypatch.setattr(session, "_answered", asked)
+    use = lambda changed: told.append(("use", changed))
+    tell = _engines(lambda *a: told.append("stop"), use)
+    serves = threading.Thread(target=session.serve_notices, args=(tell,), daemon=True)
+    serves.start()
+    wait_until(lambda: len(asks) > 2, "the attach asked again")
+    assert len(told) == 1 and serves.is_alive()
+    rest.set()
+    filling.join(WAIT_S), serves.join(WAIT_S)
+    assert not filling.is_alive() and not serves.is_alive()
+    # Followed as a load is, where any launch has its engines go on: what its
+    # start made of the placeholders goes. Then it hears its daemon as any does.
+    assert told[1:] == ["stop", ("use", True)]
+    assert session._control is not None
+    assert all(v.eq(7).all() for v in views.values())
+    assert not (d.server.filling or d.server.stopped)
+    assert not d.server._changing.locked()
+    # The daemon holds them as one that loaded the checkpoint itself:
+    # checked once the server that has them goes.
+    conn.close()
+    wait_until(lambda: holder.checked == holder.connects, "the holder checked")
+    assert not holder.filling and not holder.poisoned
+    # A launch that comes once they are written starts as on any daemon.
+    session.close_session()
+    _opened(monkeypatch, {"socket": d.socket, "paths": [d.path]}, "2_2.0")
+    me = client_module._Runner("TP0", d.path, torch.device("cpu"), None)
+    its_rank, _ = client_module._fetch(me, "2_2.0")
+    del told[:]
+    assert session.serve_notices(tell)
+    assert told == ["stop", ("use", False)]
+    its_rank.close()
+    # Placeholders are a first load's: while a `load` writes, the ranks of
+    # the launch that started the daemon wait for it as any other's do.
+    with d.server._changing:
+        waits, reply = d.ask(cmd="get", gpu=gpu, launch="1_1.0")
+        waits.close()
+    assert reply["changing"]
+
+
+@pytest.mark.parametrize("fails", ["ready", "write", "rank", "gone"])
+def test_a_parallel_first_start_that_is_not_written_serves_nothing(
+    daemons, monkeypatch, caplog, fails
+):
+    views = {1: torch.zeros(4, dtype=torch.uint8)}
+
+    def write(key, payload, only, ready):
+        if fails == "ready":
+            raise RuntimeError("its weights are dummies (--load_dummy)")
+        ready(None)
+        views[1][0] = 7
+        raise RuntimeError("a shard cannot be read")
+
+    def no_answer(gpu, request, wait_s=-1):
+        raise OSError("its rank has gone")
+
+    d, fill, gpus, _ = _parallel_start(daemons, monkeypatch, "pn", views, write)
+    holder, held_all = d.holders["gpu_a"], threading.Event()
+    gpus[0] = os.path.basename(d.path)
+    held_all.set()
+    if fails == "gone":
+        d.close()  # with the weights as they were then
+        why = "holds its GPUs no more"
+    else:
+        if fails == "rank":
+            monkeypatch.setattr(d.server, "_ask", no_answer)
+        with caplog.at_level("ERROR", logger="atom"):
+            fill(held_all)
+        said = {"ready": "its weights are dummies", "write": "a shard cannot be read"}
+        # Said in the daemon's log. Placeholders still: stopped for good, and
+        # given to no launch, nor to the main process of the one that has them.
+        assert said.get(fails, "its rank has gone") in caplog.text
+        # One that raised is there with its traceback.
+        assert any(r.exc_info for r in caplog.records) == (fails == "rank")
+        assert d.server.stopped and not d.server.filling
+        assert not d.server._changing.locked()
+        wait_until(lambda: holder.poisoned, "the holder poisoned")
+        refused, reply = d.get()
+        refused.close()
+        why = "stopped, until a load"
+        assert why in reply["error"]
+    told = []
+    tell = _engines(lambda *a: told.append("stop"), lambda changed: told.append("use"))
+    with pytest.raises(RuntimeError, match="asked for a parallel first start") as e:
+        session.serve_notices(tell)
+    # Its engines are asked nothing: the launch ends without serving, and
+    # says where to look and how to start.
+    assert why in str(e.value) and "/d.log" in str(e.value) and not told
+    assert "ATOM_PRELOAD=1, or without ATOM_PRELOAD" in str(e.value)
+
+
+def test_a_fill_that_ends_lets_go_whatever_stopping_the_weights_does(
+    daemons, monkeypatch
+):
+    views = {1: torch.zeros(4, dtype=torch.uint8)}
+
+    def write(key, payload, only, ready):
+        raise RuntimeError("no room on its GPU")
+
+    def no_launch(event):  # the stop has stopped the weights by then
+        raise OSError("a launch has gone")
+
+    d, fill, gpus, _ = _parallel_start(daemons, monkeypatch, "pe", views, write)
+    gpu = gpus[0] = os.path.basename(d.path)
+    held_all = threading.Event()
+    held_all.set()
+    monkeypatch.setattr(d.server, "_tell_launches", no_launch)
+    with pytest.raises(OSError):
+        fill(held_all)
+    # The daemon is no longer busy, and the launch that waits is answered:
+    # its attach is refused, the placeholders being stopped for good.
+    assert not d.server.filling and not d.server._changing.locked()
+    attach = {"cmd": "attach", "launch": "1_1.0", "keys": {gpu: {"checkpoint": "c"}}}
+    refused, reply = d.ask(**attach)
+    refused.close()
+    assert "stopped, until a load" in reply["error"] and not reply["changing"]
+
+
+def test_a_fill_does_not_wait_for_its_ranks_once_the_daemon_stops(daemons, monkeypatch):
+    views = {1: torch.zeros(4, dtype=torch.uint8)}
+    wrote = []
+    write = lambda key, payload, only, ready: wrote.append(ready(None))
+    d, fill, _, started = _parallel_start(daemons, monkeypatch, "ps", views, write)
+    # Told to stop as its write processes start: it does not wait for ranks
+    # that never hold their placeholders (the event stays unset), and ends
+    # as a fill that failed.
+    d.server.stopping = True
+    filling = threading.Thread(target=fill, args=(threading.Event(),), daemon=True)
+    filling.start()
+    filling.join(WAIT_S)
+    assert not filling.is_alive() and started == ["WeightLoad0"] and not wrote
+    assert d.server.stopped and not d.server._changing.locked()
+
+
 def test_a_launch_waits_for_the_launch_before_it_to_go(daemons, monkeypatch):
     d = daemons("qr", {"gpu_a": ({"key": "a"}, {})}, moves=True)
     gpu = os.path.basename(d.path)
@@ -5729,7 +6722,7 @@ def test_a_launch_waits_for_the_launch_before_it_to_go(daemons, monkeypatch):
     main.close()
     wait_until(lambda: not d.server.launches, "the daemon without launches")
     told = _once_told(monkeypatch, "leaving", its_rank.close)
-    assert session._attach(d.socket, [rank], "2_2.0") == [] and told
+    assert session._attach(d.socket, [rank], "2_2.0", False) == [] and told
     assert session._placement == {3: [1, 0]}  # where its ranks start from
 
 
@@ -5757,7 +6750,7 @@ def test_a_launch_and_its_ranks_wait_for_a_load_of_their_daemon(
     load = d.server._changing
     told = _once_told(monkeypatch, "changing", load.release)
     assert load.acquire(blocking=False)  # a load under way
-    assert session._attach(d.socket, [rank], "1_1.0") == [] and len(told) == 1
+    assert session._attach(d.socket, [rank], "1_1.0", False) == [] and len(told) == 1
     # A rank that asks for its weights then is no more refused than its main.
     me = client._Runner("TP0", d.path, torch.device("cpu"), None)
     found = {"launch": "1_1.0", "socket": d.socket, "pid": _NO_PID, "log": None}

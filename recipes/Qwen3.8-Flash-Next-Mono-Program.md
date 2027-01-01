@@ -17,7 +17,7 @@ state is written.
 | GPU / parallelism | MI355X / gfx950 with all 256 CUs (not a compute partition), TP1, no EP / DP / PP / CP / TBO, not a plugin, no KV connector but LMCache CPU offload (`lmcache_offload`) |
 | Speculative decode | MTP, 3 draft tokens; either GDN verify: ReplaySSM (ATOM's default under MTP, up to 64 records) or classic (`ATOM_ENABLE_REPLAYSSM=0`) |
 | Caches | `--kv_cache_dtype fp8 --index-cache-dtype bf16 --block-size 64`; the checkpoint's FP32 GDN state, or a BF16 one (`--hf-overrides '{"mamba_ssm_dtype": "bfloat16"}'`); BF16 draft caches |
-| Weight cache | Block-FP8 checkpoint: `ATOM_PRELOAD` off (its experts are extended in place by the shared expert's slot, and the weight-cache daemon would keep every mapped original as well); the Quark checkpoint is served under any `ATOM_PRELOAD` |
+| Weight cache | Block-FP8 checkpoint: `ATOM_PRELOAD` off (its experts are extended in place by the shared expert's slot, and the weight-cache daemon would keep every mapped original as well); the Quark checkpoint is served with `ATOM_PRELOAD` off or `1`; `parallel` refuses a launch with mono kernels on |
 
 | Step | Route |
 | --- | --- |

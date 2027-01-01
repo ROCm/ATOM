@@ -137,6 +137,7 @@ from atom.model_loader.weight_cache.client import (
     load_from_cache,
 )
 from atom.model_loader.weight_cache.export import post_load_refusal, run_post_load_hooks
+from atom.model_loader.weight_cache.preload import mono_refusal
 from atom.model_loader.weight_utils import params_on_meta
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
@@ -4304,12 +4305,7 @@ class ModelRunner:
         """Why this rank could not go on once the weights it maps hold other
         values (None: it could), the same on every rank: mono kernels' copies,
         a post-load hook not declared in place, a drafter it read from disk."""
-        if envs.ATOM_MONO_ENABLE:
-            return (
-                "mono kernels may serve, and keep copies of the weights "
-                "(ATOM_MONO_ENABLE=0 serves without them)"
-            )
-        why = post_load_refusal(self.model)
+        why = mono_refusal() or post_load_refusal(self.model)
         if why is None and hasattr(self, "drafter"):
             why = post_load_refusal(self.drafter.model)
         return why or disk_drafter_refusal()

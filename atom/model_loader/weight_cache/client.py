@@ -495,8 +495,10 @@ def load_from_cache(config, model_class, device, *, rank: int) -> nn.Module | No
     waited = (
         "waited for the daemon the launch started, " if session.get("started") else ""
     )
+    # A parallel first start's: the daemon writes its checkpoint into them.
+    hit = "placeholders" if session.get("placeholders") else "cache hit"
     logger.info(
-        f"{_TAG} {me.label}: cache hit, mapped {mapped / (1 << 30):.2f} GiB from daemon "
+        f"{_TAG} {me.label}: {hit}, mapped {mapped / (1 << 30):.2f} GiB from daemon "
         f"pid {session['pid']} in {time.perf_counter() - t0:.2f}s ({waited}"
         f"fetch+checks {t_map - t0 - built.seconds:.2f}s, meta build {built.seconds:.2f}s, "
         f"map {time.perf_counter() - t_map:.2f}s, {n_moe} MoE prepare/finalize)"

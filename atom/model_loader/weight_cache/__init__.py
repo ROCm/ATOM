@@ -17,7 +17,10 @@ daemon holds: the servers that have them stop using them, and go on once
 another checkpoint of the model is written into them, or once they are as
 their load left them. The write in place is the daemon's (daemon.py: ``_load``,
 ``_restore``, a process a GPU that loads a group of modules at a time), and
-transport.py holds the stopping and resuming of the servers around it.
+transport.py holds the stopping and resuming of the servers around it. A
+parallel first start (``ATOM_PRELOAD=parallel``) is that write on a daemon's
+first load: its ranks hand out placeholders, and ``daemon._fill`` writes the
+checkpoint into them while the launch that started it starts.
 
 What the rest of ATOM calls: ``daemon.run_daemon``, ``session.change_weights``,
 ``weights_status``, ``server_state`` and ``lost`` (the API server),
@@ -29,8 +32,9 @@ and from ``client`` (the model runner)
 ``load_from_cache`` and ``load_drafter_from_cache``: a rank's model and
 drafter with the daemon's weights (None: the runner reads the checkpoint);
 ``daemon_load_extra``: what that daemon's process holds on the GPU beside
-them; ``disk_drafter_refusal``; and from ``export`` ``run_post_load_hooks``
-and ``post_load_refusal`` (the modules' ``post_load`` hooks).
+them; ``disk_drafter_refusal``; from ``preload`` ``mono_refusal``; and from
+``export`` ``run_post_load_hooks`` and ``post_load_refusal`` (the modules'
+``post_load`` hooks).
 
 What it calls: a load from the daemon hands EPLB, if it runs, a move listener
 that tells the daemon where the experts go, and the placement to start from
