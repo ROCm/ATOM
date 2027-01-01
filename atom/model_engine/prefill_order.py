@@ -544,15 +544,22 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # has been written or run for it.
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
+        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
         from atom.kv_transfer.disaggregation.pd_producer import (
-            mooncake_producer_connectors,
             pd_roles,
+            producer_chunked_transfer,
         )
 
         roles = pd_roles(config)
-        for connector in mooncake_producer_connectors(config):
+        for name, leaf in KVConnectorFactory.leaf_connectors(config) or ():
+            connector = leaf.kv_transfer_config
             timeout_s = float(connector.get("chunked_admission_timeout_s", 300))
-            if connector.get("enable_chunked_transfer") and age_s >= timeout_s:
+            if (
+                name == "mooncake"
+                and roles.producer
+                and producer_chunked_transfer(connector)
+                and age_s >= timeout_s
+            ):
                 raise ValueError(
                     f"ATOM_SCHED_SHORTEST_FIRST_AGE_S ({age_s:g}) must be below "
                     f"chunked_admission_timeout_s ({timeout_s:g}): the connector "
