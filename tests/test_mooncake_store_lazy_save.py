@@ -140,8 +140,8 @@ def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     first, table = _released(lazy)
     assert _step(scheduler) == []  # the pool has room
     request = _demotion(lazy)
-    # The prompt's tail is the coldest: chunks 3, 2, 1, whole.
-    order = [b for c in (3, 2, 1) for b in table[c * SIZE : (c + 1) * SIZE]]
+    # Chunks 1 to 3, whole. The workers store the last one first, the prompt's tail.
+    order = table[SIZE:]
     assert request.block_ids == order and not set(order) & pool._free
     # The workers read none of them for longer than the lease is held.
     [leased_at] = scheduler._save_lease_at.values()
@@ -222,7 +222,7 @@ def test_generated_tokens_are_not_stored(lazy):
     [request] = _step(scheduler)
     assert set(request.block_ids) == set(table[: 3 * SIZE])
     digests = prompt_chunk_hashes(seq, CHUNK)
-    assert request.chunk_hashes == digests[32:48] + digests[16:32] + digests[:16]
+    assert request.chunk_hashes == digests[:48]
 
 
 def test_what_is_remembered_of_the_store_is_bounded(lazy, monkeypatch):

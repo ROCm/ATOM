@@ -213,6 +213,9 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
             return
         self._blocks_taken_at_last_look = blocks_taken
         for chunks, _ in self._pick(pool, want, room):
+            # The workers store the last chunk first. A hit needs the least cold one, so
+            # it goes last and the Store evicts it last, as in a request's own save.
+            chunks.reverse()
             nonce, self._save_nonce = self._save_nonce, self._save_nonce + 1
             demotion = _Demotion(f"lazy-save-{nonce}", chunks, time.monotonic())
             operation = SaveOperationId(demotion.id, nonce)
