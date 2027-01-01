@@ -23,12 +23,19 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     BLOCK,
     CHUNK,
     MASTER,
+    NAMESPACE,
+    FakeInPlaceCodec,
     _completed_match,
     _config,
     _extra,
+    _load_req,
+    _page_pattern,
+    _save_req,
     _seq,
+    _synthetic_stream_operation_completion,
     aiter_arch,
     cluster,
+    make_in_place_worker,
     make_worker,
 )
 from test_state_checkpoint import TestPagedCopyCheckpoint
@@ -240,8 +247,8 @@ def test_a_tail_key_is_no_chunk_key_and_names_its_length():
 
 def test_a_request_saves_its_tail_once_it_is_computed(tail_scheduler):
     """Chunk 16: a 41-token prompt anchored at 36 saves chunks 0-1 and the tail
-    [32, 36) as the object of chunk 2, which runs past the prompt: its blocks
-    past the prompt's last are that block again."""
+    [32, 36) as the object of chunk 2, which runs past the prompt: the object
+    holds the tail's one block alone, so no block past the prompt is named."""
     scheduler = tail_scheduler(chunk=16)
     seq = _tail_seq(1, 41, anchor=36, cached=35)
     assert scheduler._prompt_tail_end(seq) == 36
@@ -253,7 +260,11 @@ def test_a_request_saves_its_tail_once_it_is_computed(tail_scheduler):
     )
     assert request.chunk_hashes == tail_chunk_hashes(seq, 16, 36)
     assert request.chunk_hashes[:32] == prompt_chunk_hashes(seq, 16)[:32]
-    assert request.block_ids == list(range(11)) + [10]
+    assert request.block_ids == list(range(11)) and request.tail_tokens == 4
+    whole = scheduler._build_save_request(
+        seq, 0, 32, SaveOperationId(1, 1), list(seq.block_table), False
+    )
+    assert whole.tail_tokens == 0
 
 
 @pytest.mark.parametrize(
@@ -403,20 +414,20 @@ def test_the_kv_leg_loads_the_tails_chunk_and_claims_the_boundary(tail_scheduler
     assert scheduler._claim_after_load(seq, 8, 24) == 20
     request = scheduler._build_load_request(seq, ls, LoadOperationId(1, 0), 24)
     assert request.chunk_hashes == tail_chunk_hashes(seq, CHUNK, 20)
-    assert request.block_ids == list(seq.block_table)  # 6 blocks reach 24
+    assert request.block_ids == list(seq.block_table) and request.tail_tokens == 4
 
 
-def test_a_load_past_the_prompts_last_block_writes_that_block_again(tail_scheduler):
+def test_a_load_names_the_tail_and_only_the_prompts_blocks(tail_scheduler):
     scheduler = tail_scheduler(chunk=16)
     seq = _tail_seq(1, 37)  # 10 blocks; the tail's chunk ends at 48
     ls = _joint_tail_load(scheduler, seq, start=16, boundary=36, tail_end=36)
     assert scheduler._decide_load_after_alloc(seq, ls)[0]
     request = scheduler._build_load_request(seq, ls, LoadOperationId(1, 0), 48)
-    assert request.block_ids == list(range(10)) + [9, 9]
-    # A load short of the tail's chunk names no tail and pads nothing.
+    assert request.block_ids == list(range(10)) and request.tail_tokens == 4
+    # A load short of the tail's chunk names no tail.
     plain = scheduler._build_load_request(seq, ls, LoadOperationId(1, 1), 32)
     assert plain.chunk_hashes == prompt_chunk_hashes(seq, 16)[:32]
-    assert plain.block_ids == list(range(10))
+    assert plain.tail_tokens == 0
 
 
 def test_a_renewal_renews_the_tails_object(cluster, tail_scheduler):
@@ -474,8 +485,11 @@ def test_a_tail_round_trips_into_the_next_turns_blocks(
         cluster, make_worker, tail_scheduler
     )
     assert worker.get_finished().finished_loading == {load.load_operation}
-    # Tokens [0, 20) are the first turn's blocks 0-4.
+    # Tokens [0, 20) are the first turn's blocks 0-4; block 105, past the
+    # tail, is not written.
     assert [gpu.kv[b] for b in range(100, 105)] == [gpu.pattern(b) for b in range(5)]
+    assert 105 not in gpu.kv
+    assert save.tail_tokens == load.tail_tokens == 4
     # The tail is grouped alone, so the master evicts it whole across ranks
     # and apart from any chunk.
     tail_digest = keys.chunk_digest(save.chunk_hashes, 2)
@@ -492,3 +506,41 @@ def test_a_tail_lost_before_its_load_fails_the_load(
         cluster, make_worker, tail_scheduler, lose_tail=True
     )
     assert worker.get_finished().failed_loading == {load.load_operation}
+
+
+class _OneBlockOnceCodec(FakeInPlaceCodec):
+    """The dense codec refuses a block named twice in one copy."""
+
+    def prepare_block_id_groups(self, groups, *, device, stream):
+        flat = [b for g in groups for chunk in g for b in chunk]
+        assert len(set(flat)) == len(flat), "duplicate block ids"
+        return super().prepare_block_id_groups(groups, device=device, stream=stream)
+
+
+def test_in_place_a_tail_is_packed_and_unpacked_alone(cluster, make_in_place_worker):
+    """The tail's chunk is a window of its own, its group the tail's blocks:
+    saved first (highest), loaded last, and nothing past the tail touched."""
+    worker, gpu, codec, _stream = make_in_place_worker(
+        save_slots=8, load_slots=8, codec=_OneBlockOnceCodec()
+    )
+    hashes = keys.chunk_hash_chain(list(range(24)), CHUNK)  # stand-in digests
+    save = _save_req(60, 24)
+    save.chunk_hashes, save.block_ids, save.tail_tokens = hashes, list(range(5)), 4
+    worker._do_save_req(save)
+    assert worker.get_finished().finished_saving == {save.save_operation}
+    packs = [call[1] for call in codec.calls if call[0] == "pack"]
+    assert packs == [[4], [0, 1, 2, 3]]
+    [tail_key] = keys.chunk_keys(NAMESPACE, 0, 1, hashes, 2, 3)
+    assert cluster.objects[MASTER][tail_key][: len(_page_pattern(4))] == _page_pattern(
+        4
+    )
+    assert gpu.calls == []
+
+    codec.calls.clear()
+    load = _load_req(60, hbm=0, lmc=24, block_ids=list(range(100, 105)))
+    load.chunk_hashes, load.tail_tokens = hashes, 4
+    worker._do_load_req(load)
+    assert worker.get_finished().finished_loading == {load.load_operation}
+    unpacks = [call[1] for call in codec.calls if call[0] == "unpack"]
+    assert unpacks == [[100, 101, 102, 103], [104]]
+    assert [codec.kv[100 + b] for b in range(5)] == [_page_pattern(b) for b in range(5)]

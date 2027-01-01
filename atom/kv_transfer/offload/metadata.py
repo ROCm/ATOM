@@ -211,6 +211,10 @@ class LMCacheReqMeta:
     after_forward: bool = False
     # The prompt's media identity (`tier_cache_salt`), part of every key.
     cache_salt: str = ""
+    # A KV store's prompt tail (``ATOM_STORE_PROMPT_TAIL``): the last chunk of
+    # `chunk_hashes` is a tail object holding this many tokens, packed as a
+    # chunk of that many blocks; 0: every chunk is whole.
+    tail_tokens: int = 0
 
 
 class LMCacheOffloadMetadata(ConnectorMetadata):

@@ -165,6 +165,16 @@ def _head_first_windows(start: int, end: int, size: int) -> list[range]:
     return [range(low, min(end, low + size)) for low in range(start, end, size)]
 
 
+def _chunk_ends(indices: range, chunk: int, tail_tokens: int) -> list[int]:
+    """Where each chunk of ``indices`` ends in tokens; the last ends
+    ``tail_tokens`` into its chunk when it is a prompt tail's object
+    (``ATOM_STORE_PROMPT_TAIL``), packed as a chunk of that many tokens."""
+    ends = [(index + 1) * chunk for index in indices]
+    if tail_tokens and ends:
+        ends[-1] += tail_tokens - chunk
+    return ends
+
+
 def _held_runs(window: range, held: list[bool]) -> list[tuple[range, bool]]:
     """``window`` in maximal runs of chunks alike in ``held``, the highest first.
 
@@ -739,9 +749,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return
         pool, client, gpu_connector = self._registered()
         deadline = self._source_read_deadline(req)
+        tail = int(req.tail_tokens or 0)
         windows = _tail_first_windows(
-            start, end, pool.window("save", self.save_workers)
+            start, end - bool(tail), pool.window("save", self.save_workers)
         )
+        if tail:  # the tail first, as the highest chunk
+            windows.insert(0, range(end - 1, end))
         # The lowest chunk handed to the GPU or found held so far; [start,
         # read_from) is unread.
         read_from = end
@@ -787,7 +800,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     )
                     break
                 segments_run += 1
-                run, chunk_stride_bytes = self._slot_run(pool, slots, save=True)
+                tail_tokens = tail if segment.stop == end else 0
+                run, chunk_stride_bytes = self._slot_run(
+                    pool, slots, save=True, tail_tokens=tail_tokens
+                )
                 t_pack0 = time.perf_counter()
                 try:
                     if run is not None:
@@ -798,13 +814,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             pack=True,
                             producer_event=producer_event,
                             chunk_stride_bytes=chunk_stride_bytes,
+                            tail_tokens=tail_tokens,
                         )
                     else:
                         with gpu_connector.track_save_source(req.save_operation):
                             gpu_connector.batched_from_gpu(
                                 slots,
                                 [index * chunk for index in segment],
-                                [(index + 1) * chunk for index in segment],
+                                _chunk_ends(segment, chunk, tail_tokens),
                                 block_ids=req.block_ids,
                                 producer_event=producer_event,
                             )
@@ -992,9 +1009,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return
 
         pool, client, gpu_connector = self._registered()
+        tail = int(req.tail_tokens or 0)
         windows = _head_first_windows(
-            first, end, pool.window("load", self.load_workers)
+            first, end - bool(tail), pool.window("load", self.load_workers)
         )
+        if tail and end > first:  # the tail last, as the highest chunk
+            windows.append(range(end - 1, end))
         failure = detail = None
         windows_run = loaded_chunks = in_place_windows = 0
         get_ms = unpack_ms = 0.0
@@ -1032,7 +1052,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             if problem is not None:
                 failure, detail = "get_failed", problem
                 break
-            run, chunk_stride_bytes = self._slot_run(pool, slots, save=False)
+            tail_tokens = tail if window.stop == end else 0
+            run, chunk_stride_bytes = self._slot_run(
+                pool, slots, save=False, tail_tokens=tail_tokens
+            )
             t_unpack0 = time.perf_counter()
             try:
                 if run is not None:
@@ -1042,13 +1065,14 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         req.block_ids,
                         pack=False,
                         chunk_stride_bytes=chunk_stride_bytes,
+                        tail_tokens=tail_tokens,
                     )
                     in_place_windows += 1
                 else:
                     gpu_connector.batched_to_gpu(
                         slots,
                         [index * chunk for index in window],
-                        [(index + 1) * chunk for index in window],
+                        _chunk_ends(window, chunk, tail_tokens),
                         block_ids=req.block_ids,
                     )
             except BaseException:
@@ -1157,12 +1181,20 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 end.synchronize()
 
     def _slot_run(
-        self, pool: TransferSlotPool, slots: list[Slot], *, save: bool
+        self,
+        pool: TransferSlotPool,
+        slots: list[Slot],
+        *,
+        save: bool,
+        tail_tokens: int = 0,
     ) -> tuple[torch.Tensor | None, int | None]:
         """``slots`` as one buffer to copy in place, or None where they are none,
-        and the stride of its chunks where padding lies between them."""
+        and the stride of its chunks where padding lies between them. A tail's
+        one slot is its own buffer: its blocks fill the slot's start."""
         if not self._in_place:
             return None, None
+        if tail_tokens:
+            return slots[0].tensor, None
         run = pool.contiguous_view(slots)
         if run is not None:
             return run, None
@@ -1185,6 +1217,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         pack: bool,
         producer_event: Any = None,
         chunk_stride_bytes: int | None = None,
+        tail_tokens: int = 0,
     ) -> None:
         """Pack ``window``'s KV blocks into ``run``, or unpack it into them.
         With ``chunk_stride_bytes``, ``run`` holds padded Store slots; each
@@ -1217,7 +1250,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         offsets = range(len(window))
         groups = self._gpu_connector._ranges_to_block_ids(
             [offset * chunk for offset in offsets],
-            [(offset + 1) * chunk for offset in offsets],
+            _chunk_ends(offsets, chunk, tail_tokens),
             block_ids=block_ids,
         )
         owner = codec.prepare_block_id_groups(

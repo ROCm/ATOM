@@ -114,7 +114,10 @@ class FakeGPUConnector:
         ):
             blocks = block_ids[start // BLOCK : end // BLOCK]
             data = b"".join(self.kv.get(b, self.pattern(b)) for b in blocks)
-            slot.tensor.copy_(torch.frombuffer(bytearray(data), dtype=torch.uint8))
+            # A chunk of fewer blocks (a prompt tail's) fills the slot's start.
+            slot.tensor[: len(data)].copy_(
+                torch.frombuffer(bytearray(data), dtype=torch.uint8)
+            )
             if self._operation is not None and self.source_safe is not None:
                 self.source_safe(SaveSourceGroupId(self._operation, ((start, end),)))
 

@@ -158,9 +158,9 @@ def tail_chunk_hashes(seq: Any, chunk_tokens: int, tail_end: int) -> bytes:
     tokens (``ATOM_STORE_PROMPT_TAIL``): the whole chunks below it, then the
     tail's digest in place of the chunk covering it.
 
-    The tail object is one chunk's size: its first ``tail_end % chunk_tokens``
-    tokens are the tail, the rest is whatever the saving request's blocks held,
-    which a load writes only into blocks its forward computes again.
+    The tail object is a slot of one chunk's size, its start the tail's
+    ``tail_end % chunk_tokens`` tokens packed as a chunk of that many blocks
+    (`LMCacheReqMeta.tail_tokens`); a load unpacks exactly those blocks.
     """
     index = int(tail_end) // int(chunk_tokens)
     hashes = prompt_chunk_hashes(seq, chunk_tokens)[: index * DIGEST_BYTES]
@@ -181,16 +181,6 @@ def load_chunk_hashes(seq: Any, chunk_tokens: int) -> bytes:
     if tail_end % int(chunk_tokens):
         return tail_chunk_hashes(seq, chunk_tokens, tail_end)
     return prompt_chunk_hashes(seq, chunk_tokens)
-
-
-def _cover_blocks(block_ids: list[int], blocks: int) -> list[int]:
-    """``block_ids`` long enough for ``blocks`` blocks: a tail object's chunk
-    can run past the prompt's last block, which stands in for the rest (it
-    lies past the tail, where a load's forward writes again)."""
-    block_ids = list(block_ids)
-    if block_ids and len(block_ids) < blocks:
-        block_ids += [block_ids[-1]] * (blocks - len(block_ids))
-    return block_ids
 
 
 class StoreLookupBase(LookupClient):
@@ -468,10 +458,11 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         """
         hashes = prompt_chunk_hashes(seq, self.chunk_size)
         tail = self._prompt_tail_end(seq)
+        tail_tokens = 0
         if tail and aligned > tail:
             # The save reaches the chunk holding the tail: put the tail there.
             hashes = tail_chunk_hashes(seq, self.chunk_size, tail)
-            block_ids = _cover_blocks(block_ids, aligned // self.virtual_block_size)
+            tail_tokens = tail % self.chunk_size
         return LMCacheReqMeta(
             req_id=seq.id,
             token_ids=[],
@@ -482,6 +473,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             chunk_hashes=hashes[: (aligned // self.chunk_size) * DIGEST_BYTES],
             dispatched_at=time.monotonic(),
             dispatch_clock=monotonic_clock_id(),
+            tail_tokens=tail_tokens,
         )
 
     def _build_load_request(
@@ -494,18 +486,15 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         """Load ``[hbm, transfer_end)``: the digests of ``[0, transfer_end)``,
         the last a tail's when the hit ends in one (`load_chunk_hashes`)."""
         hashes = load_chunk_hashes(seq, self.chunk_size)
-        block_ids = list(seq.block_table)
         joint = getattr(seq, "offload_joint", None)
         tail_end = int(getattr(joint, "kv_tail_end", 0) or 0)
-        if tail_end % self.chunk_size and transfer_end > tail_end:
-            # The load reaches the tail's chunk, which may run past the prompt.
-            block_ids = _cover_blocks(
-                block_ids, transfer_end // self.virtual_block_size
-            )
+        # A load reaching the tail's chunk: its object holds the tail alone.
+        tail_tokens = tail_end % self.chunk_size if transfer_end > tail_end else 0
         return LMCacheReqMeta(
             req_id=seq.id,
             token_ids=[],
-            block_ids=block_ids,
+            block_ids=list(seq.block_table),
+            tail_tokens=tail_tokens,
             load_spec=load_spec,
             load_operation=load_operation,
             chunk_hashes=hashes[: (transfer_end // self.chunk_size) * DIGEST_BYTES],
