@@ -2,9 +2,10 @@
 //! worker of one rank) is followed from its registration to its removal, at the endpoint
 //! the worker reports for the rank: at `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it
 //! too), or, an ATOM gRPC worker, in its GetServerInfo. The rank reads meanwhile the store
-//! it reports offloading to. A worker of several ranks that is registered as one worker
-//! (its pool is left out of `--dp-aware-pools`, or the router is not DP-aware) has none of
-//! them followed: one worker follows one rank.
+//! it reports offloading to, and every store declared to the router that names it. A
+//! worker of several ranks that is registered as one worker (its pool is left out of
+//! `--dp-aware-pools`, or the router is not DP-aware) has none of them followed: one worker
+//! follows one rank.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -53,6 +54,11 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
         for worker in workers {
             monitor.register(worker.url());
+            // Registered again under another model, a worker reads no store of the model
+            // it served before, whatever the steps below come to.
+            if let Some(storage) = &app_context.kv_storage {
+                storage.leave_other_models(worker.url(), worker.model_id());
+            }
         }
         let Some(first) = workers.first() else {
             return Ok(StepResult::Skip);
@@ -116,10 +122,13 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
                 Some((&rank, source)) => {
                     let pool = worker.worker_type().as_str();
                     monitor.attach(worker.url(), worker.model_id(), pool, rank, source.clone());
-                    if let (Some(storage), Some(offload)) =
-                        (&app_context.kv_storage, &source.offload)
-                    {
-                        storage.add(worker.url(), worker.model_id(), offload);
+                    if let Some(storage) = &app_context.kv_storage {
+                        if let Some(offload) = &source.offload {
+                            storage.add(worker.url(), worker.model_id(), offload);
+                        }
+                        // The source followed is the rank's own only for a DP-aware worker.
+                        let rank = worker.dp_rank().filter(|_| worker.is_dp_aware());
+                        storage.join_rank(worker.url(), rank, worker.model_id());
                     }
                 }
                 None => warn!(
