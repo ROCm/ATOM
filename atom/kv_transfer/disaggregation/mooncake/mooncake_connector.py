@@ -1838,7 +1838,7 @@ class MooncakeConnector(KVConnectorBase):
         self._release_count: dict[TransferId, int] = {}
         # Producer: releases ahead of their save wait here (`_on_release`). On the
         # send workers, those for the prefill before a restart would hold up writes.
-        # A thread each, which only sleeps: one in vain delays no other.
+        # A thread each, which only sleeps: below the limit, one in vain delays no other.
         self._release_waits = ThreadPoolExecutor(
             MAX_RELEASE_WAITS, "mooncake-release-wait"
         )
