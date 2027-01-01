@@ -293,6 +293,95 @@ def test_column_row_views_use_source_scale_groups(linear_modules):
         module.make_row_view(16, 64)
 
 
+def test_iod_linear_load_and_forward(linear_modules, monkeypatch):
+    import sys
+
+    linear, group = linear_modules
+    group.world_size = 1
+    monkeypatch.setattr(linear, "native_group32_runs_bf16", lambda rows: False)
+    layer = linear.ReplicatedLinear(64, 128, quant_config=_config())
+    layer.needs_preshuffled_weight = True
+    weight = layer.weight
+    storage = torch.empty_like(weight)
+    meta = (storage.data_ptr(), 42, 0)
+    packed = []
+
+    def pack(w):
+        assert w is weight and w.data_ptr() == storage.data_ptr()
+        packed.append(w)
+        return meta
+
+    def dispatch(x, w, xs, ws, *args):
+        assert w is weight and ws is layer.weight_scale and args == meta
+        assert x.shape == (6, 64) and xs.shape == (6, 2)
+        return torch.ones(6, 128, dtype=torch.bfloat16)
+
+    # The default AITER wheel need not ship the opt-in IOD API.
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.flydsl.iod_linear",
+        SimpleNamespace(
+            allocate_weight=lambda shape, dtype, device: storage,
+            pack_weight_=pack,
+            iod_linear=dispatch,
+        ),
+    )
+    layer.reserve_iod_weight()
+    layer.weight_loader(weight, torch.zeros_like(weight))
+    layer.process_weights_after_loading()
+    assert len(packed) == 1
+    x = torch.zeros(2, 3, 64, dtype=torch.float8_e4m3fn)
+    xs = torch.empty(2, 3, 2, dtype=torch.float8_e8m0fnu)
+    assert layer(x, x_scale=xs).shape == (2, 3, 128)
+    with pytest.raises(ValueError, match="row views"):
+        layer.make_row_view(0, 32)
+    with pytest.raises(RuntimeError, match="Reloading"):
+        layer.process_weights_after_loading()
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_iod_projection_readers(linear_modules, monkeypatch, draft):
+    from atom.models.deepseek_v41 import model
+    from atom.models.deepseek_v41.mono import gfx1250
+
+    cfg = SimpleNamespace(
+        weight_cache_session=None,
+        enable_rapidserve=False,
+        weight_sync_runner=False,
+        plugin_config=None,
+    )
+    monkeypatch.setattr(model, "get_current_atom_config", lambda: cfg)
+    monkeypatch.setattr(gfx1250, "enabled", lambda: True)
+    monkeypatch.setattr(gfx1250, "refusal", lambda cfg: "unsupported deployment")
+    monkeypatch.setenv("ATOM_PRELOAD", "off")
+    reserved = []
+
+    def projection(name):
+        return SimpleNamespace(reserve_iod_weight=lambda: reserved.append(name))
+
+    block = SimpleNamespace(
+        attention_cls=object if draft else model.Attention,
+        attn=SimpleNamespace(
+            wqkv_a=projection("qkv"),
+            wq_b=projection("q"),
+            wo_b=projection("o"),
+            indexer=None if draft else SimpleNamespace(wq_b=projection("index")),
+        ),
+        engram=None if draft else SimpleNamespace(wkv=projection("engram")),
+    )
+    model.Block._reserve_iod_projections(block)
+    assert reserved == (["q", "o"] if draft else ["qkv", "q", "o", "index", "engram"])
+    reserved.clear()
+    monkeypatch.setattr(gfx1250, "refusal", lambda cfg: None)
+    with pytest.raises(ValueError, match="ATOM_MONO_ENABLE=0"):
+        model.Block._reserve_iod_projections(block)
+    assert not reserved
+    cfg.enable_rapidserve = True
+    with pytest.raises(ValueError, match="process-local"):
+        model.Block._reserve_iod_projections(block)
+    assert not reserved
+
+
 def _native_dispatch_case(linear, monkeypatch):
     """A 288 -> 96 native 32x32 FP8 linear, a BF16 input and its FP32 weight."""
     # FP32 output is the row-major group32 GEMM's; the preshuffled one emits BF16.
