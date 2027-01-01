@@ -827,9 +827,9 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
                 offered += 1
 
     def ask_tier_again(self, seq: Any) -> bool:
-        """Drop the answer held for `seq`, which still waits unadmitted, and send its
-        lookup anew. False, changing nothing, when it has no answer to drop: its lookup
-        is out, or its load is.
+        """Drop any answer held for `seq`, which still waits unadmitted, and send its
+        lookup anew. False, the answer kept, when its lookup or its load is out, or the
+        lookup is not wanted or not taken.
 
         A prompt that arrives while the turn before it is being stored is told of the
         prefix before that one, and the memo keeps the answer for as long as the
@@ -857,8 +857,10 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         if client.submit(
             self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq)
         ):
-            if held is not None:
-                self._replaced_hits[sid] = (held[1], looked_up_at)
+            # A held answer goes with its load spec; the memo keeps the hit.
+            old = held[1] if held is not None else memo and memo[1]
+            if old is not None:
+                self._replaced_hits[sid] = (old, looked_up_at)
             return True
         # Not taken (a full queue, or closed): keep the answer there was.
         if held is not None:

@@ -179,11 +179,6 @@ class KVConnectorSchedulerBase(ABC):
     def close(self) -> None:
         """Release threads or sockets the connector holds at engine shutdown."""
 
-    def ask_tier_again(self, seq: Any) -> bool:
-        """Send a waiting request's tier lookup anew; False where that is not
-        possible, or not needed."""
-        return False
-
     supports_pd_admission = False
 
     def stage_state_for_send(self, seq: Any, src_slot: int, dst_slot: int) -> None:

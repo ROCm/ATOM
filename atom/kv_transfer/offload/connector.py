@@ -234,13 +234,6 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         callback = getattr(self._impl, "peek_prefix_for_order", None)
         return 0 if callback is None else callback(seq)
 
-    @property
-    def chunk_size(self) -> int:
-        return self._impl.chunk_size
-
-    def lookup_ready(self, seq) -> bool:
-        return self._impl.lookup_ready(seq)
-
     def lookup_pending(self, seq) -> bool:
         return self._impl.lookup_pending(seq)
 
@@ -254,11 +247,6 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         """Close the impl's lookup threads at scheduler teardown (the Mooncake
         Store's)."""
         self._impl.close()
-
-    def ask_tier_again(self, seq) -> bool:
-        """Have a waiting request's lookup sent anew; False where no tier can."""
-        callback = getattr(self._impl, "ask_tier_again", None)
-        return bool(callback(seq)) if callable(callback) else False
 
     def can_detach_lookup(self, seq, num_hbm_tokens: int) -> bool:
         callback = getattr(self._impl, "can_detach_lookup", None)

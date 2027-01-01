@@ -529,8 +529,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
 
     def ask_tier_again(self, seq: Any) -> bool:
         """Have the offload tier look `seq`'s prefix up anew."""
-        ask = getattr(self._prefetch_tier(), "ask_tier_again", None)
-        if not callable(ask) or not ask(seq):
+        if not self._prefetch_tier().ask_tier_again(seq):
             return False
         self._load_winner.pop(seq.id, None)
         return True

@@ -3807,9 +3807,6 @@ class Scheduler:
             prefix_waiters.append(seq)
             admission.has_bypass_charge = True
 
-        # Those the prefill order leaves for a later step.
-        order_waiters: deque[Sequence] = deque()
-
         while (
             ((delayer_allows and not tiny_resume_only) or no_prefill_only)
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
@@ -3866,12 +3863,6 @@ class Scheduler:
             hbm_probe = decision.hbm_probe
             num_cached_blocks = decision.num_cached_blocks
             lookup_detachable = decision.is_lookup_detachable
-
-            if not decision.is_offload_resume and self.prefill_order.passes_over(
-                self, seq, needs_remote_load, start
-            ):
-                order_waiters.append(seq)
-                continue
 
             if decision.is_offload_resume:
                 # Blocks already held from the pre-park allocate; no re-match,
@@ -4106,8 +4097,6 @@ class Scheduler:
             # Keep deferred requests in arrival order while bounded lookahead
             # admits independent work without extending their deadlines.
             self.waiting.extendleft(reversed(prefix_waiters))
-        if order_waiters:
-            self.waiting.extendleft(reversed(order_waiters))
 
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
             logger.info(
@@ -5846,8 +5835,9 @@ class Scheduler:
             does not push it to the tail) -- unless
             `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
             which puts a load in flight behind the rest of the first 64 and a
-            settled one in front, or `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` does,
-            over the first 256, placing a settled one by its key;
+            settled one in front, or `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` does on
+            the ticks that may prefill, over the first 256, placing a settled one
+            by its key;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.
@@ -5948,19 +5938,17 @@ class Scheduler:
             logger.debug("[EARLY-LOAD] parked %d tier load(s)", parked)
         return parked
 
-    def _prefetch_waiting_lookups(self, seqs: list[Sequence] | None = None) -> None:
+    def _prefetch_waiting_lookups(self) -> None:
         """Submit the async tier lookups of the head of `waiting`, once per
         tick, with that tick's early tier load (`_schedule`, unless the pass
-        already ran ahead of it: `EarlyLoadState.take_tick_pass`). `seqs`: of
-        these instead, which the prefill order has Phase 2 ask next."""
+        already ran ahead of it: `EarlyLoadState.take_tick_pass`)."""
         if self.kv_connector is None or not self.waiting:
             return
         prefetch = getattr(self.kv_connector, "prefetch_lookups", None)
         if prefetch is not None:
             # Includes requests whose lookup will be detached: the lookup
             # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
-            heads = self.waiting if seqs is None else seqs
-            prefetch(itertools.islice(heads, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
+            prefetch(itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
 
     def _early_load_admit(
         self,
@@ -7430,9 +7418,9 @@ class Scheduler:
         settled early load behind a head that can run keeps its arrival
         position, and nothing is re-sorted on those ticks (save by
         `ATOM_PREFILL_SHORTEST_FIRST_CREDIT`, whose order is made anew in every
-        step, and by `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
-        it keeps a load in flight behind and moves a settled one, which owns
-        its blocks, to the front). The other ways a
+        step that may prefill, and by `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose
+        sort runs before this pass: it keeps a load in flight behind and moves a
+        settled one, which owns its blocks, to the front). The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before

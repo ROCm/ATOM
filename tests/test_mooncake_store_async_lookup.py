@@ -108,6 +108,32 @@ def _store_scheduler(lookup):
     return sched, client
 
 
+def test_a_failed_repeat_keeps_an_answer_only_the_memo_holds(monkeypatch):
+    """A repeat that was not taken dropped the load spec, and the held answer went
+    with it at the next dispatch."""
+    from atom.model_engine.sequence import Sequence
+
+    answers = [512, None]
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    sched, client = _store_scheduler(lambda _seq, lookup_id=None: answers.pop(0))
+    seq = Sequence(list(range(4096)), 16)
+    sid = str(seq.id)
+    try:
+        sched.offer_lookups([seq])
+        wait_until(lambda: client.answered(sid), "first answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        with monkeypatch.context() as m:
+            m.setattr(client, "submit", lambda *a, **k: False)
+            assert not sched.ask_tier_again(seq)
+        sched.build_connector_meta()
+        assert sid not in sched._lookup_results
+        assert sched.ask_tier_again(seq)
+        wait_until(lambda: client.answered(sid), "second answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+    finally:
+        client.close()
+
+
 def test_a_waiting_request_is_looked_up_anew(monkeypatch):
     """Its first answer is kept however long it waits, until it is asked for again:
     by then the turn before it is stored."""
@@ -207,8 +233,6 @@ def test_the_multi_connector_asks_its_tier_again():
     first, second = SimpleNamespace(id=1), SimpleNamespace(id=2)
     assert multi.ask_tier_again(first) and not multi.ask_tier_again(second)
     assert asked == [first, second] and multi._load_winner == {2: 0}
-    multi._connectors = [producer]
-    assert not multi.ask_tier_again(second)
 
 
 def test_failed_lookup_warning_is_rate_limited_and_preserves_nonanswer(caplog):
