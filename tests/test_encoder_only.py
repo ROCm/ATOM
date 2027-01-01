@@ -254,6 +254,7 @@ def test_main_builds_the_encoder_and_no_engine(monkeypatch):
     monkeypatch.setattr(
         sys, "argv", ["openai_server", "--model", "m", "--encoder-only"]
     )
+    monkeypatch.setattr(api_server, "set_ulimit", lambda: built.append("limit"))
     monkeypatch.setattr(api_server, "encoder", None)
     monkeypatch.setattr(api_server, "_setup_frontend", lambda args: None)
     monkeypatch.setattr(api_server, "_setup_reasoning_and_tools", lambda args: None)
@@ -267,7 +268,7 @@ def test_main_builds_the_encoder_and_no_engine(monkeypatch):
 
     api_server.main()
 
-    assert built == ["encoder", "serve"]
+    assert built == ["limit", "encoder", "serve"]
     assert api_server.encoder == "E"
 
 
