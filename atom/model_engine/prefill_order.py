@@ -901,9 +901,9 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
                 "offload connector (mooncake_store)"
             )
         if sched._muse_admission:
-            # It takes its own request from `waiting`, whatever the order left.
             raise ValueError(
-                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply to Muse Spark"
+                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply to Muse Spark, "
+                "whose admission policy picks from the waiting queue itself"
             )
         return ShortestFirstOrder(
             credit,
