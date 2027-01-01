@@ -88,14 +88,16 @@ def test_a_source_is_freed_once_the_last_decode_rank_has_its_kv(pp, p_tp, d_tp):
 
 
 @pytest.mark.parametrize("pp", [2, 1])
-def test_releases_ahead_of_their_save_wait_for_it(pp):
+def test_releases_ahead_of_their_save_wait_for_it(pp, monkeypatch):
     """A rank that no decode rank asks for KV has no write that waits for its save."""
+    monkeypatch.setattr(mc, "PREFILL_LOOKUP_TIMEOUT", 2)
     conn = worker(producer=True, tp=(1, 2), pp=(0, pp))
     start = time.monotonic()
-    for _ in range(pp):  # two releases at PP
-        conn._on_release(7, pp)
+    for transfer_id in ["of a prefill before", *[7] * pp]:  # two of 7 at PP
+        conn._on_release(transfer_id, pp)
     save(conn)
-    conn._release_waits.shutdown()
+    while not conn.done_sending and time.monotonic() < start + 1:
+        time.sleep(0.01)
     assert conn.done_sending == {7}
     conn._on_release("never saved", 1, deadline=start)  # waited long enough
     assert time.monotonic() - start < mc.PREFILL_LOOKUP_TIMEOUT / 2

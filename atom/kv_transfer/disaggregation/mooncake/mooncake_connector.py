@@ -173,6 +173,7 @@ except ImportError:
 
 MOONCAKE_DEFAULT_PROTOCOL = "rdma"
 PREFILL_LOOKUP_TIMEOUT = 60
+MAX_RELEASE_WAITS = 64  # releases that wait for their save at once
 PREFILL_LOOKUP_POLL_INTERVAL = 0.01
 # A producer stage starts no RDMA write for a request this long after its write
 # listener received a legacy request, or a chunked send worker started it.
@@ -1837,7 +1838,10 @@ class MooncakeConnector(KVConnectorBase):
         self._release_count: dict[TransferId, int] = {}
         # Producer: releases ahead of their save wait here (`_on_release`). On the
         # send workers, those for the prefill before a restart would hold up writes.
-        self._release_waits = ThreadPoolExecutor(1, "mooncake-release-wait")
+        # A thread each, which only sleeps: one in vain delays no other.
+        self._release_waits = ThreadPoolExecutor(
+            MAX_RELEASE_WAITS, "mooncake-release-wait"
+        )
         # Filled in by the listener thread once it has actually bound. Picking a
         # free port here and binding it later leaves a window in which any of
         # the other ranks starting up on this node can take it, and the loser
