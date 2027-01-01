@@ -731,8 +731,9 @@ class ShortestFirstOrder(ArrivalOrder):
             return None
         chunk = sched.kv_connector.chunk_size
         if seq.has_per_req_cache and bm.state_offload is not None:
-            # State and KV come together, however little KV that is (`tier_reach`).
-            loads = held > hit
+            # State and KV come together, however little KV that is (`tier_reach`), or
+            # the state alone.
+            loads = held > hit or bm.state_off_hbm(seq, hit // bm.hash_block_size)
         else:
             # Admission lowers what HBM holds to a whole chunk and loads from there,
             # but for a state that only a checkpoint restores (`lower_hit_to_chunk`).
@@ -745,7 +746,7 @@ class ShortestFirstOrder(ArrivalOrder):
                 sched.config.offload_min_load_tokens or 0,
             )
         start = (
-            sched._resume_start_after_tier_load(seq, held)
+            sched._resume_start_after_tier_load(seq, max(hit, held))
             if loads
             else bm.replay_start(seq, hit, hit=True)
         )

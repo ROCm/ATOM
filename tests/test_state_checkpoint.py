@@ -1855,9 +1855,12 @@ class TestPagedCopyCheckpoint:
         bm = self._joint_bm()
         first, h = self._prompt_with_a_rung_at(bm, 8)
         bm.deallocate(first)
-        bm.paged_state_checkpoints.unindex(h)
         second = stateful_seq(PROMPT)
         second.offload_joint.kv_prefix_tokens = len(PROMPT)
+        self._with_tier(bm, h)
+        assert bm.can_allocate_memoized(second) == 8 and not bm.state_off_hbm(second, 8)
+        bm.paged_state_checkpoints.unindex(h)
+        assert bm.can_allocate_memoized(second) == 8 and bm.state_off_hbm(second, 8)
         self._with_tier(bm)
         assert bm.tier_reach(second) == 0
         self._with_tier(bm, h)

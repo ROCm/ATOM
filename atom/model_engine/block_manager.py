@@ -2131,6 +2131,13 @@ class BlockManager:
             return seq.offload_joint.kv_prefix_tokens
         return self._joint_kv_boundary(seq, 0, []).boundary_tokens
 
+    def state_off_hbm(self, seq: Sequence, num_cached_blocks: int) -> bool:
+        """Whether a resume at `seq`'s HBM hit has to fetch its state from the tier: the
+        KV is here and the image is not."""
+        hashes = self._memoised_walk_of()(seq).hashes
+        none = self._no_joint("")
+        return self._resume_hash_off_hbm(seq, num_cached_blocks, hashes, none) != -1
+
     def free_state_groups(self) -> int:
         """Requests whose per-request state the pool still has slots for."""
         return self.state.num_free() // self.state_slots_per_req

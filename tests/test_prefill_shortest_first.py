@@ -952,8 +952,17 @@ def test_a_state_is_loaded_with_however_little_kv(monkeypatch, seq_factory):
     seq = _add(sched, seq_factory, 1000, 384)
     sched.prefill_order._answers[seq] = 192
     assert sched.prefill_order._left(sched, seq) == (384, False)
-    seq.has_per_req_cache, sched.block_manager.state_offload = True, object()
+    bm = sched.block_manager
+    seq.has_per_req_cache, bm.state_offload = True, object()
     assert sched.prefill_order._left(sched, seq) == (192, True)
+    # All of that KV is in HBM: the state alone may still have to be loaded.
+    sched.prefill_order._answers[seq] = 0
+    monkeypatch.setattr(bm, "can_allocate_memoized", lambda *_: 48)
+    for off_hbm in (False, True):
+        monkeypatch.setattr(
+            bm, "state_off_hbm", lambda _, n, off=off_hbm: off and n == 48
+        )
+        assert sched.prefill_order._left(sched, seq) == (192, off_hbm)
 
 
 def test_one_whose_load_failed_is_ordered_by_what_it_computes(monkeypatch, seq_factory):
