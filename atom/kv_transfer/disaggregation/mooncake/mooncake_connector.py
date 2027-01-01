@@ -1759,8 +1759,8 @@ class MooncakeConnector(KVConnectorBase):
                 chunked_turn_ms = envs.ATOM_PD_RECV_CHUNKED_TURN_MS
                 self._stage_turns = _StageTurns(limit, chunked_turn_ms / 1000)
                 logger.info(
-                    "Mooncake receives: at most %d producer rank(s) have their turn "
-                    "to write into this decode rank at once%s",
+                    "Mooncake receives without a staging row: at most %d producer "
+                    "rank(s) have their turn to write into this decode rank at once%s",
                     limit,
                     (
                         f"; one of a chunked receive counts for {chunked_turn_ms:g} ms"
