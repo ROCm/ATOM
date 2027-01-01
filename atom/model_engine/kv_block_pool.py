@@ -232,7 +232,7 @@ class KVBlockPool(ABC):
         return False
 
     def fetch_pending(self, owner: Hashable) -> bool:
-        """Whether a background copy for `owner` is still in flight."""
+        """Whether an ask or a background copy for `owner` is still in flight."""
         return False
 
     def fetch_size(self, owner: Hashable) -> int:

@@ -240,8 +240,8 @@ class UmbpL1Pool(KVBlockPool):
         self.blocks_fetched = 0
         self.bytes_fetched = 0
         self.fetch_seconds = 0.0
-        # owner -> (future, block ids, hashes, tokens_of, start, generation) of a copy
-        # into held blocks (`fetch_async`).
+        # owner -> (future, block ids, hashes, number of the first of them in what was
+        # asked for, tokens_of, start, generation) of a copy into held blocks.
         self._fetches: dict = {}
         # owner -> the ask whose answer `poll_fetches` turns into such a copy.
         self._asks: dict[Hashable, _Ask] = {}
