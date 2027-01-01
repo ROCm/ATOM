@@ -65,6 +65,94 @@ def load_checkpoint_vae(
     return model
 
 
+_VAE_ATTN_MASKING = ("mask_mod", "block_sparse", "aux_tensors")
+
+
+def _vae_attention_routes_to_aiter(args: tuple, kwargs: dict) -> bool:
+    """Whether aiter computes this call of the bundled VAE's ``flash_attn``:
+    exactly ``(q, k, v)`` positionally, every masking argument unset or None,
+    not causal, CUDA bf16, head dim 64 or 128, and equal shapes."""
+    if len(args) != 3:
+        return False
+    for name, value in kwargs.items():
+        if name == "causal":
+            if value:
+                return False
+        elif name not in _VAE_ATTN_MASKING or value is not None:
+            return False
+    query, key, value = args
+    return bool(
+        getattr(query, "is_cuda", False)
+        and query.dtype is torch.bfloat16
+        and query.shape[-1] in (64, 128)
+        and query.shape == key.shape == value.shape
+    )
+
+
+def route_vae_attention_to_aiter(vae) -> bool:
+    """Send the bundled VAE's unmasked attention to aiter (ATOM_H3_VAE_AITER_ATTN=1).
+
+    The checkpoint's VAE calls its own ``flash_attn(q, k, v)`` on ``[B, S, H, D]``
+    tensors, which otherwise use torch SDPA. Unmasked,
+    non-causal bf16 calls with head dim 64/128 go to ``aiter.flash_attn_func``
+    (FlyDSL/ASM on gfx1250); every other call reaches the original function with
+    its arguments unchanged, whatever that function's signature.
+
+    Replacing the module attribute takes effect only because the bundle calls
+    ``flash_attn`` by its global name in that module: in MiniMax-H3 revision
+    42ed227e, ``attention.py`` imports it from ``.flash`` and calls it in
+    ``Attention._perform_attention``, and no other module of the bundle calls it.
+    """
+    import sys
+
+    attn_mod = None
+    prefix = type(vae).__module__.rsplit(".", 1)[0]
+    for name, mod in list(sys.modules.items()):
+        if (
+            name.startswith(prefix)
+            and name.endswith(".attention")
+            and hasattr(mod, "flash_attn")
+        ):
+            attn_mod = mod
+            break
+    if attn_mod is None:
+        logger.warning("VAE attention module not found; leaving SDPA in place")
+        return False
+    original = attn_mod.flash_attn
+    if getattr(original, "_atom_aiter", False):
+        return True
+    try:
+        from aiter import flash_attn_func
+    except Exception as exc:
+        logger.warning(
+            "aiter flash_attn_func unavailable (%s); VAE keeps SDPA", exc, exc_info=True
+        )
+        return False
+    seen: set = set()
+
+    def flash_attn(*args, **kwargs):
+        if not _vae_attention_routes_to_aiter(args, kwargs):
+            return original(*args, **kwargs)
+        query, key, value = args
+        shape = tuple(query.shape)
+        if shape not in seen and len(seen) < 8:
+            seen.add(shape)
+            logger.info("VAE attention via aiter: q %s", shape)
+        out = flash_attn_func(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            dropout_p=0.0,
+            causal=False,
+        )
+        return out[0] if isinstance(out, tuple) else out
+
+    flash_attn._atom_aiter = True
+    attn_mod.flash_attn = flash_attn
+    logger.info("VAE attention routed to aiter (%s)", attn_mod.__name__)
+    return True
+
+
 def enable_parallel_tiled_decode(vae, *, group, rank, world_size) -> bool:
     """Point the checkpoint's bundled VAE at our sequence-parallel group.
 
