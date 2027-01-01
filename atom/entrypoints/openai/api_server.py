@@ -1343,7 +1343,8 @@ def _early_handoff_params(
         chunked_transfer=True,
         transfer_id=f"early-{uuid.uuid4().hex}",
         # Lets the connector allocate before D's write request when P's pool
-        # provably keeps room (`_may_allocate_before_d`).
+        # provably keeps room (`_may_allocate_before_d`); with
+        # ATOM_PD_EARLY_HANDOFF_LAST_PASS no room check is made.
         pd_early_handoff=True,
     )
     return params
@@ -1384,8 +1385,10 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
     """Hold the early answer until P's scheduler schedules the request's
     prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
     first and handed its KV off was scheduled, its notice still on the way:
-    answer it, and line 2 follows at once. One that ends otherwise was never
-    prefilled: fail it like a prefill error. The router leaving aborts it."""
+    answer it, and line 2 follows at once. One that ends otherwise was not
+    prefilled to the point of the answer (with
+    ATOM_PD_EARLY_HANDOFF_LAST_PASS, earlier passes may have run): fail it
+    like a prefill error. The router leaving aborts it."""
     ended = False
     try:
         while True:

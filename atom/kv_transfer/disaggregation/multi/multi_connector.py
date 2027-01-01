@@ -969,6 +969,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             return c.should_park_partial_prefill_for_load(seq)
         return False
 
+    def holds_inflight_source(self, seq: Any) -> bool:
+        return any(held(seq) for held in self._sub_methods("holds_inflight_source"))
+
     def should_defer_free(self, seq: Any) -> bool:
         # Defer if ANY sub wants to defer (so neither a pending save nor a
         # pending send loses its blocks early).

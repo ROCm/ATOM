@@ -1041,6 +1041,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
 
+    def holds_inflight_source(self, seq: Sequence) -> bool:
+        # Handed over from its last pass: the send claim goes once the stages
+        # have sent it, maybe before that pass is back at the head.
+        return "num_prefilled_tokens" in (seq.kv_transfer_params or {})
+
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
 
@@ -1139,7 +1144,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # P answers the router (NDJSON line 1) for an early request when its
     # scheduler first schedules the request's prefill, not at DP dispatch: when
     # it commits positive prefill work (`note_scheduled_tokens`), after source
-    # allocation. A Store-only early load can allocate and register its owned
+    # allocation; with ATOM_PD_EARLY_HANDOFF_LAST_PASS, near the end of the
+    # prompt instead (`_note_last_passes`). A Store-only early load can allocate and register its owned
     # source internally on a HOLD tick without scheduling prefill, so
     # allocation alone must not notify D. Until
     # then D knows nothing of the request, so a request queued behind P's own
@@ -1161,7 +1167,8 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def note_scheduled_tokens(
         self, scheduled_seqs: dict[ReqId, Sequence], num_scheduled_tokens: list[int]
     ) -> None:
-        """Answer only when the batch commits prefill work, before dispatch.
+        """Answer only when the batch commits prefill work (with
+        ATOM_PD_EARLY_HANDOFF_LAST_PASS, work that ends the prompt), before dispatch.
 
         Allocation has already charged pins and protected the source, even
         for an early Store load on a HOLD tick. Empty/zero-work ticks expose
@@ -1261,6 +1268,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # The danger is a cycle: P's pool full of sources waiting on D while D's
     # pool holds reservations for requests P has no room for.
     #
+    # With ATOM_PD_EARLY_HANDOFF_LAST_PASS this rule is not applied.
     # Rule: allocate before D only if, afterwards, the pages pinned that way
     # still leave room in P's pool for the largest other registered chunked
     # request:  pinned + pages(seq) + max_{r registered, r != seq} pages(r)

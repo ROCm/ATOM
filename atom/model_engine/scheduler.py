@@ -4617,7 +4617,8 @@ class Scheduler:
         """Tell the connector how many tokens this step's forward computes.
 
         lmcache_mp emits a chunk's save in the step that computes it. Mooncake
-        publishes an early handoff only at the first positive prefill commit;
+        publishes an early handoff at the first positive prefill commit, or, with
+        ATOM_PD_EARLY_HANDOFF_LAST_PASS, from the pass that ends the prompt;
         MultiConnector forwards this callback to its participating connectors.
         """
         note = getattr(self.kv_connector, "note_scheduled_tokens", None)
@@ -6126,12 +6127,12 @@ class Scheduler:
         # A deferred hold is still in flight: preempting would strip its
         # placeholder while the forward that fills it has already run. (Under
         # PP the in-flight set is checked by each caller, as before.)
-        # A prompt handed over from its last pass (`num_prefilled_tokens`) loses
-        # its send claim once the stages have sent it, maybe before that pass is
-        # back at the head.
         if seq.id in self._inflight_token_block and (
             self.is_deferred_out
-            or "num_prefilled_tokens" in (seq.kv_transfer_params or {})
+            or (
+                self.kv_connector is not None
+                and self.kv_connector.holds_inflight_source(seq)
+            )
         ):
             return False
         return not self._connector_should_defer_free(seq)

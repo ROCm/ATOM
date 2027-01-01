@@ -52,7 +52,7 @@ def report_batch(stage, batch, fwd_out) -> None:
         if batch.pp_completion_ack:
             stage.pp_transport.send_completion(batch.req_ids)
         return
-    if getattr(stage, "_notes_first_tokens", False):
+    if stage._notes_first_tokens:
         # Rows in the batch's order, as the head takes them; a request that failed is the
         # head's to end.
         tokens = {

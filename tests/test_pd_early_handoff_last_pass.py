@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
 import pytest
-from aiter_stub import stubbed_aiter
+from aiter_stub import atom_without_aiter, stubbed_aiter
 from test_pd_chunked_transfer import (
     Event,
     consumer,
@@ -869,12 +869,46 @@ def test_a_cancellation_during_a_front_stages_last_write_is_no_success():
     c._notify_transfer_result.assert_called_once_with(request, success=False)
 
 
-def test_a_prompt_handed_over_is_not_preempted_while_its_last_pass_is_out():
+def test_a_prompt_handed_over_is_not_preempted_while_its_last_pass_is_out(
+    monkeypatch, seq_factory
+):
     """The stages may have sent it, and its claim gone, before the head has it back."""
+    p = _producer(monkeypatch, 24)
+    seq = _prompt(seq_factory, "a")
+    p.update_state_after_alloc(seq)
+    _pass(p, (seq, 16))
+    p.send_finished(seq.id)
     sched = Scheduler.__new__(Scheduler)
-    sched.is_deferred_out, sched.kv_connector = False, None
-    sched._inflight_token_block = {5}
-    seq = SimpleNamespace(id=5, kv_transfer_params={"num_prefilled_tokens": 12})
+    sched.is_deferred_out, sched.kv_connector = False, p
+    sched._inflight_token_block = {seq.id}
     assert not sched._is_preemptable(seq)
     sched._inflight_token_block = set()
     assert sched._is_preemptable(seq)
+
+
+def test_a_legacy_write_takes_a_slot_too():
+    """So the two kinds of transfer share one bound on the writers."""
+    c, _, request, *_buffers = producer(0, STAGES)
+    slots = c._write_slots = threading.BoundedSemaphore(1)
+    taken = []
+    c._execute_block_transfer = lambda *a, **kw: (
+        taken.append(not slots.acquire(blocking=False)) or True
+    )
+    c._serve_transfer(
+        dict(request, src_block_ids=[5, 1, 8], dst_block_ids=[1, 2, 3]), "legacy"
+    )
+    assert taken == [True]
+
+
+def test_the_model_runner_hands_first_tokens_to_its_connector(monkeypatch):
+    with atom_without_aiter():
+        from atom.model_engine import model_runner
+
+    got = []
+    monkeypatch.setattr(
+        model_runner,
+        "get_kvconnector",
+        lambda: SimpleNamespace(note_first_tokens=got.append),
+    )
+    model_runner.ModelRunner.note_first_tokens(None, {5: 1})
+    assert got == [{5: 1}]
