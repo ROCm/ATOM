@@ -329,8 +329,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # expert exchange shares that port. With 1 the stages take turns; set
     # MC_NUM_QP_PER_EP=1 on both sides with it (Mooncake's default is 2). A turn
     # ends on the stage's write-done. A chunked receive (early handoff, the
-    # router's default for a decode without DCP) takes no turn unless
-    # ATOM_PD_RECV_CHUNKED_TURN_MS gives it short ones.
+    # router's default for a decode without DCP or a model without per-request
+    # state) takes no turn unless ATOM_PD_RECV_CHUNKED_TURN_MS gives it short ones.
     "ATOM_PD_RECV_STAGE_LIMIT": lambda: _nonnegative_int_env(
         "ATOM_PD_RECV_STAGE_LIMIT", 0
     ),
