@@ -380,7 +380,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         the workers' source read deadline where the reclaim clock starts, on
         the same CLOCK_MONOTONIC (the reclaim stamps the save just after).
         """
-        hashes = prompt_chunk_hashes(seq, self.chunk_size)
+        hashes = self._save_chunk_hashes(seq)
         return LMCacheReqMeta(
             req_id=seq.id,
             token_ids=[],
@@ -392,6 +392,10 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             dispatched_at=time.monotonic(),
             dispatch_clock=monotonic_clock_id(),
         )
+
+    def _save_chunk_hashes(self, seq: Any) -> bytes:
+        """Digests of the chunks the saves of ``seq`` store, from its first."""
+        return prompt_chunk_hashes(seq, self.chunk_size)
 
     def _build_load_request(
         self,

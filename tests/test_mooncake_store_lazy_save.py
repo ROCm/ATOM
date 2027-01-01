@@ -146,7 +146,7 @@ def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     # The workers read none of them for longer than the lease is held.
     [leased_at] = scheduler._save_lease_at.values()
     assert leased_at - 1 < request.dispatched_at <= leased_at
-    assert request.dispatch_clock == lazy_save.monotonic_clock_id()
+    assert request.dispatch_clock == offload.store_scheduler_mod.monotonic_clock_id()
     held = f1_diag.snapshot(engine)
     assert (held["save_inflight"], held["save_pinned"]) == (1, len(order))
     assert _step(scheduler) == [] and scheduler.has_pending_work()  # once
@@ -164,7 +164,7 @@ def test_chunks_near_eviction_are_stored_under_their_prompts_keys(
     for rank, found in ((0, [0, 0, 0, 0]), (1, [0, 1, 1, 1])):
         make_worker(rank=rank, world=2, **setup)[0]._do_save_req(request)
         backend.lookup(first, lookup_id="x")
-        assert backend.chunks_found("x") == bytes(found)
+        assert backend.found_chunks("x") == bytes(found)
 
 
 def test_a_chunk_a_block_of_which_was_reused_is_not_stored(lazy):
@@ -195,7 +195,7 @@ def test_a_look_ends_when_no_save_is_free(lazy, monkeypatch):
     _complete(lazy, _store(request.save_operation, False))
     scheduler._saves_paused_until = 0.0
     seen.clear()
-    assert not _step(scheduler) and len(seen) == 1
+    assert not _step(scheduler) and not seen
 
 
 def test_a_chunk_is_stored_from_the_copy_a_hit_finds(lazy):
@@ -236,17 +236,21 @@ def test_what_is_remembered_of_the_store_is_bounded(lazy, monkeypatch):
     backend = scheduler._lookup_client.backend
     for lookup_id in "abac":  # "a" was asked about again after "b"
         backend.lookup(first, lookup_id=lookup_id)
-    assert list(backend._found_windows) == ["a", "c"]
+    assert list(backend._found_chunks) == ["a", "c"]
 
 
-@pytest.mark.parametrize("slots, looks", [(6, [5]), (1, [4, 1])])
+@pytest.mark.parametrize(
+    "slots, size, looks", [(6, 128, [7]), (1, 128, [6, 1]), (2, 2, [4, 3])]
+)
 def test_prompts_that_part_inside_a_chunk_are_stored_by_two_saves(
-    lazy, cluster, make_worker, slots, looks
+    lazy, cluster, make_worker, monkeypatch, slots, size, looks
 ):
     """They share its first block, and a save cannot read one block twice: the
     chunks behind the one that has to wait go with the first look all the same."""
     _, scheduler, pool = lazy
     scheduler._max_pending_saves = slots
+    monkeypatch.setattr(lazy_save, "_CHUNKS_PER_SAVE", size)
+    _released(lazy, range(200, 200 + 2 * CHUNK))  # fills the first of two small saves
     seqs = [_released(lazy, p)[0] for p in (PROMPT, [*PROMPT[:-1], 99])]
     _fill(pool, vacant=8)  # room for every chunk
     scheduler._horizon, order = 32, list(pool.coldest())
@@ -373,7 +377,7 @@ def test_a_hit_starts_where_hbms_ends(lazy):
     _, scheduler, pool = lazy
     _, table = _released(lazy)
     later = _request(range(4 * CHUNK + 3))
-    sid, found = str(later.id), scheduler._lookup_client.backend._found_windows
+    sid, found = str(later.id), scheduler._lookup_client.backend._found_chunks
     scheduler._begin_load_lifecycle(later)
     scheduler._remember_tier_hit(later, sid, 0)  # counted from chunk 0
 
@@ -437,7 +441,7 @@ def test_a_prefix_evicted_while_its_request_queues_is_asked_for_again(
     assert scheduler._get_num_new_matched_tokens(waiting) == (4 * CHUNK, True)
     assert scheduler._counts["lookups_again"] == 1
     scheduler.request_finished(waiting)
-    assert client.backend.chunks_found(sid) is None
+    assert client.backend.found_chunks(sid) is None
 
 
 @pytest.mark.parametrize("by", ["prefetch_lookups", "lookup_pending"])

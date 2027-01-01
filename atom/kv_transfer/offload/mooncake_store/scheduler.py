@@ -279,20 +279,20 @@ class _StoreLookup(StoreLookupBase):
             return None
         return hit_chunks, held
 
-    def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
+    def _keep_found(self, kept: OrderedDict, lookup_id: str, found: Any) -> None:
+        """Keep what `lookup_id`'s last lookup found in ``kept``, up to the cap."""
         with self._found_lock:
-            self._found_images[lookup_id] = found
-            self._found_images.move_to_end(lookup_id)
+            kept[lookup_id] = found
+            kept.move_to_end(lookup_id)
             # A lookup whose request never reaches admission leaves one.
-            while len(self._found_images) > _FOUND_IMAGES_CAP:
-                self._found_images.popitem(last=False)
+            while len(kept) > _FOUND_IMAGES_CAP:
+                kept.popitem(last=False)
+
+    def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
+        self._keep_found(self._found_images, lookup_id, found)
 
     def _keep_found_windows(self, lookup_id: str, found: list[bytes]) -> None:
-        with self._found_lock:
-            self._found_windows[lookup_id] = found
-            self._found_windows.move_to_end(lookup_id)
-            while len(self._found_windows) > _FOUND_IMAGES_CAP:
-                self._found_windows.popitem(last=False)
+        self._keep_found(self._found_windows, lookup_id, found)
 
     # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
     def _lookup_coevict(
