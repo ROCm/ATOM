@@ -449,27 +449,65 @@ class ShortestFirstAdmission(ArrivalOrder):
     def reserve(self, sched: Scheduler, budget: int) -> int:
         """Tokens of this step's prefill `budget` running chunked prefills leave
         to waiting requests, so a long prefill does not hold short requests
-        behind it until its last chunk: the whole prefill of the requests Phase
-        2 would admit, in order, while it fits the reserve. Which those are is
-        the admission walk's answer (`Scheduler._admission_walk`, which says what
-        it cannot foresee), over no more than the reserve: where a pool copies
-        prefixes in on demand, the walk starts the copies of whom it reaches. A
-        request that would not finish in the reserve, or that the long-prefill
-        cap would cut (a tier resume is never cut), ends the count, as it would
-        only become one more partial. 0 when off, or when the partials would be
-        left less than one aligned chunk unit."""
-        cap = min(self.reserve_tokens, budget)
-        if cap <= 0 or not sched.waiting:
+        behind it until its last chunk: the whole prefill of the waiting heads,
+        in order, while it fits the reserve -- a head that would not finish in
+        it, or that the long-prefill cap would cut (a tier resume is never
+        cut), ends the count, as it would only become one more partial. Heads
+        Phase 2 walks past this step are not counted: up to its bypass limit,
+        one with a tier load coming or a pending lookup or shared prefix
+        (P/D, whose admission gate Phase 2 also walks past, is refused at
+        startup). The count stops where
+        admission's probe stops (an allocation refusal, the remote-KV slots,
+        an in-flight prefix wait). 0 when off, when no slot is free, or when
+        the partials would be left less than one aligned chunk unit. Probes
+        without recording."""
+        cap = self.reserve_tokens
+        slots = sched.max_num_seqs - len(sched.running)
+        if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
         need = 0
-        for seq, start, chunk in sched._admission_walk(cap, 0).admitted:
-            if chunk < seq.num_tokens - start:
+        bm = sched.block_manager
+        bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
+        for seq in sched._waiting_prefills():
+            if slots <= 0:
                 break
-            need += chunk
+            tier_waiter = sched._tier_waiter_resume(seq)
+            if tier_waiter is not None:
+                # From where the load left it; Phase 2 resumes it uncapped.
+                tokens = max(0, seq.num_tokens - tier_waiter[1])
+            else:
+                if bm.shared_prefix_pending(seq) or sched._head_waits_on_tier_lookup(
+                    seq
+                ):
+                    bypass -= 1
+                    if bypass < 0:
+                        break
+                    continue
+                cached_blocks = bm.can_allocate_memoized(seq)
+                if cached_blocks < 0 or slots <= sched._num_parked_remote_kv:
+                    break
+                resume = cached_blocks * bm.hash_block_size
+                if seq.offload_joint.kv_prefix_tokens > resume:
+                    continue  # Phase 2 loads it from the tier first
+                if (
+                    sched._local_prefill_coalescing
+                    and sched._waits_for_inflight_prefix(seq, resume)
+                ):
+                    break
+                # The long-prefill cap would cut it: one more partial.
+                if sched._new_prefill_tokens(seq, resume) < seq.num_tokens - resume:
+                    break
+                tokens = _hit_prefill_tokens(bm, seq, resume)
+            # The whole prefill, not one long-prefill-capped chunk.
+            if need + tokens > cap:
+                break
+            need += tokens
+            slots -= 1
+        reserve = need
         # A partial's chunk is floored onto the grid: less room starves it.
-        if budget - need < sched._chunk_alignment():
+        if budget - reserve < sched._chunk_alignment():
             return 0
-        return need
+        return reserve
 
 
 def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
@@ -511,6 +549,7 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             pd_roles,
         )
 
+        roles = pd_roles(config)
         for connector in mooncake_producer_connectors(config):
             timeout_s = float(connector.get("chunked_admission_timeout_s", 300))
             if connector.get("enable_chunked_transfer") and age_s >= timeout_s:
@@ -523,11 +562,15 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             # The sort runs before the delayer reads the queue, so it would
             # change what a rank reports to the group.
             refusal = "data parallelism (DP > 1)"
-        elif pd_roles(config).consumer:
+        elif roles.consumer:
             # Its queue holds receives, which compute nothing here: the sort
-            # would rank them as local prefills, and the reserve has nothing to
-            # serve.
+            # would rank them as local prefills.
             refusal = "a P/D decode instance (kv_role kv_consumer or kv_both)"
+        elif roles.producer and reserve_tokens > 0:
+            # Its count does not know the requests the connector's admission
+            # gate holds. The sort alone runs.
+            switches = ["ATOM_SCHED_PARTIAL_RESERVE_TOKENS"]
+            refusal = "a P/D prefill server"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
     else:

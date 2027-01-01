@@ -19,9 +19,7 @@ from unittest import mock
 
 import pytest
 from conftest import MockConfig
-from test_multi_connector import FakeSchedSub
 
-from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ShortestFirstAdmission,
@@ -304,7 +302,7 @@ class TestPartialReserve:
 
     def test_no_reserve_when_the_head_cannot_be_allocated(self, seq_factory):
         sched = _reserve_sched(128)
-        sched.block_manager.can_allocate_memoized = lambda seq, probe=None: -1
+        sched.block_manager.can_allocate_memoized = lambda seq: -1
         *_, batch2 = _long_then_short(sched, seq_factory)
         assert list(batch2.num_scheduled_tokens) == [BUDGET]
 
@@ -330,14 +328,6 @@ def _partial_running(sched, seq_factory, *lens):
     ]
     _add(sched, heads)
     return heads
-
-
-def _tier_sched(seats):
-    sched = _reserve_sched(200)
-    sched.max_num_seqs = seats
-    tier = sched.kv_connector = FakeSchedSub(is_offload=True, offload_methods=True)
-    tier.admission_ready = tier.should_park_for_load_after_alloc = lambda seq: True
-    return sched
 
 
 class TestPartialReserveCount:
@@ -383,50 +373,33 @@ class TestPartialReserveCount:
         # more partial. The count stops there; the 8 behind it waits its turn.
         assert _reserve(sched, BUDGET) == 16
 
-    def test_a_tier_resume_is_counted_whole(self, seq_factory):
-        sched = _tier_sched(seats=3)
+    def test_the_long_prefill_cap_does_not_cut_a_tier_resume(self, seq_factory):
+        sched = _reserve_sched(200)
         sched.long_prefill_token_threshold = 32
-        a, _ = _partial_running(sched, seq_factory, 112, 8)
-        assert sched.block_manager.allocate(a, 0)
-        sched._count_inflight_load(a)
-        a.num_cached_tokens, a.offload_loaded = 48, True
-        a.offload_joint.kv_prefix_tokens, a.offload_joint.needs_load = 56, True
+        a, _ = _partial_running(sched, seq_factory, 64, 8)
+        sched._tier_waiter_resume = lambda seq: (0, 0) if seq is a else None
+        # Phase 2 prefills a tier resume whole, so all 64 count.
         assert _reserve(sched, BUDGET) == 72
 
-    @pytest.mark.parametrize("seats, want", [(3, 64), (2, 0)])
-    def test_a_head_to_load_from_the_tier_is_passed(self, seq_factory, seats, want):
-        """Phase 2 parks it, which takes a seat and no token of the step."""
-        sched = _tier_sched(seats)
-        a, b = _partial_running(sched, seq_factory, 2 * BUDGET, 64)
-        loads = {a.id: (48, True), b.id: (48, False)}  # a hit too short to load
-        sched.kv_connector.get_num_new_matched_tokens = lambda seq: loads[seq.id]
-        for seq in (a, b):
-            sched._query_connector_prefill_match(seq, skip=False)
-        assert _reserve(sched, BUDGET) == want
-        batch, _ = sched.schedule()
-        assert batch.num_scheduled_tokens[0] == BUDGET - want
+    def test_a_head_with_a_tier_load_coming_is_not_counted(self, seq_factory):
+        sched = _reserve_sched(200)
+        a, _ = _partial_running(sched, seq_factory, 64, 40)
+        a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
+        assert _reserve(sched, BUDGET) == 40
 
-    def test_a_head_that_waits_for_an_in_flight_prefix_is_passed(self, seq_factory):
+    def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
         sched = _reserve_sched(200)
         a, _ = _partial_running(sched, seq_factory, 64, 40)
         sched._local_prefill_coalescing = True
-        sched._waits_for_inflight_prefix = lambda seq, cached, admitted: seq is a
-        assert _reserve(sched, BUDGET) == 40
+        sched._waits_for_inflight_prefix = lambda seq, cached: seq is a
+        # The 40 behind the waiting head is not counted either.
+        assert _reserve(sched, BUDGET) == 0
 
     def test_stops_at_the_remote_kv_slots(self, seq_factory):
-        sched = _tier_sched(seats=3)
+        sched = _reserve_sched(200)
         _partial_running(sched, seq_factory, 64)
         sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
         assert _reserve(sched, BUDGET) == 0
-
-    def test_heads_held_at_the_gate_or_short_of_the_pool_are_passed(self, seq_factory):
-        sched = _sched(BUDGET, reserve=200, blocks=270)
-        held, *_ = _partial_running(sched, seq_factory, 64, 200, 40)
-        sched.blocked_head_walk = BlockedHeadWalk()
-        sched.kv_connector = FakeSchedSub()
-        sched.kv_connector.admission_ready = lambda seq: seq is not held
-        batch, _ = sched.schedule()
-        assert list(batch.num_scheduled_tokens) == [192, 40]
 
     def test_a_small_mixed_budget_keeps_its_aligned_unit(self, seq_factory):
         sched = _reserve_sched(200)
@@ -500,7 +473,7 @@ def _choose(age_s, reserve, **config):
 
 @SWITCHES
 def test_runs_with_an_offload_connector(age_s, reserve):
-    """Or on a P/D prefill server."""
+    """The order is for servers with a KV offload tier, where it was measured."""
     for kv in (
         {},
         {"kv_connector": "lmcache_mp", "kv_role": "offload"},
@@ -512,7 +485,6 @@ def test_runs_with_an_offload_connector(age_s, reserve):
             "kv_connector": "MULTI",
             "connectors": [{"kv_connector": "lmcache_mp", "kv_role": "offload"}],
         },
-        {"kv_connector": "mooncake"},  # the default role, kv_producer
     ):
         order = _choose(age_s, reserve, kv_transfer_config=kv)
         assert isinstance(order, ShortestFirstAdmission)
@@ -536,6 +508,14 @@ def test_runs_with_an_offload_connector(age_s, reserve):
 def test_refuses_dp_and_a_decode_instance(age_s, reserve, setting, what):
     with pytest.raises(ValueError, match=what):
         _choose(age_s, reserve, **setting)
+
+
+def test_a_prefill_server_runs_the_sort_without_the_reserve():
+    kv = {"kv_connector": "mooncake"}  # the default role, kv_producer
+    order = _choose(60, 0, kv_transfer_config=kv)
+    assert isinstance(order, ShortestFirstAdmission)
+    with pytest.raises(ValueError, match="^ATOM_SCHED_PARTIAL_RESERVE_TOKENS does"):
+        _choose(60, 200, kv_transfer_config=kv)
 
 
 def test_refuses_an_age_the_connector_would_not_wait_for():

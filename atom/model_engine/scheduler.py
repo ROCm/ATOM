@@ -1839,8 +1839,7 @@ class Scheduler:
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
         own (`AdmissionPass.is_walk`: each question that has an effect is
         asked without it, but for the two `_admission_decision` names). The
-        one walk the prefill probes, the DP cost estimate and the reserve of
-        `ShortestFirstAdmission` read. What an
+        one walk the prefill probes and the DP cost estimate read. What an
         admission ahead takes is taken (`BlockManager.admission_walk`: blocks,
         a shared prefix once, state slots), and it is a running request whose
         prefix the ones behind can wait for. A receive parked for its load
@@ -1852,8 +1851,7 @@ class Scheduler:
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
         `pd_admission`'s check, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
-        prefill until then, and after as that answered last), an eviction (an
-        earlier admission's blocks can evict a
+        prefill), an eviction (an earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
         or does not fit), the prefix a receive landing this tick publishes
         (`register_received_prefix`), a prefill cut at the prompt-end anchor
@@ -2065,15 +2063,7 @@ class Scheduler:
         elif self._runs_no_prefill(seq):
             needs_remote_load = True
         elif self._connector_flag("is_offload"):
-            # Only the tier's match can tell: what it answered last, unless the
-            # HBM hit has reached that since.
-            bm, joint = self.block_manager, seq.offload_joint
-            needs_remote_load = None
-            if joint.needs_load and (
-                joint.kv_prefix_tokens
-                > bm.can_allocate_memoized(seq) * bm.hash_block_size
-            ):
-                needs_remote_load = True
+            needs_remote_load = None  # only the tier's match can tell
         else:
             needs_remote_load = False  # without a tier only a receive loads
 
@@ -2131,7 +2121,7 @@ class Scheduler:
             if num_cached_blocks < 0:
                 return AdmissionDecision(AdmissionAction.BLOCKED)
             if needs_remote_load and num_cached_blocks > 0:
-                # The walk leaves out where a tier's load starts.
+                # The walk's needs a load only for a receive, never a tier's.
                 if not admission.is_walk and self._lower_hbm_hit_for_tier(
                     seq, hbm_probe
                 ):
@@ -5000,7 +4990,6 @@ class Scheduler:
         seq.offload_joint.kv_prefix_tokens = int(ext_tokens) + int(
             seq.num_cached_tokens
         )
-        seq.offload_joint.needs_load = needs_remote_load
         return needs_remote_load
 
     def _refuse_prefill_without_media(self, seq: Sequence) -> bool:

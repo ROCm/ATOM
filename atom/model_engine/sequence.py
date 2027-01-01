@@ -220,8 +220,6 @@ class OffloadJointRecord:
     # reported it -- the KV leg's ceiling. Written before `can_allocate`, which
     # is where the two legs agree on one boundary. 0 = no lookup.
     kv_prefix_tokens: int = 0
-    # Whether that lookup's answer was to load: a tier refuses some hits.
-    needs_load: bool = False
     # The LMCache-resident KV prefix with no regard for window state, in
     # tokens: how far the full-attention KV alone reaches, at or past
     # `kv_prefix_tokens`. Asked only where a bounded replay could use it
@@ -271,9 +269,9 @@ class OffloadJointRecord:
         The joint fields move together -- a boundary is meaningless without
         the KV span aimed at it and the prefix claimed below it -- so the
         sites that abandon a joint load in full clear them through here
-        rather than by hand. Leaves `load_hash`, `kv_prefix_tokens`
-        and `needs_load` untouched: they are set on their own paths and are not
-        part of the boundary this drops.
+        rather than by hand. Leaves `load_hash` and `kv_prefix_tokens`
+        untouched: they are set on their own paths and are not part of the
+        boundary this drops.
         """
         self.drop_boundary()
         self.kv_tokens = 0
