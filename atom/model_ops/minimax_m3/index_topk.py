@@ -181,7 +181,8 @@ def _emit_sparse_block_table_row(
 
     bt_logical_page = tl.load(bt_row + bt_blk, mask=bt_valid, other=0).to(tl.int32)
     # block_page_stride > pages_per_block only for the vLLM plugin's fused-K/V cache
-    # (16 > 8: the K and V planes overlap half a block); 8 / 8 page-16 SHUFFLE, 1 / 1 MXFP4.
+    # (16 > 8: the K and V planes overlap half a block); 8 / 8 page-16 SHUFFLE, 1 / 1 MXFP4
+    # and the NVFP4 K/V pool.
     bt_base_phys = bt_logical_page * block_page_stride * NUM_KV_HEADS + pid_h
     bt_dst_base = bt_slot * pages_per_block
 
