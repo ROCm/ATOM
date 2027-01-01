@@ -189,6 +189,8 @@ class _StoreLookup(StoreLookupBase):
         self.image_probes = 0
         self.image_keys_leased = 0
         self.image_fallbacks = 0
+        # A stats line was logged; its image counts follow this lookup's lease.
+        self._image_stats_due = False
         # Hole key -> (first, last) time.monotonic() it was seen truncating a hit.
         self._holes: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._next_coevict_warning_at = 0.0
@@ -239,6 +241,7 @@ class _StoreLookup(StoreLookupBase):
             )
             if apart and hit is not None and lookup_id is not None:
                 self._keep_found_images(lookup_id, self._lease_deepest_image(seq, hit))
+            self._log_image_stats()
             return hit
         window_probe = self.window_probe
         windows, window_keys = (
@@ -277,6 +280,7 @@ class _StoreLookup(StoreLookupBase):
                     else probe.present(images, image_codes)
                 ),
             )
+        self._log_image_stats()
         if window_probe is not None and lookup_id is not None:
             self._keep_found_windows(
                 lookup_id, window_probe.present(windows, window_codes)
@@ -647,13 +651,7 @@ class _StoreLookup(StoreLookupBase):
             and self.image_probe is not None
             and self._next_stats_at != logged_at
         ):
-            logger.info(
-                "[OFFLOAD-LOOKUP-STATS] image_probes=%d image_keys_leased=%d "
-                "image_fallbacks=%d",
-                self.image_probes,
-                self.image_keys_leased,
-                self.image_fallbacks,
-            )
+            self._image_stats_due = True
         if self._coevict and self._next_stats_at != logged_at:
             with self._coevict_lock:
                 counts = (
@@ -666,6 +664,20 @@ class _StoreLookup(StoreLookupBase):
                 "orphan_remove_skipped=%d",
                 *counts,
             )
+
+    def _log_image_stats(self) -> None:
+        """The image counts of a stats line `_count_lookup` logged, once the
+        lookup that logged it has leased its image."""
+        if not self._image_stats_due:
+            return
+        self._image_stats_due = False
+        logger.info(
+            "[OFFLOAD-LOOKUP-STATS] image_probes=%d image_keys_leased=%d "
+            "image_fallbacks=%d",
+            self.image_probes,
+            self.image_keys_leased,
+            self.image_fallbacks,
+        )
 
     def take_found_images(self, lookup_id: str) -> list[int]:
         """The state images `lookup_id`'s last lookup found, once."""

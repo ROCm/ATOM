@@ -13,6 +13,7 @@ seconds, and an unforced remove of a leased key is refused (OBJECT_HAS_LEASE).
 from __future__ import annotations
 
 import array
+import logging
 import random
 from types import SimpleNamespace
 
@@ -390,3 +391,19 @@ def test_the_scheduler_indexes_the_image_probed_apart(monkeypatch, request):
         assert image not in exists
     finally:
         scheduler.close()
+
+
+@pytest.mark.parametrize("coevict", [False, True])
+def test_the_stats_line_counts_the_lookup_that_logs_it(
+    monkeypatch, clock, caplog, coevict
+):
+    monkeypatch.setenv("ATOM_STORE_COEVICT_ORPHANS", "1" if coevict else "0")
+    lookup = _lookup(monkeypatch, clock, on=True)
+    _fill(lookup._pools[0].client)
+    clock.now += scheduler_mod._LOOKUP_STATS_INTERVAL_S
+    with caplog.at_level(logging.INFO, logger="atom"):
+        assert lookup.lookup(SEQ, "L") == 48
+    assert (
+        "[OFFLOAD-LOOKUP-STATS] image_probes=1 image_keys_leased=2 "
+        "image_fallbacks=0" in caplog.text
+    )
