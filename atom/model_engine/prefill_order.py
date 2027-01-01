@@ -618,7 +618,7 @@ def _reserved_order(config: Config, others: list[str]) -> ReservedOrder | None:
     passes = envs.ATOM_POOL_RESERVE_PASSES
     if passes == 0:
         return None
-    refusal = _reservation_refusal(config, others)
+    refusal = _reservation_refusal(config, others, is_default=passes is None)
     if refusal is None:
         return ReservedOrder(_RESERVE_PASSES if passes is None else passes)
     if passes is None:
@@ -626,8 +626,11 @@ def _reserved_order(config: Config, others: list[str]) -> ReservedOrder | None:
     raise ValueError(f"ATOM_POOL_RESERVE_PASSES does not apply with {refusal}")
 
 
-def _reservation_refusal(config: Config, others: list[str]) -> str | None:
-    """Why the waiting requests of this server do not reserve, or None."""
+def _reservation_refusal(
+    config: Config, others: list[str], is_default: bool
+) -> str | None:
+    """Why the waiting requests of this server do not reserve, or not by default,
+    or None."""
     from atom.kv_transfer.disaggregation.factory import (
         KVConnectorFactory,
         pd_transfer_config,
@@ -656,6 +659,8 @@ def _reservation_refusal(config: Config, others: list[str]) -> str | None:
         (not settings.fetch, "fetch off in the umbp_pool"),
         (settings.share_ratio < 1, "a umbp_pool share ratio below 1"),
         (not config.enable_prefix_caching, "prefix caching off"),
+        # Not measured there: an ask goes to another tray, and a step waits for it.
+        (is_default and settings.transport == "fabric", "the fabric transport"),
     ):
         if applies:
             return refusal

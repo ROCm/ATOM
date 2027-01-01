@@ -593,6 +593,18 @@ def test_a_server_it_is_not_for_runs_without_it_and_refuses_a_value(
         choose_prefill_order(sched, config)
 
 
+@pytest.mark.parametrize("passes, reserves", [("", False), ("3", True)])
+def test_over_the_fabric_a_server_reserves_only_when_told(
+    monkeypatch, passes, reserves
+):
+    monkeypatch.setenv("ATOM_POOL_RESERVE_PASSES", passes)
+    fabric = transfer(transport="fabric", node_id="a", group="g")
+    config = _config(enable_rapidserve=False, kv_transfer_config=fabric)
+    config.parallel_config = types.SimpleNamespace(data_parallel_size=1)
+    sched = types.SimpleNamespace(max_num_batched_tokens=16, kv_connector=object())
+    assert isinstance(choose_prefill_order(sched, config), ReservedOrder) is reserves
+
+
 def test_a_prefill_server_beside_a_decode_server_reserves(monkeypatch):
     monkeypatch.delenv("ATOM_POOL_RESERVE_PASSES", raising=False)
     producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
