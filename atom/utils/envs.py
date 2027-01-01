@@ -322,6 +322,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds up the runner thread's next launch (a DP-wide decode stall).
     # 0 restores the device synchronize.
     "ATOM_PD_WRITE_EVENT_FENCE": lambda: _flag_env("ATOM_PD_WRITE_EVENT_FENCE", "1"),
+    # Mooncake P/D consumer: at most this many producer ranks write into this
+    # decode rank at once, over all its receives (0 = no limit). A receive sends
+    # its write request to every pipeline stage together, so PP8 is 8 senders
+    # into one NIC port, and under expert parallelism over nodes the instance's
+    # expert exchange shares that port. With 1 the stages take turns; set
+    # MC_NUM_QP_PER_EP=1 on both sides with it (Mooncake's default is 2). A turn
+    # ends on the stage's write-done. A chunked receive (early handoff, the
+    # router's default for a decode without DCP) takes no turn unless
+    # ATOM_PD_RECV_CHUNKED_TURN_MS gives it short ones.
+    "ATOM_PD_RECV_STAGE_LIMIT": lambda: _nonnegative_int_env(
+        "ATOM_PD_RECV_STAGE_LIMIT", 0
+    ),
+    # Under that limit, the milliseconds after which a stage of a chunked receive lets
+    # the next one be asked, if it has not reported by then; 0: a chunked receive asks
+    # every stage at once, whatever the limit.
+    "ATOM_PD_RECV_CHUNKED_TURN_MS": lambda: _finite_float_env(
+        "ATOM_PD_RECV_CHUNKED_TURN_MS", 0.0, allow_zero=True
+    ),
     # P/D decode side: serve /v1/pd/late_kv/chat/completions, the decode leg of
     # atomesh's concurrent dispatch (--atom-pd-concurrent). The router
     # streams the chat request first and P's kv_transfer_params as a second
