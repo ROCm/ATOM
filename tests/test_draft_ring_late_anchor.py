@@ -210,6 +210,23 @@ def test_late_anchor_runs_the_prompt_in_one_forward_and_keeps_the_anchor(schedul
     assert [t[2] for t in late] == [1, 1]
 
 
+def test_a_late_anchor_is_the_policys_anchor_and_a_deeper_turn_supersedes_it(
+    monkeypatch,
+):
+    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
+    bm = _bm(16)
+    paged = bm.paged_state_checkpoints
+    first = list(range(100, 100 + 200))  # anchor at 192, tail 8
+    _resumed, anchor, forwards, stored = _run_turn(bm, first)
+    assert (anchor, forwards, stored) == (192, 1, True)  # filed late
+    h = bm.full_prompt_chain(Sequence(first, BLOCK))[anchor // BLOCK - 1]
+    assert paged.store.lookup(h) in paged.store.policy._anchors
+    resumed, *_ = _run_turn(bm, first + list(range(5000, 5000 + 40)))
+    assert resumed == anchor
+    assert not paged.store.contains(h)
+    assert paged.checkpoint_fates()["checkpoints_superseded"] == 1
+
+
 def test_a_tail_past_the_late_window_is_still_cut():
     bm = _bm(4)  # tail 8 > 4
     _resumed, anchor, forwards, stored = _run_turn(bm, list(range(100, 300)))
@@ -506,7 +523,7 @@ def test_a_post_forward_store_whose_slot_was_released_copies_nothing():
     coordinator = bm.paged_state_checkpoints
     seq = _admitted_on_a_slot(bm, list(range(100, 300)))
     h = 0xA11C
-    coordinator.checkpoint_after_forward(seq, h)
+    coordinator.checkpoint_after_forward(seq, h, 256)
     seq.state_slot = -1
     assert coordinator.take_post_forward_ops() == ()
     assert not coordinator.store.contains_or_pending(h)
@@ -521,10 +538,10 @@ def test_a_post_forward_store_of_a_held_image_is_shared_not_dropped():
     first = _admitted_on_a_slot(bm, list(range(100, 300)))
     second = _admitted_on_a_slot(bm, list(range(1000, 1200)))
     h = 0xA11C
-    coordinator.checkpoint_after_forward(first, h)
+    coordinator.checkpoint_after_forward(first, h, 256)
     assert len(coordinator.take_post_forward_ops()) == 1
     dropped = coordinator.checkpoints_dropped
-    coordinator.checkpoint_after_forward(second, h)
+    coordinator.checkpoint_after_forward(second, h, 256)
     assert coordinator.take_post_forward_ops() == ()
     assert coordinator.checkpoints_dropped == dropped
     assert h in coordinator._stored_by[id(second)]
@@ -537,13 +554,13 @@ def test_a_post_forward_store_is_kept_or_counted_dropped(monkeypatch):
     coordinator = bm.paged_state_checkpoints
     seq = _admitted_on_a_slot(bm, list(range(100, 300)))
     kept, dropped = coordinator.checkpoints_kept, coordinator.checkpoints_dropped
-    coordinator.checkpoint_after_forward(seq, 0xA11C)
+    coordinator.checkpoint_after_forward(seq, 0xA11C, 256)
     assert len(coordinator.take_post_forward_ops()) == 1
     assert coordinator._stored_by[id(seq)] == [0xA11C]
     assert coordinator.checkpoints_kept == kept + 1
 
     monkeypatch.setattr(coordinator.store, "begin_store", lambda h, slot: None)
-    coordinator.checkpoint_after_forward(seq, 0xA11D)
+    coordinator.checkpoint_after_forward(seq, 0xA11D, 256)
     assert coordinator.take_post_forward_ops() == ()
     assert coordinator._stored_by[id(seq)] == [0xA11C]
     assert coordinator.checkpoints_kept == kept + 1
