@@ -56,7 +56,7 @@ from atom.utils.forward_context import (
     Context,
     RoundService,
 )
-from atom.utils.region_graph import prefill_token_graph_sizes
+from atom.utils.region_graph import prefill_token_buckets
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
 from .a8w4_attention import configured_a8w4_attention
@@ -245,7 +245,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # (`_prefill_mla_graph`), and the decoder tail stays as it is.
         config = model_runner.config
         self._bounded_producer_buckets = (
-            prefill_token_graph_sizes(model_runner.warmup_max_tokens())
+            frozenset(prefill_token_buckets(model_runner.warmup_max_tokens()))
             if self._prefill_window_fusion
             and _gfx_runtime() == "gfx950"
             and self._decoder_replays

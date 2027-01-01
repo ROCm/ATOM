@@ -57,7 +57,6 @@ __all__ = [
     "join_stream",
     "on_scheduled_rows",
     "prefill_token_graph_capture",
-    "prefill_token_graph_sizes",
     "release_eager_cache",
     "retain_eager_cache",
     "scheduled_rows",
@@ -521,9 +520,13 @@ def _retire_pool(pool) -> None:
         TokenGraph._pool = None
 
 
-def prefill_token_graph_sizes(max_tokens: int) -> frozenset[int]:
-    """Configured prefill buckets that fit within the runner's warmup budget."""
-    return frozenset(n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= max_tokens)
+def prefill_token_buckets(limit: int) -> list[int]:
+    """The prefill buckets to record: those of `ATOM_TOKEN_GRAPH_SIZES` a step
+    of ``limit`` tokens can fill, largest first (`TokenGraph`: the first
+    recording sizes every bucket's input)."""
+    return sorted(
+        {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
+    )
 
 
 class TokenGraph:
