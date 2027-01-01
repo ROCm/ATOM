@@ -79,6 +79,7 @@ def _make_mgr(
     mgr._rank_tokens = [0] * n_ranks
     mgr._seq_load = {}
     mgr._seq_id_to_callback = {}
+    mgr._callbacks_lock, mgr._engine_failed = Lock(), Event()
     mgr._prefix_router = None
     mgr._lb_lock = Lock()
     mgr._backlog = BacklogLedger(n_ranks) if strategy == "share_cache" else None

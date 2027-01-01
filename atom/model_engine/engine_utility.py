@@ -898,6 +898,7 @@ class EngineUtilityHandler:
                             "tp_rank": r.tp_rank,
                             "value": r.value,
                             "error": r.error,
+                            "engine_stopped": r.engine_stopped,
                         }
                         for r in replies
                     ],

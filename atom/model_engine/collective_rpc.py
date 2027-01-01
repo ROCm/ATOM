@@ -186,8 +186,8 @@ class RpcResult:
     # The rank gave no answer (it timed out, perhaps stuck in a collective, or it died):
     # *error* is then the reason there is none, not something it answered.
     unanswered: bool = False
-    # An engine process stopped before this rank's answer came, so no retry can
-    # get one: the engine has to be restarted.
+    # The rank or an engine process stopped before the answer came, so no retry
+    # can get one: the engine has to be restarted.
     engine_stopped: bool = False
 
     @property

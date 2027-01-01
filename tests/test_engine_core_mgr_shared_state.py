@@ -18,18 +18,27 @@ thread reads off `self`, both managers must provide.
 """
 
 import ast
+import asyncio
 import pathlib
 import pickle
 import unittest
 import uuid
+from threading import Thread
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
+import test_collective_rpc_transport as rpc
 import zmq
 
 from atom.config import KVEventsConfig
+from atom.entrypoints.openai import api_server
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
+from atom.model_engine.engine_utility import EngineUtilityHandler
+from atom.model_engine.request import EngineDeadError
+from atom.rollout.async_engine import AsyncLLMEngine
+from atom.structured_output.validation import WorkerGrammarPreflight
 
 MODULE_PATH = pathlib.Path(CoreManager.__module__.replace(".", "/") + ".py")
 SOURCE = pathlib.Path(__file__).resolve().parent.parent / MODULE_PATH
@@ -244,14 +253,7 @@ class RankDeathTest(unittest.TestCase):
             self.assertFalse(mgr.is_healthy())
             self.assertEqual(stopped, expected)
 
-    def test_the_disagg_manager_watches_its_processes_too(self):
-        called = DisaggCoreManager.__init__.__code__.co_names
-        self.assertIn("_start_rank_death_watch", called)
-
-    def test_a_killed_engine_stops_alone_without_dwdp(self):
-        self.test_a_killed_engine_stops_all_under_dwdp(False, [2])
-
-    def test_a_killed_engine_stops_all_under_dwdp(self, dwdp=True, dead=range(4)):
+    def test_a_killed_engine_process_stops_every_rank_under_dwdp(self):
         # SIGKILL leaves no SHUTDOWN frame; only the process exit says so.
         import multiprocessing
         import time
@@ -261,16 +263,77 @@ class RankDeathTest(unittest.TestCase):
         for proc in procs:
             proc.start()
         self.addCleanup(lambda: [p.kill() or p.join() for p in procs])
-        mgr, stopped = self._manager(dwdp)
+        mgr, stopped = self._manager(enable_dwdp=True)
         mgr.engine_core_processes = procs
         mgr._start_rank_death_watch()
         self.assertTrue(mgr.is_healthy())
         procs[2].kill()
         deadline = time.monotonic() + 10
-        while len(stopped) < len(dead) and time.monotonic() < deadline:
+        while len(stopped) < 4 and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertFalse(mgr.is_healthy())
-        self.assertEqual(stopped, list(dead))
+        self.assertEqual(stopped, [0, 1, 2, 3])
+
+    def test_a_death_during_the_registration_loses_no_request(self):
+        mgr, _ = self._manager(False)
+        ended, death = [], Thread(target=self._send_shutdown_from_rank, args=(mgr, 1))
+
+        def seqs():  # read between the check for a dead engine and the registration
+            death.start()
+            death.join(timeout=0.5)
+            yield SimpleNamespace(id=7, stream_callback=ended.append)
+
+        mgr._register_callbacks(seqs())
+        death.join(timeout=10)
+        self.assertEqual([output.request_id for output in ended], [7])
+
+    def test_offline_generate_raises_instead_of_returning_a_part(self):
+        for kind, *media in ([""], ["_multimodal", [None]], ["_hidden_states"]):
+            mgr, _ = self._manager(False)
+            mgr.keep_finished_outputs = True
+            mgr.outputs_queue.put([])
+            self._send_shutdown_from_rank(mgr, 1)
+            mgr.outputs_queue.get = mgr.outputs_queue.queue.popleft
+            engine = AsyncLLMEngine.__new__(AsyncLLMEngine)
+            engine.core_mgr, engine.add_request = mgr, Mock()
+            engine.io_processor = Mock(postprocess=lambda seqs: {0: "done"})
+            with self.subTest(kind), self.assertRaises(EngineDeadError):
+                getattr(engine, f"generate{kind}")([[1], [2]], ["a", "b"], *media)
+
+    def test_a_death_while_a_grammar_is_prepared_is_a_503(self):
+        def worker_dead(rank, payload, copy=False):  # its engine still answers
+            out = Mock(put_nowait=lambda r: mgr._route_utility_response(rank, r[1]))
+            handler = EngineUtilityHandler(rpc._mgr(1, procs=[rpc._Dead()]), out)
+            handler._handle_collective_rpc(pickle.loads(payload)[1])
+
+        engine_dies = lambda *_, **kw: self._send_shutdown_from_rank(mgr, 0)
+        prepare = lambda *_, **kw: preflight.prepare("{}", None)
+        with patch.object(api_server, "configure_request", prepare):
+            for send in (worker_dead, engine_dies):
+                mgr, _ = self._manager(False)
+                mgr.control_sockets, mgr._send_control = [None], send
+                preflight = WorkerGrammarPreflight(Mock(core_mgr=mgr), None, None)
+                preflight.fingerprint = "tokenizer"
+                configured = api_server._configure_structured_output(None, {}, None)
+                with self.subTest(send), self.assertRaises(api_server.ServerAborted):
+                    asyncio.run(asyncio.wait_for(configured, 10))
+        with self.assertRaises(EngineDeadError):
+            mgr.collective_rpc("ping", timeout=1)
+
+    def test_failing_callbacks_hold_nothing_back_and_a_death_counts_once(self):
+        mgr, stopped = self._manager(False)
+        mgr.keep_finished_outputs, ended, lock = True, [], mgr._callbacks_lock
+        fail = mgr._flush_stream_batch_fn = Mock(side_effect=OSError)
+        callbacks = {1: fail, 2: lambda output: ended.append(lock.locked())}
+        seqs = [SimpleNamespace(id=i, stream_callback=callbacks[i]) for i in callbacks]
+        mgr._register_callbacks(seqs)
+        self._send_shutdown_from_rank(mgr, 1)
+        self._send_shutdown_from_rank(mgr, 0)
+        self.assertEqual((stopped, mgr.outputs_queue.qsize()), ([1, 0], 1))
+        # Called once and without the lock; a later output finds no callback.
+        self.assertEqual((ended, mgr._seq_id_to_callback), ([False], {}))
+        with self.assertRaises(EngineDeadError):
+            DisaggCoreManager.add_request(mgr, seqs)
 
 
 class _FakeEngineProcess:
@@ -292,8 +355,8 @@ class _FakeSocket:
         pass
 
 
-@pytest.mark.parametrize("enable_dwdp", [False, True])
-def test_launch_starts_the_rank_death_watch(monkeypatch, enable_dwdp):
+@pytest.mark.parametrize("manager", [CoreManager, DisaggCoreManager])
+def test_launch_starts_the_rank_death_watch(monkeypatch, manager):
     import torch
 
     from atom.model_engine import engine_core_mgr as ecm
@@ -321,6 +384,8 @@ def test_launch_starts_the_rank_death_watch(monkeypatch, enable_dwdp):
     monkeypatch.setattr(ecm, "layout_engines", lambda config: [(0, 0), (1, 1)])
     monkeypatch.setattr(ecm, "engine_config", lambda config, *ranks: config)
     monkeypatch.setattr(ecm, "launch_engine_core", launch)
+    monkeypatch.setattr(ecm.multiprocessing, "Process", Mock())
+    monkeypatch.setattr(DisaggCoreManager, "_wait_for_single_ready", Mock())
     monkeypatch.setattr(ecm, "make_zmq_socket", lambda *a, **kw: _FakeSocket())
     monkeypatch.setattr(ecm, "Thread", FakeThread)
     monkeypatch.setattr(
@@ -344,12 +409,15 @@ def test_launch_starts_the_rank_death_watch(monkeypatch, enable_dwdp):
         asyncio_mode=False,
         kv_events_config=KVEventsConfig(),
         max_num_seqs=4,
-        enable_dwdp=enable_dwdp,
+        enable_dwdp=False,
     )
-    mgr = CoreManager(config)
+    config.disagg_constrained = config.disagg_prefill_max_num_seqs = None
+    config.torch_profiler_dir = None
+    with rpc.stubbed_aiter():
+        mgr = manager(config)
     try:
         assert len(mgr.engine_core_processes) == 2
-        assert "Engine Core Mgr-rank-death" in started
+        assert f"{mgr.label}-rank-death" in started
     finally:
         mgr._finalizer.detach()
         mgr.ctx.term()

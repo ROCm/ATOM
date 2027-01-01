@@ -338,9 +338,9 @@ def _add_frame(seqs: list[Sequence]) -> bytes:
 class CoreManager:
     # Class-level defaults so bare instances built via ``__new__`` (the DP
     # load-balance unit tests) and any subclass that skips ``_init_shared_state``
-    # still have working backpressure and admission state. Real instances
-    # override _input_send_lock, _callbacks_lock and _engine_failed with their
-    # own in _init_shared_state; _bp_depth defaults to 0 (backpressure disabled).
+    # still have working backpressure state. Real instances override
+    # _input_send_lock with their own in _init_shared_state; _bp_depth defaults
+    # to 0 (backpressure disabled).
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
@@ -356,8 +356,6 @@ class CoreManager:
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
     _dispatch_send_lock = Lock()
-    _callbacks_lock = Lock()
-    _engine_failed = Event()
     # `add_request` records the dispatched DP rank on each request
     # (`Sequence.pd_routed_dp_rank`), which ATOM_PD_EARLY_HANDOFF relies on.
     reports_dp_rank = True
@@ -2400,6 +2398,7 @@ class CoreManager:
                         entry.get("tp_rank", -1),
                         value=entry.get("value"),
                         error=entry.get("error"),
+                        engine_stopped=entry.get("engine_stopped", False),
                     )
                 )
         return flat
@@ -3005,14 +3004,6 @@ class CoreManager:
         if isinstance(seqs, BaseException):
             raise seqs
         return seqs
-
-    def is_rest(self):
-        return not self.outputs_queue.empty()
-
-    def is_alive(self):
-        return any(
-            proc is not None and proc.is_alive() for proc in self.engine_core_processes
-        )
 
     def is_healthy(self) -> bool:
         """Include reported nested-worker failures, even during slow teardown."""

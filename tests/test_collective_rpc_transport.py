@@ -868,6 +868,7 @@ def test_a_rank_that_died_is_named_even_once_teardown_has_begun():
     assert results[2].error == (
         "TP rank 2 was shut down before answering 'm', after TP rank(s) [1] died"
     )
+    assert [r.engine_stopped for r in results] == [False, True, True]
 
 
 def test_teardown_neither_breaks_the_barrier_nor_trips_on_closed_processes():
@@ -1110,3 +1111,4 @@ def test_a_rank_that_gave_no_answer_is_told_apart_from_one_that_answered_an_erro
     assert "timed out" in results[0].error and results[0].unanswered
     assert "died" in results[1].error and results[1].unanswered
     assert "the capture failed" in results[2].error and not results[2].unanswered
+    assert [r.engine_stopped for r in results] == [False, True, False]

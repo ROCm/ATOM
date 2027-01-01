@@ -455,6 +455,7 @@ def _manager(engine_count):
     mgr._drain_lock = threading.Lock()
     mgr._group_command_lock = threading.Lock()
     mgr._engine_failed = threading.Event()
+    mgr._callbacks_lock = threading.Lock()
     mgr._closed = mgr.keep_finished_outputs = False
     mgr._seq_id_to_callback, mgr._flush_stream_batch_fn = {}, None
     mgr._weight_sync_lock = threading.RLock()

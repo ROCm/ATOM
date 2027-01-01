@@ -33,7 +33,6 @@ from test_pd_chunked_transfer import (
 )
 from wait_helpers import WAIT_S, until
 
-from atom.entrypoints.openai.protocol import ServerAborted
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 
 TRANSFER = "early-xfer"
@@ -1943,7 +1942,7 @@ def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason):
         first = asyncio.ensure_future(gen.__anext__())
         await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         _finished(calls, reason=reason)
-        error = ServerAborted if "server" in reason else RuntimeError
+        error = api.ServerAborted if "server" in reason else RuntimeError
         with pytest.raises(error, match="before it was scheduled|aborted: x"):
             await first
 
@@ -2067,6 +2066,7 @@ def _core_mgr(monkeypatch, *, pp_size=1, engines=1):
     mgr.label = "t"
     mgr.pp_size = pp_size
     mgr._seq_id_to_callback = {}
+    mgr._callbacks_lock, mgr._engine_failed = ecm.Lock(), ecm.Event()
     sent = []
     mgr._send_request = lambda rank, frame: sent.append(rank)
     monkeypatch.setattr(ecm, "_add_frame", lambda seqs: b"")
