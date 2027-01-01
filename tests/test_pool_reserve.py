@@ -108,7 +108,7 @@ class Rank:
         self.sched.take_rejected()
         settle(self.kv.umbp)
         kept = self.bm.prefix_copies.stats().get("blocks_kept_for_waiting", 0)
-        assert self.kv.num_free >= kept
+        assert self.kv.num_free >= kept >= 0
 
     def run(self, *seqs):
         """Step until every request is done; the blocks `seqs` started on."""
@@ -345,6 +345,19 @@ def test_an_abort_or_a_cleared_cache_gives_everything_back(make, stage):
     assert b.run(seq) == [24]
 
 
+def test_a_prefix_held_already_takes_no_room_again(make):
+    """Two turns of a session: the pool has its 24 blocks once and three new ones."""
+    _, b = make()
+    put(b.bm, 1, 24)
+    take(b.kv, POOL - 27)
+    turns = [request(1, 24, 2), request(1, 24, 8)]
+    for seq in turns:
+        b.sched.add(seq)
+    b.sched.max_num_seqs = 0
+    b.sched.schedule()
+    assert reserved(b, turns) == [0, 1]
+
+
 def test_a_copy_waits_until_all_of_it_fits(make):
     """Decodes have taken room kept for it."""
     store, b = make()
@@ -470,6 +483,19 @@ def test_what_is_here_stays_held_while_the_rest_is_copied(make):
     b.bm.poll_shared_fetches()
     b.kv.prepare(POOL)  # every block nobody holds is evicted
     assert b.run(seq) == [24]
+
+
+def test_a_copy_that_brings_nothing_new_still_ends_in_a_hold(make):
+    """Another request computed all of the prefix while it was copied."""
+    store, b = make()
+    put(store, 1, 24)
+    b.sched.add(request(1, 24, 2))
+    b.hold_admission(steps=1)
+    put(b.bm, 1, 24)
+    b.bm.poll_shared_fetches()
+    b.copies.run()
+    b.bm.poll_shared_fetches()
+    assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 24
 
 
 def test_what_is_told_of_it(make, caplog):

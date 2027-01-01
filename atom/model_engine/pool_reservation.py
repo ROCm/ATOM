@@ -71,6 +71,8 @@ class _Reservation:
     num_blocks: int  # what its admission takes in all
     held: list[int]  # of them, its prefix blocks here, claimed for it
     falls_short: bool = False  # it needs more than that (`refuse`)
+    # What `landed` last saw: the walk's list, and whether a copy was in flight.
+    seen: tuple[list[int] | None, bool] = (None, False)
 
 
 class PoolReservations(PrefixCopies):
@@ -129,8 +131,7 @@ class PoolReservations(PrefixCopies):
     def _to_take(self, reservation: _Reservation) -> int:
         """Blocks its admission has still to take from the free ones."""
         copying = self.kv.fetch_size(reservation.seq.id)
-        # A block computed here while it is copied may be held twice.
-        return max(0, reservation.num_blocks - len(reservation.held) - copying)
+        return reservation.num_blocks - len(reservation.held) - copying
 
     def kept_from(self, seq: Sequence, num_new_blocks: int) -> int:
         # Those kept for others, once it needs more than its own keeps for it.
@@ -154,7 +155,12 @@ class PoolReservations(PrefixCopies):
             if seq in self._refused:
                 continue
             ids = self.block_manager.cached_prefix_blocks(seq)
-            if self.kv.fetch_size(seq.id):
+            is_copying = self.kv.fetch_size(seq.id) > 0
+            walked, was_copying = reservation.seen
+            if ids is walked and is_copying == was_copying:
+                continue  # the memoised walk: no block of it moved
+            reservation.seen = ids, is_copying
+            if is_copying:
                 # What is being copied is counted apart until it has landed.
                 ids = ids[: len(reservation.held)]
             if ids != reservation.held:

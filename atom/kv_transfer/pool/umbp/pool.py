@@ -182,9 +182,9 @@ class UmbpL1Pool(KVBlockPool):
 
     `client` is MORI's `mori_umbp_l1.L1Client`, which needs `Fetch` with
     `dst_slots` / `probe_only` and `Attach` with an external handle (ROCm/mori
-    #1045). Its calls may come from several threads at once -- the scheduler's
-    and the background fetches' -- which the client allows: each call is one
-    gRPC request on a shared channel, with the GIL released.
+    #1045). Its calls may come from several threads at once -- the scheduler's,
+    the asks' and the background fetches' -- which the client allows: each call
+    is one gRPC request on a shared channel, with the GIL released.
     """
 
     shares_content = True
