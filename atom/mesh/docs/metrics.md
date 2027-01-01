@@ -107,8 +107,8 @@ Defaults are the CLI defaults.
 | `power_of_two` | `single_worker` | The only healthy candidate. | |
 | | `token_load` | The lower of two random workers by the load the load monitor last sampled from each: tokens for SGLang, requests for ATOM and vLLM. A sampled request count (ATOM, vLLM) is held to at least this router's own in-flight requests on that worker; SGLang's token count is compared as sampled. | |
 | | `request_load` | The same by active requests, when either worker has no sampled load. | |
-| `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. | ratio |
-| | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. | ratio |
+| `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. A request with a vLLM `cache_salt` is matched to the texts of its salt alone. | ratio |
+| | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. So goes a request a vLLM engine reads no cached block for (prompt logprobs), whose match is not looked for. | ratio |
 | | `imbalanced` | The max minus min load exceeds `--balance-abs-threshold` (64) and the max exceeds `--balance-rel-threshold` (1.5) times the min: the least-loaded worker, without a tree lookup. | |
 | | `no_tree` | No tree for the model and pool: a random healthy worker. | |
 | | `kv_affinity` | With `--kv-events`: the worker with the largest match rate over the KV tiers (its device cache, and its store at `--kv-storage-weight` per token), above the threshold, then the least loaded, at equal load one at random. | ratio |
@@ -122,10 +122,10 @@ Defaults are the CLI defaults.
 | `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
 | | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
 | | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
-| | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
+| | `text_hit` | The request cannot match the index (no tokens, media, a vLLM `cache_salt`, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree; a request with a `cache_salt` is matched to the texts of its salt alone. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
-| | `unmatched` | Neither tokens nor text: the lowest cost by load. | |
+| | `unmatched` | Neither tokens nor text, or a request a vLLM engine reads no cached block for (prompt logprobs), which is credited nothing: the lowest cost by load. | |
 | `least_load` | `least_load` | PD decode only, by `--least-load-order`. `tokens` (default): the lowest `mesh_worker_decode_kv_tokens` plus `--agentic-request-token-equivalent` (512) per in-flight request. `requests`: the fewest in-flight requests, then the lowest `mesh_worker_decode_kv_tokens` among workers with equal counts. Under either order, while this request or a healthy candidate's in-flight request has no token count, the gauge is left out: the fewest in-flight requests, and the first of the workers that tie. | |
 
 ## Reading the values

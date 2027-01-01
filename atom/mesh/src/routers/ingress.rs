@@ -724,6 +724,11 @@ pub struct IngressRouting {
     /// with one digest of the chat up to its last media in front
     /// ([`RoutingChat::front`]); vLLM and SGLang get only the in-place digests.
     front_media_digest: bool,
+    /// The backend is vLLM, whose prefix cache keys a request with a `cache_salt` by
+    /// more than its tokens and is not read for one that asks for prompt logprobs
+    /// ([`ParsedInference::vllm_prefix_cache`]); ATOM's server reads neither from a
+    /// request.
+    vllm_backend: bool,
     prefill_on_decode_rank: bool,
     /// Where the backend takes a DP rank: no ranked body is prepared for a header.
     rank_carrier: RankCarrier,
@@ -739,6 +744,7 @@ impl IngressRouting {
             pd: app.router_config.mode.is_pd_mode(),
             tokenize_limits: app.tokenize_limits,
             front_media_digest: app.router_config.backend == crate::config::BackendType::Atom,
+            vllm_backend: app.router_config.backend == crate::config::BackendType::Vllm,
             prefill_on_decode_rank: app.router_config.prefill_on_decode_rank(),
             rank_carrier: app.backend_profile.rank,
         }
@@ -829,7 +835,11 @@ impl IngressRouting {
         tokens: Tokens,
         ctx: &JobContext,
     ) -> Result<RoutingPreparation, IngressError> {
-        let (metadata, routed) = parsed.routing_metadata(media_count, self.front_media_digest);
+        let (mut metadata, routed) = parsed.routing_metadata(media_count, self.front_media_digest);
+        let mut salt_digest = None;
+        if self.vllm_backend {
+            (metadata.prefix_cache, salt_digest) = parsed.vllm_prefix_cache(body);
+        }
         let routed = routed.as_ref();
         let tokens = match tokens {
             Tokens::Needed { wanted } => {
@@ -857,6 +867,12 @@ impl IngressRouting {
             },
             Tokens::Unused => None,
         };
+        // The text tree keeps the prompts of one salt apart from another's, as the engine
+        // keeps their blocks: the request's text, where it has one, follows its salt's
+        // digest. The tokens are the prompt's own: they size the request.
+        if let Some(salt_digest) = salt_digest {
+            metadata.lead_with_salt_digest(&salt_digest);
+        }
         Ok((metadata, tokens))
     }
 

@@ -165,9 +165,10 @@ enum Hits {
 /// The `agentic` routing policy.
 ///
 /// A request the KV event index can match takes its hits from the index. Others
-/// (without tokens, with media, or with no candidate's events indexed) take them
-/// from a text tree of the requests this policy placed, which only credits the
-/// healthy candidate holding the longest text match.
+/// (without tokens, with media or a salt, or with no candidate's events indexed) take
+/// them from a text tree of the requests this policy placed, which only credits the
+/// healthy candidate holding the longest text match. A request its engine reads no
+/// cached block for is credited nothing, by the index or by the tree.
 #[derive(Debug)]
 pub struct AgenticPolicy {
     cost: AgenticCost,
@@ -232,16 +233,21 @@ fn estimated_tokens(bytes: usize) -> usize {
 /// Each worker's hit in `tree`: the healthy candidate holding the longest text match
 /// holds the prompt's tokens in proportion to the text it matched, and every other
 /// worker none. The routing text omits `tools` and `tool_calls`, so a byte estimate of
-/// the match would not be in the prompt's units.
+/// the match would not be in the prompt's units. The text's first
+/// `salt_digest_char_count` characters are its salt's digest, no part of the prompt: the
+/// match counts from after them, so the text of another salt matches nothing.
 fn text_hits(
     tree: &Tree,
     text: &str,
+    salt_digest_char_count: usize,
     prompt_tokens: usize,
     workers: &[Arc<dyn Worker>],
     healthy: &[usize],
 ) -> Vec<Option<usize>> {
     let candidates: Vec<&str> = healthy.iter().map(|&idx| workers[idx].url()).collect();
-    let matched = tree.prefix_match_among(text, &candidates);
+    let matched = tree
+        .prefix_match_among(text, &candidates)
+        .past_front(salt_digest_char_count);
     let cached = if matched.input_char_count == 0 {
         0
     } else {
@@ -269,13 +275,14 @@ impl LoadBalancingPolicy for AgenticPolicy {
         }
         let tokens = info.tokens.filter(|tokens| !tokens.is_empty());
         let text = info.request_text.filter(|text| !text.is_empty());
-        let prompt_tokens = match (tokens, text) {
+        let prompt_tokens = match (tokens, info.prompt_text_len()) {
             (Some(tokens), _) => tokens.len(),
-            (None, Some(text)) => estimated_tokens(text.len()),
+            (None, Some(text_len)) => estimated_tokens(text_len),
             (None, None) => 0,
         };
-        // The index cannot match media.
-        let matchable = tokens.filter(|_| !info.carries_media);
+        // The index matches neither media nor a prompt whose blocks its engine keys with
+        // a salt or does not read.
+        let matchable = info.matchable_tokens();
         let provider = self.kv_events.get();
         let index_hits = matchable
             .zip(provider)
@@ -286,17 +293,28 @@ impl LoadBalancingPolicy for AgenticPolicy {
             })
             .filter(|hits| healthy.iter().any(|&idx| hits[idx].is_some()));
         let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
-        let (source, hits) = match (index_hits, text.zip(tree.as_deref())) {
+        // A request its engine reads no cached block for is credited nothing a worker
+        // holds; the tree still learns where it went.
+        let credited = info.matchable_text().zip(tree.as_deref());
+        let (source, hits) = match (index_hits, credited) {
             (Some(hits), _) => (
                 Hits::Index,
                 hits.into_iter()
                     .map(|hit| hit.map(|tokens| tokens as usize))
                     .collect(),
             ),
-            (None, Some((text, tree))) => (
-                Hits::Text,
-                text_hits(tree, text, prompt_tokens, workers, &healthy),
-            ),
+            (None, Some((text, tree))) => {
+                let salt_digest_char_count = info.salt_digest_char_count();
+                let hits = text_hits(
+                    tree,
+                    text,
+                    salt_digest_char_count,
+                    prompt_tokens,
+                    workers,
+                    &healthy,
+                );
+                (Hits::Text, hits)
+            }
             (None, None) => (Hits::Unmatched, vec![None; workers.len()]),
         };
 
@@ -378,7 +396,10 @@ impl LoadBalancingPolicy for AgenticPolicy {
 mod tests {
     use rand::{rngs::StdRng, SeedableRng};
 
-    use super::*;
+    use super::{
+        super::PrefixCacheUse::{self, ByTokens, Salted, SaltedUnread, Unread},
+        *,
+    };
     use crate::{core::BasicWorkerBuilder, kv_tiers::TierWeights};
 
     fn candidate(index: usize, cached: Option<usize>, queued: usize, requests: usize) -> Candidate {
@@ -601,6 +622,76 @@ mod tests {
         workers[1].set_healthy(false);
         let none = (None, NO_HEALTHY_WORKERS, None, None);
         assert_eq!(decide(&policy, &workers, &info).await, none);
+    }
+
+    /// A request whose blocks its engine keys with a salt, or reads no cached block for,
+    /// is credited nothing by its tokens: the index is not asked, and no block predicted.
+    #[tokio::test]
+    async fn a_request_its_engine_keys_with_a_salt_or_does_not_read_is_not_matched_by_tokens() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let index = index(vec![(A, 20), (B, 60)]);
+        let policy = agentic(512, Some(&index));
+        for prefix_cache in [Salted, Unread, SaltedUnread] {
+            let info = SelectWorkerInfo {
+                tokens: Some(&tokens),
+                prefix_cache,
+                ..Default::default()
+            };
+            let (_, branch, estimate, charged) = decide(&policy, &workers, &info).await;
+            assert_eq!((branch, estimate, charged), ("unmatched", None, Some(100)));
+        }
+        assert!(index.routed.lock().unwrap().is_empty());
+    }
+
+    /// The text tree keeps the texts of one salt apart from every other's, as an engine
+    /// keeps their blocks: a request is credited what a worker served of its own salt's
+    /// texts, counted from after the salt's digest, which is no part of its prompt. One
+    /// its engine reads no cached block for is credited nothing, and leaves its text
+    /// under its salt.
+    #[tokio::test]
+    async fn a_salted_request_is_credited_only_the_texts_of_its_salt() {
+        fn of(text: &str, prefix_cache: PrefixCacheUse) -> SelectWorkerInfo<'_> {
+            SelectWorkerInfo {
+                request_text: Some(text),
+                prefix_cache,
+                ..Default::default()
+            }
+        }
+        let salted =
+            |salt: &str, prompt: &str| format!("{}{prompt}", PrefixCacheUse::salt_digest(salt));
+        let workers = workers();
+        workers[0].increment_load();
+        let policy = agentic(512, None);
+
+        // The prompt is estimated from its own 400 bytes, not from the digest's too.
+        let prompt = "p".repeat(400);
+        let own = salted("tenant-a", &prompt);
+        let miss = (Some(1), "text_miss", None, Some(100));
+        assert_eq!(decide(&policy, &workers, &of(&own, Salted)).await, miss);
+        let hit = (Some(1), "text_hit", Some(1.0), Some(0));
+        assert_eq!(decide(&policy, &workers, &of(&own, Salted)).await, hit);
+        // Another salt's text matches nothing of it, though the digests start alike; nor does
+        // another prompt of its salt, whose digest is the same; nor the prompt without a salt.
+        let others = [
+            (salted("tenant-b", &prompt), Salted),
+            (salted("tenant-a", &"q".repeat(400)), Salted),
+            (prompt.clone(), ByTokens),
+        ];
+        for (text, prefix_cache) in &others {
+            let decided = decide(&policy, &workers, &of(text, *prefix_cache)).await;
+            assert_eq!(decided, miss, "{prefix_cache:?} {}", &text[..30]);
+        }
+
+        // Unread, the salt's request is credited nothing of the text its worker holds,
+        // and the tree learns where the text of another went, under its salt.
+        let unmatched = (Some(1), "unmatched", None, Some(100));
+        let both = of(&own, SaltedUnread);
+        assert_eq!(decide(&policy, &workers, &both).await, unmatched);
+        let unread = salted("tenant-c", &"s".repeat(400));
+        let both = of(&unread, SaltedUnread);
+        assert_eq!(decide(&policy, &workers, &both).await, unmatched);
+        assert_eq!(decide(&policy, &workers, &of(&unread, Salted)).await, hit);
     }
 
     #[tokio::test]

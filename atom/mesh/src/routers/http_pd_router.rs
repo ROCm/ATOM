@@ -22,6 +22,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use tracing::{debug, error, info, warn};
 
+use crate::policies::PrefixCacheUse;
 use crate::routers::prepare::inference::InferenceMetadata;
 
 use crate::{
@@ -591,6 +592,7 @@ struct PDRequestContext<'a> {
     request_text: Option<&'a str>,
     tokens: Option<&'a [u32]>,
     media_count: usize,
+    prefix_cache: PrefixCacheUse,
     model_id: Option<&'a str>,
     headers: Option<Arc<HeaderMap>>,
 }
@@ -605,8 +607,24 @@ impl<'a> PDRequestContext<'a> {
             request_text: Some(&metadata.text),
             tokens: None,
             media_count: metadata.media_count,
+            prefix_cache: metadata.prefix_cache,
             model_id: metadata.model.as_deref().filter(|model| !model.is_empty()),
             headers: headers.cloned().map(Arc::new),
+        }
+    }
+
+    /// What placement is told of the request: its text and tokens, as the policies take
+    /// them, and what ingress read of it. Its encode step is planned with `stream` off.
+    fn descriptor(&self, stream: bool) -> RequestDescriptor<'_> {
+        RequestDescriptor {
+            model_id: self.model_id,
+            protocol: Some(Protocol::Http),
+            text: self.request_text,
+            tokens: self.tokens,
+            headers: self.headers.as_deref(),
+            stream,
+            media_count: self.media_count,
+            prefix_cache: self.prefix_cache,
         }
     }
 }
@@ -1139,15 +1157,7 @@ impl PDRouter {
         else {
             return;
         };
-        let descriptor = RequestDescriptor {
-            model_id: context.model_id,
-            protocol: Some(Protocol::Http),
-            text: context.request_text,
-            tokens: context.tokens,
-            headers: context.headers.as_deref(),
-            stream: false,
-            media_count: context.media_count,
-        };
+        let descriptor = context.descriptor(false);
         let encode = match planner.plan_encode(&descriptor).await {
             Ok(Some(plan)) => plan,
             // No encode worker in this deployment: P encodes, as in plain PD.
@@ -1246,15 +1256,7 @@ impl PDRouter {
         context: &PDRequestContext<'_>,
         planner: &dyn PdPlanner,
     ) -> Result<Arc<ReservedPair>, Response> {
-        let descriptor = RequestDescriptor {
-            model_id: context.model_id,
-            protocol: Some(Protocol::Http),
-            text: context.request_text.as_deref(),
-            tokens: context.tokens,
-            headers: context.headers.as_deref(),
-            stream: context.is_stream,
-            media_count: context.media_count,
-        };
+        let descriptor = context.descriptor(context.is_stream);
         let plan = planner
             .plan(&descriptor)
             .await
@@ -3055,6 +3057,25 @@ mod tests {
     use crate::protocols::chat::ChatCompletionRequest;
     use crate::routers::prepare::inference::InferenceRequest;
 
+    /// What ingress read of a request reaches placement through the P/D context.
+    #[test]
+    fn the_pd_context_tells_placement_what_ingress_read_of_the_request() {
+        let metadata = InferenceMetadata {
+            route: "/v1/chat/completions",
+            model: Some("m".into()),
+            text: "hi".into(),
+            batch_size: None,
+            stream: true,
+            return_logprob: false,
+            media_count: 0,
+            prefix_cache: PrefixCacheUse::Salted,
+        };
+        let context = PDRequestContext::from_metadata(&metadata, None);
+        let descriptor = context.descriptor(false);
+        assert_eq!((descriptor.text, descriptor.stream), (Some("hi"), false));
+        assert_eq!(descriptor.prefix_cache, PrefixCacheUse::Salted);
+    }
+
     #[derive(Debug, Default)]
     struct CompletionPolicy(std::sync::Mutex<Vec<bool>>);
     #[async_trait::async_trait]
@@ -3210,6 +3231,7 @@ mod tests {
                 request_text: None,
                 tokens: None,
                 media_count: 0,
+                prefix_cache: PrefixCacheUse::ByTokens,
                 model_id: None,
                 headers: None,
             };
@@ -3805,6 +3827,7 @@ mod tests {
             request_text: None,
             tokens: None,
             media_count: run.media_count,
+            prefix_cache: PrefixCacheUse::ByTokens,
             model_id: None,
             headers: None,
         };
@@ -5050,6 +5073,7 @@ mod tests {
             request_text: None,
             tokens: None,
             media_count: 0,
+            prefix_cache: PrefixCacheUse::ByTokens,
             model_id: Some("m"),
             headers: Some(Arc::new(headers)),
         };

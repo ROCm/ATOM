@@ -55,6 +55,17 @@ pub struct PrefixMatchResult {
     pub input_char_count: usize,
 }
 
+impl PrefixMatchResult {
+    /// The match of what follows the text's first `front_char_count` characters: a
+    /// front that says whose blocks the text's are (a salt's digest) and is no part of
+    /// the prompt. A match that ends within the front is of nothing.
+    pub fn past_front(mut self, front_char_count: usize) -> Self {
+        self.matched_char_count = self.matched_char_count.saturating_sub(front_char_count);
+        self.input_char_count = self.input_char_count.saturating_sub(front_char_count);
+        self
+    }
+}
+
 /// Tenants a match may credit, by position.
 pub trait Candidates {
     fn count(&self) -> usize;

@@ -282,6 +282,77 @@ async fn chats_tokenize_with_the_effort_their_model_takes() {
         assert_eq!(tokens, want, "{body}");
     }
 }
+
+/// What a vLLM engine's prefix cache is to a request is told in its preparation: one with
+/// a salt has the salt's digest in front of its routing text, one that asks for prompt
+/// logprobs is unread, and one that is both is both. An ATOM backend reads neither field.
+#[tokio::test]
+async fn preparation_tells_what_vllms_prefix_cache_is_to_a_request() {
+    use crate::config::{BackendType, PolicyConfig};
+    use crate::policies::PrefixCacheUse::{self, ByTokens, Salted, SaltedUnread, Unread};
+    let salt = || json!({"cache_salt": "tenant-a"});
+    let both = json!({"cache_salt": "tenant-a", "prompt_logprobs": 1});
+    let (_dir, hf, _) = huggingface_and_fastokens("{{ messages[0].content }}");
+    let _pool = PreparePoolRuntime::new(default_pool()).unwrap();
+    let (mut texts, mut prompts) = (Vec::new(), Vec::new());
+    for (backend, fields, prefix_cache) in [
+        (BackendType::Vllm, json!({}), ByTokens),
+        (BackendType::Vllm, salt(), Salted),
+        (BackendType::Vllm, json!({"echo": true}), Unread),
+        (BackendType::Vllm, both, SaltedUnread),
+        (BackendType::Atom, salt(), ByTokens),
+    ] {
+        let config = crate::config::RouterConfig {
+            policy: PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 120,
+                max_tree_size: 67108864,
+            },
+            backend,
+            ..Default::default()
+        };
+        let app = AppContext::from_config(config, 5, _pool.handle())
+            .await
+            .unwrap();
+        let tokenizer = hf.clone();
+        app.tokenizer_registry
+            .load(&TokenizerRegistry::generate_id(), "m", "m", || async {
+                Ok(tokenizer)
+            })
+            .await
+            .unwrap();
+        let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let fields = fields.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(fields);
+        let sent = serde_json::to_vec(&body).unwrap();
+        let parsed = ParsedInference::parse("/v1/chat/completions", &sent).unwrap();
+        let routing = IngressRouting::new(&app);
+        let (metadata, tokens) = app
+            .prepare_pool
+            .submit(app.prepare_pool.prepare_deadline(), move |ctx| {
+                routing.prepare(&parsed, &sent, ctx)
+            })
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.prefix_cache, prefix_cache, "{backend:?} {body}");
+        texts.push(metadata.text);
+        prompts.push(tokens.expect("the prompt is tokenized"));
+    }
+    // The tokens are the prompt's whatever its engine's prefix cache is to it. The routing
+    // text is the prompt's too, behind its salt's digest where the engine keys by one.
+    assert!(prompts[1..4].iter().all(|prompt| *prompt == prompts[0]));
+    let [plain, salted, unread, both, atom] = &texts[..] else {
+        panic!("five requests");
+    };
+    let digest = PrefixCacheUse::salt_digest("tenant-a");
+    assert_eq!(*salted, format!("{digest}{plain}"));
+    assert_eq!((unread, both, atom), (plain, salted, plain));
+}
+
 fn json_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(

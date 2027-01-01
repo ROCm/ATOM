@@ -154,12 +154,12 @@ pub(crate) fn prefill_load(worker: &dyn Worker, request_token_equivalent: u64) -
     .inflight_load(&Candidate::of(0, worker, None))
 }
 
-/// A request's prompt tokens: its tokens, or its routing text's estimate.
+/// A request's prompt tokens: its tokens, or the estimate of its routing text without
+/// the digest of its salt in front of it.
 pub(crate) fn prompt_tokens(info: &SelectWorkerInfo<'_>) -> Option<usize> {
     info.tokens.map(<[u32]>::len).or_else(|| {
-        info.request_text
-            .filter(|text| !text.is_empty())
-            .map(|text| text.len().div_ceil(TEXT_BYTES_PER_TOKEN))
+        info.prompt_text_len()
+            .map(|text_len| text_len.div_ceil(TEXT_BYTES_PER_TOKEN))
     })
 }
 

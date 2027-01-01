@@ -16,7 +16,7 @@ with no extra bonus, as in the engine's `least_tokens` DP balancer.
 | Input | Source |
 | --- | --- |
 | `prompt_tokens` | The request's tokens (`--model-path` or `--tokenizer-path`, prompts up to `--prepare-max-tokenize-bytes`); without them, its text bytes / 4. |
-| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds. A request the index cannot match (no tokens, media, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited `prompt_tokens` times the share of the text it matched. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
+| `cached_tokens` | The KV event index (`--kv-events`): the leading prompt tokens each worker's GPU cache holds. A request the index cannot match (no tokens, media, a vLLM `cache_salt`, or no candidate's events indexed) uses a text tree of past placements: the healthy candidate with the longest text match is credited `prompt_tokens` times the share of the text it matched. A request with a `cache_salt` is matched to the texts of its salt alone, counted from after the salt's digest in front of them. A request a vLLM engine reads no cached block for (prompt logprobs) is credited nothing by either. The tree shares `--eviction-interval` and `--max-tree-size` (a per-worker cap) with `cache_aware`. |
 | `inflight_prefill_tokens` | Tokens charged to the worker whose prefill has not finished, `mesh_worker_prefill_tokens{worker}`. |
 | `inflight_requests` | `mesh_worker_requests_active{worker}`. |
 | `request_token_equivalent` | `--agentic-request-token-equivalent` (512). Keep it equal to the engine's `ATOM_DP_LB_REQ_EQUIV`. |
@@ -36,7 +36,7 @@ hit ratio, reconciled with the cached tokens the engine reports.
 | --- | --- |
 | `hit`, `relocate`, `miss` | By the index: the selected worker holds the longest prefix; another worker holds a longer one but its queue outweighs the reuse; no candidate holds any. |
 | `text_hit`, `text_relocate`, `text_miss` | The same, by the text tree. |
-| `unmatched` | Neither tokens nor text. |
+| `unmatched` | Neither tokens nor text, or a request a vLLM engine reads no cached block for (prompt logprobs): nothing is credited, and the whole prompt is charged. |
 
 ## Requirements and limits
 
