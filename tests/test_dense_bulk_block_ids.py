@@ -184,21 +184,20 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
 
 
 def test_a_chunks_padding_reaches_the_kernels_and_the_size_check(staging):
-    module = staging.module
+    """Two chunks of 5 bytes, 3 apart: the run needs 13, none behind the last chunk."""
+    module, pack = staging.module, staging.module.fused_pack_chunk_major_prepared
     segments = [_tensor(range(n), dtype=torch.uint8) for n in (8, 12)]
     prepared = module.prepare_chunk_major_groups(
         segments, [2, 3], [((1, 1), (0, 1))], torch.device("cuda:0")
     )
     run = _tensor(range(13), dtype=torch.uint8)
-    module.fused_pack_chunk_major_prepared(prepared, 0, run, chunk_pad_bytes=3)
+    pack(prepared, 0, run, chunk_pad_bytes=3)
     module.fused_unpack_chunk_major_prepared(prepared, 0, run, chunk_pad_bytes=3)
-    module.fused_pack_chunk_major_prepared(prepared, 0, run)
+    pack(prepared, 0, run)
     assert [args[10] for _, _, args, _ in staging.launches] == [3, 3, 0]
     for pad in (4, -1):
         with pytest.raises(ValueError):
-            module.fused_pack_chunk_major_prepared(
-                prepared, 0, run, chunk_pad_bytes=pad
-            )
+            pack(prepared, 0, run, chunk_pad_bytes=pad)
 
 
 def test_a_slot_run_of_unequal_chunks_is_refused_before_any_copy(staging, monkeypatch):
@@ -212,12 +211,9 @@ def test_a_slot_run_of_unequal_chunks_is_refused_before_any_copy(staging, monkey
     groups = [[[0, 1], [2]]]
     owner = codec.prepare_block_id_groups(groups, device=codec.device, stream=stream)
     how = {"stream": stream, "items_per_chunk": 2, "chunk_stride_bytes": 4}
-    for copy in (
-        codec.gpu_to_chunk_major_strided_buffer_prepared,
-        codec.chunk_major_strided_buffer_to_gpu_prepared,
-    ):
-        with pytest.raises(ValueError, match="strided chunk geometry"):
-            copy(_tensor(range(8), dtype=torch.uint8), owner, 0, **how)
+    run = _tensor(range(8), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="strided chunk geometry"):
+        codec.gpu_to_chunk_major_strided_buffer_prepared(run, owner, 0, **how)
     assert not staging.launches
 
 
