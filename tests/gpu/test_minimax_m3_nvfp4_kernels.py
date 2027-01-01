@@ -219,8 +219,6 @@ def route_prefill(monkeypatch, kernel):
     if kernel == "paged":
         return launches
     module = sparse_attn_nvfp4.reuse_prefill_module()
-    if module is None:
-        pytest.skip("this aiter has no pa_sparse_prefill (ROCm/aiter#8459)")
     launch = module.pa_sparse_prefill_nvfp4
     monkeypatch.setattr(
         module,

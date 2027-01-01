@@ -6,7 +6,7 @@ built on, the binding, the write, the attention, its plans and the P/D units. AI
 kernels are stand-ins; the kernels themselves are tested in tests/gpu."""
 
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +15,7 @@ import torch
 from tests.aiter_stub import atom_without_aiter, stubbed_flydsl
 
 HEADS, KV_HEADS, D, TOPK, BLOCK = 32, 2, 128, 16, 128
+REUSE_MODULE = "aiter.ops.flydsl.pa_sparse_prefill"
 
 
 @pytest.fixture(scope="module")
@@ -270,7 +271,7 @@ def test_a_step_goes_through_the_stage_to_its_slots(mods, bind, monkeypatch):
 
 
 def test_the_planners_row_bound_does_not_hold_for_the_pool(mods, monkeypatch):
-    """65,536 tokens x 4 KV heads outgrow one plan; the pool runs them in chunks."""
+    """65,536 tokens x 4 KV heads outgrow one plan; the pool needs no one plan."""
     monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
     monkeypatch.setenv("ATOM_PA_FLYDSL", "1")
     monkeypatch.setattr(mods.model, "pa_decode_gluon_supports_arch", lambda: False)
@@ -487,16 +488,15 @@ def test_an_fp8_output_is_planned_as_the_fp8_caches(
 
 @pytest.fixture
 def reuse(mods, monkeypatch):
-    """aiter's module of the reuse kernel, a stand-in; the kernel is looked up once."""
+    """aiter's module of the reuse kernel, a stand-in."""
     module = SimpleNamespace(
         M31_PREFILL_CALL={"impl": "v3", "tile_rows": 8, "v3": {"mxfp8": True}},
         pa_sparse_prefill_nvfp4=Mock(),
         pa_sparse_prefill_nvfp4_supported=Mock(return_value=True),
     )
-    monkeypatch.setitem(sys.modules, mods.attn.REUSE_PREFILL_MODULE, module)
-    mods.attn.reuse_prefill_module.cache_clear()
-    yield module
-    mods.attn.reuse_prefill_module.cache_clear()
+    monkeypatch.setitem(sys.modules, REUSE_MODULE, module)
+    monkeypatch.setattr(sys.modules["aiter.ops.flydsl"], "pa_sparse_prefill", module)
+    return module
 
 
 def _prefill(mods, rows=256, kv_heads=1, scales=None, prefill=True):
@@ -544,27 +544,15 @@ def test_every_other_step_runs_the_paged_decode(
     assert len(launches) == 1 and not reuse.pa_sparse_prefill_nvfp4.called
 
 
-def test_an_aiter_without_the_kernel_is_logged_once(
-    mods, make_impl, planner, reuse, launches, monkeypatch, caplog
+def test_an_aiter_without_the_reuse_kernel_stops_the_start(
+    mods, make_impl, reuse, monkeypatch
 ):
-    name = mods.attn.REUSE_PREFILL_MODULE
-    monkeypatch.setitem(sys.modules, name, None)  # the import fails
-    with caplog.at_level("INFO", logger="atom"):
-        make_impl()
-        _prefill(mods)
-        _prefill(mods)
-    assert len(launches) == 2
-    assert [r.levelname for r in caplog.records if name in r.message] == ["INFO"]
-
-
-def test_a_broken_reuse_kernel_stops_the_start(mods, make_impl, reuse, monkeypatch):
-    """Falling back would hide a broken aiter build behind a slower prefill."""
-    for name in list(vars(reuse)):  # each name ATOM uses
-        with monkeypatch.context() as patch, pytest.raises(AttributeError, match=name):
-            patch.delattr(reuse, name)
-            make_impl()
-    error = ModuleNotFoundError("No module named 'flydsl.new'", name="flydsl.new")
-    monkeypatch.setattr(mods.attn.importlib, "import_module", Mock(side_effect=error))
-    with pytest.raises(ModuleNotFoundError, match="flydsl.new"):
+    """Falling back would hide it behind a slower prefill."""
+    make_impl()
+    # The stand-in of the package has every name; this one has none.
+    package = ModuleType("aiter.ops.flydsl")
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", package)
+    monkeypatch.delitem(sys.modules, REUSE_MODULE)
+    with pytest.raises(ImportError, match="pa_sparse_prefill"):
         make_impl()
     make_impl(pool=False)  # no other cache asks for it

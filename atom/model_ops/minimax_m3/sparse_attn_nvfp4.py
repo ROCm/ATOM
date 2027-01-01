@@ -33,19 +33,12 @@ step. Beside the BF16 output the attention can write o_proj's per-token FP8 inpu
 FP8 path does, or its MXFP8 input. aiter decides which shapes it serves.
 
 Prefills of ``REUSE_PREFILL_MIN_ROWS`` tokens or more take aiter's reuse kernel instead
-(``pa_sparse_prefill_nvfp4``) where aiter has it and serves the shape, but not with the
-per-token FP8 output: a CTA walks the union of
-the pages a tile of consecutive tokens selected once, over the same page table, with
-no work plan.
+(``pa_sparse_prefill_nvfp4``) where it serves the shape, but not with the per-token FP8
+output: a CTA walks the union of the pages a tile of consecutive tokens selected once,
+over the same page table, with no work plan.
 """
 
-import functools
-import importlib
-import logging
-
 import torch
-
-logger = logging.getLogger("atom")
 
 BLOCK = 128  # sparse block == cache page
 
@@ -66,36 +59,16 @@ def prefill_row_positions(
     return req.to(torch.int32), kv_lens.to(torch.int32)
 
 
-# aiter's reuse prefill kernel (ROCm/aiter#8459), and the fewest prefill tokens it takes.
-REUSE_PREFILL_MODULE = "aiter.ops.flydsl.pa_sparse_prefill"
+# The fewest prefill tokens aiter's reuse kernel (ROCm/aiter#8459) takes.
 REUSE_PREFILL_MIN_ROWS = 256
 
 
-@functools.cache
 def reuse_prefill_module():
-    """The module of aiter's reuse prefill kernel, or None with an aiter that does not
-    have it: every prefill then runs the paged decode, and one INFO line says so.
+    """The module of aiter's reuse prefill kernel. A layer of the pool asks for it when it
+    is built, so an aiter without it stops the start, not the first long prefill."""
+    from aiter.ops.flydsl import pa_sparse_prefill
 
-    Resolved when a layer of the pool is built. A module that is there and does not
-    import, or lacks a name ATOM uses, raises then, not in the first long prefill."""
-    try:
-        module = importlib.import_module(REUSE_PREFILL_MODULE)
-    except ModuleNotFoundError as e:
-        if e.name != REUSE_PREFILL_MODULE:
-            raise
-        logger.info(
-            "MiniMax-M3 NVFP4 sparse prefill: aiter has no reuse kernel (%s); "
-            "prefills run the paged decode",
-            REUSE_PREFILL_MODULE,
-        )
-        return None
-    for name in (
-        "M31_PREFILL_CALL",
-        "pa_sparse_prefill_nvfp4",
-        "pa_sparse_prefill_nvfp4_supported",
-    ):
-        getattr(module, name)
-    return module
+    return pa_sparse_prefill
 
 
 def row_chunks(rows: int, num_kv_heads: int) -> list[tuple[int, int]]:
@@ -285,11 +258,9 @@ def _prefill_reuse(
     implementation and tile aiter names for MiniMax-M3.1 (``M31_PREFILL_CALL``; aiter
     itself takes another one on small grids), on the paged decode's views. ``quantized``:
     the views of o_proj's MXFP8 input and its scales, padded rows included, or None.
-    False where aiter lacks the kernel or does not serve these shapes."""
+    False where the kernel does not serve these shapes."""
     aiter_prefill = reuse_prefill_module()
-    if aiter_prefill is None or not aiter_prefill.pa_sparse_prefill_nvfp4_supported(
-        q_view, k_view, table
-    ):
+    if not aiter_prefill.pa_sparse_prefill_nvfp4_supported(q_view, k_view, table):
         return False
     call = dict(aiter_prefill.M31_PREFILL_CALL)
     if quantized is not None:

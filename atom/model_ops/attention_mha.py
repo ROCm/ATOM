@@ -1396,7 +1396,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         self._select_page_kwargs = {}
         if envs.ATOM_M3_SPARSE_KV_NVFP4:  # under --kv-cache-dtype fp8
             self.kv_layout = TOKEN_NVFP4
-            reuse_prefill_module()  # a broken one stops the start, not a prefill
+            reuse_prefill_module()  # without it the start stops, not a prefill
             self._select_page_kwargs = {"pages_per_block": 1, "block_page_stride": 1}
             # The step's K/V in the model dtype, bound with the cache by
             # TokenNvfp4Layout.bind.
