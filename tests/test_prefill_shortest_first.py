@@ -16,6 +16,8 @@ from conftest import MockConfig
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
+from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
+from atom.kv_transfer.offload.mp.connector import LMCacheMPConnectorScheduler
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortestFirstOrder, _Room
 from atom.model_engine.scheduler import Scheduler
@@ -703,3 +705,16 @@ def test_a_longer_load_in_flight_holds_no_shorter_one(monkeypatch, seq_factory):
     small = _add(sched, seq_factory, 20_000, 1064, hit=1000)
     _step(sched)
     assert small.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_the_lmcache_shells_pass_lookup_ready_on():
+    for shell, impl in (
+        (LMCacheOffloadConnectorScheduler, "_impl"),
+        (LMCacheMPConnectorScheduler, "_require_impl"),
+    ):
+        connector = shell.__new__(shell)
+        inner = SimpleNamespace(lookup_ready=lambda seq: seq == 1)
+        setattr(
+            connector, impl, inner if impl == "_impl" else lambda inner=inner: inner
+        )
+        assert connector.lookup_ready(1) and not connector.lookup_ready(2)
