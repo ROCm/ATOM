@@ -410,3 +410,86 @@ def test_a_half_staged_step_that_is_sealed_leaves_the_owner_usable_a_failed_one_
     owner.fail()  # a real step half published
     with pytest.raises(PublicationError, match="cannot begin: owner is failed"):
         owner.begin()
+
+
+def test_set_counts_valid_full_and_atomic_on_unknown_member():
+    owner, (a, b, c) = PublicationOwner("cpu"), (buffer(16), buffer(16), buffer(16))
+    g = owner.group("t", (owner.bind(a, "a"), owner.bind(b, "b"), owner.bind(c, "c")))
+    owner.begin()
+    a.cpu.fill_(11)
+    b.cpu.fill_(22)
+    c.cpu.fill_(33)
+    g.set_counts({"a": 4, "b": 2, "c": 8})
+    assert g.counts == [4, 2, 8]
+    g.set_counts({"b": None})
+    bad = {"b": 6, "u9": 1, "u7": 1, "u5": 1, "u3": 1, "u1": 1, "u8": 1, "u2": 1}
+    exp = "t: not members: ['u1', 'u2', 'u3', 'u5', 'u7', 'u8', 'u9']"
+    with pytest.raises(KeyError) as exc:
+        g.set_counts(bad)
+    assert exc.value.args[0] == exp and g.counts == [4, None, 8]
+    g.publish()
+    assert torch.all(a.gpu[:4] == 11) and torch.all(b.gpu == 0)
+    assert torch.all(c.gpu[:8] == 33)
+
+
+def test_prepare_batch_step_visible_ratios_tbo_and_slot_slice():
+    import numpy as np
+    from aiter_stub import atom_without_aiter
+
+    from atom.utils import CpuGpuBuffer
+    from tests.attentions.deepseek_v41 import helpers as h
+
+    with atom_without_aiter():
+        from atom.model_ops.attentions.deepseek_v41 import metadata as mm
+
+        dev, rs = torch.device("cpu"), (1, 2, 3, 4, 8, 128)
+        reqs = (
+            h.PagedRequest(0, 0, 0, 5, 0, (0,)),
+            h.PagedRequest(1, 126, 5, 4, 1, (0, 1)),
+        )
+        st = h.prepare_step(reqs, dev, running_bs=4, running_tokens=12, ratios=rs)
+        for r in rs:
+            assert torch.equal(st.visible[r], ((st.positions + 1) // r).to(torch.int32))
+
+        owner, ub = PublicationOwner("cpu"), h.metadata_buffers(2, 8, 2, "cpu")
+        for r in (1, 2):
+            ub[mm.visible_buffer_name(r)] = CpuGpuBuffer(
+                8, dtype=torch.int32, device="cpu", pin_memory=False
+            )
+        ks = (
+            "positions",
+            "cu_seqlens_q",
+            "batch_id_per_q_token",
+            "block_tables",
+            "v41_index_visible_1",
+            "v41_index_visible_2",
+        )
+        grp = owner.group("ub0", tuple(owner.bind(ub[k], f"ub0_{k}") for k in ks))
+        sp = (mm.RequestSpan(0, 4, 0, 3, 0), mm.RequestSpan(1, 10, 3, 2, 1))
+        bt = [np.array([0, 1], np.int32), np.array([2, 3], np.int32)]
+        exact_slots = torch.tensor([5, 7], dtype=torch.int32)
+        wide_slots = torch.tensor([5, 7, 9, 11], dtype=torch.int32)
+        kw = {
+            "block_tables": bt,
+            "buffers": ub,
+            "buffer_prefix": "ub0_",
+            "running_bs": 2,
+            "running_tokens": 6,
+            "ratios": (1, 2),
+            "publication_group": grp,
+        }
+        owner.begin()
+        ust = mm.prepare_batch_step(sp, dev, state_slot_out=exact_slots, **kw)
+        assert ust.slots is exact_slots and torch.all(ub["cu_seqlens_q"].gpu == 0)
+        grp.publish()
+        owner.finish()
+        assert ust.cu_seqlens_q.tolist() == [0, 3, 5]
+        assert ust.batch_ids.tolist() == [0, 0, 0, 1, 1, -1]
+        assert ust.visible[1].tolist() == [5, 6, 7, 11, 12, 1]
+        assert ust.visible[2].tolist() == [2, 3, 3, 5, 6, 0]
+
+        owner.begin()
+        ust2 = mm.prepare_batch_step(sp, dev, state_slot_out=wide_slots, **kw)
+        grp.publish()
+        owner.finish()
+        assert ust2.slots.tolist() == [5, 7] and ust2.slots is not wide_slots
