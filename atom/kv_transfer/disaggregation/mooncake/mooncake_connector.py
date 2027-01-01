@@ -4061,27 +4061,29 @@ class MooncakeConnector(KVConnectorBase):
                         target,
                     )
 
-            if has_slot_data:
-                transfer_ok = self._execute_block_slot_transfer(
-                    request_data,
-                    target,
-                    src_block_ids,
-                    dst_block_ids,
-                    prefill_data,
-                    req_id,
-                    kv_cache_ready_event=kv_cache_ready_event,
-                    engine=engine,
-                )
-            else:
-                transfer_ok = self._execute_block_transfer(
-                    request_data,
-                    target,
-                    src_block_ids,
-                    dst_block_ids,
-                    req_id,
-                    kv_cache_ready_event,
-                    engine=engine,
-                )
+            # The same bound as a handover thread's writes, where there are such.
+            with self._write_slots:
+                if has_slot_data:
+                    transfer_ok = self._execute_block_slot_transfer(
+                        request_data,
+                        target,
+                        src_block_ids,
+                        dst_block_ids,
+                        prefill_data,
+                        req_id,
+                        kv_cache_ready_event=kv_cache_ready_event,
+                        engine=engine,
+                    )
+                else:
+                    transfer_ok = self._execute_block_transfer(
+                        request_data,
+                        target,
+                        src_block_ids,
+                        dst_block_ids,
+                        req_id,
+                        kv_cache_ready_event,
+                        engine=engine,
+                    )
 
             if not transfer_ok:
                 logger.error(
