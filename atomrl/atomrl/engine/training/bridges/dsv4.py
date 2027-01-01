@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from atomrl.engine.inference.checkpoint_fp8_export import FP8_BLOCK_SIZE
 from atomrl.engine.training.bridges.core import pp_layer_range, strip_module_prefix
 from atomrl.engine.training.bridges.gpt import GPTDims
 
@@ -34,6 +35,8 @@ from atomrl.engine.training.bridges.gpt import GPTDims
 # Even layers 2,4,...,40: ratio=4 (CSA -- compressor + indexer)
 # Odd layers 3,5,...,41: ratio=128 (HCA -- compressor only, no indexer)
 DSV4_FLASH_COMPRESS_RATIOS: list[int] = [0, 0] + [4, 128] * 20 + [0]  # 43 values
+
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def is_dsv4(hf: dict) -> bool:
@@ -135,6 +138,83 @@ def _normalize_hf_keys(hf: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return mapped
 
 
+def _is_fp8(tensor: torch.Tensor) -> bool:
+    return tensor.dtype in _FP8_DTYPES
+
+
+def _fp8_scale_blocks(weight: torch.Tensor) -> tuple[int, ...]:
+    return tuple(-(-size // FP8_BLOCK_SIZE) for size in weight.shape)
+
+
+def dequantize_fp8_block_weight(
+    weight: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """BF16 ``weight * scale`` with one scale per 128x128 block.
+
+    Exact for power-of-two scales: an E4M3 value times 2^k fits in BF16.
+    """
+    rows, cols = weight.shape
+    expanded = (
+        scale.to(torch.float32)
+        .repeat_interleave(FP8_BLOCK_SIZE, dim=0)[:rows]
+        .repeat_interleave(FP8_BLOCK_SIZE, dim=1)[:, :cols]
+    )
+    return (weight.to(torch.float32) * expanded).to(torch.bfloat16)
+
+
+class _DequantizedFP8State(Mapping[str, torch.Tensor]):
+    """``hf`` with every FP8 ``.weight`` dequantized by its ``.scale`` when read.
+
+    The ``.scale`` entries of FP8 weights are consumed and not visible; other
+    tensors pass through unchanged. The constructor refuses an FP8 tensor that
+    is not a 2-D ``.weight``, one without its ``.scale``, and a scale whose
+    shape is not one entry per 128x128 block. Dequantizing on read touches
+    only the tensors this rank loads.
+    """
+
+    def __init__(self, hf: Mapping[str, torch.Tensor]):
+        self._hf = hf
+        self._scales: set[str] = set()
+        for key, tensor in hf.items():
+            if not _is_fp8(tensor):
+                continue
+            if not key.endswith(".weight") or tensor.ndim != 2:
+                raise ValueError(
+                    f"FP8 tensor {key} with shape {tuple(tensor.shape)} is not "
+                    "a 2-D .weight"
+                )
+            scale_key = key.removesuffix(".weight") + ".scale"
+            scale = hf.get(scale_key)
+            if scale is None:
+                raise ValueError(f"FP8 weight {key} has no {scale_key}")
+            if tuple(scale.shape) != _fp8_scale_blocks(tensor):
+                raise ValueError(
+                    f"{scale_key} has shape {tuple(scale.shape)}; weight "
+                    f"{tuple(tensor.shape)} needs one scale per "
+                    f"{FP8_BLOCK_SIZE}x{FP8_BLOCK_SIZE} block"
+                )
+            self._scales.add(scale_key)
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        if key in self._scales:
+            raise KeyError(key)
+        tensor = self._hf[key]
+        if not _is_fp8(tensor):
+            return tensor
+        return dequantize_fp8_block_weight(
+            tensor, self._hf[key.removesuffix(".weight") + ".scale"]
+        )
+
+    def __contains__(self, key) -> bool:
+        return key in self._hf and key not in self._scales
+
+    def __iter__(self):
+        return (key for key in self._hf if key not in self._scales)
+
+    def __len__(self) -> int:
+        return len(self._hf) - len(self._scales)
+
+
 def _expert_bias_or_zeros(
     hf: Mapping[str, torch.Tensor],
     layer_prefix: str,
@@ -219,8 +299,11 @@ def hf_to_megatron(
 
     Supports both deepseek-ai (``model.layers.{L}.self_attn.*``) and RedHatAI
     (``layers.{L}.attn.*``) key naming via automatic normalization.
+
+    FP8 checkpoint weights are dequantized with their 128x128 block ``.scale``
+    into BF16 master weights; an FP8 weight without a matching scale raises.
     """
-    hf = _normalize_hf_keys(hf)
+    hf = _DequantizedFP8State(_normalize_hf_keys(hf))
     m: dict[str, torch.Tensor] = {}
     is_first_pp = pp_rank == 0
     is_last_pp = pp_rank == pp_size - 1
@@ -328,12 +411,14 @@ def hf_to_megatron(
             # Router
             m[mp + "mlp.router.weight"] = hf[hp + "mlp.gate.weight"]
 
-            # Expert bias (e_score_correction_bias)
-            m[mp + "mlp.router.expert_bias"] = _expert_bias_or_zeros(
-                hf,
-                hp,
-                d.num_experts,
-            )
+            # Expert bias (e_score_correction_bias); the first n_hash_layers
+            # route by tid2eid, and their routers have no expert_bias buffer.
+            if global_i >= d.n_hash_layers:
+                m[mp + "mlp.router.expert_bias"] = _expert_bias_or_zeros(
+                    hf,
+                    hp,
+                    d.num_experts,
+                )
 
             # Hash table (tid2eid) -- non-trainable
             tid2eid_key = hp + "mlp.topk.tid2eid"

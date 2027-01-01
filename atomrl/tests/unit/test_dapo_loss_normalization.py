@@ -332,9 +332,13 @@ def _legacy_engine(monkeypatch):
     for module in (megatron, core, pipeline, schedules, state):
         monkeypatch.setitem(sys.modules, module.__name__, module)
 
+    from atomrl.engine.training.megatron_engine import MegatronEngine
+
     losses = iter([0.25, 0.5])
-    return SimpleNamespace(
+    engine = SimpleNamespace(
         _tp_size=1,
+        _ep_size=1,
+        _r3_enabled=False,
         _tfcfg=SimpleNamespace(timers=None),
         module=SimpleNamespace(train=lambda: None),
         _ddp=SimpleNamespace(zero_grad_buffer=lambda: None),
@@ -349,6 +353,10 @@ def _legacy_engine(monkeypatch):
         _token_logprob_train=lambda logits, ids: logits[:, 0],
         _row_policy_loss=lambda *a, **kw: make(next(losses), requires_grad=True),
     )
+    # The engine's own row schedule and clip terms, as the paths call them.
+    engine._pp_schedule_rows = MegatronEngine._pp_schedule_rows.__get__(engine)
+    engine._policy_gradient_terms = MegatronEngine._policy_gradient_terms
+    return engine
 
 
 @pytest.mark.parametrize("path", ["packed", "pp"])

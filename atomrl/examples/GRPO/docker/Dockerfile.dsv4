@@ -98,7 +98,7 @@ RUN SITE=$(python3 -c 'import site; print(site.getsitepackages()[0])') && \
     printf '%s\n' /workspace/Megatron-LM > "${SITE}/megatron-lm-source.pth"
 
 # Patch ROCm Megatron to add DSV4 TransformerConfig fields + HC layer support
-RUN python3 /workspace/ATOM/atomrl/examples/GRPO/dsv4/patch_rocm_megatron_dsv4.py /workspace/Megatron-LM
+RUN PYTHONPATH=/workspace/ATOM/atomrl python3 /workspace/ATOM/atomrl/examples/GRPO/dsv4/patch_rocm_megatron_dsv4.py /workspace/Megatron-LM
 
 ENV PYTHONPATH="/workspace/Megatron-LM:/workspace/ATOM/atomrl:/workspace/aiter" \
     PYTHONUNBUFFERED=1 \

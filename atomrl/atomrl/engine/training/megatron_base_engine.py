@@ -652,9 +652,11 @@ class MegatronBaseEngine(BaseEngine):
         pass would have: NeMo-RL's token_mult_prob_error against the rollout and,
         given the no-grad ``token_ent`` aligned with ``token_lp``, the entropy.
         ``in_loss_is`` (the rollout-correction settings) then forms the
-        importance weights from them as well, as NeMo-RL does. Positions the
-        rollout never reported take the detached log-probs first, as the
-        trainer-side correction does (``fill_unreported_log_probs``)."""
+        importance weights from them as well, as NeMo-RL does. Unless
+        ``in_loss_is["has_complete_rollout_log_probs"]`` (the batch's marker) is
+        true or a score-centering head is present, a 0.0 rollout log-prob
+        inside the mask takes the detached log-prob first, as the trainer-side
+        correction does (``fill_unreported_log_probs``)."""
         Lm = token_lp.shape[-1]
         dev = token_lp.device
         force_on_policy = bool(cfg_fn("force_on_policy_ratio", False))
@@ -706,19 +708,21 @@ class MegatronBaseEngine(BaseEngine):
         rlp = rlp0[..., :Le] if rlp0 is not None else None
         rlp_reported = rlp
         unreported = None
-        if force_on_policy and in_loss_is and rlp is not None and q_head0 is None:
-            rlp, unreported = fill_unreported_log_probs(
-                rlp, old_lp, mask if mask is not None else torch.ones_like(old_lp)
-            )
         if force_on_policy and in_loss_is:
             if rlp is None:
                 raise RuntimeError(
                     "rollout IS in the loss needs the batch's rollout_log_probs, "
                     "which this training batch does not carry"
                 )
+            is_mask = mask if mask is not None else torch.ones_like(old_lp)
+            # A 0.0 is a reported log-prob in a batch whose log-probs are known
+            # complete, and next to a score-centering head (which refuses a
+            # batch with an unreported position); otherwise it may be a gap.
+            if q_head0 is None and not in_loss_is["has_complete_rollout_log_probs"]:
+                rlp, unreported = fill_unreported_log_probs(rlp, old_lp, is_mask)
             ris, _ = rollout_is_weights(
                 old_lp - rlp,
-                mask if mask is not None else torch.ones_like(old_lp),
+                is_mask,
                 in_loss_is["rollout_is"],
                 in_loss_is["rollout_is_threshold"],
                 in_loss_is.get("rollout_is_seq_reduction", "sum"),

@@ -2,7 +2,9 @@
 
 GRPO with the trainer and the rollout engine on different machines. After each step the
 trainer broadcasts its weights to every rollout replica over RCCL with RoCE GPU Direct
-RDMA. The recipes follow LMSYS MILES RL (GRPO 32×8, global batch 256, no KL).
+RDMA. The recipes follow LMSYS MILES RL (GRPO 32×8, global batch 256, no KL). The
+DeepSeek-V4-Flash FP8 recipe at the end is the exception: trainer and rollout share the
+GPUs.
 
 ## Examples
 
@@ -73,4 +75,64 @@ build their own, from the ATOM repository root:
 docker build -f atomrl/examples/GRPO/docker/Dockerfile --target trainer -t qwen3-30b-a3b:trainer .
 docker build -f atomrl/examples/GRPO/docker/Dockerfile --target rollout -t qwen3-30b-a3b:rollout .
 docker build -f atomrl/examples/GRPO/docker/Dockerfile.dsv4 --target trainer -t dsv4-flash:trainer .
+```
+
+## DeepSeek-V4-Flash FP8, colocated
+
+FP8 training and ATOM FP8 rollout on the same 4×8 MI355X GPUs: GRPO with 64 prompts × 8,
+with R3 routing replay off (ATOM + R3 is fail-closed). The rollout loads the FP8 checkpoint
+as is; after each step the trainer quantizes its weights into the checkpoint's FP8 layout
+and sends them over CUDA IPC, and ATOM writes them without quantizing again. Between
+rollouts ATOM sleeps at level 1: it frees its KV cache and keeps its weights on the GPU,
+because it cannot reload DeepSeek-V4 FP8 weights it released.
+
+| Config | Rollout | Image |
+|---|---|---|
+| `configs/grpo_dsv4_fp8_atom_colocate.yaml` | ATOM FP8, TP=8 per node | `atomrl-dsv4:fp8-atom` |
+
+Build the image from the root of a clean ATOM checkout. At startup the trainer checks that
+every ATOM rank reports `checkpoint_format_weight_update`, and refuses a sleep level that
+would release weights a rank cannot reload.
+
+```bash
+docker build -f atomrl/examples/GRPO/docker/Dockerfile.dsv4-fp8-atom \
+  --build-arg ATOM_COMMIT=$(git rev-parse HEAD) -t atomrl-dsv4:fp8-atom .
+```
+
+The config reads the FP8 checkpoint from `$DATA_ROOT/models` and trains on DAPO-Math-17k
+and validates on AIME-2024 as published, the raw downloads in `$DATA_ROOT/raw` rather than
+the filtered copies of [Models and Data](../docs/03-data.md#31-download). Download them at
+these revisions. The checkpoint, `PeterYang12/DeepSeek-V4-Flash-FP8-vllm`, is
+`sgl-project/DeepSeek-V4-Flash-FP8` (revision `ae01d80c`), an FP8 re-packaging of
+`deepseek-ai/DeepSeek-V4-Flash`, with the three format fixes its model card lists: `wo_a`
+stored as FP8 with its block scales, an index that matches the shards, and `expert_dtype: fp8`;
+by the card, no weight value changed. The official checkpoint's FP4
+experts cannot take this recipe's checkpoint-format weight sync.
+
+```bash
+python3 - <<'PY'
+import os
+from huggingface_hub import snapshot_download
+D = os.environ["DATA_ROOT"]
+snapshot_download("PeterYang12/DeepSeek-V4-Flash-FP8-vllm",
+                  local_dir=f"{D}/models/DeepSeek-V4-Flash-FP8-vllm",
+                  revision="00b8a2bbe1e19262955af97732568401adcc97a2")
+snapshot_download("BytedTsinghua-SIA/DAPO-Math-17k", repo_type="dataset",
+                  local_dir=f"{D}/raw/DAPO-Math-17k",
+                  revision="65877096c24ffa7abc4e4fa5edb95cf3413a5674")
+snapshot_download("BytedTsinghua-SIA/AIME-2024", repo_type="dataset",
+                  local_dir=f"{D}/raw/AIME-2024",
+                  revision="aa49075e24ad594b79fdf0bdcefa735c2181be67")
+PY
+```
+
+Keep the image's `PYTORCH_ALLOC_CONF=expandable_segments:False` and `RCCL_MSCCL_ENABLE=0`
+when starting Ray on every node: expandable segments require `pidfd_getfd` for GPU IPC, and
+with MSCCL on, the rollout's device memory grows on every wake. With the four nodes in one Ray
+cluster and `DATA_ROOT` set on each node, run a one-step smoke test from the `atomrl`
+directory on the Ray head:
+
+```bash
+python3 -m atomrl.trainer.main \
+  --config examples/GRPO/configs/grpo_dsv4_fp8_atom_colocate.yaml num_training_steps=1
 ```

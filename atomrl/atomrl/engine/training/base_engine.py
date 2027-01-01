@@ -234,6 +234,25 @@ class BaseEngine:
     def release_runtime_caches(self) -> None:
         """Drop optional engine caches before the actor releases device memory."""
 
+    def offload_exported_params(self) -> None:
+        """Give back what ``get_per_tensor_param`` loaded onto the GPU to export.
+
+        The actor calls it after each consumer of the export (the IPC, RDMA and
+        safetensors senders, ``get_state_dict``) is done with the tensors, not
+        when the stream ends: an engine's tensors may be views of its own
+        buffers that a sender still reads after the last one is yielded. The
+        default does nothing, for engines whose export leaves nothing loaded.
+        """
+
+    def params_on_gpu(self) -> AbstractContextManager[None]:
+        """The parameters usable through ``module`` inside the ``with`` block,
+        for code that reads or writes them outside ``train_mode`` and
+        ``eval_mode`` (the actor's rank-local checkpoint save and load). The
+        default does nothing, for engines whose parameters stay usable where
+        they are kept; ``MegatronEngine`` reloads them with ``param_offload``,
+        since offloaded they are views of freed DDP storage."""
+        return nullcontext()
+
     def largest_export_tensor_bytes(self, keep_fp32: bool = False) -> int:
         """Bytes of the largest tensor ``get_per_tensor_param`` hands out, FP32
         counted as the BF16 it is sent as unless ``keep_fp32``: the floor of a

@@ -299,6 +299,15 @@ class LumenGroupedLinear(nn.Module):
     def get_extra_state(self):
         return self._empty_extra_state()
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # A dist checkpoint holds an extra state per GEMM, "_extra_state{i}" for
+        # i >= 1 (_sharded_state_dict_grouped splits it as Megatron's
+        # TEGroupedLinear does); this module keeps one, empty, so drop the others
+        # where TEGroupedLinear's merge_extra_states load hook merges them.
+        for gemm_idx in range(1, self.num_gemms):
+            state_dict.pop(f"{prefix}_extra_state{gemm_idx}", None)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def execute_deferred_wgrad(self):
         self._deferred_wgrad.execute()
 

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import sys
@@ -616,6 +617,7 @@ def test_actor_saves_distributed_draft_after_policy_shard(tmp_path, monkeypatch)
     worker.world_size = 2
     worker._draft_trainer = Draft()
     worker._engine = SimpleNamespace(
+        params_on_gpu=contextlib.nullcontext,
         module=nn.Linear(2, 2),
         optimizer=None,
         lr_scheduler=None,
@@ -642,6 +644,7 @@ def test_distributed_resume_rejects_policy_only_checkpoint(tmp_path, monkeypatch
     worker._draft_trainer = Draft()
     module = nn.Linear(2, 2)
     worker._engine = SimpleNamespace(
+        params_on_gpu=contextlib.nullcontext,
         module=module,
         optimizer=None,
         lr_scheduler=None,
@@ -738,7 +741,12 @@ def test_legacy_policy_only_checkpoint_warns_and_keeps_fresh_draft(
     worker.world_size = 1
     worker._draft_trainer = _trainer()
     module = nn.Linear(2, 2)
-    worker._engine = SimpleNamespace(module=module, optimizer=None, lr_scheduler=None)
+    worker._engine = SimpleNamespace(
+        module=module,
+        optimizer=None,
+        lr_scheduler=None,
+        params_on_gpu=contextlib.nullcontext,
+    )
     torch.save(module.state_dict(), tmp_path / "model_world_size_1_rank_0.pt")
     torch.save(
         {"global_step": 9, "lr_scheduler": None, "rng": {}},
@@ -764,7 +772,12 @@ def test_plain_run_checkpoint_resumes_into_cotraining_as_policy_only(
     worker.world_size = 1
     worker._draft_trainer = _trainer()
     module = nn.Linear(2, 2)
-    worker._engine = SimpleNamespace(module=module, optimizer=None, lr_scheduler=None)
+    worker._engine = SimpleNamespace(
+        module=module,
+        optimizer=None,
+        lr_scheduler=None,
+        params_on_gpu=contextlib.nullcontext,
+    )
     model_path = tmp_path / "model_world_size_1_rank_0.pt"
     extra_path = tmp_path / "extra_state_world_size_1_rank_0.pt"
     torch.save(module.state_dict(), model_path)
@@ -803,7 +816,12 @@ def test_commit_listing_a_draft_manifest_without_draft_files_is_refused(
     worker.world_size = 1
     worker._draft_trainer = _trainer()
     module = nn.Linear(2, 2)
-    worker._engine = SimpleNamespace(module=module, optimizer=None, lr_scheduler=None)
+    worker._engine = SimpleNamespace(
+        module=module,
+        optimizer=None,
+        lr_scheduler=None,
+        params_on_gpu=contextlib.nullcontext,
+    )
     model_path = tmp_path / "model_world_size_1_rank_0.pt"
     extra_path = tmp_path / "extra_state_world_size_1_rank_0.pt"
     torch.save(module.state_dict(), model_path)

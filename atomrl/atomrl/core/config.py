@@ -320,6 +320,10 @@ class MegatronConfig:
     build_optimizer: bool = True
     # Bind each Ray actor to CPUs on the NUMA node local to its assigned GPU.
     numa_affinity: bool = False
+    # megatron and megatron_lumen_dsv4 only, with the distributed optimizer:
+    # between passes, copy the parameters to pinned host memory and free the
+    # gradient storage (re-allocated and zeroed when a pass reloads it).
+    param_offload: bool = False
     # Optimizer CPU offload: move Adam states (exp_avg/exp_avg_sq) to CPU memory.
     # Frees ~2x model-size GPU memory at the cost of slower optimizer steps.
     optimizer_cpu_offload: bool = False
@@ -1355,6 +1359,22 @@ class WeightSyncConfig:
                 "one-step separated rollout; "
                 f"got backend={self.backend!r}, separated_one_step={separated_one_step}"
             )
+
+
+def is_checkpoint_format_sync(
+    generation_backend: str, is_fp8_quantized_on_trainer: bool
+) -> bool:
+    """Whether this run's weight sync sends the rollout checkpoint's own tensors.
+
+    True iff ``generation_backend`` is ``"atom"`` and the weight-sync copies are
+    quantized on the trainer (``WeightSyncConfig.resolve_fp8_quantize()``). An
+    ATOM rollout takes trainer-quantized FP8 weights only in the format of the
+    block-FP8 checkpoint it loaded (ATOM's ``is_checkpoint_format`` IPC update),
+    and such a sync has to resend every tensor of that checkpoint its load read.
+    ``weight_sync.enabled`` is not part of it: RLTrainer's setup checks the
+    format only with weight sync enabled, and without it no weights are sent.
+    """
+    return generation_backend == "atom" and is_fp8_quantized_on_trainer
 
 
 @dataclass

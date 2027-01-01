@@ -264,7 +264,7 @@ def test_validation_uses_configured_miles_sampling(monkeypatch) -> None:
     monkeypatch.setattr(
         math_reward,
         "compute_math_reward",
-        lambda responses, ground_truths: (
+        lambda responses, ground_truths, **_: (
             torch.ones(len(responses)),
             [{"acc": True}] * len(responses),
         ),
@@ -1388,6 +1388,31 @@ def test_the_ray_setup_picks_its_rollout_from_the_rollout_kind() -> None:
     assert ".transport" not in source
 
 
+@pytest.mark.parametrize(
+    ("rollout_lp", "has_complete"),
+    # A step without rollout log-probs is not marked complete.
+    [(torch.zeros(1), True), (None, False)],
+)
+@pytest.mark.parametrize("in_loss_rollout_is", [{"rollout_is": "token"}, None])
+def test_the_ray_step_marks_complete_rollout_log_probs_for_the_loss(
+    rollout_lp, has_complete, in_loss_rollout_is
+) -> None:
+    """The marker says whether the step has rollout log-probs, and in-loss
+    settings, when there are any, carry the same marker without being changed."""
+    trainer = object.__new__(RLTrainer)
+    trainer._in_loss_rollout_is = in_loss_rollout_is
+    before = None if in_loss_rollout_is is None else dict(in_loss_rollout_is)
+    expected = {"has_complete_rollout_log_probs": has_complete}
+    if in_loss_rollout_is is not None:
+        expected["in_loss_rollout_is"] = {
+            "rollout_is": "token",
+            "has_complete_rollout_log_probs": has_complete,
+        }
+    assert trainer._rollout_log_prob_meta(rollout_lp) == expected
+    # The trainer's own settings are not changed.
+    assert trainer._in_loss_rollout_is == before
+
+
 def test_the_ray_step_masks_rollout_log_probs_and_reports_the_fraction() -> None:
     """The helper's tests call it directly; this pins where the step uses it."""
     source = inspect.getsource(RLTrainer._train_with_ray_controller)
@@ -1494,6 +1519,72 @@ def test_a_prompt_that_fills_the_sequence_gets_an_empty_response(
         assert heads == [(0, 2), (1, 2)]
 
 
+def _ray_log_prob_trainer(results, use_atom=True) -> RLTrainer:
+    """A Ray rollout with calculate_log_probs on whose engine returns *results*."""
+    trainer = _trainer_with_policy(max_prompt_length=6, max_total_sequence_length=16)
+    trainer.config.policy.generation.vllm_cfg.calculate_log_probs = True
+    trainer._ray_use_atom = use_atom
+    trainer._ray_vllm_engine = SimpleNamespace(
+        is_sleeping=False, generate_tokens=lambda ids, sampling_params: results
+    )
+    trainer._ray_rollout_prompt_ids = lambda _prompts: [[1, 2, 3]]
+    trainer._tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer._device = torch.device("cpu")
+    return trainer
+
+
+@pytest.mark.parametrize("sampling_params", [None, {"logprobs": 0}])
+def test_rollout_log_probs_land_after_the_prompt(sampling_params) -> None:
+    """Params that ask for log-probs: the training rollout's own (None), or a
+    request with ``logprobs``."""
+    results = [
+        {"prompt_token_ids": [1, 2, 3], "token_ids": [7, 8], "logprobs": [-0.5, -1.5]}
+    ]
+    _, _, _, log_probs, _ = _ray_log_prob_trainer(results)._rollout_with_ray_vllm(
+        ["q"], 1, sampling_params=sampling_params
+    )
+    assert log_probs.tolist() == [[0.0, 0.0, -0.5, -1.5]]
+
+
+def test_an_empty_response_needs_no_log_probs() -> None:
+    results = [{"prompt_token_ids": [1, 2, 3], "token_ids": [], "logprobs": None}]
+    _, _, _, log_probs, _ = _ray_log_prob_trainer(results)._rollout_with_ray_vllm(
+        ["q"], 1
+    )
+    assert log_probs.tolist() == [[0.0, 0.0]]
+
+
+@pytest.mark.parametrize(
+    ("use_atom", "logprobs", "match"),
+    [
+        (True, None, "ATOM rollout returned no log-probs"),
+        (True, [-0.5], "ATOM rollout returned 1 log-probs"),
+        (False, None, "vLLM rollout returned no log-probs"),
+    ],
+)
+def test_missing_rollout_log_probs_are_refused_not_zeroed(
+    use_atom, logprobs, match
+) -> None:
+    """Zeros would read as probability 1 in TIS and in the rollout/trainer
+    comparison, on either rollout engine."""
+    results = [
+        {"prompt_token_ids": [1, 2, 3], "token_ids": [7, 8], "logprobs": logprobs}
+    ]
+    trainer = _ray_log_prob_trainer(results, use_atom=use_atom)
+    with pytest.raises(RuntimeError, match=f"{match} for 2 response tokens"):
+        trainer._rollout_with_ray_vllm(["q"], 1, sampling_params={"logprobs": 0})
+
+
+def test_requests_without_logprobs_do_not_expect_them() -> None:
+    """Validation passes its own sampling params without "logprobs"; the
+    rollout returns none."""
+    results = [{"prompt_token_ids": [1, 2, 3], "token_ids": [7, 8]}]
+    _, _, _, log_probs, _ = _ray_log_prob_trainer(results)._rollout_with_ray_vllm(
+        ["q"], 1, sampling_params={"temperature": 1.0, "top_p": 0.7}
+    )
+    assert log_probs is None
+
+
 def test_a_group_whose_prompt_fills_the_sequence_never_reaches_a_server() -> None:
     trainer = _trainer_with_policy(max_prompt_length=6, max_total_sequence_length=6)
     trainer._get_prompts_range = lambda _index, _n: (["fills"], ["gt"])
@@ -1530,14 +1621,15 @@ def test_a_group_whose_prompt_fills_the_sequence_never_reaches_a_server() -> Non
     assert [r["prompt_token_ids"] for r in assembled] == [[1] * 6] * 2
 
 
-@pytest.mark.parametrize("backend", ["auto", "rdma", "shared_folder"])
+@pytest.mark.parametrize("backend", ["rdma", "shared_folder"])
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("generation_backend", ["atom", "ATOM"])
-def test_ray_setup_rejects_atom_trainer_fp8_before_any_sync(
+def test_ray_setup_rejects_atom_trainer_fp8_off_cuda_ipc_before_any_sync(
     backend, legacy, generation_backend
 ) -> None:
     # check_setup is the one check: setup() runs it before the Ray rollout
-    # exists, so no weight sync repeats it.
+    # exists, so no weight sync repeats it. On the Ray HTTP rollout ATOM takes
+    # trainer-quantized FP8 only as a checkpoint-format sync over CUDA IPC.
     from atomrl.core.config import WeightSyncConfig
 
     trainer = _force_on_policy_trainer(**{"algorithm.force_on_policy_ratio": False})
@@ -1547,7 +1639,7 @@ def test_ray_setup_rejects_atom_trainer_fp8_before_any_sync(
     )
     trainer.config.weight_sync = WeightSyncConfig(backend=backend, **options)
     trainer._setup_ray_controller = lambda: pytest.fail("Ray setup started")
-    with pytest.raises(ValueError, match="trainer-side FP8"):
+    with pytest.raises(ValueError, match="checkpoint's format only: it goes over"):
         trainer.setup()
 
 
@@ -1620,6 +1712,9 @@ def test_atom_rdma_weight_group_only_when_weight_sync_is_enabled(
         def init_rdma_weight_group(self, actor_wg, **kwargs) -> None:
             groups.append(kwargs["group_name"])
 
+        def assert_workers_can_sleep(self, level) -> None:
+            pass
+
     monkeypatch.setattr(atom_ray_server, "ATOMReplicaManager", _Manager)
     monkeypatch.setattr(vllm_http_engine, "VLLMHttpEngine", lambda *a, **k: object())
     gen = cfg.policy.generation
@@ -1640,8 +1735,16 @@ def test_atom_sync_refuses_trainer_fp8_at_setup(path, legacy):
     cfg.weight_sync = WeightSyncConfig(
         fp8_quantize=legacy, fp8_quantization_location=None if legacy else "trainer"
     )
-    with pytest.raises(ValueError, match="trainer.*FP8"):
+    if path == "ray_http":
+        # There ATOM takes it in its checkpoint's format, over CUDA IPC only.
         check_setup(cfg, trainer._trainer_path)
+        cfg.weight_sync.backend = "rdma"
+        refusal = "checkpoint's format only: it goes over colocated CUDA IPC"
+    else:
+        refusal = "trainer-side FP8 quantization only on RLTrainer's Ray HTTP"
+    with pytest.raises(ValueError, match=refusal):
+        check_setup(cfg, trainer._trainer_path)
+    cfg.weight_sync.backend = "auto"
     cfg.weight_sync.enabled = False
     cfg.policy.generation.vllm_cfg.sleep_level = 1
     check_setup(cfg, trainer._trainer_path)
@@ -2278,13 +2381,20 @@ def test_shared_is_normalization_matches_unsharded_at_its_limits(tmp_path, level
     )
 
 
-def test_ray_step_keeps_original_positions_and_cleans_bypass_log_probs() -> None:
+@pytest.mark.parametrize("force_on_policy", [False, True])
+def test_ray_step_keeps_original_positions_and_cleans_bypass_log_probs(
+    force_on_policy,
+) -> None:
+    """With force_on_policy_ratio, the in-loss rollout IS settings reach the
+    update with the batch's marker."""
     from atomrl.core.config import AtomRLConfig
 
     cfg = AtomRLConfig()
     cfg.num_training_steps = 1
     cfg.controller.ray.enabled = True
-    cfg.algorithm.force_on_policy_ratio = False
+    cfg.algorithm.force_on_policy_ratio = force_on_policy
+    if force_on_policy:
+        cfg.quantization.rollout_correction.rollout_is = "token"
     cfg.policy.training_backend = "megatron_native"
     cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
     cfg.quantization.rollout_correction.bypass_mode = True
@@ -2316,8 +2426,15 @@ def test_ray_step_keeps_original_positions_and_cleans_bypass_log_probs() -> None
 
     def update(batch):
         updates.append(batch.meta["batch_num_tokens"])
-        assert torch.isfinite(batch["old_log_probs"]).all()
-        assert torch.equal(batch["old_log_probs"], batch["rollout_log_probs"])
+        # The Ray rollout returned log-probs for every response token.
+        assert batch.meta["has_complete_rollout_log_probs"] is True
+        if force_on_policy:
+            assert batch.meta["in_loss_rollout_is"]["rollout_is"] == "token"
+            assert batch.meta["in_loss_rollout_is"]["has_complete_rollout_log_probs"]
+        else:
+            assert "in_loss_rollout_is" not in batch.meta
+            assert torch.isfinite(batch["old_log_probs"]).all()
+            assert torch.equal(batch["old_log_probs"], batch["rollout_log_probs"])
         assert batch["response_mask"][0, 0] == 0
         return {}
 
@@ -3983,3 +4100,48 @@ def test_megatron_native_only_options_are_listed_once() -> None:
     assert actor_worker._NATIVE_ONLY_DEFAULTS == {
         name: default for name, (_, default) in declared(MegatronConfig).items()
     }
+
+
+def test_ray_clip_fractions_are_weighted_by_response_tokens_across_dp(
+    monkeypatch,
+) -> None:
+    """Both clip fractions are token-weighted with ppo_kl_tok; other metrics
+    stay averaged over ranks."""
+    from atomrl.core.protocol import DataProto
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ray",
+        SimpleNamespace(put=lambda value: value, get=lambda refs: refs),
+    )
+    outputs = [
+        {
+            "actor/pg_clipfrac": 1.0,
+            "actor/pg_clipfrac_lower": 0.0,
+            "ppo_kl_tok": 1.0,
+            "loss": 1.0,
+        },
+        {
+            "actor/pg_clipfrac": 0.0,
+            "actor/pg_clipfrac_lower": 0.5,
+            "ppo_kl_tok": 9.0,
+            "loss": 3.0,
+        },
+    ]
+    trainer = object.__new__(RLTrainer)
+    trainer._actor_wg = SimpleNamespace(
+        num_workers=2,
+        dp_rank_mapping=[0, 1],
+        call_single_async=lambda rank, method, batch: outputs[rank],
+        _collect_mask=None,
+    )
+    trainer.config = SimpleNamespace(
+        controller=SimpleNamespace(ray=SimpleNamespace(actor=SimpleNamespace()))
+    )
+    batch = DataProto(tensors={"input_ids": torch.ones(2, 3, dtype=torch.long)})
+
+    metrics = trainer._update_actor_with_ray(batch)
+
+    assert metrics["actor/pg_clipfrac"] == pytest.approx(0.1)
+    assert metrics["actor/pg_clipfrac_lower"] == pytest.approx(0.45)
+    assert metrics["loss"] == pytest.approx(2.0)

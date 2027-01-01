@@ -1409,10 +1409,10 @@ examples/GRPO/configs/grpo_qwen3_30b_a3b_vllm_ep8_longrun.yaml
 Ray 使用 `policy.generation_backend: atom` 和 `policy.generation.atom_cfg.transport: ray_http` 时才创建 `ATOMReplicaManager`。默认的 `fifo` 使用 `AtomEngine`。
 
 - 同卡部署需要副本内部 DP=1，actor 数必须能被 TP 整除，否则启动失败。8 个 actor 可以对应 8 个 TP=1 副本或 4 个 TP=2 副本。`weight_sync.backend: auto` 使用 ZMQ CUDA-IPC。
-- 每个 ATOM 副本只有一个接收端。副本首卡上的 actor 负责发送，其他 actor 仍参与权重收集。副本将每个桶分发到本组的 GPU。
+- 同步 BF16 权重时，每个 ATOM 副本只有一个接收端。副本首卡上的 actor 负责发送，其他 actor 仍参与权重收集。副本将每个桶分发到本组的 GPU。按检查点格式同步（见下）时，副本的每个 TP rank 各有一个接收端，每个 actor 发给自己所在 GPU 上的 TP rank。
 - 训练和生成分开部署时，显式选择 `shared_folder` 并挂载双方可见的目录，或在支持 RDMA 权重接收的引擎上显式选择 `rdma`。跨节点的 `auto` 回退路径需要 HTTP 重载接口，ATOM 管理器没有该接口。
 - 如需让 Ray ATOM 始终使用初始权重，设 `weight_sync.enabled: false`，并将 `policy.generation.vllm_cfg.sleep_level` 设为 `1` 或关闭 `enable_sleep_mode`。级别 1 只释放 KV 缓存。级别 2 会释放权重，禁用同步时无法恢复，启动检查会拒绝这个组合。
-- ATOM 接收未经训练端 FP8 量化的权重。如需在线量化，请在生成端配置。
+- ATOM 接收未经训练端 FP8 量化的权重，如需在线量化，请在生成端配置。唯一的例外是 `ray_http` 传输下的检查点格式同步：设 `weight_sync.fp8_quantization_location: trainer`，并且 ATOM 副本按原样加载块状 FP8 检查点（不做在线量化）、检查点里旁边带 `<name>.scale` 的 `<name>.weight` 都是 FP8 E4M3、其余 FP8 张量都是这种 `.scale`（配方加载的 FP8 DeepSeek-V4-Flash 检查点就是这样）时，ATOM 接收训练端按该检查点自身格式量化好的权重，只能走同卡 CUDA IPC（`weight_sync.backend: auto`，不用 `use_shm`）。`examples/GRPO/configs/grpo_dsv4_fp8_atom_colocate.yaml` 用的就是这种方式。
 
 ### A.2 部署形态
 

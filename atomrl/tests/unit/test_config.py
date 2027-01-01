@@ -25,6 +25,7 @@ from atomrl.core.config import (
     SpecDistillConfig,
     TrainingConfig,
     WeightSyncConfig,
+    is_checkpoint_format_sync,
 )
 from atomrl.core.config import MegatronConfig as CoreMegatronConfig
 from atomrl.core.config import (
@@ -35,6 +36,7 @@ from atomrl.core.types import AlgorithmName, GenerationBackend, TrainingBackend
 from atomrl.engine.training.config import MegatronConfig as TrainingMegatronConfig
 from atomrl.engine.training.config import TeacherConfig as TrainingTeacherConfig
 from atomrl.engine.training.config import VLLMConfig as TrainingVLLMConfig
+from atomrl.trainer.option_paths import TrainerPath, check_setup
 from omegaconf import OmegaConf
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +46,9 @@ DSV4_SMOKE_YAML = (
 )
 DSV4_LONGRUN_YAML = (
     REPO_ROOT / "examples" / "GRPO" / "configs" / "grpo_dsv4_flash_vllm_longrun.yaml"
+)
+DSV4_FP8_ATOM_YAML = (
+    REPO_ROOT / "examples" / "GRPO" / "configs" / "grpo_dsv4_fp8_atom_colocate.yaml"
 )
 KIMI_K25_CONFIG_DIR = (
     REPO_ROOT / "examples" / "SDDD" / "Kimi_K25_SDDD_MI350_ATOM" / "configs"
@@ -579,6 +584,23 @@ def test_weight_sync_fp8_location_requires_a_quantizing_backend_and_fp8_rollout(
             config.validate_fp8_quantization_location(rollout_quantization)
 
 
+@pytest.mark.parametrize(
+    ("generation_backend", "is_fp8_quantized_on_trainer", "expected"),
+    [
+        ("atom", True, True),
+        ("atom", False, False),
+        ("vllm", True, False),
+    ],
+)
+def test_only_an_atom_rollout_of_trainer_quantized_fp8_syncs_in_checkpoint_format(
+    generation_backend, is_fp8_quantized_on_trainer, expected
+) -> None:
+    assert (
+        is_checkpoint_format_sync(generation_backend, is_fp8_quantized_on_trainer)
+        is expected
+    )
+
+
 def test_weight_sync_fp8_location_accepts_valid_and_legacy_configs() -> None:
     WeightSyncConfig(
         backend="rdma",
@@ -642,6 +664,20 @@ def test_ray_controller_config_overrides() -> None:
     assert cfg.controller.ray.ref.dispatch_mode == "rank_zero"
     assert cfg.controller.ray.fuse_actor_ref is True
     assert cfg.controller.ray.topology_map["actor"] == "actor"
+
+
+def test_dsv4_fp8_atom_colocate_recipe() -> None:
+    cfg = AtomRLConfig.from_yaml(DSV4_FP8_ATOM_YAML)
+
+    assert cfg.reward.scorer == "dapo"
+    assert cfg.policy.generation_backend == "atom"
+    assert cfg.quantization.training.fp8 == "e4m3"
+    assert cfg.weight_sync.resolve_fp8_quantize() is True
+    assert cfg.moe.r3.enabled is False
+    # ATOM refuses a level-2 sleep for DeepSeek-V4 FP8: it cannot reload the weights.
+    assert cfg.policy.generation.vllm_cfg.enable_sleep_mode is True
+    assert cfg.policy.generation.vllm_cfg.sleep_level == 1
+    check_setup(cfg, TrainerPath("rl", rollout="ray_http"))
 
 
 def test_dsv4_smoke_disables_vllm_custom_all_reduce() -> None:

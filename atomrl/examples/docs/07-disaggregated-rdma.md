@@ -1433,10 +1433,10 @@ deployment above uses vLLM + RCCL/RoCE RDMA.
 Ray uses `ATOMReplicaManager` with `policy.generation_backend: atom` and `policy.generation.atom_cfg.transport: ray_http`. The default `fifo` transport uses `AtomEngine`.
 
 - Colocated replicas require internal DP=1. Setup rejects an actor count that is not divisible by TP. Eight actors can serve eight TP=1 replicas or four TP=2 replicas. The `auto` backend uses ZMQ CUDA-IPC.
-- Each ATOM replica exposes one receiver. The actor on its first GPU sends buckets while the other actors still participate in weight gathering. The replica distributes each bucket across its GPUs.
+- For BF16 weights, each ATOM replica exposes one receiver. The actor on its first GPU sends buckets while the other actors still participate in weight gathering. The replica distributes each bucket across its GPUs. A checkpoint-format sync (below) opens one receiver per TP rank instead, and every actor sends to the TP rank on its own GPU.
 - For separate training and rollout workers, explicitly select `shared_folder` with a directory accessible to both groups, or select `rdma` with an engine that supports the RDMA weight receiver. The cross-node `auto` fallback needs HTTP reload, which the ATOM manager does not implement.
 - To keep the initial Ray ATOM rollout weights, set `weight_sync.enabled: false` and either set `policy.generation.vllm_cfg.sleep_level: 1` or disable `enable_sleep_mode`. Level 1 releases only the KV cache. Level 2 discards the weights and requires synchronization, so setup rejects it when sync is off.
-- Send weights to ATOM without trainer-side FP8 quantization. Configure online quantization on the rollout side if needed.
+- Send weights to ATOM without trainer-side FP8 quantization, or configure online quantization on the rollout side. The one exception is a checkpoint-format sync on the `ray_http` transport: with `weight_sync.fp8_quantization_location: trainer`, an ATOM replica that serves a block-FP8 checkpoint as is (no online quantization), where each `<name>.weight` with a `<name>.scale` beside it is FP8 E4M3 and every other FP8 tensor is such a `.scale` (as in the FP8 DeepSeek-V4-Flash checkpoint the recipe loads), takes the trainer's weights quantized into that checkpoint's own layout, over colocated CUDA IPC only (`weight_sync.backend: auto`, no `use_shm`). `examples/GRPO/configs/grpo_dsv4_fp8_atom_colocate.yaml` uses it.
 
 ### A.2 Deployment topology
 
