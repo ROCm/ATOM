@@ -165,14 +165,14 @@ def _head_first_windows(start: int, end: int, size: int) -> list[range]:
     return [range(low, min(end, low + size)) for low in range(start, end, size)]
 
 
-def _chunk_ends(indices: range, chunk: int, tail_tokens: int) -> list[int]:
-    """Where each chunk of ``indices`` ends in tokens; the last ends
-    ``tail_tokens`` into its chunk when it is a prompt tail's object
-    (``ATOM_STORE_PROMPT_TAIL``), packed as a chunk of that many tokens."""
-    ends = [(index + 1) * chunk for index in indices]
-    if tail_tokens and ends:
-        ends[-1] += tail_tokens - chunk
-    return ends
+def _tail_end(indices: range, chunk: int, tail_tokens: int) -> dict[str, int]:
+    """``tail_end`` for a copy whose last chunk of ``indices`` is a prompt
+    tail's object (``ATOM_STORE_PROMPT_TAIL``): where its tokens end. The chunk
+    is packed as one of that many blocks; its range and reports stay whole.
+    Empty when the chunks are whole."""
+    if not tail_tokens or not indices:
+        return {}
+    return {"tail_end": indices[-1] * chunk + tail_tokens}
 
 
 def _held_runs(window: range, held: list[bool]) -> list[tuple[range, bool]]:
@@ -821,9 +821,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             gpu_connector.batched_from_gpu(
                                 slots,
                                 [index * chunk for index in segment],
-                                _chunk_ends(segment, chunk, tail_tokens),
+                                [(index + 1) * chunk for index in segment],
                                 block_ids=req.block_ids,
                                 producer_event=producer_event,
+                                **_tail_end(segment, chunk, tail_tokens),
                             )
                 except BaseException:
                     self._release_once_device_idle(pool, slots)
@@ -1072,8 +1073,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     gpu_connector.batched_to_gpu(
                         slots,
                         [index * chunk for index in window],
-                        _chunk_ends(window, chunk, tail_tokens),
+                        [(index + 1) * chunk for index in window],
                         block_ids=req.block_ids,
+                        **_tail_end(window, chunk, tail_tokens),
                     )
             except BaseException:
                 self._release_once_device_idle(pool, slots)
@@ -1250,8 +1252,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         offsets = range(len(window))
         groups = self._gpu_connector._ranges_to_block_ids(
             [offset * chunk for offset in offsets],
-            _chunk_ends(offsets, chunk, tail_tokens),
+            [(offset + 1) * chunk for offset in offsets],
             block_ids=block_ids,
+            **_tail_end(offsets, chunk, tail_tokens),
         )
         owner = codec.prepare_block_id_groups(
             [groups], device=codec.device, stream=stream

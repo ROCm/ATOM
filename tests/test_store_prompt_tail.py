@@ -372,6 +372,22 @@ def test_the_image_at_a_tail_end_is_found_with_it(cluster, tail_scheduler):
     assert backend.take_found_images("1") == [h]
 
 
+def test_a_lookup_also_asks_for_the_images_at_tails_the_hit_has_passed(tail_scheduler):
+    """Those the engine knows of: their leases are renewed and their residency
+    confirmed by every prompt that passes them, as at a chunk boundary."""
+    scheduler = tail_scheduler()
+    probe = scheduler._lookup_client.backend.image_probe
+    seq = _tail_seq(1, 60)
+    chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 14, -1)
+    grid = chain[1::2]
+    assert probe.keys(seq)[0] == grid
+    scheduler._block_manager.state_offload.note_stored(chain[4])  # at 20 tokens
+    hashes, image_keys = probe.keys(seq)
+    assert hashes == [*grid[:2], chain[4], *grid[2:]] and len(image_keys) == len(hashes)
+    probe.skip = {chain[4]: None}  # superseded: asked for no more
+    assert probe.keys(seq)[0] == grid
+
+
 def test_a_tail_hit_is_answered_as_it_is_and_forgotten_on_the_next_answer(
     cluster, tail_scheduler
 ):

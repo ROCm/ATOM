@@ -104,7 +104,9 @@ class FakeGPUConnector:
     def pattern(block: int) -> bytes:
         return bytes((block * 7 + i) % 251 for i in range(BYTES_PER_BLOCK))
 
-    def batched_from_gpu(self, slots, starts, ends, *, block_ids, producer_event=None):
+    def batched_from_gpu(
+        self, slots, starts, ends, *, block_ids, producer_event=None, tail_end=0
+    ):
         self.calls.append(("from", list(starts)))
         self.events.append(producer_event)
         if self.fail_from:
@@ -112,7 +114,8 @@ class FakeGPUConnector:
         for slot, start, end in sorted(
             zip(slots, starts, ends, strict=True), key=lambda item: -item[1]
         ):
-            blocks = block_ids[start // BLOCK : end // BLOCK]
+            cut = min(end, tail_end) if tail_end else end
+            blocks = block_ids[start // BLOCK : cut // BLOCK]
             data = b"".join(self.kv.get(b, self.pattern(b)) for b in blocks)
             # A chunk of fewer blocks (a prompt tail's) fills the slot's start.
             slot.tensor[: len(data)].copy_(
@@ -121,13 +124,14 @@ class FakeGPUConnector:
             if self._operation is not None and self.source_safe is not None:
                 self.source_safe(SaveSourceGroupId(self._operation, ((start, end),)))
 
-    def batched_to_gpu(self, slots, starts, ends, *, block_ids):
+    def batched_to_gpu(self, slots, starts, ends, *, block_ids, tail_end=0):
         self.calls.append(("to", list(starts)))
         if self.fail_to:
             raise RuntimeError("unpack failed")
         for slot, start, end in zip(slots, starts, ends, strict=True):
             data = slot.tensor.numpy().tobytes()
-            for i, block in enumerate(block_ids[start // BLOCK : end // BLOCK]):
+            cut = min(end, tail_end) if tail_end else end
+            for i, block in enumerate(block_ids[start // BLOCK : cut // BLOCK]):
                 self.kv[block] = data[i * BYTES_PER_BLOCK : (i + 1) * BYTES_PER_BLOCK]
 
     def close(self):

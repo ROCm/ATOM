@@ -583,6 +583,10 @@ class BlockGPUConnector:
         if block_ids is None:
             raise ValueError("ATOM LMCache connector requires block_ids")
         all_block_ids = [int(bid) for bid in block_ids]
+        # A KV store's prompt tail (`LMCacheReqMeta.tail_tokens`): its chunk's
+        # blocks up to the tail alone; the range, and what reports it, stay whole.
+        if tail_end := kwargs.get("tail_end"):
+            ends = [min(end, tail_end) for end in ends]
         return [
             self._range_block_ids(all_block_ids, start, end)
             for start, end in zip(starts, ends, strict=True)

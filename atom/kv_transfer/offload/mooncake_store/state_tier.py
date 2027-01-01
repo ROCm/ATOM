@@ -18,7 +18,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import Future
 from functools import partial
 from types import MappingProxyType
@@ -269,6 +269,10 @@ class StoreImageProbe:
         # Retired images (either rule's `SupersededImages.retired`): never asked,
         # so a lookup neither renews their lease nor finds them again.
         self.skip: Mapping[int, object] = {}
+        # ``ATOM_STORE_PROMPT_TAIL``: the engine's images (`StateOffloadIndex.hashes`).
+        # Those at prompt tails lie between the boundaries; one the hit has passed
+        # is asked for too, so its lease is renewed and its residency confirmed.
+        self.known: Collection[int] = ()
 
     def keys(self, seq, hit_tokens: int | None = None) -> tuple[list[int], list[str]]:
         """The candidate boundaries' prefix hashes, shallowest first, and
@@ -285,7 +289,13 @@ class StoreImageProbe:
         # The engine's chain (`BlockManager._chain_to`), off its caches: this
         # runs on the lookup thread.
         chain = chained_block_hashes(seq.token_ids, hbs, 0, last, seq.cache_seed)
-        hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
+        if self.known:
+            chain = [
+                h for i, h in enumerate(chain, 1) if i % step == 0 or h in self.known
+            ]
+        else:
+            chain = chain[step - 1 :: step]
+        hashes = [h for h in chain if h not in self.skip]
         return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
 
     def keys_at(
@@ -1216,6 +1226,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         )
         self._lookup_client.backend.image_probe = probe
         probe.skip = self._retired
+        if self._prompt_tail:
+            probe.known = index.hashes
 
     def _bind_prompt_tail(self, block_manager) -> None:
         """``ATOM_STORE_PROMPT_TAIL``: prompt-end anchors stay on the hash
