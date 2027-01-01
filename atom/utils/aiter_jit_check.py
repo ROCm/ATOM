@@ -17,10 +17,11 @@ build is not reported (file mtimes would catch it, but would flag every module o
 JIT dir older than a fresh clone). A clean source whose mtime is older than its commit
 (built, then committed; a shallow update that left it alone) is dated by that mtime.
 Read-only: only the build entries' `srcs` are evaluated, nothing is rebuilt, moved or
-changed. Not checked: an AITER without a git checkout (installed in an image); a
+changed. An AITER without a git checkout (installed in an image) is not checked. A
 module with a source git cannot date (git-ignored, in a submodule such as
-composable_kernel, or outside the checkout); a module whose build runs a generator
-(``blob_gen_cmd``), whose output is not dated, unless a dated source shows it stale.
+composable_kernel, or outside the checkout), or whose build runs a generator
+(``blob_gen_cmd``), whose output is not dated, is reported when a dated source shows
+it stale, and is otherwise not checked.
 Listing the modules' sources and the three git calls for all of them share a time
 budget; what it leaves unchecked is counted in the summary log line.
 """
@@ -84,8 +85,8 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
     git checkout `root` -- a source's time is its last commit's (its mtime if older),
     or its mtime alone where it has uncommitted changes; `checked` how many of the
     `total` modules were compared. `srcs_of(name)`: the module's source paths, None if
-    unknown. A module with a source git has no date for is not checked, nor one named
-    in `generated` (built from a generator's output too) unless it is stale. The
+    unknown. A module with a source git has no date for, or one named in `generated`
+    (built from a generator's output too), is checked only when it is stale. The
     listing and the git calls stop at `budget` seconds; comparing their output does
     not."""
     deadline = time.monotonic() + budget
@@ -153,12 +154,13 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
     stale, checked = [], 0
     for name, (so, paths) in modules.items():
         times = [newest(p) for p in paths]
-        if None in times:  # ignored, in a submodule or outside: it could be newer
-            continue
-        built, latest = os.path.getmtime(so), max(times)
+        dated = [t for t in times if t is not None]
+        built, latest = os.path.getmtime(so), max(dated, default=0)
         if latest > built:
             stale.append((name, built, latest))
-        elif name in generated:  # the generator's output is not dated
+        # a source git has no date for (ignored, in a submodule or outside), or a
+        # generator's output, could be newer: not checked unless shown stale above
+        elif None in times or name in generated:
             continue
         checked += 1
     return stale, checked, len(sos)

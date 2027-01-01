@@ -82,9 +82,10 @@ def test_stale_modules(tmp_path, caplog):
     assert _stale(jit, root, srcs)[0] == [(n, T + 3000) for n, _ in both]
     os.utime(src, (T + 2400,) * 2)
     assert _stale(jit, root, srcs) == ([], 2, 3)
-    # a module with a source outside the checkout is not checked
-    out = srcs | {"module_u": [str(src), str(outside)]}
-    assert _stale(jit, root, out) == ([], 2, 3)
+    # a source outside the checkout: reported if a dated one shows it stale, else
+    # not checked
+    out = srcs | {n: [str(src), str(outside)] for n in ("module_u", "module_new")}
+    assert _stale(jit, root, out) == ([("module_u", T + 2400)], 2, 3)
     assert _stale(jit, root, {"module_old": [str(outside)]}) == ([], 0, 3)
     # no budget: no module's sources asked for, nothing compared
     asked = []
