@@ -134,8 +134,8 @@ class KvLayout(Protocol):
 
 @dataclass(frozen=True)
 class ShuffleLayout:
-    """The dtype-wide SHUFFLE cache every MHA model but MiniMax-M3's MXFP4 sparse
-    layers uses."""
+    """The dtype-wide SHUFFLE cache every MHA model uses, but for MiniMax-M3's sparse
+    layers with MXFP4 or NVFP4 K/V."""
 
     kv_dtype: torch.dtype
     tag = ""

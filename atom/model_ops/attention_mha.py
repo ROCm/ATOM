@@ -1390,7 +1390,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         )
         # The selection's block-table shape follows the KV layout: one page-128 page a
         # block for MXFP4 KV and the NVFP4 K/V pool, the page-16 SHUFFLE defaults
-        # otherwise.
+        # otherwise. The parallel prefill selector needs the larger table of those
+        # (`parallel_prefill_selector_wins`), so it never runs for the pool.
         self._select_page_kwargs = {}
         if envs.ATOM_M3_SPARSE_KV_NVFP4:  # under --kv-cache-dtype fp8
             self.kv_layout = TOKEN_NVFP4
@@ -1947,7 +1948,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 self.local_blocks,
                 self.num_kv_heads,
                 self.scale,
-                # the NVFP4 attention reads the logical block ids, no page-16 table
+                # --kv-cache-dtype nvfp4 reads the logical block ids, no table
                 emit_sparse_block_table=not nvfp4,
                 n_valid_column_per_row=sparse_metadata.n_valid_column_per_row,
                 index_scorer=self._index_scorer(sparse_metadata),
@@ -2176,7 +2177,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             self.init_blocks,
             self.local_blocks,
             max_query_len,
-            # the NVFP4 attention reads the logical block ids, no page-16 table
+            # --kv-cache-dtype nvfp4 reads the logical block ids, no table
             emit_sparse_block_table=self.kv_cache_dtype != "nvfp4",
             **self._select_page_kwargs,
         )
