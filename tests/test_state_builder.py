@@ -248,8 +248,8 @@ def test_the_rings_end_a_single_allocation(runner_module, monkeypatch, single):
     assert pool.numel() == 1024 + (rings.pool_bytes(rings.entries) if single else 0)
     assert len(tensors.slot_regions) == 4  # K and V of two layers
     for ring in tensors.slot_regions:
-        assert not start <= ring.base_addr < start + 1024
-        assert (start < ring.base_addr + ring.total_bytes <= end) is single
+        a, b = ring.base_addr, ring.base_addr + ring.total_bytes
+        assert start + 1024 <= a and b <= end if single else b <= start or end <= a
 
 
 @pytest.mark.parametrize("window_state", [True, False])
