@@ -110,6 +110,7 @@ def test_join_is_once_per_stage_and_consume_does_not_repeat_external_wait():
 
     staging = VllmEngramStaging.__new__(VllmEngramStaging)
     staging.host = SimpleNamespace(_tp_group=None)
+    staging.collective = None
     staging.done = {0: object()}
     for name in (
         "_snapshot",
