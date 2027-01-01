@@ -572,6 +572,15 @@ def _retire_pool(pool) -> None:
         TokenGraph._pool = None
 
 
+def prefill_token_buckets(limit: int) -> list[int]:
+    """The prefill buckets to record: those of `ATOM_TOKEN_GRAPH_SIZES` a step
+    of ``limit`` tokens can fill, largest first (`TokenGraph`: the first
+    recording sizes every bucket's input)."""
+    return sorted(
+        {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
+    )
+
+
 class TokenGraph:
     """A module's forward recorded once per token bucket.
 

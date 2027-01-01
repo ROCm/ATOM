@@ -13,7 +13,7 @@ attention with ``selected_rows`` is
 tests/gpu/test_qwen4_exp_mtp_prefill_last_rows.py.
 """
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -424,6 +424,7 @@ def test_a_claiming_drafters_mid_step_runs_its_head(m):
     p = SimpleNamespace(
         model=drafter, _draft_returns_head_input=True, _reuse_step_buffers=True
     )
+    p._draft_ids = MethodType(proposer_cls._draft_ids, p)
     rows, running_bs = 4, 3
     state_in = torch.randn(rows, 4)
     fwd_out = proposer_cls._step_forward(
