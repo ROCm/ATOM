@@ -1,7 +1,5 @@
-//! The Mooncake Stores the workers offload to: one source per store a model's workers
-//! report alike, read by every worker that reports it so, and one per store the router
-//! is told of (`--kv-storage-source`), read by the model's workers it names, while their
-//! engines hash their blocks as its rule does.
+//! The Mooncake Stores the workers offload to, one source per store a model's
+//! workers report alike, read by every worker that reports it so.
 
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
@@ -11,13 +9,10 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use super::{
-    check::{self, Checks, RuleCheck, Written},
     keys,
-    lookup::{Lookups, Read, Rule},
+    lookup::{Lookups, Read},
     mooncake::{self, KeyState},
-    vllm_keys::VllmBlockRule,
 };
-use crate::kv_events::{model::StoredBlock, ChainWatch};
 
 const MOONCAKE_STORE: &str = "mooncake_store";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -51,132 +46,18 @@ impl OffloadReport {
     }
 }
 
-/// A store the router is told of, `--kv-storage-source`: one its workers do not report,
-/// as the store of a vLLM engine's Mooncake Store connector.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StorageSourceConfig {
-    /// The source's name in `/kv_storage/sources` and in the metrics.
-    pub id: String,
-    /// The model whose workers read the store.
-    pub model: String,
-    pub backend: StorageBackend,
-    pub key_rule: KeyRule,
-    /// The workers that read the store, by URL; `*` stands for any run of characters.
-    pub readers: Vec<String>,
-}
-
-/// Where a declared store is asked what it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StorageBackend {
-    /// The admin service of each of the store's pool masters, as `http://host:port`.
-    MooncakeAdmin(Vec<String>),
-}
-
-/// How a declared store's writer keys what it writes.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KeyRule {
-    /// The blocks of vLLM's Mooncake Store connector.
-    VllmBlock(VllmBlockRule),
-}
-
-impl StorageSourceConfig {
-    /// Why the source cannot be read, if it cannot.
-    pub fn check(&self) -> Result<(), String> {
-        let named = |name: &str| (1..=64).contains(&name.len());
-        if !named(&self.id) || self.model.is_empty() {
-            return Err("id must hold 1 to 64 bytes, and model be set".into());
-        }
-        let StorageBackend::MooncakeAdmin(admins) = &self.backend;
-        let http = |admin: &String| admin.starts_with("http://") || admin.starts_with("https://");
-        if !(1..=64).contains(&admins.len()) || !admins.iter().all(http) {
-            return Err("backend.mooncake_admin must list 1 to 64 http(s) URLs".into());
-        }
-        if !(1..=1024).contains(&self.readers.len()) {
-            return Err("readers must list 1 to 1024 worker URLs or patterns".into());
-        }
-        let KeyRule::VllmBlock(rule) = &self.key_rule;
-        rule.check()
-            .map_err(|e| format!("key_rule.vllm_block: {e}"))
-    }
-}
-
-/// Whether `text` is `pattern`, each `*` of which stands for any run of characters.
-fn glob(pattern: &str, text: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or_default();
-    let Some(mut rest) = text.strip_prefix(first) else {
-        return false;
-    };
-    let Some(last) = parts.next_back() else {
-        return rest.is_empty();
-    };
-    for part in parts {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    rest.ends_with(last)
-}
-
 /// A store as `/kv_storage/sources` shows it.
 #[derive(Debug, Clone, Serialize)]
 pub struct StorageSource {
     pub id: String,
     pub model_id: String,
     #[serde(flatten)]
-    pub store: Store,
+    pub report: OffloadReport,
+    /// Whether the router computes the reported `chain_check`, and so the engine's keys.
+    pub chain_check_passed: bool,
     pub readers: BTreeSet<String>,
     #[serde(skip)]
     lookups: Arc<Lookups>,
-    /// A declared store's rule against its readers' chains; a reported one has none.
-    #[serde(skip)]
-    checks: Arc<Checks>,
-}
-
-/// What a source reads: a store as its readers report it, or as the router is told.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum Store {
-    Reported {
-        #[serde(flatten)]
-        report: OffloadReport,
-        /// Whether the router computes the reported `chain_check`, and so the engine's keys.
-        chain_check_passed: bool,
-    },
-    /// It stays when no worker reads it: the next worker a pattern names does.
-    Declared {
-        backend: StorageBackend,
-        key_rule: KeyRule,
-        /// The patterns of the workers that read it.
-        reader_patterns: Vec<String>,
-    },
-}
-
-impl StorageSource {
-    /// Whether the store is asked for `worker`: it reads the store, and its engine has
-    /// not hashed the latest chain it started otherwise than a declared store's rule.
-    fn asked_for(&self, worker: &str) -> bool {
-        self.readers.contains(worker) && !self.checks.disagrees(worker)
-    }
-
-    /// The store's pools, each as `/kv_storage/sources` names it and its admin service.
-    fn pools(&self, admin_port: u16) -> Vec<(String, String)> {
-        match &self.store {
-            Store::Reported { report, .. } => (report.masters.iter())
-                .map(|master| (master.clone(), mooncake::admin_url(master, admin_port)))
-                .collect(),
-            Store::Declared { backend, .. } => {
-                let StorageBackend::MooncakeAdmin(admins) = backend;
-                // The lookup appends its path: a trailing slash would double it.
-                let admin = |admin: &String| admin.trim_end_matches('/').to_string();
-                (admins.iter().map(|url| (url.clone(), admin(url)))).collect()
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,10 +67,6 @@ pub struct StorageSourceStatus {
     /// Open after lookups failed in a row: requests skip the store meanwhile.
     pub breaker_open: bool,
     pub last_lookup_us: Option<u64>,
-    /// Of a declared store: its rule against the block hashes of its readers' engines,
-    /// and the store asked for what they stored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rule_check: Option<RuleCheck>,
     pub pools: Vec<PoolStatus>,
 }
 
@@ -198,8 +75,7 @@ pub struct StorageSourceStatus {
 pub struct PoolStatus {
     pub master: String,
     pub admin: String,
-    /// Whether the pool holds ATOM's taint key, so that an ATOM engine loads nothing from
-    /// it. A vLLM engine's loads do not read the key, nor do a declared store's lookups.
+    /// Whether the pool holds ATOM's taint key, so that the engine loads nothing from it.
     pub tainted: Option<bool>,
     pub error: Option<String>,
 }
@@ -224,8 +100,7 @@ impl StorageSources {
         }
     }
 
-    /// Makes `worker` a reader of the store `offload` reports, and of no other it read
-    /// before: it joins the declared stores that name it again with `join`.
+    /// Makes `worker` a reader of the store `offload` reports, and of no other.
     pub fn add(&self, worker: &str, model_id: &str, offload: &OffloadReport) {
         let mut sources = self.sources.lock();
         remove_reader(&mut sources, worker);
@@ -246,11 +121,8 @@ impl StorageSources {
         report.masters.sort();
         report.masters.dedup();
         // The whole report: a reader's load policy and self-check are its own.
-        let same = |source: &&mut StorageSource| {
-            let reported =
-                matches!(&source.store, Store::Reported { report: of, .. } if *of == report);
-            source.model_id == model_id && reported
-        };
+        let same =
+            |source: &&mut StorageSource| source.model_id == model_id && source.report == report;
         if let Some(source) = sources.iter_mut().find(same) {
             source.readers.insert(worker.into());
             return;
@@ -266,61 +138,11 @@ impl StorageSources {
         sources.push(StorageSource {
             id,
             model_id: model_id.into(),
-            store: Store::Reported {
-                report,
-                chain_check_passed,
-            },
+            report,
+            chain_check_passed,
             readers: BTreeSet::from([worker.into()]),
             lookups: Arc::default(),
-            checks: Arc::default(),
         });
-    }
-
-    /// Adds a store the router is told of, which no worker reads yet. One whose id is
-    /// taken, or that `check` refuses, is left out.
-    pub fn declare(&self, config: &StorageSourceConfig) {
-        let mut sources = self.sources.lock();
-        let taken = sources.iter().any(|source| source.id == config.id);
-        if let Some(why) = config
-            .check()
-            .err()
-            .or(taken.then(|| "its id is taken".into()))
-        {
-            warn!(id = %config.id, why, "Not reading a declared store");
-            return;
-        }
-        info!(id = %config.id, model = %config.model, "Reading a declared store");
-        sources.push(StorageSource {
-            id: config.id.clone(),
-            model_id: config.model.clone(),
-            store: Store::Declared {
-                backend: config.backend.clone(),
-                key_rule: config.key_rule.clone(),
-                reader_patterns: config.readers.clone(),
-            },
-            readers: BTreeSet::new(),
-            lookups: Arc::default(),
-            checks: Arc::default(),
-        });
-    }
-
-    /// Makes `worker` a reader of every declared store of its model that names it, beside
-    /// the store it reports, if any: a pattern matches its URL, or the URL a DP rank's
-    /// `url@rank` is of.
-    pub fn join(&self, worker: &str, model_id: &str) {
-        let base = worker.rsplit_once('@').map_or(worker, |(base, _)| base);
-        for source in self.sources.lock().iter_mut() {
-            let Store::Declared {
-                reader_patterns, ..
-            } = &source.store
-            else {
-                continue;
-            };
-            let named = |pattern: &String| glob(pattern, worker) || glob(pattern, base);
-            if source.model_id == model_id && reader_patterns.iter().any(named) {
-                source.readers.insert(worker.into());
-            }
-        }
     }
 
     pub fn remove(&self, worker: &str) {
@@ -328,17 +150,14 @@ impl StorageSources {
     }
 
     /// The tokens of `tokens` each worker's engine reports cached, given the tokens its
-    /// device cache holds, after it loads what it will from the stores it reads, if any:
-    /// of a worker that reads several, the one it reports and those declared that name
-    /// it, the most any of them gives it. None where none of them answers. Every store is
-    /// asked once a call, all at once: a request routed again, as on a retry, asks again.
-    /// A declared store is not asked for a reader whose engine hashes its blocks
-    /// otherwise than the store's rule: it counts as reading none.
+    /// device cache holds, after it loads what it will from the store it reads, if any;
+    /// None where that store does not answer. Every store is asked once a call, all at
+    /// once: a request routed again, as on a retry, asks again.
     pub async fn cached_tokens(&self, tokens: &[u32], workers: &[(&str, u32)]) -> Vec<Option<u32>> {
         let reads: Vec<(Read, Vec<usize>)> = (self.sources.lock().iter())
             .filter_map(|source| {
                 let readers: Vec<usize> = (0..workers.len())
-                    .filter(|&i| source.asked_for(workers[i].0))
+                    .filter(|&i| source.readers.contains(workers[i].0))
                     .collect();
                 (!readers.is_empty()).then(|| (self.read(source), readers))
             })
@@ -355,38 +174,22 @@ impl StorageSources {
         let prompt = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
         let mut cached: Vec<Option<u32>> =
             workers.iter().map(|&(_, device)| Some(device)).collect();
-        let mut answered = vec![false; workers.len()];
         for ((read, readers), held) in reads.iter().zip(held) {
             for &i in readers {
-                let answer = held.map(|held| read.cached(held, prompt, workers[i].1));
-                // An answer counts above none, so one store that fails leaves the others'.
-                cached[i] = match std::mem::replace(&mut answered[i], true) {
-                    true => cached[i].max(answer),
-                    false => answer,
-                };
+                cached[i] = held.map(|held| read.cached(held, prompt, workers[i].1));
             }
         }
         cached
     }
 
     fn read(&self, source: &StorageSource) -> Read {
-        let (rule, readable) = match &source.store {
-            Store::Reported {
-                report,
-                chain_check_passed,
-            } => (Rule::Atom(report.clone()), *chain_check_passed),
-            Store::Declared { key_rule, .. } => {
-                let KeyRule::VllmBlock(rule) = key_rule;
-                (Rule::Vllm(rule.clone()), true)
-            }
-        };
         Read {
             id: source.id.clone(),
-            rule,
-            admins: (source.pools(self.admin_port).into_iter())
-                .map(|(_, admin)| admin)
+            report: source.report.clone(),
+            admins: (source.report.masters.iter())
+                .map(|master| mooncake::admin_url(master, self.admin_port))
                 .collect(),
-            readable,
+            readable: source.chain_check_passed,
             lookups: source.lookups.clone(),
             deadline: self.deadline,
         }
@@ -396,18 +199,10 @@ impl StorageSources {
     pub async fn status(&self) -> Vec<StorageSourceStatus> {
         let sources = self.sources.lock().clone();
         join_all(sources.into_iter().map(|source| async move {
-            let pools = source.pools(self.admin_port);
-            let rule_check = self.rule_check(&source, &pools);
-            let pools = join_all(
-                pools
-                    .iter()
-                    .map(|(master, admin)| self.probe(master.clone(), admin.clone())),
-            );
-            let (rule_check, pools) = futures::join!(rule_check, pools);
+            let pools = join_all(source.report.masters.iter().map(|m| self.probe(m))).await;
             StorageSourceStatus {
                 breaker_open: source.lookups.breaker_open(),
                 last_lookup_us: source.lookups.last_lookup_us(),
-                rule_check,
                 source,
                 pools,
             }
@@ -415,43 +210,8 @@ impl StorageSources {
         .await
     }
 
-    /// A declared store's checks, each of its pools asked for the first blocks of the
-    /// chains its readers stored lately and given a second to answer; None of a reported
-    /// store.
-    async fn rule_check(
-        &self,
-        source: &StorageSource,
-        pools: &[(String, String)],
-    ) -> Option<RuleCheck> {
-        let Store::Declared { key_rule, .. } = &source.store else {
-            return None;
-        };
-        let KeyRule::VllmBlock(rule) = key_rule;
-        let keys = source.checks.settled(check::now());
-        let batch = Rule::Vllm(rule.clone()).batch_keys();
-        // A pool at a time, so that one that hangs does not take the others' answers.
-        let answers = join_all(pools.iter().map(|(_, admin)| {
-            let admin = std::slice::from_ref(admin);
-            let asked = mooncake::query_pools(&self.client, admin, &keys, batch, false);
-            tokio::time::timeout(PROBE_TIMEOUT, asked)
-        }));
-        let answers: Vec<Vec<KeyState>> = match keys.is_empty() {
-            true => Vec::new(),
-            false => answers.await.into_iter().flatten().collect(),
-        };
-        let count = |is: fn(&KeyState) -> bool| {
-            let any = |key: usize| answers.iter().any(|pool| is(&pool[key]));
-            (0..keys.len()).filter(|&key| any(key)).count()
-        };
-        let asked = count(|state| *state != KeyState::Unknown);
-        let written = (asked > 0).then(|| Written {
-            asked,
-            held: count(|state| state.is_held()),
-        });
-        Some(source.checks.status(written))
-    }
-
-    async fn probe(&self, master: String, admin: String) -> PoolStatus {
+    async fn probe(&self, master: &str) -> PoolStatus {
+        let admin = mooncake::admin_url(master, self.admin_port);
         let taint = [keys::TAINT_KEY.to_string()];
         let probed = mooncake::query(&self.client, &admin, &taint, Some(PROBE_TIMEOUT)).await;
         let (tainted, error) = match probed {
@@ -463,7 +223,7 @@ impl StorageSources {
             Err(error) => (None, Some(error)),
         };
         PoolStatus {
-            master,
+            master: master.into(),
             admin,
             tainted,
             error,
@@ -471,43 +231,9 @@ impl StorageSources {
     }
 }
 
-/// `worker` reads no source, and a reported source left without readers is gone.
+/// `worker` reads no source, and a source left without readers is gone.
 fn remove_reader(sources: &mut Vec<StorageSource>, worker: &str) {
-    sources.retain_mut(|source| {
-        let declared = matches!(source.store, Store::Declared { .. });
-        let read = source.readers.remove(worker);
-        if read {
-            source.checks.forget(worker);
-        }
-        !read || !source.readers.is_empty() || declared
-    });
-}
-
-impl ChainWatch for StorageSources {
-    fn chain_started(&self, worker: &str, ts: f64, blocks: &[StoredBlock]) {
-        self.chain_started_at(check::now(), worker, ts, blocks);
-    }
-}
-
-impl StorageSources {
-    /// The declared stores `worker` reads hold their rules to the chain its device
-    /// started, which arrives at `now` of the router's clock.
-    pub(super) fn chain_started_at(&self, now: f64, worker: &str, ts: f64, blocks: &[StoredBlock]) {
-        let declared: Vec<_> = (self.sources.lock().iter())
-            .filter(|source| source.readers.contains(worker))
-            .filter_map(|source| match &source.store {
-                Store::Declared { key_rule, .. } => {
-                    let KeyRule::VllmBlock(rule) = key_rule;
-                    Some((source.id.clone(), rule.clone(), source.checks.clone()))
-                }
-                Store::Reported { .. } => None,
-            })
-            .collect();
-        // Hashed out of the sources' lock, which every request takes.
-        for (id, rule, checks) in declared {
-            checks.observe(now, &id, &rule, worker, ts, blocks);
-        }
-    }
+    sources.retain_mut(|source| !source.readers.remove(worker) || !source.readers.is_empty());
 }
 
 /// `atom-mooncake-` and the namespace's first 8 hex digits, numbered past the first.
@@ -537,22 +263,14 @@ mod tests {
         }
     }
 
-    /// A reported source's report and whether its self-check passed.
-    fn reported(source: &StorageSource) -> (&OffloadReport, bool) {
-        match &source.store {
-            Store::Reported {
-                report,
-                chain_check_passed,
-            } => (report, *chain_check_passed),
-            Store::Declared { .. } => panic!("{} is declared", source.id),
-        }
-    }
-
     fn listed(sources: &StorageSources) -> Vec<(String, bool, Vec<String>)> {
         let sources = sources.sources.lock();
         let list = |s: &StorageSource| {
-            let passed = matches!(s.store, Store::Declared { .. }) || reported(s).1;
-            (s.id.clone(), passed, s.readers.iter().cloned().collect())
+            (
+                s.id.clone(),
+                s.chain_check_passed,
+                s.readers.iter().cloned().collect(),
+            )
         };
         sources.iter().map(list).collect()
     }
@@ -612,7 +330,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            reported(&sources.sources.lock()[0]).0.masters,
+            sources.sources.lock()[0].report.masters,
             ["10.0.0.1:50051", "10.0.0.3:50051"]
         );
 
@@ -655,7 +373,7 @@ mod tests {
         sources.remove("http://a:8000");
         let left = sources.sources.lock().clone();
         assert_eq!(left.len(), 1);
-        assert_eq!(reported(&left[0]).0.min_load_tokens, 8192);
+        assert_eq!(left[0].report.min_load_tokens, 8192);
         assert_eq!(left[0].readers, BTreeSet::from(["http://b:8000".into()]));
 
         let altered = OffloadReport {
@@ -674,146 +392,6 @@ mod tests {
             assert_eq!(passed("http://a:8000"), Some(first == &good));
             assert_eq!(passed("http://b:8000"), Some(second == &good));
         }
-    }
-
-    /// A store declared to the router, with vLLM's connector's keys of blocks of 16.
-    fn declared(id: &str, model: &str, readers: &[&str]) -> StorageSourceConfig {
-        StorageSourceConfig {
-            id: id.into(),
-            model: model.into(),
-            backend: StorageBackend::MooncakeAdmin(vec!["http://10.0.0.9:9003".into()]),
-            key_rule: KeyRule::VllmBlock(VllmBlockRule {
-                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
-                hash: Default::default(),
-                seed: "0".into(),
-                hash_block_tokens: 16,
-                block_tokens: 16,
-                lookahead_tokens: 0,
-            }),
-            readers: readers.iter().map(|r| r.to_string()).collect(),
-        }
-    }
-
-    #[test]
-    fn a_declared_store_is_read_by_the_workers_it_names() {
-        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
-        let store = declared("p-store", "m", &["http://p*:8000", "http://10.0.0.5:*"]);
-        sources.declare(&store);
-        // It is there before any worker reads it.
-        assert_eq!(listed(&sources), [("p-store".to_string(), true, vec![])]);
-        for (worker, model) in [
-            ("http://p1:8000", "m"),
-            // A DP rank of a worker a pattern names.
-            ("http://p2:8000@1", "m"),
-            ("http://10.0.0.5:20301", "m"),
-            // Not named, and another model's.
-            ("http://d1:8000", "m"),
-            ("http://p3:8000", "n"),
-        ] {
-            sources.join(worker, model);
-        }
-        let readers = |workers: &[&str]| workers.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-        let read = readers(&[
-            "http://10.0.0.5:20301",
-            "http://p1:8000",
-            "http://p2:8000@1",
-        ]);
-        assert_eq!(listed(&sources), [("p-store".to_string(), true, read)]);
-
-        // A reader that also reports a store of its own reads both, and stays a reader of
-        // the declared one when its report is read again, once it has joined again.
-        let own = store_report();
-        sources.add("http://p1:8000", "m", &own);
-        sources.join("http://p1:8000", "m");
-        let listed_now = listed(&sources);
-        assert!(listed_now[0].2.contains(&"http://p1:8000".to_string()));
-        assert_eq!(listed_now[1].2, readers(&["http://p1:8000"]));
-
-        // With its last reader gone it stays, for the next worker it names.
-        for worker in [
-            "http://p1:8000",
-            "http://p2:8000@1",
-            "http://10.0.0.5:20301",
-        ] {
-            sources.remove(worker);
-        }
-        assert_eq!(listed(&sources), [("p-store".to_string(), true, vec![])]);
-
-        // A second store of its id, and one that cannot be read, are left out.
-        sources.declare(&store);
-        sources.declare(&declared("other", "m", &[]));
-        let mut unkeyed = declared("unkeyed", "m", &["*"]);
-        let KeyRule::VllmBlock(rule) = &mut unkeyed.key_rule;
-        rule.hash_block_tokens = 5;
-        sources.declare(&unkeyed);
-        let plain = StorageSourceConfig {
-            backend: StorageBackend::MooncakeAdmin(vec!["10.0.0.9:9003".into()]),
-            ..declared("plain", "m", &["*"])
-        };
-        sources.declare(&plain);
-        assert_eq!(listed(&sources).len(), 1);
-    }
-
-    fn store_report() -> OffloadReport {
-        store("atomkv1-0123456789abcdef01234567", &["10.0.0.1:50051"])
-    }
-
-    #[test]
-    fn a_pattern_names_the_urls_its_stars_stand_in() {
-        for (pattern, url, named) in [
-            ("http://p1:8000", "http://p1:8000", true),
-            ("http://p1:8000", "http://p1:80001", false),
-            ("*", "http://p1:8000@3", true),
-            ("http://p*:8000", "http://p12:8000", true),
-            ("http://p*:8000", "http://d1:8000", false),
-            ("http://10.0.0.5:*", "http://10.0.0.5:20300", true),
-            ("http://10.0.0.5:*", "http://10.0.0.50:20300", false),
-            ("*:203*", "http://10.0.0.5:20300", true),
-            ("http://*:20*:x", "http://a:20:20:x", true),
-            ("http://a*a", "http://a", false),
-            ("", "", true),
-            ("", "http://p1:8000", false),
-        ] {
-            assert_eq!(glob(pattern, url), named, "{pattern} {url}");
-        }
-    }
-
-    /// A reported store is shown as before, and a declared one with its rule.
-    #[test]
-    fn each_source_is_shown_as_it_is_read() {
-        let sources = StorageSources::new(9003, Duration::from_millis(3), Default::default());
-        sources.add("http://a:8000", "m", &store_report());
-        sources.declare(&declared("p-store", "m", &["http://p*"]));
-        sources.join("http://p1:8000", "m");
-        let shown = serde_json::to_value(sources.sources.lock().clone()).unwrap();
-        let want = serde_json::json!([
-            {"id": "atom-mooncake-01234567", "model_id": "m", "backend": "mooncake_store",
-             "masters": ["10.0.0.1:50051"], "namespace": "atomkv1-0123456789abcdef01234567",
-             "chunk_tokens": 64, "world": 8, "min_load_tokens": 8192,
-             "chain_check": keys::chain_check(64), "chain_check_passed": true,
-             "readers": ["http://a:8000"]},
-            {"id": "p-store", "model_id": "m",
-             "backend": {"mooncake_admin": ["http://10.0.0.9:9003"]},
-             "key_rule": {"vllm_block": {
-                 "key_prefix": "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0", "hash": "sha256",
-                 "seed": "0", "hash_block_tokens": 16, "block_tokens": 16,
-                 "lookahead_tokens": 0}},
-             "reader_patterns": ["http://p*"], "readers": ["http://p1:8000"]},
-        ]);
-        assert_eq!(shown, want);
-        // As the flag and the config file give it.
-        let given = r#"{"id": "p-store", "model": "m",
-            "backend": {"mooncake_admin": ["http://10.0.0.9:9003"]},
-            "key_rule": {"vllm_block": {"key_prefix": "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
-                "seed": "0", "hash_block_tokens": 16, "block_tokens": 16}},
-            "readers": ["http://p*"]}"#;
-        let given: StorageSourceConfig = serde_json::from_str(given).unwrap();
-        assert_eq!(given, declared("p-store", "m", &["http://p*"]));
-        assert_eq!(given.check(), Ok(()));
-        let unknown = r#"{"id": "p", "model": "m", "backend": {"umbp_master": "10.0.0.9:50051"},
-            "key_rule": {"vllm_block": {"key_prefix": "m", "hash_block_tokens": 16, "block_tokens": 16}},
-            "readers": ["*"]}"#;
-        assert!(serde_json::from_str::<StorageSourceConfig>(unknown).is_err());
     }
 
     #[test]

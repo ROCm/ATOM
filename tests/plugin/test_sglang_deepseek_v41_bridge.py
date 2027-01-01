@@ -3,14 +3,14 @@
 
 """CPU contract of DeepSeek-V4.1 on the SGLang plugin path.
 
-SGLang 0.5.22 renames V4.1 to ``DeepseekV4ForCausalLM`` and keeps
+Since SGLang 0.5.22, V4.1 is ``DeepseekV4ForCausalLM`` and keeps
 ``model_type=deepseek_v41``, so detection and adapter routing have to key on
 the model type. Each ``ForwardBatch`` is translated into ATOM's
 scheduled-batch protocol (block tables read off ``req_to_token`` at
 256-token pages, STATE slot == ``req_pool_idx``), and SGLang's KV pool is
 replaced by a proxy whose bytes are ATOM's CSA2 arena and whose size is priced
 from the V4.1 geometry. All of it runs here on CPU against a real
-``V41PoolGeometry`` and SGLang 0.5.22's own classes; the module skips without
+``V41PoolGeometry`` and SGLang 0.5.23's own classes; the module skips without
 SGLang (the bridge imports it). No checkpoint is read.
 """
 
@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.22")
+pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.23")
 
 import sglang.srt.layers.attention.base_attn_backend
 import sglang.srt.mem_cache.base_swa_memory_pool
@@ -373,10 +373,12 @@ class TestLaunchContract:
             (v41_prefill_token_graph_patch, "install_v41_prefill_token_graph_patch"),
         ):
             monkeypatch.setattr(module, name, rewired)
-        monkeypatch.setattr(sglang_version_guard, "sglang_version", lambda: "0.5.23")
-        with pytest.raises(ValueError, match=r"this SGLang \(sglang 0\.5\.23"):
-            bridge.install_deepseek_v41_proxy_pool_patch()
+        # Deliberate mismatch: 0.5.22 is the previous pin and must be refused.
+        # The accept path is exercised right after with 0.5.23.
         monkeypatch.setattr(sglang_version_guard, "sglang_version", lambda: "0.5.22")
+        with pytest.raises(ValueError, match=r"this SGLang \(sglang 0\.5\.22"):
+            bridge.install_deepseek_v41_proxy_pool_patch()
+        monkeypatch.setattr(sglang_version_guard, "sglang_version", lambda: "0.5.23")
         sglang_version_guard.refuse_unsupported_sglang()
 
     def test_moe_fields_are_where_sglang_publishes_them(self, real_sglang):
@@ -545,9 +547,9 @@ class TestPrepareConfig:
         }
 
     def test_fp8_kv_is_refused_where_aiter_has_no_backend(self, prepared, monkeypatch):
-        # MI308X: the FP8 pool would build, then the first decode-graph capture
-        # forward fails in `mla_sparse_prefill_v41`, as natively.
-        monkeypatch.setattr(bridge, "fp8_kv_attention_backend", lambda config: None)
+        # gfx942: natively the FP8 pool attends with a BF16 query there; this
+        # frontend has not been run that way, so it refuses.
+        monkeypatch.setattr(bridge, "fp8_kv_attention_served", lambda config: False)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
         monkeypatch.setattr(
             torch.cuda,
@@ -556,13 +558,14 @@ class TestPrepareConfig:
         )
         with pytest.raises(
             ValueError,
-            match=r"backend, which this device \(gfx942\) lacks; launch with "
+            match=r"MXFP8 sparse attention, which this device \(gfx942\) lacks; "
+            r".*not been run through this frontend\. Launch with "
             r"--kv-cache-dtype bfloat16$",
         ):
             prepared(kv_cache_dtype="fp8")
 
     def test_fp8_kv_passes_where_aiter_has_a_backend(self, prepared, monkeypatch):
-        monkeypatch.setattr(bridge, "fp8_kv_attention_backend", lambda config: "opus")
+        monkeypatch.setattr(bridge, "fp8_kv_attention_served", lambda config: True)
         assert prepared(kv_cache_dtype="fp8").kv_cache_dtype == "fp8"
 
     def test_bf16_kv_is_never_probed(self, prepared, monkeypatch):
@@ -570,15 +573,13 @@ class TestPrepareConfig:
         def probe(config):
             raise AssertionError("BF16 KV probed AITER's FP8 attention")
 
-        monkeypatch.setattr(bridge, "fp8_kv_attention_backend", probe)
+        monkeypatch.setattr(bridge, "fp8_kv_attention_served", probe)
         prepared(kv_cache_dtype="bf16")
 
     def test_the_probe_asks_for_the_fp8_pools_attention_call(self, monkeypatch):
         # The probe must describe the call the FP8 pool's attention makes
         # (`sparse_attn_v41_paged_2src` over `PagedAttentionCache.query_fp8`
         # and MXFP8 planes), dtype for dtype, on one TP4 rank's heads.
-        import types
-
         fp8_attention = pytest.importorskip(
             "atom.model_ops.attentions.deepseek_v41.fp8_attention"
         )
@@ -593,8 +594,16 @@ class TestPrepareConfig:
             "mla_sparse_prefill_v41",
             lambda *args, **kwargs: attended.update(args=args),
         )
+        # AITER answers for the device it finds; this test asks about the call
+        # of a cache where it serves the MXFP8 attention, so say that it does.
+        monkeypatch.setattr(
+            sys.modules[PagedAttentionCache.__module__],
+            "native_fp8_attention",
+            lambda query: True,
+        )
         query = PagedAttentionCache.query_fp8(
-            SimpleNamespace(kv_fp8=True), torch.zeros(1, heads, dim)
+            SimpleNamespace(kv_fp8=True, mxfp8_query=None),
+            torch.zeros(1, heads, dim),
         )
 
         def plane(rows):
@@ -610,16 +619,20 @@ class TestPrepareConfig:
         q, q_scale, csa, csa_scale, _, _, swa, swa_scale = attended["args"][:8]
 
         probed = []
-        aiter_module = types.ModuleType("aiter.ops.mla_sparse_prefill")
-        aiter_module.get_mla_sparse_prefill_v41_backend = (
-            lambda *args, **kwargs: probed.append((args, kwargs)) or "opus"
+        monkeypatch.setattr(
+            fp8_attention,
+            "get_mla_sparse_prefill_v41_backend",
+            lambda *args, **kwargs: probed.append((args, kwargs)) or "opus",
         )
-        monkeypatch.setitem(sys.modules, aiter_module.__name__, aiter_module)
+        fp8_attention.native_fp8_attention_on.cache_clear()
         config = SimpleNamespace(
             tensor_parallel_size=4,
             hf_config=SimpleNamespace(num_attention_heads=4 * heads, head_dim=dim),
         )
-        assert bridge.fp8_kv_attention_backend(config) == "opus"
+        try:
+            assert bridge.fp8_kv_attention_served(config) is True
+        finally:
+            fp8_attention.native_fp8_attention_on.cache_clear()
         (device, shape), kwargs = probed[0]
         assert (device, shape) == (torch.device("cuda"), (1, heads, dim))
         assert kwargs == {
@@ -1593,6 +1606,7 @@ class TestPaddedPrefillRuntime:
             enable_dp_attention=False,
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             compilation_config=SimpleNamespace(static_forward_context={}),
+            enable_dwdp=False,
         )
         monkeypatch.setattr(
             plugin_fc, "_resolve_running_tokens_are_unified", lambda *a: True

@@ -134,7 +134,7 @@ class CompilerManager:
             logger.debug(
                 "Directly load the %s-th graph for shape %s from %s via handle %s",
                 graph_index,
-                str(runtime_shape),
+                runtime_shape,
                 self.compiler.name,
                 handle,
             )
@@ -220,7 +220,7 @@ class CompilerManager:
                 logger.debug(
                     "Store the %s-th graph for shape %s from %s via handle %s",
                     graph_index,
-                    str(runtime_shape),
+                    runtime_shape,
                     self.compiler.name,
                     handle,
                 )
@@ -589,10 +589,11 @@ class VllmBackend:
             #    it mainly summarizes how the model is used in forward pass)
             forward_code_files = sorted(self.compilation_config.traced_files)
             self.compilation_config.traced_files.clear()
-            logger.debug(
-                "Traced files (to be considered for compilation cache):\n%s",
-                "\n".join(forward_code_files),
-            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Traced files (to be considered for compilation cache):\n%s",
+                    "\n".join(forward_code_files),
+                )
             factors.append(_hash_traced_files(forward_code_files))
 
             # 3. compiler hash

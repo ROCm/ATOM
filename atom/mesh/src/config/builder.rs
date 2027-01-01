@@ -1,11 +1,10 @@
 use super::{
     AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
     FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
-    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig, VllmKvConnector,
+    RetryConfig, RouterConfig, RoutingMode, SessionAffinityConfig, TokenizerCacheConfig,
+    VllmKvConnector,
 };
-use crate::{
-    core::ConnectionMode, kv_events::KvEventSourceConfig, kv_storage::StorageSourceConfig,
-};
+use crate::core::ConnectionMode;
 
 /// Builder for RouterConfig that wraps the config itself
 /// This eliminates field duplication and stays in sync automatically
@@ -109,6 +108,11 @@ impl RouterConfigBuilder {
 
     pub fn policy(mut self, policy: PolicyConfig) -> Self {
         self.config.policy = policy;
+        self
+    }
+
+    pub fn session_affinity(mut self, session_affinity: SessionAffinityConfig) -> Self {
+        self.config.session_affinity = session_affinity;
         self
     }
 
@@ -395,13 +399,13 @@ impl RouterConfigBuilder {
         self
     }
 
-    pub fn kv_events(mut self, enable: bool) -> Self {
-        self.config.kv_events = enable;
+    pub fn dp_aware_pools(mut self, pools: Vec<String>) -> Self {
+        self.config.dp_aware_pools = pools;
         self
     }
 
-    pub fn kv_event_sources(mut self, sources: Vec<KvEventSourceConfig>) -> Self {
-        self.config.kv_event_sources = sources;
+    pub fn kv_events(mut self, enable: bool) -> Self {
+        self.config.kv_events = enable;
         self
     }
 
@@ -415,13 +419,13 @@ impl RouterConfigBuilder {
         self
     }
 
-    pub fn kv_storage_sources(mut self, sources: Vec<StorageSourceConfig>) -> Self {
-        self.config.kv_storage_sources = sources;
+    pub fn kv_storage_weight(mut self, weight: f64) -> Self {
+        self.config.kv_storage_weight = weight;
         self
     }
 
-    pub fn kv_storage_weight(mut self, weight: f64) -> Self {
-        self.config.kv_storage_weight = weight;
+    pub fn kv_share_weight(mut self, weight: f64) -> Self {
+        self.config.kv_share_weight = weight;
         self
     }
 

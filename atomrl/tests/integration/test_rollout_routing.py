@@ -90,6 +90,7 @@ def test_megatron_accepts_ragged_routing_contract():
 def test_ray_logprob_handoff_keeps_routing_ragged():
     class FakeWorkerGroup:
         request = None
+        num_workers = 1
 
         def dispatch_and_call(self, _method, data, **_kwargs):
             self.request = data

@@ -20,7 +20,16 @@ import torch
 
 
 def _gpu_stack_import_error() -> Exception | None:
-    """What importing aiter and triton raises here, or None."""
+    """What importing aiter and triton raises here, or None. Under an open
+    `stubbed_external_modules` that serves aiter or triton they import as its
+    stand-ins, which are no installed stack: a nested `atom_without_aiter` then
+    opens its own."""
+    if any(
+        isinstance(finder, _ExternalModuleFinder)
+        and any(prefix in finder.prefixes for prefix in ("aiter", "triton"))
+        for finder in sys.meta_path
+    ):
+        return ImportError("aiter and triton are this process's stand-ins")
     try:
         importlib.import_module("aiter")
         importlib.import_module("triton")
@@ -264,6 +273,22 @@ class GateMode(Enum):
     SEPARATED = "separated"
 
 
+class BaseSWAKVPool:
+    """SGLang's, as a base class."""
+
+
+class AttentionBackend:
+    """SGLang's and vLLM's, as a base class."""
+
+
+class AttentionLayerBase:
+    """vLLM's, as a base class."""
+
+
+class AttentionMetadataBuilder:
+    """vLLM's, as a base class."""
+
+
 def _identity_decorator(*_args, **_kwargs):
     return lambda function: function
 
@@ -290,9 +315,21 @@ def _external_module_attributes(name: str) -> dict[str, object]:
             "QuantType": QuantType,
             "dtypes": dtypes,
         },
+        # The stand-in GPU is a gfx942, as ``dtypes.fp8`` above says: 64 KiB of
+        # LDS, read at import by fla_ops' shared-memory gate.
+        "aiter.jit.utils.chip_info": {
+            "get_lds_capacity_bytes": lambda _gfx: 64 * 1024,
+        },
         "aiter.jit.utils.torch_guard": {
             "torch_compile_guard": _identity_decorator,
         },
+        # AITER's arch-family predicates, evaluated on the arch the test sets:
+        # a MagicMock answer would be truthy for every arch.
+        "aiter.jit.utils.build_targets": {
+            "is_gfx1250_family": lambda gfx: str(gfx).removesuffix("-strict")
+            == "gfx1250",
+        },
+        "aiter.jit.utils.asm_guard": {"is_gfx1250_asm_supported": lambda: True},
         "aiter.ops.flydsl.moe_common": {"GateMode": GateMode},
         "triton": {
             "jit": _triton_jit,
@@ -300,6 +337,18 @@ def _external_module_attributes(name: str) -> dict[str, object]:
         },
         # An annotation, and `tl.constexpr(value)` at module scope.
         "triton.language": {"constexpr": lambda value=None: value},
+        # Classes the plugin bridges derive from.
+        "sglang.srt.layers.attention.base_attn_backend": {
+            "AttentionBackend": AttentionBackend,
+        },
+        "sglang.srt.mem_cache.base_swa_memory_pool": {"BaseSWAKVPool": BaseSWAKVPool},
+        "vllm.model_executor.layers.attention_layer_base": {
+            "AttentionLayerBase": AttentionLayerBase,
+        },
+        "vllm.v1.attention.backend": {
+            "AttentionBackend": AttentionBackend,
+            "AttentionMetadataBuilder": AttentionMetadataBuilder,
+        },
     }.get(name, {})
 
 
@@ -321,10 +370,12 @@ class _ExternalModuleLoader(importlib.abc.Loader):
 
 
 class _ExternalModuleFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, prefixes: tuple[str, ...]):
+        self.prefixes = prefixes
+        self.submodule_prefixes = tuple(f"{prefix}." for prefix in prefixes)
+
     def find_spec(self, fullname, path, target=None):
-        if fullname in {"aiter", "triton", "flydsl"} or fullname.startswith(
-            ("aiter.", "triton.", "flydsl.")
-        ):
+        if fullname in self.prefixes or fullname.startswith(self.submodule_prefixes):
             return importlib.util.spec_from_loader(
                 fullname, _ExternalModuleLoader(), is_package=True
             )
@@ -332,31 +383,36 @@ class _ExternalModuleFinder(importlib.abc.MetaPathFinder):
 
 
 @contextmanager
-def stubbed_external_kernel_modules():
-    """Serve external AITER, Triton and FlyDSL kernel imports from stand-ins: the names in
-    `_external_module_attributes` are real, any other attribute is a MagicMock."""
+def stubbed_external_modules(
+    prefixes: tuple[str, ...] = ("aiter", "triton", "flydsl"),
+):
+    """Serve the selected external packages from isolated module stand-ins.
+
+    Names in `_external_module_attributes` are real; every other attribute is
+    a MagicMock. Existing modules are restored when the context exits.
+    """
     # Torch imports its own optional Triton integration lazily. Resolve that
     # first so this test's deliberately small Triton stub cannot affect it.
-    importlib.import_module("torch._dynamo.config")
-    importlib.import_module("torch._inductor.compile_fx")
+    if "triton" in prefixes:
+        importlib.import_module("torch._dynamo.config")
+        importlib.import_module("torch._inductor.compile_fx")
 
-    prefixes = ("aiter", "triton", "flydsl")
+    finder = _ExternalModuleFinder(prefixes)
     saved = {
         name: module
         for name, module in sys.modules.items()
-        if name in prefixes or name.startswith(("aiter.", "triton.", "flydsl."))
+        if name in prefixes or name.startswith(finder.submodule_prefixes)
     }
     for name in saved:
         sys.modules.pop(name, None)
 
-    finder = _ExternalModuleFinder()
     sys.meta_path.insert(0, finder)
     try:
         yield
     finally:
         sys.meta_path.remove(finder)
         for name in list(sys.modules):
-            if name in prefixes or name.startswith(("aiter.", "triton.", "flydsl.")):
+            if name in prefixes or name.startswith(finder.submodule_prefixes):
                 sys.modules.pop(name, None)
         sys.modules.update(saved)
 
@@ -374,7 +430,7 @@ def atom_under_stubs():
     # A package imported before keeps what it picks up meanwhile (a lazily
     # cached export, a submodule attribute) unless its namespace is put back.
     namespaces = {name: dict(vars(m)) for name, m in existing_atom_modules.items()}
-    with _lazy_aiter_names_kept(), stubbed_external_kernel_modules():
+    with _lazy_aiter_names_kept(), stubbed_external_modules():
         try:
             yield importlib.import_module
         finally:
@@ -418,3 +474,60 @@ def atom_without_aiter():
     else:
         with atom_under_stubs() as load:
             yield load
+
+
+def _binds_flydsl_stand_in(module) -> bool:
+    """Whether ``module`` holds a FlyDSL stand-in (a `flydsl` module served by
+    `_FlydslFinder`, or a name read from one)."""
+    for value in vars(module).values():
+        if isinstance(value, MagicMock):
+            return True
+        if isinstance(value, types.ModuleType) and (
+            value.__name__ == "flydsl" or value.__name__.startswith("flydsl.")
+        ):
+            return True
+    return False
+
+
+class _FlydslFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "flydsl" or fullname.startswith("flydsl."):
+            return importlib.util.spec_from_loader(
+                fullname, _ExternalModuleLoader(), is_package=True
+            )
+        return None
+
+
+@contextmanager
+def stubbed_flydsl():
+    """Serve `flydsl` imports from MagicMock stand-ins where FlyDSL is not
+    installed (the CPU job), for modules that only import FlyDSL kernels; a host
+    with FlyDSL keeps it. The stand-ins are dropped again afterwards, and so is
+    every ATOM or AITER module first imported under them (a consumer bound to
+    a stand-in, e.g. an AITER FlyDSL kernel module an ATOM module imports), with
+    its binding on its parent package, as `atom_under_stubs` does: on a host
+    whose real AITER imports ATOM directly, nothing else would drop them, and a
+    later import would reuse them and hide a missing FlyDSL."""
+    if importlib.util.find_spec("flydsl") is not None:
+        yield
+        return
+    before = set(sys.modules)
+    finder = _FlydslFinder()
+    sys.meta_path.insert(0, finder)
+    try:
+        yield
+    finally:
+        sys.meta_path.remove(finder)
+        for name in list(sys.modules):
+            top = name.split(".")[0]
+            if name in before or top not in ("flydsl", "atom", "aiter"):
+                continue
+            # An AITER module only when it bound a stand-in: dropping the rest
+            # would re-import real AITER modules (and re-register their ops).
+            if top == "aiter" and not _binds_flydsl_stand_in(sys.modules[name]):
+                continue
+            module = sys.modules.pop(name)
+            parent_name, _, child = name.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if parent is not None and getattr(parent, child, None) is module:
+                delattr(parent, child)

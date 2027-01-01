@@ -16,4 +16,7 @@ def register_backends(factory) -> None:
         requires_pd_staging=False,
         # A rank that lacks a prefix copies it from whichever rank holds it.
         shares_pool="atom.kv_transfer.pool.umbp.connector:pool_sharing",
+        # share_ratio=0 hands UMBP no HBM: the connector is then the
+        # host-memory offload tier, `umbp_offload`, with its flags and classes.
+        resolve_backend="atom.kv_transfer.pool.umbp.settings:resolve_backend",
     )

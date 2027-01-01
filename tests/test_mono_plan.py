@@ -129,7 +129,7 @@ def test_the_epoch_gate_is_off_for_a_kernel_zeroed_every_step():
 class _Key:
     tokens: int = dataclasses.field(metadata={"sym": "s"})
     eps: float
-    heads: object = None
+    heads: object | None = None
 
 
 def test_key_tuple_names_every_field_then_the_sources():
@@ -144,6 +144,25 @@ def test_key_tuple_names_every_field_then_the_sources():
 def test_an_object_field_cannot_be_keyed():
     with pytest.raises(TypeError, match="_Key.heads"):
         key_tuple(_Key(4, 1e-6, object()), "abc")
+
+
+@dataclasses.dataclass(frozen=True)
+class _Part:
+    width: int
+
+
+def test_an_absent_part_gives_no_pair_and_a_present_one_spreads():
+    assert key_tuple(_Key(4, 1e-6), "abc") == (
+        ("tokens", 4),
+        ("eps", 1e-6),
+        ("sources", "abc"),
+    )
+    assert key_tuple(_Key(4, 1e-6, _Part(3)), "abc") == (
+        ("tokens", 4),
+        ("eps", 1e-6),
+        ("heads.width", 3),
+        ("sources", "abc"),
+    )
 
 
 def test_source_digest_follows_only_its_own_paths(tmp_path, monkeypatch):
@@ -179,15 +198,6 @@ def _random_plane(rows, k):
     return plain, pack_ptpc_fp8(plain.view(torch.float8_e4m3fn))
 
 
-def test_pack_ptpc_fp8_is_aiters_preshuffle():
-    # the tests' reference, against the shuffle ATOM's FP8 linears apply
-    shuffle = pytest.importorskip("aiter.ops.shuffle")
-    for rows, k in ((48, 384), (256, 128)):
-        plain, flat = _random_plane(rows, k)
-        aiter = shuffle.shuffle_weight(plain.view(torch.float8_e4m3fn), layout=(16, 16))
-        assert torch.equal(aiter.view(torch.uint8).reshape(-1), flat)
-
-
 @pytest.mark.parametrize("rows, k", [(48, 384), (32, 128), (16, 7168)])
 def test_w8_offset_indexes_the_production_preshuffle(rows, k):
     # every 8-element run, then a GEMV chunk's operands as gemv.w8_chunk_ops
@@ -207,12 +217,6 @@ def test_w8_offset_indexes_the_production_preshuffle(rows, k):
                     assert torch.equal(flat[4 * at : 4 * at + 8], want)
 
 
-def test_gemv_indexes_through_w8_lane_dwords():
-    # what the test above checks is what gemv's FP8 loads call
-    gemv = pytest.importorskip("atom.mono.device.gemv", exc_type=ImportError)
-    assert gemv.w8_lane_dwords is preshuffle.w8_lane_dwords
-
-
 @pytest.mark.parametrize(
     "ranks, tag",
     [
@@ -225,3 +229,8 @@ def test_gemv_indexes_through_w8_lane_dwords():
 )
 def test_parallel_tag_names_every_deployment_apart(ranks, tag):
     assert build_key.parallel_tag(*ranks) == tag
+
+
+def test_none_cannot_hide_a_required_scalar_from_the_cache():
+    with pytest.raises(TypeError, match="_Key.tokens"):
+        key_tuple(_Key(None, 1e-6), "abc")

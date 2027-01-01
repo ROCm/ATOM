@@ -61,7 +61,7 @@ def _spy_rebalance(mgr, fired):
     real `live_metadata` / EP MoE layers / weight movement.
     """
 
-    def _fake(plan):
+    def _fake(plan, placement=None):
         fired.append(1)
         return
         yield  # pragma: no cover - marks this a generator (never reached)
@@ -70,7 +70,7 @@ def _spy_rebalance(mgr, fired):
     mgr._execute_runtime_rebalance = _fake
 
 
-def _planned():
+def _planned(placement=None):
     """A plan that moves a layer, for tests that fake the migration."""
     one = torch.zeros(1, 1, dtype=torch.int32)
     return eplb.PlacementPlan(one, one.unsqueeze(-1), one, [0])
@@ -328,7 +328,7 @@ def test_execute_rebalance_uses_default_stream_no_explicit_wait(monkeypatch):
         rebalance_balancedness_agg="min",
     )
 
-    def _fake(plan):
+    def _fake(plan, placement=None):
         return
         yield  # pragma: no cover - marks this a generator
 
@@ -362,7 +362,7 @@ def test_execute_rebalance_drains_runtime_generator():
     )
     steps = []
 
-    def _fake(plan):
+    def _fake(plan, placement=None):
         steps.append("chunk0")
         yield
         steps.append("chunk1")

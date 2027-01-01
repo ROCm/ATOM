@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Inference-only MiniMax-M3 model support for ATOM."""
 
@@ -231,14 +232,8 @@ def _tp_group_any(flag: bool) -> bool:
 
 
 def _mega_moe_tp():
-    """aiter's `MegaMoeTP` where it has the small-M entries that serve the
-    decode-size steps (`MiniMaxM3MoE.tp_small_rows`); None on an aiter
-    without them, where every step stays on the MegaMoE kernel. The check is
-    `atom.config._aiter_has_tp_small_moe`, which also keys the compile cache."""
-    from atom.config import _aiter_has_tp_small_moe
-
-    if not _aiter_has_tp_small_moe():
-        return None
+    """aiter's `MegaMoeTP`, whose small-M entries serve the decode-size steps
+    (`MiniMaxM3MoE.tp_small_rows`)."""
     from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
 
     return MegaMoeTP
@@ -494,15 +489,20 @@ class MiniMaxM3MoE(nn.Module):
             prefix=f"{prefix}.experts",
             config=config,
             shared_expert_prefix=f"{prefix}.shared_experts",
+            swiglu_limit=getattr(config, "swiglu_limit", 7.0),
         )
         if hasattr(self.experts.quant_method, "intermediate_pad"):
             # MiniMax-M3 pads expert weights at load time; computing the full
             # padded intermediate avoids backend pad-skip precision issues.
             self.experts.quant_method.intermediate_pad = 0
-        self.experts.swiglu_limit = getattr(config, "swiglu_limit", 7.0)
+        # Under moe_backend=mega: combine in bf16.
+        self.experts.mega_combine_wire = "bf16"
         self.fuse_shared_experts = (
             getattr(self.experts, "num_fused_shared_experts", 0) > 0
         )
+        # Whether routing already folded routed_scaling_factor; `combine` then
+        # skips it. Read from where the layer decided it for its routing.
+        self.routing_folds_routed_scale = self.experts.routing_folds_routed_scale
         # TP MegaMoE: the shared expert in AITER's layout, and the backend
         # `initialize_sp_mega_moe` attaches.
         self.tp_mega = _tp_mega_layer(config, layer_id)
@@ -560,13 +560,11 @@ class MiniMaxM3MoE(nn.Module):
     def _tp_small_weights(self, gate_up, down) -> dict[str, torch.Tensor] | None:
         """`MegaMoeTP.small_weights` of this block: what its decode-size chain
         keeps of the shared expert and the router. None: switched off, an
-        unpaired block, or an aiter / GPU without the chain."""
+        unpaired block, or a GPU without the chain."""
         bias = getattr(self, "e_score_correction_bias", None)
-        aiter = _mega_moe_tp()
         if (
             not envs.ATOM_M3_TP_SMALL_MOE
             or bias is None
-            or aiter is None
             or self.tp_small_layers is None
             # (an overridden clamp, top-k or expert count: only the MegaMoE
             # kernel takes them)
@@ -576,7 +574,7 @@ class MiniMaxM3MoE(nn.Module):
             or self.experts.scoring_func != "sigmoid"
         ):
             return None
-        small = aiter.small_weights(
+        small = _mega_moe_tp().small_weights(
             gate_up.weight.data,
             gate_up.weight_scale.data,
             down.weight.data,
@@ -740,7 +738,7 @@ class MiniMaxM3MoE(nn.Module):
     ) -> torch.Tensor:
         """The routed experts' output scaled, plus the shared expert's, in place on
         ``routed_output`` (SP prefill's FlyDSL chain output too)."""
-        if not self.fuse_shared_experts and self.routed_scaling_factor != 1.0:
+        if not self.routing_folds_routed_scale and self.routed_scaling_factor != 1.0:
             routed_output.mul_(self.routed_scaling_factor)
         if shared_output is not None:
             routed_output.add_(shared_output)
@@ -1146,10 +1144,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:
-        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950 with
-        aiter's ``quant_out``, TP4) and with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV
-        cache, no indexer CP, no TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by
-        ``post_load``, never in the traced forward (the aiter probes there are not traceable).
+        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950, TP4) and
+        with a native E4M3FN MXFP8 o_proj that does not run BF16, an NVFP4 KV cache, no indexer CP, no
+        TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by ``post_load``, never in the
+        traced forward.
         """
         ok = bool(
             get_tensor_model_parallel_world_size() == 4
@@ -1567,7 +1565,7 @@ class MiniMaxM3Model(nn.Module):
             block = layer.block_sparse_moe if layer.is_moe_layer else None
             if block is None or not block.tp_mega:
                 continue
-            if not envs.ATOM_M3_TP_SMALL_MOE or _mega_moe_tp() is None:
+            if not envs.ATOM_M3_TP_SMALL_MOE:
                 return  # (nothing changes: no pair, every step on MegaMoE)
             if nxt is None:
                 block.tp_small_layers = (layer, None, self.norm)
@@ -1736,7 +1734,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         **_: object,
     ) -> torch.Tensor | IntermediateTensors:
         # Outside the compiled MiniMaxM3Model on purpose: a supported decode step of
-        # up to MAX_TOKENS tokens runs the mono kernels, everything else the
+        # up to MONO_MAX_ROWS tokens runs the mono kernels, everything else the
         # original model.
         if self._mono.supports(
             input_ids, positions, intermediate_tensors, inputs_embeds

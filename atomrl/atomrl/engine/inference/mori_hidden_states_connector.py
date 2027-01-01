@@ -330,8 +330,10 @@ class MoriHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         meta = MoriConnectorMetadata()
         for new_req in scheduler_output.scheduled_new_reqs:
             token_ids = new_req.prompt_token_ids or []
-            group_sizes = [len(g) for g in new_req.block_ids]
             gid = self._cache_layer_group_id
+            debug = logger.isEnabledFor(logging.DEBUG)
+            if gid is None or debug:
+                group_sizes = [len(g) for g in new_req.block_ids]
             if gid is None:
                 gid = max(
                     range(len(new_req.block_ids)),
@@ -346,16 +348,17 @@ class MoriHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                 token_ids=token_ids,
                 block_ids=new_req.block_ids[gid],
             )
-            logger.debug(
-                "build_connector_meta: req_id=%s key=%s num_tokens=%d gid=%d "
-                "group_sizes=%s chosen_blocks=%d",
-                new_req.req_id,
-                _sanitize_key(new_req.req_id),
-                len(token_ids),
-                gid,
-                group_sizes,
-                len(new_req.block_ids[gid]),
-            )
+            if debug:
+                logger.debug(
+                    "build_connector_meta: req_id=%s key=%s num_tokens=%d gid=%d "
+                    "group_sizes=%s chosen_blocks=%d",
+                    new_req.req_id,
+                    _sanitize_key(new_req.req_id),
+                    len(token_ids),
+                    gid,
+                    group_sizes,
+                    len(new_req.block_ids[gid]),
+                )
             self._active_requests[new_req.req_id] = new_req
             self._req_blocks[new_req.req_id] = list(new_req.block_ids[gid])
 

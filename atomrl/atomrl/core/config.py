@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,9 @@ class FSDPEngineConfig:
     # Opt-in stub body for tests and offline development: when set, the engine
     # builds _TinyLM with this arch instead of loading ``local_path``.
     tiny_lm: dict | None = None
+    # Load FSDP2 actor shards from a shared checkpoint directory created by
+    # atomrl.dcp_weights. If unset, rank 0 loads the Hugging Face weights.
+    dcp_path: str | None = None
 
 
 @dataclass
@@ -59,6 +63,8 @@ class OptimizerConfig:
     lr_scheduler_type: str = "cosine"
     lr_warmup_steps: int = 10
     lr_warmup_steps_ratio: float = 0.0
+    # PolicyConfig.lr_warmup_init; read by megatron_native only.
+    lr_warmup_init: float = 0.0
     total_training_steps: int = 1000
     min_lr_ratio: float = 0.0
     num_cycles: float = 0.5
@@ -169,6 +175,11 @@ class RayControllerConfig:
 
     enabled: bool = False
     fuse_actor_ref: bool = False
+    # Reference log-probs from the actors themselves: each keeps its shard of
+    # the initial weights on the GPU by default. Set
+    # policy.training.megatron_cfg.reference_weights_on_cpu for pinned host
+    # storage between forwards. No reference workers start. megatron_native only.
+    ref_in_actor: bool = False
     actor: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     ref: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
     rollout: RayWorkerRoleConfig = field(default_factory=RayWorkerRoleConfig)
@@ -230,6 +241,23 @@ class MegatronConfig:
     moe_shared_expert_intermediate_size: int | None = None
     moe_aux_loss_coeff: float = 0.0  # 0 keeps RL loss unchanged
     moe_router_bias_update_rate: float | None = None
+    # Keep the router at its initial weights (NeMo-RL's GRPO default).
+    # megatron_native only; other backends refuse it.
+    freeze_moe_router: bool = False
+    # "fp32": the experts get fp32 routing probabilities from an fp64 router, so the
+    # probability-weighted activation runs in fp32 (about 4e-6 of the bf16
+    # activations move by one ulp). None keeps the router's dtype.
+    moe_expert_probs_dtype: str | None = None
+    # Write routed-token counts per expert and MoE layer here after every update.
+    moe_expert_load_dump: str | None = None
+    # Place experts on EP ranks by such counts instead of contiguously; only where
+    # an expert runs changes. Not with dist checkpoints; a rank-local checkpoint
+    # resumes only with the same counts file and EP size.
+    moe_expert_placement: str | None = None
+    # Sort the router's top-k in no-grad (log-prob / reference) forwards too, as
+    # training forwards do; unsorted, ROCm's order varies and those forwards do
+    # not reproduce bit for bit.
+    moe_router_sorted_topk: bool = False
     moe_token_dispatcher_type: str = "alltoall"
     # Flex dispatcher backend when ``moe_token_dispatcher_type`` is ``flex``.
     # ``mori`` matches Megatron-LM ``ENABLE_MORI=true``
@@ -242,6 +270,29 @@ class MegatronConfig:
     use_distributed_optimizer: bool = True
     # MILES numerical-alignment knobs for BF16 training.
     grad_reduce_in_fp32: bool = True
+    # Hold the actor's reference weights in pinned host memory instead of on the GPU
+    # (controller.ray.ref_in_actor), swapped in for each reference forward.
+    reference_weights_on_cpu: bool = False
+    # megatron_native only. Release DDP gradients for colocated rollout,
+    # then restore and zero them before the next update. Before the rollout is
+    # set up and before each weight sync to it, also empty the actors' allocator
+    # cache and drop their rotary tables and FP8 weight copies.
+    release_grads_between_updates: bool = False
+    # megatron_native: skip an update whose gradient is not finite on some rank
+    # (BF16 has no loss scaler, so Megatron would apply it), holding the LR schedule.
+    skip_nonfinite_grad: bool = False
+    # megatron_native: drop response tokens whose rollout log-prob is not finite
+    # from the loss, the in-loss importance weights and token_mult_prob_error.
+    # Needs the ray_http rollout with policy.generation.vllm_cfg.calculate_log_probs.
+    mask_nonfinite_rollout_logprobs: bool = False
+    # megatron_native only. Elements per bucket when gradient reduction overlaps.
+    ddp_bucket_size: int | None = None
+    # megatron_native only. Start bucket reductions in the last backward.
+    overlap_grad_reduce: bool = False
+    # megatron_native only, for families using the generic TransformerConfig.
+    # Enable fused RoPE and fused SwiGLU respectively.
+    apply_rope_fusion: bool = False
+    bias_activation_fusion: bool = False
     attention_softmax_in_fp32: bool = True
     # Activation recomputation (gradient checkpointing) for long sequences.
     recompute_granularity: str | None = None  # None | "full" | "selective"
@@ -250,6 +301,11 @@ class MegatronConfig:
     # Long-sequence memory: flash attention (O(L) vs local O(L^2)) + memory-efficient
     # chunked/fused token log-prob. Both default off (unchanged smoke behavior).
     attention_backend: str = "unfused"  # "flash" | "unfused"
+    # Megatron native: TransformerEngine's attention backend, as Megatron's
+    # attention_backend (auto | flash | fused | unfused). None or auto: TE's own
+    # choice, on ROCm flash_attn's backend when that package is installed; the
+    # release configs set fused.
+    te_attention_backend: str | None = None
     use_packed_sequences: bool = (
         True  # varlen flash packing; disable for incompatible ROCm kernels
     )
@@ -283,6 +339,21 @@ class MegatronConfig:
     num_layers_in_last_pipeline_stage: int | None = None
     # R3 routing replay (MoE only)
     moe_enable_routing_replay: bool = False
+
+
+# The MegatronConfig options only megatron_native implements. The actor worker
+# passes them to the engine and warns when another backend is given them, and
+# the trainer refuses them off that path (trainer/option_paths.py).
+MEGATRON_NATIVE_ONLY_OPTIONS = (
+    "reference_weights_on_cpu",
+    "release_grads_between_updates",
+    "skip_nonfinite_grad",
+    "mask_nonfinite_rollout_logprobs",
+    "ddp_bucket_size",
+    "overlap_grad_reduce",
+    "apply_rope_fusion",
+    "bias_activation_fusion",
+)
 
 
 @dataclass
@@ -387,12 +458,39 @@ class VLLMConfig:
 class TrainingConfig:
     megatron_cfg: MegatronConfig = field(default_factory=MegatronConfig)
     fsdp_cfg: dict | None = None
+    # Real tokenizer vocabulary used to normalize sampled-token log-probabilities.
+    # Only the ATOM rollout backend blanks the padded lm_head tail, so only it
+    # sets this: 0 means "derive it from the policy tokenizer before workers are
+    # launched" with ``generation_backend='atom'`` and "do not mask" with any
+    # other backend, which refuses a non-zero value.
+    sampled_logprob_vocab_size: int = 0
     # Compute (forward/backward) dtype used by FSDP2 MixedPrecisionPolicy
     # param_dtype. The optimizer ALWAYS keeps FP32 master weights + Adam
     # moments regardless of this value, so small updates (lr ~1e-6) are not
     # lost to bf16 rounding. Use "bf16" for mixed precision (recommended) or
     # "fp32" for full FP32. Reduce dtype is always FP32 for stability.
     optimizer_dtype: str = "bf16"
+    # Cap on the actor's caching allocator, as a fraction of device memory. With a
+    # colocated rollout engine the uncapped cache grows into every free byte, and
+    # allocations it cannot reclaim (the engine's, RCCL's) then OOM. None = no cap.
+    max_memory_fraction: float | None = None
+
+    def __post_init__(self) -> None:
+        vocab_size = self.sampled_logprob_vocab_size
+        if (
+            isinstance(vocab_size, bool)
+            or not isinstance(vocab_size, int)
+            or vocab_size < 0
+        ):
+            raise ValueError(
+                "policy.training.sampled_logprob_vocab_size must be a "
+                "non-negative integer"
+            )
+        frac = self.max_memory_fraction
+        if frac is not None and not 0.0 < float(frac) <= 1.0:
+            raise ValueError(
+                f"policy.training.max_memory_fraction must be in (0, 1], got {frac}"
+            )
 
 
 @dataclass
@@ -402,14 +500,121 @@ class GenerationConfig:
 
 
 @dataclass
+class DSparkLossConfig:
+    """DSpark draft loss weights, shared by ``policy.draft`` (online RL draft
+    co-training) and ``algorithm.spec_distill`` (offline distillation).
+
+    Both inherit these fields, so they stay top-level YAML keys on each side.
+    ``loss_decay_gamma`` is the one default the two sides set differently;
+    the anchor count is not here, because ``spec_distill.anchor_num`` also
+    sizes DFlash drafts while ``policy.draft.num_anchors`` only feeds DSpark.
+    """
+
+    ce_loss_alpha: float = 0.1
+    l1_loss_alpha: float = 0.9
+    confidence_loss_alpha: float = 1.0
+    loss_decay_gamma: float = 7.0
+
+    def _validate_dspark_loss(self, prefix: str) -> None:
+        gamma = self.loss_decay_gamma
+        if isinstance(gamma, bool) or not math.isfinite(gamma) or gamma <= 0:
+            raise ValueError(f"{prefix}.loss_decay_gamma must be positive")
+        for field_name in (
+            "ce_loss_alpha",
+            "l1_loss_alpha",
+            "confidence_loss_alpha",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{prefix}.{field_name} cannot be negative")
+
+
+@dataclass
+class PolicyDraftConfig(DSparkLossConfig):
+    """Online draft co-training configuration owned by the RL policy."""
+
+    enabled: bool = False
+    model_name: str | None = None
+    speculator_type: str = "dspark"
+    # Policy layers whose hidden states feed the draft. None takes the taps
+    # the draft checkpoint was trained with (its dspark_target_layer_ids /
+    # dflash_config.target_layer_ids); a checkpoint that declares none needs
+    # them set here.
+    target_layer_ids: list[int] | None = None
+    loss_weight: float = 1.0
+    learning_rate: float = 1e-4
+    weight_decay: float = 0.01
+    num_anchors: int = 32
+    # Matches the Qwen3 DSpark model's own default (Qwen3DSparkModel's
+    # decay_gamma=4.0); offline distillation keeps 7.0. Smaller decays the
+    # per-position weight exp(-k / gamma) faster.
+    loss_decay_gamma: float = 4.0
+    share_policy_embed_and_head: bool = True
+    # Refuse to train unless flex attention is compiled (otherwise the draft
+    # attention falls back to an eager path that is much slower).
+    require_compiled_flex: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.enabled:
+            return
+        if not self.model_name:
+            raise ValueError(
+                "policy.draft.model_name is required when policy.draft.enabled=true"
+            )
+        if self.speculator_type != "dspark":
+            raise ValueError(
+                "policy.draft.speculator_type must be 'dspark' in the first version"
+            )
+        if self.target_layer_ids is not None and (
+            not self.target_layer_ids
+            or any(
+                type(value) is not int or value < 0 for value in self.target_layer_ids
+            )
+            or len(set(self.target_layer_ids)) != len(self.target_layer_ids)
+        ):
+            raise ValueError(
+                "policy.draft.target_layer_ids must be distinct non-negative integers"
+            )
+        for field_name in ("loss_weight", "learning_rate"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"policy.draft.{field_name} must be positive")
+        if (
+            isinstance(self.weight_decay, bool)
+            or not math.isfinite(self.weight_decay)
+            or self.weight_decay < 0
+        ):
+            raise ValueError("policy.draft.weight_decay cannot be negative")
+        if (
+            isinstance(self.num_anchors, bool)
+            or not isinstance(self.num_anchors, int)
+            or self.num_anchors <= 0
+        ):
+            raise ValueError("policy.draft.num_anchors must be a positive integer")
+        self._validate_dspark_loss("policy.draft")
+        if not self.share_policy_embed_and_head:
+            raise ValueError(
+                "policy.draft.share_policy_embed_and_head=false is not supported"
+            )
+
+
+@dataclass
 class PolicyConfig:
     model_name: str = ""
     training_backend: str = TrainingBackend.FSDP2.value
     generation_backend: str = GenerationBackend.ATOM.value
     training: TrainingConfig = field(default_factory=TrainingConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
+    draft: PolicyDraftConfig = field(default_factory=PolicyDraftConfig)
     max_total_sequence_length: int = 4096
     max_response_length: int = 20480
+    # Prompt tokens the rollout keeps; longer prompts are truncated. 0 keeps the
+    # old cap, min(max_total_sequence_length // 2, 1024). When set, a prompt that
+    # fills max_total_sequence_length is left out of the loss, as NeMo-RL does.
+    # RLTrainer's Ray ray_http and HF rollouts apply it (HF only below
+    # max_total_sequence_length); its fifo and non-Ray vLLM / ATOM rollouts,
+    # AsyncRLTrainer and OPDTrainer refuse it.
+    max_prompt_length: int = 0
     train_global_batch_size: int = 64
     # Number of *prompt* sequences sampled per generation round for DAPO dynamic
     # sampling (verl: data.gen_batch_size). 0 = same as the number of prompts
@@ -423,6 +628,9 @@ class PolicyConfig:
     optimizer_type: str = "adamw"
     learning_rate: float = 1e-6
     lr_warmup_steps: int = 10
+    # Learning rate the warmup starts from (NeMo-RL's lr_warmup_init). With 0
+    # the first update is a no-op. megatron_native only; other backends refuse it.
+    lr_warmup_init: float = 0.0
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     sgd_momentum: float = 0.0
@@ -435,6 +643,16 @@ class PolicyConfig:
     wsd_decay_ratio: float = 0.2
     wsd_decay_style: str = "cosine"
     balance_batch: bool = False  # seqlen-balanced partitioning across DP ranks
+
+    def __post_init__(self) -> None:
+        # Spell the backends one way, as the engine registry does, so every
+        # check of them, score centering's among them, accepts Megatron-Native,
+        # FSDP2, its alias fsdp, or VLLM alike.
+        backend = getattr(self.training_backend, "value", self.training_backend)
+        backend = str(backend).strip().lower().replace("-", "_")
+        self.training_backend = "fsdp2" if backend == "fsdp" else backend
+        generation = getattr(self.generation_backend, "value", self.generation_backend)
+        self.generation_backend = str(generation).strip().lower()
 
 
 @dataclass
@@ -524,17 +742,41 @@ class OPDConfig:
 
 
 @dataclass
-class SpecDistillConfig:
-    """Speculative Decoding draft model distillation."""
+class SpecDistillConfig(DSparkLossConfig):
+    """Speculative Decoding draft model distillation.
+
+    The DSpark loss weights (and ``loss_decay_gamma``, which the DFlash and
+    Eagle3 ``ce_decay`` losses use too) come from ``DSparkLossConfig``.
+    """
 
     draft_type: str = "eagle3"
     loss_type: str = "forward_kl"
     position_decay: float = 0.8
-    loss_decay_gamma: float = 7.0
     num_target_layers: int = 1
     aux_hidden_state_layer_ids: list[int] | None = None
     anchor_num: int = 512
     spec_length: int = 5
+    # How teacher extraction and draft training share the cluster. None trains
+    # against a teacher on the same node. "streaming_disaggregated" is for
+    # teachers that need a whole node's GPUs for tensor parallelism: the
+    # teacher runs on its own nodes and streams hidden states to the trainer.
+    sequential_mode: str | None = None
+    # Streaming mode. Ray assigns one whole batch to each teacher replica in
+    # round-robin order; the tensors travel through Mooncake.
+    teacher_replicas: int = 1
+    teacher_actor_prefix: str = "kimi-k3-sddd-teacher"
+    stream_prefetch_batches: int = 8
+    # The launcher exports this file and passes its path; there is no default
+    # location for the trainer to pick up a file from.
+    teacher_weights_path: str = ""
+
+    def __post_init__(self) -> None:
+        if self.sequential_mode not in {None, "streaming_disaggregated"}:
+            raise ValueError(
+                f"Unsupported spec_distill.sequential_mode {self.sequential_mode!r}; "
+                "leave it unset or choose 'streaming_disaggregated'."
+            )
+        self._validate_dspark_loss("algorithm.spec_distill")
 
 
 @dataclass
@@ -598,6 +840,19 @@ class DraftModelConfig:
     max_window_layers: int | None = None
     dtype: str = "float16"
     resume_from: str | None = None
+    # MLA dimensions (DSpark)
+    q_lora_rank: int = 1536
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 128
+    qk_rope_head_dim: int = 64
+    v_head_dim: int = 128
+    # DSpark-specific
+    markov_rank: int = 0
+    markov_head_type: str = "vanilla"
+    enable_confidence_head: bool = False
+    confidence_head_with_markov: bool = False
+    mask_token_id: int | None = None
+    block_size: int = 7
 
 
 @dataclass
@@ -614,6 +869,71 @@ class DistillationConfig:
 
 
 @dataclass
+class ScoreCenteringConfig:
+    """Score centering (arXiv 2609.20807): REINFORCE + a correction that removes
+    the sampler/trainer drift term, from the sampler's top-k head.
+
+    See ``docs/score_centering.md``. Cross-config guards live in
+    ``atomrl.algorithms.score_centering.validate_score_centering``.
+    """
+
+    enabled: bool = False
+    # reinforce: REINFORCE + score centering (paper, verl, slime, Vime, Miles).
+    # ppo_clip_additive: keep the algorithm's clip loss (with controller token-IS
+    # weights) and add the score-centering correction on top (NeMo RL #4818).
+    base_objective: str = "reinforce"
+    top_k: int = 32  # sampler head size (paper's conservative default: 128)
+    is_mode: str = "tis"  # none | tis | icepop  (IS rule inside the correction)
+    tis_clip: float = 2.0  # tis:    f(r) = min(r, c)
+    icepop_low: float = 0.5  # icepop: f(r) = r * 1[lo <= r <= hi]
+    icepop_high: float = 5.0
+    eps: float = 1e-6  # floor on both tail masses
+    # rho := 1 when both tails are below this: on near-deterministic tokens the
+    # tail ratio is fp32 rounding noise (measured on Qwen3-8B rollouts: every
+    # rho < 0.5 came from tails < 1e-5), and the tail term is bounded by the
+    # tail mass anyway. 0 disables.
+    rho_pin_tail: float = 1e-5
+    chunk_rows: int = 4096  # trainer top-k op row chunk (fp32 rows x V workspace)
+    # Filtered sampling (vLLM top_k < top_k above, any top_p): the sampler's
+    # support always fits in the captured head, so the trainer renormalizes over
+    # it and the correction is exact (rho = 1, no tail model).
+    support_replay: bool = False
+    validate_rows: bool = True  # check captured rollout rows on the controller
+
+    def __post_init__(self) -> None:
+        if self.base_objective not in ("reinforce", "ppo_clip_additive"):
+            raise ValueError(
+                "score_centering.base_objective must be reinforce|ppo_clip_additive, got "
+                f"{self.base_objective!r}"
+            )
+        if self.top_k < 1:
+            raise ValueError(f"score_centering.top_k must be >= 1, got {self.top_k}")
+        if self.is_mode not in ("none", "tis", "icepop"):
+            raise ValueError(
+                f"score_centering.is_mode must be none|tis|icepop, got {self.is_mode!r}"
+            )
+        if self.tis_clip <= 0:
+            raise ValueError(
+                f"score_centering.tis_clip must be > 0, got {self.tis_clip}"
+            )
+        if not 0 <= self.icepop_low < self.icepop_high:
+            raise ValueError(
+                "score_centering needs 0 <= icepop_low < icepop_high, got "
+                f"[{self.icepop_low}, {self.icepop_high}]"
+            )
+        if self.eps <= 0:
+            raise ValueError(f"score_centering.eps must be > 0, got {self.eps}")
+        if self.rho_pin_tail < 0:
+            raise ValueError(
+                f"score_centering.rho_pin_tail must be >= 0, got {self.rho_pin_tail}"
+            )
+        if self.chunk_rows < 1:
+            raise ValueError(
+                f"score_centering.chunk_rows must be >= 1, got {self.chunk_rows}"
+            )
+
+
+@dataclass
 class AlgorithmConfig:
     name: str = AlgorithmName.GRPO.value
     adv_estimator: str = ""  # empty = auto-infer from algorithm.name
@@ -627,7 +947,10 @@ class AlgorithmConfig:
     distillation: DistillationConfig = field(default_factory=DistillationConfig)
     # KL controller settings (verl/trainer/ppo/core_algos.py L193-212)
     kl_ctrl_type: str = "fixed"  # "fixed" | "adaptive"
-    kl_penalty: str = "kl"  # kl, abs, mse, k3, k3+, etc.
+    # KL estimator. The KL in the reward (use_kl_in_reward) takes kl, abs, mse,
+    # k3, k3+, ...; the reference KL in the loss (kl_coeff > 0, every backend)
+    # takes kl / k1, mse / k2 or low_var_kl / k3, checked at setup.
+    kl_penalty: str = "kl"
     kl_target: float = 0.01  # target KL for adaptive controller
     kl_horizon: int = 10000  # horizon for adaptive controller
     use_kl_in_reward: bool = (
@@ -645,6 +968,57 @@ class AlgorithmConfig:
     clip_ratio_c: float = 3.0
     # Rollout correction (also available via quantization.rollout_correction)
     rollout_correction: RolloutCorrectionConfig | None = None
+    # Score centering; lives under ``algorithm`` so workers get it through
+    # ``meta["algo_config"]`` with no extra plumbing.
+    score_centering: ScoreCenteringConfig = field(default_factory=ScoreCenteringConfig)
+
+    # Use the training forward's own log-probs, detached, as the old log-probs
+    # and skip the separate old-log-prob forward (NeMo-RL's
+    # force_on_policy_ratio). Exact because the Ray path makes one optimizer
+    # step per batch, so the old policy is the one being trained. Ray path and
+    # megatron_native only; the non-Ray path refuses it at setup. Rollout IS
+    # stays, formed in the loss from exp(detached training logp - rollout logp)
+    # as NeMo-RL does, so it needs policy.generation.vllm_cfg.calculate_log_probs;
+    # refused are rollout_is_batch_normalize, rollout RS, bypass_mode and
+    # rollout_correction.enabled, which need the old log-probs before training
+    # or the whole batch's weights at once.
+    force_on_policy_ratio: bool = False
+
+    @property
+    def reference_kl_coeff(self) -> float:
+        """The configured algorithm's ``kl_coeff``, the weight of the reference
+        KL its loss adds: GRPO, DAPO and PPO carry one, OPD and SpecDistill add
+        none."""
+        name = str(self.name).lower()
+        carries = {
+            AlgorithmName.GRPO.value: self.grpo,
+            AlgorithmName.DAPO.value: self.dapo,
+            AlgorithmName.PPO.value: self.ppo,
+        }
+        if name in carries:
+            return float(carries[name].kl_coeff)
+        if name in (AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value):
+            return 0.0
+        raise ValueError(
+            f"algorithm.name={self.name!r} is not one of "
+            f"{sorted([*carries, AlgorithmName.OPD.value, AlgorithmName.SPEC_DISTILL.value])}"
+        )
+
+    def __post_init__(self) -> None:
+        if self.spec_distill.draft_type != "dspark":
+            return
+        # A DSpark draft has no fallback for these: each has to match the
+        # config.json the draft is served with.
+        unset = [
+            name
+            for name in ("num_layers", "num_heads", "ffn_dim", "mask_token_id")
+            if getattr(self.draft, name) is None
+        ]
+        if unset:
+            raise ValueError(
+                "draft_type 'dspark' needs algorithm.draft."
+                + ", algorithm.draft.".join(unset)
+            )
 
 
 @dataclass
@@ -683,6 +1057,9 @@ class RolloutCorrectionConfig:
     enabled: bool = False
     method: str = "tis"
     clip: float = 1.5
+    # Abort after metric reduction when train/rollout mean absolute log-prob
+    # disagreement exceeds this value. 0 disables the guard.
+    mismatch_abs_diff_abort: float = 0.0
     # IS weights (verl rollout_corr_helper.py)
     rollout_is: str | None = ""  # "token" | "sequence" | "" | None
     # Thresholds are strings so that a single field can carry either a number
@@ -705,6 +1082,14 @@ class RolloutCorrectionConfig:
     loss_type: str = "ppo_clip"  # "ppo_clip" | "reinforce" (bypass mode only)
 
     def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.mismatch_abs_diff_abort)
+            or self.mismatch_abs_diff_abort < 0
+        ):
+            raise ValueError(
+                "rollout_correction.mismatch_abs_diff_abort must be finite "
+                "and non-negative"
+            )
         # Numbers from YAML reach the parsers as strings, which is what the
         # "lower_upper" and comma-separated forms need them to be.
         if not isinstance(self.rollout_is_threshold, str):
@@ -758,11 +1143,8 @@ class MoEConfig:
 
 @dataclass
 class RewardConfig:
-    type: str = "function"
-    function: str = "math_reward"
     dataset: str = ""
     dataset_split: str = "train"
-    model_name: str | None = None
     # verl alignment: verl's dataloader shuffles the training prompts with a
     # torch.Generator seeded by ``data.seed`` (RandomSampler). Lumen historically
     # read prompts sequentially, which fed a *different* prompt set per step and
@@ -771,6 +1153,12 @@ class RewardConfig:
     # back to the top-level ``config.seed``.
     shuffle: bool = True
     shuffle_seed: int | None = None
+    # The REWARD_REGISTRY scorer every trainer scores math rollouts with
+    # (score_math_responses): "dapo" (math_reward.compute_score, string match on
+    # the last Answer: line or \boxed{}, +-1) or "hf_math_verify" (NeMo-RL's
+    # symbolic Math-Verify check, 1 / 0) in ``num_workers`` spawned processes.
+    scorer: str = "dapo"
+    num_workers: int = 8
 
 
 @dataclass
@@ -782,6 +1170,13 @@ class DatasetConfig:
     min_loss_tokens: int = 0
     num_preprocess_workers: int = 16
     cache_dir: str = "/dev/shm/atomrl_cache"
+    # Drop samples that do not fit the window instead of truncating them.
+    # Truncation ends a conversation mid-response with no terminator, so the
+    # draft learns to continue text the teacher would never have produced.
+    drop_overlong: bool = False
+    # Passed to the Kimi K3 chat template. Non-thinking keeps the response
+    # inside a small window; with thinking on, the reasoning can fill it.
+    thinking: bool = True
 
 
 @dataclass
@@ -796,6 +1191,11 @@ class EvalConfig:
     temperature: float = 0.0
     top_p: float = 1.0
     top_k: int = -1
+    # Fixed eval slices, each an entry of {path, prefix}. The slice implied by
+    # ``num_samples`` is the tail of whatever dataset this run trains on, so it
+    # moves with the training set and its metrics are not comparable across
+    # runs. A slice listed here stays the same from run to run.
+    extra_slices: list = field(default_factory=list)
 
 
 @dataclass
@@ -810,12 +1210,20 @@ class CriticConfig:
     max_grad_norm: float = 1.0
     value_clip_ratio: float = 0.2
     num_critic_epochs: int = 1
+    # No FSDP2 value model is registered, so the FSDP2 critic has no value
+    # head: its values are the model's token log-probs. The critic refuses
+    # them unless this is set.
+    allow_log_prob_values: bool = False
 
 
 @dataclass
 class CheckpointConfig:
     checkpoint_dir: str = "results/default"
     save_steps: int = 50
+    # Checkpoints kept. A save prunes down to ``limit - 1`` first, so peak disk
+    # is ``limit`` checkpoints. On the Ray-controller path it never prunes below
+    # one committed checkpoint, so at 1 the previous one stays until the new one
+    # has committed (peak two); the single-process path prunes to 0 first.
     save_total_limit: int = 3
     resume: bool = True
 
@@ -927,6 +1335,25 @@ class WeightSyncConfig:
             raise ValueError(
                 "weight_sync.fp8_quantization_location requires "
                 "policy.generation.vllm_cfg.quantization='fp8_per_block'"
+            )
+
+    def validate_online_draft_transport(
+        self,
+        enabled: bool,
+        *,
+        separated_one_step: bool = False,
+    ) -> None:
+        """Allow shared-folder draft sync only for the separated one-step layout."""
+        if not enabled:
+            return
+        if self.backend == "shared_folder" and separated_one_step:
+            return
+        if self.backend != "auto":
+            raise ValueError(
+                "online draft co-training requires weight_sync.backend='auto' "
+                "for colocated CUDA IPC/SHM, or backend='shared_folder' for a "
+                "one-step separated rollout; "
+                f"got backend={self.backend!r}, separated_one_step={separated_one_step}"
             )
 
 
@@ -1127,18 +1554,105 @@ class AtomRLConfig:
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:
+        self.weight_sync.validate_online_draft_transport(
+            self.policy.draft.enabled,
+            separated_one_step=bool(
+                self.controller.ray.one_step_off_policy
+                and self.controller.ray.rollout.num_workers > 0
+            ),
+        )
+        if self.policy.draft.enabled and not self.weight_sync.enabled:
+            raise ValueError(
+                "policy.draft.enabled=true requires weight_sync.enabled=true"
+            )
+        if (
+            self.policy.draft.enabled
+            and self.policy.generation_backend.lower() != GenerationBackend.ATOM.value
+        ):
+            raise ValueError(
+                "policy.draft.enabled=true requires policy.generation_backend='atom'"
+            )
+        if self.policy.draft.enabled and not self.controller.ray.enabled:
+            raise ValueError(
+                "policy.draft.enabled=true requires controller.ray.enabled=true"
+            )
+        if self.policy.draft.enabled and self.policy.training_backend.lower() not in (
+            "fsdp",
+            "fsdp2",
+        ):
+            raise ValueError(
+                "policy.draft.enabled=true requires policy.training_backend='fsdp2'"
+            )
+        if self.policy.draft.enabled:
+            ray = self.controller.ray
+            if int(self.cluster.num_nodes) != 1:
+                raise ValueError(
+                    "online draft co-training supports one node only; "
+                    f"got cluster.num_nodes={self.cluster.num_nodes}"
+                )
+            if ray.fully_async.enabled:
+                raise ValueError(
+                    "online draft co-training does not support fully_async"
+                )
+            vllm_cfg = self.policy.generation.vllm_cfg
+            atom_cfg = self.policy.generation.atom_cfg
+            actor_workers = int(ray.actor.num_workers)
+            topology = (
+                actor_workers,
+                int(ray.rollout.num_workers),
+                int(atom_cfg.tensor_parallel_size),
+                int(atom_cfg.data_parallel_size),
+            )
+            if ray.one_step_off_policy:
+                if (
+                    topology != (4, 4, 1, 1)
+                    or self.weight_sync.backend != "shared_folder"
+                ):
+                    raise ValueError(
+                        "one-step online draft co-training currently requires "
+                        "4 trainer workers + 4 rollout workers, ATOM TP=1/DP=1, "
+                        "and weight_sync.backend='shared_folder'; "
+                        f"got topology={topology}, backend={self.weight_sync.backend!r}"
+                    )
+                if vllm_cfg.enable_sleep_mode:
+                    raise ValueError(
+                        "one-step online draft co-training requires "
+                        "enable_sleep_mode=false"
+                    )
+                if self.checkpointing.resume or bool(self.checkpointing.checkpoint_dir):
+                    raise ValueError(
+                        "one-step 4+4 online draft checkpoint/resume is not "
+                        "implemented yet; set checkpointing.resume=false and "
+                        "checkpointing.checkpoint_dir=''"
+                    )
+            else:
+                if actor_workers < 1 or topology[1:] != (0, 1, 1):
+                    raise ValueError(
+                        "synchronous online draft co-training requires one or more "
+                        "colocated actor/replicas with actor.num_workers>=1, "
+                        "rollout.num_workers=0, TP=1, "
+                        f"and DP=1; got {topology}"
+                    )
+                if not vllm_cfg.enable_sleep_mode or int(vllm_cfg.sleep_level) != 2:
+                    raise ValueError(
+                        "synchronous online draft co-training requires "
+                        "enable_sleep_mode=true and sleep_level=2"
+                    )
         # Fail-close unsupported R3 combinations at construction. Reuses the
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on
         # ``OmegaConf.to_object`` too, so ``from_yaml`` needs no extra check.
-        if not self.moe.r3.enabled:
-            return
-        from atomrl.moe.r3_scope import assert_supported_r3
+        if self.moe.r3.enabled:
+            from atomrl.moe.r3_scope import assert_supported_r3
 
-        assert_supported_r3(
-            replay_mode=self.moe.r3.replay_mode,
-            generation_backend=self.policy.generation_backend,
-        )
+            assert_supported_r3(
+                replay_mode=self.moe.r3.replay_mode,
+                generation_backend=self.policy.generation_backend,
+            )
+        if self.algorithm.score_centering.enabled:
+            from atomrl.algorithms.score_centering import validate_score_centering
+
+            validate_score_centering(self)
 
     @classmethod
     def from_yaml(

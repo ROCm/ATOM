@@ -34,6 +34,7 @@ from atom.entrypoints.openai.frontend_workers import worker_seq_ids
 from atom.entrypoints.openai.protocol import (
     CompletionRequest,
     ServerAborted,
+    pack_token_ids,
     resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import _REASONING_OPEN_MARKERS
@@ -173,7 +174,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
                 }
             # An empty repeated field is an absent one.
             prompt = resolve_prompt_token_ids(
-                list(request.prompt_token_ids) or None, kv_transfer_params
+                pack_token_ids(list(request.prompt_token_ids)) or None,
+                kv_transfer_params,
             )
             if prompt is None:
                 raise ValueError("prompt_token_ids is required")
@@ -237,6 +239,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             raise HTTPException(status_code=502, detail=reason)
         ended = {**output, "finish_reason": done["finish_reason"]}
         ended["kv_transfer_output_meta_info"] = None  # the chunk carried it
+        # `output` is the early answer, which always holds 0: the engine reports
+        # the count on the prefill's outputs.
+        ended["num_cached_tokens"] = early.num_cached_tokens
         await self._write(context, request, _complete(ended))
 
     async def _stream(self, context, request, prompt, params, engine_args) -> None:
@@ -349,6 +354,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             tool_choice=tool_choice,
             kv_transfer=kv_transfer_params,
             custom_stops=bool(stops),
+            # The mesh renders the reply's text as it is, K3's frames included.
+            framed_refusal="through the ATOM Rust frontend",
         )
         return {name: getattr(chat_params, name) for name in STRUCTURED_FIELDS}
 

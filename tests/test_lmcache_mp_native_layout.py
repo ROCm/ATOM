@@ -328,11 +328,16 @@ def test_attention_export_retains_page_owners_native_spec_and_restore_callback(
 
 def test_actual_lmcache_registration_preserves_native_aliases_and_stride():
     pytest.importorskip("lmcache.lmcache_native", exc_type=ImportError)
-    from lmcache.utils import EngineType
-    from lmcache.v1.gpu_connector.utils import (
-        normalize_and_discover_per_layer_formats,
-    )
-    from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
+    try:
+        from lmcache.v1.common.custom_types import EngineType
+        from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
+        from lmcache.v1.common.utils import normalize_and_discover_per_layer_formats
+    except ModuleNotFoundError:
+        from lmcache.utils import EngineType
+        from lmcache.v1.gpu_connector.utils import (
+            normalize_and_discover_per_layer_formats,
+        )
+        from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
 
     layout = _layout(_transfer())
     groups = layout.engine_group_infos()

@@ -14,6 +14,9 @@ use crate::{
 /// Builder for creating BasicWorker instances with fluent API
 pub struct BasicWorkerBuilder {
     url: String,
+    /// The URL of the worker's instance, where `url` names more than the instance (a DP
+    /// rank, `base@rank`): the bootstrap host is the instance's.
+    instance_url: Option<String>,
     api_key: Option<String>,
     worker_type: WorkerType,
     connection_mode: ConnectionMode,
@@ -34,6 +37,7 @@ impl BasicWorkerBuilder {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            instance_url: None,
             api_key: None,
             worker_type: WorkerType::Regular,
             connection_mode: ConnectionMode::Http,
@@ -54,6 +58,7 @@ impl BasicWorkerBuilder {
     pub fn new_with_type(url: impl Into<String>, worker_type: WorkerType) -> Self {
         Self {
             url: url.into(),
+            instance_url: None,
             api_key: None,
             worker_type,
             connection_mode: ConnectionMode::Http,
@@ -163,7 +168,29 @@ impl BasicWorkerBuilder {
 
         use tokio::sync::OnceCell;
 
-        let bootstrap_host = bootstrap_host(&self.url);
+        let instance_url = self.instance_url.as_deref().unwrap_or(&self.url);
+        let bootstrap_host = match url::Url::parse(instance_url) {
+            Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
+            Err(_) if !instance_url.contains("://") => {
+                match url::Url::parse(&format!("http://{}", instance_url)) {
+                    Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
+                    Err(_) => {
+                        tracing::warn!(
+                            "Failed to parse URL '{}', defaulting to localhost",
+                            instance_url
+                        );
+                        "localhost".to_string()
+                    }
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Failed to parse URL '{}', defaulting to localhost",
+                    instance_url
+                );
+                "localhost".to_string()
+            }
+        };
 
         let bootstrap_port = match self.worker_type {
             WorkerType::Prefill { bootstrap_port } => bootstrap_port,
@@ -205,6 +232,8 @@ impl BasicWorkerBuilder {
             metadata,
             load_counter: Arc::new(AtomicUsize::new(0)),
             prefill_token_counter: Arc::new(AtomicUsize::new(0)),
+            decode_kv_counter: Arc::new(AtomicUsize::new(0)),
+            decode_untokenized_counter: Arc::new(AtomicUsize::new(0)),
             worker_routing_key_load: Arc::new(WorkerRoutingKeyLoad::new(&self.url)),
             processed_counter: Arc::new(AtomicUsize::new(0)),
             healthy: Arc::new(AtomicBool::new(healthy)),
@@ -219,30 +248,13 @@ impl BasicWorkerBuilder {
     }
 }
 
-/// The host a prefill's bootstrap server listens on: `url`'s host, `localhost` if none.
-fn bootstrap_host(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
-        Err(_) if !url.contains("://") => match url::Url::parse(&format!("http://{}", url)) {
-            Ok(parsed) => parsed.host_str().unwrap_or("localhost").to_string(),
-            Err(_) => {
-                tracing::warn!("Failed to parse URL '{}', defaulting to localhost", url);
-                "localhost".to_string()
-            }
-        },
-        Err(_) => {
-            tracing::warn!("Failed to parse URL '{}', defaulting to localhost", url);
-            "localhost".to_string()
-        }
-    }
-}
-
 /// Builder for creating DPAwareWorker instances with fluent API
 pub struct DPAwareWorkerBuilder {
     base_url: String,
     api_key: Option<String>,
     dp_rank: usize,
     dp_size: usize,
+    first_rank: usize,
     worker_type: WorkerType,
     connection_mode: ConnectionMode,
     runtime_type: RuntimeType,
@@ -265,6 +277,7 @@ impl DPAwareWorkerBuilder {
             api_key: None,
             dp_rank,
             dp_size,
+            first_rank: 0,
             worker_type: WorkerType::Regular,
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
@@ -292,6 +305,7 @@ impl DPAwareWorkerBuilder {
             api_key: None,
             dp_rank,
             dp_size,
+            first_rank: 0,
             worker_type,
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
@@ -391,6 +405,12 @@ impl DPAwareWorkerBuilder {
         self
     }
 
+    /// Set the first DP rank of the worker's instance, when its ranks do not start at 0
+    pub fn first_rank(mut self, first_rank: usize) -> Self {
+        self.first_rank = first_rank;
+        self
+    }
+
     /// Build the DPAwareWorker instance
     pub fn build(self) -> DPAwareWorker {
         let worker_url = format!("{}@{}", self.base_url, self.dp_rank);
@@ -401,6 +421,8 @@ impl DPAwareWorkerBuilder {
             .labels(self.labels)
             .health_config(self.health_config)
             .circuit_breaker_config(self.circuit_breaker_config);
+        // The worker's URL parses to the rank as its host: its instance is at the base URL.
+        builder.instance_url = Some(self.base_url.clone());
 
         if let Some(client) = self.grpc_client {
             builder = builder.grpc_client(client);
@@ -424,10 +446,9 @@ impl DPAwareWorkerBuilder {
             builder = builder.chat_template(chat_template);
         }
 
-        let mut base_worker = builder.build();
-        // The worker URL's `@rank` would read as userinfo and the rank as the host.
-        base_worker.metadata.bootstrap_host = bootstrap_host(&self.base_url);
+        let base_worker = builder.build();
         DPAwareWorker::with_base_worker(base_worker, self.base_url, self.dp_rank, self.dp_size)
+            .with_first_rank(self.first_rank)
     }
 }
 
@@ -712,6 +733,21 @@ mod tests {
         assert_eq!(worker.metadata().bootstrap_host, "192.168.1.1");
     }
 
+    /// A DP-aware worker's bootstrap host is its instance's: the worker's own URL
+    /// (`base@rank`) parses to the rank as its host.
+    #[test]
+    fn test_dp_aware_worker_bootstrap_host_is_its_instances() {
+        for (base_url, host) in [
+            ("http://h:8000", "h"),
+            ("grpc://10.1.2.3:9000", "10.1.2.3"),
+            ("http://[fd00::1]:8000", "[fd00::1]"),
+        ] {
+            let worker = DPAwareWorkerBuilder::new(base_url, 3, 4).build();
+            assert_eq!(worker.url(), format!("{base_url}@3"));
+            assert_eq!(worker.bootstrap_host(), host, "{base_url}");
+        }
+    }
+
     #[test]
     fn test_basic_worker_starts_healthy() {
         let worker = BasicWorkerBuilder::new("http://w:8000").build();
@@ -761,14 +797,6 @@ mod tests {
             let worker = DPAwareWorkerBuilder::new("http://host:8000", rank, 4).build();
             assert_eq!(worker.url(), format!("http://host:8000@{}", rank));
         }
-    }
-
-    #[test]
-    fn test_dp_aware_worker_bootstrap_host_is_the_base_urls_host() {
-        let worker = DPAwareWorkerBuilder::new("http://prefill-1:8000", 3, 4).build();
-        assert_eq!(worker.metadata().bootstrap_host, "prefill-1");
-        let worker = DPAwareWorkerBuilder::new("grpc://10.0.0.7:30000", 1, 2).build();
-        assert_eq!(worker.metadata().bootstrap_host, "10.0.0.7");
     }
 
     #[test]

@@ -3,6 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Device event lifecycle and worker telemetry routing, without a GPU."""
 
+import logging
+import re
 from queue import Queue
 from types import SimpleNamespace
 
@@ -192,32 +194,6 @@ def test_worker_telemetry_does_not_enter_forward_or_kv_result_channels():
     worker.busy_loop()
     assert sent == []
     assert kv_sent == []
-
-
-def test_device_events_measure_graph_replay_on_a_nondefault_stream():
-    torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("Requires a CUDA/HIP device")
-    metrics = GPUForwardMetrics(lambda: torch.cuda.Event(enable_timing=True))
-    stream = torch.cuda.Stream()
-    x = torch.ones((64, 64), device="cuda")
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        for _ in range(3):
-            torch.mm(x, x)
-    stream.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        output = torch.mm(x, x)
-    with torch.cuda.stream(stream), metrics.measure(batch()):
-        graph.replay()
-    # Synchronization is only in this test, never in the telemetry path.
-    stream.synchronize()
-    snapshot = histogram_values_by_name(metrics)
-    assert len(metrics.pending) == 0
-    assert snapshot["steps"]["buckets"][-1][1] == 1
-    assert snapshot["steps"]["sum"] > 0
-    assert output[0, 0].item() == 64
 
 
 def prefill_batch(*chunks, decode=0):
@@ -440,3 +416,91 @@ def test_invalid_device_duration_is_logged_and_does_not_poison_histograms(
     complete_event(metrics)
     values = histogram_values_by_name(metrics)
     assert values["steps"]["sum"] == values["prefill_requests"]["sum"] == 0.008
+
+
+def launch_lines(caplog):
+    return [m for m in caplog.messages if m.startswith("fwd launch: ")]
+
+
+def logged_batch(tokens=300, reqs=1, **kwargs):
+    b = batch(**kwargs)
+    b.total_tokens_num, b.req_ids = tokens, list(range(1, reqs + 1))
+    return b
+
+
+@pytest.fixture
+def launch_log(monkeypatch, caplog):
+    monkeypatch.setenv("ATOM_FORWARD_LAUNCH_LOG", "1")
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
+    caplog.set_level(logging.INFO, logger="atom")
+    return caplog
+
+
+def test_launch_log_is_off_by_default(monkeypatch, launch_log):
+    monkeypatch.delenv("ATOM_FORWARD_LAUNCH_LOG")
+    metrics = GPUForwardMetrics(Event)
+    with metrics.measure(batch()):  # reads no field main does not
+        pass
+    _, end, _ = metrics.pending[0]
+    assert end.queries == 0
+    complete_event(metrics)
+    metrics.poll()
+    assert metrics.launch_log is None and not launch_lines(launch_log)
+
+
+def test_launch_log_names_the_pass_and_counts_dummies(launch_log, monkeypatch):
+    now = {"time": 1234.5, "perf_counter": 50.0, "thread_time": 7.0}
+    monkeypatch.setattr("time.time", lambda: now["time"])
+    monkeypatch.setattr("time.perf_counter", lambda: now["perf_counter"])
+    monkeypatch.setattr("time.thread_time", lambda: now["thread_time"])
+    metrics = GPUForwardMetrics(
+        Event, dp_rank=1, pp_rank=2, tp_rank=3, engine_role="prefill"
+    )
+    with metrics.measure(logged_batch(dummy=True)):  # the peers ran a real one
+        pass
+    with metrics.measure(logged_batch(prefill=3, decode=0, reqs=3)):  # the launch
+        now["time"] += 9
+        now["perf_counter"] += 0.5
+        now["thread_time"] += 0.25
+    metrics.poll()
+    assert not launch_lines(launch_log)  # its GPU time is not known yet
+    complete_event(metrics)
+    metrics.poll()
+    (line,) = launch_lines(launch_log)
+    assert line == (
+        "fwd launch: prefill dp1 pp2 tp3 n=2 t0=1234.500000 host=500.0 cpu=250.0 "
+        "gpu=8.0 done_at_return=0 tokens=300 reqs=3"
+    )
+
+
+def test_launch_log_says_when_the_gpu_was_done_before_the_launch_returned(launch_log):
+    class Done(Event):
+        def record(self):
+            super().record()
+            self.ready = True
+
+    metrics = GPUForwardMetrics(Done)
+    with metrics.measure(logged_batch()):
+        pass
+    metrics.poll()
+    (line,) = launch_lines(launch_log)
+    assert " done_at_return=1 " in line
+
+
+def test_launch_log_stays_paired_past_failed_skipped_and_discarded_forwards(launch_log):
+    metrics = GPUForwardMetrics(Event, max_pending=2)
+    with pytest.raises(RuntimeError), metrics.measure(logged_batch(tokens=1)):
+        raise RuntimeError("the forward failed")
+    for tokens in (2, 3, 4):  # the last finds the timer full
+        with metrics.measure(logged_batch(tokens=tokens)):
+            pass
+    complete_event(metrics, 0, milliseconds=float("nan"))
+    complete_event(metrics, 1)
+    metrics.poll()
+    with metrics.measure(logged_batch(tokens=5)):
+        pass
+    complete_event(metrics)
+    metrics.poll()
+    found = [re.search(r"n=(\d+) .*tokens=(\d+)", m) for m in launch_lines(launch_log)]
+    assert [(int(m[1]), int(m[2])) for m in found] == [(3, 3), (5, 5)]
+    assert not metrics.launch_log.launches

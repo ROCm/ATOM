@@ -6,7 +6,9 @@
 An MLA layer's v-up BMM, g_proj, sigmoid and mul run as the first stage of its
 K2 launch. These tests pin the plain-Python parts: the stage's task geometry,
 the bind-time refusals, the elementwise tail's arithmetic against torch on a
-CPU, and the fold flags' defaults and parsing. Whether the stage is right and
+CPU, and the fold flags' defaults and parsing. The placement constants against
+the FlyDSL kernel modules are checked in
+tests/compile_only/models/test_kimi_k3_mono_mla_post.py. Whether the stage is right and
 faster on a GPU (and what the changed GEMM summation order does to accuracy)
 needs a GPU.
 """
@@ -16,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from kimi_k3_mono_k2_roles import E0, G_TASKS, NA, O0, R_TASKS, o_tasks
 
 from atom.models.kimi_k3.mono import weights
 from atom.models.kimi_k3.mono.config import HIDDEN, Dims
@@ -50,18 +53,6 @@ def test_each_task_reads_one_16_row_tile_of_one_heads_w_v():
     assert len(seen) == pl.PT == pl.HEADS * pl.VH // pl.ROWS
 
 
-# K2's CTA roles (``kernels.layer`` / ``stages.moe``, FlyDSL modules: restated
-# here, cross-checked by ``test_placement_constants_match_k2`` where FlyDSL is)
-NA, O0, OTASKS, E0 = 56, 56, 448, 160
-G_TASKS, R_TASKS, L_TASKS = 96, 28, 56
-
-
-def _o_tasks(bid):
-    """CTA bid's o_proj task count (``layer_stages.o_slot``)."""
-    slot = (bid + BLOCKS - O0) % BLOCKS
-    return sum(slot + BLOCKS * j < OTASKS for j in range(2))
-
-
 def test_tasks_sit_on_distinct_ctas_inside_the_grid():
     ctas = [pl.task_cta(j) for j in range(pl.PT)]
     assert len(set(ctas)) == pl.PT
@@ -79,24 +70,11 @@ def test_tasks_avoid_the_shared_and_router_gemv_ctas():
         c = pl.task_cta(j)
         assert not O0 <= c < O0 + G_TASKS
         assert not E0 <= c < E0 + R_TASKS
-    single = [b for b in range(BLOCKS) if _o_tasks(b) == 1]
+    single = [b for b in range(BLOCKS) if o_tasks(b) == 1]
     assert len(single) == 64
     assert all(pl.cta_task(b) >= 0 for b in single)
     # the AttnRes CTAs keep the first tasks (``task_cta(j) == j``)
     assert [pl.task_cta(j) for j in range(NA)] == list(range(NA))
-
-
-def test_placement_constants_match_k2():
-    pytest.importorskip("flydsl", reason="the K2 modules are FlyDSL")
-    from atom.models.kimi_k3.mono.kernels import layer as k2
-    from atom.models.kimi_k3.mono.kernels import layer_stages as k2s
-    from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
-
-    assert (k2s.O0, k2s.OTASKS, k2.E0) == (O0, OTASKS, E0)
-    assert (k2b.G_TASKS, k2b.R_TASKS, k2b.L_TASKS) == (G_TASKS, R_TASKS, L_TASKS)
-    for b in range(BLOCKS):
-        slot = k2s.o_slot(b)
-        assert sum(slot + BLOCKS * j < OTASKS for j in range(2)) == _o_tasks(b)
 
 
 def test_width_bound_is_inside_mono():
@@ -178,6 +156,7 @@ def _layer(**over):
         quant_type=SimpleNamespace(name="per_Token"),
         params_dtype=FP8,
         bias=None,
+        is_output_padded=False,
     )
     sa = SimpleNamespace(
         attn=SimpleNamespace(impl=impl),

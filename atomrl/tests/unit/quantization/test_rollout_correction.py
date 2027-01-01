@@ -8,6 +8,9 @@ import math
 
 import pytest
 import torch
+from atomrl.algorithms.rollout_correction import (
+    compute_rollout_correction_and_add_to_batch,
+)
 from atomrl.core.config import RolloutCorrectionConfig
 from atomrl.core.protocol import DataProto
 from atomrl.quantization.rollout_correction import (
@@ -99,3 +102,152 @@ def test_apply_rollout_correction_on_dataproto() -> None:
     disabled = RolloutCorrectionConfig(enabled=False)
     passthrough = apply_rollout_correction(batch, disabled)
     assert passthrough is batch
+
+
+def test_trainer_side_is_fills_positions_the_rollout_did_not_report() -> None:
+    """An exact 0.0 inside the response mask takes old_log_probs, so its IS
+    weight is 1; a 0.0 outside the mask stays."""
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.tensor([[-0.5, -0.4, -0.3]]),
+            "rollout_log_probs": torch.tensor([[0.0, 0.0, -0.1]]),
+            "response_mask": torch.tensor([[0, 1, 1]]),
+        }
+    )
+    rcfg = RolloutCorrectionConfig(rollout_is="token", rollout_is_threshold="1e9")
+    batch, _ = compute_rollout_correction_and_add_to_batch(batch, rcfg)
+    assert torch.equal(
+        batch.tensors["rollout_log_probs"], torch.tensor([[0.0, -0.4, -0.1]])
+    )
+    weights = batch.tensors["rollout_is_weights"]
+    assert weights[0, 1].item() == pytest.approx(1.0)
+    assert weights[0, 2].item() == pytest.approx(math.exp(-0.2), rel=1e-6)
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("reject_all", [False, True])
+def test_icepop_ess_requires_a_surviving_weight(level, normalize, reject_all) -> None:
+    # The first ratio exceeds the upper bound. The second is below the
+    # lower bound or exactly one. Both response tokens stay in the mask.
+    mask = torch.ones(2, 1, dtype=torch.long)
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.tensor([[-1.0], [-3.0]]),
+            "rollout_log_probs": torch.tensor([[-3.0], [-1.0 if reject_all else -3.0]]),
+            "response_mask": mask.clone(),
+        }
+    )
+    config = RolloutCorrectionConfig(
+        rollout_is=level,
+        rollout_is_threshold="0.5_2.0",
+        rollout_is_batch_normalize=normalize,
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(batch, config)
+
+    assert torch.equal(batch["response_mask"], mask)
+    assert all(math.isfinite(value) for value in metrics.values())
+    ess = "rollout_corr/rollout_is_eff_sample_size"
+    oob = "rollout_corr/rollout_is_oob_ratio"
+    if reject_all:
+        assert torch.count_nonzero(batch["rollout_is_weights"]) == 0
+        assert ess not in metrics
+        assert metrics[oob] == 1.0
+        assert metrics["rollout_corr/rollout_is_mean"] == 0.0
+    else:
+        assert metrics[ess] == pytest.approx(0.5)
+        assert metrics[oob] == 0.5
+
+
+@pytest.mark.parametrize("length", [256, 1024])
+def test_large_sequence_weights_have_finite_ordered_extrema(length) -> None:
+    # Both log ratios exceed the safety bound. The longer case overflows exp.
+    mask = torch.ones(2, length, dtype=torch.long)
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.full(mask.shape, -1.0),
+            "rollout_log_probs": torch.tensor([[-1.1], [-1.2]]).expand_as(mask),
+            "response_mask": mask,
+        }
+    )
+    config = RolloutCorrectionConfig(
+        rollout_is="sequence", rollout_is_threshold="0.5_2.0"
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(batch, config)
+
+    assert torch.count_nonzero(batch["rollout_is_weights"]) == 0
+    assert "rollout_corr/rollout_is_eff_sample_size" not in metrics
+    maximum = metrics["rollout_corr/rollout_is_max"]
+    assert math.isfinite(maximum)
+    assert metrics["rollout_corr/rollout_is_min"] == maximum
+
+
+@pytest.mark.parametrize("rs", ["token_k1", "seq_sum_k1", "token_k1,seq_sum_k1"])
+def test_offpolicy_metrics_ignore_empty_rows(rs) -> None:
+    from atomrl.algorithms.rollout_correction import (
+        compute_rollout_correction_and_rejection_mask,
+    )
+
+    def compute(mask):
+        old = torch.full_like(mask, -1.0)
+        return compute_rollout_correction_and_rejection_mask(
+            old, old - 2.0, mask, rollout_rs=rs, rollout_rs_threshold=2.0
+        )
+
+    _, kept, got = compute(torch.tensor([[0.0], [1.0]]))
+    _, _, expected = compute(torch.ones(1, 1))
+    assert torch.count_nonzero(kept) == 0
+    assert got == pytest.approx(expected)
+    assert got["rollout_corr/rollout_rs_seq_masked_fraction"] == 1.0
+
+
+def test_offpolicy_metrics_omit_undefined_empty_diagnostics() -> None:
+    from atomrl.algorithms.rollout_correction import compute_offpolicy_metrics
+
+    old = torch.zeros(2, 1)
+    empty = torch.zeros_like(old)
+    assert compute_offpolicy_metrics(old, None, empty) == {}
+    assert compute_offpolicy_metrics(old, old, empty) == {}
+
+
+@pytest.mark.parametrize("rs", ["token_k1", "seq_sum_k1", "token_k1,seq_sum_k1"])
+def test_a_shard_without_response_tokens_reports_no_rejection(rs) -> None:
+    from atomrl.algorithms.rollout_correction import compute_rollout_rejection_mask
+
+    empty = torch.zeros(2, 3)
+    kept, metrics = compute_rollout_rejection_mask(
+        torch.full((2, 3), -5.0), empty, rollout_rs=rs, rollout_rs_threshold=2.0
+    )
+    assert metrics == {}
+    assert torch.count_nonzero(kept) == 0
+
+
+@pytest.mark.parametrize("length", [256, 2048])
+def test_small_sequence_extrema_match_untruncated_training_weights(length):
+    mask = torch.ones(2, length, dtype=torch.long)
+    batch = DataProto(
+        tensors={
+            "old_log_probs": torch.tensor([[-1.1], [-1.2]]).expand_as(mask),
+            "rollout_log_probs": torch.full(mask.shape, -1.0),
+            "response_mask": mask,
+        }
+    )
+    batch, metrics = compute_rollout_correction_and_add_to_batch(
+        batch, RolloutCorrectionConfig(rollout_is="sequence", rollout_is_threshold=2.0)
+    )
+    weights = batch["rollout_is_weights"]
+    assert weights.min().item() > 0
+    assert metrics["rollout_corr/rollout_is_min"] == weights.min().item()
+    assert metrics["rollout_corr/rollout_is_max"] == weights.max().item()
+
+
+@pytest.mark.parametrize("level", ["token", "sequence"])
+def test_weights_for_a_shard_without_response_tokens(level) -> None:
+    from atomrl.algorithms.rollout_correction import compute_rollout_correction_weights
+
+    ratios = torch.full((2, 3), -0.5)
+    weights, metrics = compute_rollout_correction_weights(
+        ratios, torch.zeros_like(ratios), rollout_is=level
+    )
+    assert metrics == {}
+    assert weights.shape == ratios.shape and not weights.any()

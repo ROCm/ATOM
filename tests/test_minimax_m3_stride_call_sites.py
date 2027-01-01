@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Every caller of the stride-taking helpers must still bind.
 
@@ -14,11 +15,12 @@ head count rather than a type error.
 Two call sites were missed when the parameter was added, both on the opt-in M3
 indexer context-parallel path: `indexer_candidate_exchange.py` and
 `indexer_context_parallel.py`. The test that covers that path
-(`tests/model_ops/test_indexer_cp_parity.py`) needs a GPU, so CI never saw it.
+(`tests/gpu/model_ops/test_indexer_cp_parity.py`) needs a GPU, and no CI job
+ran GPU unit tests then.
 
 Argument binding does not need a GPU. This checks it with
 `inspect.Signature.bind`, driven from the call sites found in the source, so it
-runs in the non-GPU job where the regression actually escaped.
+runs in the CPU suite as well.
 """
 
 from __future__ import annotations

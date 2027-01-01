@@ -7,3 +7,6 @@ as two fused kernels a layer, on the shared mechanisms in ``atom.mono``.
 The original model is untouched: ``dispatch.install_mono_decode`` wraps it after
 loading, and a step the wrapper does not route runs the original forward.
 """
+
+# Check this before importing gfx1250: its ABI binds the deployment TP at import.
+GFX1250_SUPPORTED_TP = (4, 8)

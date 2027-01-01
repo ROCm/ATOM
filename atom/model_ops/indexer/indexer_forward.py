@@ -31,6 +31,7 @@ from atom.model_ops.dcp_ops import (
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import eager_region, scheduled_rows
 from atom.utils.tbo.ubatching import tbo_active
 
 from .layout import MFMA, PRESHUFFLE
@@ -130,25 +131,95 @@ def sparse_attn_indexer(
     stable_topk: bool,
     kv_cache_scale: torch.Tensor | None = None,
 ) -> None:
-    # Room for the DCP prefill all-gather to land in place. It produces
-    # `world_size * ceil(N_q / world_size)` rows, up to `world_size - 1` more
-    # than there are prefill rows; giving the allocation that slack is what
-    # lets the gather write straight into this tensor instead of through a
-    # staging buffer. Those trailing rows are never read: the owned-slot filter
-    # (`triton_filter_and_convert_dcp_index_prefill`) sizes its grid from
-    # `num_tokens`, `sparse_kv_indptr`'s rows, not from this tensor.
-    _dcp_gather_slack = max(get_dcp_world_size() - 1, 0)
-    topk_indices = torch.empty(
-        hidden_states.shape[0] + _dcp_gather_slack,
-        topk_tokens,
-        dtype=torch.int32,
-        device=hidden_states.device,
-    )
-    # careful! this will be None in dummy run
+    """The DSA indexer op. A prefill recording breaks at its body
+    (`_indexer_region`), which a replay runs on the live step; a decode
+    recording (TR_HYBRID) keeps the body inline, as an eager step does."""
     forward_context = get_forward_context()
-    attn_metadata = forward_context.attn_metadata
+    body = (
+        _indexer_region
+        if forward_context.tr_graph == "record" and forward_context.context.is_prefill
+        else _sparse_attn_indexer
+    )
+    return body(
+        hidden_states,
+        k_cache_prefix,
+        kv_cache,
+        q_input,
+        k,
+        weights,
+        quant_block_size,
+        scale_fmt,
+        topk_tokens,
+        head_dim,
+        max_model_len,
+        total_seq_lens,
+        sparse_kv_indices_buffer,
+        dcp_sparse_kv_indptr_buffer,
+        dcp_owned_counts_buffer,
+        k_norm_weight,
+        k_norm_bias,
+        k_norm_eps,
+        positions,
+        cos_cache,
+        sin_cache,
+        weights_scale,
+        is_neox_style,
+        use_qk_rope_cache_fusion,
+        stable_topk,
+        kv_cache_scale,
+    )
+
+
+def _sparse_attn_indexer(
+    hidden_states: torch.Tensor,
+    k_cache_prefix: str,
+    kv_cache: torch.Tensor,
+    q_input: torch.Tensor,
+    k: torch.Tensor,
+    weights: torch.Tensor,
+    quant_block_size: int,
+    scale_fmt: str | None,
+    topk_tokens: int,
+    head_dim: int,
+    max_model_len: int,
+    total_seq_lens: int,
+    sparse_kv_indices_buffer: torch.Tensor,
+    dcp_sparse_kv_indptr_buffer: torch.Tensor,
+    dcp_owned_counts_buffer: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    k_norm_bias: torch.Tensor,
+    k_norm_eps: float,
+    positions: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    weights_scale: float,
+    is_neox_style: bool,
+    use_qk_rope_cache_fusion: bool,
+    stable_topk: bool,
+    kv_cache_scale: torch.Tensor | None = None,
+) -> None:
+    """`sparse_attn_indexer`'s work."""
+    forward_context = get_forward_context()
     context = forward_context.context
+    attn_metadata = forward_context.attn_metadata
     slot_mapping = attn_metadata.slot_mapping
+    if forward_context.tr_graph == "replay":
+        # A padded prefill replay hands the bucket's rows, and the step's
+        # metadata covers its scheduled rows alone (`scheduled_rows`); rows
+        # that are not the bucket's are another forward's (a drafter's). Later
+        # readers keep the bucket's slots. A dummy run returns below, before
+        # reading any of them.
+        rows = hidden_states.shape[0]
+        live = scheduled_rows(rows) if rows == context.running_tokens else rows
+        if live != rows:
+            hidden_states, q_input, k, weights, slot_mapping = (
+                hidden_states[:live],
+                q_input[:live],
+                k[:live],
+                weights[:live],
+                slot_mapping[:live],
+            )
+            positions = None if positions is None else positions[:live]
     # Skip for dummy runs to avoid corrupting KV cache
     if forward_context.context.is_dummy_run:
         # dummy runner
@@ -346,12 +417,41 @@ def sparse_attn_indexer(
             cache_layout=indexer_module._index_cache_layout,
         )
         return
+    # Room for a prefill row split's all-gather to land in place (`RowSplit`:
+    # over DCP, or over TP for the FP4 prefill indexer without DCP). It
+    # produces `world * ceil(N_q / world)` rows (`IndexRows.out_rows`), up to
+    # `world - 1` more than there are prefill rows; giving the allocation that
+    # slack is what lets the gather write straight into this tensor instead of
+    # through a staging buffer. Those trailing rows are never read: the
+    # owned-slot filter (`triton_filter_and_convert_dcp_index_prefill`) sizes
+    # its grid from `num_tokens`, `sparse_kv_indptr`'s rows, and the dcp=1
+    # slot conversion reads the step's rows alone.
+    topk_indices = torch.empty(
+        max(
+            hidden_states.shape[0] + get_dcp_world_size() - 1,
+            attn_metadata.index_rows.out_rows,
+        ),
+        topk_tokens,
+        dtype=torch.int32,
+        device=hidden_states.device,
+    )
     rows = attn_metadata.index_rows
+    # A DCP prefill's rows scored and the "kv" plan their candidates map to:
+    # every row on a "kv" step; on a row-parallel one (`dsa_row_parallel`)
+    # this rank's rows (`own`), scored alone (a world of one), over the step's
+    # gathered KV.
+    scored, own, kv_plan = rows, None, None
+    if context.is_prefill and get_dcp_world_size() > 1:
+        kv_plan = attn_metadata.dcp_sparse_prefill_kv
+        if (row_parallel := attn_metadata.dsa_row_parallel) is not None:
+            split = row_parallel.split
+            scored = rows._replace(split=split._replace(world=1))
+            own, kv_plan = slice(split.first, split.end), row_parallel.kv
     if (
         indexer_module.exchange_stream is not None
         and context.is_prefill
         and get_dcp_world_size() > 1
-        and attn_metadata.dcp_sparse_prefill_kv is None
+        and kv_plan is None
         and rows.passes is None
         and (exchange := _exchange_stream(indexer_module.exchange_stream)) is not None
     ):
@@ -378,7 +478,7 @@ def sparse_attn_indexer(
         ((q_quant.unsqueeze(1), q_fp4_scale.unsqueeze(1)) if indexer_fp4 else q_quant),
         weights_mqa,
         _index_cache(indexer_module, kv_cache, attn_metadata, context.is_prefill),
-        rows,
+        scored,
         topk=topk_tokens,
         weight_scale=weights_scale,
         stable=stable_topk,
@@ -407,15 +507,19 @@ def sparse_attn_indexer(
                 out=attn_metadata.sparse_kv_indices,
             )
     elif not single_rank_prefill:
-        dcp_kv_plan = attn_metadata.dcp_sparse_prefill_kv
-        if dcp_kv_plan is not None:
+        if kv_plan is not None:
             # "kv" transport: every candidate, as a row of the gathered KV, at the
             # global offsets; the attention reads it as the dcp=1 prefill does.
+            kv_indptr = attn_metadata.sparse_kv_indptr
+            token_rows = attn_metadata.batch_id_per_q_token
+            if own is not None:
+                kv_indptr = kv_indptr[own.start : own.stop + 1]
+                token_rows, topk_indices = token_rows[own], topk_indices[own]
             triton_dcp_sparse_prefill_kv_index(
-                attn_metadata.sparse_kv_indptr,
-                attn_metadata.batch_id_per_q_token,
+                kv_indptr,
+                token_rows,
                 topk_indices,
-                dcp_kv_plan,
+                kv_plan,
                 get_dcp_world_size(),
                 out=attn_metadata.sparse_kv_indices,
                 NUM_TOPK_TOKENS=topk_tokens,
@@ -534,6 +638,9 @@ def _index_cache(indexer, kv_cache, attn_metadata, is_prefill) -> IndexCache:
         )
     return IndexCache(kv_cache, scales, block, layout)
 
+
+# The indexer's body as a prefill recording's break.
+_indexer_region = eager_region()(_sparse_attn_indexer)
 
 # The selection buffers are declared mutated so a compiled graph orders the
 # write before every sparse MLA layer's read; the op writes the forward's own

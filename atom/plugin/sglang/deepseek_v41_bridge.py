@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Run DeepSeek-V4.1 (CSA2) on SGLang's plugin path against an ATOM-owned pool.
 
-SGLang 0.5.22 renames V4.1 to ``DeepseekV4ForCausalLM`` (``model_type`` stays
+SGLang 0.5.22 and 0.5.23 rename V4.1 to ``DeepseekV4ForCausalLM`` (``model_type`` stays
 ``deepseek_v41``), forces ``page_size=256`` and builds a DSV4 pool.
 
 SGLang owns scheduling, page allocation and sampling; ATOM owns the model and
@@ -43,7 +43,7 @@ schedule):
   tentative step staged outside the graph per replay, its accepted prefix
   committed eagerly after it. Prefill stays eager.
 
-DSpark under the overlap schedule (SGLang 0.5.22 ``event_loop_overlap``):
+DSpark under the overlap schedule (SGLang 0.5.22 and 0.5.23 ``event_loop_overlap``):
 
 - Overlap does not split a round. ``DSparkWorkerV2._forward_decode`` runs the
   whole round -- draft block, verify, accept, ``on_publish``, the commit hook,
@@ -262,46 +262,36 @@ def refuse_fp4ptpc_without_online_quant(atom_config: Any) -> None:
         raise ValueError(FP4PTPC_SGLANG_RECIPE)
 
 
-def fp8_kv_attention_backend(atom_config: Any) -> str | None:
-    """AITER's backend for the FP8 pool's sparse attention on this device, or
-    None. It asks for the call the pool's attention makes
-    (``fp8_attention.sparse_attn_v41_paged_2src``): ATOM's FP8 dtype for Q
-    and the CSA / SWA planes, E8M0 scales, contiguous, this rank's heads (DP
-    attention is refused). Native FP8 drafting asks the same function
-    (``draft_kv.validate_fp8_draft_support``), with ``float8_e4m3fn``."""
-    from aiter.ops.mla_sparse_prefill import get_mla_sparse_prefill_v41_backend
-
-    from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
+def fp8_kv_attention_served(atom_config: Any) -> bool:
+    """Whether AITER's MXFP8 sparse attention serves the FP8 pool on this
+    device, for this rank's heads (DP attention is refused). It is the answer
+    the cache's ``query_fp8`` and native FP8 drafting
+    (``draft_kv.validate_fp8_draft_support``) take from
+    ``fp8_attention.native_fp8_attention_on``."""
+    from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
+        native_fp8_attention_on,
+    )
 
     model = atom_config.hf_config
-    return get_mla_sparse_prefill_v41_backend(
+    return native_fp8_attention_on(
         torch.device("cuda"),
-        (
-            1,
-            model.num_attention_heads // atom_config.tensor_parallel_size,
-            model.head_dim,
-        ),
-        unified_kv_dtype=FP8_DTYPE,
-        softmax_scale=model.head_dim**-0.5,
-        q_dtype=FP8_DTYPE,
-        q_scale_dtype=torch.float8_e8m0fnu,
-        unified_kv_scale_dtype=torch.float8_e8m0fnu,
-        kv_dtype=FP8_DTYPE,
-        kv_scale_dtype=torch.float8_e8m0fnu,
-        layout="contiguous",
+        model.num_attention_heads // atom_config.tensor_parallel_size,
+        model.head_dim,
     )
 
 
 def refuse_fp8_kv_without_backend(atom_config: Any) -> None:
-    """Refuse the FP8 pool where AITER cannot attend over it; the forward
-    would only fail at the first decode-graph capture."""
-    if atom_config.kv_cache_dtype != "fp8" or fp8_kv_attention_backend(atom_config):
+    """Refuse the FP8 pool where AITER has no MXFP8 sparse attention. The
+    native forward attends there with a BF16 query; this frontend has not
+    been run that way on such a device, so it is refused, not served unrun."""
+    if atom_config.kv_cache_dtype != "fp8" or fp8_kv_attention_served(atom_config):
         return
     arch = torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
     raise ValueError(
-        "FP8 KV needs aiter's FP8 mla_sparse_prefill_v41 backend, which this "
-        f"device ({arch.split(':', 1)[0]}) lacks; launch with --kv-cache-dtype "
-        "bfloat16"
+        "FP8 KV needs aiter's MXFP8 sparse attention, which this device "
+        f"({arch.split(':', 1)[0]}) lacks; the BF16-query attention it would "
+        "take instead has not been run through this frontend. Launch with "
+        "--kv-cache-dtype bfloat16"
     )
 
 
@@ -755,6 +745,13 @@ def _make_builder_cls():
     return SGLangDeepseekV41MetadataBuilder
 
 
+def mark_v41_moe_compaction_readers(model: Any) -> None:
+    """Keep MoE weights unplaced so ``compact_v41_moe_buffers`` can copy them."""
+    for module in model.modules():
+        if isinstance(getattr(module, "w13_weight", None), torch.nn.Parameter):
+            module.has_inplace_expert_reader = True
+
+
 def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     """Re-materialize every MoE layer's expert tensors, one layer at a time,
     once SGLang has post-processed the weights and before its memory profile.
@@ -776,6 +773,8 @@ def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     the layer's current tensors, so it keeps none of the old ones alive."""
     import gc
 
+    from aiter.ops.flydsl.iod_locality import is_placed
+
     def stranded() -> int:
         stats = torch.cuda.memory_stats()
         return int(stats.get("inactive_split_bytes.all.current", 0))
@@ -787,6 +786,9 @@ def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     for module in model.modules():
         if not isinstance(getattr(module, "w13_weight", None), torch.nn.Parameter):
             continue
+        # A new allocation would lose the placement of the original storage.
+        if any(is_placed(p) for p in module.parameters(recurse=False)):
+            raise RuntimeError("SGLang cannot compact IOD-placed MoE weights")
         for param in module.parameters(recurse=False):
             fresh = torch.empty_like(param.data)
             fresh.copy_(param.data)
@@ -2685,8 +2687,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
     from aiter.dist.parallel_state import graph_capture
 
     from atom.plugin.sglang.runtime.context import plugin_runtime_scope
-    from atom.utils import envs
-    from atom.utils.region_graph import TokenGraph
+    from atom.utils.region_graph import TokenGraph, prefill_token_buckets
 
     builder = get_deepseek_v41_builder()
     wrapper = model_runner.model
@@ -2703,11 +2704,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
             "decoder bounded replay (its aux taps sit inside the recorded unit)"
         )
         return ()
-    limit = _prefill_chunk_budget(builder)
-    sizes = sorted(
-        {int(n) for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < int(n) <= limit},
-        reverse=True,
-    )
+    sizes = prefill_token_buckets(_prefill_chunk_budget(builder))
     if not sizes:
         return ()
     ids = _PREFILL_GRAPHS.ids_buffer(sizes[0], builder.cache.backing.device)
@@ -3043,7 +3040,7 @@ def install_deepseek_v41_dspark_commit_patch() -> None:
         )
         # ScheduleBatch's own CPU mirror of the request rows (every writer
         # of the rows sets it, filter/merge keep it in step); SGLang 0.5.22
-        # Req has no req_pool_idx.
+        # and 0.5.23 Req has no req_pool_idx of its own (it lives under req.kv).
         commit_deepseek_v41_dspark_verify(
             self.target_worker.model_runner.token_to_kv_pool,
             req_slots=batch.req_pool_indices_cpu.tolist(),

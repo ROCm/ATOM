@@ -10,15 +10,18 @@ import torch
 
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.model_loader.weight_names import (
+    WeightsMapper,
     have_shared_expert,
     shared_expert_prefixes,
     shared_expert_slot_name,
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
+from atom.rollout.checkpoint_sync import CheckpointFormatSync
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
     ReloadPolicyMixin,
+    requantises_in_place,
     requantizes_synced_experts,
 )
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
@@ -123,27 +126,95 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
       - self.rank (int) — TP rank
       - self.world_size (int) — TP size
       - self.label (str)
+      - self.config (Config)
       - self.clear_kv_cache() — method
     and call ``_init_weight_updater()`` from its ``__init__``.
     """
 
     def _init_weight_updater(self) -> None:
+        self._weight_update_scope = "policy"
+        self._active_sync_scope: str | None = None
+        self._weight_scope_states = {
+            scope: {
+                "sync": None,
+                "packed_weight_accum": {},
+                "expert_relayout_pending": {},
+                "ipc_buffer": None,
+                "expected_claims": None,
+                "delivered_names": set(),
+            }
+            for scope in ("policy", "draft")
+        }
         # The sync this rank is writing, from its first update to the step
         # that completes it; None between syncs.
-        self._sync: WeightSyncRecord | None = None
-        # FP8 shards of a fused parameter, held until every shard has arrived.
-        self._packed_weight_accum: dict[str, dict] = {}
-        # (module, param_name) -> {expert_id: shard ids} this sync wrote.
-        self._expert_relayout_pending: dict[tuple, dict[int, set]] = {}
-        self._ipc_buffer: torch.Tensor | None = None
-        # The packed mapping the shard sets below were derived from.
-        self._cached_packed_shards_of: dict | None = None
+        # The selected model the packed shard sets below were derived from.
+        self._cached_packed_shards_of: torch.nn.Module | None = None
         self._cached_packed_shards: dict[str, tuple] = {}
         # Set by ModelRunner when it loads a checkpoint; a runner that builds
         # its weights another way leaves it None.
         self._checkpoint_param_names: frozenset[str] | None = None
+        # The checkpoint-format sync this rank is writing, and the tensors the
+        # checkpoint stores, read once (`_open_checkpoint_format_sync`).
+        self._checkpoint_sync: CheckpointFormatSync | None = None
+        self._checkpoint_table: dict[str, tuple] | None = None
 
-    def _sync_target_model(self) -> torch.nn.Module:
+    def _scope_state(self) -> dict:
+        return self._weight_scope_states[self._weight_update_scope]
+
+    @property
+    def _sync(self) -> WeightSyncRecord | None:
+        return self._scope_state()["sync"]
+
+    @_sync.setter
+    def _sync(self, value: WeightSyncRecord | None) -> None:
+        self._scope_state()["sync"] = value
+
+    @property
+    def _packed_weight_accum(self) -> dict[str, dict]:
+        return self._scope_state()["packed_weight_accum"]
+
+    @_packed_weight_accum.setter
+    def _packed_weight_accum(self, value: dict[str, dict]) -> None:
+        self._scope_state()["packed_weight_accum"] = value
+
+    @property
+    def _expert_relayout_pending(self) -> dict[tuple, dict[int, set]]:
+        return self._scope_state()["expert_relayout_pending"]
+
+    @_expert_relayout_pending.setter
+    def _expert_relayout_pending(self, value: dict[tuple, dict[int, set]]) -> None:
+        self._scope_state()["expert_relayout_pending"] = value
+
+    @property
+    def _ipc_buffer(self) -> torch.Tensor | None:
+        return self._scope_state()["ipc_buffer"]
+
+    @_ipc_buffer.setter
+    def _ipc_buffer(self, value: torch.Tensor | None) -> None:
+        self._scope_state()["ipc_buffer"] = value
+
+    @contextlib.contextmanager
+    def _using_weight_scope(self, scope: str):
+        """Select one updater target without rebinding ``self.model``."""
+        active = self._active_sync_scope
+        if active is not None and active != scope:
+            raise RuntimeError(
+                f"{self.label}: a {active} weight sync is in progress; "
+                f"cannot start a {scope} weight sync"
+            )
+        previous = self._weight_update_scope
+        if previous != "policy":
+            raise RuntimeError(
+                f"{self.label}: nested {previous}/{scope} weight update scopes "
+                "are not supported"
+            )
+        self._weight_update_scope = scope
+        try:
+            yield
+        finally:
+            self._weight_update_scope = previous
+
+    def _sync_target_model(self, scope: str | None = None) -> torch.nn.Module:
         """The model the trainer's parameter names are relative to.
 
         Not always ``self.model``. ``ModelRunner`` rebinds that twice after the
@@ -166,7 +237,17 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         a submodule literally called ``model``, and peeling that would drop a
         prefix the trainer does send.
         """
-        model = self.model
+        scope = self._weight_update_scope if scope is None else scope
+        if scope == "policy":
+            model = self.model
+        else:
+            drafter = getattr(self, "drafter", None)
+            model = getattr(drafter, "model", None)
+            if model is None:
+                raise WeightReloadRefused(
+                    f"{self.label}: no drafter.model is available for a draft "
+                    "weight update"
+                )
         while True:
             inner = _unwrap_once(model)
             if inner is None:
@@ -192,6 +273,210 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"(`model.named_parameters()`)."
             )
 
+    def _draft_model_for_update(self) -> torch.nn.Module:
+        model = self._sync_target_model("draft")
+        if not getattr(model, "supports_draft_weight_update", False):
+            raise WeightReloadRefused(
+                f"{self.label}: draft weight updates initially support only "
+                "Qwen3 DSpark (Qwen3DSparkModel/Qwen3DSpark); got "
+                f"{type(model).__name__}"
+            )
+        return model
+
+    def _normalize_draft_weight_name(self, name: str) -> str:
+        # The one way a draft declares its checkpoint-to-runtime rename: the
+        # model's own hook (built on its ``WeightsMapper``).
+        return self._draft_model_for_update().normalize_draft_weight_name(name)
+
+    def _normalize_policy_weight_name(self, name: str) -> str:
+        """Apply the checkpoint-to-runtime namespace declared by the policy.
+
+        Only the two renames the loader's ``CheckpointNameRewriter`` applies
+        to names (the declared ``WeightsMapper``, then ``weights_mapping``),
+        built the same way ``make_checkpoint_writer`` builds them, so a model
+        that declares neither is left untouched and one that declares them
+        resolves a name exactly as the loader does.
+        """
+        model = self._sync_target_model()
+        mapper = getattr(model, "hf_to_atom_mapper", None)
+        if isinstance(mapper, dict):
+            mapper = WeightsMapper(orig_to_new_prefix=mapper)
+        elif not isinstance(mapper, WeightsMapper):
+            mapper = getattr(model, "weights_mapper", None)
+        if mapper is not None:
+            # The loader treats a ``None`` here as "drop this tensor"; a refit
+            # must not drop silently, so the name is kept and an unknown one
+            # fails later as an unknown parameter. Do not "align" this.
+            name = mapper._map_name(name) or name
+        for source, target in getattr(model, "weights_mapping", {}).items():
+            if source in name:
+                name = name.replace(source, target)
+        return name
+
+    def _draft_private_manifest(self) -> dict[str, torch.nn.Parameter]:
+        """Checkpoint-owned draft parameters, excluding target-shared objects."""
+        model = self._draft_model_for_update()
+        shared = {id(param) for param in self._sync_target_model("policy").parameters()}
+        all_named = dict(model.named_parameters(remove_duplicate=False))
+        private = {
+            name: param
+            for name, param in model.named_parameters()
+            if id(param) not in shared
+        }
+        loaded = getattr(getattr(self, "drafter", None), "loaded_weight_names", None)
+        if loaded is None:
+            return private
+        unknown = sorted(set(loaded) - set(all_named))
+        if unknown:
+            raise WeightReloadRefused(
+                f"{self.label}: draft checkpoint manifest contains names the "
+                f"draft model does not hold: {unknown[:20]}"
+            )
+        loaded_ids = {
+            id(param)
+            for name, param in all_named.items()
+            if name in loaded and id(param) not in shared
+        }
+        manifest = {
+            name: param for name, param in private.items() if id(param) in loaded_ids
+        }
+        if not manifest and private:
+            raise WeightReloadRefused(
+                f"{self.label}: draft checkpoint manifest covers no private "
+                "Qwen3 DSpark parameters"
+            )
+        return manifest
+
+    def _resolve_draft_names(
+        self, names: Iterable[str], param_to_module: dict
+    ) -> dict[str, tuple[torch.nn.Parameter, object]]:
+        """Resolve a proposed source manifest without writing any tensor."""
+        private_ids = {id(param) for param in self._draft_private_manifest().values()}
+        policy_ids = {
+            id(param) for param in self._sync_target_model("policy").parameters()
+        }
+        claims = {}
+        by_param: dict[int, set] = {}
+        unexpected = []
+        shared = []
+        for source_name in names:
+            name = self._normalize_draft_weight_name(source_name)
+            if name in claims:
+                raise RuntimeError(f"{name!r} was sent twice in one weight sync")
+            entry = param_to_module.get(name)
+            resolved = self._resolve_packed_name(name, param_to_module)
+            param = (
+                entry[2]
+                if entry is not None
+                else (param_to_module[resolved[0]][2] if resolved is not None else None)
+            )
+            if param is not None:
+                part = "whole" if entry is not None else resolved[1]
+                prior = by_param.setdefault(id(param), set())
+                if part in prior or "whole" in prior or (part == "whole" and prior):
+                    raise RuntimeError(
+                        f"{source_name!r} covers a draft parameter or packed "
+                        "shard twice in one weight sync"
+                    )
+                prior.add(part)
+                claims[name] = (param, part)
+            if param is not None and id(param) in policy_ids:
+                shared.append(source_name)
+            elif param is None or id(param) not in private_ids:
+                unexpected.append(source_name)
+        if shared:
+            raise WeightReloadRefused(
+                f"{self.label}: draft update names target-shared parameter(s), "
+                f"which are never draft-private: {shared[:20]}"
+            )
+        if unexpected:
+            raise WeightReloadRefused(
+                f"{self.label}: unexpected draft checkpoint parameter(s): "
+                f"{unexpected[:20]}"
+            )
+        return claims
+
+    def _validate_draft_manifest(
+        self, expected_names: Iterable[str], param_to_module: dict
+    ) -> dict[str, tuple[torch.nn.Parameter, object]]:
+        claims = self._resolve_draft_names(expected_names, param_to_module)
+        by_param: dict[int, set] = {}
+        for param, part in claims.values():
+            by_param.setdefault(id(param), set()).add(part)
+        missing = []
+        for atom_name, param in self._draft_private_manifest().items():
+            parts = by_param.get(id(param), set())
+            whole = self._packed_shards_of(atom_name, param_to_module)
+            if "whole" not in parts and (not whole or not set(whole) <= parts):
+                missing.append(atom_name)
+        if missing:
+            raise WeightReloadRefused(
+                f"{self.label}: expected_names is missing {len(missing)} "
+                f"draft-private checkpoint parameter(s): {missing[:20]}"
+            )
+        return claims
+
+    def _prepare_draft_batch(
+        self,
+        named_tensors: list[tuple[str, torch.Tensor]],
+        param_to_module: dict,
+        expected_names: Iterable[str] | None,
+        complete: bool,
+    ) -> list[tuple[str, torch.Tensor]]:
+        """Validate the full sync manifest and this bucket before any write."""
+        state = self._scope_state()
+        expected = state["expected_claims"]
+        if expected is None:
+            if expected_names is None:
+                raise WeightReloadRefused(
+                    f"{self.label}: expected_names is required on the first "
+                    "draft transport bucket"
+                )
+            expected = self._validate_draft_manifest(expected_names, param_to_module)
+            state["expected_claims"] = expected
+        elif expected_names is not None:
+            repeated = self._validate_draft_manifest(expected_names, param_to_module)
+            repeated_fingerprint = {
+                name: (id(param), part) for name, (param, part) in repeated.items()
+            }
+            expected_fingerprint = {
+                name: (id(param), part) for name, (param, part) in expected.items()
+            }
+            if repeated_fingerprint != expected_fingerprint:
+                raise WeightReloadRefused(
+                    f"{self.label}: expected_names changed during a draft sync"
+                )
+
+        bucket = self._resolve_draft_names(
+            (name for name, _ in named_tensors), param_to_module
+        )
+        undeclared = sorted(set(bucket) - set(expected))
+        if undeclared:
+            raise WeightReloadRefused(
+                f"{self.label}: draft bucket contains undeclared name(s): "
+                f"{undeclared[:20]}"
+            )
+        delivered = state["delivered_names"]
+        duplicate = sorted(set(bucket) & delivered)
+        if duplicate:
+            raise RuntimeError(
+                f"{self.label}: draft expected item(s) delivered twice: "
+                f"{duplicate[:20]}"
+            )
+        after = delivered | set(bucket)
+        if complete:
+            missing = sorted(set(expected) - after)
+            if missing:
+                raise RuntimeError(
+                    f"{self.label}: final draft bucket is missing "
+                    f"{len(missing)} expected item(s): {missing[:20]}"
+                )
+        delivered.update(bucket)
+        return [
+            (self._normalize_draft_weight_name(name), tensor)
+            for name, tensor in named_tensors
+        ]
+
     def _discard_failed_weight_sync(self) -> None:
         """Drop everything a failed sync left on this rank.
 
@@ -201,10 +486,16 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         would let a later sync's shard complete an expert slice whose other
         shard came from this one.
         """
-        self._ipc_buffer = None
-        self._packed_weight_accum.clear()
-        self._expert_relayout_pending.clear()
-        self._sync = None
+        scope = self._active_sync_scope or self._weight_update_scope
+        state = self._weight_scope_states[scope]
+        state["ipc_buffer"] = None
+        state["packed_weight_accum"].clear()
+        state["expert_relayout_pending"].clear()
+        state["expected_claims"] = None
+        state["delivered_names"].clear()
+        state["sync"] = None
+        self._active_sync_scope = None
+        self._checkpoint_sync = None
 
     def discard_failed_weight_sync(self) -> bool:
         """Worker RPC used to clear every peer after any one rank failed."""
@@ -264,15 +555,18 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         shared expert's. Derived from the packed mapping, so stale exactly
         when that is.
         """
+        model = self._sync_target_model()
         packed = self._get_packed_modules_mapping()
-        if self._cached_packed_shards_of is not packed:
+        if self._cached_packed_shards_of is not model:
             self._cached_packed_shards = {}
-            self._cached_packed_shards_of = packed
+            self._cached_packed_shards_of = model
         shards = self._cached_packed_shards.get(atom_name)
         if shards is None:
             found = []
             for src_suffix, (tgt_suffix, shard_id) in packed.items():
-                if tgt_suffix not in atom_name or shard_id in found:
+                # None denotes an already-whole checkpoint tensor. It is an
+                # alternative to the split shards, not one more required part.
+                if shard_id is None or tgt_suffix not in atom_name or shard_id in found:
                     continue
                 sent = atom_name.replace(tgt_suffix, src_suffix)
                 if self._resolve_packed_name(sent, param_to_module) == (
@@ -369,15 +663,20 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     return "unwritten"
                 self._credit_requantised(module, param)
                 logger.debug(
-                    f"{self.label}: FP8 packed weight updated: {atom_name} "
-                    f"(composed from {len(expected)} shards)"
+                    "%s: FP8 packed weight updated: %s (composed from %d shards)",
+                    self.label,
+                    atom_name,
+                    len(expected),
                 )
                 return "updated"
             return "accumulated"
 
         tensor_gpu = tensor.to(device=self.device)
         self._load_into_param(param, weight_loader, tensor_gpu, shard_id)
-        self._sync.credit_part(param, shard_id, whole)
+        if shard_id is None:
+            self._sync.credit(param)
+        else:
+            self._sync.credit_part(param, shard_id, whole)
         return "updated"
 
     def _synced_by_module(
@@ -670,13 +969,16 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> bool:
         """Whether a sync requantizes a full-precision write into *param*
         rather than copying it as sent: an FP8 expert buffer of an MoE that
-        requantizes its synced experts, or an FP8 parameter of a quant type
-        ``FP8_REQUANTISERS`` covers. The one answer the refusal before a sync,
-        the expert writes and ``fp8_weight_update`` all read."""
+        requantizes its synced experts, or an FP8 parameter that
+        ``requantises_in_place`` covers (MXFP8 only on a native 1x32 linear).
+        The one answer the refusal before a sync, the expert writes and
+        ``fp8_weight_update`` all read."""
         if name in REQUANTIZED_EXPERT_BUFFERS and requantizes_synced_experts(module):
             return param.element_size() == 1
         quant_type = getattr(getattr(module, "quant_type", None), "name", None)
-        return self._is_fp8_param(module, param) and quant_type in FP8_REQUANTISERS
+        return self._is_fp8_param(module, param) and requantises_in_place(
+            module, quant_type
+        )
 
     def _requantizes_sent(
         self,
@@ -790,8 +1092,6 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         if not pending:
             return
 
-        from atom.model_ops.utils import shuffle_expert_slices
-
         experts = 0
         buffers = 0
         settled = []
@@ -820,7 +1120,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     # catch mid-flight: a half-permuted expert reads as
                     # plausible garbage.
                     self._await_readers_of(buffer)
-                    shuffle_expert_slices(buffer, complete)
+                    module.relayout_synced_experts(param_name, complete)
                     experts += len(complete)
                     buffers += 1
                 settled.append((module, param_name))
@@ -1057,10 +1357,15 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         weight_scale.data.copy_(scale.to(weight_scale.dtype))
 
         self._post_process_fp8_weight(module, param)
-        logger.debug(
-            f"{self.label}: FP8 requantized {param_name} on {type(module).__name__}, "
-            f"quant_type={quant_type}, scale_shape={weight_scale.shape}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s: FP8 requantized %s on %s, quant_type=%s, scale_shape=%s",
+                self.label,
+                param_name,
+                type(module).__name__,
+                quant_type,
+                weight_scale.shape,
+            )
         return True
 
     def _post_process_fp8_weight(
@@ -1143,29 +1448,67 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             if param is not weight_scale or native_group_rows is None:
                 shuffle_weights(param)
             elif native_group_rows == 1:
-                from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+                from atom.model_ops.linear import native_1x32_scale_layout
 
-                param.data.copy_(shuffle_mxfp8_bpreshuffle_scale(param.data))
+                param.data.copy_(native_1x32_scale_layout(module, param.data))
+
+    def _check_sync_format(self, *, is_checkpoint_format: bool) -> None:
+        """Refuse an update in the other format than the sync this rank is
+        writing, either way round: only the writer that opened a sync can
+        complete its coverage and restore its layouts."""
+        other = self._sync if is_checkpoint_format else self._checkpoint_sync
+        if other is not None:
+            raise WeightReloadRefused(
+                f"{self.label}: cannot change weight format during a sync"
+            )
 
     def _open_sync(self) -> WeightSyncRecord:
         """The record of the sync this update belongs to, opened by its first.
 
-        A model whose weights a reload cannot rewrite is refused here, before
-        anything is written, whichever path carries the sync.
+        Refused here, before anything is written, whichever path carries the
+        sync: during a checkpoint-format sync (`_check_sync_format`), and for a
+        model whose weights a reload cannot rewrite.
         """
+        self._check_sync_format(is_checkpoint_format=False)
         if self._sync is None:
-            refusal = self._reload_refusal()
+            if (
+                self._active_sync_scope is not None
+                and self._active_sync_scope != self._weight_update_scope
+            ):
+                raise RuntimeError(
+                    f"{self.label}: a {self._active_sync_scope} weight sync is "
+                    f"in progress; cannot start a {self._weight_update_scope} "
+                    "weight sync"
+                )
+            if self._weight_update_scope == "draft":
+                self._draft_model_for_update()
+                private_ids = {
+                    id(param) for param in self._draft_private_manifest().values()
+                }
+                held = self._unreloadable_params(private_ids)
+                refusal = (
+                    f"{len(held)} draft parameter(s), {held[:3]} among them, "
+                    "are held in a format a full-precision write cannot produce"
+                    if held
+                    else None
+                )
+            else:
+                refusal = self._reload_refusal()
             if refusal is not None:
                 raise WeightReloadRefused(
                     f"{self.label}: weights cannot be reloaded: {refusal}"
                 )
             self._sync = WeightSyncRecord()
+            self._active_sync_scope = self._weight_update_scope
         return self._sync
 
     def _apply_named_tensors(
         self,
         named_tensors: Iterable[tuple[str, torch.Tensor]],
         prepare: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        *,
+        expected_names: Iterable[str] | None = None,
+        complete: bool = False,
     ) -> dict:
         """Write one batch of named tensors into the sync open on this rank;
         *prepare*, if given, makes each tensor what is written, one at a time.
@@ -1179,9 +1522,32 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         still holds its earlier value, unlike a name this model has no
         parameter for at all.
         """
-        sync = self._open_sync()
         param_to_module = self._get_param_to_module_mapping()
         named_tensors = list(named_tensors)
+        if self._weight_update_scope == "draft":
+            with _refused_if_it_raises(self.label):
+                named_tensors = self._prepare_draft_batch(
+                    named_tensors,
+                    param_to_module,
+                    expected_names,
+                    complete,
+                )
+        else:
+            # The checkpoint-to-runtime mappings substitute substrings and are
+            # not idempotent, so a name already in the runtime namespace is
+            # left as it is.
+            named_tensors = [
+                (
+                    (
+                        name
+                        if name in param_to_module
+                        else self._normalize_policy_weight_name(name)
+                    ),
+                    tensor,
+                )
+                for name, tensor in named_tensors
+            ]
+        sync = self._open_sync()
         with _refused_if_it_raises(self.label):
             for name, _ in named_tensors:
                 if name not in param_to_module and name.endswith("weight_scale_inv"):
@@ -1212,7 +1578,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 elif "weight_scale" in name or "input_scale" in name:
                     ignored_scales += 1
                 else:
-                    logger.debug(f"{self.label}: Unmatched parameter: {name}")
+                    logger.debug("%s: Unmatched parameter: %s", self.label, name)
                     skipped += 1
                 continue
 
@@ -1321,12 +1687,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 for expert, shards in arrived.items()
                 if _EXPERT_BUFFER_SHARDS[param_name] <= shards
             ]
-            relaid.append((params, complete))
+            relaid.append((params, complete, range(buffer.shape[0])))
         self._finalize_expert_weight_sync()
-        for params, experts in relaid:
+        for params, experts, every_expert in relaid:
+            # By the buffer's experts: an MXFP8 scale is (experts * rows, ...).
             for param in params:
                 for expert in experts:
-                    self._sync.credit_part(param, expert, range(param.shape[0]))
+                    self._sync.credit_part(param, expert, every_expert)
 
     def _complete_sync(self, require_full: bool, clear_kv_cache: bool = True) -> None:
         """Finish this rank's part of the open sync.
@@ -1357,9 +1724,14 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"{self.label}: fused FP8 parameter(s) got only some of their "
                 f"shards in this sync, so none was written: {unwritten[:20]}"
             )
-        if require_full:
+        if require_full or self._weight_update_scope == "draft":
             missing = sync.missing(self._params_a_full_sync_rewrites())
             if missing:
+                if self._weight_update_scope == "draft":
+                    raise RuntimeError(
+                        f"{self.label}: draft update is missing {len(missing)} "
+                        f"private checkpoint parameter(s): {missing[:20]}"
+                    )
                 raise RuntimeError(
                     f"{self.label}: the weights are not whole after an earlier "
                     f"failed sync, and this one left {len(missing)} "
@@ -1394,16 +1766,29 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         send. Every parameter if no checkpoint was read, as under a dummy load
         or weights imported from another engine."""
         model = self._sync_target_model()
+        if self._weight_update_scope == "draft":
+            return self._draft_private_manifest()
         loaded = self._checkpoint_param_names
         if loaded is None:
-            return dict(model.named_parameters())
-        # By object: a tied parameter is loaded under either of its names.
-        held = {
-            id(param)
-            for name, param in model.named_parameters(remove_duplicate=False)
-            if name in loaded
-        }
-        return {n: p for n, p in model.named_parameters() if id(p) in held}
+            params = dict(model.named_parameters())
+        else:
+            # By object: a tied parameter is loaded under either of its names.
+            held = {
+                id(param)
+                for name, param in model.named_parameters(remove_duplicate=False)
+                if name in loaded
+            }
+            params = {n: p for n, p in model.named_parameters() if id(p) in held}
+        # Parameters the model declares checkpoint-loaded but static for online
+        # refits (a vision tower beside a text-only policy).
+        static = tuple(getattr(model, "weight_update_static_prefixes", ()) or ())
+        if static:
+            params = {
+                name: param
+                for name, param in params.items()
+                if not name.startswith(static)
+            }
+        return params
 
     def _write_batch(
         self,
@@ -1414,14 +1799,30 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         require_full: bool,
         clear_kv_cache: bool = True,
         prepare: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        expected_names: Iterable[str] | None = None,
     ) -> int:
         """Write one batch of a sync, completing the sync if it is the last;
         the number of parameters written. Every path ends here."""
-        counts = self._apply_named_tensors(named_tensors, prepare)
+        if self._weight_update_scope == "draft":
+            counts = self._apply_named_tensors(
+                named_tensors,
+                prepare,
+                expected_names=expected_names,
+                complete=complete,
+            )
+        else:
+            counts = self._apply_named_tensors(named_tensors, prepare)
+        if self._weight_update_scope == "draft":
+            self._refuse_unwritten(counts)
         if complete:
             self._complete_sync(require_full, clear_kv_cache)
         self._warn_if_nothing_matched(counts["updated"], counts["skipped"])
-        self._refuse_unwritten(counts)
+        if self._weight_update_scope == "policy":
+            self._refuse_unwritten(counts)
+        if complete:
+            self._active_sync_scope = None
+            self._scope_state()["expected_claims"] = None
+            self._scope_state()["delivered_names"].clear()
         logger.info(
             f"{self.label}: {path} weight update done - "
             f"updated={counts['updated']}, skipped={counts['skipped']}, "
@@ -1436,6 +1837,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         named_tensors: list[tuple[str, torch.Tensor]],
         clear_kv_cache: bool = True,
         require_full: bool = False,
+        expected_names: Iterable[str] | None = None,
     ) -> int:
         """
         Update model weights from named tensors.
@@ -1466,7 +1868,23 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             complete=True,
             require_full=require_full,
             clear_kv_cache=clear_kv_cache,
+            expected_names=expected_names,
         )
+
+    def update_draft_weights(
+        self,
+        named_tensors: list[tuple[str, torch.Tensor]],
+        clear_kv_cache: bool = True,
+        require_full: bool = False,
+    ) -> int:
+        """Update Qwen3 DSpark private weights through the direct path."""
+        with self._using_weight_scope("draft"):
+            return self.update_weights(
+                named_tensors,
+                clear_kv_cache=clear_kv_cache,
+                require_full=require_full,
+                expected_names=[name for name, _ in named_tensors],
+            )
 
     @_one_update
     @_discard_sync_state_on_error
@@ -1476,6 +1894,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         bucket_meta: dict,
         is_last: bool = True,
         require_full: bool = False,
+        expected_names: Iterable[str] | None = None,
     ) -> int:
         """
         Update model weights by reading tensor data from POSIX shared memory.
@@ -1520,10 +1939,95 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     torch.frombuffer(shm.buf, dtype=torch.uint8),
                 )
             return self._write_batch(
-                "SHM", views, complete=is_last, require_full=require_full
+                "SHM",
+                views,
+                complete=is_last,
+                require_full=require_full,
+                expected_names=expected_names,
             )
         finally:
             shm.close()
+
+    def update_draft_weights_from_shm(
+        self,
+        shm_name: str,
+        bucket_meta: dict,
+        is_last: bool = True,
+        require_full: bool = False,
+        expected_names: Iterable[str] | None = None,
+    ) -> int:
+        """Draft equivalent of :meth:`update_weights_from_shm`."""
+        with self._using_weight_scope("draft"):
+            return self.update_weights_from_shm(
+                shm_name,
+                bucket_meta,
+                is_last,
+                require_full,
+                expected_names,
+            )
+
+    def _open_checkpoint_format_sync(self) -> CheckpointFormatSync:
+        """The checkpoint-format sync a bucket belongs to, opened by its first.
+
+        Refused here, before anything is written: during a full-precision sync
+        (`_check_sync_format`), for a runner `_checkpoint_format_refusal`
+        names (a checkpoint directory without safetensors among them), and by
+        `CheckpointFormatSync` itself for a layer it cannot restore or a
+        tensor routed to a missing parameter. Opening it writes no weight. The
+        checkpoint's tensor table is read by the first sync and kept.
+        """
+        self._check_sync_format(is_checkpoint_format=True)
+        if self._checkpoint_sync is not None:
+            return self._checkpoint_sync
+        refusal = self._checkpoint_format_refusal()
+        if refusal is not None:
+            raise WeightReloadRefused(
+                f"{self.label}: no checkpoint-format weight sync: {refusal}"
+            )
+        from atom.model_loader.loader import (
+            default_weight_loader,
+            shared_expert_fusion_rule,
+        )
+        from atom.model_loader.weight_iterator import tensor_table
+        from atom.model_loader.weight_utils import local_model_dir
+
+        if self._checkpoint_table is None:
+            self._checkpoint_table = tensor_table(local_model_dir(self.config.model))
+        model = self._sync_target_model()
+        self._checkpoint_sync = CheckpointFormatSync(
+            model,
+            self.config.hf_config,
+            self._checkpoint_table,
+            default_weight_loader=default_weight_loader,
+            fuse_shared_expert=shared_expert_fusion_rule(model),
+            # A device-wide synchronize, as CheckpointFormatSync requires.
+            fence=self._await_readers_of,
+            param_to_module=self._get_param_to_module_mapping(),
+        )
+        return self._checkpoint_sync
+
+    def _write_checkpoint_format_bucket(
+        self, sync: CheckpointFormatSync, views, is_last: bool
+    ) -> int:
+        """One bucket of a checkpoint-format sync; the last finishes it, which
+        restores the layers' load-time layouts.
+
+        Every such sync is a full one: `finish` refuses a sync that did not
+        resend every checkpoint tensor the load read.
+        """
+        for name, src in views:
+            # The loaders copy out of the buffer, so no clone of their own.
+            sync.apply(name, src.to(device=self.device))
+        if is_last:
+            num_finished_layers = sync.finish()
+            self._checkpoint_sync = None
+            self._after_weight_update()
+            self.clear_kv_cache()
+            logger.info(
+                f"{self.label}: checkpoint-format weight sync done, load-time "
+                f"layouts restored for {num_finished_layers} layer(s)"
+            )
+        return len(views)
 
     @_one_update
     @_discard_sync_state_on_error
@@ -1534,6 +2038,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         is_last: bool = True,
         ipc_handles: dict | None = None,
         require_full: bool = False,
+        expected_names: Iterable[str] | None = None,
+        is_checkpoint_format: bool = False,
     ) -> int:
         """Update model weights by reading tensor data from a CUDA IPC shared buffer.
 
@@ -1561,14 +2067,23 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             ipc_handles: Per-GPU IPC handles dict ``{device_index: handle}``.
                 When provided, each ModelRunner opens the handle for its own
                 GPU (same-GPU IPC, safe on ROCm).
-            require_full: See ``_complete_sync``.
+            require_full: See ``_complete_sync``. A checkpoint-format sync is
+                always a full one.
+            is_checkpoint_format: The buckets carry the checkpoint's own tensors
+                -- names, dtypes, FP8 weights with their scales -- for a model
+                loaded from that checkpoint; see `atom.rollout.checkpoint_sync`.
+                Every bucket of one sync has to say so.
 
         Returns:
-            Number of parameters successfully updated in this bucket.
+            Number of parameters successfully updated in this bucket; for a
+            checkpoint-format bucket, the number of tensors it carried.
 
         Raises:
             RuntimeError: a tensor named a parameter but could not be written
-                to it. Raised once the rest of the bucket is applied.
+                to it. Raised once the rest of the bucket is applied. A
+                checkpoint-format bucket raises what `CheckpointFormatSync`'s
+                `apply` raises at the tensor that fails, and on the last bucket
+                what its `finish` raises after the bucket's tensors.
         """
         with _refused_if_it_raises(self.label):
             # Cache the IPC buffer mapping: only open once per weight-update cycle.
@@ -1601,6 +2116,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     )
 
             views = decode_bucket(bucket_entries(bucket_meta), self._ipc_buffer)
+            checkpoint_sync = (
+                self._open_checkpoint_format_sync() if is_checkpoint_format else None
+            )
 
         def copy(src: torch.Tensor) -> torch.Tensor:
             # One at a time, so the sender can overwrite its buffer without
@@ -1609,14 +2127,22 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             return src.clone() if src.device == self.device else src.to(self.device)
 
         try:
+            if checkpoint_sync is not None:
+                return self._write_checkpoint_format_bucket(
+                    checkpoint_sync, views, is_last
+                )
             return self._write_batch(
                 "IPC",
                 views,
                 complete=is_last,
                 require_full=require_full,
                 prepare=copy,
+                expected_names=expected_names,
             )
         finally:
+            # The caller writes its next bucket into this buffer as soon as every
+            # rank has returned, and the copies out of it are asynchronous.
+            _synchronize(self.device)
             # The mapping is held for the whole sync, and released at its end.
             if is_last:
                 self._ipc_buffer = None
@@ -1625,3 +2151,23 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 except (AttributeError, RuntimeError) as e:
                     # ipc_collect may not be available on all platforms
                     logger.debug("torch.cuda.ipc_collect skipped: %s", e)
+
+    def update_draft_weights_from_ipc(
+        self,
+        ipc_handle,
+        bucket_meta: dict,
+        is_last: bool = True,
+        ipc_handles: dict | None = None,
+        require_full: bool = False,
+        expected_names: Iterable[str] | None = None,
+    ) -> int:
+        """Draft equivalent of :meth:`update_weights_from_ipc`."""
+        with self._using_weight_scope("draft"):
+            return self.update_weights_from_ipc(
+                ipc_handle,
+                bucket_meta,
+                is_last,
+                ipc_handles,
+                require_full,
+                expected_names,
+            )

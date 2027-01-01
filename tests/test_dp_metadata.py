@@ -82,6 +82,7 @@ def test_set_forward_context_mirrors_the_table_onto_the_context(dp_size):
     config = types.SimpleNamespace(
         parallel_config=_cfg(dp_size=dp_size, dp_rank=0),
         compilation_config=types.SimpleNamespace(static_forward_context={}),
+        enable_dwdp=False,
     )
     context = Context(positions=torch.zeros(3, dtype=torch.long))
     table = np.arange(1, dp_size + 1, dtype=np.int32)

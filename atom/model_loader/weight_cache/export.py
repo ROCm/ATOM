@@ -39,6 +39,19 @@ from atom.model_loader.weight_utils import swap_param
 
 _DEEP_DEPTH = 6  # how far below a module the fingerprints of unwalked objects go
 _STATE = ("atom", "aiter")  # the packages whose globals process_snapshot covers
+# The place of a daemon's drafter among the places of its plan (its modules
+# are at DRAFT_PLACE.<their path in the drafter>), which EPLB moves experts at.
+DRAFT_PLACE = "<drafter>"
+
+
+def _check_ipc_layout(t: torch.Tensor) -> None:
+    # Both first export and checkpoint refill send bytes without the daemon's
+    # address-keyed placement record. A refill reuses the old export plan.
+    if t.is_cuda:
+        from aiter.ops.flydsl.iod_locality import is_placed
+
+        if is_placed(t):
+            raise RuntimeError("weight cache cannot export IOD-placed MoE weights")
 
 
 def snapshot(model: nn.Module, config=None) -> dict:
@@ -172,6 +185,7 @@ class _Exporter:
         return out
 
     def tensor(self, t: torch.Tensor) -> dict:
+        _check_ipc_layout(t)
         t = t.detach()
         if t.dtype == torch.int64 and 0 < t.numel() <= 1 << 16:
             self.int64s.append(t)
@@ -618,6 +632,7 @@ def _rewrite(meta: dict, t, make, where: str) -> int:
         return 0
     if t.is_meta:
         raise ValueError(f"{where}: nothing was loaded there")
+    _check_ipc_layout(t)
     held = make(meta)
     if isinstance(meta["storage"], str):
         # Servers have a host tensor by value: it cannot change under them.
@@ -799,14 +814,35 @@ def has_post_load(mod: nn.Module) -> bool:
     return callable(getattr(type(mod), "post_load", None))
 
 
+def post_load_refusal(model: nn.Module) -> str | None:
+    """Why a write in place would leave what ``model``'s ``post_load`` hooks
+    made (None: it would not): captured graphs read it where it was, so a
+    hook's class must say ``post_load_in_place = True``. Nothing checks that."""
+    left = sorted(
+        {
+            type(mod).__name__
+            for mod in model.modules()
+            if has_post_load(mod)
+            and not getattr(type(mod), "post_load_in_place", False)
+        }
+    )
+    if not left:
+        return None
+    return (
+        "a module keeps what its post_load hook made of the weights: a load "
+        f"leaves it (no post_load_in_place on {', '.join(left)})"
+    )
+
+
 def run_post_load_hooks(model: nn.Module) -> int:
     """Each module's ``post_load()``, once its weights are final, in the serving
-    process only: after a checkpoint load (``ModelRunner._build_and_load_model``)
-    and after a weight-cache hit (the client), which never re-runs
-    ``process_weights_after_loading``. Never inside the daemon's load: its
+    process only: after a checkpoint load (``ModelRunner._build_and_load_model``),
+    after a weight-cache hit (the client), which never re-runs
+    ``process_weights_after_loading``, and after a daemon's write in place
+    (``ModelRunner.weights_changed``). Never inside the daemon's load: its
     process changes would be exported to every client."""
     n = 0
-    # children first: a parent's hook sees what its children's hooks decided
+    # In a tree, a parent's hook sees what its children's hooks decided.
     for mod in reversed(list(model.modules())):
         if has_post_load(mod):
             mod.post_load()

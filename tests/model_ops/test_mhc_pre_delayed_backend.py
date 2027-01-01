@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Backend selection of the V4.1 delayed mHC seam, on CPU with the seam kernels
 stubbed, so the non-GPU unit-test job covers the gfx942 ASM branch that the GPU
-guard test (tests/models/deepseek_v41/test_compilation.py) skips. The module is
+guard test (tests/gpu/models/deepseek_v41/test_compilation.py) skips. The module is
 loaded through atom_without_aiter so it imports where AITER is not installed."""
 
 import pytest

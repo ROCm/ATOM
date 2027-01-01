@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from atomrl.core.config import AtomRLConfig
 from atomrl.core.protocol import DataProto
 from atomrl.insight.api.identity import (
     GROUP_ID_COLUMN,
@@ -31,6 +32,7 @@ def _left_padded(
 def test_response_tokens_match_the_response_mask() -> None:
     mask, prompts = _left_padded([(3, 4), (2, 1), (5, 5), (1, 0)])
     trainer = object.__new__(RLTrainer)
+    trainer.config = AtomRLConfig()
     expected = trainer._build_response_mask(torch.zeros_like(mask), mask, prompts).sum(
         dim=1
     )

@@ -71,44 +71,84 @@ class _Hooked(torch.nn.Module):
         pass
 
 
-def _model(hooked: bool) -> torch.nn.Module:
-    """A model one of whose modules has a post-load hook, or none."""
-    return torch.nn.Sequential(_Hooked() if hooked else torch.nn.Identity())
+class _InPlace(_Hooked):
+    post_load_in_place = True  # its owner: the hook rewrites what it keeps
+
+
+def _model(kind=torch.nn.Identity) -> torch.nn.Module:
+    """A model with one module of ``kind``: without a post-load hook, with one
+    (`_Hooked`), or with one declared to run again in place (`_InPlace`)."""
+    return torch.nn.Sequential(kind())
+
+
+_HOOK = "a load leaves it (no post_load_in_place on _Hooked)"
 
 
 @pytest.mark.parametrize(
-    "why, mono, tables, hook",
+    "why, mono, model, draft",
     [
-        (None, "0", False, False),
-        ("mono kernels may serve", "1", False, False),
-        ("tables it read from the checkpoint", "0", True, False),
-        ("its post_load hook made of the weights", "0", False, True),
+        (None, "0", torch.nn.Identity, None),
+        ("mono kernels may serve", "1", _InPlace, _InPlace),
+        (None, "0", _InPlace, _InPlace),
+        (_HOOK, "0", _Hooked, None),
+        (_HOOK, "0", _Hooked, _InPlace),
+        (_HOOK, "0", _InPlace, _Hooked),
     ],
 )
-def test_a_runner_takes_other_weights_unless_something_of_its_stays_as_it_was(
-    module, monkeypatch, why, mono, tables, hook
+def test_a_runner_takes_other_weights_unless_something_of_its_would_stay(
+    module, monkeypatch, why, mono, model, draft
 ):
-    # Asked of the configuration (mono kernels may serve), of the attention
-    # backend and of the model's post-load hooks (what they keep of the
-    # checkpoint, or make of the weights themselves). Not of a drafter: its
-    # launch gets no other values.
+    # Asked of mono, and of the model's and the drafter's post-load hooks; not
+    # of the attention backend, whose tables stay as read at launch.
     monkeypatch.setenv("ATOM_MONO_ENABLE", mono)
-    runner = SimpleNamespace(
-        attn_metadata_builder=SimpleNamespace(keeps_checkpoint_state=tables),
-        model=_model(hook),
-        drafter=SimpleNamespace(model=_model(True)),
-    )
+    runner = SimpleNamespace(model=_model(model))
+    if draft is not None:
+        runner.drafter = SimpleNamespace(model=_model(draft))
     said = module.ModelRunner.other_weights_refusal(runner)
     assert said is None if why is None else why in said
 
 
-def test_a_builder_that_read_tables_from_the_checkpoint_says_so(stack):
-    backend = stack("atom.model_ops.attentions.deepseek_v41.backend")
-    builder = object.__new__(backend.DeepseekV41MetadataBuilder)
-    builder.engram = None  # dummy weights, or a model without such tables
-    assert not builder.keeps_checkpoint_state
-    builder.engram = object()
-    assert builder.keeps_checkpoint_state
+def test_a_hook_runs_again_in_place_only_where_its_class_says_so(stack):
+    export = stack("atom.model_loader.weight_cache.export")
+    inner = torch.nn.Sequential(_Hooked(), _Hooked(), torch.nn.Identity())
+    said = export.post_load_refusal(torch.nn.Sequential(_InPlace(), inner))
+    # By class, each once; a declared hook and a module without one say nothing.
+    assert said.endswith(_HOOK)
+    assert export.post_load_refusal(_model(_InPlace)) is None
+    assert export.post_load_refusal(_model()) is None
+
+
+def test_a_checkpoints_drafter_this_rank_read_from_disk_takes_no_other_weights(
+    stack, module, monkeypatch
+):
+    # The client's own answer: what `load_drafter_from_cache` leaves where a
+    # drafter from the model's checkpoint was read from disk here.
+    client = stack("atom.model_loader.weight_cache.client")
+    assert module.disk_drafter_refusal is client.disk_drafter_refusal
+    why = "its drafter comes from the model's checkpoint and was loaded from disk"
+    monkeypatch.setattr(client, "_disk_drafter", why)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    runner = SimpleNamespace(model=_model(), drafter=SimpleNamespace(model=_model()))
+    assert module.ModelRunner.other_weights_refusal(runner) == why
+
+
+@pytest.mark.parametrize(
+    "method, with_draft, standalone",
+    [
+        ("mtp", False, False),
+        ("dspark", False, False),  # a DSpark draft inside the model's checkpoint
+        ("dspark", True, True),  # one given with --draft-model
+        ("eagle3", False, True),
+    ],
+)
+def test_a_drafter_is_a_checkpoint_of_its_own_or_inside_the_models(
+    stack, method, with_draft, standalone
+):
+    # One rule for where the drafter's load reads it and for what a `load` writes.
+    spec = object.__new__(stack("atom.config").SpeculativeConfig)
+    spec.method = method
+    spec.draft_model_hf_config = SimpleNamespace(dspark_with_draft=with_draft)
+    assert spec.standalone_checkpoint() is standalone
 
 
 def test_a_stop_waits_for_what_the_rank_sent_to_its_device(module, monkeypatch):
@@ -119,10 +159,26 @@ def test_a_stop_waits_for_what_the_rank_sent_to_its_device(module, monkeypatch):
     assert waited == [0]
 
 
-def test_a_restore_and_a_load_reach_eplb(module, monkeypatch):
-    did = []
+def test_a_restore_reaches_eplb(module, monkeypatch):
     monkeypatch.setattr(module, "restore_eplb_placement", lambda: ["EPLB: back"])
-    monkeypatch.setattr(module, "reset_eplb_placement", lambda: did.append("reset"))
     assert module.ModelRunner.undo_weight_changes(_runner()) == ["EPLB: back"]
-    module.ModelRunner.weights_changed(_runner())
-    assert did == ["reset"]
+
+
+def test_a_load_reaches_eplb_then_the_post_load_hooks_of_the_model_and_the_drafter(
+    module, monkeypatch
+):
+    did = []
+    monkeypatch.setattr(module, "reset_eplb_placement", lambda: did.append("reset"))
+    monkeypatch.setattr(_Hooked, "post_load", lambda self: did.append(self))
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    target, draft = _model(_InPlace), _model(_InPlace)
+    runner = SimpleNamespace(model=target, drafter=SimpleNamespace(model=draft))
+    # Hooks declared to run again in place: not refused, and run after the write.
+    assert module.ModelRunner.other_weights_refusal(runner) is None
+    module.ModelRunner.weights_changed(runner)
+    # The hooks after EPLB's reset, the last write to the weights.
+    assert did == ["reset", target[0], draft[0]]
+    # A launch without a drafter: its runner has no such attribute.
+    del did[:]
+    module.ModelRunner.weights_changed(SimpleNamespace(model=target))
+    assert did == ["reset", target[0]]

@@ -5,7 +5,7 @@ import functools
 import inspect
 import logging
 from dataclasses import dataclass
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 import torch
@@ -22,6 +22,7 @@ from aiter.ops.attention import (
 )
 
 from atom.config import kv_cache_torch_dtype
+from atom.distributed.dcp_layout import dcp_padded_local_lens
 from atom.distributed.dcp_utils import (
     NONPS_MAX_Q_ROWS,
     get_dcp_rank,
@@ -49,6 +50,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 from atom.kv_transfer.disaggregation.pd_producer import mooncake_pd_producer_configured
 from atom.kv_transfer.disaggregation.sharded_transfer import DCPShardPlan
 from atom.model_engine.scheduler import ScheduledBatch
+from atom.model_ops import dsa_row_parallel
 from atom.model_ops.attention_mla import (
     _MLA_SPLIT_BUDGET_AUTO,
     MLAAttention,
@@ -63,11 +65,13 @@ from atom.model_ops.attentions.selection_pack import (
     pack_row_selections,
 )
 from atom.model_ops.attentions.sparse_mla_head_groups import (
-    HEADS as HEAD_GROUP_HEADS,
-)
-from atom.model_ops.attentions.sparse_mla_head_groups import (
+    DECODE_TEMPLATE_MAX_ROWS,
+    DecodeHeadSplit,
     SparsePrefillHeadGroups,
     sparse_prefill_kv_granularity,
+)
+from atom.model_ops.attentions.sparse_mla_head_groups import (
+    HEADS as HEAD_GROUP_HEADS,
 )
 from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
 from atom.model_ops.glm5_next.geometry import (
@@ -95,7 +99,12 @@ from atom.model_ops.indexer.workspace import (
     concat_passes,
     dcp_gather_index,
 )
-from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, plane_capacity
+from atom.model_ops.sparse_indexer_chunk import (
+    LogitsWorkspace,
+    plane_capacity,
+    tp_indexer_qsplit_world,
+    warm_qsplit_gather,
+)
 from atom.model_ops.sparse_indexer_fp4 import (
     fp4_index_scale_rows,
     sparse_indexer_fp4_enabled,
@@ -104,6 +113,7 @@ from atom.utils import CpuGpuBuffer, envs, upload_numpy
 from atom.utils.block_convert import (
     decompose_slots_triton,
     kv_indices_generate_triton,
+    mla_draft_kv_write_slots,
     mtp_prepare_decode_mla_kernel,
 )
 from atom.utils.block_tables import block_table_state
@@ -112,6 +122,7 @@ from atom.utils.forward_context import (
     Context,
     get_forward_context,
 )
+from atom.utils.region_graph import TokenGraph
 from atom.utils.tbo import NUM_TBO_UBATCHES, UBatchSlice
 
 from .backends import (
@@ -130,6 +141,52 @@ from .token_layout.prefill import PrefillBatch
 from .token_layout.slots import slot_mapping
 
 logger = logging.getLogger("atom")
+
+# Read once at import: fixed for the process, and the builder plans every step.
+SPARSE_MTP_PLAN_REUSE = envs.ATOM_MLA_SPARSE_MTP_PLAN_REUSE
+
+
+class TemplatePlans:
+    """Which native decode template each set of persistent work buffers holds,
+    by the address of its ``work_info_set``.
+
+    The builder plans a template from its geometry alone (rows, heads, dtypes
+    and split parameters) over constant inputs: unit query and key ranges and
+    unit last pages. A layer then rewrites only its items' KV start and end
+    (`sparse_mla_work_plan.patch_work_kv_ranges`), so buffers that held a geometry's template still
+    hold it on the next step over that geometry. Anything that may leave them
+    otherwise must `forget` them. It keeps the buffers it vouches for, so no
+    reallocation can pass for them at their address.
+    """
+
+    def __init__(self):
+        self._held = {}
+
+    def holds(self, buffers: tuple[torch.Tensor, ...], template) -> bool:
+        """Whether ``buffers`` (``work_info_set`` first, then the planner's
+        other outputs and inputs) hold ``template``; never for None."""
+        held = self._held.get(buffers[0].data_ptr())
+        return (
+            template is not None
+            and held is not None
+            and held[0] == template
+            and all(a is b for a, b in zip(held[1], buffers, strict=True))
+        )
+
+    def wrote(self, buffers: tuple[torch.Tensor, ...], template) -> None:
+        """Record a planner write into ``buffers``: a template, or None for
+        any other plan."""
+        if template is None:
+            self._held.pop(buffers[0].data_ptr(), None)
+        else:
+            self._held[buffers[0].data_ptr()] = (template, buffers)
+
+    def forget(self) -> None:
+        self._held.clear()
+
+
+# The target's sparse MTP verify templates (ATOM_MLA_SPARSE_MTP_PLAN_REUSE).
+sparse_mtp_templates = TemplatePlans()
 
 # The step's per-token index buffers a TBO decode micro-batch reads its own
 # copy of (`_ubatch_decode_token_rows`), where the step allocated them.
@@ -186,11 +243,15 @@ def sparse_dcp_decode_template_min_rows(support, heads, dtype_q, dtype_kv):
     rows an indexer-owner layer's patch plus whole-row attention beats its
     rebuild plus split attention. A shared IndexShare layer, whose baseline is
     attention alone, loses 3.8-5.5 us at 16 BF16 rows and at most 0.8 us from
-    32, so BF16 starts at 32; FP8 gains for both layer kinds from 16.
+    32, so BF16 starts at 32. FP8 starts at
+    ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8 (16, #3622). Kimi-K3.1's recipe
+    sets 1: its B=1 MTP-7 step (8 rows) otherwise rebuilds 24 owner plans and
+    pays split plus reduce attention (ROCm/ATOM#4579).
     """
     if support.arch != "gfx950" or heads not in (96, 128) or dtype_q != dtype_kv:
         return None
-    return {torch.bfloat16: 32, torch.float8_e4m3fn: 16}.get(dtype_q)
+    fp8 = envs.ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8
+    return {torch.bfloat16: 32, torch.float8_e4m3fn: fp8}.get(dtype_q)
 
 
 def _native_template_floor(heads, dtype_q, dtype_kv):
@@ -205,6 +266,20 @@ def _native_template_floor(heads, dtype_q, dtype_kv):
 
 # Fixed per geometry: ask AITER once, not on every decode step.
 _template_floor = functools.cache(_native_template_floor)
+
+
+def _widest_work_buffers(*plans):
+    """Each work buffer at its largest shape over the `get_mla_metadata_info_v1`
+    ``plans`` (Nones skipped)."""
+    widest = []
+    for column in zip(*(p for p in plans if p is not None), strict=True):
+        shapes = [shape for shape, _ in column]
+        if isinstance(shapes[0], tuple):
+            shape = tuple(max(dims) for dims in zip(*shapes, strict=True))
+        else:
+            shape = max(shapes)
+        widest.append((shape, column[0][1]))
+    return tuple(widest)
 
 
 @functools.cache
@@ -414,6 +489,16 @@ def indexes_by_token_table(is_sparse: bool, dcp_world_size: int, kpool: int) -> 
     return is_sparse and (dcp_world_size > 1 or kpool > 1)
 
 
+def fp4_prefill_scores_own_tables(
+    indexer_fp4: bool, kpool: int, dcp_world_size: int
+) -> bool:
+    """Whether the FP4 prefill indexer scores its rows off the step's own
+    block tables: FP4, no index pool (which scores its prefill as concat
+    rows) and no DCP (whose ranks score their share in bands). Only these rows
+    take the TP row split and the per-share logits plane."""
+    return indexer_fp4 and kpool == 1 and dcp_world_size == 1
+
+
 class AiterMLABackend(AttentionBackend):
     @staticmethod
     def get_name() -> str:
@@ -439,6 +524,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     _indexer_fp4 = False
     mtp_keeps_selection = False
     kv_format = None
+    _dsa_row_parallel_logged = False
 
     def _global_num_draft_layers(self) -> int:
         """Return draft layers in the target MLA pool across all PP stages."""
@@ -610,6 +696,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         self.index_n_heads = hf_config.index_n_heads if self.is_sparse else 0
         self.index_logits_workspace: LogitsWorkspace | None = None
+        self.index_prefill_logits_workspace: LogitsWorkspace | None = None
         self.index_prefill_key_workspace: ConcatKeyWorkspace | None = None
         self._fp4_launches = Fp4LaunchStorages(
             self.device, self.max_num_batched_tokens, self.max_bs
@@ -619,6 +706,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         self.dcp_world_size = get_dcp_world_size()
         self.dcp_rank = get_dcp_rank()
+        # A collective on the TP group when the run splits: every TP rank
+        # builds this builder.
+        self._index_prefill_tp_world = self._prefill_indexer_tp_world(config)
+        if self._index_prefill_tp_world > 1:
+            from aiter.dist.parallel_state import get_tp_group
+
+            warm_qsplit_gather(
+                get_tp_group(), self._index_prefill_tp_world, self.device
+            )
         # dcp=1 rule: whole BF16 rows, else ordinary split granularity.
         self._sparse_prefill_local_kv_granularity = sparse_prefill_kv_granularity(
             self.dtype_q, self.dtype_kv, self.index_topk_out, self.block_size
@@ -684,6 +780,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         else:
             self.persistent_num_heads = self.padded_num_attention_heads
+        # Read once: the work buffers below are sized for it.
+        self.decode_head_split = self._make_decode_head_split()
 
         nonps_args = (
             self.dcp_world_size,
@@ -848,6 +946,35 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
             mla_metadata["sparse_kv_last_page_lens"].np[:] = 1
             mla_metadata["sparse_kv_last_page_lens"].copy_to_gpu()
+            if self.dcp_world_size > 1:
+                # A DCP prefill's per-key indexer metadata: an entry per
+                # committed key of the step, past `upload_numpy`'s pageable
+                # limit from 128K keys for the gather index (from about 87K
+                # at DCP2 for the slot list, a shard's read slots on top).
+                # Sized for one request at the model length: a step of
+                # several cached requests whose keys together pass it
+                # regrows them by design (`_dcp_prefill_staging`, doubling),
+                # rather than pin a multiple of the model length on every
+                # rank.
+                num_keys = config.max_model_len
+                mla_metadata["dcp_gather_index"] = CpuGpuBuffer(num_keys, **i32_kwargs)
+                if self._indexer_fp4:
+                    # Each key's staging slot and its shard's read slot.
+                    shard_size = dcp_padded_local_lens(
+                        num_keys,
+                        self.dcp_world_size,
+                        self.cp_kv_cache_interleave_size,
+                    )
+                    mla_metadata["dcp_indexer_fp4_slots"] = CpuGpuBuffer(
+                        num_keys + shard_size, **i32_kwargs
+                    )
+                    # Each request's row of the staged keys' block tables, at
+                    # the block tables' width: past the pageable limit from
+                    # a few requests at a long model length. As big as
+                    # `block_tables`, so no step regrows it.
+                    mla_metadata["dcp_indexer_fp4_block_tables"] = CpuGpuBuffer(
+                        self.max_bs, self.block_table_cols, **i32_kwargs
+                    )
             self._sparse_kv_indices_gpu = torch.empty(
                 self.max_num_batched_tokens * self.index_topk_out,
                 dtype=torch.int32,
@@ -917,14 +1044,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.is_sparse and max_seqlen_qo > 1:
             # Allocate a second set of persistent work buffers for sparse MTP
             # per-token layout: max_bs*max_seqlen_qo virtual seqs, each q_len=1.
-            smt_max_bs = self.max_bs * max_seqlen_qo
-            # Same widening as sparse prefill: the DCP rebuild regenerates these
-            # for the gathered query width, not for a single rank's heads.
-            sparse_mtp_num_heads = (
-                self.persistent_num_heads
-                if self.sparse_dcp_metadata_rebuild
-                else self.padded_num_attention_heads
-            )
             (
                 (smt_wmd_size, smt_wmd_type),
                 (smt_wi_size, smt_wi_type),
@@ -932,16 +1051,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 (smt_ri_size, smt_ri_type),
                 (smt_rfm_size, smt_rfm_type),
                 (smt_rpm_size, smt_rpm_type),
-            ) = get_mla_metadata_info_v1(
-                smt_max_bs,
-                1,  # max_seqlen_qo=1 for per-token
-                sparse_mtp_num_heads,
-                self.dtype_q,
-                self.dtype_kv,
-                is_sparse=True,
-                fast_mode=True,
-                **_mla_seg_meta_kwargs(),
-            )
+            ) = self._sparse_mtp_work_buffer_sizes(max_seqlen_qo)
             mla_metadata["sparse_mtp_work_meta_data"] = torch.empty(
                 smt_wmd_size, dtype=smt_wmd_type, device=self.device
             )
@@ -968,6 +1078,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 big = max((t for t in sets if t is not None), key=torch.numel)
                 mla_metadata[f"sparse_dcp_fallback_{name}"] = torch.empty_like(big)
         self.model_runner.forward_vars.update(mla_metadata)
+        self._bind_decode_head_split()
         self.sparse_dcp_fallback = self._sparse_dcp_fallback_set()
 
         # Chunked-context workspaces for the prefill has_cached path. Sized
@@ -1018,7 +1129,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.is_sparse:
             sfc = config.compilation_config.static_forward_context
             # One logits plane for every indexer layer, allocated before the memory
-            # profile: decode rows (not DCP's) are cut to it, FP8 prefill rows packed.
+            # profile, the larger of the decode and prefill planes: decode rows
+            # (not DCP's) are cut to it, FP8 prefill rows packed.
             capacity = 0
             if self._publishes_decode_index_rows():
                 capacity = plane_capacity(
@@ -1026,12 +1138,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 )
             if self._concat_prefill_scored():
                 capacity = max(capacity, self._alloc_prefill_concat())
-            if capacity:
-                self.index_logits_workspace = LogitsWorkspace(capacity, self.device)
+            # FP4 prefill rows are cut to the whole plane, decode rows to its
+            # first `capacity` elements: their bands, and the mono indexer's
+            # ILOG sized off them, stay a decode plane's.
+            fp4_prefill = self._fp4_prefill_plane_capacity()
+            if max(capacity, fp4_prefill):
+                plane = LogitsWorkspace(max(capacity, fp4_prefill), self.device)
                 logger.info(
                     "Sparse indexer logits workspace: %.2f GiB",
-                    self.index_logits_workspace.nbytes / (1 << 30),
+                    plane.nbytes / (1 << 30),
                 )
+                self.index_logits_workspace = plane
+                if fp4_prefill:
+                    self.index_prefill_logits_workspace = plane
+                    self.index_logits_workspace = LogitsWorkspace.over(
+                        plane.packed_logits()[:capacity]
+                    )
             for module in sfc.values():
                 impl = getattr(module, "impl", None)
                 # The indexer writes all three; an attention impl holds the
@@ -1134,6 +1256,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             work = self._sparse_prefill_work_info(tokens)
             for name, (size, _) in zip(PERSISTENT_WORK_BUFFERS, work):
                 shapes[f"sparse_prefill_{name}"] = size
+        for name in (
+            "dcp_gather_index",
+            "dcp_indexer_fp4_slots",
+            "dcp_indexer_fp4_block_tables",
+        ):
+            if name in var:
+                # A micro-batch's keys or requests, at most the step's.
+                shapes[name] = tuple(var[name].cpu.shape)
         return shapes
 
     @property
@@ -1154,26 +1284,70 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 **_mla_seg_meta_kwargs(),
             )
 
-        allocated = sizes(max_q_len)
-        if not self.sparse_dcp_metadata_rebuild or max_q_len == 1:
-            return allocated
-        # An intermediate capture width can have higher occupancy than either
-        # endpoint. Reserve every buffer for the configured query-width range.
-        for query_length in range(1, max_q_len):
-            allocated = tuple(
-                (
-                    (
-                        tuple(max(a, b) for a, b in zip(shape, other, strict=True))
-                        if isinstance(shape, tuple)
-                        else max(shape, other)
-                    ),
-                    dtype,
-                )
-                for (shape, dtype), (other, _) in zip(
-                    allocated, sizes(query_length), strict=True
-                )
+        plans = [sizes(max_q_len), self._head_split_sizes(self.max_bs)]
+        if self.sparse_dcp_metadata_rebuild:
+            # An intermediate capture width can have higher occupancy than either
+            # endpoint. Reserve every buffer for the configured query-width range.
+            plans += [sizes(query_length) for query_length in range(1, max_q_len)]
+        return _widest_work_buffers(*plans)
+
+    def _sparse_mtp_num_heads(self) -> int:
+        """The heads a sparse MTP verify plan covers, for both its buffers
+        (`_sparse_mtp_work_buffer_sizes`) and its plan
+        (`_set_mla_persistent_worker_buffers_sparse_mtp`). Same widening as
+        sparse prefill: the DCP rebuild regenerates the plan for the gathered
+        query width, not for a single rank's heads."""
+        if self.sparse_dcp_metadata_rebuild:
+            return self.persistent_num_heads
+        return self.padded_num_attention_heads
+
+    def _sparse_mtp_work_buffer_sizes(self, max_seqlen_qo: int):
+        """The sparse_mtp_* work buffers: MTP verify plans each token of up to
+        max_bs requests as a q_len=1 row, its template possibly head-split."""
+        num_rows = self.max_bs * max_seqlen_qo
+        return _widest_work_buffers(
+            get_mla_metadata_info_v1(
+                num_rows,
+                1,  # max_seqlen_qo=1 for per-token
+                self._sparse_mtp_num_heads(),
+                self.dtype_q,
+                self.dtype_kv,
+                is_sparse=True,
+                fast_mode=True,
+                **_mla_seg_meta_kwargs(),
+            ),
+            self._head_split_sizes(num_rows),
+        )
+
+    def _make_decode_head_split(self):
+        """ATOM_MLA_DCP_DECODE_HEAD_SPLIT's `DecodeHeadSplit` of the decode
+        template's geometry, else None: only a whole-row template geometry
+        (sparse DCP, a measured template floor) splits."""
+        if not (
+            self.sparse_dcp_metadata_rebuild
+            and envs.ATOM_MLA_DCP_DECODE_HEAD_SPLIT
+            and _template_floor(self.persistent_num_heads, self.dtype_q, self.dtype_kv)
+            is not None
+        ):
+            return None
+        return DecodeHeadSplit.for_template(
+            self.persistent_num_heads,
+            self.dtype_q,
+            self.dtype_kv,
+            self.max_num_batched_tokens,
+        )
+
+    def _bind_decode_head_split(self):
+        """Give the split the unit q / page CSR, once the buffers exist."""
+        if self.decode_head_split is not None:
+            var = self.model_runner.forward_vars
+            self.decode_head_split.bind(
+                var["sparse_cu_seqlens_q"].gpu, var["sparse_kv_last_page_lens"].gpu
             )
-        return allocated
+
+    def _head_split_sizes(self, num_rows: int):
+        split = self.decode_head_split
+        return None if split is None else split.work_buffer_sizes(num_rows)
 
     def _active_work_indptr(self, work_indptr, heads, max_q_len):
         # AITER launches one worker per entry minus one. Only sparse DCP sizes
@@ -1199,19 +1373,24 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if not self.sparse_dcp_metadata_rebuild or self.block_size != 1:
             return None
         floor = _template_floor(heads, self.dtype_q, self.dtype_kv)
-        # Empty first items can hide subsequent live work in an MLA workgroup
-        # (https://github.com/wuhuikx/LLM-Booster/issues/570): keep one item
-        # per group and the 256-row bound until AITER reports it.
+        # One work item per group, at most `DECODE_TEMPLATE_MAX_ROWS` rows (see it).
         groups = _decode_groups(heads, 1, self.dtype_q, self.dtype_kv)
         width = max(rows, graph_rows or 0)
         if (
             floor is None
             or rows <= 0
-            or not floor <= width <= min(256, groups)
+            or not floor <= width <= min(DECODE_TEMPLATE_MAX_ROWS, groups)
             or work_indptr.numel() < groups + 1
         ):
             return None
-        return (rows, heads, self.dtype_q, self.dtype_kv)
+        split = self.decode_head_split
+        return (
+            rows,
+            heads,
+            self.dtype_q,
+            self.dtype_kv,
+            1 if split is None or split.num_heads != heads else split.groups_for(width),
+        )
 
     def _sparse_dcp_fallback_set(self):
         """The preallocated set a consumer with fewer query rows than the
@@ -1228,7 +1407,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return tuple(fallback)
 
     def _with_fallback(self, plan):
-        return None if plan is None else (*plan, self.sparse_dcp_fallback)
+        """The published template (see `AttentionMetaData.sparse_dcp_decode_plan`)."""
+        if plan is None:
+            return None
+        *geometry, groups = plan
+        split = self.decode_head_split if groups > 1 else None
+        return (*geometry, self.sparse_dcp_fallback, split)
 
     def _set_mla_persistent_worker_buffers_sparse_mtp(
         self,
@@ -1245,14 +1429,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         their own persistent metadata (max_seqlen_qo=2) intact.
         """
         var = self.model_runner.forward_vars
-        heads = (
-            self.persistent_num_heads
-            if self.sparse_dcp_metadata_rebuild
-            else self.padded_num_attention_heads
-        )
+        heads = self._sparse_mtp_num_heads()
         plan = self._sparse_dcp_decode_plan(
             num_tokens, heads, var["sparse_mtp_work_indptr"], graph_tokens
         )
+        groups = 1 if plan is None else plan[4]
+        rows, heads = num_tokens * groups, heads // groups
         split_params = {
             "kv_granularity": (
                 triton.next_power_of_2(self.index_topk_out)
@@ -1270,27 +1452,46 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         reduce_indptr = var["sparse_mtp_reduce_indptr"]
         reduce_final_map = var["sparse_mtp_reduce_final_map"]
         reduce_partial_map = var["sparse_mtp_reduce_partial_map"]
-        get_mla_metadata_v1(
-            var["sparse_cu_seqlens_q"].gpu[: num_tokens + 1],
-            # Unit placeholders give even empty rows their own workgroup.
-            var["sparse_cu_seqlens_q" if plan else "sparse_kv_indptr"].gpu[
-                : num_tokens + 1
-            ],
-            var["sparse_kv_last_page_lens"].gpu[:num_tokens],
-            heads,
-            1,  # nhead_kv
-            True,
-            work_meta_data,
+        # A native template is a function of these alone (`TemplatePlans`);
+        # any other plan depends on the step's key ranges.
+        template = (
+            (plan, tuple(split_params.items()), work_indptr.numel())
+            if plan is not None and SPARSE_MTP_PLAN_REUSE
+            else None
+        )
+        buffers = (
             work_info_set,
-            work_indptr,
+            work_meta_data,
+            var["sparse_mtp_work_indptr"],
             reduce_indptr,
             reduce_final_map,
             reduce_partial_map,
-            page_size=self.block_size,
-            dtype_q=self.dtype_q,
-            dtype_kv=self.dtype_kv,
-            **split_params,
+            var["sparse_cu_seqlens_q"].gpu,
+            var["sparse_kv_last_page_lens"].gpu,
         )
+        if not sparse_mtp_templates.holds(buffers, template):
+            get_mla_metadata_v1(
+                var["sparse_cu_seqlens_q"].gpu[: rows + 1],
+                # Unit placeholders give even empty rows their own workgroup.
+                var["sparse_cu_seqlens_q" if plan else "sparse_kv_indptr"].gpu[
+                    : rows + 1
+                ],
+                var["sparse_kv_last_page_lens"].gpu[:rows],
+                heads,
+                1,  # nhead_kv
+                True,
+                work_meta_data,
+                work_info_set,
+                work_indptr,
+                reduce_indptr,
+                reduce_final_map,
+                reduce_partial_map,
+                page_size=self.block_size,
+                dtype_q=self.dtype_q,
+                dtype_kv=self.dtype_kv,
+                **split_params,
+            )
+        sparse_mtp_templates.wrote(buffers, template)
         return {
             "sparse_mtp_work_meta_data": work_meta_data,
             "sparse_mtp_work_info_set": work_info_set,
@@ -1314,9 +1515,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         sparse_decode: bool = False,
         is_cp_round_robin: bool = False,
         prefix: str = "",
+        build: bool = True,
     ):
         """Plan the persistent MLA kernel's work over the ``prefix`` buffers
-        (``ub{i}_`` for a micro-batch); return the plan's buffers by name."""
+        (``ub{i}_`` for a micro-batch); return the plan's buffers by name.
+        ``build=False`` returns the same buffers without planning into them,
+        and no ``sparse_dcp_decode_plan``, for a step on which nothing reads
+        the plan."""
         if self.kv_shuffled:
             return {}
         assert num_reject_tokens is None or num_reject_tokens.shape[0] >= bs, (
@@ -1360,14 +1565,20 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         use_sparse_meta = self.is_sparse and (max_q_len == 1 or sparse_decode)
         plan = (
             self._sparse_dcp_decode_plan(bs, self.persistent_num_heads, work_indptr)
-            if use_sparse_meta and max_q_len == 1 and not only_update
+            if build and use_sparse_meta and max_q_len == 1 and not only_update
             else None
         )
+        heads, rows = self.persistent_num_heads, bs
         if plan is not None:
             split_params.update(
                 kv_granularity=triton.next_power_of_2(self.index_topk_out),
                 max_split_per_batch=1,
             )
+            if plan[4] > 1:
+                heads, rows = heads // plan[4], bs * plan[4]
+                work_indptr = self._active_work_indptr(
+                    var[f"{prefix}work_indptr"], heads, max_q_len
+                )
         kv_indptr_for_metadata = (
             var[f"{prefix}sparse_kv_indptr"].gpu[: bs + 1]
             if use_sparse_meta
@@ -1389,49 +1600,51 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         cu_seqlens_q = var[f"{prefix}cu_seqlens_q"].gpu[: bs + 1]
         if plan is not None:
-            cu_seqlens_q = var["sparse_cu_seqlens_q"].gpu[: bs + 1]
+            cu_seqlens_q = var["sparse_cu_seqlens_q"].gpu[: rows + 1]
             kv_indptr_for_metadata = cu_seqlens_q
-        if only_update:
-            decode_update_mla_metadata_v1(
-                cu_seqlens_q,
-                kv_indptr_for_metadata,
-                kv_last_page_lens_for_metadata,
-                self.persistent_num_heads,
-                1,  # nhead_kv,
-                True,
-                work_meta_data,
-                work_info_set,
-                work_indptr,
-                reduce_indptr,
-                reduce_final_map,
-                reduce_partial_map,
-                page_size=self.block_size,
-                kv_granularity=max(self.block_size, 16),
-                max_seqlen_qo=max_q_len,
-                dtype_q=self.dtype_q,
-                dtype_kv=self.dtype_kv,
-                num_reject_tokens=num_reject_tokens,
-            )
-        else:
-            get_mla_metadata_v1(
-                cu_seqlens_q,
-                kv_indptr_for_metadata,
-                kv_last_page_lens_for_metadata,
-                self.persistent_num_heads,
-                1,  # nhead_kv,
-                True,
-                work_meta_data,
-                work_info_set,
-                work_indptr,
-                reduce_indptr,
-                reduce_final_map,
-                reduce_partial_map,
-                page_size=self.block_size,
-                dtype_q=self.dtype_q,
-                dtype_kv=self.dtype_kv,
-                is_cp_round_robin=is_cp_round_robin,
-                **split_params,
-            )
+            kv_last_page_lens_for_metadata = var["sparse_kv_last_page_lens"].gpu[:rows]
+        if build:
+            if only_update:
+                decode_update_mla_metadata_v1(
+                    cu_seqlens_q,
+                    kv_indptr_for_metadata,
+                    kv_last_page_lens_for_metadata,
+                    self.persistent_num_heads,
+                    1,  # nhead_kv,
+                    True,
+                    work_meta_data,
+                    work_info_set,
+                    work_indptr,
+                    reduce_indptr,
+                    reduce_final_map,
+                    reduce_partial_map,
+                    page_size=self.block_size,
+                    kv_granularity=max(self.block_size, 16),
+                    max_seqlen_qo=max_q_len,
+                    dtype_q=self.dtype_q,
+                    dtype_kv=self.dtype_kv,
+                    num_reject_tokens=num_reject_tokens,
+                )
+            else:
+                get_mla_metadata_v1(
+                    cu_seqlens_q,
+                    kv_indptr_for_metadata,
+                    kv_last_page_lens_for_metadata,
+                    heads,
+                    1,  # nhead_kv,
+                    True,
+                    work_meta_data,
+                    work_info_set,
+                    work_indptr,
+                    reduce_indptr,
+                    reduce_final_map,
+                    reduce_partial_map,
+                    page_size=self.block_size,
+                    dtype_q=self.dtype_q,
+                    dtype_kv=self.dtype_kv,
+                    is_cp_round_robin=is_cp_round_robin,
+                    **split_params,
+                )
         return {
             "work_meta_data": work_meta_data,
             "work_info_set": work_info_set,
@@ -1508,6 +1721,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             reads the selection `compact_topk_indices` packed, at its indptr,
           - (fused position update) ``positions += 1`` when ``positions_out`` is
             given, and ``context_lens += 1`` when ``update_context_lens`` is set.
+
+        Returns the step's draft KV write slots under ``slot_mapping`` (-1 on
+        a pad row, and under DCP on a row another rank owns;
+        ``_draft_kv_write_slots``).
 
         ``fuse_mtp_decode_position_update`` makes EagleProposer route the
         per-step position/context bumps through here instead of launching them
@@ -1603,13 +1820,19 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if dcp_local_rebuild:
             # qlen==1 local decode: full build (not cprr; is_cp_round_robin=False),
             # over the just-rebuilt LOCAL kv_indptr / kv_last_page_lens.
-            return self.set_mla_persistent_worker_buffers(
+            result = self.set_mla_persistent_worker_buffers(
                 running_bs, 1, only_update=False, num_reject_tokens=None
             )
+            result["slot_mapping"] = self._draft_kv_write_slots(
+                bs, running_bs, kv_indptr
+            )
+            return result
         if self.is_sparse:
             # The MTP draft's single sparse block reads sparse_kv_indptr, but it
-            # reuses the TARGET's work_info buffer, which was built dense. The
-            # incremental decode_update path cannot convert that dense work_info
+            # reuses the TARGET's work_info buffer, which holds the verify's
+            # dense plan, or no plan when no dense layer reads it
+            # (`_sparse_verify_reads_dense_plan`). Neither is a sparse plan, and
+            # the incremental decode_update path cannot convert a dense work_info
             # to sparse: it rebases each item's (dense) work_kv_len onto the new
             # sparse seq_kv_end, driving kv_start negative and kv_end past the
             # written sparse-index region -> illegal access. So do a FRESH sparse
@@ -1658,7 +1881,37 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             result = self.set_mla_persistent_worker_buffers(
                 bs, max_seqlen_q, only_update, num_reject_tokens
             )
+        result["slot_mapping"] = self._draft_kv_write_slots(bs, running_bs, kv_indptr)
         return result
+
+    def _draft_kv_write_slots(
+        self, bs: int, running_bs: int, kv_indptr: torch.Tensor
+    ) -> torch.Tensor:
+        """Where each of the step's `running_bs` rows writes its draft token's
+        KV: `mla_draft_kv_write_slots` over the `kv_indices` / `kv_indptr`
+        (the step's `running_bs + 1` entries) this step just advanced, into
+        the step's `slot_mapping` rows, -1 on a pad row.
+
+        Under DCP a rank holds only the tokens it owns and its `kv_indptr`
+        grew for those alone: a row's slot is written on the rank owning the
+        token at `context_lens - 1` (as this step bumped it), -1 on the
+        others.
+        """
+        var = self.model_runner.forward_vars
+        # A dummy run writes nowhere: a warmup's rows are fabricated, and an
+        # idle rank's are padding (`draft_kv_write_slots` callers do the same).
+        dummy = get_forward_context().context.is_dummy_run
+        is_dcp = self.dcp_world_size > 1
+        return mla_draft_kv_write_slots(
+            var["kv_indices"].gpu,
+            kv_indptr,
+            var["slot_mapping"].gpu[:running_bs],
+            0 if dummy else bs,
+            context_lens=var["context_lens"].gpu[:running_bs] if is_dcp else None,
+            dcp_world_size=self.dcp_world_size,
+            dcp_rank=self.dcp_rank,
+            cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+        )
 
     def sub_pool_specs(self) -> list[SubPoolSpec]:
         """One paged KV pool: a single packed tensor per layer (k_c + k_pe; V
@@ -1748,9 +2001,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _supports_dcp_index_staging(self) -> bool:
         """Whether producer index pages can be gathered into DCP consumer pages.
 
-        The gather reconstructs scheduler-block MFMA tiles from token-granular
-        physical pages. Hybrid KDA builders whose index cache is already
-        scheduler-block indexed (and may compress tokens) override this.
+        The gather rebuilds MFMA tiles from scheduler-block index pages; the Kimi
+        builders opt out when their index is pooled (one key per `index_kpool` tokens).
         """
         return True
 
@@ -2192,11 +2444,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.dcp_indexer_local_total,
             attn_metadata.dcp_indexer_local_cu_seqlens,
             attn_metadata.dcp_indexer_gather_index,
-        ) = self._dcp_gathers([(0, bs)], cu_pad, g_cu)[0]
+        ) = self._dcp_gathers([(0, bs)], cu_pad, g_cu, prefix)[0]
         if self._indexer_fp4:
             self._build_dcp_indexer_fp4_prefill_meta(
                 attn_metadata,
                 bs,
+                prefix,
                 lpad,
                 cu_pad,
                 g_cu,
@@ -2209,6 +2462,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         self,
         attn_metadata,
         bs: int,
+        prefix: str,
         lpad,
         cu_pad,
         g_cu,
@@ -2243,9 +2497,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         # Upload both slot lists together; derive the layout-specific metadata
         # once per forward, rather than rebuilding it in every layer.
-        slots = upload_numpy(
-            np.concatenate([read, stage]).astype(np.int32), self.device
-        )
+        num_read_slots = len(read)
+        num_slots = num_read_slots + len(stage)
+        staged = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_slots", num_slots)
+        staged.np[:num_read_slots] = read
+        staged.np[num_read_slots:num_slots] = stage
+        slots = staged.copy_to_gpu(num_slots)
         lut = getattr(self, "_fp4_scale_row_lut", None)
         if lut is not None:
             parts = decompose_slots_triton(slots, 0, block, lut)[:3]
@@ -2274,12 +2531,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # The block tables' own width: the scorer specializes on this table's
         # stride, so the DCP and non-DCP prefills share one variant.
         cols = np.arange(self.block_table_cols, dtype=np.int64)
-        staged_tables = np.where(
+        tables = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_block_tables", bs)
+        tables.np[:bs] = np.where(
             cols < pages[:, None], first_page[:bs, None] + cols, 0
-        ).astype(np.int32)
-        attn_metadata.dcp_indexer_fp4_block_tables = upload_numpy(
-            staged_tables, self.device
         )
+        attn_metadata.dcp_indexer_fp4_block_tables = tables.copy_to_gpu(bs)
 
     def _sparse_selected_counts(self, seq_lens):
         """How many KV entries the indexer actually selects for each row.
@@ -2473,6 +2729,34 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return hasattr(self.model_runner, "drafter") or (
             attn_metadata.has_cached and not self.kv_shuffled
         )
+
+    @functools.cached_property
+    def _target_mla_layers(self) -> list:
+        """Every MLA layer that forwards under this builder's metadata: the
+        target's, and a drafter's unless it is a block drafter (DSpark), whose
+        pass plans its own block and runs as a decode. Scanned once, when first
+        asked (after the runner's model and drafter are in place)."""
+        runner = self.model_runner
+        models = [runner.model]
+        # A runner without a speculative method builds no drafter.
+        drafter = getattr(runner, "drafter", None)
+        if drafter is not None and not drafter.is_block_drafter:
+            models.append(drafter.model)
+        return [
+            module
+            for model in models
+            if model is not None
+            for module in model.modules()
+            if isinstance(module, MLAAttention)
+        ]
+
+    @functools.cached_property
+    def _has_dense_prefill_layer(self) -> bool:
+        """Whether an MLA layer that forwards under a prefill's metadata
+        (`_target_mla_layers`) is dense, so takes the dense cached-prefix
+        branch even on a sparse step. No MLA layer found answers yes."""
+        impls = self._target_mla_layers
+        return not impls or any(not impl.is_sparse_mla for impl in impls)
 
     def _attach_selection(
         self,
@@ -2711,8 +2995,149 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             local_heads=kv_plan is not None,
         )
 
+    @functools.cached_property
+    def _dsa_row_parallel(self) -> bool:
+        """Whether this builder plans row-parallel DSA prefill steps
+        (`ATOM_DSA_ROW_PARALLEL_PREFILL`), decided once at the first prefill
+        (`_finish_prefill_batch` asks first): the memory profile's dummy run,
+        after the weights load and before any live step. Every consumer reads
+        this answer: the builder's steps, and each sparse MLA layer, which it
+        turns on (`dsa_row_parallel.turn_on`) for the profile's hold. Warns
+        when the switch is on and this configuration or a layer cannot run it.
+        Every DCP rank runs the same model, so every rank answers alike."""
+        if not envs.ATOM_DSA_ROW_PARALLEL_PREFILL:
+            return False
+        why = dsa_row_parallel.builder_blocker(
+            is_sparse=self.is_sparse,
+            dcp_world_size=self.dcp_world_size,
+            kv_cache_dtype=self.model_runner.config.kv_cache_dtype,
+            mla_page_size=self.block_size,
+            is_indexer_fp4=self._indexer_fp4,
+            index_kpool=self.index_kpool,
+            has_persistent_plan=(
+                self.sparse_dcp_metadata_rebuild and not self.dcp_sparse_prefill_nonps
+            ),
+        )
+        sparse = []
+        if why is None:
+            # Every sparse MLA layer forwarding under this builder's metadata.
+            sparse = [impl for impl in self._target_mla_layers if impl.is_sparse_mla]
+            why = None if sparse else "no sparse MLA layer"
+            for impl in sparse:
+                why = why or dsa_row_parallel.layer_blocker(impl)
+        if why is not None:
+            logger.warning("%s=1 ignored: %s", dsa_row_parallel.ENV, why)
+            return False
+        from atom.model_ops.dcp_ops import (
+            dcp_sparse_prefill_kv_max_tokens_env,
+            warm_dcp_sparse_prefill_kv_index,
+        )
+
+        for impl in sparse:
+            dsa_row_parallel.turn_on(impl)
+        self._dsa_row_parallel_kv_max_rows = dcp_sparse_prefill_kv_max_tokens_env()
+        # The "kv" transport warms the same index kernel at init unless it is
+        # off; dummy runs build no plan, so the first live step would JIT it.
+        if self._dcp_sparse_prefill_mode == "q":
+            warm_dcp_sparse_prefill_kv_index(
+                self.dcp_world_size,
+                self.cp_kv_cache_interleave_size,
+                self.index_topk,
+                self.device,
+            )
+        logger.info(
+            "Row-parallel DSA prefill: steps of >= %d new tokens, past the "
+            "recorded prefill token-graph buckets, and <= %d gathered KV rows",
+            dsa_row_parallel.MIN_TOKENS,
+            self._dsa_row_parallel_kv_max_rows,
+        )
+        return True
+
+    def _dsa_row_parallel_step(
+        self,
+        batch: PrefillBatch,
+        attn_metadata: AttentionMetaData,
+        staged,
+        split: RowSplit,
+    ) -> "dsa_row_parallel.DsaRowParallel | None":
+        """This step's row-parallel plan over this rank's rows ``split`` (the
+        index rows' own), or None to run the default path.
+
+        Every input is the step's batch, identical across the DCP group, so
+        every rank decides alike and gathers the same rows."""
+        tokens = len(staged.sparse_counts)
+        bs = batch.scheduled_bs
+        if (
+            batch.is_dummy_run
+            or tokens < dsa_row_parallel.MIN_TOKENS
+            # A prefill a token graph holds replays the recording, which runs
+            # the default path.
+            or TokenGraph.bucket(tokens, "prefill") is not None
+            or attn_metadata.ubatches
+            or staged.pcp_split
+            # The indexer scores the index rows' split: one row a token.
+            or staged.index_rows.rows != tokens
+            or len(batch.block_tables) < bs
+        ):
+            return None
+        from atom.model_ops.dcp_ops import dcp_sparse_prefill_kv_plan
+
+        world = self.dcp_world_size
+        # None over the cap.
+        kv = dcp_sparse_prefill_kv_plan(
+            batch.context_lens[:bs],
+            batch.block_tables[:bs],
+            world,
+            self.model_runner.block_size,
+            self._dsa_row_parallel_kv_max_rows,
+            self.device,
+        )
+        if kv is None:
+            return None
+        host = self.model_runner.forward_vars["sparse_kv_indptr"].np[: tokens + 1]
+        own, kv_base = dsa_row_parallel.own_kv_indptr(host, split.first, split.end)
+        n = split.end - split.first
+        # This rank's rows, each over its whole top-k: the "q" plan's whole-row
+        # granularity with the group's heads, into the step's work buffers.
+        plan_rows = SimpleNamespace(
+            sparse_cu_seqlens_q=attn_metadata.sparse_cu_seqlens_q[: n + 1],
+            sparse_kv_indptr=upload_numpy(own, self.device),
+        )
+        last_page_lens = attn_metadata.sparse_kv_last_page_lens[:n]
+        self._sparse_prefill_work_plan(
+            plan_rows, "", self.sparse_prefill_num_heads, last_page_lens
+        )
+        if not self._dsa_row_parallel_logged:
+            self._dsa_row_parallel_logged = True
+            logger.info(
+                "Row-parallel DSA prefill: first row-parallel step, %d new tokens, "
+                "rows [%d, %d) on this rank, %d gathered KV rows",
+                tokens,
+                split.first,
+                split.end,
+                world * kv.rows_pad,
+            )
+        return dsa_row_parallel.DsaRowParallel(
+            num_tokens=tokens,
+            split=split,
+            kv=kv,
+            kv_base=kv_base,
+            kv_indptr=plan_rows.sparse_kv_indptr,
+            cu_seqlens_q=plan_rows.sparse_cu_seqlens_q,
+            last_page_lens=last_page_lens,
+            no_slots=torch.full((n,), -1, dtype=torch.int64, device=self.device),
+            work={
+                name: getattr(plan_rows, f"sparse_prefill_{name}")
+                for name in PERSISTENT_WORK_BUFFERS
+            },
+        )
+
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
+        sparse_mtp_templates.forget()
         super()._finish_prefill_batch(batch, attn_metadata, prefix)
+        # Asked at every prefill, a dummy one with no sparse step included, so
+        # the memory profile's decides it (`_dsa_row_parallel`).
+        row_parallel_on = self._dsa_row_parallel
         bs = batch.scheduled_bs
         var = self.model_runner.forward_vars
         staged = self._sparse_prefill_staged.pop(prefix)
@@ -2722,7 +3147,19 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 gathers = self._dcp_pass_gathers(attn_metadata, bs, prefix, passes)
             elif self.dcp_world_size > 1:
                 self._build_dcp_indexer_prefill_meta(attn_metadata, bs, prefix)
-            if self._dcp_sparse_prefill_mode == "q":
+            # This rank's index rows, and a row-parallel step's rows.
+            split = RowSplit.of(
+                staged.index_rows.rows, self.dcp_rank, self.dcp_world_size
+            )
+            row_parallel = (
+                self._dsa_row_parallel_step(batch, attn_metadata, staged, split)
+                if row_parallel_on and not prefix
+                else None
+            )
+            if row_parallel is not None:
+                # The step's DCP sparse prefill transport: rows.
+                attn_metadata.dsa_row_parallel = row_parallel
+            elif self._dcp_sparse_prefill_mode == "q":
                 self._sparse_prefill_work_plan(
                     attn_metadata,
                     prefix,
@@ -2738,7 +3175,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     attn_metadata, batch.scheduled_tokens, staged.sparse_counts, prefix
                 )
             self._finish_prefill_index_rows(
-                attn_metadata, bs, staged.index_rows, staged.total_kv, prefix, gathers
+                attn_metadata,
+                bs,
+                staged.index_rows,
+                staged.total_kv,
+                prefix,
+                split,
+                gathers,
             )
 
         if self._prefill_reads_token_csr(attn_metadata):
@@ -2749,6 +3192,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.block_ratio,
                 attn_metadata.max_seqlen_k,
             )
+
+        # Everything below feeds only the dense cached-prefix branch, which a
+        # sparse forward sends no sparse MLA layer down.
+        if (
+            attn_metadata.has_cached
+            and attn_metadata.run_sparse
+            and not self._has_dense_prefill_layer
+        ):
+            return
 
         # Build chunked-context metadata when enabled AND the cached
         # prefix is large enough to risk OOM in the single-pass path.
@@ -3003,7 +3455,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         same contiguous local packing used by the Phase-1 slot_mapping writes.
         """
         from atom.model_ops.dcp_ops import (
-            dcp_padded_local_lens,
             dcp_reorg_row_indices,
             get_dcp_local_seq_lens,
         )
@@ -3251,6 +3702,26 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         return plane_capacity(rows, int(aligned_spans(config.max_model_len)))
 
+    def _fp4_prefill_plane_capacity(self) -> int:
+        """fp32 elements of the logits plane the FP4 prefill bands against, 0
+        for none: a step's rows (a PCP rank's) at the model length, within the
+        budget; under the TP split (`_index_prefill_tp_world`) a TP rank's
+        share of them, the most `_prefill_fp4_row_split` hands one rank.
+        Not a pooled indexer's, which scores its prefill as concat rows, nor
+        DCP's, whose ranks score their share in bands of the budget alone.
+        Sized at the raw model length, not ``aligned_spans`` as the FP8 plane
+        is: a band holds capacity // width rows, so near the full model length
+        a step can at worst take one more band."""
+        if not fp4_prefill_scores_own_tables(
+            self._indexer_fp4, self.index_kpool, self.dcp_world_size
+        ):
+            return 0
+        rows = cdiv(
+            cdiv(self.max_num_batched_tokens, get_pcp_world_size()),
+            self._index_prefill_tp_world,
+        )
+        return plane_capacity(rows, self.model_runner.config.max_model_len)
+
     def _plan_concat_passes(self, bs, row_ends, pcp_split, has_cached, group, prefix):
         """The FP8 prefill's passes over the ``prefix`` set's requests (under PCP
         this rank's rows) and its rows' packed offsets, on the host."""
@@ -3278,12 +3749,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _dcp_shard_lengths(self, attn_metadata, bs, prefix):
         """Each request's committed keys (`g_cu`, `g_lens`) and its shard,
         padded to the interleave super-block (`lpad`, cumulated `cu_pad`)."""
-        W, S = self.dcp_world_size, self.cp_kv_cache_interleave_size
         var = self.model_runner.forward_vars
         committed = "cu_seqlens_k" if attn_metadata.has_cached else "cu_seqlens_q"
         g_cu = var[prefix + committed].np[: bs + 1].astype(np.int64)
         g_lens = g_cu[1:] - g_cu[:bs]
-        lpad = ((g_lens + S * W - 1) // (S * W)) * S
+        lpad = dcp_padded_local_lens(
+            g_lens, self.dcp_world_size, self.cp_kv_cache_interleave_size
+        )
         cu_pad = np.zeros(bs + 1, dtype=np.int64)
         np.cumsum(lpad, out=cu_pad[1:])
         return g_cu, g_lens, lpad, cu_pad
@@ -3291,19 +3763,68 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _dcp_pass_gathers(self, attn_metadata, bs, prefix, passes):
         """The FP8 prefill's DCP key gather, a pass at a time (`ConcatPass.dcp`)."""
         g_cu, _, _, cu_pad = self._dcp_shard_lengths(attn_metadata, bs, prefix)
-        return self._dcp_gathers([(p.first, p.end) for p in passes], cu_pad, g_cu)
+        return self._dcp_gathers(
+            [(p.first, p.end) for p in passes], cu_pad, g_cu, prefix
+        )
 
-    def _dcp_gathers(self, ranges, cu_pad, g_cu):
-        """`dcp_gather_index` per request range, uploaded."""
+    def _dcp_gathers(self, ranges, cu_pad, g_cu, prefix):
+        """`dcp_gather_index` per request range, uploaded: the ranges' gather
+        indices end to end in one copy from the ``prefix`` set's buffer."""
         W, S = self.dcp_world_size, self.cp_kv_cache_interleave_size
+        gathers = dcp_gather_index(ranges, g_cu, cu_pad, W, S)
+        ends = np.cumsum([0] + [len(g.gather_index) for g in gathers]).tolist()
+        num_keys = ends[-1]
+        staged = self._dcp_prefill_staging(f"{prefix}dcp_gather_index", num_keys)
+        for g, lo, hi in zip(gathers, ends[:-1], ends[1:]):
+            staged.np[lo:hi] = g.gather_index
+        index = staged.copy_to_gpu(num_keys)
         return [
             DcpGather(
                 g.local_total,
                 upload_numpy(g.local_cu.astype(np.int32), self.device),
-                upload_numpy(g.gather_index.astype(np.int32), self.device),
+                index[lo:hi],
             )
-            for g in dcp_gather_index(ranges, g_cu, cu_pad, W, S)
+            for g, lo, hi in zip(gathers, ends[:-1], ends[1:])
         ]
+
+    def _dcp_prefill_staging(self, name: str, num_rows: int) -> CpuGpuBuffer:
+        """The ``name`` buffer of `forward_vars`, claimed for its first
+        `num_rows` rows this forward. Sized at construction: the per-key
+        buffers for one request at the model length, the staged block tables
+        for `max_bs` requests. A step that needs more rows regrows it, to at
+        least twice its rows, rather than pin a fresh block every step as
+        `upload_numpy` would. A regrown buffer keeps the original's device and
+        host pinning, as `CpuGpuBuffer.clone` does; a step of several cached
+        requests reaches the regrow in normal serving.
+
+        These buffers are not bound to a publication group, so nothing here
+        waits before the caller rewrites the host rows. They rely on
+        `ModelRunner._gate_staging_reuse` instead: they are written and
+        copied only by `_finish_prefill_batch`, inside `prepare_model`, after
+        that gate has waited out the previous forward's staging copies on
+        this slot and before `_mark_staging_h2d_enqueued` records this
+        forward's. Binding them would not fit: a bound buffer's storage is
+        fixed from before the first forward, and these regrow."""
+        var = self.model_runner.forward_vars
+        buf = var[name]
+        capacity = buf.cpu.shape[0]
+        if num_rows > capacity:
+            capacity = max(num_rows, 2 * capacity)
+            logger.info(
+                "DCP prefill staging %s: %d rows past its %d, regrown to %d",
+                name,
+                num_rows,
+                buf.cpu.shape[0],
+                capacity,
+            )
+            buf = var[name] = CpuGpuBuffer(
+                capacity,
+                *buf.cpu.shape[1:],
+                dtype=buf.cpu.dtype,
+                device=buf.gpu.device,
+                pin_memory=buf.cpu.is_pinned(),
+            )
+        return buf
 
     def _publishes_decode_index_rows(self) -> bool:
         """Whether a decode step publishes its index rows (`IndexRows`): every
@@ -3447,12 +3968,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         staged: StagedIndexRows,
         total_kv: int,
         prefix: str,
+        split: RowSplit,
         gathers: list[DcpGather] | None = None,
     ) -> None:
         """A prefill's index rows (`IndexRows`) over the ``prefix`` set's
         uploaded bounds: FP8 against the requests' keys gathered end to end,
         FP4 a request's rows together off its pages. Under DCP this rank's
-        share of them.
+        share of them, ``split``.
 
         Reads `cu_seqlen_ks` as `_apply_pcp_reindex` leaves it, so runs after.
         """
@@ -3467,7 +3989,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         rows = staged.rows
         ends = var[f"{prefix}index_row_ends"].gpu[:rows]
-        split = RowSplit.of(rows, self.dcp_rank, self.dcp_world_size)
         if not self._indexer_fp4:
             keys = ConcatKeys(
                 block_tables=attn_metadata.block_tables,
@@ -3503,7 +4024,54 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata,
             cu_seqlens_q,
             attn_metadata.max_seqlen_q,
-            split,
+            self._prefill_fp4_row_split(rows, split),
+        )
+
+    def _prefill_indexer_tp_world(self, config) -> int:
+        """TP width the FP4 prefill indexer splits its rows over, 1 for none
+        (`tp_indexer_qsplit_world`). Only rows scored off the step's own block
+        tables take it -- FP4, no index pool, no DCP (which splits its rows
+        over DCP instead) -- since every TP rank then holds the same rows and
+        the whole replicated index cache. Each row is scored and selected on
+        its own, as unsplit, so the split has no switch. A P/D decode instance
+        keeps its rare recompute prefills whole and skips the startup
+        gather."""
+        if not fp4_prefill_scores_own_tables(
+            self._indexer_fp4, self.index_kpool, self.dcp_world_size
+        ):
+            return 1
+        return tp_indexer_qsplit_world(
+            config,
+            dcp=self.dcp_world_size,
+            enabled=True,
+            # `fp4_rows` bands this rank's rows on every layout.
+            gfx1250_opus=False,
+        )
+
+    def _prefill_fp4_row_split(self, rows: int, dcp_split: RowSplit) -> RowSplit:
+        """This rank's share of an FP4 prefill's `rows` index rows: a
+        contiguous 1/TP of them under the TP split, else `dcp_split` (1/DCP
+        under DCP, all without). Contiguous shares gather back in place, row i
+        at row i (`score._gather_split`), so the selection keeps the unsplit
+        layout the slot conversion reads. Every TP rank stages the same
+        scheduled batch, so all agree on `rows` and on whether to split.
+
+        Contiguous, not striped as V4's (`RowSplit.striped`): a row's cost is
+        the keys it sees, its request's cached context plus its position, so
+        the last rank's share costs the most. With a cached context the gap is
+        small (a 16K chunk on 105K cached keys: the last rank's rows see ~120K
+        keys, the mean ~113K); only a prompt's first chunk, the cheapest to
+        score, leaves the last rank about twice the mean. A striped split
+        gathers rank-major and would need its own slot conversion."""
+        if self._index_prefill_tp_world <= 1:
+            return dcp_split
+        from aiter.dist.parallel_state import get_tp_group
+
+        return RowSplit.of(
+            rows,
+            get_tp_group().rank_in_group,
+            self._index_prefill_tp_world,
+            group="tp",
         )
 
     def _prefill_fp4_rows(
@@ -3525,7 +4093,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         return fp4_rows(
             ends,
             width,
-            self.index_logits_workspace,
+            self.index_prefill_logits_workspace,
             Fp4MqaRaggedMetadata(cu_seqlens_q, max_seqlen_q, tables),
             heads=self.index_n_heads,
             page_size=self.model_runner.block_size,
@@ -3614,6 +4182,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         max_seqlen_q: int,
         group,
     ):
+        kv_format = self.kv_format
+        if kv_format is not None:
+            kv_format = kv_format.for_decode(is_dummy_run=batch.is_dummy_run)
+
         self._check_metadata_writable(
             "mla_csr", "mla_sparse", "seq_metadata", "positions"
         )
@@ -3797,9 +4369,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             counts["index_mtp_row_ends"] = running_tokens
         if self.dcp_world_size > 1:
             counts["g_kv_indptr"] = running_bs + 1
-        if self.kv_format is not None:
+        if kv_format is not None:
             reqs = () if batch.is_dummy_run else batch.req_ids[:scheduled_bs]
-            var["nvfp4_tail_slots"].np[:running_bs] = self.kv_format.decode_rows(
+            var["nvfp4_tail_slots"].np[:running_bs] = kv_format.decode_rows(
                 reqs, running_bs
             )
             counts["nvfp4_tail_slots"] = running_bs
@@ -3818,8 +4390,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             **ctx,
         )
         attn_metadata.dtype_q = self.dtype_q
-        if self.kv_format is not None:
-            self.kv_format.stage_decode(
+        if kv_format is not None:
+            kv_format.stage_decode(
                 attn_metadata, var["nvfp4_tail_slots"].gpu[:running_bs]
             )
 
@@ -3873,13 +4445,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self.block_ratio,
             attn_metadata.max_seqlen_k,
         )
-        if self.kv_format is not None:
+        if self.kv_format is not None and attn_metadata.kv_format_step is not None:
             self.kv_format.finish_decode(attn_metadata, running_bs)
 
         is_sparse_mtp = self.is_sparse and max_seqlen_q > 1
         if is_sparse_mtp:
+            # The verify-width dense plan has a reader only where a dense MLA
+            # layer decodes on the persistent kernel
+            # (`_sparse_verify_reads_dense_plan`); otherwise its buffers are
+            # attached unplanned, saving a planner launch over the full
+            # context every verify step.
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
-                running_bs, max_seqlen_q
+                running_bs, max_seqlen_q, build=self._sparse_verify_reads_dense_plan
             )
             # Plan the sparse per-token work over the REAL tokens only, as the
             # cprr branch below does for its requests. This plan is not the
@@ -3945,6 +4522,29 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             isinstance(impl := getattr(module, "impl", None), MLAAttention)
             and impl.decode_is_persistent()
             for module in sfc.values()
+        )
+
+    @functools.cached_property
+    def _sparse_verify_reads_dense_plan(self) -> bool:
+        """Whether a sparse MTP verify step (`is_sparse` and max_seqlen_q > 1)
+        has a reader for the dense, verify-width work plan.
+
+        Only an MLA layer that is not sparse and decodes on the persistent
+        kernel reads it (`MLAAttention.decode_latent` picks between the
+        `work_` and `sparse_mtp_` buffers; a new reader of the dense plan there
+        must update this scan). A sparse layer at
+        max_seqlen_q > 1 reads the `sparse_mtp_` plan instead, and so does the
+        MTP drafter's step 0, which keeps the target's query width. The
+        draft's later steps do not inherit the plan either:
+        `prepare_mtp_decode` replans the same buffers from scratch
+        (`sparse_decode=True`) before they run. A block drafter's layers are
+        not readers (`_target_mla_layers`). A dummy run reads no plan
+        (`MLAAttention.forward_impl` returns first) and a capture records the
+        reads a step replays, so both take a step's answer. This is asked
+        once, at the first verify capture or step; both decide by it."""
+        return any(
+            not layer.is_sparse_mla and layer.decode_is_persistent()
+            for layer in self._target_mla_layers
         )
 
     def _ubatch_decode_rows(self):
@@ -4046,11 +4646,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 :scheduled_tokens
             ]
         if is_sparse_mtp:
-            # Two sets: normal for dense layers, sparse_mtp for sparse layers
-            ctx_mla_ps = self.set_mla_persistent_worker_buffers(bs, max_q_len)
+            # Two sets: sparse_mtp for sparse layers, and the dense set, planned
+            # only where a dense layer reads it, as `finish_decode` decides.
+            ctx_mla_ps = self.set_mla_persistent_worker_buffers(
+                bs, max_q_len, build=self._sparse_verify_reads_dense_plan
+            )
+            # A capture may record the planner without running it.
+            sparse_mtp_templates.forget()
             ctx_mla_ps_sparse = self._set_mla_persistent_worker_buffers_sparse_mtp(
                 scheduled_tokens
             )
+            sparse_mtp_templates.forget()
         else:
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
                 bs, max_q_len, is_cp_round_robin=cp_round_robin

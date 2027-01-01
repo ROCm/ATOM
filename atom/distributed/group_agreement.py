@@ -6,7 +6,6 @@ Every rank must call these at the same point; ``group`` None is a single rank.
 """
 
 from collections.abc import Sequence
-from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -43,26 +42,41 @@ def group_agree(ok: bool, group) -> bool:
     return not group_max(int(not ok), group)
 
 
-class AgreedKvBudget(NamedTuple):
-    """Free memory and KV budget every rank sizes its pool from."""
+def world_cpu_group():
+    """The CPU group of every rank; None for a single rank."""
+    if not (dist.is_initialized() and dist.get_world_size() > 1):
+        return None
+    from aiter.dist.parallel_state import get_world_group
 
-    free: int
-    available_for_kv_budget: int
-    free_for_kv: int
-    available_for_kv: int
+    return get_world_group().cpu_group
+
+
+def kv_ready_barrier(group) -> None:
+    """Wait until every rank has built its KV cache: this rank's device work,
+    then a barrier on ``group``, the world CPU group (`world_cpu_group`).
+
+    Not a device barrier on the default group: where this is that group's only
+    device collective (no mixed prefill-decode profile, no PP, TP on one node),
+    RCCL would build a whole communicator for it after the KV budget is set.
+    Where the default group has other device collectives it builds one anyway,
+    so the CPU wait is never worse.
+    """
+    if group is None:
+        return
+    torch.cuda.synchronize()
+    dist.barrier(group=group)
 
 
 def agree_kv_budget(
     free: int,
     available_for_kv_budget: int,
-    connector_bytes: int,
     groups,
-) -> AgreedKvBudget:
+) -> tuple[int, int]:
     """Minimum free memory and KV budget over each group larger than one rank.
 
-    ``plan_pools`` sizes the block count from ``available_for_kv``. The
-    connector reserve is checked against the agreed free memory, so a rank
-    that is short raises here on every rank or on none.
+    Returns ``(free, available_for_kv_budget)``, the values every rank of the
+    groups takes alike. Callers must do any check that can raise on the
+    returned values, not on their own ``free``.
     """
     for group in groups:
         if group.world_size > 1:
@@ -70,20 +84,4 @@ def agree_kv_budget(
             available_for_kv_budget = group_min(
                 available_for_kv_budget, group.cpu_group
             )
-    # Free HBM has to cover the buffers the connector allocates after the
-    # KV cache is sized, or the cache is planned into memory that is not there.
-    free_for_kv = free - connector_bytes
-    if connector_bytes and free_for_kv <= 0:
-        raise RuntimeError(
-            f"Only {free / (1 << 30):.2f}GB is free on the GPU, less than "
-            f"the {connector_bytes / (1 << 30):.2f}GB the KV connector "
-            "buffers need after the KV cache is sized; free GPU memory or "
-            "turn those buffers off (ATOM_PD_MLA_STAGING=0 / "
-            "ATOM_PD_MLA_LANDING=0)."
-        )
-    return AgreedKvBudget(
-        free,
-        available_for_kv_budget,
-        free_for_kv,
-        min(available_for_kv_budget, free_for_kv),
-    )
+    return free, available_for_kv_budget

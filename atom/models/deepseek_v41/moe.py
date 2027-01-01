@@ -32,7 +32,8 @@ that online quantization makes per-channel FP8 (FusedMoE's fused shared slot).
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-from atom.model_ops.deepseek_v41.fused_route import FusedRoute
+from atom.config import get_current_atom_config
+from atom.model_ops.deepseek_v41.fused_route import FusedRoute, PlacedTopk, first_route
 from atom.model_ops.deepseek_v41.router import (
     router_logits as fixed_order_router_logits,
 )
@@ -43,7 +44,26 @@ from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v4 import DeepseekV4Args
 from atom.models.deepseek_v4 import MoE as V4MoE
 from atom.models.deepseek_v41.config import FP4PTPC_RECIPE
+from atom.models.deepseek_v41.mono import GFX1250_SUPPORTED_TP
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
+
+
+def mark_inplace_expert_readers(layers):
+    """Keep shuffled experts when the single-launch step may read them."""
+    # Both models use the target's deployment. Importing the single-launch
+    # ABI binds its TP, so don't load it for e.g. EP4 with TP1 attention.
+    try:
+        config = get_current_atom_config()
+    except AssertionError:  # Offline model construction has no serving deployment.
+        return
+    if config.tensor_parallel_size not in GFX1250_SUPPORTED_TP:
+        return
+    from .mono import gfx1250
+
+    if not gfx1250.enabled() or gfx1250.refusal(config) is not None:
+        return
+    for layer in layers:
+        layer.ffn.experts.has_inplace_expert_reader = True
 
 
 @torch_compile_guard(mutates_args=["output"], gen_fake=lambda output: None)
@@ -90,12 +110,22 @@ class MoE(V4MoE):
 
         self.experts.custom_routing_function = self._topk
         # `_topk` on a text-only step (its bias and scaling factor), in one
-        # launch with the placement.
-        self.experts.fused_route = FusedRoute.for_layer(
+        # launch with the placement: `FusedRoute` at decode widths, else, where
+        # EPLB places the layer, aiter's top-k writing the physical slots.
+        route = (
             self.experts,
             self.gate.e_score_correction_bias,
             self.routed_scaling_factor,
-            applies=_text_only_step,
+        )
+        # Where its routing is the one taken, with EPLB on and EP. Which layers
+        # EPLB places is EPLB's own map (`eplb_places`), asked per step.
+        placed = PlacedTopk.for_layer(*route, applies=_text_only_step)
+        if placed is not None:
+            config = get_current_atom_config()
+            if not (config.eplb_enable and self.experts.use_ep):
+                placed = None
+        self.experts.fused_route = first_route(
+            FusedRoute.for_layer(*route, applies=_text_only_step), placed
         )
 
     def _topk(self, hidden_states, gating_output, topk, renormalize):
@@ -151,15 +181,16 @@ class MoE(V4MoE):
         self,
         x: torch.Tensor,
         shared_partial: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
         before_stage2_for_rows=None,
         before_shared_add=None,
         stage2_stream: torch.cuda.Stream | None = None,
         shared_ready: torch.cuda.Event | None = None,
     ) -> tuple[torch.Tensor, bool]:
-        routed, is_complete = self.experts.forward_maybe_comm_fused(
+        routed, is_complete = super().routed_expert_forward(
             x,
-            self.router_logits(x),
-            shared_partial,
+            shared_partial=shared_partial,
+            router_logits=router_logits,
             before_stage2_for_rows=before_stage2_for_rows,
             before_shared_add=before_shared_add,
             stage2_stream=stage2_stream,

@@ -16,6 +16,30 @@ from atom.model_engine.collective_rpc import DISCARD_WEIGHT_SYNC_CMD
 logger = logging.getLogger("atom")
 
 
+def _check_weight_scope(scope: str) -> None:
+    # A draft update is the common command with ``scope="draft"`` in every
+    # bucket; the engine routes it to the runners' draft updater.
+    if scope not in {"policy", "draft"}:
+        raise ValueError(f"invalid weight scope {scope!r}")
+
+
+def _scope_metadata(
+    scope: str,
+    expected_names,
+    *,
+    first_bucket: bool,
+    joint_draft_pending: bool = False,
+) -> dict:
+    metadata = {"scope": scope}
+    if joint_draft_pending and scope == "policy":
+        # The engine keeps serving fenced after this policy sync commits, until
+        # the draft half of the same joint version commits too.
+        metadata["joint_draft_pending"] = True
+    if first_bucket and expected_names is not None:
+        metadata["expected_names"] = list(expected_names)
+    return metadata
+
+
 def _serialized_weight_sync(func):
     """Hold CoreManager's session lock across every bucket and abort/finish."""
 
@@ -51,6 +75,47 @@ def rebuild_ipc_handle(
     return func(*list_args)
 
 
+def _relay_to_every_gpu(
+    src: torch.Tensor,
+    dsts: dict[int, torch.Tensor],
+    streams: dict[int, "torch.cuda.Stream"],
+    chunk_bytes: int = 128 << 20,
+) -> None:
+    """Copy one packed bucket into every GPU's buffer along a chain of GPUs.
+
+    Each GPU passes a chunk on to the next as soon as it has it. A copy between
+    GPUs runs on the source device's stream and engines, so every hop of the
+    chain copies at once on a different GPU; copies all leaving the first GPU
+    share its few copy engines. ``streams`` has one stream on the source's GPU
+    and on each destination's.
+    """
+    n = src.numel()
+    first = src.device.index
+    # The source's own GPU first, when it is a destination.
+    chain = sorted(dsts, key=lambda i: i != first)
+    ready = torch.cuda.Event()
+    ready.record(torch.cuda.current_stream(src.device))
+    streams[first].wait_event(ready)
+    prev_buf, prev_done = src, None
+    for i in chain:
+        stream = streams[prev_buf.device.index]
+        done = []
+        for c, start in enumerate(range(0, n, chunk_bytes)):
+            end = min(start + chunk_bytes, n)
+            if prev_done is not None:
+                stream.wait_event(prev_done[c])
+            with torch.cuda.stream(stream):
+                dsts[i][start:end].copy_(prev_buf[start:end], non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(stream)
+            done.append(event)
+        prev_buf, prev_done = dsts[i], done
+    for stream in streams.values():
+        stream.synchronize()
+    for i in dsts:
+        torch.cuda.synchronize(i)
+
+
 def _abort_weight_sync(core_mgr, path: str) -> None:
     """Best-effort close of a sync whose sender stopped before its last bucket."""
     if not core_mgr.claim_weight_sync_abort():
@@ -67,7 +132,15 @@ def _abort_weight_sync(core_mgr, path: str) -> None:
 
 
 @_serialized_weight_sync
-def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
+def load_weights_via_shm(
+    core_mgr,
+    weights,
+    bucket_size_mb: int = 2048,
+    *,
+    scope: str = "policy",
+    expected_names=None,
+    joint_draft_pending: bool = False,
+):
     """Load weights from a generator/iterator using shared memory.
 
     Tensor data is written to a POSIX shared-memory segment so that
@@ -96,6 +169,11 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
     total_params = 0
     started = False
     completed = False
+    first_bucket = True
+    _check_weight_scope(scope)
+    command = "update_weights_shm"
+    if scope == "draft" and expected_names is None:
+        raise ValueError("draft SHM weight load requires expected_names")
     try:
         offset = 0
         bucket_meta: dict = {}
@@ -112,11 +190,18 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
             if bucket_meta and offset + tensor_nbytes > bucket_size:
                 started = True
                 core_mgr.broadcast_utility_command_sync(
-                    "update_weights_shm",
+                    command,
                     shm_name=shm_name,
                     bucket_meta=bucket_meta,
                     is_last=False,
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
+                first_bucket = False
                 total_params += len(bucket_meta)
                 bucket_meta = {}
                 offset = 0
@@ -145,11 +230,18 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
         if bucket_meta:
             started = True
             core_mgr.broadcast_utility_command_sync(
-                "update_weights_shm",
+                command,
                 shm_name=shm_name,
                 bucket_meta=bucket_meta,
                 is_last=True,
+                **_scope_metadata(
+                    scope,
+                    expected_names,
+                    first_bucket=first_bucket,
+                    joint_draft_pending=joint_draft_pending,
+                ),
             )
+            first_bucket = False
             completed = True
             total_params += len(bucket_meta)
         else:
@@ -159,7 +251,7 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
 
     finally:
         if started and not completed:
-            _abort_weight_sync(core_mgr, "update_weights_shm")
+            _abort_weight_sync(core_mgr, command)
         shm.close()
         shm.unlink()
 
@@ -168,7 +260,14 @@ def load_weights_via_shm(core_mgr, weights, bucket_size_mb: int = 2048):
 
 @_serialized_weight_sync
 def load_weights_via_ipc(
-    core_mgr, weights, bucket_size_mb: int = 2048, num_gpus: int = 1
+    core_mgr,
+    weights,
+    bucket_size_mb: int = 2048,
+    num_gpus: int = 1,
+    *,
+    scope: str = "policy",
+    expected_names=None,
+    joint_draft_pending: bool = False,
 ):
     """Load weights using CUDA IPC for zero-copy GPU-to-GPU transfer.
 
@@ -236,11 +335,17 @@ def load_weights_via_ipc(
     use_per_gpu = num_gpus > 1
     per_gpu_buffers = {}
     per_gpu_ipc_handles = {}
+    copy_streams = {}
     if use_per_gpu:
         for i in range(num_gpus):
             buf = torch.empty(bucket_size, dtype=torch.uint8, device=f"cuda:{i}")
             per_gpu_buffers[i] = buf
             per_gpu_ipc_handles[i] = reduce_tensor(buf)
+            copy_streams[i] = torch.cuda.Stream(device=f"cuda:{i}")
+        # The bucket is packed on the first weight's GPU, which need not be one
+        # of the engine's.
+        if device.index not in copy_streams:
+            copy_streams[device.index] = torch.cuda.Stream(device=device)
         logger.info(
             f"load_weights_via_ipc: allocated {num_gpus} per-GPU IPC "
             f"buffers ({bucket_size / (1 << 20):.1f} MiB each)"
@@ -251,6 +356,11 @@ def load_weights_via_ipc(
 
     started = False
     completed = False
+    first_bucket = True
+    _check_weight_scope(scope)
+    command = "update_weights_ipc"
+    if scope == "draft" and expected_names is None:
+        raise ValueError("draft IPC weight load requires expected_names")
     try:
         import itertools
 
@@ -270,27 +380,34 @@ def load_weights_via_ipc(
                 torch.cuda.synchronize(device)
                 started = True
                 if use_per_gpu:
-                    # D2D copy from primary buffer to each per-GPU buffer
-                    src_slice = buffer[:offset]
-                    for i in range(num_gpus):
-                        per_gpu_buffers[i][:offset].copy_(src_slice, non_blocking=True)
-                    # Synchronize all GPUs to ensure D2D copies are complete
-                    for i in range(num_gpus):
-                        torch.cuda.synchronize(i)
+                    _relay_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                     core_mgr.broadcast_utility_command_sync(
-                        "update_weights_ipc",
+                        command,
                         ipc_handle=None,
                         ipc_handles=per_gpu_ipc_handles,
                         bucket_meta=bucket_meta,
                         is_last=False,
+                        **_scope_metadata(
+                            scope,
+                            expected_names,
+                            first_bucket=first_bucket,
+                            joint_draft_pending=joint_draft_pending,
+                        ),
                     )
                 else:
                     core_mgr.broadcast_utility_command_sync(
-                        "update_weights_ipc",
+                        command,
                         ipc_handle=ipc_handle,
                         bucket_meta=bucket_meta,
                         is_last=False,
+                        **_scope_metadata(
+                            scope,
+                            expected_names,
+                            first_bucket=first_bucket,
+                            joint_draft_pending=joint_draft_pending,
+                        ),
                     )
+                first_bucket = False
                 total_params += len(bucket_meta)
                 bucket_meta = {}
                 offset = 0
@@ -319,35 +436,44 @@ def load_weights_via_ipc(
             torch.cuda.synchronize(device)
             started = True
             if use_per_gpu:
-                src_slice = buffer[:offset]
-                for i in range(num_gpus):
-                    per_gpu_buffers[i][:offset].copy_(src_slice, non_blocking=True)
-                # Synchronize all GPUs to ensure D2D copies are complete
-                for i in range(num_gpus):
-                    torch.cuda.synchronize(i)
+                _relay_to_every_gpu(buffer[:offset], per_gpu_buffers, copy_streams)
                 core_mgr.broadcast_utility_command_sync(
-                    "update_weights_ipc",
+                    command,
                     ipc_handle=None,
                     ipc_handles=per_gpu_ipc_handles,
                     bucket_meta=bucket_meta,
                     is_last=True,
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
             else:
                 core_mgr.broadcast_utility_command_sync(
-                    "update_weights_ipc",
+                    command,
                     ipc_handle=ipc_handle,
                     bucket_meta=bucket_meta,
                     is_last=True,
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
+            first_bucket = False
             completed = True
             total_params += len(bucket_meta)
 
     finally:
         if started and not completed:
-            _abort_weight_sync(core_mgr, "update_weights_ipc")
+            _abort_weight_sync(core_mgr, command)
         del buffer
         del per_gpu_buffers
         del per_gpu_ipc_handles
+        del copy_streams
         gc.collect()
         torch.cuda.ipc_collect()
         torch.cuda.empty_cache()

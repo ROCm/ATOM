@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""What `postprocess` hands the sampler, in rows.
+"""What `postprocess` hands the sampler, in tokens.
 
-The LM head emits one row per sequence the step FORWARDED. On a prefill that is
+The LM head emits one token's logits per sequence the step FORWARDED. On a prefill that is
 `running_bs` -- the ladder-rounded, DP-agreed batch -- while the sampler's
 per-request parameters are `scheduled_bs` wide, because they describe requests.
 Every step between the two has to happen on the same side of the cut.
@@ -12,12 +12,15 @@ The runner module is imported against AITER/Triton stand-ins on a CPU job, so
 the wiring runs there too; nothing here touches a GPU.
 """
 
+import sys
 import types
+from typing import NamedTuple
 
 import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from sharded_logits import all2all_logits
 
 mod = None  # bound by `_runner_module` for the whole file
 
@@ -83,8 +86,8 @@ def _runner(seen):
     runner.structured_output = None
 
     def _sampler(logits, temperatures, top_ks, top_ps, all_greedy, **kw):
-        seen["logits_rows"] = logits.shape[0]
-        seen["temperature_rows"] = temperatures.shape[0]
+        seen["logits_tokens"] = logits.shape[0]
+        seen["temperature_tokens"] = temperatures.shape[0]
         return torch.zeros(logits.shape[0], dtype=torch.int)
 
     runner.sampler = _sampler
@@ -98,15 +101,15 @@ def _runner(seen):
     return runner
 
 
-def test_the_sampler_gets_as_many_rows_as_it_has_parameters(monkeypatch):
+def test_the_sampler_gets_as_many_tokens_as_it_has_parameters(monkeypatch):
     """A prefill forwards more sequences than it scheduled, and only one of the
     two numbers describes a request.
 
     `decide` rounds every step onto the capture ladder, so a 3-sequence prefill
-    runs 4 rows, and `prepare_prefill` pads `cu_seqlens_q` to match -- which is
+    runs 4 tokens, and `prepare_prefill` pads `cu_seqlens_q` to match -- which is
     what the LM head slices by. `prepare_sample` sizes `temperatures` at the
     scheduled count and never pads. Sampling before the cut divides
-    `[4, V]` by `[3, 1]`, which raises on the top-k/top-p path and reads past
+    `[4, vocab_size]` by `[3, 1]`, which raises on the top-k/top-p path and reads past
     the parameter buffer on the temperature one.
     """
     seen = {}
@@ -119,18 +122,16 @@ def test_the_sampler_gets_as_many_rows_as_it_has_parameters(monkeypatch):
         mod, "get_tp_group", lambda: types.SimpleNamespace(world_size=1)
     )
 
-    scheduled_bs, running_bs, vocab = 3, 4, 8
+    scheduled_bs, running_bs, vocab_size = 3, 4, 8
+    batch = _batch(scheduled_bs)
     out = _runner(seen).postprocess(
-        batch=_batch(scheduled_bs),
-        lm_head_output=mod.LmHeadOutput(None, torch.zeros(running_bs, vocab)),
-        temperatures=torch.ones(scheduled_bs),
-        top_ks=None,
-        top_ps=None,
-        all_greedy=False,
+        batch=batch,
+        sampling=_sampling(batch),
+        lm_head_output=mod.LmHeadOutput(None, torch.zeros(running_bs, vocab_size)),
         hidden_states=None,
     )
 
-    assert seen["logits_rows"] == seen["temperature_rows"] == scheduled_bs
+    assert seen["logits_tokens"] == seen["temperature_tokens"] == scheduled_bs
     assert out.num_rejected.tolist() == [0] * scheduled_bs
 
 
@@ -147,24 +148,22 @@ def test_a_step_that_padded_nothing_is_unaffected(monkeypatch):
     )
 
     bs = 5
+    batch = _batch(bs)
     _runner(seen).postprocess(
-        batch=_batch(bs),
-        lm_head_output=mod.LmHeadOutput(None, torch.zeros(bs, 8)),
-        temperatures=torch.ones(bs),
-        top_ks=None,
-        top_ps=None,
-        all_greedy=False,
+        batch=batch,
+        sampling=_sampling(batch),
+        lm_head_output=mod.LmHeadOutput(None, torch.zeros(bs, 1, 8)),
         hidden_states=None,
     )
 
-    assert seen["logits_rows"] == bs
+    assert seen["logits_tokens"] == bs
 
 
 def test_the_logprob_gather_reads_the_cut_logits(monkeypatch):
     """`log_probs.gather` indexes with the sampled ids, which are per-request.
 
-    Left on the padded logits it is `[running_bs, V]` gathered by `[scheduled_bs,
-    1]` -- a second break from the same uncut tensor, and the one a client asking
+    Left on the padded logits it is `[running_bs, vocab_size]` gathered by
+    `[scheduled_bs, 1]` -- a second break from the same uncut tensor, and the one a client asking
     for logprobs hits.
     """
     seen = {}
@@ -187,15 +186,12 @@ def test_the_logprob_gather_reads_the_cut_logits(monkeypatch):
 
     runner.postprocess(
         batch=batch,
-        lm_head_output=mod.LmHeadOutput(None, torch.zeros(running_bs, 8)),
-        temperatures=torch.ones(scheduled_bs),
-        top_ks=None,
-        top_ps=None,
-        all_greedy=False,
+        sampling=_sampling(batch),
+        lm_head_output=mod.LmHeadOutput(None, torch.zeros(running_bs, 1, 8)),
         hidden_states=None,
     )
 
-    assert seen["logits_rows"] == seen["temperature_rows"] == scheduled_bs
+    assert seen["logits_tokens"] == seen["temperature_tokens"] == scheduled_bs
     values, candidates, ranks = _payload_tensors(captured["logprobs"])
     assert values.shape == (scheduled_bs, 1, 1)
     assert candidates.shape == (scheduled_bs, 1, 0)
@@ -252,11 +248,8 @@ def test_deferred_tp_broadcasts_complete_probability_payload(
     with pytest.raises(Transferred):
         runner.postprocess(
             batch,
-            torch.ones(2),
-            None,
-            None,
-            False,
-            mod.LmHeadOutput(None, torch.zeros(2, 8)),
+            _sampling(batch),
+            mod.LmHeadOutput(None, torch.zeros(2, 1, 8)),
             None,
         )
     probability_calls = [entry for entry in broadcasts if entry[0].ndim >= 2]
@@ -282,11 +275,11 @@ def test_deferred_tp_broadcasts_complete_probability_payload(
 @pytest.mark.parametrize(
     "with_schema,with_channel", [(False, True), (True, False), (True, True)]
 )
-def test_a_masked_row_still_reports_the_models_logprob(
+def test_a_masked_token_still_reports_the_models_logprob(
     monkeypatch, with_schema, with_channel
 ):
     """A required channel masks the logits in place. The logprob a client asked
-    for is the model's own, as on every other request, not the forced row's
+    for is the model's own, as on every other request, not the forced token's
     0.0."""
     monkeypatch.setattr(
         mod,
@@ -308,7 +301,7 @@ def test_a_masked_row_still_reports_the_models_logprob(
         batch.structured_requests = {1: ("schema", (), ())}
 
         def mask_schema_rows(logits, *_):
-            logits[1, 4:] = float("-inf")
+            logits[1, 1] = float("-inf")  # ids 4.. of 2 shards of 4 ids
             return {}
 
         runner.structured_output = types.SimpleNamespace(
@@ -316,8 +309,9 @@ def test_a_masked_row_still_reports_the_models_logprob(
         )
 
     def force_column_zero(_runner, _batch, logits, *_args):
-        if with_channel:
-            logits[:, 1:] = float("-inf")  # the sampler samples id 0
+        if with_channel:  # ids 1..: the sampler samples id 0
+            logits[:, 0, 1:] = float("-inf")
+            logits[:, 1:] = float("-inf")
 
     monkeypatch.setattr(
         "atom.model_engine.token_constraints.apply_required_channel", force_column_zero
@@ -330,11 +324,8 @@ def test_a_masked_row_still_reports_the_models_logprob(
 
     runner.postprocess(
         batch=batch,
-        lm_head_output=mod.LmHeadOutput(None, logits.clone()),
-        temperatures=torch.ones(2),
-        top_ks=None,
-        top_ps=None,
-        all_greedy=False,
+        sampling=_sampling(batch),
+        lm_head_output=mod.LmHeadOutput(None, all2all_logits(logits.clone(), 2)),
         hidden_states=None,
     )
 
@@ -346,25 +337,72 @@ def test_a_masked_row_still_reports_the_models_logprob(
     torch.testing.assert_close(ranks[:, 0].long(), (logits > logits[:, :1]).sum(-1) + 1)
 
 
-def _lm_head_runner(monkeypatch, gives, lossless):
-    """A runner whose verify head stands for every step and gives ``gives``,
-    its drafter armed lossless or not; the logits a sentinel."""
+def _sampling(batch, all_greedy=False):
+    """``batch``'s sampling at T = 1, unfiltered, as the step makes it
+    (``_step_sampling``)."""
+    return mod._step_sampling(
+        batch, torch.ones(batch.total_seqs_num), None, None, all_greedy, False
+    )
+
+
+class _RatioInputs(NamedTuple):
+    batch_size: int
+    synthetic_rates: tuple[float, ...] | None = None
+
+
+def _lm_head_runner(monkeypatch, gives, lossless, verifies_ratio=False):
+    """A runner whose verify head stands for every step and gives ``gives``
+    (its ids) or ``"ratio"`` (its ratio verify, where ``verifies_ratio``), its
+    drafter armed lossless or not, a step of two drafts a request; the logits
+    a sentinel. ``asked``: each question the head was asked, with its
+    ``num_tokens``; ``verified``: the ratio verifies' hidden rows and inputs."""
     monkeypatch.setattr(
         mod,
         "get_forward_context",
-        lambda: types.SimpleNamespace(spec_decode_metadata="spec"),
+        lambda: types.SimpleNamespace(
+            spec_decode_metadata=types.SimpleNamespace(
+                num_spec_steps=2, num_draft_tokens_np=[2, 2]
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        sys.modules[mod.VerifyHead.__module__], "get_pcp_world_size", lambda: 1
     )
     runner = object.__new__(mod.ModelRunner)
     runner._served = None
     runner._settle_outputs = None
     runner.model = types.SimpleNamespace(compute_logits=lambda hidden: "logits")
-    asked = []
-    runner.verify_head = types.SimpleNamespace(
-        samples_step=lambda batch, spec, rows: asked.append(rows) or True,
-        sample_token_ids=lambda hidden: gives,
+    asked, verified = [], []
+
+    class Head(mod.VerifyHead):
+        scheduled_rows_only = True
+
+        def samples_step(self, batch, spec, num_tokens):
+            asked.append(("ids", num_tokens))
+            return True
+
+        def sample_token_ids(self, hidden):
+            assert hidden.shape[0] == 6
+            return gives
+
+        def _verify_ratio(self, hidden, batch_size, sampling, lossless):
+            asked.append(("ratio", hidden.shape[0]))
+            if not verifies_ratio:
+                return None
+            verified.append(
+                (hidden.shape[0], lossless.verify_inputs(batch_size, sampling))
+            )
+            return "ratio"
+
+    runner.verify_head = Head()
+    runner.drafter = types.SimpleNamespace(
+        lossless=(
+            types.SimpleNamespace(verify_inputs=lambda bs, sampling: _RatioInputs(bs))
+            if lossless
+            else None
+        )
     )
-    runner.drafter = types.SimpleNamespace(lossless=object() if lossless else None)
-    return runner, asked
+    return runner, asked, verified
 
 
 @pytest.mark.parametrize("all_greedy", [False, True])
@@ -373,32 +411,65 @@ def test_the_lm_head_takes_the_logits_where_a_ratio_verify_reads_them(
     monkeypatch, lossless, all_greedy
 ):
     """A lossless drafter's sampled step verifies by the probability ratio:
-    the verify head is not asked, the logits are; any other step takes the
-    head's ids."""
-    runner, asked = _lm_head_runner(monkeypatch, "ids", lossless)
-    output = runner.run_lm_head(_batch(2), torch.zeros(6, 4), all_greedy)
+    a head that does not verify it so leaves it the logits, and is not
+    asked for its ids; any other step takes the head's ids."""
+    runner, asked, verified = _lm_head_runner(monkeypatch, "ids", lossless)
+    batch = _batch(2)
+    output = runner.run_lm_head(batch, torch.zeros(9, 4), _sampling(batch, all_greedy))
     if lossless and not all_greedy:
-        assert output == mod.LmHeadOutput(None, "logits") and asked == []
+        assert output == mod.LmHeadOutput(None, "logits")
+        assert asked == [("ratio", 6)] and verified == []
     else:
-        assert output == mod.LmHeadOutput("ids", None) and asked == [6]
+        assert output == mod.LmHeadOutput("ids", None) and asked == [("ids", 6)]
+
+
+@pytest.mark.parametrize("rates", [None, (0.5, 0.25)])
+def test_a_ratio_step_the_head_verifies_takes_its_verify_on_the_scheduled_rows(
+    monkeypatch,
+    rates,
+):
+    """The head's ratio verify stands for the step: on its scheduled
+    requests' verify tokens (a graph's padding rows past them left out), on
+    the drafter's inputs for them; no logits, no ids asked."""
+    runner, asked, verified = _lm_head_runner(
+        monkeypatch, "ids", True, verifies_ratio=True
+    )
+    # Only the draft supplies the ratio rule, even if the match sampler differs.
+    runner.rejection_sampler = mod.RejectionSampler([0.75, 0.25])
+    runner.drafter.lossless.verify_inputs = lambda bs, sampling: _RatioInputs(bs, rates)
+    batch = _batch(2)
+    output = runner.run_lm_head(batch, torch.zeros(9, 4), _sampling(batch))
+    assert output == mod.LmHeadOutput("ratio", None)
+    assert asked == [("ratio", 6)] and verified == [(6, _RatioInputs(2, rates))]
+
+
+@pytest.mark.parametrize("lossless", [False, True])
+def test_short_hidden_states_skip_both_verify_rules(monkeypatch, lossless):
+    runner, asked, _ = _lm_head_runner(
+        monkeypatch, "ids", lossless, verifies_ratio=True
+    )
+    batch = _batch(2)
+    output = runner.run_lm_head(batch, torch.zeros(5, 4), _sampling(batch))
+    assert output == mod.LmHeadOutput(None, "logits")
+    assert not asked
 
 
 def test_the_lm_head_takes_the_logits_where_the_verify_head_gives_none(
     monkeypatch,
 ):
-    runner, _ = _lm_head_runner(monkeypatch, None, False)
-    assert runner.run_lm_head(_batch(2), torch.zeros(6, 4), True) == mod.LmHeadOutput(
-        None, "logits"
-    )
+    runner, _, _ = _lm_head_runner(monkeypatch, None, False)
+    batch = _batch(2)
+    output = runner.run_lm_head(batch, torch.zeros(6, 4), _sampling(batch, True))
+    assert output == mod.LmHeadOutput(None, "logits")
 
 
 def test_a_step_the_model_ran_whole_has_no_lm_head(monkeypatch):
-    runner, asked = _lm_head_runner(monkeypatch, "ids", False)
+    runner, asked, _ = _lm_head_runner(monkeypatch, "ids", True, verifies_ratio=True)
     runner._served = object()
     runner._settle_outputs = None
-    assert runner.run_lm_head(_batch(2), torch.zeros(6, 4), True) == mod.LmHeadOutput(
-        None, None
-    )
+    batch = _batch(2)
+    output = runner.run_lm_head(batch, torch.zeros(6, 4), _sampling(batch))
+    assert output == mod.LmHeadOutput(None, None)
     assert asked == []
 
 
@@ -464,10 +535,10 @@ def test_channel_constraint_preserves_raw_logprobs(monkeypatch, speculative, ena
     batch.top_logprobs = [3, 0]
     batch.required_channel = object()
 
-    def force_channel(_runner, _batch, bonus, _metadata, target):
-        for logits in (bonus, target):
-            if logits is not None:
-                logits[:, 1:] = -float("inf")
+    def force_channel(_runner, _batch, logits, _metadata):
+        # ids 1.. of 2 shards of 4 ids: all of shard 1, shard 0 past its first
+        logits[:, 0, 1:] = -float("inf")
+        logits[:, 1:] = -float("inf")
         return (None, torch.zeros(_batch.total_seqs_num, dtype=torch.int32))
 
     monkeypatch.setattr(
@@ -495,11 +566,12 @@ def test_channel_constraint_preserves_raw_logprobs(monkeypatch, speculative, ena
 
         def verify(_md, target, bonus, **_):
             sampled = torch.cat(
-                (target.argmax(-1).reshape(2, 2), bonus[:, None]), dim=1
+                (target.flatten(1).argmax(-1).reshape(2, 2), bonus[:, None]), dim=1
             )
             return sampled, torch.tensor([[2, 2], [0, 0], [0, 0]])
 
-        runner.rejection_sampler = types.SimpleNamespace(forward=verify)
+        runner.rejection_sampler = mod.RejectionSampler()
+        runner.rejection_sampler.forward = verify
     seen = {}
 
     def transfer(_batch, ids, _event, payload, **kwargs):
@@ -522,13 +594,11 @@ def test_channel_constraint_preserves_raw_logprobs(monkeypatch, speculative, ena
         torch.arange((6 if speculative else 2) * 8, dtype=torch.float32).view(-1, 8)
         / 10
     )
+    # The DP head's all2all logits: two vocab shards a token, a strided view.
     runner.postprocess(
         batch,
-        torch.ones(2),
-        None,
-        None,
-        True,
-        mod.LmHeadOutput(None, raw.clone()),
+        _sampling(batch, True),
+        mod.LmHeadOutput(None, all2all_logits(raw.clone(), 2)),
         None,
     )
     assert torch.all(seen["ids"] == 0)
@@ -603,13 +673,11 @@ def test_a_producer_skips_propose_on_either_output_path(
         input_ids=types.SimpleNamespace(gpu=torch.zeros(8, dtype=torch.int32)),
     )
 
+    batch = _batch(2)
     out = runner.postprocess(
-        _batch(2),
-        torch.ones(2),
-        None,
-        None,
-        False,
-        mod.LmHeadOutput(None, torch.zeros(2, 8)),
+        batch,
+        _sampling(batch),
+        mod.LmHeadOutput(None, torch.zeros(2, 1, 8)),
         None,
     )
 
@@ -648,13 +716,11 @@ def _handed_out(monkeypatch, settle, deferred):
     runner._settle_outputs = _settle
     runner.tokenID_processor.prepare_sampled_ids = _prepare
     try:
+        batch = _batch(2)
         runner.postprocess(
-            batch=_batch(2),
-            lm_head_output=mod.LmHeadOutput(None, torch.zeros(2, 8)),
-            temperatures=torch.ones(2),
-            top_ks=None,
-            top_ps=None,
-            all_greedy=False,
+            batch=batch,
+            sampling=_sampling(batch),
+            lm_head_output=mod.LmHeadOutput(None, torch.zeros(2, 1, 8)),
             hidden_states=None,
         )
     except RuntimeError as e:
@@ -674,3 +740,84 @@ def test_a_step_the_model_rejects_hands_nothing_out(monkeypatch):
 
     order = _handed_out(monkeypatch, reject, True)
     assert order == [("settle", True), "raised timed out"]
+
+
+@pytest.mark.parametrize(
+    "lossless, all_greedy, sharded",
+    [
+        (True, False, True),
+        (True, False, False),
+        (False, False, True),
+        (True, True, True),
+    ],
+    ids=["ratio-verified", "gathered-draft", "no-lossless-drafter", "all-greedy"],
+)
+def test_a_ratio_verified_tp_step_hands_out_its_ids_without_a_broadcast(
+    monkeypatch, lossless, all_greedy, sharded
+):
+    """Through postprocess, at TP 2 with a drafter: a drafted step the
+    rejection sampler verifies by the probability ratio hands its own ids on
+    (to the output and the drafter) with no TP broadcast, every rank having
+    verified the same ids (`RejectionSampler.ids_agree`); a drafted step verified any
+    other way (no lossless drafter, or all greedy), or drafted over gathered
+    logits (no `RatioVerifySpec.ids_agree`), still takes rank 0's."""
+    broadcasts = not (lossless and not all_greedy and sharded)
+    metadata = types.SimpleNamespace()
+    monkeypatch.setattr(
+        mod,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(spec_decode_metadata=metadata),
+    )
+    sent = []
+
+    def broadcast(tensor, src):
+        sent.append(src)
+        return tensor.clone()
+
+    monkeypatch.setattr(
+        mod,
+        "get_tp_group",
+        lambda: types.SimpleNamespace(world_size=2, broadcast=broadcast),
+    )
+    bs, k = 2, 3
+    runner = _runner({})
+    runner._pp_last_async_out = False
+    runner.drafter = types.SimpleNamespace(
+        lossless=(
+            types.SimpleNamespace(ratio_spec=types.SimpleNamespace(ids_agree=sharded))
+            if lossless
+            else None
+        )
+    )
+    verified = torch.arange(bs * (k + 1), dtype=torch.int32).view(bs, k + 1)
+    asked = {}
+
+    def verify(meta, logits, sampling, sampler, draft_lossless):
+        asked["lossless"] = draft_lossless
+        return verified, torch.zeros(3, bs, dtype=torch.int32)
+
+    runner.rejection_sampler = types.SimpleNamespace(verify=verify)
+    handed = {}
+
+    class HandedOut(Exception):
+        pass
+
+    def prepare(batch, ids, event, logprobs, **kwargs):
+        handed["ids"] = ids
+        raise HandedOut
+
+    runner.tokenID_processor.prepare_sampled_ids = prepare
+    batch = _batch(bs)
+    batch.num_spec_step = k
+    with pytest.raises(HandedOut):
+        runner.postprocess(
+            batch=batch,
+            lm_head_output=mod.LmHeadOutput(None, torch.zeros(bs * (k + 1), 1, 8)),
+            sampling=_sampling(batch, all_greedy),
+            hidden_states=None,
+        )
+    assert asked["lossless"] is runner.drafter.lossless
+    assert sent == ([0] if broadcasts else [])
+    # the ids handed on are the verify's own unless rank 0's were broadcast
+    assert (handed["ids"] is verified) is (not broadcasts)
+    assert torch.equal(handed["ids"], verified)

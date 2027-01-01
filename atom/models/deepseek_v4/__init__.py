@@ -104,6 +104,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
     fp8_group32_k_pad_align,
+    weight_is_stored_preshuffled,
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.quant_v4 import act_quant_inplace
@@ -1244,6 +1245,10 @@ class Compressor(nn.Module):
             persistent=False,
         )
 
+    def release_kv_pool_refs(self) -> None:
+        self.kv_cache = self.kv_cache_rope = self.cache_scale = None
+        self.kv_state = self.score_state = None
+
     def project(self, x: torch.Tensor) -> torch.Tensor:
         """`[num_tokens, dim]` -> `[num_tokens, 2 * coff * head_dim]`, the kv and
         score `forward` pools. Single fused BF16 GEMM via tgemm."""
@@ -1669,6 +1674,9 @@ class Indexer(nn.Module):
             weight_scale=self._weights_scale,
         )[: weights.shape[0]]
 
+    def release_kv_pool_refs(self) -> None:
+        self.kv_cache = self.kv_scale = None
+
     @property
     def index_cache(self) -> IndexCache:
         """The keys the builder bound (`kv_cache`, and `kv_scale` under FP4) as
@@ -1836,6 +1844,8 @@ class DeepseekV4Attention(nn.Module):
         # Cache the runtime architecture outside compiled code so _attn_post
         # can use static flags without tracing GPU detection.
         arch = get_gfx_runtime()
+        # Exact match: gfx1250-strict (A0) keeps the BF16 wo_a path validated
+        # there; the preshuffle/mxscale BMM is not verified on A0.
         self._is_gfx1250 = arch == "gfx1250"
         self._is_gfx950 = arch == "gfx950"
         self._is_preshuffle = (
@@ -1844,6 +1854,8 @@ class DeepseekV4Attention(nn.Module):
         # Flipped by process_weights_after_loading when wo_a is eligible for the
         # mxscale BMM; off means the BF16 grouped-LoRA path.
         self._wo_a_mxscale = False
+        # Set when an FP8 wo_a was dequantized to BF16 at load.
+        self._is_wo_a_dequantized = False
         self._wo_a_fp8_dtype: torch.dtype | None = None
         self._wo_a_w_fp8: torch.Tensor | None = None
         self._wo_a_w_scale: torch.Tensor | None = None
@@ -1947,6 +1959,32 @@ class DeepseekV4Attention(nn.Module):
                 gfx=arch,
             )
 
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the wo_a forms a sync cannot
+        re-derive from the FP8 weight and scale it writes."""
+        if self._is_wo_a_dequantized:
+            return (
+                "wo_a was dequantized to BF16 at load, which has no FP8 weight to write"
+            )
+        if self._wo_a_mxscale and self._is_preshuffle:
+            return "wo_a is preshuffled for the gfx1250 BMM, which a sync does not redo"
+        return None
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the mxscale BMM's e8m0 scale, from the
+        scale a sync wrote, rewritten in place where a captured graph reads it."""
+        if not self._wo_a_mxscale:
+            return
+        scale = _wo_a_block_scale_to_e8m0(
+            self.wo_a.weight_scale.data, self.n_local_groups
+        )
+        if scale is None:
+            raise ValueError(
+                f"layer {self.layer_id}: the synced wo_a block scale is not a power "
+                f"of two, so it has no e8m0 form for the mxscale BMM"
+            )
+        self._wo_a_w_scale.copy_(scale)
+
     def process_weights_after_loading(self) -> None:
         """Prepare wo_a (FP8 + e8m0 block scale) for the grouped output LoRA.
 
@@ -2035,6 +2073,7 @@ class DeepseekV4Attention(nn.Module):
         # Replace the weight tensor with BF16, drop the scale param so future
         # loads / introspection don't try to use a stale FP8 scale.
         self.wo_a.weight = atom_parameter(bf16)
+        self._is_wo_a_dequantized = True
         try:
             delattr(self.wo_a, "weight_scale")
         except AttributeError:
@@ -2050,6 +2089,10 @@ class DeepseekV4Attention(nn.Module):
         # subsequent LinearBase post-load a no-op for wo_a.
         self.wo_a.quant_type = QuantType.No
         self.wo_a.need_normalize_e4m3fn_to_e4m3fnuz = False
+
+    def release_kv_pool_refs(self) -> None:
+        self.unified_kv = self.unified_kv_rope = None
+        self.swa_plane = self.swa_plane_rope = None
 
     def _compressors_async(self) -> bool:
         """Whether the compressors run on their side streams this forward: only
@@ -2780,6 +2823,7 @@ class DeepseekV4Attention(nn.Module):
                 # K source is the PCP all-gathered full extend K (k_*_full); off
                 # PCP it falls back to qkn.k_packed/k_rope (single-rank identical).
                 min(self.window_size, attn_md.max_seqlen_q),
+                batch_id_per_q_token=attn_md.swa_batch_ids,
                 k_packed=k_packed_full,
                 k_rope=k_rope_full,
                 pool_rope=self.swa_plane_rope,
@@ -2925,6 +2969,105 @@ class Expert(nn.Module):
         self.use_fused_clamp_act_mul = shared_expert_fused_act_enabled(
             self.w2.input_size
         )
+        # Decided once here, from the configuration and the weight shape
+        # alone: forward runs inside torch.compile regions, which cannot trace
+        # the architecture query, and a compiled forward may be replayed for
+        # other row counts without re-checking guards, so neither forward
+        # branches on the row count (the op below does, at run time).
+        if self._gate_up_silu_applies():
+            # torch.ops.aiter.v4_shared_gate_up_silu_forward looks the expert
+            # up by `prefix`; nothing else is stored on other experts.
+            self.prefix = prefix
+            get_current_atom_config().compilation_config.static_forward_context[
+                prefix
+            ] = self
+            # Only a fused expert runs `_forward_gate_up_silu`; every other
+            # expert keeps the plain `forward`, with no per-call check.
+            self.forward = self._forward_gate_up_silu
+
+    def _gate_up_silu_applies(self) -> bool:
+        """Whether gate_up can run with the SwiGLU and the MXFP8 quant for w2
+        in its epilogue: gfx1250, native MX (group 32) FP8 weights that the
+        load shuffles for the FlyDSL GEMM (`weight_is_stored_preshuffled`, the
+        load's own predicate, which also requires the FP8 weight dtype), a
+        clamped SwiGLU, no fused activation of ATOM_V4_USE_TRITON_FUSION, a
+        native MX w2 that takes the quantized activation as it is, and a
+        gate_up weight AITER has fused tiles for on this device
+        (`gate_up_silu_supported`: per-rank [2 * inter, dim] geometry).
+        Everything it reads is fixed at construction."""
+        gate_up = self.gate_up_proj
+        if not (
+            get_gfx_runtime() == "gfx1250"
+            and not self.use_fused_clamp_act_mul
+            and self.swiglu_limit > 0
+            and gate_up.native_a8_group_rows == 32
+            and self.w2.native_a8_group_rows is not None
+            and weight_is_stored_preshuffled(
+                gate_up.quant_type, gate_up.weight.dtype, native_group_rows=32
+            )
+        ):
+            return False
+        # gfx1250 only, so imported here.
+        from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import gate_up_silu_supported
+
+        return bool(gate_up_silu_supported(*gate_up.weight.shape))
+
+    def gate_up_silu_forward(
+        self,
+        x: torch.Tensor,  # [m, dim]
+        x_fp8: torch.Tensor | None = None,  # [m, dim]  x's MXFP8 pair,
+        x_scale: torch.Tensor | None = None,  # [m, dim / 32]  if made
+    ) -> torch.Tensor:  # [m, dim]
+        """Body of `torch.ops.aiter.v4_shared_gate_up_silu_forward` (eager, so
+        it sees the real row count): the expert's output. Row counts AITER's
+        kernel table covers (`gate_up_silu_kernel_for`) run AITER's functional
+        op `gate_up_silu_mxfp8_32`, the gate_up GEMM with the SwiGLU and the
+        MXFP8 quant for w2 in its epilogue, and w2 on that pair as it is; the
+        others (and m = 0) run the plain `forward`. The fused GEMM reads x's
+        MXFP8 pair where the caller holds it (`reads_mxfp8_input`), as the
+        plain `forward` does; x is quantized here only when no pair is given.
+
+        The fused epilogue and the plain `forward` can round an activation to
+        adjacent bf16 values (AITER's exp / rcp), so the same token's w2 input
+        can differ between a forward whose row count takes the fused kernel
+        and one that does not: the dequantized values stay within one e4m3
+        step, but a 32-wide group's E8M0 scale (and so every code in it) can
+        differ when its max sits on 448 * 2**k in one chain and on the next
+        bf16 value in the other."""
+        from aiter.ops.batched_gemm_op_a8w8 import gate_up_silu_mxfp8_32
+        from aiter.ops.flydsl.batched_gemm_a8w8_gfx1250 import gate_up_silu_kernel_for
+
+        from atom.model_ops.blockscale import quantize_fp8
+
+        weight = self.gate_up_proj.weight
+        if gate_up_silu_kernel_for(x.shape[0], *weight.shape) is None:
+            return Expert.forward(self, x, None, x_fp8, x_scale)
+        if x_fp8 is None:
+            x_fp8, x_scale = quantize_fp8(x)
+        # The op picks the same tile from m that gate_up_silu_kernel_for named.
+        act, act_scale = gate_up_silu_mxfp8_32(
+            x_fp8, weight, x_scale, self.gate_up_proj.weight_scale, self.swiglu_limit
+        )
+        return self.w2(act, x_scale=act_scale)
+
+    def _forward_gate_up_silu(
+        self,
+        x: torch.Tensor,  # [num_tokens, dim]
+        weights: torch.Tensor | None = None,  # [num_tokens, 1]  optional gate
+        x_fp8: torch.Tensor | None = None,  # [num_tokens, dim]  x's MXFP8 pair,
+        x_scale: torch.Tensor | None = None,  # [num_tokens, dim / 32]  if made
+    ) -> torch.Tensor:  # [num_tokens, dim]
+        """`forward` of an expert that can take the fused gate_up (chosen in
+        `__init__`, so other experts run the plain `forward` unchanged). It
+        goes through a functional custom op that picks the fused gate_up or
+        the plain `forward` from the runtime row count, and takes x's MXFP8
+        pair along when the caller holds it. A gated expert (`weights`) and
+        rows that are not 2-D BF16 take the plain `forward` here."""
+        if weights is None and x.dim() == 2 and x.dtype == torch.bfloat16:
+            return torch.ops.aiter.v4_shared_gate_up_silu_forward(
+                x, x_fp8, x_scale, self.prefix
+            )
+        return Expert.forward(self, x, weights, x_fp8, x_scale)
 
     def reads_mxfp8_input(self) -> bool:
         """Whether ``forward`` can take ``x``'s MXFP8 pair (``x_fp8`` /
@@ -3137,8 +3280,8 @@ class MoE(nn.Module):
             enable_comm_fused=True,
             mxfp4_fp8_activations=args.moe_fp8_activations,
             enable_eplb=enable_eplb,
+            swiglu_limit=args.swiglu_limit,
         )
-        self.experts.swiglu_limit = args.swiglu_limit
         self._fuse_shared_into_routed = self.experts.num_fused_shared_experts > 0
 
         if not self._fuse_shared_into_routed:
@@ -3304,6 +3447,7 @@ class MoE(nn.Module):
         self,
         x: torch.Tensor,  # [num_tokens, dim]
         shared_partial: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
         before_stage2_for_rows=None,
         before_shared_add=None,
         stage2_stream: torch.cuda.Stream | None = None,
@@ -3315,10 +3459,14 @@ class MoE(nn.Module):
         `DeepseekV4ForCausalLM.forward` stashes it on
         `forward_context.context.input_ids` before each forward, and
         `_hash_topk` (FusedMoE's custom_routing_function) reads it there.
+        ``router_logits``: `self.router_logits(x)` already issued by the
+        caller (the dual-stream path issues it ahead of its fork).
         """
+        if router_logits is None:
+            router_logits = self.router_logits(x)
         return self.experts.forward_maybe_comm_fused(
             x,
-            self.router_logits(x),
+            router_logits,
             shared_partial,
             before_stage2_for_rows=before_stage2_for_rows,
             before_shared_add=before_shared_add,
@@ -3357,16 +3505,21 @@ class MoE(nn.Module):
         x: torch.Tensor,  # [num_tokens, dim]
         shared: torch.Tensor,  # [num_tokens, dim]
         shared_ready: torch.cuda.Event,
+        router_logits: torch.Tensor | None = None,
     ) -> torch.Tensor:  # [num_tokens, dim]
         """Routed pass whose combine adds `shared` once `shared_ready` fires.
 
         Shared by the single- and dual-stream paths; only the stream the
         caller recorded `shared_ready` on differs. Comm-fused steps never take
         this path (`combine_accepts_shared` excludes them), so a complete
-        result here is an error.
+        result here is an error. ``router_logits``: see
+        `routed_expert_forward`.
         """
         routed, is_complete = self.routed_expert_forward(
-            x, shared_partial=shared, shared_ready=shared_ready
+            x,
+            shared_partial=shared,
+            shared_ready=shared_ready,
+            router_logits=router_logits,
         )
         if is_complete:
             raise RuntimeError("a comm-fused step reached the shared-in-combine path")
@@ -3426,20 +3579,30 @@ class MoE(nn.Module):
         x: torch.Tensor,  # [num_tokens, dim]
     ) -> torch.Tensor:  # [num_tokens, dim]
         """Run shared_experts on `alt_stream` in parallel with routed_experts
-        on the current stream. Mirrors V2's pattern. Both reads of `x` are
-        independent; main stream waits on alt_stream's completion before
-        combining, unless the routed combine adds the shared output itself
-        (`FusedMoE.combine_accepts_shared`): then only the combine waits for it.
+        on the current stream, the routed chain captured first (as in V2 and
+        Kimi-K3). Both reads of `x` are independent; main stream waits on
+        alt_stream's completion before combining, unless the routed combine adds
+        the shared output itself (`FusedMoE.combine_accepts_shared`): then only
+        the combine waits for it.
         """
         routed_stream = torch.cuda.current_stream(x.device)
         self.alt_stream.wait_stream(routed_stream)
         if self.experts.combine_accepts_shared(x.shape[0]):
+            # The router GEMM is issued on the routed stream BEFORE the shared
+            # expert. Under graph replay the fork's first-captured branch keeps
+            # the launch stream: shared-first put the routed chain (router,
+            # top-k, dispatch, expert GEMMs) on a side stream and had the launch
+            # stream wait for it at the combine (one extra cross-stream wakeup
+            # per layer). Same kernels on the same inputs; only capture order.
+            router_logits = self.router_logits(x)
             with torch.cuda.stream(self.alt_stream):
                 shared = self.shared_experts.forward(x)
                 shared_ready = torch.cuda.Event()
                 shared_ready.record(self.alt_stream)
             shared.record_stream(routed_stream)
-            return self._routed_with_shared_in_combine(x, shared, shared_ready)
+            return self._routed_with_shared_in_combine(
+                x, shared, shared_ready, router_logits=router_logits
+            )
         shared_produced = False
         shared_waited = False
 
@@ -3508,6 +3671,18 @@ class HCState:
     comb_mix: torch.Tensor | None = None
     x_prev: torch.Tensor | None = None
     res_preshuffle: bool = False
+
+
+def _pack_mhc_fn(tensor: torch.Tensor) -> torch.Tensor:
+    return aiter.mhc_shuffle_fn(tensor.contiguous().float())
+
+
+def _sync_mhc_fn(fn: nn.Parameter, tensor: torch.Tensor) -> bool:
+    """Only a packed fn needs special handling. Keep its captured address."""
+    if fn.dtype != torch.int32:
+        return False
+    fn.data.copy_(_pack_mhc_fn(tensor.to(device=fn.device)))
+    return True
 
 
 class Block(nn.Module):
@@ -3602,7 +3777,21 @@ class Block(nn.Module):
             if fn.dtype == torch.int32:
                 continue
             # Replace storage on the existing Parameter: retain no FP32 copy.
-            fn.data = aiter.mhc_shuffle_fn(fn.data.contiguous().float())
+            fn.data = _pack_mhc_fn(fn.data)
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the packed mHC fn weights are
+        repacked as they arrive (`sync_weight`)."""
+        return None
+
+    def sync_weight(
+        self, param_name: str, tensor: torch.Tensor, shard_id: int | None = None
+    ) -> bool:
+        """`WeightUpdaterMixin`: an mHC fn packed at load is packed again,
+        into the storage it was packed into."""
+        if param_name not in ("hc_attn_fn", "hc_ffn_fn"):
+            return False
+        return _sync_mhc_fn(getattr(self, param_name), tensor)
 
     def hc_pre(
         self,
@@ -4035,9 +4224,21 @@ class DeepseekV4Model(nn.Module):
         ):
             return
         # Replace storage instead of keeping a second packed Parameter.
-        self.hc_head_fn.data = aiter.mhc_shuffle_fn(
-            self.hc_head_fn.data.contiguous().float()
-        )
+        self.hc_head_fn.data = _pack_mhc_fn(self.hc_head_fn.data)
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the packed head fn is repacked as it
+        arrives (`sync_weight`)."""
+        return None
+
+    def sync_weight(
+        self, param_name: str, tensor: torch.Tensor, shard_id: int | None = None
+    ) -> bool:
+        """`WeightUpdaterMixin`: the head fn packed at load is packed again,
+        into the storage it was packed into."""
+        if param_name != "hc_head_fn":
+            return False
+        return _sync_mhc_fn(self.hc_head_fn, tensor)
 
     def forward(
         self,

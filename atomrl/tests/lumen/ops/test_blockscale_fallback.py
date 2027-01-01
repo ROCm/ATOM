@@ -23,11 +23,12 @@ class _GluonCompileFailure(errors.CompilationError):
 def blockscale(monkeypatch):
     """Patch the AITER GEMM; returns (select_backend, calls)."""
     calls = []
+    monkeypatch.setattr(qlinear, "_gluon_blockscale_incompatible", False)
+    qlinear._gluon_blockscale_failures.clear()
 
     def select(name, fail_gluon_with=None):
         monkeypatch.setenv("LUMEN_BLOCKSCALE_BACKEND", name)
         qlinear._blockscale_gemm_backend.cache_clear()
-        qlinear._warn_gluon_blockscale_fallback.cache_clear()
 
         def fake_gemm(a, w, scale_a, scale_w, backend):
             calls.append(backend)
@@ -39,7 +40,7 @@ def blockscale(monkeypatch):
 
     yield select, calls
     qlinear._blockscale_gemm_backend.cache_clear()
-    qlinear._warn_gluon_blockscale_fallback.cache_clear()
+    qlinear._gluon_blockscale_failures.clear()
 
 
 def _args():
@@ -68,7 +69,9 @@ def test_gluon_runtime_error_is_not_swallowed(blockscale):
     select("gluon", fail_gluon_with=RuntimeError("device fault"))
     with pytest.raises(RuntimeError, match="device fault"):
         qlinear._gemm_blockscale_triton(*_args())
-    assert calls == ["gluon"]
+    select("gluon")
+    qlinear._gemm_blockscale_triton(*_args())
+    assert calls == ["gluon", "gluon"]
 
 
 def test_triton_override_never_tries_gluon(blockscale):
@@ -78,7 +81,7 @@ def test_triton_override_never_tries_gluon(blockscale):
     assert calls == ["triton"]
 
 
-def test_fallback_warning_is_logged_once(blockscale, caplog):
+def test_failed_signature_is_not_recompiled(blockscale, caplog):
     select, calls = blockscale
     select("gluon", fail_gluon_with=_GluonCompileFailure())
     with caplog.at_level("WARNING"):
@@ -86,4 +89,31 @@ def test_fallback_warning_is_logged_once(blockscale, caplog):
         qlinear._gemm_blockscale_triton(*_args())
     warnings = [r for r in caplog.records if "failed to compile" in r.message]
     assert len(warnings) == 1
-    assert calls == ["gluon", "triton", "gluon", "triton"]
+    assert calls == ["gluon", "triton", "triton"]
+
+
+def test_fallback_does_not_disable_other_gluon_kernels(blockscale):
+    select, calls = blockscale
+    select("gluon", fail_gluon_with=_GluonCompileFailure())
+    qlinear._gemm_blockscale_triton(*_args())
+    select("gluon")
+    a, w, sa, sw = _args()
+    qlinear._gemm_blockscale_triton(a[:1], w, sa[:1], sw)
+    qlinear._gemm_blockscale_triton(a, w.T, sa, sw)
+    qlinear._gemm_blockscale_triton(a, w, sa, sw)
+    assert calls == ["gluon", "triton", "gluon", "gluon", "triton"]
+
+
+def test_incompatible_layout_api_skips_gluon_for_new_token_counts(blockscale, caplog):
+    select, calls = blockscale
+    failure = _GluonCompileFailure()
+    failure.__cause__ = TypeError(
+        "PaddedSharedLayout.__init__() got an unexpected keyword argument 'cga_layout'"
+    )
+    select("gluon", fail_gluon_with=failure)
+    a, w, sa, sw = _args()
+    with caplog.at_level("WARNING"):
+        qlinear._gemm_blockscale_triton(a, w, sa, sw)
+        qlinear._gemm_blockscale_triton(a[:1], w, sa[:1], sw)
+    assert calls == ["gluon", "triton", "triton"]
+    assert "cga_layout" in caplog.text

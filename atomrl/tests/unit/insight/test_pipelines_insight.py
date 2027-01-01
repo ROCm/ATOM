@@ -309,14 +309,15 @@ def test_ray_backend_attaches_ids_and_reports_stats(monkeypatch, recorder) -> No
         policy=SimpleNamespace(
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(calculate_log_probs=False)
-            )
+            ),
+            max_total_sequence_length=64,
         )
     )
     trainer._ray_sampling_params = lambda want_lp: {}
     trainer._get_prompts_range = lambda start, count: ([f"p{start}"], [f"gt{start}"])
     trainer._ray_rollout_prompt_ids = lambda prompts: [[1, 2]]
     mask = torch.tensor([[1, 1, 1, 1, 0], [1, 1, 1, 0, 0]])
-    trainer._assemble_ray_rollout = lambda results: (
+    trainer._assemble_ray_rollout = lambda results, want_topk=False: (
         torch.zeros(2, 5),
         mask,
         [2, 2],
@@ -366,13 +367,14 @@ def test_ray_backend_adds_nothing_with_insight_off(monkeypatch) -> None:
         policy=SimpleNamespace(
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(calculate_log_probs=False)
-            )
+            ),
+            max_total_sequence_length=64,
         )
     )
     trainer._ray_sampling_params = lambda want_lp: {}
     trainer._get_prompts_range = lambda start, count: ([f"p{start}"], [f"gt{start}"])
     trainer._ray_rollout_prompt_ids = lambda prompts: [[1, 2]]
-    trainer._assemble_ray_rollout = lambda results: (
+    trainer._assemble_ray_rollout = lambda results, want_topk=False: (
         torch.zeros(2, 5),
         torch.ones(2, 5),
         [2, 2],
