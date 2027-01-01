@@ -48,7 +48,7 @@ def make_impl(mods, monkeypatch):
     monkeypatch.setattr(mods.mha, "pa_decode_gluon_supports_arch", lambda: False)
     monkeypatch.setattr("atom.distributed.indexer_cp.indexer_cp_enabled", lambda: False)
 
-    def make(pool=True, layer_num=0):
+    def make(pool=True, layer_num=0, local_blocks=1):
         monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", str(int(pool)))
         return mods.mha.SparseMHAPagedAttentionImpl(
             HEADS,
@@ -60,7 +60,7 @@ def make_impl(mods, monkeypatch):
             layer_num=layer_num,
             index_head_dim=D,
             topk=TOPK,
-            local_blocks=1,
+            local_blocks=local_blocks,
         )
 
     return make
@@ -224,13 +224,15 @@ def test_the_planners_row_bound_does_not_hold_for_the_pool(mods, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("quantized, local_blocks", [(False, 1), (True, 1), (False, 0)])
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_the_attention_of_a_padded_step(mods, make_impl, monkeypatch, mode, quantized):
+def test_the_attention_of_a_padded_step(
+    mods, make_impl, monkeypatch, mode, quantized, local_blocks
+):
     """Six rows in a bucket of eight: the attention reads the table the selector emits,
     and an FP8 output takes the whole bucket, a BF16 one zeros past the step."""
     rows, bucket = 6, 8
-    impl = make_impl()
+    impl = make_impl(local_blocks=local_blocks)
     impl._index_q = torch.zeros(bucket, KV_HEADS, D)
     ids = torch.zeros(KV_HEADS, rows, TOPK, dtype=torch.int32)
     table, lengths = ids.flatten(0, 1), torch.ones(rows * KV_HEADS, dtype=torch.int32)
@@ -271,9 +273,10 @@ def test_the_attention_of_a_padded_step(mods, make_impl, monkeypatch, mode, quan
 
     assert seen["emit_sparse_block_table"] is True
     assert seen["pages_per_block"] == seen["block_page_stride"] == 1
-    # The tail block is forced: the step owns the plan.
+    # The step owns the plan only where the tail block is forced.
+    step_owner = md if local_blocks else None
     cache_owner = md if mode == "prefill" else None
-    want = (k, k_scale, v, v_scale, table, lengths, impl.scale, md, cache_owner)
+    want = (k, k_scale, v, v_scale, table, lengths, impl.scale, step_owner, cache_owner)
     want += out or (None, None)
     assert torch.equal(seen["args"][0], q[:rows])
     assert all(a is b for a, b in zip(seen["args"][1:], want, strict=True))
