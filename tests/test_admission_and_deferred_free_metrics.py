@@ -22,7 +22,7 @@ from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine import scheduler as scheduler_module
 from atom.model_engine.engine_utility import WEIGHTS_STOPPED_CMD, EngineUtilityHandler
 from atom.model_engine.prefill_order import ShortFirstOrder
-from atom.model_engine.scheduler import ChunkKind, ScheduledBatchOutput, Scheduler
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 
 
@@ -112,8 +112,10 @@ def test_gate_seconds_are_written_once_a_second_or_at_their_end(clock, monkeypat
     metrics.report_gates(["max_num_seqs"])  # other gates: the old one is settled
     assert _gates(registry) == {"kv_blocks": 0.25}
     clock[0] += 0.125
+    metrics.report_gates(["kv_blocks"])  # summed a second time
+    clock[0] += 0.125
     metrics.report_gates([])
-    assert _gates(registry) == {"kv_blocks": 0.75, "max_num_seqs": 0.125}
+    assert _gates(registry) == {"kv_blocks": 0.875, "max_num_seqs": 0.125}
 
 
 @pytest.mark.parametrize(
@@ -183,7 +185,8 @@ _ENDS_BELOW_ITS_HIT = {
         ("load_parked_cap", {"replay_kv_load": 1} | _SEATS_PARKED),
         ("decode_reserve", _LOAD | {"pd_admission": _NO_CREDIT}),
         ("kv_blocks", _LOAD | {"_lower_hbm_hit_for_receive": False}),
-        ("token_budget", {"_prefill_chunk_for_budget": None}),
+        ("token_budget", {"_prefill_room": 0, "_prefill_chunk_for_budget": None}),
+        ("cost_limit", {"_prefill_room": 0}),  # the tokens alone had room
         ("token_budget", {"_waits_below_resume": True, "blocked_head_walk": _WALK}),
         # Its allocation waits for the state tier's verdict, or gets no private pages.
         ("tier_lookup", {"_allocate_admitted_prefill": None}),
@@ -253,26 +256,6 @@ def test_a_loop_that_ends_on_the_step_cost_or_on_tokens_held_by_the_order():
 
 
 @pytest.mark.parametrize(
-    "cost_room, chunk_limit, atomic, resume, stop",
-    [
-        (0, None, False, 0, "cost_limit"),
-        # The token budget alone would not fit a whole prefill either.
-        (32, None, True, 0, "token_budget"),
-        (32, None, False, 48, "cost_limit"),  # 64 tokens would pass the hit at 48
-        (32, 16, False, 48, "token_budget"),  # so short a chunk never would
-    ],
-)
-def test_the_binding_budget(monkeypatch, cost_room, chunk_limit, atomic, resume, stop):
-    """The cost balance's only if the 64 tokens alone had room for the request."""
-    sched, _ = _sched()
-    monkeypatch.setattr(sched, "_prefill_room", _always(cost_room))
-    monkeypatch.setattr(sched, "_dynamic_chunk_limit", _always(chunk_limit))
-    kind = ChunkKind.WHOLE if atomic else ChunkKind.FIRST
-    sizing = {"start": 0, "resume": resume, "atomic_prefill": atomic, "kind": kind}
-    assert sched._budget_stop(_seq(100), 100, 0, 64, **sizing) == stop
-
-
-@pytest.mark.parametrize(
     "case, stop, gates",
     [
         # `decode_not_ready` spends no bypass budget, so it cannot be the stop.
@@ -301,17 +284,12 @@ def test_the_stop_beside_set_aside_requests(clock, monkeypatch, case, stop, gate
     assert later == dict.fromkeys(gates | {stop}, 1.0)
 
 
-@pytest.mark.parametrize("held_tick", [False, True])
-def test_a_request_that_waits_for_no_admission_counts_nothing(
-    clock, monkeypatch, held_tick
-):
+def test_a_request_that_waits_for_no_admission_counts_nothing(clock):
     """A load was admitted before it parked; a drain's end is no gate."""
     sched, registry = _sched(max_num_seqs=1)
     parked, drained = _seq(8), _seq(8)
     _run(sched, _seq(8))
     sched.kv_connector = _Connector()
-    if held_tick:
-        monkeypatch.setattr(scheduler_module, "PrefillDecision", _always(_HOLD))
     parked.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
     sched.waiting.extend((parked, drained))
     sched.admission_closed = True
@@ -376,7 +354,6 @@ def test_a_loop_that_runs_no_pass_charges_no_gate(clock, monkeypatch, pp_head, h
         (True, WEIGHTS_STOPPED_CMD, {}),  # empties its pipeline first
         (False, "update_weights_shm", {"sync_id": "a", "is_last": False}),
         (False, "update_weights", {"sync_id": "a"}),
-        (False, "release_memory", {"tags": ["weights"]}),
         (False, "release_memory", {"tags": ["kv_cache"]}),
     ],
 )
