@@ -98,8 +98,10 @@ def test_a_prefill_with_no_request_lays_out_its_padding_as_one_request():
             builder, batch, tokens
         )
     )
-    lengths = CommonAttentionBuilder.query_lengths(builder, _idle_batch(), True, 6)
-    assert lengths.tolist() == [6]
+    lengths, is_padding = CommonAttentionBuilder.query_lengths(
+        builder, _idle_batch(), True, 6
+    )
+    assert lengths.tolist() == [6] and is_padding
     padding = CommonAttentionBuilder.prefill_batch(builder, _idle_batch(), 6)
     assert padding.cached_lens.tolist() == [0]
     assert padding.block_tables == []
