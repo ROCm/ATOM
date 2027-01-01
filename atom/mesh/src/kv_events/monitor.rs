@@ -34,7 +34,7 @@ use zeromq::{
 };
 
 use super::{
-    model::{DropReason, KvEvent},
+    model::{ChainWatch, DropReason, EngineHash, KvEvent},
     rank_state::{Admit, RankState, Trust},
     source::{KvEventSource, ShareGroup},
     wire::{self, DecodedBatch, Followed, OpenBatch},
@@ -74,6 +74,9 @@ pub struct KvEventMonitor {
     /// while its partition has no lane left.
     predictors: DashMap<String, Option<Predictor>>,
     partitions: DashMap<(String, &'static str, u32), Arc<Partition>>,
+    /// Told the chains the ranks attached from now on start on their devices, those of
+    /// the workers it wants.
+    chain_watch: Option<Arc<dyn ChainWatch>>,
     /// The subscriptions of ranks in a share group; below two, no rank copies from another.
     shared_ranks: AtomicUsize,
     threads: Handle,
@@ -191,10 +194,20 @@ impl KvEventMonitor {
             subscriptions: DashMap::new(),
             predictors: DashMap::new(),
             partitions: DashMap::new(),
+            chain_watch: None,
             shared_ranks: AtomicUsize::new(0),
             threads: runtime.handle().clone(),
             runtime: Some(runtime),
         })
+    }
+
+    /// Tells `watch` the chains the ranks attached from now on start on their devices:
+    /// the stores declared to the router, which check their key rules against them. It
+    /// is asked as a rank is attached whether it wants the rank's, and for which of the
+    /// worker's registrations (`ChainWatch::watches`).
+    pub fn with_chain_watch(mut self, watch: Arc<dyn ChainWatch>) -> Self {
+        self.chain_watch = Some(watch);
+        self
     }
 
     /// Follows `source` as `worker`'s stream, in place of any earlier one, and indexes it
@@ -229,12 +242,22 @@ impl KvEventMonitor {
                 "Not indexing the rank's KV events: the 64 lanes of its model and pool are taken"
             ),
         }
+        // A rank the watch does not want, as one that reads no declared store, is
+        // followed without it: its batches are not read for chain starts.
+        let watch = self.chain_watch.as_ref().and_then(|watch| {
+            Some(Watched {
+                registration: watch.watches(worker)?,
+                watch: watch.clone(),
+                worker: worker.into(),
+            })
+        });
         let current = Arc::new(AtomicBool::new(false));
         let followed = follow(
             source,
             dp_rank,
             status.clone(),
             holder.clone(),
+            watch,
             current.clone(),
         );
         let task = self.threads.spawn(followed);
@@ -476,6 +499,7 @@ async fn follow(
     dp_rank: u32,
     status: Arc<Mutex<SourceStatus>>,
     holder: Option<Arc<Holder>>,
+    chain_watch: Option<Watched>,
     current: Arc<AtomicBool>,
 ) {
     let mut options = SocketOptions::default();
@@ -499,6 +523,8 @@ async fn follow(
         status,
         admission: RankState::of_stream(source.first_batch_holds_events),
         holder,
+        chain_watch,
+        continued: None,
         untold_losses: 0,
         current,
     };
@@ -549,11 +575,22 @@ struct Rank {
     status: Arc<Mutex<SourceStatus>>,
     admission: RankState,
     holder: Option<Arc<Holder>>,
+    chain_watch: Option<Watched>,
+    /// The last block of the chain told the watch last, while the watch wants the blocks
+    /// that continue it.
+    continued: Option<EngineHash>,
     /// Lost connections `disconnected` has yet to tell the admission of: a replay applies
     /// the live batches that arrived before them first.
     untold_losses: usize,
     /// Tells the rank's subscription whether its lane is what its pool holds now.
     current: Arc<AtomicBool>,
+}
+
+/// The watch of a rank's chains, and the registration of its worker it wants them for.
+struct Watched {
+    watch: Arc<dyn ChainWatch>,
+    worker: String,
+    registration: u64,
 }
 
 impl Rank {
@@ -630,6 +667,10 @@ impl Rank {
         if reset {
             // Nothing is held of the rank from here, and its engine may be another.
             self.followed.start_over();
+            self.continued = None;
+            if let Some(watched) = &self.chain_watch {
+                (watched.watch).stream_reset(&watched.worker, watched.registration);
+            }
         }
         let batch = batch.judge(&mut self.followed);
         {
@@ -637,12 +678,49 @@ impl Rank {
             status.kv_cache_group = self.followed.group();
             record(&mut status, self.admission.trust(), seq, &batch, reset);
         }
+        self.tell_chains(&batch);
         if let Some(holder) = &self.holder {
             holder.write(reset, batch.events).await;
         }
         // A batch that started the lane over is with its writer: the lane is current.
         self.tell_current();
         None
+    }
+
+    /// Tells the watch, if any, the chains the batch starts on the rank's device: the
+    /// stores with tokens that no block precedes, a prompt's first blocks. Where the
+    /// watch wants the blocks that continue the chain it was told last, as too few of a
+    /// prompt's first blocks came in one store, the stores that continue it are told too,
+    /// in this batch or a later one, for as long as it wants them.
+    fn tell_chains(&mut self, batch: &DecodedBatch) {
+        let Some(watched) = &self.chain_watch else {
+            return;
+        };
+        let (watch, worker, registration) = (&watched.watch, &watched.worker, watched.registration);
+        for event in &batch.events {
+            let (blocks, more) = match event {
+                KvEvent::Stored {
+                    parent: None,
+                    blocks,
+                } => {
+                    let more = watch.chain_started(worker, registration, batch.ts, blocks);
+                    (blocks, more)
+                }
+                KvEvent::Stored {
+                    parent: Some(parent),
+                    blocks,
+                } if self.continued == Some(*parent) => {
+                    (blocks, watch.chain_continued(worker, registration, blocks))
+                }
+                KvEvent::Cleared => {
+                    self.continued = None;
+                    continue;
+                }
+                _ => continue,
+            };
+            let last = blocks.last().map(|block| block.hash);
+            self.continued = last.filter(|_| more);
+        }
     }
 
     /// Replays the batches from `from` on, holding the live ones, `first` the earliest,
@@ -1023,6 +1101,8 @@ mod tests {
             status: Arc::new(Mutex::new(status)),
             admission: RankState::default(),
             holder: None,
+            chain_watch: None,
+            continued: None,
             untold_losses: 0,
             current: Arc::default(),
         }
@@ -1041,6 +1121,232 @@ mod tests {
     fn decoded(seq: u64, payload: &Bytes) -> Batch {
         let frames = [Bytes::new(), seq_frame(seq), payload.clone()];
         batch(&frames, &Followed::new(4), 1).unwrap()
+    }
+
+    /// A watch that wants a worker's chains unless `unwanted`, for registration 7, and
+    /// keeps those it is told. `told`: the hash of the first block of each store it is
+    /// told, a chain's start as it is and one that continues a chain 1000 more, and a 0
+    /// for each time the stream started over, in order. It wants the blocks that continue
+    /// a chain while `more`.
+    #[derive(Default)]
+    struct Seen {
+        unwanted: AtomicBool,
+        more: AtomicBool,
+        started: Mutex<Vec<(String, Vec<StoredBlock>)>>,
+        told: Mutex<Vec<u64>>,
+    }
+
+    impl ChainWatch for Seen {
+        fn watches(&self, _worker: &str) -> Option<u64> {
+            (!self.unwanted.load(Ordering::Relaxed)).then_some(7)
+        }
+
+        fn chain_started(
+            &self,
+            worker: &str,
+            registration: u64,
+            ts: f64,
+            blocks: &[StoredBlock],
+        ) -> bool {
+            assert!(ts > 0.0);
+            assert_eq!(registration, 7);
+            self.started.lock().push((worker.into(), blocks.to_vec()));
+            self.told.lock().push(blocks[0].hash.0);
+            self.more.load(Ordering::Relaxed)
+        }
+
+        fn chain_continued(&self, worker: &str, registration: u64, blocks: &[StoredBlock]) -> bool {
+            assert_eq!((worker, registration), (WORKER, 7));
+            self.told.lock().push(1000 + blocks[0].hash.0);
+            self.more.load(Ordering::Relaxed)
+        }
+
+        fn stream_reset(&self, worker: &str, registration: u64) {
+            assert_eq!((worker, registration), (WORKER, 7));
+            self.told.lock().push(0);
+        }
+    }
+
+    /// A rank with `seen` as the watch of its chains, on a vLLM stream.
+    fn watched(seen: &Arc<Seen>) -> Rank {
+        Rank {
+            chain_watch: Some(Watched {
+                watch: seen.clone(),
+                worker: WORKER.into(),
+                registration: 7,
+            }),
+            admission: RankState::of_stream(true),
+            ..rank()
+        }
+    }
+
+    /// A store of blocks `hashes`, of the tokens from `from` on, after block `parent`.
+    fn stored(hashes: &[u64], parent: Option<u64>, from: u32) -> String {
+        let tokens: Vec<u32> = (from..from + 4 * hashes.len() as u32).collect();
+        let parent = parent.map_or(String::new(), |p| format!(r#""parent_block_hash": {p}, "#));
+        format!(
+            r#"{{"type": "BlockStored", "block_hashes": {hashes:?}, {parent}"token_ids": {tokens:?}, "block_size": 4, "medium": "GPU"}}"#
+        )
+    }
+
+    /// While the watch wants the blocks that continue the chain it was told last, as a
+    /// prompt's first stored block split across stores, the stores that continue it are
+    /// told too, in the same batch or a later one: not those of another chain, none once
+    /// the watch has enough, and none of a chain from before the device was cleared or
+    /// the stream started over.
+    #[test]
+    fn the_blocks_that_continue_a_chain_are_told_while_the_watch_wants_them() {
+        let seen = Arc::new(Seen::default());
+        let more = |more| {
+            let order = Ordering::Relaxed;
+            seen.more.store(more, order);
+        };
+        let mut rank = watched(&seen);
+        let mut seq = 0..;
+        let mut apply = |rank: &mut Rank, events: &[String]| {
+            let events = format!("[{}]", events.join(", "));
+            let batch = decoded(seq.next().unwrap(), &payload(&events, 1));
+            futures::executor::block_on(rank.admit(batch, false));
+        };
+        // Not wanted: the store that continues the chain is not told.
+        apply(
+            &mut rank,
+            &[stored(&[11, 12], None, 1), stored(&[13], Some(12), 9)],
+        );
+        assert_eq!(*seen.told.lock(), [11]);
+        // Wanted: the one in the same batch, the one of the next batch, which follows a
+        // store of another chain, and none past the one after which no more is wanted.
+        more(true);
+        apply(
+            &mut rank,
+            &[stored(&[21], None, 101), stored(&[22, 23], Some(21), 105)],
+        );
+        apply(
+            &mut rank,
+            &[stored(&[14], Some(13), 13), stored(&[24], Some(23), 113)],
+        );
+        assert_eq!(*seen.told.lock(), [11, 21, 1022, 1024]);
+        more(false);
+        apply(&mut rank, &[stored(&[25], Some(24), 117)]);
+        apply(&mut rank, &[stored(&[26], Some(25), 121)]);
+        assert_eq!(*seen.told.lock(), [11, 21, 1022, 1024, 1025]);
+        // A chain started since is the one continued.
+        more(true);
+        apply(&mut rank, &[stored(&[31], None, 201)]);
+        apply(&mut rank, &[stored(&[41], None, 301)]);
+        apply(
+            &mut rank,
+            &[stored(&[32], Some(31), 205), stored(&[42], Some(41), 305)],
+        );
+        assert_eq!(seen.told.lock()[5..], [31, 41, 1042]);
+        // Cleared, the device holds the chain no more.
+        apply(
+            &mut rank,
+            &[
+                r#"{"type": "AllBlocksCleared"}"#.to_string(),
+                stored(&[43], Some(42), 309),
+            ],
+        );
+        assert_eq!(seen.told.lock().len(), 8);
+        // Nor does it once the stream started over: the engine may be another.
+        apply(&mut rank, &[stored(&[51], None, 401)]);
+        rank.disconnected();
+        apply(&mut rank, &[stored(&[52], Some(51), 405)]);
+        assert_eq!(seen.told.lock()[8..], [51, 0]);
+    }
+
+    /// A rank whose stream starts over, after a lost connection or as its engine restarted
+    /// at the same address and its seqs start again, tells its watch so before the chains
+    /// of the batch that starts it over: what the engine before it told holds no more.
+    #[tokio::test]
+    async fn a_stream_that_starts_over_tells_the_watch_before_its_chains() {
+        let seen = Arc::new(Seen::default());
+        let mut rank = watched(&seen);
+        let root = |hash: u64| format!("[{}]", stored(&[hash], None, 1));
+        let batch = |seq: u64, hash: u64| decoded(seq, &payload(&root(hash), 1));
+        // A stream joined at its first batch, then the next one: nothing starts over.
+        assert!(rank.admit(batch(0, 11), false).await.is_none());
+        assert!(rank.admit(batch(1, 12), false).await.is_none());
+        assert_eq!(*seen.told.lock(), [11, 12]);
+        // The engine restarted: its seqs start again.
+        assert!(rank.admit(batch(0, 13), false).await.is_none());
+        assert_eq!(*seen.told.lock(), [11, 12, 0, 13]);
+        // The connection was lost: the next batch starts the rank over.
+        rank.disconnected();
+        assert_eq!(*seen.told.lock(), [11, 12, 0, 13]);
+        assert!(rank.admit(batch(1, 14), false).await.is_none());
+        assert_eq!(*seen.told.lock(), [11, 12, 0, 13, 0, 14]);
+        assert_eq!(rank.status.lock().resets, 2);
+    }
+
+    /// A rank whose chains the watch does not want as its stream is attached, as one that
+    /// reads no declared store, is followed without the watch: nothing is told of it.
+    /// Attached again once the watch wants them, as a worker registered again that reads
+    /// one now, its chains are told.
+    #[tokio::test]
+    async fn a_rank_the_watch_does_not_want_is_followed_without_it() {
+        let seen = Arc::new(Seen::default());
+        let unwanted = |unwanted| {
+            let order = Ordering::Relaxed;
+            seen.unwanted.store(unwanted, order);
+        };
+        unwanted(true);
+        let endpoint = free_endpoint();
+        let monitor = KvEventMonitor::start()
+            .unwrap()
+            .with_chain_watch(seen.clone());
+        let source = KvEventSource {
+            endpoint: endpoint.clone(),
+            topic: "kv".into(),
+            block_size: 4,
+            ..Default::default()
+        };
+        let root = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"}]"#;
+        let mut publisher = bind(&endpoint).await;
+        for told in [0, 1] {
+            monitor.attach(WORKER, "model", "regular", 1, source.clone());
+            clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+            publish(&mut publisher, "kv", 1, root, 1).await;
+            publish(&mut publisher, "kv", 2, CLEAR, 1).await;
+            let status = status_once(&monitor, |s| s.last_seq == Some(2)).await;
+            assert_eq!(status.stored_blocks, 1);
+            assert_eq!(seen.started.lock().len(), told);
+            unwanted(false);
+        }
+    }
+
+    /// The chains a rank's device starts, a prompt's first blocks with their tokens, are
+    /// told the monitor's watch as the rank's batches are applied: not the blocks that
+    /// continue a chain. A block of another tier never reaches the watch: the decoder drops
+    /// it, as its own tests show.
+    #[tokio::test]
+    async fn the_chains_a_rank_starts_on_its_device_are_told_the_watch() {
+        let seen = Arc::new(Seen::default());
+        let endpoint = free_endpoint();
+        let monitor = KvEventMonitor::start()
+            .unwrap()
+            .with_chain_watch(seen.clone());
+        let source = KvEventSource {
+            endpoint: endpoint.clone(),
+            topic: "kv".into(),
+            block_size: 4,
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let mut publisher = bind(&endpoint).await;
+        clear_until(&mut publisher, &monitor, |s| s.batches > 0).await;
+        let events = r#"[{"type": "BlockStored", "block_hashes": [11, 12], "token_ids": [1, 2, 3, 4, 5, 6, 7, 8], "block_size": 4, "medium": "GPU"},
+            {"type": "BlockStored", "block_hashes": [13], "parent_block_hash": 12, "token_ids": [9, 10, 11, 12], "block_size": 4, "medium": "GPU"},
+            {"type": "BlockStored", "block_hashes": [21], "token_ids": [21, 22, 23, 24], "block_size": 4, "medium": "CPU"}]"#;
+        publish(&mut publisher, "kv", 1, events, 1).await;
+        publish(&mut publisher, "kv", 2, CLEAR, 1).await;
+        status_once(&monitor, |s| s.last_seq == Some(2)).await;
+        let block = |hash, tokens: [u32; 4]| StoredBlock {
+            hash: EngineHash(hash),
+            tokens: tokens.into(),
+        };
+        let started = vec![block(11, [1, 2, 3, 4]), block(12, [5, 6, 7, 8])];
+        assert_eq!(*seen.started.lock(), [(WORKER.to_string(), started)]);
     }
 
     #[tokio::test]

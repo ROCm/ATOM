@@ -186,7 +186,7 @@ impl From<VllmBlockRule> for VllmBlockRuleConfig {
     }
 }
 
-type Hash = [u8; 32];
+pub(super) type Hash = [u8; 32];
 
 impl VllmBlockRule {
     /// The rule as it was declared.
@@ -229,6 +229,12 @@ impl VllmBlockRule {
         hashes
     }
 
+    /// The tokens from a prompt's start the key of its first stored block follows from:
+    /// the block's and its last hash block's lookahead tokens.
+    pub(super) fn first_key_tokens(&self) -> usize {
+        self.config.block_size as usize + self.config.num_lookahead_tokens as usize
+    }
+
     /// The key of the block hashed `hash`.
     pub fn key(&self, hash: &Hash) -> String {
         let key_prefix = &self.config.key_prefix;
@@ -265,8 +271,7 @@ impl VllmBlockRule {
 
 /// A block hash as vLLM's KV events carry it by default
 /// (`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`): its low 64 bits.
-#[cfg(test)]
-fn event_hash(hash: &Hash) -> u64 {
+pub(super) fn event_hash(hash: &Hash) -> u64 {
     u64::from_be_bytes(hash[24..].try_into().expect("8 bytes"))
 }
 
