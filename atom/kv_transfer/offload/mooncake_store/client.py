@@ -36,6 +36,7 @@ from atom.kv_transfer.offload.kv_store.client import (
     require_answer_per_key,
     require_unique_keys,
 )
+from atom.process_env import memlock_hint
 
 logger = logging.getLogger("atom")
 
@@ -227,7 +228,7 @@ class MooncakeStoreClient:
                 f"{int(ptr):#x} ({describe(rc)}) on {self.rdma_devices or 'tcp'}. "
                 "HBM needs amdgpu peer memory (MOONCAKE_DISABLE_HIP_DMABUF=1 "
                 "without dmabuf support); MC_MAX_MR_SIZE splits large buffers into "
-                "several MRs."
+                f"several MRs{memlock_hint()}"
             )
 
     def unregister(self, ptr: int) -> None:

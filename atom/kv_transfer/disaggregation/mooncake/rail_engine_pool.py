@@ -8,6 +8,8 @@ import threading
 import time
 from collections.abc import Callable
 
+from atom.process_env import memlock_hint
+
 logger = logging.getLogger("atom")
 
 
@@ -155,7 +157,8 @@ class RailEnginePool:
                     ret = engine.register_memory(ptr, size)
                     if ret != 0:
                         raise RuntimeError(
-                            f"register_memory({device}, {ptr:#x}, {size}) returned {ret}"
+                            f"register_memory({device}, {ptr:#x}, {size}) "
+                            f"returned {ret}{memlock_hint()}"
                         )
                     registered.append(ptr)
                 logger.info(

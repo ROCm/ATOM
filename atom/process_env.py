@@ -228,8 +228,8 @@ _MEMLOCK_REMEDY = (
 
 
 def memlock_hint() -> str:
-    """For the error of a failed RDMA memory registration: the limit for locked
-    memory it is charged against and the remedy; empty when there is no limit."""
+    """For the error of a failed RDMA memory registration or ``mlock``: the limit
+    it is charged against and the remedy; empty when there is no limit."""
     import resource
 
     soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
@@ -272,10 +272,10 @@ def setup_model_runner_process(
     fly_ar_pull: bool = False,
 ) -> None:
     """A model runner worker (``AsyncIOProc``), before it builds its runner: its
-    limit for locked memory, torch.distributed's rendezvous, AITER's all-reduce options, which its
-    communicators read when they are built (INT4 quick reduce; the Gluon
-    fused all-reduce; the FlyDSL pull all-reduce unless ``AITER_FLY_AR_PULL`` is
-    set), and the Mono mailbox retry spacing, which
+    limit for locked memory, torch.distributed's rendezvous, AITER's all-reduce
+    options, which its communicators read when they are built (INT4 quick reduce;
+    the Gluon fused all-reduce; the FlyDSL pull all-reduce unless
+    ``AITER_FLY_AR_PULL`` is set), and the Mono mailbox retry spacing, which
     ``atom.mono.polling`` reads once, when the runner's model code imports it
     (``Config.mono_poll_sleep_units``; None: as inherited)."""
     raise_memlock_limit()
