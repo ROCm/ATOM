@@ -13,6 +13,7 @@ from contextlib import suppress
 from functools import partial
 
 import pytest
+from test_drain import _engine, _pause
 from test_umbp_l1_pool import settle
 from test_umbp_pool_connector import transfer
 from test_umbp_pool_scheduler import _config, _scheduler, ranks
@@ -228,14 +229,44 @@ def test_a_step_waits_for_the_answers_only_while_it_has_room(make):
     assert not b.asks[0].done()  # the long one fills the step
 
 
-def test_a_step_waits_for_no_answer_when_those_ready_fill_the_seats(make):
+@pytest.mark.parametrize("seats, blocks", [(1, 2), (8, STEP)], ids=["seats", "tokens"])
+def test_a_step_waits_for_no_answer_when_those_ready_fill_it(make, seats, blocks):
     _, b = make(blocks=400)
-    b.sched.add(first := request(1, 2))
+    b.sched.add(first := request(1, blocks))
     b.hold_admission()
-    b.sched.max_num_seqs = 1
+    b.sched.max_num_seqs = seats
     b.sched.add(request(2, 2))
     b.sched.schedule()
     assert list(b.sched.running) == [first] and not b.asks[0].done()
+
+
+def test_the_lookahead_of_a_draft_is_reserved(make):
+    """The prompt ends with its 24th block, and the draft writes into a 25th. With that
+    one the next request, which needs 36 of the 60, has no room beside it."""
+    store, b = make()
+    b.sched.draft_lookahead = b.bm.draft_lookahead = 1
+    put(store, 1, 24)
+    b.sched.add(seq := request(1, 24))
+    b.sched.add(other := request(2, 35, 2))
+    b.hold_admission()
+    assert reserved(b, [seq, other]) == [0]
+    assert b.run(seq, other) == [23, 0]
+
+
+def test_a_clear_by_the_connector_ends_a_walk_before_it(make):
+    """A weight update clears the pool itself; refused, serving goes on without
+    `clear_cache`. A request that found no room before must not hold those blocks."""
+    _, b = make()
+    put(b.bm, 1, 12)
+    running = take(b.kv, 47)
+    b.sched.add(seq := request(1, 12, 8))
+    b.sched.schedule()
+    assert not b.bm.prefix_copies.is_reserved(seq)
+    b.sched.kv_connector.drop_cached_kv()
+    b.kv.free_many(running)
+    b.sched.max_num_seqs = 0
+    b.sched.schedule()
+    assert b.bm.prefix_copies.is_reserved(seq) and b.kv.num_used == 0
 
 
 @pytest.fixture
@@ -333,8 +364,8 @@ def test_a_drain_takes_back_what_waiting_requests_hold(make):
     b.sched.add(seq := request(1, 24, 2))
     b.hold_admission()
     assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 24
-    b.sched.close_admission()
-    assert b.sched.is_finished() and b.kv.num_used == 0  # with no step
+    assert _pause(_engine(b.sched), mode="drain")["drained"]
+    assert b.kv.num_used == 0  # with no step
     preempted = request(2, 40)
     preempted.append_token(7)
     b.sched.add(preempted)

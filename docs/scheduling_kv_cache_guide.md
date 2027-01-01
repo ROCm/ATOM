@@ -606,7 +606,8 @@ The probes that run every tick (the delayer's head check and probe, the DP
 chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
 order's walk of the waiting queue, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` the
 shortest-first sort, and with `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` the
-partial-reserve count) call `can_allocate_memoized`. It reuses a seq's walk until
+partial-reserve count) call `can_allocate_memoized`, and the reservations of
+`ATOM_POOL_RESERVE_PASSES` read the same walk. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.

@@ -48,12 +48,14 @@ class KVBlockPool(ABC):
       `max_blocks`      how far `extend` may grow it
       `index_version`   bumped when a hash leaves the index or moves to another
                         block id; ids resolved at version v hold while it is v
+      `index_clears`    bumped by `clear_index`, whoever calls it
       `blocks_evicted`, `blocks_retired`   content destroyed, by cause
     """
 
     num_blocks: int
     max_blocks: int
     index_version: int
+    index_clears: int
     blocks_evicted: int
     blocks_retired: int
 

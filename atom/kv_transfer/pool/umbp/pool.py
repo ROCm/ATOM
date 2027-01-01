@@ -174,7 +174,7 @@ class _Ask(NamedTuple):
     hashes: list[int]
     tokens_of: Callable[[int], array.array]
     reports_miss: bool
-    generation: int  # `_clear_generation` it was asked under
+    generation: int  # `index_clears` it was asked under
 
 
 class UmbpL1Pool(KVBlockPool):
@@ -253,9 +253,9 @@ class UmbpL1Pool(KVBlockPool):
         self.reports_misses = False
         self._fetch_misses: list[int] = []
         self._executor = None
-        # Bumped by `clear_index`: a copy started before a clear (a weight
-        # update, a cache reset) must not be indexed after it.
-        self._clear_generation = 0
+        # A copy started before a clear (a weight update, a cache reset) must not
+        # be indexed after it.
+        self.index_clears = 0
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -342,7 +342,7 @@ class UmbpL1Pool(KVBlockPool):
         self._client.clear(self.pool_id)
         self._hash_to_block_id.clear()
         self.index_version += 1
-        self._clear_generation += 1
+        self.index_clears += 1
         for block in self.blocks:
             if block.ref_count == 0:
                 block.hash = -1
@@ -595,7 +595,7 @@ class UmbpL1Pool(KVBlockPool):
             list(hashes),
             tokens_of,
             reports_miss,
-            self._clear_generation,
+            self.index_clears,
         )
         return True
 
@@ -616,7 +616,7 @@ class UmbpL1Pool(KVBlockPool):
                 continue
             available = self._heard(ask.future.result)
             first = 0
-            if available is None or ask.generation != self._clear_generation:
+            if available is None or ask.generation != self.index_clears:
                 available = 0
             else:
                 # Not what was computed here since.
@@ -692,7 +692,7 @@ class UmbpL1Pool(KVBlockPool):
             first,
             tokens_of,
             time.perf_counter(),
-            self._clear_generation,
+            self.index_clears,
         )
         return True
 
@@ -753,7 +753,7 @@ class UmbpL1Pool(KVBlockPool):
                 slots, copied, copied_bytes = [], 0, 0
             del self._fetches[owner]
             # Content from before a clear is not indexed again.
-            landed = len(slots) if generation == self._clear_generation else 0
+            landed = len(slots) if generation == self.index_clears else 0
             index = self._hash_to_block_id
             indexed = []
             for i, block_id in enumerate(ids):
@@ -1111,8 +1111,8 @@ class UmbpBlockPool(KVBlockPool):
         self._kept_issued: list[tuple[int, int, bytes, int]] = []
         self.blocks_kept = 0
         self._version = 0
-        # Bumped by `clear_index`; a move recorded before it publishes nothing.
-        self._clear_generation = 0
+        # A move recorded before a clear publishes nothing.
+        self.index_clears = 0
         self.blocks_demoted = 0
         self.demotions_dropped = 0
         self._logged_demoted = 0
@@ -1262,14 +1262,14 @@ class UmbpBlockPool(KVBlockPool):
         if slot is None:
             return
         self._copies.append((block_id, slot + self.offset))
-        self._unissued.append((slot, h, pack_tokens(token_ids), self._clear_generation))
+        self._unissued.append((slot, h, pack_tokens(token_ids), self.index_clears))
         self.blocks_written_through += 1
 
     def clear_index(self) -> None:
         self.private.clear_index()
         self.umbp.clear_index()
         self._version += 1
-        self._clear_generation += 1
+        self.index_clears += 1
 
     # ---------------------------- allocation ------------------------------- #
     def prepare(self, count: int) -> None:
@@ -1313,7 +1313,7 @@ class UmbpBlockPool(KVBlockPool):
         if slot is None:
             return
         self._copies.append((block_id, slot + self.offset))
-        self._unissued.append((slot, h, pack_tokens(token_ids), self._clear_generation))
+        self._unissued.append((slot, h, pack_tokens(token_ids), self.index_clears))
         self.blocks_demoted += 1
 
     def _take_umbp_slot(self) -> int | None:
@@ -1338,7 +1338,7 @@ class UmbpBlockPool(KVBlockPool):
         self.private.allocate(block_id)
         self._copies.append((slot + self.offset, block_id))
         self._kept_unissued.append(
-            (block_id, h, pack_tokens(token_ids), self._clear_generation)
+            (block_id, h, pack_tokens(token_ids), self.index_clears)
         )
         self.blocks_kept += 1
 
@@ -1358,7 +1358,7 @@ class UmbpBlockPool(KVBlockPool):
             return
         # A move recorded before a clear carries content from before it.
         for slot, h, token_ids, generation in self._issued:
-            current = generation == self._clear_generation
+            current = generation == self.index_clears
             # A demoted block: unless it was computed again meanwhile. A
             # written-through one: its private copy stays, so only UMBP's
             # part decides.
@@ -1371,7 +1371,7 @@ class UmbpBlockPool(KVBlockPool):
             self.umbp.free(slot)
         self._issued.clear()
         for block_id, h, token_ids, generation in self._kept_issued:
-            current = generation == self._clear_generation
+            current = generation == self.index_clears
             if current and self.lookup(h) == -1:
                 self.private.publish(block_id, h, token_ids)
             self.private.free(block_id)

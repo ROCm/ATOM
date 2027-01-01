@@ -331,13 +331,12 @@ class BlockManager:
         self.shipped_chains_rejected: int = 0
         self.total_evicted_blocks: int = 0
         # `can_allocate_memoized`'s memo, validated against the hashes
-        # evicted or remapped since (`_note_index_change`) and `clear_cache`.
+        # evicted or remapped since (`_note_index_change`) and the pool's clears.
         self._cached_walks: WeakKeyDictionary[Sequence, _CachedWalk] = (
             WeakKeyDictionary()
         )
         self._recent_index_changes: deque[int] = deque(maxlen=_RECENT_INDEX_CHANGES)
         self._index_changes = 0
-        self._index_clears = 0
         self.walk_memo: bool = envs.ATOM_PREFIX_WALK_MEMO
         # `_hit_walk`, whose ids `allocate` claims; off = per-block walks.
         self.fast_prefix_walk: bool = envs.ATOM_PREFIX_FAST_WALK
@@ -2126,7 +2125,7 @@ class BlockManager:
             watched.add(boundary_hash)
         self._cached_walks[seq] = _CachedWalk(
             walk=walk,
-            index_clears=self._index_clears,
+            index_clears=self.kv.index_clears,
             index_changes_seen=self._index_changes,
             watched=watched,
             boundary_hash=boundary_hash,
@@ -2140,7 +2139,7 @@ class BlockManager:
         if (
             memo.walk.num_tokens != seq.num_tokens
             or memo.walk.cache_seed != seq.cache_seed
-            or memo.index_clears != self._index_clears
+            or memo.index_clears != self.kv.index_clears
         ):
             return False
         new = self._index_changes - memo.index_changes_seen
@@ -4907,7 +4906,6 @@ class BlockManager:
             self.swa.reset_retained()
         if self.swa_checkpoints is not None:
             self.swa_checkpoints.clear_index()
-        self._index_clears += 1
         if self._event_log is not None:
             self._event_log.append(_make_all_cleared())
 

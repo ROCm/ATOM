@@ -251,6 +251,7 @@ class BlockPool(KVBlockPool):
         # Bumped when a hash leaves the index or moves to another id (not when
         # one is added): ids resolved at version v still hold while it is v.
         self.index_version: int = 0
+        self.index_clears: int = 0
         # `_vacant` may hold ids that were re-claimed straight off the free
         # list (`claim`) or retired, so membership in the set — not presence
         # in a container — is what makes an id free; `pop` skips the stale
@@ -461,6 +462,7 @@ class BlockPool(KVBlockPool):
         """
         self._hash_to_block_id.clear()
         self.index_version += 1
+        self.index_clears += 1
         for block in self.blocks:
             if block.ref_count == 0:
                 block.hash = -1
