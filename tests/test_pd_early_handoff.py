@@ -2126,7 +2126,7 @@ def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason):
         first = asyncio.ensure_future(gen.__anext__())
         await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         _finished(calls, reason=reason)
-        with pytest.raises(RuntimeError, match="before it was scheduled"):
+        with pytest.raises(RuntimeError, match="before its answer was due"):
             await first
 
     asyncio.run(go())

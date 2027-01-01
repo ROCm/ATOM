@@ -277,13 +277,14 @@ def test_the_answer_names_the_last_stage(monkeypatch, last_pass, stages):
     }
 
 
-def _receive(monkeypatch, *, offered, landing=False):
+def _receive(monkeypatch, *, offered, landing=None):
     """A decode asks eight stages; its worker and the write requests it sent."""
     c = decode_worker((ctypes.c_ubyte * 48)())
     c._landing_spec = None
     if landing:
         c._landing = MagicMock()
         c._landing.advertise.return_value = None
+        c._landing_spec = SimpleNamespace(supports_chunks=landing == "chunks")
     params = {
         "chunked_transfer": True,
         "transfer_id": "xfer-a",
@@ -304,7 +305,12 @@ def _receive(monkeypatch, *, offered, landing=False):
 
 @pytest.mark.parametrize(
     "offered, landing, asks",
-    [(True, False, True), (False, False, False), (True, True, 0)],
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, "chunks", False),
+        (True, "whole prompts", True),  # this one does not land
+    ],
 )
 def test_a_decode_asks_for_the_last_stages_handoff_where_p_offers_it(
     monkeypatch, offered, landing, asks
@@ -869,8 +875,9 @@ def test_a_cancellation_during_a_front_stages_last_write_is_no_success():
     c._notify_transfer_result.assert_called_once_with(request, success=False)
 
 
+@pytest.mark.parametrize("composite", [False, True])
 def test_a_prompt_handed_over_is_not_preempted_while_its_last_pass_is_out(
-    monkeypatch, seq_factory
+    monkeypatch, seq_factory, composite
 ):
     """The stages may have sent it, and its claim gone, before the head has it back."""
     p = _producer(monkeypatch, 24)
@@ -878,8 +885,13 @@ def test_a_prompt_handed_over_is_not_preempted_while_its_last_pass_is_out(
     p.update_state_after_alloc(seq)
     _pass(p, (seq, 16))
     p.send_finished(seq.id)
+    connector = p
+    if composite:
+        connector = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+        tier = SimpleNamespace(is_offload=True, should_defer_free=lambda _: False)
+        connector._connectors = [p, tier]
     sched = Scheduler.__new__(Scheduler)
-    sched.is_deferred_out, sched.kv_connector = False, p
+    sched.is_deferred_out, sched.kv_connector = False, connector
     sched._inflight_token_block = {seq.id}
     assert not sched._is_preemptable(seq)
     sched._inflight_token_block = set()

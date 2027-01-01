@@ -6125,8 +6125,9 @@ class Scheduler:
 
     def _is_preemptable(self, seq: Sequence) -> bool:
         # A deferred hold is still in flight: preempting would strip its
-        # placeholder while the forward that fills it has already run. (Under
-        # PP the in-flight set is checked by each caller, as before.)
+        # placeholder while the forward that fills it has already run. Under PP a
+        # source handed over with its last pass may have lost its send claim while
+        # that pass is still out (`holds_inflight_source`).
         if seq.id in self._inflight_token_block and (
             self.is_deferred_out
             or (
@@ -6469,7 +6470,7 @@ class Scheduler:
     def _tell_connector_of_pass(self, hook: str) -> None:
         """Head: one pass more, or less, in the pipeline (a P/D producer answers by the
         number in front of a prompt's last pass)."""
-        note = getattr(getattr(self, "kv_connector", None), hook, None)
+        note = getattr(self.kv_connector, hook, None)
         if callable(note):
             note()
 

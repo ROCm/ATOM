@@ -1402,7 +1402,7 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
                     token_queue.put_nowait(item)  # line 2's
                     return
                 raise RuntimeError(
-                    "P/D early handoff: prefill ended before it was scheduled "
+                    "P/D early handoff: prefill ended before its answer was due "
                     f"({reason})"
                 )
     except BaseException:
@@ -1416,8 +1416,8 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
 
 
 class _EarlyPrefill:
-    """A prefill whose answer (HTTP line 1, or Generate's handoff chunk) left
-    when P scheduled it, until the engine ends it."""
+    """A prefill whose answer (HTTP line 1, or Generate's handoff chunk) has
+    left, until the engine ends it."""
 
     def __init__(
         self,

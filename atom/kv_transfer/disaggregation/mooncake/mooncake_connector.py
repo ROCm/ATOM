@@ -3232,9 +3232,13 @@ class MooncakeConnector(KVConnectorBase):
                 "consumer_dcp_rank": self.dcp_rank,
                 "consumer_dcp_interleave": self.dcp_interleave_size,
             }
-            # A landing receive settles stage by stage in a receiver that knows of no
-            # such stages.
-            from_last_stage = meta.handoff_from_last_stage and self._landing is None
+            # KV landing (see landing.py): settles stage by stage in a receiver that
+            # knows of no last stage's handoff.
+            landing, spec = self._landing, self._landing_spec
+            lands = landing is not None and (
+                not meta.chunked_transfer or (spec is not None and spec.supports_chunks)
+            )
+            from_last_stage = meta.handoff_from_last_stage and not lands
             if from_last_stage:
                 request_body["handoff_from_last_stage"] = True
 
@@ -3307,27 +3311,14 @@ class MooncakeConnector(KVConnectorBase):
                 )
                 stage_addrs[stage] = make_zmq_path("tcp", meta.remote_host, remote_port)
             # KV landing: each stage gets its own write request carrying the
-            # landing partition it may write (see landing.py).
+            # landing partition it may write.
             stage_requests: dict[int, bytes] = {}
-            landing = self._landing
-            if landing is not None and (
-                not meta.chunked_transfer
-                or (
-                    self._landing_spec is not None
-                    and self._landing_spec.supports_chunks
-                )
-            ):
+            if lands:
                 for stage, addr in stage_addrs.items():
                     advertised = landing.advertise(addr, remote_pp_size)
                     if advertised is not None:
-                        if (
-                            self._landing_spec is not None
-                            and self._landing_spec.wire_layout != TOKEN_UNITS
-                        ):
-                            advertised = {
-                                **advertised,
-                                "layout": self._landing_spec.wire_layout,
-                            }
+                        if spec is not None and spec.wire_layout != TOKEN_UNITS:
+                            advertised = {**advertised, "layout": spec.wire_layout}
                         stage_requests[stage] = msgpack.dumps(
                             {**request_body, "mla_landing": advertised}
                         )
