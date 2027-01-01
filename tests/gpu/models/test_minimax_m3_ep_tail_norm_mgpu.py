@@ -26,15 +26,8 @@ import torch
 
 WORLD = 4
 
-if not torch.cuda.is_available() or torch.cuda.device_count() < WORLD:
-    pytest.skip(f"needs {WORLD} GPUs", allow_module_level=True)
-
-from aiter.jit.utils.chip_info import get_gfx_runtime
-
-if get_gfx_runtime() != "gfx1250":
-    pytest.skip("the EP combine tail kernels are gfx1250's", allow_module_level=True)
-
-pytest.importorskip("mori.cco")
+# the EP combine tail kernels are gfx1250's; one process sees the 4 GPUs
+pytestmark = [pytest.mark.arch("gfx1250"), pytest.mark.multi_gpu(WORLD)]
 
 H, TOPK, EPS = 6144, 4, 1e-6
 SLOT = H * 2 + 512
@@ -209,8 +202,12 @@ def _worker(rank, port, result):
     dist.destroy_process_group()
 
 
-def test_fused_matches_plain_tail_and_norm_on_four_ranks():
+@pytest.mark.parametrize("early_push", ["0", "1"])
+def test_fused_matches_plain_tail_and_norm_on_four_ranks(monkeypatch, early_push):
     import torch.multiprocessing as mp
+
+    # the spawned ranks inherit it (ATOM_M3_EP_TAIL_EARLY_PUSH: the barrier's push first)
+    monkeypatch.setenv("ATOM_M3_EP_TAIL_EARLY_PUSH", early_push)
 
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

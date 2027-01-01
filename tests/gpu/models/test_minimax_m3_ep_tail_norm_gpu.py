@@ -21,17 +21,9 @@ import types
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip(
-        "runs the gfx1250 EP combine tail kernel; needs a GPU", allow_module_level=True
-    )
-
-from aiter.jit.utils.chip_info import get_gfx_runtime
-
-if get_gfx_runtime() != "gfx1250":
-    pytest.skip("the EP combine tail kernels are gfx1250's", allow_module_level=True)
-
 from atom.models.minimax_m3.mono.gfx1250 import ep_combine_tail as T
+
+pytestmark = pytest.mark.arch("gfx1250")  # the EP combine tail kernels are gfx1250's
 
 
 def tp1_gemma_rms_norm_mxfp8(x, res, w, eps):
@@ -104,9 +96,17 @@ def combined(c):
     return (out.float() + c.add.float()).bfloat16()
 
 
-def unfused(c):
+def gemma_rmsnorm_mxfp8(x, res, w, eps):
+    """The TP 1 MXFP8 input norm this base serves, and the paired op's fallback
+    (``minimax_m3_ep_tail_input_norm``): ATOM's Triton gemma_rmsnorm_mxfp8."""
+    from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8 as norm
+
+    return norm(x, w, eps, res)
+
+
+def unfused(c, norm=tp1_gemma_rms_norm_mxfp8):
     """The combine tail's output, then the TP 1 input norm (production's two launches)."""
-    return tp1_gemma_rms_norm_mxfp8(combined(c), c.res, c.w, EPS)
+    return norm(combined(c), c.res, c.w, EPS)
 
 
 def fused(c):
@@ -127,11 +127,16 @@ def deq(q, qs):
     return (vals * torch.exp2(qs.double() - 127.0)[..., None]).view(q.shape[0], -1)
 
 
+@pytest.mark.parametrize(
+    "norm",
+    [tp1_gemma_rms_norm_mxfp8, gemma_rmsnorm_mxfp8],
+    ids=["fused_qk_rmsnorm_group_quant", "gemma_rmsnorm_mxfp8"],
+)
 @pytest.mark.parametrize("scale", [1.0, 2.5])
 @pytest.mark.parametrize("n", [1, 8, 16, 33, 64, 80, 96, 112, 128, 200])
-def test_fused_matches_the_two_launches(n, scale):
+def test_fused_matches_the_two_launches(n, scale, norm):
     c = make_case(n, scale, seed=n * 11 + int(scale * 2))
-    rq, rqs, rres = unfused(c)
+    rq, rqs, rres = unfused(c, norm)
     q, qs, ro = fused(c)
 
     # the residual stream: byte-exact
@@ -178,11 +183,15 @@ def test_zero_rows_launch_writes_nothing():
     assert (q == 0x7F).all() and (qs == 0x7F).all() and (ro == -3.0).all()
 
 
-def test_production_builds_compile():
-    """The builds production launches, each behind the cross-device barrier: the plain tail and the fused one.
-    The tests above build the fused launch without the barrier, so this is what traces ``_arrive_and_wait``.
-    Compile-only (no peers on one GPU): nothing runs."""
+@pytest.mark.parametrize("early_push", ["0", "1"])
+def test_production_builds_compile(monkeypatch, early_push):
+    """The builds production launches, each behind the cross-device barrier: the plain tail and the fused one,
+    with and without ATOM_M3_EP_TAIL_EARLY_PUSH. The tests above build the fused launch without the barrier, so
+    this is what traces ``_arrive_and_wait``. Compile-only (no peers on one GPU): nothing runs.
+    """
     from atom.mono.runtime.compile import compile_only
+
+    monkeypatch.setenv("ATOM_M3_EP_TAIL_EARLY_PUSH", early_push)
 
     c = make_case(8, 2.5, seed=7)
     q = torch.empty(c.n, H, dtype=torch.uint8, device="cuda")
