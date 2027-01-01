@@ -3882,7 +3882,7 @@ class Scheduler:
             if not self.step_limit.admits(
                 self, scheduled_seqs, num_scheduled_tokens, start + chunk
             ) and not self._runs_no_prefill(seq):
-                self.step_limit.held = seq
+                self.step_limit.held = seq.id
                 self.waiting.appendleft(seq)
                 break
 
@@ -5892,8 +5892,9 @@ class Scheduler:
         hbs = bm.hash_block_size
         parked = 0
         head = list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN))
-        if self.step_limit.held in head:
-            head = head[: head.index(self.step_limit.held) + 1]
+        ids = [seq.id for seq in head]
+        if self.step_limit.held in ids:
+            head = head[: ids.index(self.step_limit.held) + 1]
         for seq in head:
             if parked >= self._EARLY_LOAD_PER_TICK:
                 break

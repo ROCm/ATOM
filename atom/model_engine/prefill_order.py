@@ -524,9 +524,9 @@ class ContextCap:
 
     def __init__(self, tokens: int = 0) -> None:
         self.tokens = tokens
-        # The waiting request that admission last stopped at. No early load starts
-        # behind it: once done it would go first, and take its room again.
-        self.held: Sequence | None = None
+        # The id of the waiting request that admission last stopped at. No early load
+        # starts behind it: once done it would go first, and take its room again.
+        self.held: int | None = None
 
     def fits(
         self,
