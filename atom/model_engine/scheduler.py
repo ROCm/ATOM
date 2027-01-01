@@ -1791,9 +1791,14 @@ class Scheduler:
         walk = self._admission_walk(budget, pending)
         pending += sum(chunk for _, _, chunk in walk.admitted)
         prefillable = prefillable or walk.is_prefillable
+        ends = [start + chunk for _, start, chunk in walk.admitted]
+        # Not those that the step limit leaves out: the initial ramp goes on while
+        # there are fresh ones.
+        while ends and not self.step_limit.admits(self, {}, [], *ends):
+            ends.pop()
         if pending >= budget:
-            return True, budget, len(walk.admitted), False
-        return prefillable, pending, len(walk.admitted), walk.is_budget_stopped
+            return True, budget, len(ends), False
+        return prefillable, pending, len(ends), walk.is_budget_stopped
 
     def _partial_prefill_chunks(self, budget: int) -> list[tuple[int, int]]:
         """`(start, chunk)` of each partial prefill Phase 1 would resume this
@@ -3877,6 +3882,7 @@ class Scheduler:
             if not self.step_limit.admits(
                 self, scheduled_seqs, num_scheduled_tokens, start + chunk
             ) and not self._runs_no_prefill(seq):
+                self.step_limit.held = seq
                 self.waiting.appendleft(seq)
                 break
 
@@ -5885,7 +5891,10 @@ class Scheduler:
         chunk = int(self.kv_connector.chunk_size or 0)
         hbs = bm.hash_block_size
         parked = 0
-        for seq in list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN)):
+        head = list(itertools.islice(self.waiting, 0, self._EARLY_LOAD_SCAN))
+        if self.step_limit.held in head:
+            head = head[: head.index(self.step_limit.held) + 1]
+        for seq in head:
             if parked >= self._EARLY_LOAD_PER_TICK:
                 break
             if not self._early_load_candidate(seq, state):

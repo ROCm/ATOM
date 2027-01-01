@@ -487,7 +487,13 @@ class ShortestFirstAdmission(ArrivalOrder):
                     break
                 resume = cached_blocks * bm.hash_block_size
                 if seq.offload_joint.kv_prefix_tokens > resume:
-                    continue  # Phase 2 loads it from the tier first
+                    # Phase 2 loads it from the tier first, or the step limit ends
+                    # Phase 2 there.
+                    if sched.step_limit.admits(
+                        sched, {}, [], *contexts, seq.num_tokens
+                    ):
+                        continue
+                    break
                 if (
                     sched._local_prefill_coalescing
                     and sched._waits_for_inflight_prefix(seq, resume)
@@ -519,6 +525,9 @@ class ContextCap:
 
     def __init__(self, tokens: int = 0) -> None:
         self.tokens = tokens
+        # The waiting request that admission last stopped at. No early load starts
+        # behind it: once done it would go first, and take its room again.
+        self.held: Sequence | None = None
 
     def fits(
         self,

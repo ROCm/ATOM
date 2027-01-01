@@ -729,6 +729,11 @@ def test_no_tokens_are_kept_for_a_head_the_context_cap_leaves_out(
     _prompts(sched, seq_factory, 60, 60)
     sched.block_manager.can_allocate_memoized = lambda seq: 10
     assert _reserve(sched, 256) == 20
+    # Nor behind a tier hit that it leaves out, where Phase 2 ends.
+    (hit,) = _prompts(sched, seq_factory, 200)
+    hit.offload_joint.kv_prefix_tokens = 180
+    sched.waiting.rotate(1)
+    assert _reserve(sched, 256) == 0
 
 
 @pytest.mark.parametrize("receives", [True, False])
@@ -747,6 +752,43 @@ def test_context_cap_lets_receives_start(monkeypatch, seq_factory, receives):
     assert (loads.id in conn.allocs, conn.cancelled) == (receives, [])
     _capped_step(sched)
     assert loads.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_context_cap_weighs_a_waiting_prompt_by_its_first_chunk(
+    monkeypatch, seq_factory
+):
+    monkeypatch.setenv(CAP, "300")
+    sched = _sched(256, long_prefill_token_threshold=128)
+    seqs = _prompts(sched, seq_factory, 1000, 1000)
+    assert _capped_step(sched) == seqs  # 128 + 128
+
+
+def test_no_early_load_starts_behind_a_request_that_waits_for_the_context_cap(
+    monkeypatch, seq_factory
+):
+    """Its own may: it computes nothing yet."""
+    monkeypatch.setenv(CAP, "300")
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    sched = _sched(4096)
+    conn = sched.kv_connector = _Connector()
+    conn.match, conn.ready = (0, False), False  # no lookup has answered yet
+    first, held = _prompts(sched, seq_factory, 300, 300)
+    assert _capped_step(sched) == [first]
+    behind = seq_factory(list(range(50_000, 50_300)))
+    sched.add(behind)
+    conn.match, conn.ready = (200, True), True
+    assert sched._early_load_tier_prefixes() == 1
+    assert held.block_table and not behind.block_table
+
+
+def test_requests_the_context_cap_leaves_out_do_not_keep_the_ramp_going(
+    monkeypatch, seq_factory
+):
+    monkeypatch.setenv(CAP, "450")
+    sched = _sched(4096)
+    _prompts(sched, seq_factory, 200, 200, 200)
+    limits = sched._prefill_limits()
+    assert sched._probe_local_prefill_work(limits) == (True, 600, 2, False)
 
 
 def test_context_cap_is_refused_with_rapidserve(monkeypatch):
