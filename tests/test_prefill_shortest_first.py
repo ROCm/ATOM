@@ -966,6 +966,16 @@ def test_a_drain_gives_no_place_to_what_it_holds(monkeypatch, seq_factory):
     assert _step(sched) == [(begun, 201)]
 
 
+def test_one_whose_prefix_is_being_copied_takes_no_place(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    waits = _add(sched, seq_factory, 20_000, 64)
+    other = _add(sched, seq_factory, 1000, 200)
+    monkeypatch.setattr(
+        sched.block_manager, "shared_prefix_pending", lambda seq: seq is waits
+    )
+    assert _step(sched) == [(other, 200)]
+
+
 def test_a_prompt_that_waits_for_its_checkpoint_leaves_the_step(
     monkeypatch, seq_factory
 ):

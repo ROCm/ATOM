@@ -595,7 +595,9 @@ class ShortestFirstOrder(ArrivalOrder):
     requests of `waiting`.
 
     Seats, state slots and blocks go out by the same key, to loads and to cold
-    requests alike (`_Room`). Phase 2 sees those that got a place and nobody else.
+    requests alike (`_Room`). Phase 2 sees those that got a place and nobody else. No
+    blocks are kept back for a request that finds too few: smaller ones pass it for as
+    long as they keep the pool full, however long it has waited.
 
     A load starts as soon as its lookup has answered and there is room for it."""
 
@@ -881,8 +883,8 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             )
         if sched._muse_admission:
             raise ValueError(
-                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply to Muse Spark, "
-                "whose admission policy picks from the waiting queue itself"
+                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply where the admission "
+                "policy picks from the waiting queue itself (Muse Spark)"
             )
         return ShortestFirstOrder(credit)
     elif rows == 0:

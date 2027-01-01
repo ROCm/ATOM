@@ -144,8 +144,9 @@ credit for its wait, and gives out seats, state slots, blocks and tier loads by 
 same key. It reads the tier's answers for the head of `waiting` before anybody takes
 tokens. With the Store that holds nothing up: an answer pins no chunk, and a lookup
 never blocks the scheduler thread. Early loads are outside it: they start in queue
-order. Startup refuses it beside the switches of another order, and without the
-`mooncake_store` connector.
+order. It keeps no blocks back for a request that finds too few, so smaller ones can
+pass that one without a bound while the pool is full. Startup refuses it beside the
+switches of another order, and without the `mooncake_store` connector.
 
 `ShortFirstOrder`'s order is:
 
