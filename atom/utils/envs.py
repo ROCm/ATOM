@@ -1903,7 +1903,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate, the short-first prefill order, the
     # shortest-first sort and the partial-reserve count;
-    # `BlockManager.can_allocate_memoized`).
+    # `BlockManager.can_allocate_memoized`) and the reservations of
+    # ATOM_POOL_RESERVE_PASSES (`BlockManager.cached_prefix_blocks`).
     # "0" re-walks every tick.
     "ATOM_PREFIX_WALK_MEMO": lambda: os.getenv("ATOM_PREFIX_WALK_MEMO", "1") == "1",
     # Hash the prompt block chain in the frontend and ship it to the engine.

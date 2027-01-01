@@ -2045,9 +2045,10 @@ class BlockManager:
 
         The walk is reused while nothing it read moved: no `watched` hash was
         evicted or remapped to another block (`_note_index_change`; more than
-        `_RECENT_INDEX_CHANGES` since the last check re-walks), no
-        `clear_cache`, the first miss still resolves the same (a hit only grows
-        by a publish of that hash), and token count and seed are unchanged.
+        `_RECENT_INDEX_CHANGES` since the last check re-walks), nobody cleared
+        the pool's index (`index_clears`), the first miss still resolves the same
+        (a hit only grows by a publish of that hash), and token count and seed
+        are unchanged.
         `probe`: filled with the fit, as `can_allocate`'s.
         """
         return self._evaluate(seq, self._memoised_walk_of(), False, None, probe)

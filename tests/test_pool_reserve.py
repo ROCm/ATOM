@@ -292,6 +292,10 @@ def test_two_that_cannot_resume_from_what_they_hold_do_not_deadlock(
         put(b.bm, i, 24)
         resumes_at[seq.id] = 0
         b.sched.add(seq)
+    b.hold_admission()
+    # The prefill delayer only asks: that takes nothing from them.
+    assert not b.sched._can_admit_head_prefill(b.sched._prefill_limits())
+    assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 48
     b.step()
     b.hold_admission()
     # One was refused. It reserves again, but holds nothing.
@@ -375,6 +379,18 @@ def test_a_drain_takes_back_what_waiting_requests_hold(make):
     assert b.kv.num_used == 0
     b.sched.admission_closed = False
     b.run(seq)
+
+
+def test_a_drain_leaves_a_preempted_request_its_reservation(make):
+    _, b = make()
+    preempted, fresh = request(1, 10), request(2, 10)
+    preempted.append_token(7)
+    b.sched.add(preempted)
+    b.sched.add(fresh)
+    b.hold_admission()
+    assert reserved(b, [preempted, fresh]) == [0, 1]
+    assert not _pause(_engine(b.sched), mode="drain")["drained"]
+    assert reserved(b, [preempted, fresh]) == [0]
 
 
 @pytest.mark.parametrize(
