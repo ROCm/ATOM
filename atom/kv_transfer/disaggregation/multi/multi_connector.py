@@ -527,6 +527,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             if callable(bind):
                 bind(block_manager)
 
+    def ask_tier_again(self, seq: Any) -> bool:
+        """Have the offload tier look `seq`'s prefix up anew."""
+        ask = getattr(self._prefetch_tier(), "ask_tier_again", None)
+        if not callable(ask) or not ask(seq):
+            return False
+        self._load_winner.pop(seq.id, None)
+        return True
+
     def lookup_pending(self, seq: Any) -> bool:
         """True while any sub's external-tier lookup for `seq` is in flight."""
         return any(c.lookup_pending(seq) for c in self._connectors)

@@ -248,6 +248,11 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         Store's)."""
         self._impl.close()
 
+    def ask_tier_again(self, seq) -> bool:
+        """Have a waiting request's lookup sent anew; False where no tier can."""
+        callback = getattr(self._impl, "ask_tier_again", None)
+        return bool(callback(seq)) if callable(callback) else False
+
     def can_detach_lookup(self, seq, num_hbm_tokens: int) -> bool:
         callback = getattr(self._impl, "can_detach_lookup", None)
         return bool(callback(seq, num_hbm_tokens)) if callable(callback) else False

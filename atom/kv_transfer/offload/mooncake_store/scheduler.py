@@ -824,6 +824,35 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             ):
                 offered += 1
 
+    def ask_tier_again(self, seq: Any) -> bool:
+        """Drop the answer held for `seq`, which still waits unadmitted, and send its
+        lookup anew. False, changing nothing, when it has no answer to drop: its lookup
+        is out, or its load is.
+
+        A prompt that arrives while the turn before it is being stored is told of the
+        prefix before that one, and the memo keeps the answer for as long as the
+        request waits. A Store answer pins nothing, so there is nothing to give back.
+        """
+        sid = str(seq.id)
+        client = self._lookup_client
+        held = self._lookup_results.get(sid)
+        if (
+            not self._do_load
+            or client is None
+            or sid in self._active_load_operations
+            or (held is not None and held[0] is not seq)
+            or sid in client.pending_ids()
+        ):
+            return False
+        self.cancel_pending_load(seq)
+        self._lookup_results.pop(sid, None)
+        self._forget_tier_hit(sid)
+        self._lookup_defer_since.pop(sid, None)
+        self._perf_bump("lookup_asked_again")
+        # Not taken (a full queue): admission then asks by itself, as for a new request.
+        client.submit(self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq))
+        return True
+
     def _lookup_starting(self, sid: str) -> None:
         # Stamped before asking: the lease runs from the master's answer.
         self._looked_up_at[sid] = time.monotonic()

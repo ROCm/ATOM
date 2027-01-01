@@ -37,6 +37,11 @@ class _Tier(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     def __init__(self):
         self.hits = {}
         self.silent = set()
+        self.asked_again = []
+
+    def ask_tier_again(self, seq):
+        self.asked_again.append(seq)
+        return True
 
     def held_tier_hit(self, seq):
         return 0
@@ -450,11 +455,134 @@ def test_every_request_is_computed_once(
     assert got == {i: left for i, (_, left) in todo.items()}
 
 
-def test_every_request_runs(monkeypatch, seq_factory):
-    """Random loads and cold prompts, tier hits that grow while they wait: everything
-    is computed once and nobody stays behind."""
-    rng = random.Random(1)
+AHEAD = "ATOM_PREFILL_LOAD_AHEAD_TOKENS"
+
+
+def _pass_time(monkeypatch, seconds):
+    now = time.time() + seconds
+    monkeypatch.setattr(time, "time", lambda: now)
+
+
+def test_a_load_waits_until_its_turn_is_near(monkeypatch, seq_factory):
+    """600 tokens in front of it and loads start 300 ahead: nothing is taken for `b`
+    until enough of `a` is done, and it goes as soon as it has landed."""
+    monkeypatch.setenv(AHEAD, "300")
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 1112, age=900.0)
+    sched.prefill_order.credit = 1.0  # `a` stays in front
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 1064, hit=1000)
+    for _ in range(2):
+        assert _step(sched) == [(a, 256)]
+        assert b.status == SequenceStatus.WAITING and not b.block_table
+        assert b.tier_asked
+    assert _step(sched) == [(a, 256)]  # 344 of `a` were left before it, 88 after it
+    assert b.status == SequenceStatus.WAITING
+    assert _step(sched) == [(a, 88)]
+    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    _land(sched, b)
+    assert _step(sched) == [(b, 64)]
+
+
+def test_far_loads_leave_their_seats_to_others(monkeypatch, seq_factory):
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _sched(monkeypatch, max_num_seqs=8)
+    loads = _loads(sched, seq_factory, [10_000 * i for i in range(1, 7)])
+    _step(sched)
+    # 64 tokens are left of each: the third has 128 in front of it.
+    assert _loading(loads) == loads[:2]
+
+
+def test_a_request_without_room_holds_no_load_back(monkeypatch, seq_factory):
+    """The first in line finds no blocks, and its tokens are more than the distance
+    loads start at: those behind it load all the same."""
+    monkeypatch.setenv(AHEAD, "300")
+    sched = _sched(monkeypatch, num_kvcache_blocks=700)
+    held = _loads(sched, seq_factory, [10_000], land=False, asked=False)
+    _step(sched)
+    assert _loading(held) == held
+    big = _add(sched, seq_factory, 20_000, 2400, age=900.0)
+    sched.prefill_order.credit = 10.0
+    late = _loads(sched, seq_factory, [40_000], asked=False)
+    _step(sched)
+    assert big.status == SequenceStatus.WAITING and not big.block_table
+    assert _loading(late) == late
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_an_old_answer_is_asked_for_again(monkeypatch, seq_factory, cold):
+    """The turn before was still being stored when `b` came."""
+    monkeypatch.setenv(AHEAD, "4000")
+    monkeypatch.setenv("ATOM_PREFILL_LOOKUP_STALE_S", "2")
+    sched = _sched(monkeypatch, max_num_seqs=2)
+    monkeypatch.setattr(sched.prefill_order, "WORTH", 64)
+    a = _add(sched, seq_factory, 1000, 1024, age=5.0)
+    sched.prefill_order.credit = 1000.0
+    assert _step(sched) == [(a, 256)]
+    tier = sched.kv_connector
+    b = _add(sched, seq_factory, 20_000, 2048, hit=0 if cold else 400)
+    b.arrive_time = a.arrive_time + 0.001
+    # No seat for it: the second one is the last, and `a` runs in the first.
+    monkeypatch.setattr(sched, "max_num_seqs", 1)
+    assert _step(sched) == [(a, 256)]
+    assert b.tier_asked and tier.asked_again == []
+    tier.hits[b.id] = 2000
+    assert _step(sched) == [(a, 256)]  # still fresh
+    assert tier.asked_again == []
+    _pass_time(monkeypatch, 3.0)
+    monkeypatch.setattr(sched, "max_num_seqs", 2)
+    tier.silent.add(b.id)
+    assert _step(sched) == [(a, 256)]
+    assert tier.asked_again == [b] and not b.tier_asked
+    assert b.status == SequenceStatus.WAITING and not b.block_table
+    tier.silent.clear()
+    _step(sched)
+    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    _land(sched, b)
+    assert _step(sched) == [(b, 48)]
+    assert tier.asked_again == [b]
+
+
+def test_without_a_connector_nobody_is_asked_again(monkeypatch, seq_factory):
+    """A long prompt near its turn, on a server that has no tier to ask."""
+    monkeypatch.setenv(AHEAD, "4000")
+    sched = _sched(monkeypatch)
+    sched.kv_connector = None
+    a = _add(sched, seq_factory, 1000, 2048)
+    assert _step(sched) == [(a, 256)]
+
+
+def test_what_a_new_answer_cannot_save_is_not_asked_for(monkeypatch, seq_factory):
+    monkeypatch.setenv(AHEAD, "4000")
+    sched = _sched(monkeypatch)
+    b = _add(sched, seq_factory, 20_000, 1064, hit=1000)  # 64 left, under WORTH
+    sched._query_connector_prefill_match(b, skip=False)
+    _step(sched)
+    assert sched.kv_connector.asked_again == []
+    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_off_a_load_starts_at_once_and_nothing_is_asked_again(monkeypatch, seq_factory):
+    monkeypatch.delenv(AHEAD, raising=False)
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 3000, age=900.0)
+    sched.prefill_order.credit = 1.0
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 3000, hit=1000)
+    assert _step(sched) == [(a, 256)]
+    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert sched.kv_connector.asked_again == []
+
+
+@pytest.mark.parametrize("ahead", ["1", "200", "1000"])
+def test_every_request_runs_whatever_the_distance(monkeypatch, seq_factory, ahead):
+    """Random loads and cold prompts, answers that grow old and longer: everything is
+    computed once and nobody stays behind."""
+    monkeypatch.setenv(AHEAD, ahead)
+    monkeypatch.setenv("ATOM_PREFILL_LOOKUP_STALE_S", "0.5")
+    rng = random.Random(int(ahead))
     sched = _sched(monkeypatch, credit="100", max_num_seqs=6, num_kvcache_blocks=1500)
+    monkeypatch.setattr(sched.prefill_order, "WORTH", 8)
     clock = [time.time()]
     monkeypatch.setattr(time, "time", lambda: clock[0])
     tier, todo, computed, loading = sched.kv_connector, {}, {}, {}
@@ -487,3 +615,4 @@ def test_every_request_runs(monkeypatch, seq_factory):
         if step > 300 and not todo:
             break
     assert not todo
+    assert tier.asked_again

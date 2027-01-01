@@ -589,14 +589,28 @@ class ShortestFirstOrder(ArrivalOrder):
     requests alike (`_Room`), and whoever finds none stands behind everybody who can
     run: Phase 2 ends at the first request it cannot admit.
 
-    A load starts as soon as its lookup has answered and there is room for it."""
+    With `ahead` a load starts only once less than that many tokens of prefill go
+    before its request. A load takes a fraction of a second and a loaded request
+    keeps a seat, a state slot and its blocks for as long as it waits. What it
+    loaded also ages: a turn that follows the one before it within seconds is
+    answered while that one is still being stored, and would compute again what the
+    tier holds long before its turn. So a request that near its turn whose answer
+    is older than `stale` seconds is asked about once more first, loads and cold
+    prompts alike."""
 
     SCAN = 256
-    # Tier answers read in one step.
+    # Tier answers read in one step, and lookups sent anew in one.
     ASKS = 32
+    AGAIN = 8
+    # Tokens a new answer has to be able to save.
+    WORTH = 1024
 
-    def __init__(self, credit: float) -> None:
+    def __init__(self, credit: float, ahead: int = 0, stale: float = 2.0) -> None:
         self.credit = credit
+        self.ahead = ahead
+        self.stale = stale
+        # When the tier's answer for each request of `waiting` was read.
+        self._answered: dict[int, float] = {}
         self._deferred: list[Sequence] = []
         # Of the step under way: its time, the best key in it, who has a place, and
         # the tokens nobody with a place needs.
@@ -630,7 +644,7 @@ class ShortestFirstOrder(ArrivalOrder):
                     partials.append((self._key(seq, left), i, left, seq))
             partials.sort()
         self._best = partials[0][0] if partials else None
-        ahead, self.phase2_heads, tokens = self._order_waiting(sched)
+        ahead, self.phase2_heads, tokens = self._order_waiting(sched, partials)
         self._spare = (
             budget
             - num_batched_tokens
@@ -670,6 +684,7 @@ class ShortestFirstOrder(ArrivalOrder):
     def passes_over(
         self, sched: Scheduler, seq: Sequence, needs_remote_load: bool
     ) -> bool:
+        self._answered[seq.id] = self._now
         if needs_remote_load or self._best is None or seq.id in self._placed:
             return False
         left = self._left(sched, seq)
@@ -692,7 +707,25 @@ class ShortestFirstOrder(ArrivalOrder):
         ):
             self._asks -= 1
             sched._query_connector_prefill_match(seq, skip=False)
+            self._answered[seq.id] = self._now
         return self._left(sched, seq)
+
+    def _ask_again(self, sched: Scheduler, seq: Sequence, tokens: int) -> bool:
+        """Send the lookup of `seq`, near its turn, anew if its answer is old and a
+        longer one would save something; it then has no answer until that is in."""
+        answered = self._answered.get(seq.id, -math.inf)
+        if (
+            sched.kv_connector is None
+            or self._again <= 0
+            or tokens < self.WORTH
+            or self._now - answered <= self.stale
+            or not sched.kv_connector.ask_tier_again(seq)
+        ):
+            return False
+        self._again -= 1
+        self._answered.pop(seq.id, None)
+        seq.tier_asked = False
+        return True
 
     def _left(self, sched: Scheduler, seq: Sequence) -> int | None:
         """Tokens `seq` will compute if it is admitted now; None while the tier may
@@ -710,7 +743,9 @@ class ShortestFirstOrder(ArrivalOrder):
             return None
         return seq.num_tokens - bm.replay_start(seq, hit, hit=True)
 
-    def _order_waiting(self, sched: Scheduler) -> tuple[int, int, int]:
+    def _order_waiting(
+        self, sched: Scheduler, partials: list[tuple[float, int, int, Sequence]]
+    ) -> tuple[int, int, int]:
         """Put the head of `waiting` in this step's order. Returns how many requests
         Phase 2 has to see before the prompts in progress run, how many it may see at
         all, and the tokens of those among the first that have a number.
@@ -720,7 +755,9 @@ class ShortestFirstOrder(ArrivalOrder):
         request without them in front of it therefore costs the step the tokens of
         every finished load behind it, and with all of them held by finished loads
         nothing would run again. So what is free is given out here, the best key
-        first, and those left without go last, out of Phase 2's reach."""
+        first, and those left without go last, out of Phase 2's reach. So do the
+        loads whose turn is far (`ahead`): `partials`, the prompts in progress, and
+        everybody of a better key count as going before."""
         ended: list[Sequence] = []
         # Each with its key, its place in `waiting` and the tokens it takes: now for
         # those that run, after its load (True) for those that need one first.
@@ -730,7 +767,7 @@ class ShortestFirstOrder(ArrivalOrder):
         parked: list[Sequence] = []
         partial = self._best
         head = list(itertools.islice(sched.waiting, self.SCAN))
-        self._asks = self.ASKS
+        self._asks, self._again = self.ASKS, self.AGAIN
         for i, seq in enumerate(head):
             if (
                 seq.status == SequenceStatus.ABORTED
@@ -760,13 +797,26 @@ class ShortestFirstOrder(ArrivalOrder):
         room = _Room(sched)
         starts: list[Sequence] = []
         blocked: list[Sequence] = []
+        work = sorted(entry[:3] for entry in [*partials, *runs]) if self.ahead else []
+        done = before = 0
         for key, i, left, load, seq in takers:
-            if not room.take(seq, load=load):
-                blocked.append(seq)  # nobody waits for what cannot run
+            while done < len(work) and work[done][0] < key:
+                before += work[done][2]
+                done += 1
+            near = before < self.ahead
+            if near and self._ask_again(sched, seq, left):
+                ask.append(seq)
+            elif load and self.ahead and not near:
+                blocked.append(seq)  # its turn is far: nothing is taken for it yet
+                continue
+            elif not room.take(seq, load=load):
+                blocked.append(seq)
+                continue  # nobody waits for what cannot run
             elif load:
                 starts.append(seq)  # takes no tokens: before those that do
             else:
                 runs.append((key, i, left, seq))
+            before += left
         runs.sort(key=lambda entry: entry[:2])
         first = [entry for entry in runs if partial is None or entry[0] < partial]
         order = ended + starts + [entry[3] for entry in first] + ask
@@ -776,6 +826,9 @@ class ShortestFirstOrder(ArrivalOrder):
         self._placed = {entry[3].id for entry in runs}
         if first:
             self._best = first[0][0]
+        if len(self._answered) > 4 * self.SCAN:
+            here = {seq.id for seq in sched.waiting}
+            self._answered = {i: t for i, t in self._answered.items() if i in here}
         if any(a is not b for a, b in zip(head, order)):
             for _ in head:
                 sched.waiting.popleft()
@@ -831,7 +884,11 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             raise ValueError(
                 "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply to Muse Spark"
             )
-        return ShortestFirstOrder(credit)
+        return ShortestFirstOrder(
+            credit,
+            envs.ATOM_PREFILL_LOAD_AHEAD_TOKENS,
+            envs.ATOM_PREFILL_LOOKUP_STALE_S,
+        )
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1
         # and an offload connector (whose tier resumes and parked remote-KV

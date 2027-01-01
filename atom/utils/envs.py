@@ -272,6 +272,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if os.getenv("ATOM_PREFILL_SHORTEST_FIRST_CREDIT")
         else None
     ),
+    # With it: a waiting request's tier load starts once less than this many tokens of
+    # prefill go before it, on an answer of the tier not older than the seconds below.
+    # 0: as soon as its lookup answers.
+    "ATOM_PREFILL_LOAD_AHEAD_TOKENS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_LOAD_AHEAD_TOKENS", 0
+    ),
+    "ATOM_PREFILL_LOOKUP_STALE_S": lambda: _finite_float_env(
+        "ATOM_PREFILL_LOOKUP_STALE_S", 2.0, allow_zero=True
+    ),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
