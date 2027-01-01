@@ -1530,6 +1530,21 @@ def test_mega_method_refuses_a_concurrent_shared_stream(atom_modules):
     assert other.allows_concurrent_shared_stream(experts)
 
 
+def _install_mega_config(monkeypatch, *, megakernel: bool, admits=None) -> ModuleType:
+    """Install a plain ModuleType for AITER's megakernel config without
+    MagicMock ``__getattr__`` synthesis."""
+    pkg_name = "aiter.ops.flydsl.kernels.mega_moe_gfx1250"
+    cfg_name = f"{pkg_name}.config"
+    pkg = importlib.import_module(pkg_name)
+    cfg = ModuleType(cfg_name)
+    cfg.read_megakernel = lambda: megakernel
+    if admits is not None:
+        cfg.megakernel_admits_experts = admits
+    monkeypatch.setitem(sys.modules, cfg_name, cfg)
+    monkeypatch.setattr(pkg, "config", cfg, raising=False)
+    return cfg
+
+
 @pytest.mark.parametrize(
     ("is_gfx1250", "mori_v2", "use_mori_kernels", "megakernel", "expected"),
     [
@@ -1555,15 +1570,15 @@ def test_mxfp4_megakernel_disables_concurrent_shared_stream(
     moe_ops = atom_modules.moe
     monkeypatch.setenv("ATOM_MORI_V2", "1" if mori_v2 else "0")
     monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
-    monkeypatch.setattr(
-        "aiter.ops.flydsl.kernels.mega_moe_gfx1250.config.read_megakernel",
-        lambda: megakernel,
-    )
+    monkeypatch.delenv("AITER_MEGAKERNEL_MIN_EXPERTS", raising=False)
+    _install_mega_config(monkeypatch, megakernel=megakernel)
     method = object.__new__(moe_ops.Mxfp4MoEMethod)
     method.is_gfx1250 = is_gfx1250
     method.moe = SimpleNamespace(use_mori_kernels=use_mori_kernels)
     experts = SimpleNamespace(
-        quant_method=method, _online_quant_method_cls=lambda: None
+        quant_method=method,
+        _online_quant_method_cls=lambda: None,
+        global_num_experts=384,
     )
     assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is expected
 
@@ -1577,6 +1592,99 @@ def test_mxfp4_megakernel_disables_concurrent_shared_stream(
     moe.shared_experts.reads_mxfp8_input = lambda: True
     assert moe._use_dual_stream is expected
     assert moe.takes_mxfp8_input() is (not expected)
+
+
+@pytest.mark.parametrize(
+    ("min_experts_env", "global_num_experts", "expected"),
+    [
+        ("384", 128, True),
+        ("384", 383, True),
+        ("384", 384, False),
+        ("384", 448, False),
+        (None, 128, False),
+        ("", 128, False),
+        ("   ", 128, False),
+        ("0", 128, False),
+    ],
+)
+def test_mxfp4_megakernel_min_experts_preserves_dual_stream(
+    monkeypatch,
+    atom_modules,
+    min_experts_env,
+    global_num_experts,
+    expected,
+):
+    """Layers excluded by ``AITER_MEGAKERNEL_MIN_EXPERTS`` (e.g. DSpark draft
+    layers with 128 experts) keep dual-stream shared-expert overlap while
+    admitted layers stay single-stream with fused MXFP8 input quant."""
+    moe_ops = atom_modules.moe
+    monkeypatch.setenv("ATOM_MORI_V2", "1")
+    monkeypatch.setenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
+    if min_experts_env is None:
+        monkeypatch.delenv("AITER_MEGAKERNEL_MIN_EXPERTS", raising=False)
+    else:
+        monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", min_experts_env)
+    _install_mega_config(monkeypatch, megakernel=True)
+    method = object.__new__(moe_ops.Mxfp4MoEMethod)
+    method.is_gfx1250 = True
+    method.moe = SimpleNamespace(use_mori_kernels=True)
+    experts = SimpleNamespace(
+        quant_method=method,
+        _online_quant_method_cls=lambda: None,
+        global_num_experts=global_num_experts,
+    )
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is expected
+
+    parallel = _moe_parallel(monkeypatch, atom_modules, **_DEP4)
+    moe, _ = _v4_moe_built(
+        monkeypatch,
+        atom_modules,
+        parallel=parallel,
+        shared_stream=lambda _: method.allows_concurrent_shared_stream(experts),
+    )
+    moe.shared_experts.reads_mxfp8_input = lambda: True
+    assert moe._use_dual_stream is expected
+    assert moe.takes_mxfp8_input() is (not expected)
+
+
+@pytest.mark.parametrize(
+    ("megakernel", "admitted", "expected"),
+    [
+        (True, True, False),
+        (True, False, True),
+        (False, True, True),
+    ],
+)
+def test_mxfp4_megakernel_delegates_to_aiter_admits_helper(
+    monkeypatch,
+    atom_modules,
+    megakernel,
+    admitted,
+    expected,
+):
+    """When AITER exposes ``megakernel_admits_experts``, ATOM delegates the
+    expert-count admission decision directly to it rather than re-reading
+    ``AITER_MEGAKERNEL_MIN_EXPERTS``."""
+    moe_ops = atom_modules.moe
+    monkeypatch.setenv("ATOM_MORI_V2", "1")
+    monkeypatch.setenv("AITER_MEGAKERNEL_MIN_EXPERTS", "9999")
+    seen = []
+
+    def admits(num_experts: int) -> bool:
+        seen.append(num_experts)
+        return admitted
+
+    _install_mega_config(monkeypatch, megakernel=megakernel, admits=admits)
+    method = object.__new__(moe_ops.Mxfp4MoEMethod)
+    method.is_gfx1250 = True
+    method.moe = SimpleNamespace(use_mori_kernels=True)
+    experts = SimpleNamespace(
+        quant_method=method,
+        _online_quant_method_cls=lambda: None,
+        global_num_experts=128,
+    )
+    assert moe_ops.FusedMoE.allows_concurrent_shared_stream.fget(experts) is expected
+    assert seen == ([128] if megakernel else [])
 
 
 @pytest.mark.parametrize(
