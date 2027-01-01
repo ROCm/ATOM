@@ -32,7 +32,7 @@ from aiter.dist.parallel_state import (
 from torch.profiler import record_function
 
 from atom import extensions, structured_output
-from atom.config import Config, local_device_index, set_current_atom_config
+from atom.config import Config, set_current_atom_config
 from atom.distributed.group_agreement import (
     agree_kv_budget,
     group_agree,
@@ -1164,11 +1164,10 @@ class ModelRunner:
         self.tp_world_size = config.tp_world_size
         self.rank = rank
         self.label = f"Model Runner{rank}/{self.tp_world_size}"
-        # once a machine (its first device), whatever the parallel layout
-        if envs.ATOM_CHECK_AITER_JIT and local_device_index(config, rank) == 0:
+        if envs.ATOM_CHECK_AITER_JIT:
             from atom.utils.aiter_jit_check import check_aiter_jit
 
-            check_aiter_jit()
+            check_aiter_jit(config, rank)
         # Where the paged pool's bytes come from, resolved on first use
         # (`_kv_pool_memory`).
         self._kv_pool_memory_provider = None

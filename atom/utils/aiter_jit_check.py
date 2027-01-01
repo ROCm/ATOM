@@ -10,10 +10,13 @@ the old code, with no error: an OPUS logits module built before it learned an
 output argument silently never wrote that output. A module is reported when it is
 older than its sources (the files its build lists, and the headers beside them):
 than the last commit that touched them in the AITER git checkout, or, for a source
-with uncommitted changes, than that file's mtime. Read-only: nothing is rebuilt,
+with uncommitted changes, than that file's mtime. A commit dates a source, not its
+arrival: a module built before a pull brought in a commit made earlier than the build
+is not reported (file mtimes would catch it, but would flag every module of a JIT dir
+older than a fresh clone). Read-only: nothing is rebuilt,
 moved or changed. An AITER without a git checkout (installed in an image) is not
-checked. Listing the modules' sources and two git calls for all of them share a time
-budget; what it leaves unchecked is counted in the closing log line.
+checked. Listing the modules' sources and the three git calls for all of them share a
+time budget; what it leaves unchecked is counted in the closing log line.
 """
 
 import datetime
@@ -26,7 +29,7 @@ import time
 logger = logging.getLogger("atom")
 
 _HEADERS = (".h", ".hpp", ".cuh", ".inc")
-BUDGET_S = 10.0  # the whole check, both git calls included
+BUDGET_S = 10.0  # the listing and the three git calls
 
 
 def _git(root, args, deadline):
@@ -50,8 +53,8 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
     newest time) of every ``module_*.so`` in `jit_dir` older than its sources in the
     git checkout `root` -- a source's time is its last commit's, or its mtime where it
     has uncommitted changes; `checked` how many of the `total` modules were compared.
-    `srcs_of(name)`: the module's source paths, None if unknown. Everything, the
-    listing included, stops at `budget` seconds."""
+    `srcs_of(name)`: the module's source paths, None if unknown. The listing and the
+    git calls stop at `budget` seconds; comparing their output does not."""
     deadline = time.monotonic() + budget
     sos = sorted(glob.glob(os.path.join(jit_dir, "module_*.so")))
     modules = {}  # name -> (.so path, its sources and the headers beside them)
@@ -80,6 +83,15 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
             return [], 0, len(sos)
         log = None
         top = os.path.realpath(top.strip())
+        # a path outside the checkout would fail the one `git log` for all of them,
+        # and has no commit to date it: a module with no other source is not checked
+        modules = {
+            n: (so, {p for p in ps if p.startswith(top + os.sep)})
+            for n, (so, ps) in modules.items()
+        }
+        modules = {n: m for n, m in modules.items() if m[1]}
+        if not modules:
+            return [], 0, len(sos)
         every = sorted(set().union(*(p for _, p in modules.values())))
         # newest commit time of each path (a file, or a directory: any file under it)
         log = _git(
@@ -117,9 +129,15 @@ def stale_modules(jit_dir, root, srcs_of, budget=BUDGET_S):
     return stale, len(modules), len(sos)
 
 
-def check_aiter_jit():
-    """Warns once about every stale AITER JIT module; returns their names."""
+def check_aiter_jit(config, rank):
+    """Warns once a machine, from its first device's process, about every stale
+    AITER JIT module; returns their names. A config without the pipeline or local
+    rank fields (a test's stand-in) skips it with a debug line."""
     try:
+        from atom.config import local_device_index
+
+        if local_device_index(config, rank) != 0:
+            return []
         import json
 
         from aiter.jit import core
@@ -165,8 +183,8 @@ def check_aiter_jit():
     for name, built, changed in stale:
         logger.warning(
             "AITER JIT module %s was built %s, before its sources last changed (%s): "
-            "it may run old code. Delete %s.so (or set AITER_REBUILD=1) to rebuild it, "
-            "or use a fresh AITER_JIT_DIR.",
+            "it may run old code. Delete %s.so to rebuild it, or use a fresh "
+            "AITER_JIT_DIR.",
             name,
             utc(built),
             utc(changed),
