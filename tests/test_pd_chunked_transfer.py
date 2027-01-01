@@ -940,8 +940,11 @@ def test_mutable_slot_is_sent_once_after_final_metadata():
     c._notify_transfer_result.assert_called_once_with(req, success=True)
 
 
+@pytest.mark.parametrize("last_pass", [False, True])
 @pytest.mark.parametrize("reverse_indexed", [False, True])
-def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_indexed):
+def test_swa_only_pool_transfers_final_relocated_slot(
+    monkeypatch, reverse_indexed, last_pass
+):
     import msgpack
 
     p, state, _, page_src, page_destinations = producer()
@@ -1021,15 +1024,30 @@ def test_swa_only_pool_transfers_final_relocated_slot(monkeypatch, reverse_index
 
     state.slot_index = 0
     state.swa_block_ids = [0]
+    state.last_pass = last_pass
     with ThreadPoolExecutor(1) as pool:
         publish(state, 4)
         future = pool.submit(dispatch, p, request)
         p.transfer_engine.writes.get(timeout=5)
         assert not any(swa_dst)
-        publish(state, 10)
-        p.transfer_engine.writes.get(timeout=5)
-        assert not any(swa_dst)
+        if last_pass:
+            # The prompt's last pass ran with slot 1, not the allocation's slot 0:
+            # its state leaves once its event fires, ahead of the head's handoff.
+            event = Event()
+            state.publish(10, event, state_slot=1)
+            assert event.waiting.wait(5) and not any(swa_dst)
+            event.ready.set()
+        else:
+            publish(state, 10)
+        p.transfer_engine.writes.get(timeout=5)  # the pages
+        if last_pass:
+            for _ in range(500):  # the state write follows, with no handoff yet
+                if p.transfer_engine.writes.qsize():
+                    break
+                time.sleep(0.01)
+        assert any(swa_dst) is last_pass
         assert not future.done()
+        p._notify_transfer_result.assert_not_called()
         state.finish({"first_token_id": 42}, slot_index=1, swa_block_ids=[1])
         future.result(timeout=5)
 

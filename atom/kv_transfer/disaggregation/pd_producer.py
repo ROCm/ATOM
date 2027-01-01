@@ -166,6 +166,12 @@ def hands_over_last_pass() -> bool:
     )
 
 
+def last_stage_notes_first_tokens(config) -> bool:
+    """Whether a pipeline's last stage hands its sampled first tokens to its own
+    connector, which ends a transfer with them."""
+    return hands_over_last_pass() and mooncake_pd_producer_configured(config)
+
+
 def index_staging_pool_size(config) -> int:
     """Slots for one Mooncake producer's send-worker concurrency.
 

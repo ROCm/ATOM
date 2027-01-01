@@ -669,7 +669,7 @@ def test_the_last_stage_tells_its_own_connector_first(ends):
     prompt that goes on sampled, nor one that failed."""
     log = []
     stage = SimpleNamespace(
-        _ends_transfers=ends,
+        _notes_first_tokens=ends,
         runner_mgr=SimpleNamespace(call_func=lambda *call: log.append(call)),
         pp_transport=SimpleNamespace(
             send_completion=lambda ids, out=None: log.append(("completion", ids, out))
@@ -702,7 +702,7 @@ def test_the_last_stage_tells_its_own_connector_first(ends):
         (7, "24", "offload"),
     ],
 )
-def test_which_stage_ends_transfers(monkeypatch, rank, last_pass, role):
+def test_which_stage_notes_first_tokens(monkeypatch, rank, last_pass, role):
     if last_pass is None:
         monkeypatch.delenv(LAST_PASS, raising=False)
     else:
@@ -725,7 +725,7 @@ def test_which_stage_ends_transfers(monkeypatch, rank, last_pass, role):
         hf_config=SimpleNamespace(architectures=["KimiLinearForCausalLM"]),
     )
     stage = pp_engine_core.PPEngineCoreProc(config, "", "")
-    assert stage._ends_transfers == (
+    assert stage._notes_first_tokens == (
         rank == 7 and bool(last_pass) and role != "offload"
     )
 

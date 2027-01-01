@@ -16,10 +16,7 @@ from atom.distributed.pp_transport import (
     PPStageTransport,
     stages_push_load_terminals,
 )
-from atom.kv_transfer.disaggregation.pd_producer import (
-    hands_over_last_pass,
-    mooncake_pd_producer_configured,
-)
+from atom.kv_transfer.disaggregation.pd_producer import last_stage_notes_first_tokens
 from atom.kv_transfer.disaggregation.pp_kv_aggregator import PPKVAggregator
 from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
@@ -50,13 +47,12 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
 
 def report_batch(stage, batch, fwd_out) -> None:
     """Last stage: report a batch it has run to the head, and before that the first
-    tokens sampled in it to this stage's own P/D connector, where that ends a transfer
-    with them (ATOM_PD_EARLY_HANDOFF_LAST_PASS)."""
+    tokens sampled in it to this stage's own connector, where one asks for them."""
     if not batch.produces_output():
         if batch.pp_completion_ack:
             stage.pp_transport.send_completion(batch.req_ids)
         return
-    if getattr(stage, "_ends_transfers", False):
+    if getattr(stage, "_notes_first_tokens", False):
         # Rows in the batch's order, as the head takes them; a request that failed is the
         # head's to end.
         tokens = {
@@ -98,11 +94,8 @@ class PPEngineCoreProc(EngineCore):
         self._in_flight: deque = deque()
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)
-        # The last stage ends a prompt's P/D transfer itself (`report_batch`).
-        self._ends_transfers = (
-            self.is_last
-            and hands_over_last_pass()
-            and mooncake_pd_producer_configured(config)
+        self._notes_first_tokens = self.is_last and last_stage_notes_first_tokens(
+            config
         )
         self._pending_prefix_hash: deque = deque()
         bm = self.scheduler.block_manager
