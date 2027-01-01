@@ -38,6 +38,7 @@ from __future__ import annotations
 import itertools
 import math
 import time
+import weakref
 from typing import TYPE_CHECKING
 
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -105,6 +106,9 @@ class ArrivalOrder:
         """Whether Phase 2 leaves `seq`, whose connector has just answered, for a
         later step: never, in arrival order."""
         return False
+
+    def on_tier_answer(self, seq: Sequence) -> None:
+        """The connector has answered the tier lookup of `seq`."""
 
 
 ARRIVAL_ORDER = ArrivalOrder()
@@ -540,9 +544,11 @@ class _Room:
         self._seats = sched.max_num_seqs - len(sched.running)
         self._loading = sched._num_parked_remote_kv
         self._slots = self._blocks.free_state_groups()
-        others = sched.running or sched._num_parked_remote_kv
-        # Promised in this step, on top of the images'.
-        self._pages = self._blocks.state_image_units(self.IMAGES) if others else 0
+        # Kept back once another request is in the pool or has its place here.
+        self._images = self._blocks.state_image_units(self.IMAGES)
+        self._others = bool(sched.running or sched._num_parked_remote_kv)
+        # Promised in this step.
+        self._pages = 0
 
     def take(self, seq: Sequence, *, load: bool) -> bool:
         """Whether there is room for `seq` beside those that took theirs before."""
@@ -551,8 +557,10 @@ class _Room:
         if seq.has_per_req_cache and self._slots <= 0:
             return False
         need = self._blocks.admission_need(seq)
-        if need < 0 or not self._blocks.admission_fits(self._pages + need):
+        images = self._images if self._others else 0
+        if need < 0 or not self._blocks.admission_fits(images + self._pages + need):
             return False
+        self._others = True
         self._pages += need
         self._slots -= seq.has_per_req_cache
         if load:
@@ -597,6 +605,8 @@ class ShortestFirstOrder(ArrivalOrder):
 
     def __init__(self, credit: float) -> None:
         self.credit = credit
+        # Requests whose tier lookup the connector has answered.
+        self._answers: weakref.WeakSet[Sequence] = weakref.WeakSet()
         self._deferred: list[Sequence] = []
         # Of the step under way: its time, the best key in it, who has a place, and
         # the tokens nobody with a place needs.
@@ -605,6 +615,9 @@ class ShortestFirstOrder(ArrivalOrder):
         self._placed: set[int] = set()
         self._spare = 0
         self._asks = 0
+
+    def on_tier_answer(self, seq: Sequence) -> None:
+        self._answers.add(seq)
 
     def _key(self, seq: Sequence, left: int) -> float:
         return left - self.credit * max(0.0, self._now - seq.arrive_time)
@@ -685,7 +698,7 @@ class ShortestFirstOrder(ArrivalOrder):
         again when the request's turn comes, as for one it left without a seat."""
         if (
             self._asks > 0
-            and not seq.tier_asked
+            and seq not in self._answers
             and sched.kv_connector is not None
             and not sched._is_offload_prefill_resume(seq)
             and sched.kv_connector.lookup_ready(seq)
@@ -697,9 +710,11 @@ class ShortestFirstOrder(ArrivalOrder):
     def _left(self, sched: Scheduler, seq: Sequence) -> int | None:
         """Tokens `seq` will compute if it is admitted now; None while the tier may
         still serve more of it than HBM does, or when the pool has no room."""
-        if sched._is_offload_prefill_resume(seq):
-            return seq.num_tokens - seq.num_cached_tokens
-        if not seq.tier_asked and sched.kv_connector is not None:
+        waiter = sched._tier_waiter_resume(seq)
+        if waiter is not None:
+            # From where the forward starts, below the load's end on a replay.
+            return seq.num_tokens - waiter[1]
+        if seq not in self._answers and sched.kv_connector is not None:
             return None
         bm = sched.block_manager
         blocks = bm.can_allocate_memoized(seq)
@@ -749,7 +764,7 @@ class ShortestFirstOrder(ArrivalOrder):
                     runs.append((key, i, left, seq))
                 else:
                     takers.append((key, i, left, False, seq))
-            elif seq.tier_asked:
+            elif seq in self._answers:
                 # What the tier holds is not to be computed; without room the
                 # difference between a load and a cold request is not known yet.
                 after = max(1, seq.num_tokens - seq.offload_joint.kv_prefix_tokens)

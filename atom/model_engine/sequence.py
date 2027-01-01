@@ -402,8 +402,6 @@ class Sequence:
         # starts `Config.state_replay_tokens` below it and rebuilds the state
         # there (`BlockManager.replay_start`; the forward is a `Replay`).
         self.replays_hit = False
-        # Whether the connector has answered this request's tier lookup.
-        self.tier_asked = False
         # That replay ends past the HBM hit, at LMCache MP's KV-only reach
         # (`OffloadJointRecord.kv_only_tokens`): the connector loads that KV
         # alone first, and once it lands the forward replays below the reach.
