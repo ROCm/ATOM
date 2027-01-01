@@ -151,10 +151,12 @@ class PoolReservations(PrefixCopies):
         anew, whose copy the index then names instead of the one held."""
         for reservation in self._reservations.values():
             seq = reservation.seq
-            # What is being copied is counted apart until it has landed.
-            if seq in self._refused or self.kv.fetch_size(seq.id):
+            if seq in self._refused:
                 continue
             ids = self.block_manager.cached_prefix_blocks(seq)
+            if self.kv.fetch_size(seq.id):
+                # What is being copied is counted apart until it has landed.
+                ids = ids[: len(reservation.held)]
             if ids != reservation.held:
                 ids = list(ids)
                 self.kv.claim_many(ids)

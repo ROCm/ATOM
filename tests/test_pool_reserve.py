@@ -411,6 +411,20 @@ def test_what_is_computed_here_meanwhile_is_held_too(make, asked):
     assert b.run(seq) == [24]
 
 
+def test_what_is_here_stays_held_while_the_rest_is_copied(make):
+    """Another request computes the blocks here anew while the copy is out."""
+    store, b = make()
+    put(store, 1, 24)
+    put(b.bm, 1, 12)
+    b.sched.add(seq := request(1, 24, 2))
+    b.hold_admission(steps=1)
+    assert b.kv.fetch_size(seq.id) == 12
+    put(b.bm, 1, 12)
+    b.bm.poll_shared_fetches()
+    b.kv.prepare(POOL)  # every block nobody holds is evicted
+    assert b.run(seq) == [24]
+
+
 def test_what_is_told_of_it(make, caplog):
     """The pressure line; and the first block nobody holds to the event stream,
     but not of a media-seeded chain. After an abort a copy in flight is still told
