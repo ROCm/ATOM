@@ -1254,7 +1254,7 @@ def _mooncake_producer_endpoint(cfg, sub: dict[str, Any]) -> dict[str, Any]:
 def _early_handoff_endpoint() -> dict[str, Any] | None:
     """This P's chunked-transfer endpoint when it can answer early, else None:
     flag off, no Mooncake producer, multi-node DP, or a core manager that does
-    not learn the DP rank at dispatch (front-end workers, DisaggCoreManager)."""
+    not support early handoff (e.g. DisaggCoreManager)."""
     if _early_handoff_endpoint_cache:
         return _early_handoff_endpoint_cache[0]
     endpoint = None
@@ -1272,6 +1272,14 @@ def _early_handoff_endpoint() -> dict[str, Any] | None:
     return endpoint
 
 
+def _early_answer_address() -> str:
+    """IPC channel for this process's EarlyAnswerListener (per front-end
+    worker under `--api-server-count > 1`)."""
+    endpoint = _early_handoff_endpoint()
+    worker_index = _frontend_stats[1] if _frontend_stats is not None else None
+    return early_answer_address(endpoint["remote_handshake_port"], worker_index)
+
+
 def _early_answers() -> EarlyAnswerListener:
     """Where P's scheduler connectors say an early request was scheduled;
     bound on first use (an early request implies `_early_handoff_endpoint`)."""
@@ -1279,10 +1287,8 @@ def _early_answers() -> EarlyAnswerListener:
         # The HTTP routes' loop and the gRPC server's thread both get here: bound once.
         with _early_answer_listener_lock:
             if not _early_answer_listener:
-                sub = _mooncake_connector(engine.config, "kv_producer")
-                port = sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT)
                 _early_answer_listener.append(
-                    EarlyAnswerListener(early_answer_address(port))
+                    EarlyAnswerListener(_early_answer_address())
                 )
     return _early_answer_listener[0]
 
@@ -1344,6 +1350,7 @@ def _early_handoff_params(
         # Lets the connector allocate before D's write request when P's pool
         # provably keeps room (`_may_allocate_before_d`).
         pd_early_handoff=True,
+        early_answer_address=_early_answer_address(),
     )
     return params
 
@@ -1363,38 +1370,48 @@ def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
 
 
 def _prefill_succeeded(finish_reason: str | None) -> bool:
-    """Whether a finished prefill leg handed its KV off (see
-    `produced_no_handoff`, whose leave reason the engine reports)."""
+    """Whether a finished prefill leg handed its KV off: rejects empty reasons,
+    engine/scheduler failures (`produced_no_handoff`), `FrontendHub._reject`'s
+    `"abort"`, `CoreManager._deliver_terminal_output`'s `"rejected"`, and
+    `server_abort`."""
     reason = finish_reason or ""
     return bool(reason) and not (
-        reason == "aborted"
+        reason in ("abort", "aborted", "rejected")
         or reason.startswith("unschedulable")
         or reason.endswith("_error")
+        or server_abort(reason) is not None
     )
 
 
-async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) -> None:
+async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) -> int:
     """Hold the early answer until P's scheduler schedules the request's
-    prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
-    first and handed its KV off was scheduled, its notice still on the way:
-    answer it, and line 2 follows at once. One that ends otherwise was never
-    prefilled: fail it like a prefill error. The router leaving aborts it."""
+    prefill (`_early_answers` posts `_EARLY_SCHEDULED` with its DP rank). A
+    request that ends first and handed its KV off was scheduled, its notice
+    still on the way: answer it (with the dispatched rank when known, else once
+    the in-flight notice arrives), and line 2 follows at once. One that ends
+    otherwise was never prefilled: fail it like a prefill error. The router
+    leaving aborts it."""
     ended = False
+    finished_item = None
     try:
         while True:
             item = await token_queue.get()
             if item.get(_EARLY_SCHEDULED):
-                return
+                if finished_item is not None:
+                    token_queue.put_nowait(finished_item)
+                return int(item["dp_rank"])
             if item.get("finished", False):
                 ended = True
                 reason = item.get("finish_reason")
-                if _prefill_succeeded(reason):
+                if not _prefill_succeeded(reason):
+                    raise RuntimeError(
+                        "P/D early handoff: prefill ended before it was scheduled "
+                        f"({reason})"
+                    )
+                if seq.pd_routed_dp_rank is not None:
                     token_queue.put_nowait(item)  # line 2's
-                    return
-                raise RuntimeError(
-                    "P/D early handoff: prefill ended before it was scheduled "
-                    f"({reason})"
-                )
+                    return int(seq.pd_routed_dp_rank)
+                finished_item = item
     except BaseException:
         if not ended:
             with contextlib.suppress(Exception):
@@ -1552,8 +1569,10 @@ async def generate_async(
         # Before the submit: P may schedule the request at once.
         _early_answers().expect(
             transfer_id,
-            lambda: loop.call_soon_threadsafe(
-                token_queue.put_nowait, {_EARLY_SCHEDULED: True}
+            lambda dp_rank: call_soon_unless_closed(
+                loop,
+                token_queue.put_nowait,
+                {_EARLY_SCHEDULED: True, "dp_rank": dp_rank},
             ),
         )
         try:
@@ -1563,16 +1582,7 @@ async def generate_async(
             raise
 
     if early_params is not None:
-        dp_rank = seq.pd_routed_dp_rank
-        if dp_rank is None:
-            # Admission happened somewhere that does not report the rank, so
-            # no D could find this source. Fail closed instead of stranding P.
-            _early_answers().forget(transfer_id)
-            with contextlib.suppress(Exception):
-                engine.core_mgr.abort_request(seq.id)
-            engine.io_processor.requests.pop(seq.id, None)
-            raise RuntimeError("P/D early handoff: DP rank unknown at dispatch")
-        await _wait_until_scheduled(seq, token_queue, transfer_id)
+        dp_rank = await _wait_until_scheduled(seq, token_queue, transfer_id)
         response = {
             "text": "",
             "token_ids": new_token_ids(),
@@ -1585,7 +1595,7 @@ async def generate_async(
             "latency": time.time() - timing.started_at,
             "num_cached_tokens": 0,
             "kv_transfer_output_meta_info": _early_handoff_answer(
-                early_params["transfer_id"], int(dp_rank)
+                early_params["transfer_id"], dp_rank
             ),
             # Read by `_nonstream_response` and the gRPC servicer's
             # `_early_prefill`; no response builder copies it.
@@ -1979,6 +1989,9 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
         )
 
 
+_INTERNAL_EARLY_HANDOFF_KEYS = ("pd_early_handoff", "early_answer_address")
+
+
 def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """Refuse handoff metadata no leg can serve, before enqueue or SSE headers.
 
@@ -1989,6 +2002,11 @@ def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """
     if not params:
         return
+    if any(k in params for k in _INTERNAL_EARLY_HANDOFF_KEYS):
+        raise HTTPException(
+            status_code=400,
+            detail="Internal early-handoff keys must not be supplied by callers",
+        )
     if "prompt_token_ids" in params:
         params["prompt_token_ids"] = pack_token_ids(params["prompt_token_ids"])
     _validate_chunked_receive(params)

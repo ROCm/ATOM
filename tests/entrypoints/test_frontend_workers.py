@@ -40,6 +40,7 @@ class _FakeCoreManager:
     engine's output thread drives the callbacks and then flushes."""
 
     max_pool_tokens = 1234
+    reports_dp_rank = True
 
     def __init__(self):
         self.added = []

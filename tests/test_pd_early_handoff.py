@@ -45,10 +45,12 @@ class _AnswerRecorder:
     def __init__(self, address):
         self.address = address
         self.sent = []
+        self.details = []
         self._taken = 0
 
-    def send(self, transfer_id):
+    def send(self, transfer_id, dp_rank, address):
         self.sent.append(transfer_id)
+        self.details.append((transfer_id, dp_rank, address))
 
     def take(self):
         """The answers sent since the last call (what the router relays)."""
@@ -107,6 +109,9 @@ def p_params(transfer_id=TRANSFER, early=True):
     }
     if early:
         params["pd_early_handoff"] = True
+        params["early_answer_address"] = mc.early_answer_address(
+            mc.DEFAULT_HANDSHAKE_PORT
+        )
     return params
 
 
@@ -231,42 +236,77 @@ def test_connector_channel_uses_configured_handshake_port(monkeypatch):
         kv_transfer_config={"kv_role": "kv_producer", "handshake_port": 31520},
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
-        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        parallel_config=SimpleNamespace(data_parallel_size=4, data_parallel_rank=3),
         kv_cache_block_size=4,
         decode_context_parallel_size=1,
         num_kvcache_blocks=100,
     )
     conn = mc.MooncakeConnectorScheduler(config)
     assert conn._early_answer.address == early_answer_address(31520)
-    assert conn._early_answer._socket is None  # opened on the first answer
+    assert conn._early_answer._sockets == {}  # opened on the first answer
+    conn._early_answer = _AnswerRecorder(conn._early_answer.address)
+    seq = SimpleNamespace(
+        id=9,
+        kv_transfer_params={
+            "transfer_id": "t-w2",
+            "early_answer_address": early_answer_address(31520, 2),
+        },
+    )
+    conn._answer(seq)
+    assert conn._early_answer.details == [("t-w2", 3, early_answer_address(31520, 2))]
+    with pytest.raises(KeyError, match="early_answer_address"):
+        conn._answer(SimpleNamespace(id=10, kv_transfer_params={"transfer_id": "t-m"}))
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
     assert mc.MooncakeConnectorScheduler(config)._early_answer is None
 
 
 def test_early_answer_channel_round_trip(monkeypatch, tmp_path):
-    """The real PUSH/PULL pair: an expected answer runs its callback once; an
-    answer nobody expects (any more) is dropped."""
+    """The real PUSH/PULL pair: expected answers carry `(transfer_id, dp_rank)`
+    to their owning address (default or per-worker) once without cross-delivery."""
     import tempfile
     import threading
 
     from atom.kv_transfer.disaggregation.mooncake import early_answer
 
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    address = early_answer.early_answer_address(4242)
-    assert address == f"ipc://{tmp_path}/atom-pd-early-answer-4242"
-    listener = early_answer.EarlyAnswerListener(address)
-    sender = early_answer.EarlyAnswerSender(address)
-    got, done = [], threading.Event()
-    listener.expect("t-1", lambda: (got.append("t-1"), done.set()))
-    listener.expect("t-2", lambda: got.append("t-2"))
-    listener.forget("t-2")
-    sender.send("t-2")  # forgotten: dropped
-    sender.send("t-0")  # never expected: dropped
-    sender.send("t-1")
-    assert done.wait(WAIT_S)
-    sender.send("t-1")  # a repeat runs nothing
+    addrs = [early_answer.early_answer_address(4242, w) for w in (None, 0, 1)]
+    assert addrs == [
+        f"ipc://{tmp_path}/atom-pd-early-answer-4242{s}" for s in ("", "-w0", "-w1")
+    ]
+    listeners = [early_answer.EarlyAnswerListener(a) for a in addrs]
+    sender = early_answer.EarlyAnswerSender(addrs[0])
+    got, done = [[], [], []], [threading.Event() for _ in range(3)]
+    listeners[0].expect("t-1", lambda r: (got[0].append(("t-1", r)), done[0].set()))
+    listeners[0].expect("t-2", lambda r: got[0].append(("t-2", r)))
+    listeners[0].forget("t-2")
+    for i, tid, other in ((1, "t-w0", "t-w1"), (2, "t-w1", "t-w0")):
+        listeners[i].expect(
+            tid, lambda r, i=i, t=tid: (got[i].append((t, r)), done[i].set())
+        )
+        listeners[i].expect(other, lambda r, i=i, t=other: got[i].append((t, r)))
+    for tid, rank, addr in (
+        ("t-2", 0, addrs[0]),
+        ("t-0", 0, addrs[0]),
+        ("t-1", 2, addrs[0]),
+    ):
+        sender.send(tid, rank, addr)  # forgotten / unexpected / expected
+    sock_before = sender._sockets[addrs[0]]
+    sender.send("t-w0", 1, addrs[1])
+    sender.send("t-w1", 3, addrs[2])
+    assert all(e.wait(WAIT_S) for e in done)
+    sender.send("t-1", 2, addrs[0])  # repeat: dropped, reuses cached socket
+    assert sender._sockets[addrs[0]] is sock_before
+    for bad in (
+        early_answer.early_answer_address(4243, 0),
+        f"{addrs[0]}-w",
+        f"{addrs[0]}-wbad",
+        f"{addrs[0]}-w²",
+    ):
+        with pytest.raises(ValueError, match="Unexpected early-answer address"):
+            sender.send("t-x", 0, bad)
     time.sleep(0.1)
-    assert got == ["t-1"]
+    assert got == [[("t-1", 2)], [("t-w0", 1)], [("t-w1", 3)]]
+    assert set(sender._sockets) == set(addrs)
 
 
 def test_a_prompt_over_half_the_pool_still_skips_on_an_idle_pool(
@@ -1546,9 +1586,9 @@ class _Listener:
     def forget(self, transfer_id):
         self.waiting.pop(transfer_id, None)
 
-    def answer(self):
+    def answer(self, dp_rank=2):
         (transfer_id,) = self.waiting
-        self.waiting.pop(transfer_id)()
+        self.waiting.pop(transfer_id)(dp_rank)
 
 
 def _engine(api, monkeypatch, *, rank=2, multinode=False, cfg=None, scheduled=True):
@@ -1564,7 +1604,7 @@ def _engine(api, monkeypatch, *, rank=2, multinode=False, cfg=None, scheduled=Tr
     listener = _Listener()
     monkeypatch.setattr(api, "_early_answer_listener", [listener])
     calls = SimpleNamespace(aborted=[], params=None, callback=None, listener=listener)
-    calls.schedule = listener.answer
+    calls.schedule = lambda: listener.answer(rank)
 
     def preprocess(_prompt, _sampling, stream_callback=None, **kw):
         calls.params = kw["kv_transfer_params"]
@@ -1578,7 +1618,7 @@ def _engine(api, monkeypatch, *, rank=2, multinode=False, cfg=None, scheduled=Tr
             if rank is not None:
                 seqs[0].pd_routed_dp_rank = rank
             if scheduled and listener.waiting:
-                listener.answer()
+                listener.answer(rank)
 
         def abort_request(self, seq_id):
             calls.aborted.append(seq_id)
@@ -1758,23 +1798,34 @@ def test_core_managers_that_do_not_report_the_rank_keep_the_legacy_path(
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
-        from atom.entrypoints.openai.frontend_workers import RemoteCoreManager
+        from atom.entrypoints.openai.frontend_workers import (
+            FrontendHub,
+            RemoteCoreManager,
+        )
         from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 
     assert CoreManager.reports_dp_rank is True
     assert DisaggCoreManager.reports_dp_rank is False
-    assert RemoteCoreManager.reports_dp_rank is False
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
-    for mgr_cls in (DisaggCoreManager, RemoteCoreManager):
+
+    for mgr_cls, offers in ((DisaggCoreManager, False), (CoreManager, True)):
         _engine(api, monkeypatch)
-        api.engine.core_mgr = mgr_cls.__new__(mgr_cls)
+        core = mgr_cls.__new__(mgr_cls)
+        api.engine.core_mgr = core
         api._early_handoff_endpoint_cache.clear()
-        assert api._early_handoff_params(ROUTER_ASKS) is None
-        assert "early_handoff" not in asyncio.run(api.kv_transfer_info())
-    _engine(api, monkeypatch)
-    api.engine.core_mgr = CoreManager.__new__(CoreManager)
-    api._early_handoff_endpoint_cache.clear()
-    assert api._early_handoff_params(ROUTER_ASKS) is not None
+        assert (api._early_handoff_params(ROUTER_ASKS) is not None) is offers
+        assert ("early_handoff" in asyncio.run(api.kv_transfer_info())) is offers
+
+        hub = FrontendHub(core, num_workers=1)
+        worker = RemoteCoreManager(hub.connection_info(0))
+        try:
+            api.engine.core_mgr = worker
+            api._early_handoff_endpoint_cache.clear()
+            assert worker.reports_dp_rank is offers
+            assert (api._early_handoff_params(ROUTER_ASKS) is not None) is offers
+        finally:
+            worker.close()
+            hub.close()
 
 
 def _generate(api, params, return_ids=True):
@@ -1810,12 +1861,17 @@ def test_p_answers_when_scheduled_and_ends_the_body_when_the_prefill_ends(
         kv = out["kv_transfer_output_meta_info"]
         tid = kv["transfer_id"]
         assert tid.startswith("early-")
+        from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+            early_answer_address,
+        )
+
         assert calls.params == {
             "do_remote_decode": True,
             "do_remote_prefill": False,
             "chunked_transfer": True,
             "transfer_id": tid,
             "pd_early_handoff": True,
+            "early_answer_address": early_answer_address(31520),
         }
         assert kv == {
             "remote_host": "10.0.0.1",
@@ -1963,11 +2019,12 @@ def test_a_prefill_ending_before_its_notice_is_still_answered(monkeypatch, api):
         await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         _finished(calls)
         out = await first
-        assert out["kv_transfer_output_meta_info"]["chunked_transfer"] is True
+        kv = out["kv_transfer_output_meta_info"]
+        assert kv["chunked_transfer"] is True and kv["dp_rank"] == 2
         lines = await _body_lines(api._nonstream_response({"x": 1}, out))
         assert json.loads(lines[1])[api.EARLY_HANDOFF_DONE_KEY]["ok"] is True
 
-    asyncio.run(go())
+    asyncio.run(asyncio.wait_for(go(), timeout=WAIT_S))
     assert calls.aborted == [] and not calls.listener.waiting
 
 
@@ -1998,20 +2055,6 @@ def test_legacy_answer_is_plain_json(monkeypatch, api):
     assert api.EARLY_HANDOFF_HEADER not in response.headers
 
 
-def test_p_fails_closed_without_a_rank(monkeypatch, api):
-    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
-    _, calls = _engine(api, monkeypatch, rank=None)
-
-    async def go():
-        return [o async for o in _generate(api, dict(ROUTER_ASKS))]
-
-    with pytest.raises(RuntimeError, match="DP rank unknown"):
-        asyncio.run(go())
-    assert calls.aborted == [11]
-    assert 11 not in api.engine.io_processor.requests
-    assert not calls.listener.waiting
-
-
 def test_early_answer_carries_the_pp_size(monkeypatch, api):
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     _engine(api, monkeypatch, rank=0)
@@ -2031,7 +2074,10 @@ def test_early_answer_carries_the_pp_size(monkeypatch, api):
     [
         ("length", True),
         ("stop", True),
+        ("abort", False),
         ("aborted", False),
+        ("rejected", False),
+        ("server_abort: weight reload", False),
         ("unschedulable: too long", False),
         ("logprob_error", False),
         (None, False),
@@ -2039,6 +2085,13 @@ def test_early_answer_carries_the_pp_size(monkeypatch, api):
 )
 def test_prefill_success_follows_the_engine_leave_reason(api, reason, ok):
     assert api._prefill_succeeded(reason) is ok
+
+
+def test_validate_kv_transfer_params_rejects_internal_early_keys(api):
+    for params in ({"pd_early_handoff": True}, {"early_answer_address": "ipc:///x"}):
+        with pytest.raises(api.HTTPException) as exc:
+            api._validate_kv_transfer_params(params)
+        assert exc.value.status_code == 400
 
 
 # --------------------------------------------- CoreManager: dispatched DP rank
@@ -2135,3 +2188,162 @@ def test_router_kill_switch_is_documented():
     name = re.search(r'EARLY_HANDOFF_ENV: &str = "([A-Z_]+)"', rust).group(1)
     doc = (root / "docs/environment_variables.md").read_text()
     assert f"**{name}**" in doc
+
+
+# --------------------------------------------- multi-worker (--api-server-count)
+
+_MW_CASES = [
+    ("early", 0),
+    ("early", 1),
+    ("finish_before_notice", 1),
+    ("reject", 1),
+    ("server_abort", 1),
+    ("consumer", 1),
+]
+
+
+@pytest.mark.parametrize("mode,worker_idx", _MW_CASES)
+def test_multi_worker_early_handoff_and_consumer_async_path(
+    monkeypatch, api, tmp_path, mode, worker_idx
+):
+    import tempfile
+    import threading
+
+    from atom.entrypoints.openai import frontend_workers as fw
+    from atom.kv_transfer.disaggregation.mooncake import early_answer as ea
+    from atom.model_engine.request import RequestOutput
+    from atom.sampling_params import SamplingParams
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    cfg, _ = _config("kv_consumer" if mode == "consumer" else "kv_producer")
+    sender = ea.EarlyAnswerSender(ea.early_answer_address(31520))
+    added, deferred, reqs, peer_hits = [], [], {}, []
+    finished_seen = threading.Event()
+    peer = (
+        ea.EarlyAnswerListener(ea.early_answer_address(31520, 1 - worker_idx))
+        if mode == "early"
+        else None
+    )
+
+    def _add(seqs):
+        if mode == "reject":
+            raise ValueError("rejected at hub")
+        for seq in seqs:
+            added.append(seq)
+            kvp = seq.kv_transfer_params or {}
+            if mode == "server_abort":
+                seq.stream_callback(
+                    RequestOutput(seq.id, [], True, "server_abort: weight reload")
+                )
+                return hub.flush()
+            if not kvp.get("pd_early_handoff") or mode == "finish_before_notice":
+                seq.stream_callback(RequestOutput(seq.id, [5], True, "length"))
+                hub.flush()
+            if kvp.get("pd_early_handoff"):
+                tid, addr = kvp["transfer_id"], kvp["early_answer_address"]
+                if peer is not None:
+                    peer.expect(tid, peer_hits.append)
+                if mode == "finish_before_notice":
+                    deferred.append((tid, addr))
+                else:
+                    sender.send(tid, 3, addr)
+
+    hub = fw.FrontendHub(
+        SimpleNamespace(
+            reports_dp_rank=True, add_request=_add, abort_request=lambda _id: None
+        ),
+        num_workers=2,
+    )
+    hub.start()
+    worker = fw.RemoteCoreManager(hub.connection_info(worker_idx))
+
+    def preprocess(_p, _s, stream_callback=None, **kw):
+        seq = SimpleNamespace(
+            id=fw.worker_seq_id_base(worker_idx) + 1,
+            prompt_token_ids=[1, 2, 3],
+            num_prompt_tokens=3,
+            max_tokens=1,
+            stream_callback=lambda o: (
+                stream_callback(o),
+                finished_seen.set() if o.finished else None,
+            ),
+            prompt_hash_chain=None,
+            kv_transfer_params=kw["kv_transfer_params"],
+            pd_routed_dp_rank=None,
+        )
+        reqs[seq.id] = seq
+        return seq
+
+    engine_stub = SimpleNamespace(
+        io_processor=SimpleNamespace(preprocess=preprocess, requests=reqs),
+        core_mgr=worker,
+        config=cfg,
+    )
+    for k, v in (
+        ("engine", engine_stub),
+        ("_frontend_stats", (hub.stats, worker_idx)),
+        ("_early_handoff_endpoint_cache", []),
+        ("_early_answer_listener", []),
+        ("_validate_sequence_context_length", lambda *_a: None),
+    ):
+        monkeypatch.setattr(api, k, v)
+    try:
+
+        async def run():
+            if mode == "consumer":
+                assert api._early_handoff_endpoint() is None
+                gen = api.generate_async(
+                    [1, 2, 3],
+                    SamplingParams(max_tokens=1),
+                    "req",
+                    kv_transfer_params=d_params(),
+                    decode=False,
+                )
+                (out,) = [o async for o in gen]
+                assert out["finish_reason"] == "length"
+                assert worker._calls == {} and api._early_answer_listener == []
+                return
+            if mode in ("reject", "server_abort"):
+                with pytest.raises(RuntimeError, match="before it was scheduled"):
+                    _ = [o async for o in _generate(api, dict(ROUTER_ASKS))]
+                assert not reqs and not api._early_answer_listener[0]._waiting
+                return
+            if mode == "finish_before_notice":
+                first = asyncio.ensure_future(
+                    _generate(api, dict(ROUTER_ASKS)).__anext__()
+                )
+                await until(
+                    lambda: finished_seen.is_set() and deferred, "finish before notice"
+                )
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert not first.done()
+                sender.send(deferred[0][0], 3, deferred[0][1])
+                out = await first
+            else:
+                (out,) = [o async for o in _generate(api, dict(ROUTER_ASKS))]
+            assert worker._calls == {}
+            assert api._early_answer_listener[0].address == ea.early_answer_address(
+                31520, worker_idx
+            )
+            kv = out["kv_transfer_output_meta_info"]
+            assert kv["dp_rank"] == 3 and kv["chunked_transfer"] is True
+            it = api._nonstream_response({"kv_transfer_params": kv}, out).body_iterator
+            assert (
+                json.loads(await it.__anext__())["kv_transfer_params"]["dp_rank"] == 3
+            )
+            if mode == "early":
+                added[0].stream_callback(
+                    RequestOutput(added[0].id, [5], True, "length")
+                )
+                hub.flush()
+            assert json.loads(await it.__anext__()) == {
+                api.EARLY_HANDOFF_DONE_KEY: {"ok": True, "finish_reason": "length"}
+            }
+            assert not peer_hits and not reqs
+
+        asyncio.run(asyncio.wait_for(run(), timeout=5.0))
+    finally:
+        worker.close()
+        hub.close()

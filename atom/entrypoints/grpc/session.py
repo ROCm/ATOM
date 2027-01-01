@@ -335,7 +335,7 @@ class Session:
         elif output.kv_transfer_params_output is not None:
             counts["decode_kv_outputs_withheld"] += 1
 
-    def scheduled(self, submission: Submission) -> None:
+    def scheduled(self, submission: Submission, _dp_rank: int) -> None:
         """P's scheduler scheduled an early-handoff prefill: its handoff is answered
         now, or once `_submit` knows the rank it was dispatched to."""
         submission.scheduled = True

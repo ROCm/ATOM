@@ -1104,11 +1104,16 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def _answer(self, seq: Sequence) -> None:
         """Let `seq`'s front end answer the router now. The worker already
         tracks its allocated source."""
-        transfer_id = seq.kv_transfer_params["transfer_id"]
+        params = seq.kv_transfer_params
+        transfer_id = params["transfer_id"]
         self._answered.add(seq.id)
         self._pending_early_answers.pop(seq.id, None)
         if self._early_answer is not None:
-            self._early_answer.send(transfer_id)
+            self._early_answer.send(
+                transfer_id,
+                self.dp_rank,
+                params["early_answer_address"],
+            )
 
     def note_scheduled_tokens(
         self, scheduled_seqs: dict[ReqId, Sequence], num_scheduled_tokens: list[int]
