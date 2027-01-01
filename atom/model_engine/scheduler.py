@@ -4730,10 +4730,8 @@ class Scheduler:
     def _abort_failed_remote_receive(self, req_id) -> None:
         """End a request whose P/D KV receive failed, as a server abort.
 
-        `server_abort: ...` answers a non-streaming request 503 (gRPC
-        OVERLOADED), which the router retries; a streaming request, whose 200
-        is already sent, ends with an error event instead and is not retried.
-        A plain `aborted` was a 200 with empty text and finish_reason stop.
+        The client gets an error (a `SERVER_ABORT_REASON` reason,
+        `request.server_abort`), not an empty completion.
 
         Decode is sized and compiled for decode, so a failed P/D transfer must
         not turn into a potentially unbounded local prefill. This also applies

@@ -575,7 +575,6 @@ class TestSchedule:
         )
 
         assert seq.status == SequenceStatus.FINISHED
-        # A server abort, which the router retries, not an empty 200.
         assert seq.leave_reason == KV_NOT_ARRIVED
         assert sched.take_rejected() == [seq]
         assert seq not in sched.waiting
