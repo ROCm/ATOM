@@ -198,6 +198,9 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
         if callable(prefetch):
             prefetch(seqs)
 
+    def lookup_ready(self, seq: Any) -> bool:
+        return self._require_impl().lookup_ready(seq)
+
     def lookup_pending(self, seq: Any) -> bool:
         return self._require_impl().lookup_pending(seq)
 

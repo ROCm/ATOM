@@ -16,6 +16,8 @@ from conftest import MockConfig
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
+from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
+from atom.kv_transfer.offload.mp.connector import LMCacheMPConnectorScheduler
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortestFirstOrder, _Room
 from atom.model_engine.scheduler import Scheduler
@@ -529,3 +531,16 @@ def test_a_replay_that_loads_first_takes_a_place_as_a_load(monkeypatch, seq_fact
     sched.prefill_order._now = time.time()
     sched.prefill_order._order_waiting(sched)
     assert taken == [True] and seq.replay_kv_load
+
+
+def test_the_lmcache_shells_pass_lookup_ready_on():
+    for shell, impl in (
+        (LMCacheOffloadConnectorScheduler, "_impl"),
+        (LMCacheMPConnectorScheduler, "_require_impl"),
+    ):
+        connector = shell.__new__(shell)
+        inner = SimpleNamespace(lookup_ready=lambda seq: seq == 1)
+        setattr(
+            connector, impl, inner if impl == "_impl" else lambda inner=inner: inner
+        )
+        assert connector.lookup_ready(1) and not connector.lookup_ready(2)
