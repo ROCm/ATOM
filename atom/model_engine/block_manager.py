@@ -2100,6 +2100,33 @@ class BlockManager:
                 block_id for block_id in ids if not self.kv.is_used(block_id)
             )
 
+    def admission_need(self, seq: Sequence) -> int:
+        """Pool units `can_allocate_memoized(seq)` found room for, or -1 when it does
+        not fit now. Several requests fit together when `admission_fits` takes the
+        sum."""
+        probe = AdmissionProbe()
+        if self.can_allocate_memoized(seq, probe) < 0:
+            return -1
+        return probe.num_new_blocks
+
+    def admission_fits(self, units: int) -> bool:
+        """Whether the pool can give `units` beside the decode reserve."""
+        return self._has_page_units(units + self.reserved_decode_blocks)
+
+    def state_image_units(self, count: int) -> int:
+        """Pool units `count` state images take beside live KV, at most a sixteenth
+        of the pool; 0 for a model without images in it."""
+        paged = self.paged_state_checkpoints
+        if paged is None:
+            return 0
+        return min(
+            count * paged.store.units_per_checkpoint, self.kv.num_usable_blocks // 16
+        )
+
+    def free_state_groups(self) -> int:
+        """Requests whose per-request state the pool still has slots for."""
+        return self.state.num_free() // self.state_slots_per_req
+
     def _memoised_walk_of(self) -> Callable[[Sequence], _PrefixWalk]:
         return self._memoised_walk if self.walk_memo else self._walk_prefix
 

@@ -265,6 +265,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS": lambda: _nonnegative_int_env(
         "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS", 32
     ),
+    # Prefill order on a server with a KV connector: the request with the fewest
+    # tokens left first, less this many for every second it has waited. Unset: off.
+    "ATOM_PREFILL_SHORTEST_FIRST_CREDIT": lambda: (
+        _finite_float_env("ATOM_PREFILL_SHORTEST_FIRST_CREDIT", 0.0, allow_zero=True)
+        if os.getenv("ATOM_PREFILL_SHORTEST_FIRST_CREDIT")
+        else None
+    ),
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},

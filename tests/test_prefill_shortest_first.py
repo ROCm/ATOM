@@ -1,0 +1,489 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Least prefill left first on a server with a tier
+(ATOM_PREFILL_SHORTEST_FIRST_CREDIT, `prefill_order.ShortestFirstOrder`).
+
+The schedulers below take 256 tokens a step from requests that a connector double
+answers for: how much of each prompt its tier holds, and when the load is done."""
+
+import random
+import time
+from types import SimpleNamespace
+
+import pytest
+from conftest import MockConfig
+
+from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
+from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortestFirstOrder
+from atom.model_engine.scheduler import Scheduler
+from atom.model_engine.sequence import SequenceStatus
+
+SWITCH = "ATOM_PREFILL_SHORTEST_FIRST_CREDIT"
+
+
+class _Tier(OffloadSchedulerMixin, KVConnectorSchedulerBase):
+    """`hits`: prompt tokens the tier holds, by request id. `silent`: requests
+    whose lookup has not answered yet."""
+
+    is_producer = False
+    is_offload = True
+    chunk_size = 4
+    supports_early_load = False
+    lowers_hbm_hit_to_chunk = False
+
+    def __init__(self):
+        self.hits = {}
+        self.silent = set()
+
+    def held_tier_hit(self, seq):
+        return 0
+
+    def prefetch_lookups(self, seqs):
+        list(seqs)
+
+    def lookup_pending(self, seq):
+        return seq.id in self.silent
+
+    def lookup_would_defer(self, seq):
+        return seq.id in self.silent
+
+    def lookup_ready(self, seq):
+        return seq.id not in self.silent
+
+    def get_num_new_matched_tokens(self, seq):
+        hit = self.hits.get(seq.id, 0)
+        return hit, hit > 0
+
+    def should_park_partial_prefill_for_load(self, seq):
+        return False
+
+    def update_state_after_alloc(self, seq): ...
+
+    def should_park_for_load_after_alloc(self, seq):
+        return self.hits.get(seq.id, 0) > 0
+
+    def build_connector_meta(self):
+        return None
+
+    def should_defer_free(self, seq):
+        return False
+
+    def load_failed(self, req_id):
+        return False
+
+    def load_finished(self, req_id):
+        return True
+
+    def close(self): ...
+    def send_finished(self, req_id): ...
+    def cancel_preadmission(self, seq): ...
+    def cancel_pending_load(self, seq): ...
+    def save_finished(self, req_id): ...
+    def abandon_save(self, req_id): ...
+    def release_stalled_save(self, seq): ...
+    def source_blocks_released(self, seq): ...
+    def request_finished(self, seq): ...
+
+
+def _sched(monkeypatch, credit="0", **overrides):
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "0")
+    if credit is None:
+        monkeypatch.delenv(SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(SWITCH, credit)
+    config = {
+        "max_num_seqs": 32,
+        "num_kvcache_blocks": 4000,
+        "kv_cache_block_size": 4,
+        "max_model_len": 4096,
+        "max_num_batched_tokens": 256,
+        "enable_rapidserve": False,
+        **overrides,
+    }
+    sched = Scheduler(MockConfig(**config))
+    sched.kv_connector = _Tier()
+    return sched
+
+
+def _add(sched, seq_factory, first, length, *, hit=0, age=0.0, **kwargs):
+    seq = seq_factory(list(range(first, first + length)), **kwargs)
+    seq.arrive_time = time.time() - age
+    if hit:
+        sched.kv_connector.hits[seq.id] = hit
+    sched.add(seq)
+    return seq
+
+
+def _step(sched):
+    """One step: (request, tokens) in batch order, bookkeeping as postprocess
+    leaves it."""
+    result = sched.schedule()
+    if result is None:
+        return []
+    batch, seqs = result
+    taken = []
+    for seq, tokens in zip(seqs.values(), batch.num_scheduled_tokens):
+        taken.append((seq, int(tokens)))
+        seq.num_cached_tokens += int(tokens)
+        partial = seq.num_cached_tokens < seq.num_prompt_tokens
+        if partial != seq.is_partial_prefill:
+            sched._partial_prefill_count += 1 if partial else -1
+            seq.is_partial_prefill = partial
+        if not partial:
+            sched.running.remove(seq)
+            sched.block_manager.deallocate(seq)
+    return taken
+
+
+def _land(sched, seq):
+    """The tier load of `seq` is done."""
+    seq.offload_loaded_tokens = sched.kv_connector.hits[seq.id]
+    sched.finished_recving_kv_req_ids.append(seq.id)
+
+
+def test_off_by_default(monkeypatch):
+    assert _sched(monkeypatch, None).prefill_order is ARRIVAL_ORDER
+    assert isinstance(_sched(monkeypatch, "0").prefill_order, ShortestFirstOrder)
+    assert _sched(monkeypatch, "1000").prefill_order.credit == 1000
+
+
+@pytest.mark.parametrize(
+    "env, config",
+    [
+        ({"ATOM_PREFILL_SHORT_FIRST_ROWS": "4"}, {}),
+        ({}, {"enable_mixed_prefill_decode": True}),
+    ],
+)
+def test_refuses_what_it_is_not_for(monkeypatch, env, config):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=SWITCH):
+        _sched(monkeypatch, **config)
+
+
+def test_a_short_request_goes_ahead_of_a_long_prompt_in_progress(
+    monkeypatch, seq_factory
+):
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 1600)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 100)
+    c = _add(sched, seq_factory, 30_000, 60)
+    # The long prompt has what they leave, in whole chunk units.
+    assert _step(sched) == [(c, 60), (b, 100), (a, 64)]
+    assert _step(sched) == [(a, 256)]
+
+
+def test_arrival_order_makes_them_wait(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, None)
+    a = _add(sched, seq_factory, 1000, 640)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 60)
+    assert _step(sched) == [(a, 256)]
+    assert _step(sched) == [(a, 128), (b, 60)]
+
+
+def test_the_wait_counts(monkeypatch, seq_factory):
+    """1,000 tokens a second: a prompt 640 tokens longer goes first when it is a
+    second older."""
+    for credit, first in (("1000", 0), ("0", 1)):
+        sched = _sched(monkeypatch, credit)
+        seqs = [
+            _add(sched, seq_factory, 1000, 960, age=1.0),
+            _add(sched, seq_factory, 20_000, 320),
+        ]
+        _step(sched)  # asked; whoever was first took this step
+        assert _step(sched)[0][0] is seqs[first]
+
+
+def test_a_load_starts_while_a_long_prompt_computes(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 1600)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 1064, hit=1000)
+    # In arrival order `a` takes the whole step and `b` is not even asked for.
+    assert _step(sched) == [(a, 256)]
+    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert _step(sched) == [(a, 256)]
+    _land(sched, b)
+    assert _step(sched) == [(b, 64), (a, 192)]
+
+
+def test_a_cold_long_prompt_waits_for_its_place(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 1024)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 2048)
+    for _ in range(3):
+        assert _step(sched) == [(a, 256)]
+        assert b.tier_asked and b.status == SequenceStatus.WAITING
+    assert _step(sched) == [(b, 256)]
+    # Alone it starts at once, asked and admitted in one step.
+    sched = _sched(monkeypatch)
+    b = _add(sched, seq_factory, 20_000, 2048)
+    assert _step(sched) == [(b, 256)]
+
+
+def test_a_silent_lookup_holds_nobody(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    b = _add(sched, seq_factory, 20_000, 640, hit=600)
+    sched.kv_connector.silent.add(b.id)
+    a = _add(sched, seq_factory, 1000, 640)
+    assert _step(sched) == [(a, 256)]
+    assert _step(sched) == [(a, 256)]
+    assert b.status == SequenceStatus.WAITING and b in sched.waiting
+    sched.kv_connector.silent.clear()
+    assert _step(sched) == [(a, 128)]
+    assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_what_fits_goes_in_one_step(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 320)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 128)
+    c = _add(sched, seq_factory, 30_000, 64)
+    assert _step(sched) == [(a, 64), (c, 64), (b, 128)]
+    assert not sched.waiting and not sched.running
+
+
+def test_finished_loads_run_when_they_hold_every_seat(monkeypatch, seq_factory):
+    """Four seats, all held by requests whose load is done, and more requests
+    waiting for a seat to load into: the first ones must run."""
+    sched = _sched(monkeypatch, max_num_seqs=4)
+    seqs = [_add(sched, seq_factory, 10_000 * i, 1064, hit=1000) for i in range(1, 13)]
+    done = set()
+    for _ in range(60):
+        for seq, _tokens in _step(sched):
+            done.add(seq.id)
+        for seq in seqs:
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                _land(sched, seq)
+    assert done == {seq.id for seq in seqs}
+
+
+def test_loads_without_a_seat_do_not_hide_a_new_cold_request(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=4)
+    seqs = [_add(sched, seq_factory, 10_000 * i, 1064, hit=1000) for i in range(1, 9)]
+    for _ in range(4):
+        _step(sched)  # as many as find a seat are loading, the rest wait for one
+    assert any(seq.status == SequenceStatus.WAITING for seq in seqs)
+    cold = _add(sched, seq_factory, 200_000, 64)
+    assert cold in [seq for _ in range(2) for seq, _tokens in _step(sched)]
+
+
+def test_a_load_starts_only_while_a_seat_is_free(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=4)
+    seqs = [_add(sched, seq_factory, 10_000 * i, 1064, hit=1000) for i in (1, 2, 3)]
+    for _ in range(3):
+        _step(sched)
+    parked = [s for s in seqs if s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS]
+    assert len(parked) == 3 and sched._num_parked_remote_kv == 3
+
+
+HYBRID = {"has_per_req_cache": True}
+
+
+def _loads(sched, seq_factory, firsts, *, land=False, asked=True, **kwargs):
+    """Requests of 1,064 tokens, 1,000 of them in the tier. `land`: loaded, with
+    their seat, state slot and blocks; else waiting for them, the tier asked."""
+    seqs = [
+        _add(sched, seq_factory, first, 1064, hit=1000, **kwargs) for first in firsts
+    ]
+    if land:
+        for _ in range(4):
+            _step(sched)
+        for seq in seqs:
+            assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+            _land(sched, seq)
+    elif asked:
+        for seq in seqs:
+            sched._query_connector_prefill_match(seq, skip=False)
+    return seqs
+
+
+def _loading(seqs):
+    return [s for s in seqs if s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS]
+
+
+def test_loads_that_do_not_fit_together_leave_the_step_to_the_rest(
+    monkeypatch, seq_factory
+):
+    """Each of two loads fits into the pool, both do not. The one that finds no
+    blocks must not end the step before a finished load has run."""
+    sched = _sched(monkeypatch, num_kvcache_blocks=600)
+    ready = _loads(sched, seq_factory, [10_000], land=True)
+    loads = _loads(sched, seq_factory, [20_000, 30_000])
+    assert _step(sched) == [(ready[0], 64)]
+    assert _loading(loads) == loads[:1]
+
+
+@pytest.mark.parametrize("free", [0, 1, 2])
+def test_a_free_state_slot_starts_one_load_and_ends_nothing(
+    monkeypatch, seq_factory, free
+):
+    """Seats to spare but not state slots: finished requests keep theirs until their
+    KV is sent. What is free is handed out once, and the finished loads run."""
+    sched = _sched(monkeypatch, pool_entries={STATE_SLOT_CLASS: 6})
+    ready = _loads(sched, seq_factory, [10_000, 20_000], land=True, **HYBRID)
+    for _ in range(4 - free):
+        sched.block_manager.state.pop()  # a finished request's, still sending
+    loads = _loads(sched, seq_factory, range(30_000, 90_000, 10_000), **HYBRID)
+    assert _step(sched) == [(seq, 64) for seq in ready]
+    assert _loading(loads) == loads[:free]
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_live_kv_leaves_room_for_state_images(monkeypatch, seq_factory, busy):
+    """A load that fits only into the images' room waits while others hold blocks;
+    alone it may have the whole pool."""
+    sched = _sched(monkeypatch, num_kvcache_blocks=600)
+    monkeypatch.setattr(
+        sched.block_manager, "state_image_units", lambda count: 100, raising=False
+    )
+    if busy:
+        _loads(sched, seq_factory, [10_000], land=True)
+        first = _loads(sched, seq_factory, [20_000])
+        _step(sched)
+        assert _loading(first) == []  # 266 + 266 + 100 > 600
+        _step(sched)
+        assert _loading(first) == first
+    else:
+        whole = _add(sched, seq_factory, 10_000, 2380, hit=2000)
+        for _ in range(3):
+            _step(sched)
+        assert _loading([whole]) == [whole]
+
+
+def test_the_room_kept_for_images(monkeypatch):
+    blocks = _sched(monkeypatch, num_kvcache_blocks=4000).block_manager
+    assert blocks.state_image_units(24) == 0  # no images in the pool
+    paged = SimpleNamespace(store=SimpleNamespace(units_per_checkpoint=5))
+    monkeypatch.setattr(blocks, "paged_state_checkpoints", paged)
+    assert blocks.state_image_units(24) == 120
+    paged.store.units_per_checkpoint = 200
+    assert blocks.state_image_units(24) == blocks.kv.num_usable_blocks // 16
+
+
+def test_the_end_of_a_prompt_does_not_run_alone(monkeypatch, seq_factory):
+    """The last tokens of a prompt in progress go first, then a finished load with
+    more left, although loads that find no state slot wait before it."""
+    sched = _sched(monkeypatch, "1000", pool_entries={STATE_SLOT_CLASS: 2})
+    a = _add(sched, seq_factory, 200_000, 300, age=60.0, **HYBRID)
+    assert _step(sched) == [(a, 256)]
+    ready = _loads(sched, seq_factory, [10_000], **HYBRID)
+    sched.prefill_order.resume = lambda *args: args[3:5]  # `a` waits meanwhile
+    for _ in range(3):
+        _step(sched)
+    del sched.prefill_order.resume
+    assert _loading(ready) == ready
+    _land(sched, ready[0])
+    _loads(sched, seq_factory, [20_000, 30_000], **HYBRID)
+    assert _step(sched) == [(a, 44), (ready[0], 64)]
+
+
+def test_the_oldest_request_gets_the_next_state_slot(monkeypatch, seq_factory):
+    """Loads keep coming for more slots than there are. A cold request that has
+    waited longer than they have gets the next one."""
+    sched = _sched(monkeypatch, "1000", pool_entries={STATE_SLOT_CLASS: 2})
+    loads = _loads(sched, seq_factory, range(10_000, 90_000, 10_000), **HYBRID)
+    _step(sched)
+    assert len(_loading(loads)) == 2
+    cold = _add(sched, seq_factory, 900_000, 64, age=30.0, **HYBRID)
+    ran = []
+    for i in range(6):
+        loads += _loads(sched, seq_factory, [100_000 + 10_000 * i], **HYBRID)
+        for seq in _loading(loads):
+            _land(sched, seq)
+        ran.append([seq for seq, _tokens in _step(sched)])
+    when = [cold in step for step in ran].index(True)
+    assert when <= 1, ran
+
+
+@pytest.mark.parametrize(
+    "seats, blocks", [(32, 4000), (4, 4000), (3, 1200), (6, 900), (2, 700)]
+)
+@pytest.mark.parametrize("credit", ["0", "50"])
+@pytest.mark.parametrize("seed", range(4))
+def test_every_request_is_computed_once(
+    monkeypatch, seq_factory, credit, seed, seats, blocks
+):
+    """Random arrivals, tier hits, late answers and loads: nothing is lost and
+    nothing is computed twice."""
+    rnd = random.Random(seed)
+    sched = _sched(monkeypatch, credit, max_num_seqs=seats, num_kvcache_blocks=blocks)
+    tier, todo, got, loading, at = sched.kv_connector, {}, {}, [], {}
+    for tick in range(4000):
+        if len(todo) < 60 and rnd.random() < 0.3:
+            length = rnd.choice([5, 90, 200, 600, 2000])
+            hit = 4 * rnd.randrange(0, length // 4) if rnd.random() < 0.6 else 0
+            seq = _add(
+                sched, seq_factory, 100_000 + 10_000 * len(todo), length, hit=hit
+            )
+            todo[seq.id] = (seq, length - hit)
+            if rnd.random() < 0.3:
+                tier.silent.add(seq.id)
+                at[seq.id] = tick + rnd.randrange(1, 9)
+        for i in [i for i, t in at.items() if t <= tick]:
+            tier.silent.discard(i)
+            del at[i]
+        for seq, _ in todo.values():
+            if (
+                seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                and seq not in loading
+            ):
+                loading.append(seq)
+        for seq in loading[:]:
+            if rnd.random() < 0.3:
+                loading.remove(seq)
+                _land(sched, seq)
+        names = [s.id for s in sched.waiting]
+        assert len(names) == len(set(names))
+        for seq, tokens in _step(sched):
+            got[seq.id] = got.get(seq.id, 0) + tokens
+        if len(todo) == 60 and not sched.waiting and not sched.running:
+            break
+    assert len(todo) == 60 and not sched.waiting and not sched.running
+    assert got == {i: left for i, (_, left) in todo.items()}
+
+
+def test_every_request_runs(monkeypatch, seq_factory):
+    """Random loads and cold prompts, tier hits that grow while they wait: everything
+    is computed once and nobody stays behind."""
+    rng = random.Random(1)
+    sched = _sched(monkeypatch, credit="100", max_num_seqs=6, num_kvcache_blocks=1500)
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    tier, todo, computed, loading = sched.kv_connector, {}, {}, {}
+    for step in range(900):
+        clock[0] += 0.1
+        if step < 300 and rng.random() < 0.5:
+            length = rng.choice([64, 200, 900, 2000])
+            hit = rng.choice([0, 0, length // 2]) // 4 * 4
+            seq = _add(sched, seq_factory, 5000 * (step + 1), length, hit=hit)
+            seq.arrive_time = clock[0]
+            todo[seq.id] = seq
+        for seq in list(todo.values()):
+            if (
+                seq.status == SequenceStatus.WAITING
+                and not seq.block_table
+                and rng.random() < 0.05
+            ):
+                tier.hits[seq.id] = max(tier.hits.get(seq.id, 0), len(seq) // 8 * 4)
+        for seq, tokens in _step(sched):
+            computed[seq.id] = computed.get(seq.id, 0) + tokens
+            if not seq.is_partial_prefill:
+                loaded = getattr(seq, "offload_loaded_tokens", 0) or 0
+                assert computed[seq.id] == len(seq) - loaded
+                del todo[seq.id]
+        for seq in todo.values():
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                due = loading.setdefault(seq.id, step + rng.randrange(1, 4))
+                if step == due:
+                    _land(sched, seq)
+        if step > 300 and not todo:
+            break
+    assert not todo

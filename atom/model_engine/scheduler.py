@@ -3807,6 +3807,9 @@ class Scheduler:
             prefix_waiters.append(seq)
             admission.has_bypass_charge = True
 
+        # Those the prefill order leaves for a later step.
+        order_waiters: deque[Sequence] = deque()
+
         while (
             ((delayer_allows and not tiny_resume_only) or no_prefill_only)
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
@@ -3863,6 +3866,12 @@ class Scheduler:
             hbm_probe = decision.hbm_probe
             num_cached_blocks = decision.num_cached_blocks
             lookup_detachable = decision.is_lookup_detachable
+
+            if not decision.is_offload_resume and self.prefill_order.passes_over(
+                self, seq, needs_remote_load
+            ):
+                order_waiters.append(seq)
+                continue
 
             if decision.is_offload_resume:
                 # Blocks already held from the pre-park allocate; no re-match,
@@ -4097,6 +4106,8 @@ class Scheduler:
             # Keep deferred requests in arrival order while bounded lookahead
             # admits independent work without extending their deadlines.
             self.waiting.extendleft(reversed(prefix_waiters))
+        if order_waiters:
+            self.waiting.extendleft(reversed(order_waiters))
 
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
             logger.info(
@@ -4983,6 +4994,7 @@ class Scheduler:
         ext_tokens, needs_remote_load = self.kv_connector.get_num_new_matched_tokens(
             seq
         )
+        seq.tier_asked = True
         # Keep the lookup's answer, not just the park flag: `can_allocate` runs
         # next and a hybrid's two legs have to be aimed at one boundary, for
         # which this is the KV leg's ceiling. In tokens, and absolute -- the
