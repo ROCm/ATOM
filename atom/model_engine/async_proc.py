@@ -319,6 +319,8 @@ class AsyncIOProc:
                     out = self._run_generic_rpc(
                         runner, func_name, call_args, call_kwargs, payload
                     )
+                elif func_name == FORWARD_RPC:
+                    out = runner.forward_step_rpc(*call_args, self.primary_output)
                 else:
                     func = getattr(runner, func_name, None)
                     if func is None:
