@@ -1384,6 +1384,7 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "DSparkMiniMaxDraftModel",
         "K3DSparkGQAModel",
         "K3DSparkGQASWAModel",
+        "Qwen3DSparkModel",
         "DFlash2DraftModel",
     }
 )
@@ -1403,6 +1404,21 @@ _STANDALONE_DSPARK_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "dspark_markov_rank": ("markov_rank", "dspark_markov_rank"),
 }
+
+
+def _normalize_specforge_qwen_dspark_config(hf_config: PretrainedConfig) -> bool:
+    """Recognize SpecForge's Qwen GQA DSpark without catching Kimi GQA drafts."""
+    dflash = getattr(hf_config, "dflash_config", None)
+    if not isinstance(dflash, dict):
+        return False
+    if (
+        getattr(hf_config, "model_type", None) != "qwen3"
+        or dflash.get("projector_type") != "dspark"
+        or not _standalone_dspark_field(hf_config, "dspark_target_layer_ids")
+    ):
+        return False
+    hf_config.architectures = ["Qwen3DSparkModel"]
+    return True
 
 
 def _standalone_dspark_field(hf_config: PretrainedConfig, field: str):
@@ -1461,11 +1477,24 @@ def _normalize_draft_dspark_config(hf_config: PretrainedConfig) -> None:
     # rest of the stack branches on (SpeculativeConfig.use_dspark_with_draft).
     hf_config.dspark_with_draft = True
 
-    # NOTE: no `dspark_block_size` here. Unlike V4-Pro-DSpark and the SpecForge
-    # SpecForge DFlash checkpoints, this config carries no block width: the draft is
-    # width-agnostic in its weights and the block is sized by
-    # --num-speculative-tokens (7 in the checkpoint's own serving recipe).
-    # DSparkProposer._resolve_mtp_k falls back to that.
+    arch = (getattr(hf_config, "architectures", None) or [""])[0]
+    if arch == "Qwen3DSparkModel":
+        block_size = getattr(hf_config, "block_size", None)
+        if (
+            not isinstance(block_size, int)
+            or isinstance(block_size, bool)
+            or block_size <= 0
+        ):
+            raise ValueError(
+                "Qwen3 DSpark `block_size` must be a positive integer, "
+                f"got {block_size!r}."
+            )
+        hf_config.dspark_block_size = int(block_size)
+
+    # Only Qwen3 aliases generic `block_size` to ATOM's canonical field.
+    # Kimi configs may carry a generic width that remains recipe metadata, while
+    # MiniMax configs may already provide `dspark_block_size`; existing canonical
+    # values are preserved and otherwise --num-speculative-tokens sizes runtime.
 
     logger.info(
         "Detected DSpark drafter with a separate draft model "
@@ -1473,6 +1502,45 @@ def _normalize_draft_dspark_config(hf_config: PretrainedConfig) -> None:
         f"target_layers={hf_config.dspark_target_layer_ids}, "
         f"mask_token_id={hf_config.dspark_noise_token_id})"
     )
+
+
+def _validate_dspark_draft_compatibility(
+    target_config: PretrainedConfig, speculative_config: "SpeculativeConfig"
+) -> None:
+    """Reject incompatible official Qwen3 DSpark target/draft pairs."""
+    draft_config = speculative_config.draft_model_hf_config
+    arch = (getattr(draft_config, "architectures", None) or [""])[0]
+    if arch != "Qwen3DSparkModel":
+        return
+    target_geometry = getattr(target_config, "text_config", target_config)
+
+    for config_field in ("hidden_size", "vocab_size"):
+        target_value = getattr(target_geometry, config_field, None)
+        draft_value = getattr(draft_config, config_field, None)
+        if (
+            target_value is not None
+            and draft_value is not None
+            and int(target_value) != int(draft_value)
+        ):
+            raise ValueError(
+                f"Qwen3 DSpark draft {config_field} ({draft_value}) differs from "
+                f"the target {config_field} ({target_value})."
+            )
+
+    # Layer outputs only: unlike the Kimi GQA drafts, a Qwen3 DSpark draft has
+    # no -1 (embedding) tap. Intended: the AtomRL co-trainer captures and
+    # accepts decoder-layer outputs only (`draft_trainer._validate_geometry`
+    # rejects ids < 0), so a -1 tap here would serve a feature the draft was
+    # never trained on. Lift both together if an embedding tap is wanted.
+    target_layers = getattr(target_geometry, "num_hidden_layers", None)
+    tap_ids = getattr(draft_config, "dspark_target_layer_ids", ())
+    if target_layers is not None and any(
+        layer_id < 0 or layer_id >= int(target_layers) for layer_id in tap_ids
+    ):
+        raise ValueError(
+            "Qwen3 DSpark draft dspark_target_layer_ids "
+            f"{list(tap_ids)} must be in [0, {int(target_layers) - 1}] for the target."
+        )
 
 
 def _normalize_moe_config_fields(
@@ -1544,6 +1612,11 @@ class SpeculativeConfig:
     # attention, the calibration identity, the compile hash) reads this one.
     draft_kv_dtype: str | None = field(default=None, init=False)
 
+    #: The draft architectures whose model is a `SampledMTPDraft`: requests are
+    #: admitted by it, in a process that builds no model.
+    _SAMPLED_MTP_ARCHS: ClassVar[frozenset[str]] = frozenset(
+        {"DeepSeekMTPModel", "Glm5NextMTPModel"}
+    )
     # model_type → mtp_model_type mapping
     _MTP_TYPE_MAP: ClassVar[dict[str, str]] = {
         "deepseek_v3": "deepseek_mtp",
@@ -1619,18 +1692,26 @@ class SpeculativeConfig:
 
         It does wherever the draft is greedy: the forced verify then emits the
         target argmax at a rejection, whatever the request's sampling. A DSpark
-        draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
+        or MTP draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
         request's sampling instead, as vLLM's and SGLang's forced acceptance
         do: the draft samples from it and the probability-ratio verify runs in
         full, only its accept decision following the configured rates
         (`chain_speculative_sampling_from_renorm`'s ``synthetic_rates``). A
-        drafter that cannot arm the sampled draft refuses to start under
-        forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
+        DSpark draft, or an MTP one that samples, that cannot arm refuses to start
+        under forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
         nothing, still starts): unset the flag to force the greedy pair.
         """
         if self.synthetic_acceptance_rates is None:
             return False
-        return not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and self.use_dspark())
+        return not (
+            envs.ATOM_SPEC_LOSSLESS_SAMPLING
+            and (self.use_dspark() or self._use_sampled_mtp())
+        )
+
+    def _use_sampled_mtp(self) -> bool:
+        """An MTP draft whose model samples (`_SAMPLED_MTP_ARCHS`)."""
+        archs = self.draft_model_hf_config.architectures or ()
+        return not self._SAMPLED_MTP_ARCHS.isdisjoint(archs)
 
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
@@ -1731,8 +1812,11 @@ class SpeculativeConfig:
         arch = (getattr(hf_config, "architectures", None) or [""])[0]
         # The Kimi-K3 DSpark GQA draft (a SpecForge DFlash checkpoint).
         if arch == "DSparkDraftModel":
-            hf_config.architectures = ["K3DSparkGQAModel"]
-            arch = "K3DSparkGQAModel"
+            if _normalize_specforge_qwen_dspark_config(hf_config):
+                arch = "Qwen3DSparkModel"
+            else:
+                hf_config.architectures = ["K3DSparkGQAModel"]
+                arch = "K3DSparkGQAModel"
         if arch in _STANDALONE_DSPARK_ARCHS:
             _normalize_draft_dspark_config(hf_config)
             return
@@ -1979,6 +2063,15 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # The order of each GPU's slots, on top of `naive` or `biased`, MegaMoE
+    # only; refused with `swap` and on other MoE backends (which GPU holds an
+    # expert and its replica counts do not change):
+    #   "none"       -> the policy's own order
+    #   "remote_first" -> by load, most first, an expert whose rows its own GPU
+    #                     sends counted for less, for MegaMoE's large-input
+    #                     kernel, which takes a GPU's experts in slot order
+    #                     (`eplb_slot_order`)
+    slot_order: str = "none"
     # Also place the drafter's MoE layers (DSpark / MTP): a placement of
     # their own (`ExpertPlacement`) on their own load window and count, at
     # the target's rebalance points; a permutation of the draft's experts over
@@ -2037,6 +2130,14 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        self.slot_order = str(self.slot_order).lower().strip()
+        assert self.slot_order in {
+            "none",
+            "remote_first",
+        }, "eplb.slot_order must be one of {'none','remote_first'}"
+        assert (
+            self.placement_policy != "swap" or self.slot_order == "none"
+        ), "eplb.slot_order needs placement_policy 'naive' or 'biased' ('swap' keeps its own order)"
         if not isinstance(self.include_draft_layers, bool):
             raise TypeError(
                 "eplb.include_draft_layers must be true or false, got "
@@ -2944,11 +3045,10 @@ class Config:
     def capture_sizes(self) -> list[int]:
         """The declared CUDAGraph capture ladder, in batch sizes.
 
-        Declared, not schedulable -- `ModelRunner` drops what its own token
-        budget can never produce, a bound needing the drafter's resolved
-        `mtp_k` that config cannot see. Returns a copy: the runner sorts and
-        filters in place. Under decode TBO a bucket past 2 is even, as
-        `max_num_seqs` is (`decode_bucket_splits`).
+        Declared, not schedulable -- `mixed_budget.captured_decode_sizes`
+        drops what the scheduler's bounds can never produce at a request's
+        tokens on the rank (`num_tokens_per_req`). Under decode TBO a bucket
+        past 2 is even, as `max_num_seqs` is (`decode_bucket_splits`).
         """
         declared = self.compilation_config.cudagraph_capture_sizes
         if declared:
@@ -3035,6 +3135,12 @@ class Config:
         `prepare_config`, once the DP topology is final."""
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
+        )
+        from atom.model_ops.fused_moe.dwdp import (
+            HW_QUEUES_ENV,
+            SDMA_ENGINE_ENV,
+            dwdp_hw_queues,
+            sdma_engine_default,
         )
         from atom.process_env import expandable_segments
 
@@ -3159,11 +3265,25 @@ class Config:
             )
         elif not envs.is_set("ATOM_MONO_ENABLE"):
             logger.info("--enable-dwdp: mono stays off; it needs DP = 1.")
-        # The workers default it to 0 (`process_env.gpu_worker_env`).
-        if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
+        # The workers start with both defaults (`dwdp_worker_env`).
+        engine, default = os.environ.get(SDMA_ENGINE_ENV), sdma_engine_default()
+        if engine not in (None, default):
             logger.warning(
-                "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
-                "pulls from several peers may share an SDMA engine."
+                "--enable-dwdp: %s=%s; on this HIP the expert pulls from "
+                "several peers may then share an SDMA engine (default %s).",
+                SDMA_ENGINE_ENV,
+                engine,
+                default,
+            )
+        queues = os.environ.get(HW_QUEUES_ENV)
+        if queues is not None and envs.gpu_max_hw_queues() < dwdp_hw_queues(dp):
+            logger.warning(
+                "--enable-dwdp: %s=%r with -dp %d; some streams may then share a "
+                "hardware queue and wait for each other (%d queues avoid it).",
+                HW_QUEUES_ENV,
+                queues,
+                dp,
+                dwdp_hw_queues(dp),
             )
 
     def _init_sequence_parallel(self) -> None:
@@ -3508,6 +3628,10 @@ class Config:
         # Multimodal config (full config with vision_config) for vision encoder init
         self.multimodal_config = getattr(self.hf_config, "_multimodal_config", None)
         _normalize_moe_config_fields(self.hf_config, self.model)
+        if self.speculative_config is not None:
+            _validate_dspark_draft_compatibility(
+                self.hf_config, self.speculative_config
+            )
         self._check_kv_cache_dtype()
         self.dspark.validate_draft_kv(self)
         if hasattr(self, "kv_transfer_config") and isinstance(

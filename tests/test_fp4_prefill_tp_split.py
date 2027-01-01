@@ -229,7 +229,13 @@ def test_fp4_prefill_rows_take_the_tp_split(monkeypatch):
     metadata = SimpleNamespace(cu_seqlens_q=torch.arange(4), max_seqlen_q=rows)
     staged = SimpleNamespace(query_starts=None, rows=rows, width=128)
     aiter_mla.AiterMLAMetadataBuilder._finish_prefill_index_rows(
-        builder, metadata, 3, staged, total_kv=0, prefix=""
+        builder,
+        metadata,
+        3,
+        staged,
+        total_kv=0,
+        prefix="",
+        split=aiter_mla.RowSplit.of(rows, 0, 1),
     )
     assert seen["row_split"] == (rows, aiter_mla.RowSplit.of(rows, 0, 1))
     assert seen["split"] == "tp split"
@@ -280,6 +286,7 @@ def test_topk_buffer_holds_the_gathered_rows(monkeypatch, rows, out_rows):
         slot_mapping=None,
         run_sparse=True,
         index_rows=SimpleNamespace(out_rows=out_rows),
+        dcp_sparse_prefill_kv=None,
     )
     monkeypatch.setattr(
         f,
@@ -287,6 +294,7 @@ def test_topk_buffer_holds_the_gathered_rows(monkeypatch, rows, out_rows):
         lambda: SimpleNamespace(
             attn_metadata=metadata,
             context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
+            tr_graph=None,
         ),
     )
     args = dict.fromkeys(inspect.signature(f.sparse_attn_indexer).parameters)

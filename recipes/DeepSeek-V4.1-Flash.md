@@ -22,12 +22,8 @@ selects the BF16 adapter. BF16 KV uses the original V4 BF16 attention.
 Chat, tool and reasoning-effort protocol integration is complete, and native
 image requests support chunked prefill and request-owned embedding lifetime.
 
-The reference revision is `dba1be0a40aa45a94ad051997016db3960a90277`, AITER is
-pinned to `a53213dc474521a52ace1cecc079b70e3a0afafb` (it was
-`2039d2b96cd547ebc52f8d55f5f29ec1b8290796` until the
-[gfx942 (MI308X)](#gfx942-mi308x) section; the other sections' numbers predate
-the change), and Engram builds on
-ROCm/ATOM PR #2185. The primary deployment scope is TP4 with whole-expert EP
+The reference revision is `dba1be0a40aa45a94ad051997016db3960a90277`, and
+Engram builds on ROCm/ATOM PR #2185. The primary deployment scope is TP4 with whole-expert EP
 on MI355X GPUs. For measured TP2/TP4 no-EP, level-3 FULL AgentX performance,
 see the [AgentX benchmark recipe](DeepSeek-V4.1-Flash-Agentic.md), using
 fixed acceptance length 3.51. For MI455X, see [gfx1250 (MI455X)](#gfx1250-mi455x);
@@ -159,11 +155,6 @@ DSpark, and at DEP4 (EP + DP attention). On gfx1250 its FP8 linears, the grouped
 - FP8 index scoring: `flydsl_fp8_paged_mqa_logits`, over the same packed,
   preshuffled 8-row-page cache.
 
-gfx1250 needs a newer AITER than the pin above, one with
-[#10032](https://github.com/ROCm/aiter/pull/10032): its mxfp8_32 GEMM takes an N
-that is a multiple of 32 but not of 128, and its all-gather falls back when the
-custom communicator is unusable.
-
 What differs from gfx950:
 
 - **The per-layer mono kernels are gfx950-only** (wave64, `permlane32`). On
@@ -225,6 +216,24 @@ python3 -m atom.entrypoints.openai_server \
 
 `--max-num-seqs` counts per DP rank. If the image's mori loads only
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
+
+For EP4 with DP attention and MXFP4 experts, AITER enables IOD placement
+by default on gfx1250 (leave `AITER_IOD_PLACE` unset, including with DSpark;
+set `AITER_IOD_PLACE=0` to keep the ordinary shuffled layout). When enabling AITER's gfx1250 megakernel (`AITER_MEGAKERNEL=1`), set `AITER_IOD_PLACE=0`, because the megakernel requires `moe_shuffle_weight_iod` or unplaced weights rather than `moe_shuffle_weight_scale`. Look for
+`MXFP4 MoE: IOD placement W13=True W2=True` at load time (logged once per
+observed layout per worker). AITER places W13 for even per-rank expert counts
+and W2 when divisible by 4, so keep `"num_redundant_experts"` in `--eplb-config` a multiple
+of `4 * ep_size` (e.g. 128 on EP4 or 64 on EP16) to place both stages.
+With `--eplb-enable`, both sync and async EPLB move placed experts through
+AITER `read_experts` / `write_experts`
+([#10389](https://github.com/ROCm/aiter/pull/10389)), so ranks with different
+placements exchange the same bytes. Before KV cache sizing, each Compact-placed
+scale uses at least a 128 MiB contiguous allocation across all 40 target MoE
+layers / 80 placed scales (about 5.4 GiB/rank of scale padding on EP4 with 128
+experts/rank on the 20 bounded-replay EPLB layers and 96 on the 20 decoder
+layers, or 4.7 GiB/rank if all 40 hold 128, plus 0.65 GiB/rank across DSpark's
+3 draft stages / 6 scales; LOC1 places scales in place), and EPLB allocates one
+layer of send buffers (2.24 GiB/rank at 128 experts/rank) next to its temp buffers.
 
 DP attention shares Engram tables through memfd by default. These tables
 remain userptr-backed and page migration can still evict GPU queues, even

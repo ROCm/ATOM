@@ -11,6 +11,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from atomrl.core.protocol import DataProto
+from atomrl.engine.training import packing
+from atomrl.engine.training.fsdp_backend import _install_packing_attention
 from atomrl.engine.training.packing import (
     PackingContext,
     clear_packing_context,
@@ -83,6 +86,39 @@ class TestPackSequences:
         packed = pack_sequences(input_ids, attn_mask)
         assert packed.input_ids.shape == (1, 5)
         assert packed.cu_seqlens.tolist() == [0, 5]
+
+
+def test_qwen35_gdn_packing_isolates_sequence_boundaries():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import (
+        Qwen3_5TextConfig,
+    )
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+
+    _install_packing_attention()
+    torch.manual_seed(7)
+    config = Qwen3_5TextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        layer_types=["linear_attention"],
+    )
+    layer = Qwen3_5GatedDeltaNet(config, layer_idx=0).eval()
+    prefix = torch.randn(1, 5, config.hidden_size)
+    target = torch.randn(1, 7, config.hidden_size)
+    target_only = layer(target)
+    cu_seqlens = torch.tensor([0, 5, 12], dtype=torch.int32)
+
+    with PackingContext(cu_seqlens, max_seqlen=7):
+        packed = layer(torch.cat((prefix, target), dim=1))
+
+    torch.testing.assert_close(packed[:, 5:], target_only, rtol=1e-5, atol=1e-6)
 
 
 class TestPackedTokenLogProbs:
@@ -171,6 +207,115 @@ class TestPackedTokenLogProbs:
                 atol=1e-6,
                 msg=f"Sequence {i} log_probs mismatch",
             )
+
+    def test_vocab_mask_applies_without_full_consistency(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            logits = torch.zeros(3, 8)
+            logits[:, 5:] = 20
+            ids = torch.tensor([0, 1, 2])
+            cu = torch.tensor([0, 3], dtype=torch.int32)
+
+            got = packed_token_log_probs(logits, ids, cu)
+            expected = torch.log_softmax(logits[:2, :5].float(), -1)[
+                torch.arange(2), ids[1:]
+            ]
+
+            torch.testing.assert_close(got, expected)
+        finally:
+            packing.reset_env_cache()
+
+    def test_vocab_mask_rejects_size_larger_than_logits(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "9")
+        packing.reset_env_cache()
+        try:
+            with pytest.raises(ValueError, match="vocabulary"):
+                packed_token_log_probs(
+                    torch.zeros(3, 8),
+                    torch.tensor([0, 1, 2]),
+                    torch.tensor([0, 3], dtype=torch.int32),
+                )
+        finally:
+            packing.reset_env_cache()
+
+    def test_every_scoring_path_uses_the_rollout_vocabulary(self, monkeypatch):
+        """Packed, unpacked, score-centering and trainer paths agree under a mask."""
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            from atomrl.trainer.rl_trainer import RLTrainer
+
+            torch.manual_seed(0)
+            logits = torch.randn(4, 8)
+            logits[:, 5:] = 20  # a padded tail that would dominate unmasked
+            ids = torch.tensor([0, 3, 2, 4])
+            cu = torch.tensor([0, 4], dtype=torch.int32)
+            expected = torch.log_softmax(logits[:3, :5].float(), -1)[
+                torch.arange(3), ids[1:]
+            ]
+
+            packed = packed_token_log_probs(logits, ids, cu)
+            unpacked = packing.sampled_token_log_probs(logits[:3], ids[1:])
+            trainer = RLTrainer._fused_token_log_probs(
+                logits.unsqueeze(0), ids.unsqueeze(0)
+            )[0]
+            centered, _ = packing.packed_selected_log_probs(
+                logits,
+                ids,
+                cu,
+                torch.zeros(3, 1, dtype=torch.long),
+                vocab_size=None,
+            )
+            chunked = packing.chunked_sampled_token_log_probs(
+                logits[:3], ids[1:], chunk_rows=2
+            )
+            from atomrl.workers.ref_worker import RefPolicyWorker
+
+            ref = object.__new__(RefPolicyWorker)
+            ref._model = lambda input_ids: logits.unsqueeze(0)
+            ref._device = "cpu"
+            ref_lp = RefPolicyWorker.compute_log_probs(
+                ref, DataProto(tensors={"input_ids": ids.unsqueeze(0)}, meta={})
+            ).tensors["ref_log_probs"][0]
+            paths = {
+                "packed": packed,
+                "unpacked": unpacked,
+                "trainer": trainer,
+                "score_centering": centered,
+                "chunked": chunked,
+                "ref_worker": ref_lp,
+            }
+            from atomrl.engine.training.megatron_base_engine import (
+                MegatronBaseEngine,
+            )
+
+            engine = SimpleNamespace(_logprob_chunk_size=2)
+            paths["megatron_no_grad"], entropy = (
+                MegatronBaseEngine._logprob_entropy_nograd(
+                    engine, logits[:3], ids[1:], True
+                )
+            )
+            assert torch.isfinite(entropy).all()
+            for name, got in paths.items():
+                torch.testing.assert_close(got.float(), expected, msg=name)
+        finally:
+            packing.reset_env_cache()
+
+    def test_masked_scoring_never_writes_into_the_callers_logits(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            logits = torch.randn(3, 8)  # fp32: ``.float()`` is the same tensor
+            before = logits.clone()
+            packing.sampled_token_log_softmax(logits)
+            packing.chunked_sampled_token_log_probs(logits, torch.zeros(3).long())
+            assert torch.equal(logits, before)
+        finally:
+            packing.reset_env_cache()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused path needs a GPU")
@@ -439,3 +584,118 @@ class TestDynamicMiniBatchesPacking:
             start = end
 
         assert len(batches) == 2, f"Expected 2 mini-batches, got {len(batches)}"
+
+
+def test_packing_context_defers_the_host_copy_of_the_boundaries():
+    reads = []
+
+    class _Boundaries:
+        def detach(self):
+            return self
+
+        def cpu(self):
+            reads.append("cpu")
+            return self
+
+        def tolist(self):
+            return [0, 3, 5]
+
+    try:
+        set_packing_context(_Boundaries(), 3)
+        assert reads == []  # a model that never reads them pays no device sync
+        assert packing._boundaries() == (0, 3, 5)
+        assert packing._boundaries() == (0, 3, 5)
+        assert reads == ["cpu"]
+    finally:
+        packing.clear_packing_context()
+    assert packing._boundaries() == ()
+
+
+@pytest.mark.parametrize("mask", ["0", "5"])
+def test_fused_token_log_probs_keeps_its_gradient(monkeypatch, mask):
+    # AsyncRLTrainer._train_step backprops through these log-probs.
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", mask)
+    packing.reset_env_cache()
+    try:
+        torch.manual_seed(0)
+        logits = torch.randn(2, 5, 8, requires_grad=True)
+        ids = torch.randint(0, 5, (2, 5))
+        out = RLTrainer._fused_token_log_probs(logits, ids)
+        assert out.requires_grad
+        out.sum().backward()
+        width = int(mask) or 8
+        reference = torch.log_softmax(logits[:, :-1, :width].detach(), -1).gather(
+            -1, ids[:, 1:, None]
+        )[..., 0]
+        torch.testing.assert_close(out.detach(), reference)
+        assert logits.grad is not None and logits.grad.abs().sum() > 0
+        assert logits.grad[:, :, width:].abs().sum() == 0
+    finally:
+        packing.reset_env_cache()
+
+
+def test_megatron_no_grad_entropy_is_unchanged_without_a_mask(monkeypatch):
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "0")
+    packing.reset_env_cache()
+    try:
+        torch.manual_seed(0)
+        logits = torch.randn(4, 8).bfloat16()
+        ids = torch.tensor([1, 2, 3, 4])
+        engine = SimpleNamespace(_logprob_chunk_size=3)
+        lp, ent = MegatronBaseEngine._logprob_entropy_nograd(engine, logits, ids, True)
+        lsm = torch.log_softmax(logits.float(), -1)
+        torch.testing.assert_close(lp, lsm.gather(-1, ids[:, None])[:, 0])
+        torch.testing.assert_close(ent, -(lsm.exp() * lsm).sum(-1))
+    finally:
+        packing.reset_env_cache()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("owned", [False, True])
+def test_megatron_no_grad_masked_scoring_and_the_callers_logits(
+    monkeypatch, dtype, owned
+):
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+    packing.reset_env_cache()
+    try:
+        torch.manual_seed(0)
+        logits = torch.randn(4, 8).to(dtype)
+        ids = torch.tensor([0, 1, 2, 4])
+        scored = logits.clone() if owned else logits
+        before = logits.clone()
+        engine = SimpleNamespace(_logprob_chunk_size=3)
+        lp, ent = MegatronBaseEngine._logprob_entropy_nograd(
+            engine, scored, ids, True, owned=owned
+        )
+        lsm = torch.log_softmax(logits[:, :5].float(), -1)
+        torch.testing.assert_close(lp, lsm.gather(-1, ids[:, None])[:, 0])
+        torch.testing.assert_close(ent, -(lsm.exp() * lsm).sum(-1))
+        if not owned:
+            # Neither the model's bf16 logits nor fp32 train-step logits saved
+            # for backward may be written.
+            assert torch.equal(logits, before)
+    finally:
+        packing.reset_env_cache()
+
+
+def test_megatron_no_grad_masked_entropy_still_shows_a_nan_logit(monkeypatch):
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+    packing.reset_env_cache()
+    try:
+        logits = torch.randn(2, 8)
+        logits[1, 2] = float("nan")
+        engine = SimpleNamespace(_logprob_chunk_size=0)
+        _, ent = MegatronBaseEngine._logprob_entropy_nograd(
+            engine, logits, torch.tensor([0, 1]), True
+        )
+        assert torch.isfinite(ent[0]) and torch.isnan(ent[1])
+    finally:
+        packing.reset_env_cache()

@@ -40,6 +40,7 @@ def test_dspark_context_writer_consumes_padded_mixed_carrier(
         cu = torch.tensor([0, *counts], device="cuda", dtype=torch.int32).cumsum(
             0, dtype=torch.int32
         )
+        batch_ids = torch.zeros(sum(counts), device="cuda", dtype=torch.int32)
         return SimpleNamespace(
             cu_seqlens_q=cu,
             state_slot_out=torch.tensor(
@@ -50,7 +51,11 @@ def test_dspark_context_writer_consumes_padded_mixed_carrier(
             has_cached=True,
             total_kv=0,
             state=state,
-            swa_dest_rows=None,
+            # What a serving decode carries: `batch_id_per_q_token` then masks
+            # the carrier's prefill rows, which the context write must not.
+            swa_dest_rows={},
+            batch_id_per_q_token=batch_ids,
+            swa_batch_ids=batch_ids,
         )
 
     carrier = _mixed_carrier(
@@ -98,7 +103,16 @@ def test_dspark_context_writer_consumes_padded_mixed_carrier(
     )
     real_slots = torch.tensor(slots, device="cuda", dtype=torch.int32)
     for row, reference in zip(rows, expected):
-        swa_write_reference(row, positions, real_cu, real_slots, reference, window, 11)
+        swa_write_reference(
+            row,
+            positions,
+            real_cu,
+            real_slots,
+            reference,
+            window,
+            11,
+            batch_id_per_q_token=torch.zeros_like(positions),
+        )
     layer = SimpleNamespace(
         attn=SimpleNamespace(
             swa_plane=planes[0],

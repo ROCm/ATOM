@@ -263,7 +263,7 @@ def test_a_width_refused_at_startup_starts_no_watch_and_keeps_no_runner(monkeypa
 
 
 @pytest.mark.parametrize("planned", [True, False])
-def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
+def test_the_builder_declines_the_private_tp_collective_when_a_step_is_planned(
     monkeypatch, planned
 ):
     from atom.model_ops.attentions.deepseek_v41 import backend
@@ -321,7 +321,7 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
     monkeypatch.setattr(backend, "EngramInputPreparer", preparer)
     monkeypatch.setattr(backend, "_single_step_planned", lambda r: planned)
     builder_cls(runner)
-    assert got == {"side_stream_collective": not planned}
+    assert got == {"private_tp_collective": not planned}
 
 
 def _preparing_runner(monkeypatch):

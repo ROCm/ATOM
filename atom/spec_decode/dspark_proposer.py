@@ -71,6 +71,24 @@ def _stage_anchors_kernel(
     )
 
 
+def flat_token_positions(positions: torch.Tensor) -> torch.Tensor:
+    """One position per scheduled token, from whatever the target published.
+
+    Some runners retain a batch dimension on prefill positions ([1, N]); those
+    flatten. An MRoPE target (e.g. Qwen3.8) publishes a [3, N] stack of
+    temporal/height/width planes: flattening it would give 3N rows, which
+    overruns the draft's context buffers once a prefill batch exceeds a third of
+    ``max_num_batched_tokens`` and writes stale rows below that. The draft ropes
+    by plain position, and for text every plane carries it, so the first plane
+    is the token position.
+    """
+    if positions.dim() == 1:
+        return positions
+    if positions.dim() == 2 and positions.shape[0] == 3:
+        return positions[0]
+    return positions.reshape(-1)
+
+
 @triton.jit(do_not_specialize=["scheduled_bs", "entry_tokens", "ncols", "pad_ctx_len"])
 def _stage_block_kernel(
     slots_out,  # [running_bs, T] int64
@@ -233,12 +251,11 @@ class DSparkProposer(Drafter):
         ``block_greedy`` is the same pass with the greedy head, which a step
         no row of which samples a q replays instead (`_block_pass`). A second
         pass rather than a term in the graph key: replay is decided by
-        `DraftGraph.is_captured` on the DP-agreed batch alone, while which
-        head a step needs is a per-rank fact. So ``block_greedy`` is declared
-        only without DP, where every rank stages the same batch.
+        `DraftGraph.is_captured` on the DP-agreed batch alone. Under DP it is
+        not declared (`DSparkLossless.declares_greedy`).
         """
         self.block = self._declare_block(self._block_head)
-        if self.lossless is None or self.config.parallel_config.data_parallel_size > 1:
+        if self.lossless is None or not self.lossless.declares_greedy:
             return (self.block,)
         self.block_greedy = self._declare_block(
             self._block_head_greedy, variant="greedy"
@@ -261,9 +278,8 @@ class DSparkProposer(Drafter):
         )
 
     def _block_pass(self) -> DraftGraph:
-        """The pass this step replays: ``block_greedy`` when it is declared
-        and no row of the staged step samples a q, else ``block``."""
-        if self.block_greedy is not None and not self.lossless.staging.samples_q:
+        """The pass this step replays (`DSparkLossless.drafts_greedy`)."""
+        if self.lossless is not None and self.lossless.drafts_greedy:
             return self.block_greedy
         return self.block
 
@@ -764,9 +780,10 @@ class DSparkProposer(Drafter):
             raise ValueError(
                 "DSpark requires dspark_target_layer_ids on the draft config."
             )
+        target_geometry = getattr(config.hf_config, "text_config", config.hf_config)
         return AuxCaptureSpec(
             layer_ids=layer_ids,
-            hidden_size=config.hf_config.hidden_size,
+            hidden_size=target_geometry.hidden_size,
             extract=cls._extract_layer_hidden,
         )
 
@@ -885,6 +902,8 @@ class DSparkProposer(Drafter):
         `next_token_ids` is unused: DSpark drafts from aux hidden states.
         """
         del next_token_ids
+        # Draft KV writers consume one flat row per token.
+        positions = flat_token_positions(positions)
         # A step the model's decode round served wrote its context rows inside
         # the target forward (`AttentionMetaData.served_by_round`).
         metadata = get_forward_context().attn_metadata
@@ -1153,6 +1172,9 @@ class DSparkProposer(Drafter):
         confirm (a) the rolling target-KV window is populated correctly across
         prefix-cache hits, and (b) the sampled block matches the reference.
         """
+        # One position per token, as `compute_draft_kv` reads them: the anchor
+        # gather indexes tokens, not an MRoPE target's [3, N] planes.
+        target_positions = flat_token_positions(target_positions)
         forward_context = get_forward_context()
         context = forward_context.context
         attn_metadata = forward_context.attn_metadata

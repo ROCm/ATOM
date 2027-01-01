@@ -32,7 +32,12 @@ from torch.profiler import record_function
 
 from atom import extensions, structured_output
 from atom.config import Config, set_current_atom_config
-from atom.distributed.group_agreement import agree_kv_budget, group_agree
+from atom.distributed.group_agreement import (
+    agree_kv_budget,
+    group_agree,
+    kv_ready_barrier,
+    world_cpu_group,
+)
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
     cut_pcp_prefill_ubatches,
@@ -61,14 +66,17 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import (
+    captured_decode_sizes,
     max_schedulable_decode,
     max_schedulable_decode_bs,
+    num_tokens_per_req,
 )
 from atom.model_engine.mixed_profile import (
     dp_decode_probe_shapes,
@@ -195,6 +203,7 @@ from atom.utils.region_graph import (
     FixedGraph,
     ReqGraph,
     TokenGraph,
+    prefill_token_buckets,
     release_eager_cache,
     retain_eager_cache,
 )
@@ -940,6 +949,16 @@ class tokenIDProcessor:
         return ret
 
 
+def _stop_ep_load(runner):
+    # Exit can also run before the model and profiler hooks were installed.
+    dump = getattr(runner, "ep_load_dump", None)
+    if dump is not None:
+        try:
+            dump.close()
+        except Exception:
+            logger.exception("Failed to close EP load dump; output may be incomplete")
+
+
 def _profile_runner_stage(method):
     """Annotate runner stages only while its torch profiler is active."""
     name = method.__name__
@@ -1298,13 +1317,16 @@ class ModelRunner:
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
+        mono_decode_installed = False
         if installer is not None:
-            self.model = resolve_obj_by_qualname(installer)(
+            decode_model = resolve_obj_by_qualname(installer)(
                 self.model,
                 config,
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
+            mono_decode_installed = decode_model is not self.model
+            self.model = decode_model
         self._bind_step_override()
         self._bind_verify_head()
         self._init_dp_argmax_head()
@@ -1329,7 +1351,7 @@ class ModelRunner:
             # Before warmup's memory profile, so the KV budget counts them.
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
-        initialize_eplb_runtime(self)
+        self._init_expert_load(mono_decode_installed)
         if config.enable_dwdp:
             from atom.model_ops.fused_moe.dwdp import init_dwdp_runtime
 
@@ -1373,6 +1395,14 @@ class ModelRunner:
                     else "default"
                 ),
             )
+
+    def _init_expert_load(self, mono_decode_installed: bool) -> None:
+        """Bind the target's placement before attaching any profiler consumer."""
+        manager = initialize_eplb_runtime(self)
+        if self.config.torch_profiler_dir is not None:
+            from atom.model_ops.ep_load import attach_ep_load
+
+            attach_ep_load(self, manager, mono_decode_installed=mono_decode_installed)
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -1638,6 +1668,7 @@ class ModelRunner:
         if not self.still_running:
             return
         self.still_running = False
+        _stop_ep_load(self)
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
@@ -1771,6 +1802,9 @@ class ModelRunner:
                 on_trace_ready=_on_trace_ready,
             )
             self.profiler.__enter__()
+            dump = getattr(self, "ep_load_dump", None)
+            if dump is not None:
+                dump.start(self.profiler_dir)
             logger.info(
                 "Rank %d: profiler started "
                 "(record_shapes=%s, with_stack=%s, profile_memory=%s, dir=%s)",
@@ -1792,6 +1826,7 @@ class ModelRunner:
             return {"trace_dir": self.profiler_dir, "elapsed": 0.0}
         t0 = time.monotonic()
         logger.info("Rank %d: stopping profiler...", self.rank)
+        _stop_ep_load(self)
         try:
             self.profiler.__exit__(None, None, None)
         except Exception:
@@ -1841,6 +1876,11 @@ class ModelRunner:
         """
         return bool(TokenGraph.captured_sizes("prefill"))
 
+    def prefill_token_buckets(self) -> list[int]:
+        """The prefill buckets `_record_tr_graphs` records: none past what one
+        warmup forward carries."""
+        return prefill_token_buckets(self.warmup_max_tokens())
+
     def _warmup_dp_size(self) -> int:
         """Engines that step together; a DWDP engine profiles alone."""
         return get_dp_group().world_size if dp_lockstep(self.config) else 1
@@ -1880,6 +1920,8 @@ class ModelRunner:
         # Split the token budget across the seqs so >1 sequences never exceed it
         # (peak memory unchanged); a lone seq keeps up to max_model_len.
         seq_len = max(1, min(max_model_len, warmup_max_tokens // num_seqs))
+        # The rows the activation peak is measured at (`_prefill_token_graph_overhead`).
+        self.warmup_tokens = num_seqs * seq_len
 
         if warmup_max_tokens < max_model_len:
             logger.warning(
@@ -2116,7 +2158,7 @@ class ModelRunner:
         self.h2d_groups = self._h2d_groups[self._fv_idx]
 
     def _arm_lossless(self, config) -> None:
-        """Wire an armed lossless DSpark draft to this runner, after load and
+        """Wire an armed lossless draft to this runner, after load and
         before any warmup, capture or KV cache sizing: the draft gets the
         sampled op's work for the head it shares with the target and reads
         the target's own temperatures and filters
@@ -2137,17 +2179,11 @@ class ModelRunner:
                 self.device,
                 spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
+                # The draft q store's own width: a narrower candidate set
+                # (Muse Spark DFlash2's 16) is the scratch's and the warmup's
+                # build too.
+                num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
-        elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
-            # Without a drafter there is no draft to sample, and a DSpark
-            # drafter says why it did not arm (`DSparkLossless.arm`).
-            drafter = getattr(self, "drafter", None)
-            if drafter is not None and not getattr(drafter, "is_block_drafter", False):
-                logger.warning(
-                    "ATOM_SPEC_LOSSLESS_SAMPLING is set but only a DSpark drafter "
-                    "arms it; this engine (%s) samples and verifies as without it.",
-                    type(drafter).__name__,
-                )
 
     def build_h2d_slot(self, variables, event, *, partial=False):
         owner = PublicationOwner(self.device, event, registry=self.publication_registry)
@@ -2388,6 +2424,7 @@ class ModelRunner:
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         activation_bytes = max(peak - current, 0)
+        prefill_graphs = self._prefill_token_graph_overhead(activation_bytes)
 
         # TR_HYBRID pool ~ per_token * Σ(captured running_tokens). per_token from model
         # geometry (hidden*dtype*layers*k), not a magic constant. Under-reserve is
@@ -2446,7 +2483,7 @@ class ModelRunner:
                 per_token_bytes / (1 << 20),
                 overhead / (1 << 30),
             )
-            return overhead
+            return overhead + prefill_graphs
         overhead = activation_bytes * 0.2
         # DSpark RAGGED captures one graph set PER q-bucket, so scale by the
         # number of captured buckets (the pool grows ~linearly with bucket
@@ -2466,7 +2503,37 @@ class ModelRunner:
                 activation_bytes / (1 << 30),
                 overhead / (1 << 30),
             )
-        return int(overhead)
+        return int(overhead) + prefill_graphs
+
+    def _prefill_token_graph_overhead(self, activation_bytes: int) -> int:
+        """What the prefill token graphs (`_record_tr_graphs`) hold once
+        recorded, after the KV cache is sized: their pool and their graphs.
+        Left out of the budget, they come out of the headroom a step's eager
+        peak needs.
+
+        The pool: twice one warmup forward's activations, scaled to the
+        largest bucket. The graphs: 0.2 GiB a bucket outside torch's
+        allocator. Kimi-K3.1 TP8 + DCP8, per GPU: its five buckets up to 1536
+        rows held 1.75 GiB (pool 0.75, graphs 1.0) against 1.9 reserved;
+        eleven up to 3072 held 3.7 (pool 1.6, 1.7 times the scaled
+        activations; graphs 2.1); BF16 KV and FP8 KV alike.
+
+        Not the decode token graphs' per-token estimate
+        (`_token_graph_bytes_per_token`, hidden x layers x 2.8 a token): every
+        bucket shares one pool, the largest recording's (`TokenGraph`), and
+        that holds one forward's live activations, which the warmup measures
+        on this model, sharding and attention. The per-token one is 5.3 GiB
+        at Kimi-K3.1's 1536 rows against 0.75 held."""
+        if (
+            not self._records_prefill_graphs()
+            or not self.attn_metadata_builder.supports_token_graph
+        ):
+            return 0
+        sizes = self.prefill_token_buckets()
+        if not sizes:
+            return 0
+        pool = 2 * activation_bytes * sizes[0] / self.warmup_tokens
+        return int(pool + len(sizes) * 0.2 * (1 << 30))
 
     def freeze_gc_heap(self) -> int:
         """RPC target: freeze this worker's startup heap. Pauses here reached
@@ -3111,9 +3178,9 @@ class ModelRunner:
 
         transfer_tensors = self.attn_metadata_builder.get_kv_transfer_tensors()
         if transfer_tensors is not None:
-            # The tier is built inside `register_kv_caches` and needs
-            # `state_entry_views` to name the bytes it packs. This is the only
-            # place the builder and the connector are both in scope.
+            # The state tier (built inside `register_kv_caches`) needs the
+            # builder's `state_entry_views`, and MoRIIO its `replay_cursor()`.
+            # This is the only place the builder and the connector are both in scope.
             transfer_tensors.state_backend = self.state_builder
         if hasattr(self, "draft_kv_builder") and transfer_tensors is not None:
             transfer_tensors.merge_pages_and_slot_regions(
@@ -3194,16 +3261,8 @@ class ModelRunner:
                 )
 
         self._reserve_post_forward_descriptors()
-        # Skip on single-rank: a world_size==1 barrier is a no-op but still
-        # forces lazy NCCL communicator creation (CUDA-allocs its buffers),
-        # which can OOM/fail on single-card runs. The process group stays
-        # initialized so get_tp_group() and friends keep working.
-        if (
-            barrier
-            and torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            torch.distributed.barrier()
+        if barrier:
+            kv_ready_barrier(world_cpu_group())
         return True
 
     def _local_tbo_eligibility(
@@ -3680,12 +3739,13 @@ class ModelRunner:
             # Token assembly consumes decode-local spans. Prefill publishes
             # its independent query layout in the private metadata bank.
             lengths = batch.num_scheduled_tokens[batch.total_seqs_num_prefill :]
+            is_padding = False
             query_bs, query_tokens = (
                 batch.total_seqs_num_decode,
                 batch.total_tokens_num_decode,
             )
         else:
-            lengths = builder.query_lengths(
+            lengths, is_padding = builder.query_lengths(
                 batch, forward_mode.is_prefill, forward_mode.running_tokens
             )
             query_bs, query_tokens = (
@@ -3698,6 +3758,7 @@ class ModelRunner:
                 query_bs,
                 query_tokens,
                 forward_mode.decode_ubatch_slices,
+                is_padding,
             )
         )
         spec_group = self.h2d_groups.get("spec_decode")
@@ -5430,7 +5491,7 @@ class ModelRunner:
         # Set by this capture's priming; a capture failing before it must not
         # leave the last one's for the cap (a failed recapture sets it).
         self.primed_cache_bytes = 0
-        full_q_len = self.drafter.mtp_k + 1 if hasattr(self, "drafter") else 1
+        full_q_len = num_tokens_per_req(self.config, hasattr(self, "drafter"))
         warmup_exchange(
             self.device, self.config.max_num_seqs * full_q_len, self.capture_vote
         )
@@ -5449,8 +5510,7 @@ class ModelRunner:
         start_time = time.time()
         # Config owns the declared ladder; the runner only narrows it to what
         # this deployment can actually schedule (see the bound below).
-        self.capture_sizes = self.config.capture_sizes
-        self.capture_sizes.sort(reverse=True)
+        ladder = sorted(self.config.capture_sizes, reverse=True)
 
         # Drop any capture size the scheduler could never produce. `schedule_decode`
         # bounds a decode batch two ways: at most `max_num_seqs` sequences, and at
@@ -5478,12 +5538,12 @@ class ModelRunner:
             max_seq_bs, self.config.max_num_batched_tokens, full_q_len
         )
         if tr_hybrid and sp_is_enabled():
-            self.capture_sizes = split_rows_graph_ladder(
-                self.capture_sizes, get_sp_world_size(), max_bs
-            )
-        oversized = [s for s in self.capture_sizes if s > max_bs]
+            ladder = split_rows_graph_ladder(ladder, get_sp_world_size(), max_bs)
+        # The one rule of which batch sizes get a graph, which the mono
+        # runners' AOT preloads read too (`aot_keys.graph_rows`).
+        self.capture_sizes = captured_decode_sizes(self.config, full_q_len, ladder)
+        oversized = [s for s in ladder if s not in self.capture_sizes]
         if oversized:
-            self.capture_sizes = [s for s in self.capture_sizes if s <= max_bs]
             logger.warning(
                 "cudagraph capture sizes %s exceed the schedulable batch size "
                 "min(max_num_seqs=%d, max_num_batched_tokens=%d // (mtp_k+1)=%d "
@@ -5916,15 +5976,23 @@ class ModelRunner:
         """
         return warmup_mixed_cache(self)
 
+    def _records_prefill_graphs(self) -> bool:
+        """Whether this instance records what a prefill replays: not a decode
+        one (RapidServe's `disagg_is_decode`, a P/D `kv_consumer`), which
+        receives its prompts' KV and prefills only a preempted request again,
+        so recordings would take KV for next to no replays."""
+        return not (
+            self.config.disagg_is_decode
+            or disaggregated_kv_role(self.config) == "kv_consumer"
+        )
+
     def _record_prefill_graphs(self) -> None:
         """Record what a prefill replays: the model's token graphs, then the
-        layers it runs per request bucket. A disaggregated decode instance
-        receives its prompts' KV, never prefills them."""
-        if self.config.disagg_is_decode:
-            return
-        if self.attn_metadata_builder.supports_token_graph:
-            self._record_tr_graphs()
-        self._record_prefill_req_graphs()
+        layers it runs per request bucket (`_records_prefill_graphs`)."""
+        if self._records_prefill_graphs():
+            if self.attn_metadata_builder.supports_token_graph:
+                self._record_tr_graphs()
+            self._record_prefill_req_graphs()
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.
@@ -5932,15 +6000,18 @@ class ModelRunner:
 
     def _record_tr_graphs(self) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at
-        each prefill bucket of `ATOM_TOKEN_GRAPH_SIZES`, on the builder's
+        each prefill bucket (`prefill_token_buckets`), on the builder's
         synthetic prompt: one warmup forward, then one recording forward."""
         builder = self.attn_metadata_builder
-        limit = self.warmup_max_tokens()
         # Largest first: each module's buckets share one pool and one input
         # buffer, which the first recording sizes (`TokenGraph`).
-        sizes = sorted(
-            {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
-        )
+        sizes = self.prefill_token_buckets()
+        if not sizes:
+            return
+        # Measured with no free blocks cached on either side: what the graphs hold.
+        release_eager_cache()
+        free, reserved = torch.cuda.mem_get_info()[0], torch.cuda.memory_reserved()
+        start = time.perf_counter()
         for running_tokens in sizes:
             # Every rank records this bucket at once and replays it only
             # together, a decoding rank included (`ForwardMode.
@@ -5956,10 +6027,15 @@ class ModelRunner:
                 self.capture_vote()  # every pass runs the model's collectives
                 self._run_capture_prefill(*step, mode)
             torch.cuda.synchronize()
-        if sizes and self.rank == 0:
+        release_eager_cache()
+        if self.rank == 0:
             logger.info(
-                "Token graphs recorded for prefill buckets %s",
+                "Token graphs recorded for prefill buckets %s in %.1f s: "
+                "free memory -%.2f GiB, torch reserved %+.2f GiB",
                 TokenGraph.captured_sizes("prefill"),
+                time.perf_counter() - start,
+                (free - torch.cuda.mem_get_info()[0]) / (1 << 30),
+                (torch.cuda.memory_reserved() - reserved) / (1 << 30),
             )
 
     def _record_prefill_req_graphs(self) -> None:

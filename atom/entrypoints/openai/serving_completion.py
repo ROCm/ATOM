@@ -97,7 +97,7 @@ async def stream_completion_response(
     # Assume abort until the engine's finished chunk arrives. On client
     # disconnect the generator is closed (GeneratorExit) before we get there,
     # so the finally below aborts the still-running seq; on normal completion
-    # we flip this to False and skip the (no-op) abort.
+    # we flip this to False and skip the abort.
     aborted = True
     # The engine's own word, kept for the terminal chunk. It arrives on the
     # chunk that reports `finished`, which is not the frame it belongs on.

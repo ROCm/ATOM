@@ -91,14 +91,29 @@ def _runs_on_gfx950() -> bool:
         return False
 
 
+# The hardware queues HIP spreads a process's streams over by default.
+HIP_DEFAULT_HW_QUEUES = 4
+
+
+def gpu_max_hw_queues() -> int:
+    """The launcher's GPU_MAX_HW_QUEUES, or HIP's default when it is unset. A
+    value that is not all digits counts as 0, which is what HIP's `atoi` makes
+    of a blank one or a word: every stream then shares one queue."""
+    raw = os.getenv("GPU_MAX_HW_QUEUES")
+    if raw is None:
+        return HIP_DEFAULT_HW_QUEUES
+    raw = raw.strip()
+    return int(raw) if raw.isdigit() else 0
+
+
 def _graph_side_streams_default() -> str:
-    # Off where HIP's pool has more than four hardware queues (HIP's default
-    # is four) on MI355X: there the fifth queue is the first on the launch
-    # queue's command processor pipe (queue ids four apart), and a graph branch
-    # HIP binds to it runs several times slower (`graph_records_single_stream`).
+    # Off where HIP's pool has more than its default four hardware queues on
+    # MI355X: there the fifth queue is the first on the launch queue's command
+    # processor pipe (queue ids four apart), and a graph branch HIP binds to it
+    # runs several times slower (`graph_records_single_stream`).
     # Measured on gfx950 only, so other generations keep their side streams.
-    raw = os.getenv("GPU_MAX_HW_QUEUES", "").strip()
-    return "0" if raw.isdigit() and int(raw) > 4 and _runs_on_gfx950() else "1"
+    many = gpu_max_hw_queues() > HIP_DEFAULT_HW_QUEUES
+    return "0" if many and _runs_on_gfx950() else "1"
 
 
 def _strict_flag_env(name: str, default: bool) -> bool:
@@ -291,6 +306,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D producer (non-chunked): seconds a finished request's
+    # source may sit with no write of it running -- never pulled by decode, or
+    # its last write failed -- before the producer retires the send and frees
+    # the blocks and state slot. A write request arriving later is refused, so
+    # decode fails that receive rather than read reused pages. As vLLM's NIXL
+    # abort timeout. 0 = no idle timeout: only decode's write or an abort ends it.
+    "ATOM_PD_SEND_TIMEOUT_S": lambda: float(os.getenv("ATOM_PD_SEND_TIMEOUT_S", "480")),
     # Mooncake P/D consumer: order each receive's write request after the GPU
     # work pending on its destination memory (pages and staging row) with one
     # event on the compute stream per receive, recorded once that memory is
@@ -340,10 +362,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
-    # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
-    # moriio_backend fabric (set on both prefill and decode): compare a digest
-    # of every PAGE region's blocks and every SLOT region's slot between the
-    # producer's source and the consumer's destination.
+    # MoRIIO P/D: log the K/V planes a receive left unchanged, and a kept prefix
+    # it wrote into (debugging). With moriio_backend fabric (set on both prefill
+    # and decode): compare a digest of every PAGE region's blocks and every SLOT
+    # region's slot between the producer's source and the consumer's destination.
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
     # MoRIIO P/D with moriio_backend fabric: one INFO line per request push on
     # the prefill with its size and timings.
@@ -377,6 +399,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # nothing is pinned, so admission fit is unchanged.
     "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
         "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
+    ),
+    # Release an earlier turn's PAGE prompt-end anchor once a deeper image on
+    # the same prompt chain is READY, instead of keeping it until the LRU
+    # reaches it. Rungs and decode images are kept. Off by default.
+    "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
     ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
@@ -738,12 +766,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_STATE_CHECKPOINT_DEMAND", "1") == "1"
     ),
     # Mooncake Store state tier: retire the state image a request resumed from
-    # once the newer image it left is fresh in the Store, and have every holder
+    # once the Store is known to have a newer one it left, and have every holder
     # remove it (non-force). An image more than one of this engine's requests
     # resumed from (HBM restores plus Store loads) is a shared prefix and
-    # stays. For a namespace one engine owns: off with more than one DP rank;
-    # servers of one model and layout on one Store master share it undetected.
-    # Off by default.
+    # stays. For a namespace one engine owns; servers of one model and layout on
+    # one Store master share it undetected. DP ranks share it too: with more
+    # than one it is on only under ATOM_DP_SESSION_AFFINITY, which keeps a
+    # conversation's turns on one rank when its requests carry a session id.
+    # Then only an image that ranks share (a common system prompt, a turn that
+    # children on other ranks fork from) can go while another rank wants it;
+    # without an id, an image another rank would resume from can go too. Either
+    # costs that rank a recompute. Needs the batch_probe_key and batch_remove
+    # bindings. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),
@@ -860,6 +894,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole gathered q back to token-major; this removes both. Costs a
     # group-wide q GEMM + W_K bmm per prefill token. Off by default.
     "ATOM_DCP_PREFILL_QREP": lambda: os.getenv("ATOM_DCP_PREFILL_QREP", "0") == "1",
+    # Row-parallel DSA prefill under DCP (atom/model_ops/dsa_row_parallel.py):
+    # a sparse prefill step of at least 4096 new tokens splits its rows across
+    # the DCP group: each rank scores and attends its rows with all the
+    # group's heads over the step's gathered KV (the "kv" transport's, within
+    # ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS), and one all-to-all hands each
+    # rank its heads back. Off by default. Changes numerics against the "q"
+    # transport: one softmax a row, as the "kv" transport.
+    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: _flag_env("ATOM_DSA_ROW_PARALLEL_PREFILL"),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
@@ -871,11 +913,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # DSA MTP verify decode under DCP: keep the target's native per-token MLA
+    # template in its buffers while the step's geometry repeats, instead of
+    # planning it again; the layers rewrite only its items' KV ranges.
+    # Bit-identical. Off by default: planned every step.
+    "ATOM_MLA_SPARSE_MTP_PLAN_REUSE": lambda: _flag_env(
+        "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "0"
+    ),
     # DCP sparse prefill, "q" transport: use the non-persistent fp8 gqa64 MLA
     # kernel, which needs no work metadata; a "kv" step runs the dcp=1 kernel
     # and its plan regardless. On by default; needs an aiter with ROCm/aiter#6132.
     "ATOM_DCP_SPARSE_PREFILL_NONPS": lambda: (
         os.getenv("ATOM_DCP_SPARSE_PREFILL_NONPS", "1") == "1"
+    ),
+    # DSA models under DCP: a decode step on the whole-row sparse template plans
+    # each query row as heads // 16 rows of 16 heads, so a small batch spreads
+    # over that many times the CUs. Changes accumulation order. Off by default.
+    "ATOM_MLA_DCP_DECODE_HEAD_SPLIT": lambda: _flag_env(
+        "ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "0"
+    ),
+    # DSA models under DCP on gfx950 at 96/128 gathered heads: the fewest decode
+    # rows from which an FP8 step takes the whole-row sparse template. 16 by
+    # default (ROCm/ATOM#3622); Kimi-K3.1's recipe sets 1 (measured there only).
+    "ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8": lambda: (
+        _optional_int_env("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", min_value=1)
+        or 16
     ),
     # GLM-5.2 (glm_moe_dsa): enable the fused indexer qk-rope + fp8-quant + kv-cache
     # kernel (indexer_qk_rope_quant_and_cache), same path DeepSeek-V3.2 uses. GLM's
@@ -1117,10 +1179,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_MARKOV_PERSISTENT": lambda: (
         os.getenv("ATOM_DSPARK_MARKOV_PERSISTENT", "1") == "1"
     ),
-    # Lossless speculative sampling: the DSpark draft samples its block from q
+    # Lossless speculative sampling: the DSpark draft samples its block, or the
+    # MTP draft (`SampledMTPDraft`) each of its tokens, from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
-    # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
+    # ATOM_ENABLE_RELAXED_MTP is refused. Muse Spark then also admits each
+    # request's own sampling, and its draft refuses to start where it cannot
+    # arm. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
@@ -1248,6 +1313,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_METRICS_DEVICE_TIMER": lambda: (
         os.getenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0") == "1"
     ),
+    # One log line per target forward, from the device timer's events, so it needs
+    # ATOM_ENABLE_METRICS_DEVICE_TIMER=1. Off by default: a line per step.
+    "ATOM_FORWARD_LAUNCH_LOG": lambda: _flag_env("ATOM_FORWARD_LAUNCH_LOG"),
     # Unset reads as None, and so does empty: `ATOM_TORCH_PROFILER_DIR=` is
     # how a launcher clears the variable inline, and Config would otherwise
     # abort startup on os.makedirs("") for the empty path.
@@ -1851,6 +1919,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
         0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
     ),
+    # With an interval set and DP=1: the shorter interval armed instead after a
+    # prefill-only forward while at least two requests wait (capped at the
+    # interval), so a queue drains sooner. 0 (default) keeps one interval.
+    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", 0
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and
@@ -1981,8 +2055,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENGRAM_CACHE_DIR": lambda: _path_env(
         "ATOM_ENGRAM_CACHE_DIR", str(Path.home() / ".cache" / "atom" / "engram")
     ),
-    # Overlap hash/UVA lookup and TP reassembly with early layers, using private
-    # IPC state where supported. Requires UVA; set 0 to disable.
+    # Overlap the hash/UVA lookup with early layers; under TP reassemble on a
+    # private IPC collective where supported, its all-gather on the compute
+    # stream at the first Engram layer (the same place on every rank).
+    # Requires UVA; set 0 to disable.
     "ATOM_ENGRAM_OVERLAP": lambda: os.getenv("ATOM_ENGRAM_OVERLAP", "1") == "1",
     # Fuse FP32 post-wkv gating and residual addition; 0 selects the torch reference.
     "ATOM_ENGRAM_FUSED_GATE": lambda: os.getenv("ATOM_ENGRAM_FUSED_GATE", "1") == "1",
@@ -2112,6 +2188,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lmcache_mp: hold a decoding request's prompt save until it finishes
     # (emitted then as a late save), off the decode steps. For low load (C1).
     "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
+    # lmcache_mp worker: take the destruction of interprocess events (which
+    # waits for the GPU) off the step path a save is submitted on. A worker
+    # without a transfer thread reuses producer fences too (unless its adapter
+    # records its own events); finished transfers' futures (the server's
+    # imported completion event, the fence) and replaced fences are held, on
+    # the transfer thread when one runs, and dropped by its rule for the
+    # futures its polls finish: at step boundaries where the GPU is idle, and
+    # 64 a boundary once more than 8192 are held.
+    "OFFLOAD_MP_DEFER_EVENT_DESTROY": lambda: _flag_env(
+        "OFFLOAD_MP_DEFER_EVENT_DESTROY"
+    ),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.
@@ -2164,7 +2251,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
 
 
 def is_set(name: str) -> bool:
-    """Return True if the env var *name* is explicitly set (even if empty)."""
+    """Return True if the env var *name* is set to a non-empty value."""
     val = os.getenv(name)
     return val is not None and val != ""
 

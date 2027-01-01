@@ -16,11 +16,13 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.flydsl.iod_locality import is_placed
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
     moe_shuffle_scale,
     moe_shuffle_weight,
+    moe_shuffle_weight_scale,
 )
 from aiter.ops.topk import _FLYDSL_HERD_MAX_M, _FLYDSL_HERD_MIN_M, _FLYDSL_USE_HERD
 from torch import nn
@@ -84,6 +86,7 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.iod_placement import iod_expert_slots
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
@@ -658,6 +661,10 @@ class FusedMoEMethodBase(QuantizeMethodBase):
     # Whether `place_experts` maps routes to EPLB's placement and records
     # their load; EPLB refuses to place the layers of a method that does not.
     places_experts: bool = False
+    # Whether the method's kernel reads the order of a GPU's slots
+    # (`EPLBConfig.slot_order`); EPLB refuses that key on the layers of a
+    # method that does not.
+    reads_slot_order: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()
@@ -1679,6 +1686,7 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 
 
 class Mxfp4MoEMethod(FusedMoEMethodBase):
+    pad_align = 256
     apply_takes_out = True
     places_experts = True
 
@@ -1706,7 +1714,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.is_guinterleave = (
             envs.ATOM_MOE_GU_ITLV or self.fp8_activations or self.is_gfx1250
         )
-        self.pad_align = 256
         self.block_quant = (
             self.quant_type == QuantType.per_1x128
             or self.quant_type == QuantType.per_1x32
@@ -1979,6 +1986,23 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self._process_weight_layout_after_loading(layer)
 
+    def _allow_flydsl_relayout(self, layer: "FusedMoE") -> bool:
+        """AITER's grouped GEMMs and MegaMoE S1F can read IOD-placed pairs;
+        EPLB moves them through ``get_eplb_weight_views``."""
+        if (
+            not self.is_gfx1250
+            or self.use_triton_decode
+            or layer.has_inplace_expert_reader
+            or envs.ATOM_PRELOAD != "off"
+        ):
+            return False
+        return not get_current_atom_config().enable_rapidserve
+
+    def get_eplb_weight_views(self, layer: torch.nn.Module):
+        """Slots that move IOD-placed pairs in the shuffled layout, or None
+        for EPLB's own collector."""
+        return iod_expert_slots(layer, layer.expert_layout.routed_physical_per_rank)
+
     def _process_weight_layout_after_loading(self, layer) -> None:
         is_silu = (
             getattr(layer, "activation", ActivationType.Silu) == ActivationType.Silu
@@ -2206,47 +2230,41 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         # ── C. FlyDSL fused_moe ───────────────────────────────────────────────
-        # shuffle weight (arch-aware: gfx1250 does the GUGU row interleave +
-        # WMMA tile shuffle internally, other archs use the lane-level path)
-        layer.w13_weight.data = moe_shuffle_weight(
+        # shuffle weight and scale (arch-aware: gfx1250 does the GUGU row
+        # interleave + WMMA tile shuffle internally, other archs use the
+        # lane-level path). Both stages must honor the same in-place readers.
+        allow_relayout = self._allow_flydsl_relayout(layer)
+        w13_weight, w13_scale = moe_shuffle_weight_scale(
             layer.w13_weight,
-            experts_cnt=self.num_experts,
+            layer.w13_weight_scale.reshape(-1, layer.w13_weight_scale.shape[-1]),
+            self.num_experts,
             is_guinterleave=self.is_guinterleave,
             gate_up=True,
+            allow_relayout=allow_relayout,
         )
-        layer.w2_weight.data = moe_shuffle_weight(
+        layer.w13_weight.data = w13_weight
+        layer.w13_weight.is_shuffled = True
+        layer.w13_weight_scale = atom_parameter(w13_scale)
+
+        w2_weight, w2_scale = moe_shuffle_weight_scale(
             layer.w2_weight,
-            experts_cnt=self.num_experts,
+            layer.w2_weight_scale.reshape(-1, layer.w2_weight_scale.shape[-1]),
+            self.num_experts,
             is_guinterleave=self.is_guinterleave,
             gate_up=False,
+            allow_relayout=allow_relayout,
         )
-        layer.w13_weight.is_shuffled = True
+        layer.w2_weight.data = w2_weight
         layer.w2_weight.is_shuffled = True
+        layer.w2_weight_scale = atom_parameter(w2_scale)
+
+        if allow_relayout:
+            # Permission alone does not imply that AITER placed either pair.
+            _log_iod_layout(is_placed(layer.w13_weight), is_placed(layer.w2_weight))
 
         # On gfx1250, GUGU interleaves stage1 bias rows to [g0, u0, g1, u1, ...].
         if self.is_gfx1250 and self.is_guinterleave and layer.w13_bias is not None:
             layer.w13_bias.data = interleave_gate_up_rows(layer.w13_bias.data)
-
-        # shuffle scale
-        w13_scale_2d = layer.w13_weight_scale.reshape(
-            -1, layer.w13_weight_scale.shape[-1]
-        )
-        w2_scale_2d = layer.w2_weight_scale.reshape(-1, layer.w2_weight_scale.shape[-1])
-
-        shuffled_w13_scale = moe_shuffle_scale(
-            w13_scale_2d,
-            self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=True,
-        )
-        shuffled_w2_scale = moe_shuffle_scale(
-            w2_scale_2d,
-            self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=False,
-        )
-        layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
-        layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
         """The routed experts' weights and scales the method reads from outside
@@ -2278,6 +2296,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if views is None:
             from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
+            if is_placed(layer.w13_weight) or is_placed(layer.w2_weight):
+                raise RuntimeError("Triton decode cannot view IOD-placed MoE weights")
             views = (
                 moe_weight_decode_view(layer.w13_weight.data),
                 moe_weight_decode_view(layer.w2_weight.data),
@@ -2901,6 +2921,11 @@ _MEGA_MOE_QUANTS = ("a8w4", "a4w4")
 
 
 @cache
+def _log_iod_layout(w13: bool, w2: bool) -> None:
+    logger.info("MXFP4 MoE: IOD placement W13=%s W2=%s", w13, w2)
+
+
+@cache
 def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
     logger.info(
         "MegaMoE: draft MoE layers keep the checkpoint activation format (%s); "
@@ -2912,6 +2937,10 @@ def _log_draft_keeps_checkpoint_quant(checkpoint: str, override: str) -> None:
 
 class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
     """MXFP4 MoE method backed by the fused FlyDSL MegaMoE pipeline."""
+
+    # MegaMoEV2's large-input kernel sends a destination's rows by their lowest
+    # local expert and claims GEMM1's m-tiles in slot order.
+    reads_slot_order = True
 
     @staticmethod
     def mega_quant(moe: FusedMoEConfig | None = None) -> str:
@@ -2943,6 +2972,22 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
             _log_draft_keeps_checkpoint_quant(checkpoint, quant)
         return checkpoint
 
+    @staticmethod
+    def mega_dims(layer: torch.nn.Module) -> tuple[int, int]:
+        """The ``(model_dim, inter_dim)`` ``layer``'s MegaMoEV2 is built with:
+        its sizes padded as ``create_weights`` pads the weights. Experts that
+        quantize online hold their source method until they do; the Mega method
+        they switch to keeps the class's alignment."""
+        method = layer.quant_method
+        if not isinstance(method, MegaMxfp4MoEMethod):
+            method = MegaMxfp4MoEMethod
+        return (
+            padded_partition_size(layer.hidden_size, method.pad_align),
+            padded_partition_size(
+                layer.intermediate_size_per_partition, method.pad_align
+            ),
+        )
+
     def __init__(self, quant_config: LayerQuantConfig, moe: FusedMoEConfig):
         super().__init__(quant_config, moe)
         # Mega owns the weight layout and the complete routed-MoE execution.
@@ -2967,9 +3012,8 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         # The shared expert's weights are loaded by now (their own processing
         # keeps their sizes and dtypes): AITER's limits decide whether the
         # routed call computes it.
-        check_mega_shared_expert(
-            layer, model_dim=self.hidden_size, inter_dim=self.intermediate_size
-        )
+        model_dim, inter_dim = self.mega_dims(layer)
+        check_mega_shared_expert(layer, model_dim=model_dim, inter_dim=inter_dim)
 
         # Mega reads only _mega_* weights. Release the raw AITER weight copies
         # and skip the standard shuffle so both layouts are not retained.
@@ -3002,10 +3046,11 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         from atom.model_ops.fused_moe.flydsl_mega_experts import MegaFusedExperts
 
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        model_dim, inter_dim = self.mega_dims(layer)
         self.fused_experts = MegaFusedExperts(
             layer,
-            model_dim=self.hidden_size,
-            inter_dim=self.intermediate_size,
+            model_dim=model_dim,
+            inter_dim=inter_dim,
             mtpr=self.moe.max_num_tokens,
             quant=self.mega_quant(self.moe),
         )
@@ -3956,6 +4001,8 @@ class FusedMoE(torch.nn.Module):
 
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
+    # Set by the model before loading when another reader needs shuffled bytes.
+    has_inplace_expert_reader: bool = False
     # Set by a model that routes and places a step in one launch (V4.1's
     # `FusedRoute`): logits -> placed `(weights, ids)`, or None for a step it
     # does not take. Used where no gather comes between routing and placement.
@@ -3998,6 +4045,7 @@ class FusedMoE(torch.nn.Module):
         enable_comm_fused: bool = False,
         mxfp4_fp8_activations: bool = False,
         enable_eplb: bool = True,
+        swiglu_limit: float | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -4223,6 +4271,9 @@ class FusedMoE(torch.nn.Module):
             del self.e_score_correction_bias
             self.e_score_correction_bias = torch.zeros_like(e_score_correction_bias)
         self.activation = activation
+        # The SwiGLU clamp. Left unset without one: each reader has its own default.
+        if swiglu_limit is not None:
+            self.swiglu_limit = swiglu_limit
         if config is not None:
             self.activation_situ_beta = getattr(config, "activation_situ_beta", None)
             self.activation_situ_linear_beta = getattr(
@@ -4371,8 +4422,12 @@ class FusedMoE(torch.nn.Module):
             isinstance(self.quant_method, MegaMxfp4MoEMethod)
             or self._online_quant_method_cls() is MegaMxfp4MoEMethod
         ):
-            from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+            from atom.model_ops.fused_moe.flydsl_mega_experts import (
+                refuse_unsupported_mega_layer,
+                register_mega_layer,
+            )
 
+            refuse_unsupported_mega_layer(self)
             register_mega_layer(self)
 
         # Interleave the synthetic logits across the token-shard (DP) axis only
