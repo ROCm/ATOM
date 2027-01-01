@@ -137,8 +137,8 @@ class AsyncIOProc:
     # Early output: whether this rank (rank 0, `_init_early_output`) arms
     # `ModelRunner._early_output_sink` for each forward, and whether the
     # current forward's output already left through it.
-    _early_output = False
-    _early_sent_in_call = False
+    _has_early_output = False
+    _has_sent_early = False
 
     def __init__(
         self,
@@ -318,7 +318,7 @@ class AsyncIOProc:
                 call_args = payload.args
                 call_kwargs = payload.call_kwargs()
                 need_barrier = payload.barrier
-            early = payload is None and func_name == FORWARD_RPC and self._early_output
+            is_early = func_name == FORWARD_RPC and self._has_early_output
 
             for runner in self.runners:
                 if payload is not None:
@@ -332,7 +332,7 @@ class AsyncIOProc:
                     if func_name == "process_kvconnector_output":
                         with self._kv_meta_lock:
                             out = func(*call_args)
-                    elif early:
+                    elif is_early:
                         out = self._forward_with_early_output(runner, func, call_args)
                     else:
                         out = func(*call_args)
@@ -376,44 +376,35 @@ class AsyncIOProc:
         side KV channel, which runs loads during a forward, does."""
         if self.primary_output is None:
             return
-        blocker = self._early_output_blocker(side_kv_addr)
-        self._early_output = blocker is None
+        blocker = "side KV channel" if side_kv_addr is not None else None
+        for runner in self.runners:
+            if blocker is None:
+                blocker = getattr(
+                    runner, "early_output_blocker", lambda: "runner has no early output"
+                )()
+        self._has_early_output = blocker is None
         logger.info(
             "%s: early output %s",
             self.label,
             "on" if blocker is None else f"off ({blocker})",
         )
 
-    def _early_output_blocker(self, side_kv_addr: str | None) -> str | None:
-        """Why this rank's forwards cannot send early (None: they can)."""
-        if side_kv_addr is not None:
-            return "side KV channel"
-        for runner in self.runners:
-            blocker = getattr(
-                runner, "early_output_blocker", lambda: "runner has no early output"
-            )()
-            if blocker is not None:
-                return blocker
-        return None
-
     def _send_early(self, out) -> None:
         """`ModelRunner._early_output_sink`: the forward's output, sent from
         inside the forward on this (the only sending) thread."""
-        if self._early_sent_in_call:
-            raise RuntimeError(f"{self.label}: a second early output in one forward")
         self.primary_output.send(out)
-        self._early_sent_in_call = True
+        self._has_sent_early = True
 
     def _forward_with_early_output(self, runner, func, call_args):
         """A forward whose output may leave before its draft launch. The
         busy loop sends nothing more for it; an error after the early send
         still ends this worker, which the engine sees at its next call."""
-        self._early_sent_in_call = False
+        self._has_sent_early = False
         runner._early_output_sink = self._send_early
         try:
             out = func(*call_args)
         except BaseException:
-            if self._early_sent_in_call:
+            if self._has_sent_early:
                 logger.error(
                     "%s: forward raised after its output was sent early; the "
                     "engine sees this worker's exit at its next call",
@@ -422,12 +413,10 @@ class AsyncIOProc:
             raise
         finally:
             runner._early_output_sink = None
-        if self._early_sent_in_call:
-            if out is not None:
-                raise RuntimeError(
-                    f"{self.label}: forward returned an output it already sent"
-                )
-            self._early_sent_in_call = False
+        if self._has_sent_early and out is not None:
+            raise RuntimeError(
+                f"{self.label}: forward returned an output it already sent"
+            )
         return out
 
     def _run_generic_rpc(

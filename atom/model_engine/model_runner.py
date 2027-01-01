@@ -338,11 +338,6 @@ class TokenLocations(NamedTuple):
 
 
 class tokenIDProcessor:
-    # The previous step's drafts were received before this step's draft launch
-    # (`take_prev_draft_ids`, early output): `prepare_draft_ids` then only
-    # queues this step's copy.
-    _prev_drafts_taken = False
-
     def __init__(
         self,
         runner: "ModelRunner",
@@ -524,7 +519,6 @@ class tokenIDProcessor:
         # (`prepare_input_ids`' `defer_spec_status`), owed until
         # `take_deferred_spec_status`.
         self.spec_status_owed = False
-        self._prev_drafts_taken = False
 
     def verify_ctx_lens(
         self, context_lens: np.ndarray, num_rejected: np.ndarray | None = None
@@ -936,28 +930,16 @@ class tokenIDProcessor:
         else:
             self.draft_token_ids = draft_token_ids
             self.pre_num_decode_token_per_seq = self.num_spec_tokens + 1
-            if self._prev_drafts_taken:
-                # Early output: the previous step's drafts already left with
-                # its output (`take_prev_draft_ids`); queue this step's only.
-                self._prev_drafts_taken = False
-                self.send_draft_token_ids_to_cpu(draft_token_ids)
-                return None
-            token_ids = self.recv_draft_token_ids()
+            ret = self.take_prev_draft_ids()
             self.send_draft_token_ids_to_cpu(draft_token_ids)
-            ret = (
-                token_ids
-                if self.prev_req_ids is not None
-                else np.array([], dtype=np.int32)
-            )
         return ret
 
     def take_prev_draft_ids(self) -> np.ndarray:
-        """What `prepare_draft_ids` returns for the previous step, taken before
-        this step's draft launch (early output). The copy was queued a step
-        ago, so the wait is for the previous draft pass, which the GPU runs
-        before this step's verify. The next `prepare_draft_ids` only queues."""
+        """The previous step's drafts (empty with no previous step); receiving
+        them waits for the previous draft pass. Early output takes them before
+        this step's draft launch, and `prepare_draft_ids` then finds nothing
+        queued."""
         token_ids = self.recv_draft_token_ids()
-        self._prev_drafts_taken = True
         if self.prev_req_ids is None:
             return np.array([], dtype=np.int32)
         return token_ids
@@ -4669,16 +4651,11 @@ class ModelRunner:
                 self.tokenID_processor.prev_token_ids = next_token_ids
                 if (
                     self._early_output_sink is not None
+                    # a constrained step (structured output, a required
+                    # channel) keeps the base order
                     and constraints is None
-                    # the runner keeps its structured-output manager from the
-                    # first structured-output request on, so after one such
-                    # request every later step keeps the base order
-                    and self.structured_output is None
-                    and not need_logprobs
-                    and not getattr(batch, "is_dummy_run", False)
-                    # drafts a step override serves are not the drafter's
-                    # own, so the early send does not apply to them
-                    and getattr(self._served, "served_draft_ids", None) is None
+                    # drafts a step override serves are not the drafter's own
+                    and not self._has_served_drafts()
                 ):
                     # Early output: everything this step returns (the previous
                     # step's ids, drafts and counts) is known now. Hand it out
@@ -4700,10 +4677,6 @@ class ModelRunner:
                     self._draft_or_commit(
                         batch, hidden_states, next_token_ids, num_reject_tokens, anchors
                     )
-                    if self.tokenID_processor._prev_drafts_taken:
-                        raise RuntimeError(
-                            "early output: this step's draft ids were not queued"
-                        )
                     return None
                 # A producer that skips propose keeps the bookkeeping above:
                 # its next step reads `prev_token_ids` like any other's.
@@ -4779,31 +4752,27 @@ class ModelRunner:
     def early_output_blocker(self) -> str | None:
         """Why `postprocess` may not hand a step's output to
         `_early_output_sink` before the step's draft launch, or None when it
-        may: deferred output with a drafter that proposes, on a TP-only rank
-        (no PP, PCP or DP), no DSpark verify scheduler (its ell is read after
-        propose), no KV transfer, no RapidServe (its decode engine frees a
-        finished request's blocks on the reply and hands them to the prefill
-        process, which an early reply would do before the step's draft pass
-        that still writes their draft KV)."""
-        processor = self.tokenID_processor
+        may: deferred output (hence no PP), a drafter, no DSpark verify
+        scheduler (its ell is read after propose), no KV transfer (hence no
+        P/D producer), no PCP, no DP."""
         drafter = getattr(self, "drafter", None)
         checks = (
-            (processor.is_deferred_out, "output not deferred"),
+            (self.tokenID_processor.is_deferred_out, "output not deferred"),
             (drafter is not None, "no drafter"),
-            (drafter is None or not drafter.context_kv_only, "context-only drafter"),
             (getattr(drafter, "verify_scheduler", None) is None, "DSpark"),
-            (not processor.is_pipeline_parallel, "PP"),
-            (not processor.is_pd_producer, "P/D producer"),
-            (
-                not (getattr(self.config, "kv_transfer_config", None) or {}),
-                "KV transfer",
-            ),
-            (not getattr(self.config, "enable_rapidserve", False), "RapidServe"),
-            (get_pp_group().world_size == 1, "PP group"),
+            (not self.config.kv_transfer_config, "KV transfer"),
             (get_pcp_world_size() == 1, "PCP"),
             (self.config.parallel_config.data_parallel_size <= 1, "DP"),
         )
         return next((reason for ok, reason in checks if not ok), None)
+
+    def _has_served_drafts(self) -> bool:
+        """Whether this step's override produced its next drafts itself
+        (`served_draft_ids`), in place of the drafter's."""
+        return (
+            self._served is not None
+            and getattr(self._served, "served_draft_ids", None) is not None
+        )
 
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
@@ -4986,11 +4955,7 @@ class ModelRunner:
             and not batch.is_dummy_run
             and not (will_align_draft and drafter.draft_kv_duplicates_propose)
         )
-        served_drafts = (
-            self._served is not None
-            and getattr(self._served, "served_draft_ids", None) is not None
-        )
-        if run_compute_draft_kv and not served_drafts:
+        if run_compute_draft_kv and not self._has_served_drafts():
             drafter.compute_draft_kv(
                 get_forward_context().context.positions,
                 hidden_states,
@@ -5235,10 +5200,7 @@ class ModelRunner:
     ):
         """This step's drafts; a context-only producer only commits the target
         step and returns None."""
-        if (
-            self._served is not None
-            and getattr(self._served, "served_draft_ids", None) is not None
-        ):
+        if self._has_served_drafts():
             # A served step that produced its next drafts itself (`StepOverrideModel`'s
             # served handle): its result stands in for propose + prepare_draft_ids.
             return self._served.served_draft_ids(batch.total_seqs_num)
@@ -6355,6 +6317,12 @@ class RapidServeModelRunner(ModelRunner):
     # ------------------------------------------------------------------
     # Base ModelRunner override points
     # ------------------------------------------------------------------
+
+    def early_output_blocker(self) -> str | None:
+        # The decode engine frees a finished request's blocks on the reply and
+        # hands them to the prefill process: an early reply would do that
+        # before the step's draft pass, which still writes their draft KV.
+        return "RapidServe"
 
     def _build_and_load_model(self, config, model_class, device):
         if not config.disagg_is_decode:
