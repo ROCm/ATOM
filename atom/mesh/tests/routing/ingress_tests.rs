@@ -293,6 +293,8 @@ async fn preparation_tells_what_vllms_prefix_cache_is_to_a_request() {
     use crate::policies::PrefixCacheUse::{ByTokens, Salted, SaltedUnread, Unread};
     let agentic = || PolicyConfig::Agentic {
         request_token_equivalent: 512,
+        store_load_cost: 0,
+        prefill_charge_cap: 0,
         eviction_interval_secs: 120,
         max_tree_size: 67108864,
     };

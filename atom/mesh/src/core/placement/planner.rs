@@ -63,8 +63,8 @@ fn on_decode_rank(prefill: Vec<Arc<dyn Worker>>, decode: &dyn Worker) -> Vec<Arc
     }
 }
 
-/// Prompt tokens charged to `placed`, which prefills `req`: the policy's estimate, or
-/// the whole prompt.
+/// Prompt tokens charged to `placed`, which prefills `req`: the policy's estimate, up
+/// to the cap `agentic` may set, or the whole prompt.
 fn prefill_tokens(placed: &PlacedWorker, req: &RequestDescriptor<'_>) -> usize {
     placed
         .prefill_tokens

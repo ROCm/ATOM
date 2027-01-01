@@ -64,8 +64,9 @@ pub struct RouteDecision {
     /// before it adds; `agentic` sets it when it knows the selected worker's hit, under
     /// the same condition; other policies leave it None.
     pub estimated_hit_ratio: Option<f64>,
-    /// Prompt tokens the selected worker still has to prefill, for policies that
-    /// estimate its cache reuse. `None` charges the whole prompt.
+    /// Prompt tokens the selected worker is charged for the prefill it still has to do,
+    /// for policies that estimate its cache reuse: what it computes, up to
+    /// `--agentic-prefill-charge-cap` under `agentic`. `None` charges the whole prompt.
     pub prefill_tokens: Option<usize>,
 }
 

@@ -5,8 +5,8 @@ use crate::core::{HashRing, Worker};
 use crate::observability::{metrics::MeshMetrics, route_trace};
 use crate::policies::{LoadBalancingPolicy, RouteDecision, SelectWorkerInfo};
 
-/// A worker chosen by a policy, with the policy's estimate of the prompt tokens it
-/// still has to prefill.
+/// A worker chosen by a policy, with the prompt tokens the policy charges it for the
+/// prefill it still has to do: its estimate, up to the cap `agentic` may set.
 #[derive(Debug)]
 pub struct PlacedWorker {
     pub worker: Arc<dyn Worker>,
