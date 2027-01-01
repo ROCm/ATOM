@@ -203,6 +203,7 @@ def test_the_config_says_what_each_stage_gets(server, caplog):
         ("1", "1,2,1", "expected 2 comma-separated entries of 0 or 1"),
         ("2,0", "1,2,1", "expected 2 comma-separated entries of 0 or 1"),
         ("0,1", "1,0,3", "pipeline stage 1 has no layer"),
+        ("1,0", "-1,3,2", "pipeline stage 0 has no layer"),
     ],
 )
 def test_a_shift_that_does_not_fit_the_stages_is_refused(

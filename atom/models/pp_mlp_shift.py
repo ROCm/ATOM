@@ -45,7 +45,7 @@ def _mlp_borders(num_hidden_layers: int, pp_size: int) -> list[int]:
         )
     borders = _attention_borders(num_hidden_layers, pp_size)
     for pp_rank, (start, end) in enumerate(pairwise(borders)):
-        if start == end:
+        if start >= end:
             raise ValueError(
                 f"ATOM_PP_MLP_SHIFT={value!r}: pipeline stage {pp_rank} has no layer, "
                 "so its borders have none to cut"
