@@ -28,6 +28,7 @@ from atom.model_ops.spec_sampling.verify.race_plan import (
     RESIDUAL_PURPOSE,
     STRIPE_LANES,
     WAVES_PER_CTA,
+    stripe_passes,
 )
 from atom.mono.device.hand_off import (
     ACROSS_LAUNCHES,
@@ -163,25 +164,31 @@ def _poll(mailbox, region, index):
     )
 
 
-def _draft(ctx, got, q_row, params, stripe, start=0):
+def _draft(ctx, got, q_row, params, seg, start=0, logit_shard=0, logit_shard_size=None):
     """The draft and noise are independent of the target renorm."""
     key = ctx["key"]
+    if logit_shard_size is None:
+        logit_shard_size = key.vocab_shard_size
     pos, stream, temp, dm, dz = params
-    off = stripe * IDS_PER_STRIPE + (ctx["lane"] + start) * IDS_PER_LANE
-    col = fx.min(off, Int32(key.vocab_shard_size - IDS_PER_LANE))
+    in_shard_off = seg * IDS_PER_STRIPE + (ctx["lane"] + start) * IDS_PER_LANE
+    local_id = logit_shard * logit_shard_size + in_shard_off
+    q_col = fx.min(local_id, Int32(key.vocab_shard_size - IDS_PER_LANE))
+    p_col = fx.min(in_shard_off, Int32(logit_shard_size - IDS_PER_LANE))
     dl = fx.Vector(
-        bo.buffer_load(rsrc(q_row), col, vec_width=IDS_PER_LANE, dtype=T.f32)
+        bo.buffer_load(rsrc(q_row), q_col, vec_width=IDS_PER_LANE, dtype=T.f32)
     )
     terms = []
     for i in range(IDS_PER_LANE):
         q = hw_exp2(((dl[i] - dm) / temp - dz) * LOG2E)
         q = (pos < key.ratio.slots_per_req - 1).select(q, Float32(0.0))
-        gid = ctx["first"] + off + i
+        gid = ctx["first"] + local_id + i
         terms.append((q, gid, _noise(_word(got, stream, RESIDUAL_PURPOSE, pos, gid))))
-    return off, col, terms
+    return in_shard_off, p_col, terms
 
 
-def _stripe(key, p_row, params, draft, access):
+def _stripe(key, p_row, params, draft, access, logit_shard_size=None):
+    if logit_shard_size is None:
+        logit_shard_size = key.vocab_shard_size
     temp, w, m, inv, floor = params
     off, col, terms = draft
     lg = fx.Vector(load_for(access, rsrc(p_row), col // 2, IDS_PER_LANE // 2))
@@ -191,7 +198,7 @@ def _stripe(key, p_row, params, draft, access):
     for i in range(IDS_PER_LANE):
         bits = (lg[i // 2] >> (16 * (i % 2))) & 65535
         logit = logit_bits_to_f32(bits, BF16)
-        live = (off + i < key.vocab_shard_size) & (logit_key(bits, BF16) >= floor)
+        live = (off + i < logit_shard_size) & (logit_key(bits, BF16) >= floor)
         p = live.select(hw_exp2((logit - m) * (LOG2E / temp)) * inv, Float32(0.0))
         q, gid, noise = terms[i]
         r = fx.max(w * p - q, Float32(0.0))
@@ -201,17 +208,49 @@ def _stripe(key, p_row, params, draft, access):
     return mass, k, x, f, y
 
 
+@traced
 def _stripe_record(ctx, got, q_row, params, stripe, p_row, target, draft):
     key = ctx["key"]
     access = ACROSS_LAUNCHES if ctx["standalone"] else WITHIN_LAUNCH
-    record = _stripe(key, p_row, target, draft, access)
-    # Preserve the wave64 addition tree. XOR 32 pairs the lane's two
-    # four-id records on wave32, before the in-wave exchanges.
+    num_logit_shards = getattr(key, "num_logit_shards", 1)
+    logit_shard_size = key.vocab_shard_size // num_logit_shards
+    passes = stripe_passes(logit_shard_size)
     wave = wave_of(None)
-    if wave < STRIPE_LANES:
-        high = _draft(ctx, got, q_row, params, stripe, wave)
-        record = _merge(record, _stripe(key, p_row, target, high, access))
-    return _reduce(record, tuple(d for d in (32, 16, 8, 4, 2, 1) if d < wave))
+    if const_expr(num_logit_shards == 1 and passes == 1):
+        record = _stripe(key, p_row, target, draft, access, logit_shard_size)
+        # Preserve the wave64 addition tree. XOR 32 pairs the lane's two
+        # four-id records on wave32, before the in-wave exchanges.
+        if wave < STRIPE_LANES:
+            high = _draft(ctx, got, q_row, params, stripe, wave, 0, logit_shard_size)
+            record = _merge(
+                record, _stripe(key, p_row, target, high, access, logit_shard_size)
+            )
+        return _reduce(record, tuple(d for d in (32, 16, 8, 4, 2, 1) if d < wave))
+
+    # Multi-pass (e.g. TP4 32320 -> 2 passes, DEP8 contiguous 129280 -> 8 passes)
+    # and/or multi-shard DP all2all target logits (e.g. DEP8 8x16160).
+    mass = Float32(0.0)
+    k = Float32(float("-inf"))
+    x = Int32(2147483647)
+    f = Float32(float("-inf"))
+    y = Int32(2147483647)
+    for s in range(Int32(0), Int32(num_logit_shards)):
+        p_s = (
+            p_row
+            if const_expr(num_logit_shards == 1)
+            else p_row + Int64(s) * got["logit_shard_stride_bytes"]
+        )
+        for sub in range(Int32(0), Int32(passes)):
+            seg = stripe * passes + sub
+            low = _draft(ctx, got, q_row, params, seg, 0, s, logit_shard_size)
+            part = _stripe(key, p_s, target, low, access, logit_shard_size)
+            if wave < STRIPE_LANES:
+                high = _draft(ctx, got, q_row, params, seg, wave, s, logit_shard_size)
+                part = _merge(
+                    part, _stripe(key, p_s, target, high, access, logit_shard_size)
+                )
+            mass, k, x, f, y = _merge((mass, k, x, f, y), part)
+    return _reduce((mass, k, x, f, y), tuple(d for d in (32, 16, 8, 4, 2, 1) if d < wave))
 
 
 def _slot_record(ctx, src, index):
@@ -239,9 +278,13 @@ def scan_slot(ctx, got, request, slot, base, temp, ctas_per_slot: int, p_row):
     stream = _stream(got, request)
     q_row = got["race_logits"] + Int64(row) * (key.vocab_shard_size * 4)
     params = (pos, stream, temp, dm, dz)
+    num_logit_shards = getattr(key, "num_logit_shards", 1)
+    logit_shard_size = key.vocab_shard_size // num_logit_shards
+    passes = stripe_passes(logit_shard_size)
+    single_seg = num_logit_shards == 1 and passes == 1
     rounds = RACE_STRIPES // (ctas_per_slot * WAVES_PER_CTA)
-    if const_expr(rounds == 1):
-        early = _draft(ctx, got, q_row, params, worker)
+    if const_expr(rounds == 1 and single_seg):
+        early = _draft(ctx, got, q_row, params, worker, 0, 0, logit_shard_size)
     if const_expr(not ctx["standalone"]):
         ctx["await_target"](ctx, got, first, slots_per_req)
     w = Float32(1.0)
@@ -255,10 +298,12 @@ def scan_slot(ctx, got, request, slot, base, temp, ctas_per_slot: int, p_row):
     offset = ctx["offset"]
     for j in range(Int32(0), Int32(rounds)):
         stripe = worker + j * (ctas_per_slot * WAVES_PER_CTA)
-        if const_expr(rounds == 1):
+        if const_expr(not single_seg):
+            draft = None
+        elif const_expr(rounds == 1):
             draft = early
         else:
-            draft = _draft(ctx, got, q_row, params, stripe)
+            draft = _draft(ctx, got, q_row, params, stripe, 0, 0, logit_shard_size)
         part = _stripe_record(ctx, got, q_row, params, stripe, p_row, target, draft)
         if lane < 5:
             at = ((slot - offset) * RACE_STRIPES + stripe) * RACE_WORDS + lane

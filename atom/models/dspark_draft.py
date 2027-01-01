@@ -398,7 +398,7 @@ class DSparkMarkovHead(nn.Module):
                 race_sample_block,
             )
 
-            # Armed only on a TP-sharded head (`DSparkLossless.bind_target`).
+            # Armed on a TP-sharded head (TP4/TP8) or whole-vocab TP1/DEP8.
             race_sample_block(
                 base_logits,
                 out_ids[:, 0],
@@ -411,8 +411,8 @@ class DSparkMarkovHead(nn.Module):
                 sampling.seed,
                 position_stride,
                 race,
-                shard.vocab_start_idx,
-                get_tp_group(),
+                0 if shard is None else shard.vocab_start_idx,
+                None if shard is None else get_tp_group(),
             )
             return out_ids[:, 1:]
         for k in range(num_draft):
