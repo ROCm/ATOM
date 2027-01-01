@@ -2131,3 +2131,41 @@ def test_the_memory_plan_counts_the_prefill_graph_reserve_once(
     assert f"margin={memory.margin / gib:.2f}GB" in line
     assert f"prefill_req_graphs:{req / gib:.2f}GB" in line
     assert without.kv_by_budget - memory.kv_by_budget == token + req
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"enforce_eager": True},
+        {"disagg_is_decode": True},
+        {"kv_transfer_config": {"kv_connector": "mooncake", "kv_role": "kv_consumer"}},
+    ],
+)
+def test_the_memory_plan_keeps_no_request_graph_reserve_where_none_is_recorded(
+    monkeypatch, runner_module, config
+):
+    """An eager stage captures no graph, and a decode instance records no prefill
+    graph (`_records_prefill_graphs`): neither keeps the `prefill_req_graphs`
+    share, even with request buckets set."""
+    import torch
+
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.label, runner.rank = "stage0", 0
+    runner.warmup_max_tokens = lambda: 4096
+    runner.attn_metadata_builder.prefill_req_graph_sizes = (1, 2)
+    for key, value in config.items():
+        setattr(runner.config, key, value)
+    plans = []
+    measure = runner._measured_memory_plan
+    runner._measured_memory_plan = lambda *a: plans.append(measure(*a)) or plans[0]
+    runner.get_num_blocks()
+    assert dict(plans[0].reserves)["prefill_req_graphs"] == 0
