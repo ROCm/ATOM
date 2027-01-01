@@ -29,7 +29,8 @@ def check(*, window_state=False, **kw):
 
 def test_the_fp8_layout_over_moriio_is_admitted():
     check()
-    check(speculative_config=DRAFT, window_state=True)
+    fabric = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+    check(speculative_config=DRAFT, window_state=True, kv_transfer_config=fabric)
 
 
 @pytest.mark.parametrize(

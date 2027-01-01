@@ -124,8 +124,8 @@ def _mha_page_region_refusal(config) -> str | None:
     if config.speculative_config is not None and draft_window(config) is None:
         return (
             f"MiniMax-M3 over {who} (--kv-transfer-config): it runs without a "
-            "speculative draft, or with a DSpark draft that keeps its window as "
-            "per-request state (draft_window_state)"
+            "speculative draft, or over moriio_backend fabric with a DSpark draft "
+            "that keeps its window as per-request state (draft_window_state)"
         )
     return None
 
