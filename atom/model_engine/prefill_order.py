@@ -641,11 +641,14 @@ class ShortestFirstOrder(ArrivalOrder):
         if not partials:
             return counts
         ordered = [seq for _, _, _, seq in partials]
+
+        def takes(seq: Sequence, left: int) -> int:
+            return sched._new_prefill_tokens(seq, seq.num_tokens - left)
+
         # A step gives a long prompt its cap, but all it has left after a load.
-        cap = sched.long_prefill_token_threshold or math.inf
-        tokens = sum(min(left, cap) for _, _, left, _ in partials)
+        tokens = sum(takes(seq, left) for _, _, left, seq in partials)
         tokens += sum(
-            left if sched._is_offload_prefill_resume(seq) else min(left, cap)
+            left if sched._is_offload_prefill_resume(seq) else takes(seq, left)
             for _, _, left, _, seq in first
         )
         if ahead and num_batched_tokens + tokens >= budget:
