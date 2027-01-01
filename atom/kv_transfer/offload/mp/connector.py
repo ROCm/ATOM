@@ -212,9 +212,6 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
     def cancel_preadmission(self, seq: Any) -> None:
         self._require_impl().cancel_preadmission(seq)
 
-    def loadable_tier_hit(self, seq: Any, hbm_tokens: int) -> int:
-        return self._require_impl().loadable_tier_hit(seq, hbm_tokens)
-
     def close(self) -> None:
         if self._impl is not None:
             self._impl.close()

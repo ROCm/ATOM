@@ -515,29 +515,39 @@ class ContextCap:
     def __init__(self, tokens: int = 0) -> None:
         self.tokens = tokens
 
-    def exceeds(
+    def admits(
         self,
-        block: int,
+        sched: Scheduler,
         scheduled_seqs: dict[int, Sequence],
         num_scheduled_tokens: list[int],
         end: int,
     ) -> bool:
-        """Whether a request whose chunk would end at `end` tokens takes the
-        step's contexts, each padded to whole hash blocks of `block` tokens,
-        past the cap. Never for a step's first request, so none starves: one
-        left out heads the queue of the next step."""
-        if not self.tokens or not scheduled_seqs:
-            return False
+        """Whether the step can take a waiting request whose chunk would end at `end`
+        tokens: with it the contexts, each padded to whole hash blocks, stay within
+        the cap. A step's first request always can, and admission stops at one that
+        cannot, so that one is a step's first in the end."""
+        if not self.tokens:
+            return True
         ends = [
             seq.num_cached_tokens + chunk
             for seq, chunk in zip(scheduled_seqs.values(), num_scheduled_tokens)
         ]
+        # A prompt in progress that the prefill order resumes after admission.
+        ends += [
+            min(seq.num_tokens, seq.num_cached_tokens + sched.max_num_batched_tokens)
+            for seq in sched.running
+            if seq.is_partial_prefill
+            and seq.id not in scheduled_seqs
+            and seq.id not in sched._checkpoint_holds
+        ]
+        block = sched.block_manager.hash_block_size
         padded = sum(-(-tokens // block) * block for tokens in (*ends, end))
-        return padded > self.tokens
+        return not ends or padded <= self.tokens
 
 
-def choose_context_cap(config: Config) -> ContextCap:
-    """The `ContextCap` a scheduler runs with; refused where nothing would ask it."""
+def choose_step_limit(config: Config) -> ContextCap:
+    """What bounds the requests a prefill step takes together, beside its tokens;
+    refused where nothing would ask it."""
     tokens = envs.ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS
     if tokens and config.enable_rapidserve:
         # Its prefill scheduler batches ready prompts without this admission.

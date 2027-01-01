@@ -530,38 +530,6 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         spec = self._load_specs.get(str(seq.id))
         return int(spec.lmcache_cached_tokens) if spec is not None else 0
 
-    def loadable_tier_hit(self, seq, hbm_tokens: int) -> int:
-        """`KVConnectorSchedulerBase.loadable_tier_hit`, by the rule the load
-        itself is decided with (`_decide_load_after_alloc`)."""
-        # Off the chunk grid HBM prefills up to the next boundary first: this
-        # request computes in the step.
-        if not self._do_load or int(hbm_tokens) % int(self.chunk_size):
-            return 0
-        sid = str(seq.id)
-        # Once matched, the load's own hit: the match may have capped it.
-        spec = self._load_specs.get(sid)
-        held = self._lookup_results.get(sid)
-        if spec is not None:
-            hit = spec.lmcache_cached_tokens
-        elif held is None:
-            client = self._lookup_client
-            # MP keeps its answer under `answered_hit`, the Store under `peek_hit`.
-            probe = getattr(client, "answered_hit", None) or getattr(
-                client, "peek_hit", None
-            )
-            hit = probe(sid) if probe is not None else 0
-        else:
-            hit = held[1] if held[0] is seq else 0
-        if not hit:
-            return 0
-        if spec is None:
-            hit = self._loadable_hit(int(hit), seq.num_prompt_tokens)
-        hit = int(hit)
-        loads = tier_load_tokens(
-            int(hbm_tokens), hit, int(self.chunk_size), int(self._min_load_tokens)
-        )
-        return hit if loads else 0
-
     def lookup_ready(self, seq) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip.
 

@@ -3,7 +3,6 @@
 """Native-state MP admission and PAGE-image lifetime contracts."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 from weakref import WeakKeyDictionary
 
 import numpy as np
@@ -11,9 +10,6 @@ import pytest
 from conftest import MockConfig, with_min_load
 from test_lmcache_mp_async_lookup import _Adapter, _Client
 
-from atom.kv_transfer.disaggregation.multi.multi_connector import (
-    MultiConnectorScheduler,
-)
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     KVConnectorOutput,
@@ -22,7 +18,6 @@ from atom.kv_transfer.disaggregation.types import (
     SaveSourceGroupId,
 )
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
-from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
 from atom.kv_transfer.offload.mp import deployment, transfer
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp.connector import LMCacheMPConnectorScheduler
@@ -718,7 +713,7 @@ def engine_scheduler(
             "kv_connector_extra_config": {"lmcache.chunk_size": 8},
         },
     }
-    config = MockConfig(**{"enable_rapidserve": False, **defaults, **overrides})
+    config = MockConfig(**{**defaults, **overrides})
     connector = LMCacheMPConnectorScheduler(config)
     monkeypatch.setattr(
         "atom.utils.forward_context.get_kvconnector", lambda _role, _config: connector
@@ -1389,66 +1384,6 @@ def test_early_load_abort_gives_the_native_load_back(monkeypatch):
     assert engine.block_manager.kv.num_free == free
 
 
-def _switched_engine(monkeypatch, chunks=2, **overrides):
-    """The engine through the connector it really holds (the shell)."""
-    engine, connector, adapter = engine_scheduler(
-        monkeypatch, adapter=_async_adapter(chunks)(), **overrides
-    )
-    delayer = _EarlyDelayer()
-    engine.set_prefill_delayer(delayer)
-    return engine, connector, adapter, delayer
-
-
-def test_loadable_tier_hit_follows_the_load_decision(monkeypatch):
-    """The probe names the boundary the load would reach, by the threshold the
-    load is decided with, before and after the answer is consumed."""
-    engine, connector, _, _ = _switched_engine(monkeypatch, chunks=3)
-    impl = connector._require_impl()
-    seq = Sequence(list(range(25)), 4, has_per_req_cache=True)
-    assert connector.loadable_tier_hit(seq, 0) == 0  # nothing asked yet
-    engine.add(seq)
-    for _ in range(3):
-        engine.schedule()  # the lookup answers; the delayer holds
-    assert connector.loadable_tier_hit(seq, 0) == 24
-    assert connector.loadable_tier_hit(seq, 24) == 0  # HBM reaches as far
-    impl._min_load_tokens = 16
-    assert connector.loadable_tier_hit(seq, 8) == 24
-    assert connector.loadable_tier_hit(seq, 16) == 0  # 8 tokens: not worth it
-    impl._min_load_tokens = 0
-    assert connector.get_num_new_matched_tokens(seq) == (24, True)  # consumed
-    assert connector.loadable_tier_hit(seq, 0) == 24
-
-
-@pytest.mark.parametrize("loads", [False, True])
-def test_context_cap_counts_a_tier_hit_that_brings_no_load(monkeypatch, loads):
-    """The connector reports a load for every tier hit, also for one HBM serves as
-    far, which then prefills in this step: ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS
-    counts it. One that does load computes nothing yet and parks as before."""
-    monkeypatch.setenv("ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS", "24")
-    engine, connector, _, delayer = _switched_engine(monkeypatch)
-    delayer.allow = True
-    impl = connector._require_impl()
-    second = Sequence(list(range(100, 124)), 4, has_per_req_cache=True)
-    parks = impl.should_park_for_load_after_alloc
-    monkeypatch.setattr(
-        impl,
-        "should_park_for_load_after_alloc",
-        lambda seq: loads and seq is second and parks(seq),
-    )
-    monkeypatch.setattr(
-        impl, "loadable_tier_hit", lambda seq, hbm: 16 * (loads and seq is second)
-    )
-    first = Sequence(list(range(24)), 4, has_per_req_cache=True)
-    for seq in (first, second):
-        engine.add(seq)
-    _, scheduled = engine.schedule()
-    assert list(scheduled.values()) == [first]
-    assert second.status == (
-        SequenceStatus.WAITING_FOR_REMOTE_KVS if loads else SequenceStatus.WAITING
-    )
-    assert bool(second.block_table) is loads
-
-
 def test_the_shell_forwards_a_taken_back_admission_to_the_scheduler(monkeypatch):
     """Phase 2 takes an admission back through the connector the engine holds;
     the shell must hand it to the implementation that armed it."""
@@ -1828,37 +1763,3 @@ def test_no_floor_without_image_saves_or_with_the_switch_off(monkeypatch, off):
     keeps the anchors where they are."""
     assert _anchor_chunk(monkeypatch) == 8
     assert _anchor_chunk(monkeypatch, **off) == 0
-
-
-def test_loadable_tier_hit_off_the_grid_and_by_the_stores_probe(monkeypatch):
-    """An unaligned HBM hit prefills before its load, and a client without
-    `answered_hit` (Mooncake Store) is asked by `peek_hit`."""
-    _, connector, _, _ = _switched_engine(monkeypatch)
-    impl = connector._require_impl()
-    impl._lookup_client = SimpleNamespace(peek_hit=lambda sid: 24)
-    seq = Sequence(list(range(25)), 4, has_per_req_cache=True)
-    assert connector.loadable_tier_hit(seq, 0) == 24
-    assert connector.loadable_tier_hit(seq, 4) == 0
-
-
-def test_loadable_tier_hit_passes_through_the_shell_and_the_composite():
-    seq = Sequence(list(range(8)), 4, has_per_req_cache=True)
-    owner = SimpleNamespace(loadable_tier_hit=lambda seq, hbm: hbm + 8)
-    shell = SimpleNamespace(_impl=owner)
-    assert LMCacheOffloadConnectorScheduler.loadable_tier_hit(shell, seq, 8) == 16
-    composite = SimpleNamespace(_load_owner=lambda seq: owner)
-    assert MultiConnectorScheduler.loadable_tier_hit(composite, seq, 8) == 16
-    composite._load_owner = lambda seq: None
-    assert MultiConnectorScheduler.loadable_tier_hit(composite, seq, 8) == 0
-
-
-def test_no_context_cap_no_tier_probe(monkeypatch):
-    engine, connector, _, delayer = _switched_engine(monkeypatch)
-    delayer.allow = True
-    probe = MagicMock(return_value=0)
-    monkeypatch.setattr(connector._require_impl(), "loadable_tier_hit", probe)
-    for start in (0, 100):
-        engine.add(Sequence(list(range(start, start + 24)), 4, has_per_req_cache=True))
-    for _ in range(3):
-        engine.schedule()
-    probe.assert_not_called()

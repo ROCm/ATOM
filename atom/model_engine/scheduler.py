@@ -68,8 +68,8 @@ from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ArrivalOrder,
-    choose_context_cap,
     choose_prefill_order,
+    choose_step_limit,
 )
 from atom.model_engine.queue_retention import WaitingRetention
 from atom.model_engine.request import RequestOutput
@@ -1550,7 +1550,7 @@ class Scheduler:
         # requests added since the previous schedule, the delayer's to weigh
         self._arrived_requests = 0
         self._local_prefill_coalescing = False
-        self.context_cap = choose_context_cap(config)
+        self.step_limit = choose_step_limit(config)
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()
@@ -1851,7 +1851,8 @@ class Scheduler:
         arrival, or by the walk's gate check) can notice an expired
         admission. It does not foresee what Phase 2 learns only by admitting:
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
-        `pd_admission`'s check, an allocation that fails, a tier load (only
+        `pd_admission`'s check, the step limit (`choose_step_limit`), an
+        allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
         prefill), an eviction (an earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
@@ -3790,7 +3791,8 @@ class Scheduler:
         # ---- Phase 2: new requests from waiting ----
         # As many of its heads as the prefill order leaves to this pass: all,
         # in arrival order. Each head's answer is `_admission_decision`'s, the
-        # one the prefill probes' walk reads; this loop applies it.
+        # one the prefill probes' walk reads; this loop applies it, up to the step
+        # limit.
         heads_left = self.prefill_order.phase2_heads
         # Requests that keep their place, back at the head after the pass.
         prefix_waiters: deque[Sequence] = deque()
@@ -3866,22 +3868,16 @@ class Scheduler:
             num_cached_blocks = decision.num_cached_blocks
             lookup_detachable = decision.is_lookup_detachable
 
-            # One that parks for a load computes nothing in this step. The
-            # decision says so of every tier hit, also of one HBM serves as far.
-            if self.context_cap.exceeds(
-                self.block_manager.hash_block_size,
-                scheduled_seqs,
-                num_scheduled_tokens,
-                start + chunk,
-            ) and not (
-                needs_remote_load
-                and self.kv_connector.loadable_tier_hit(
-                    seq, num_cached_blocks * self.block_manager.hash_block_size
-                )
+            # One that loads first computes nothing in this step: asked about below,
+            # once it is known whether it does.
+            may_load = needs_remote_load or (
+                seq.replay_kv_load and not decision.is_offload_resume
+            )
+            if not may_load and not self.step_limit.admits(
+                self, scheduled_seqs, num_scheduled_tokens, start + chunk
             ):
-                # Back at the head after the pass; those behind are still tried.
-                prefix_waiters.append(seq)
-                continue
+                self.waiting.appendleft(seq)
+                break
 
             if decision.is_offload_resume:
                 # Blocks already held from the pre-park allocate; no re-match,
@@ -4071,11 +4067,19 @@ class Scheduler:
             # path above requeues. `num_cached_tokens` is post-allocation, so
             # this stays correct even if the prefix was disowned.
             if (
-                atomic_prefill and chunk < seq.num_tokens - seq.num_cached_tokens
-            ) or self._waits_below_resume(
-                seq, seq.num_cached_tokens, chunk, seq.replay_until
+                (atomic_prefill and chunk < seq.num_tokens - seq.num_cached_tokens)
+                or self._waits_below_resume(
+                    seq, seq.num_cached_tokens, chunk, seq.replay_until
+                )
+                or not self.step_limit.admits(
+                    self,
+                    scheduled_seqs,
+                    num_scheduled_tokens,
+                    seq.num_cached_tokens + chunk,
+                )
             ):
-                # A replayed hit that cannot pass its hit this step waits too.
+                # A replayed hit that cannot pass its hit this step waits too, and
+                # one whose load was refused when the step has no room for it.
                 self._take_back_admission(seq)
                 self.waiting.appendleft(seq)
                 break

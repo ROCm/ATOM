@@ -832,11 +832,6 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             return c.should_park_for_load_after_alloc(seq)
         return c is not None
 
-    def loadable_tier_hit(self, seq: Any, hbm_tokens: int) -> int:
-        c = self._load_owner(seq)
-        probe = getattr(c, "loadable_tier_hit", None)
-        return probe(seq, hbm_tokens) if probe is not None else 0
-
     def adjust_prefill_chunk_after_alloc(self, seq: Any, chunk: int) -> int:
         # The prefill chunk is sized to the load its owner armed (kimi_k3 clamps
         # it to the joint boundary); a sub that armed nothing must not resize it.
