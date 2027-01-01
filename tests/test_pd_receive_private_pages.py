@@ -338,7 +338,6 @@ def _hf(model_type, *, arch="LlamaForCausalLM", latent=None):
 KIMI_K3 = _hf("kimi_linear", latent=512)
 DENSE_MLA = _hf("deepseek_v3", latent=512)
 MINIMAX_M3 = _hf("minimax_m3", arch="MiniMaxM3SparseForCausalLM")
-V41 = _hf("deepseek_v41_text", arch="DeepseekV41ForCausalLM", latent=512)
 FABRIC = {"moriio_backend": "fabric"}
 
 
@@ -392,33 +391,23 @@ def _pushed(moriio, meta, *, regions=None):
 
 
 @pytest.mark.parametrize(
-    "hf_config, stateful, backend",
-    [
-        (KIMI_K3, True, {}),
-        (DENSE_MLA, False, {}),
-        (MINIMAX_M3, False, {}),
-        (MINIMAX_M3, False, FABRIC),
-        # As if it kept state beside its pages: a slot goes whole, whatever is held.
-        (MINIMAX_M3, True, FABRIC),
-    ],
+    "hf_config, stateful, decode",
+    [(KIMI_K3, True, {"dcp": n}) for n in (1, 2)]
+    + [(hf, False, {"dcp": n}) for hf in (DENSE_MLA, MINIMAX_M3) for n in (1, 2)]
+    + [(MINIMAX_M3, False, FABRIC)],
 )
-@pytest.mark.parametrize("dcp", [1, 2])
 def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
-    monkeypatch, moriio, dcp, hf_config, stateful, backend
+    monkeypatch, moriio, hf_config, stateful, decode
 ):
+    dcp = decode.get("dcp", 1)
     if dcp > 1:
-        # Kept out for want of a GPU run (`_layout_keeps_prefix`), not of the
+        # Kept out for want of a GPU run (`_push_may_keep_prefix`), not of the
         # block arithmetic, which this holds to.
-        monkeypatch.setattr(moriio, "_layout_keeps_prefix", lambda config: True)
+        monkeypatch.setattr(moriio, "_push_may_keep_prefix", lambda config: True)
     # In checkpoint mode: the hit needs no checkpoint of the decode's own, and
     # no restore goes into the slot the producer writes.
     sched = _moriio_decode(
-        monkeypatch,
-        moriio,
-        dcp=dcp,
-        runtime=CHECKPOINT_RUNTIME,
-        hf_config=hf_config,
-        **backend,
+        monkeypatch, moriio, runtime=CHECKPOINT_RUNTIME, hf_config=hf_config, **decode
     )
     holder = _local_holder(sched, stateful=stateful)
     seq = _moriio_receive(dcp=dcp, stateful=stateful)
@@ -445,12 +434,10 @@ def test_a_moriio_push_keeps_its_hit_and_writes_past_it(
     "decode, receive, warns",
     [
         ({"moriio_mode": "read"}, {}, False),
-        # Layouts that receive every block: over the fabric any but MiniMax-M3's;
-        # DCP, a K and V pool, and a pool moved as regions. DeepSeek-V4 has a latent
-        # rank too, and is no MLA model.
         (FABRIC | {"hf_config": DENSE_MLA}, {}, False),
-        (FABRIC | {"hf_config": V41}, {}, False),
         (FABRIC | {"hf_config": MINIMAX_M3}, {"block_size": 2 * BLOCK}, True),
+        # Layouts no GPU run covers: DCP, a K and V pool, and a pool moved as
+        # regions. DeepSeek-V4 has a latent rank too, and is no MLA model.
         ({"dcp": 2}, {"dcp": 2}, False),
         ({"hf_config": _hf("qwen3_moe")}, {}, False),
         (

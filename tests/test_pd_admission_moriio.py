@@ -27,7 +27,7 @@ def build(monkeypatch, seq_factory):
     monkeypatch.setattr(moriio_connector, "get_ip", lambda: "127.0.0.1")
     monkeypatch.setattr(moriio_connector, "get_open_port", lambda: 30000)
     # As with MLA rows; the mode still decides (`_push_keeps_prefix`).
-    monkeypatch.setattr(moriio_connector, "_layout_keeps_prefix", lambda _: True)
+    monkeypatch.setattr(moriio_connector, "_push_may_keep_prefix", lambda _: True)
 
     def make(*, role="kv_consumer", budget_blocks=2, mode="read", **overrides):
         config = MockConfig(

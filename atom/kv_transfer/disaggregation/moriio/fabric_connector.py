@@ -304,19 +304,18 @@ class MoRIIOFabricConnector(MoRIIOConnector):
     ) -> None:
         self._verify_page_dst[req_id] = (dst, dst_slot)
 
-    def _note_kept_prefix(self, req_id: ReqId, kept_ids: list[int]) -> None:
-        if kept_ids:
-            rows = torch.as_tensor(
-                kept_ids, dtype=torch.int64, device=self._page_views[0].device
-            )
-            self._verify_kept[req_id] = len(kept_ids), rows, self._verify_digest(rows)
+    def _block_rows(self, block_ids: list[int]) -> torch.Tensor:
+        device = self._page_views[0].device
+        return torch.as_tensor(block_ids, dtype=torch.int64, device=device)
+
+    def _page_sums(self, rows: torch.Tensor) -> list[torch.Tensor]:
+        """Position-weighted byte digest of the blocks ``rows`` in each PAGE region."""
+        return [_select_sum(view, rows) for view in self._page_views]
 
     def _verify_digest(self, rows: torch.Tensor) -> dict[str, int]:
-        """Position-weighted byte digest of the blocks ``rows`` in each PAGE
-        region, by the region's name."""
-        sums = [_select_sum(view, rows) for view in self._page_views]
         names = [r.name for r in self._page_regions if r.kind == "page"]
-        return dict(zip(names, torch.stack(sums).tolist(), strict=True))
+        sums = torch.stack(self._page_sums(rows)).tolist()
+        return dict(zip(names, sums, strict=True))
 
     def _discard_write_verify(self, req_id: ReqId) -> None:
         self._verify_page_dst.pop(req_id, None)
@@ -600,10 +599,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         """Bounded-memory weighted digest of ``block_ids`` in each PAGE region
         and ``slot_index`` in each SLOT region, in ``self._page_regions``
         order."""
-        idx = torch.as_tensor(
-            block_ids, dtype=torch.int64, device=self._page_views[0].device
-        )
-        sums = [_select_sum(view, idx) for view in self._page_views]
+        sums = self._page_sums(self._block_rows(block_ids))
         if self._has_fabric_slots:
             for view in self._slot_views:
                 sums.append(

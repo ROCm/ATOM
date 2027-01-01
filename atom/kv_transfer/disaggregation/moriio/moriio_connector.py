@@ -963,9 +963,13 @@ class MoRIIOConnector(KVConnectorBase):
         """Under verify, digest the prefix blocks a push skips, so that a write
         into them is caught (`_verify_kept_prefix`)."""
         if kept_ids:
-            is_mla, _per_block_bytes = self._kv_layout()
-            rows = self._verify_rows_for(kept_ids, is_mla)
+            rows = self._block_rows(kept_ids)
             self._verify_kept[req_id] = len(kept_ids), rows, self._verify_digest(rows)
+
+    def _block_rows(self, block_ids: list[int]) -> Any:
+        """The rows of these blocks in the caches `_verify_digest` reads."""
+        is_mla, _per_block_bytes = self._kv_layout()
+        return self._verify_rows_for(block_ids, is_mla)
 
     def _discard_write_verify(self, req_id: ReqId) -> None:
         self._verify_rows.pop(req_id, None)
@@ -2409,9 +2413,9 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Tokens one block-table entry covers: the unit of a kept prefix.
         self.hash_block_size = hash_block_size_for(self.block_size, self.dcp_size)
         # Whether a receive may skip the prefix this decode holds: a push does,
-        # in the layouts `_layout_keeps_prefix` names. A read receives every block.
+        # in the layouts `_push_may_keep_prefix` names. A read receives every block.
         pushed = resolve_moriio_mode(kv_transfer_config) == "write"
-        self._push_keeps_prefix = pushed and _layout_keeps_prefix(config)
+        self._push_keeps_prefix = pushed and _push_may_keep_prefix(config)
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -2740,15 +2744,15 @@ class _PostFailed:
 _POST_FAILED = _PostFailed()
 
 
-def _layout_keeps_prefix(config: Config) -> bool:
+def _push_may_keep_prefix(config: Config) -> bool:
     """Whether a push may skip the prefix a decode holds, in this cache layout
     and over this backend.
 
     On a decode without DCP: MiniMax-M3's pool, moved as regions, over RDMA and
-    the fabric (which would move a slot region whole), and over RDMA MLA rows,
-    moved layer by layer (Kimi-K3's KDA state beside them goes whole).
-    Any other receives every block, for want of a GPU run: K and V pools, other
-    pools moved as regions (DeepSeek-V4's and V4.1's), MLA rows over the fabric.
+    the fabric, and over RDMA MLA rows, moved layer by layer (Kimi-K3's KDA state
+    beside them goes whole). Any other receives every block, for want of a GPU
+    run: K and V pools, other pools moved as regions (DeepSeek-V4's and V4.1's),
+    MLA rows over the fabric.
     """
     if config.decode_context_parallel_size != 1:
         return False
