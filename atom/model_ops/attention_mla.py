@@ -2002,7 +2002,14 @@ class MLAAttention(nn.Module):
             # X @ W^T with W (B,N,K): x (N,B,L) @ W_V (N,V,L)^T -> (N,B,V),
             # stored through output strides into a contiguous (B,N,V) buffer so
             # the (B, N*V) view o_proj takes needs no transpose copy.
-            _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
+            # K3.1 small v (and vg: hook vgate's DSA output gate in the epilogue) first.
+            gate = getattr(self, "k31_gate", None)
+            if _k31_kern.vgate and W_V is self.W_V and gate is not None:
+                if k31_small.mla_v(x, W_V, None, output, gate.view(output.shape)):
+                    self.k31_gate = None  # taken: the caller skips sigmoid_mul
+                    return output
+            if not k31_small.mla_v(x, W_V, None, output):
+                _aiter_triton_bf16_bmm(x, W_V, YQ=output.transpose(0, 1))
         elif not k31_small.mla_v(x, W_V, W_V_scale, output):
             # K3.1 hook vgate: the model's DSA output gate, applied in the V-up's
             # epilogue (KimiFullAttention._gated_core sets it for this call).

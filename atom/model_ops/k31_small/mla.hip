@@ -11,6 +11,10 @@
 // mla_v:   attention output [T, 96, 512] bf16 -> [T, 96, 128] bf16 (V-up GEMM, FP8 weights). With PREQ: the output
 //          fp8 + per-128 scales (sparse MLA's FP8 output) in, the DSA output gate in the epilogue: bits of the V-up
 //          from that input followed by sigmoid_mul.
+// BF16:    either kernel with BF16 weights and no weight scale (ATOM_MLA_ABSORB_BF16): bf16 MFMA on the unquantized
+//          activations, read from memory straight into the operand registers; the 128 KB of a head's weights fill the LDS.
+//          The K-up result is rounded to bf16 before the FP8 cast, as batched_gemm_bf16 then the rope / cache kernel do.
+//          mla_v with GATE: the DSA output gate in the epilogue, as sigmoid_mul after the plain V-up.
 //
 // One workgroup = one head x U rows; the head's 64 KB of weights sit in LDS and every wave takes tiles of 16 rows.
 // MFMA operands: tokens are src0, weights src1, so lane L of a result holds tokens 4 (L / 16) .. + 3 against weight row
@@ -38,7 +42,13 @@ typedef __attribute__((address_space(3))) i32x2 lds_i32x2;
 #ifndef VGPR
 #define VGPR 128  // 4 waves a SIMD
 #endif
-constexpr int HEADS = 96, WEIGHT_BYTES = 65536;
+#ifndef BF16
+#define BF16 0  // 1: bf16 weights [N, K], N K = 64 Ki values, no scale
+#endif
+#ifndef GATE
+#define GATE 0  // mla_v with BF16 only, 1: the DSA output gate applied
+#endif
+constexpr int HEADS = 96, WEIGHT_BYTES = BF16 ? 131072 : 65536;
 constexpr float INV448 = (float)(1.0 / 448.0);
 #ifndef KGROUPS
 #define KGROUPS 1  // 128-wide quantization groups of the K dimension: 1 for mla_q, 4 for mla_v
@@ -49,7 +59,7 @@ constexpr float INV448 = (float)(1.0 / 448.0);
 #ifndef IDENTITY
 #define IDENTITY 0  // 1: no positional encoding (cos 1, sin 0, as K3.1-Pro has it): positions, cos and sin are not read
 #endif
-static __shared__ __attribute__((aligned(1024))) char lds[WEIGHT_BYTES + NW * KGROUPS * 2048];
+static __shared__ __attribute__((aligned(1024))) char lds[WEIGHT_BYTES + (BF16 ? 0 : NW * KGROUPS * 2048)];
 
 D_ float lo(int v) { return __builtin_bit_cast(float, v << 16); }
 D_ float hi(int v) { return __builtin_bit_cast(float, (int)(v & 0xffff0000)); }
@@ -103,6 +113,29 @@ template <int S> D_ void load_weights(const char* w, uint32_t base, int lane, in
   }
   __syncthreads();
 }
+// BF16: fragment f at f * 1024, lane l of it at l * 16 holds K = 32 ks + 8 (l / 16) .. + 7 of a row (ks: the fragment's
+// K step); weight row n = S c + j + 16 S H with c = l % 16 is fragment ks (N / 16) + S H + j.
+template <int S, int K> D_ void load_weights_bf16(const char* w, uint32_t base, int lane, int wave) {
+  constexpr int N = 65536 / K, PER = 128 / NW, HALF = PER / 2;
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    i32x4 v[HALF];
+#pragma unroll
+    for (int i = 0; i < HALF; i++) v[i] = get(w + ((h * HALF + i) * NW + wave) * 1024 + lane * 16);
+#pragma unroll
+    for (int i = 0; i < HALF; i++) {
+      const int b = ((h * HALF + i) * NW + wave) * 64 + lane, n = b / (K / 8), k = b % (K / 8);  // 16-byte block k of row n
+      const int frag = (k >> 2) * (N / 16) + n / (16 * S) * S + n % S, c = n / S % 16;
+      *(lds_i32x4*)(base + frag * 1024 + ((k & 3) * 16 + c) * 16) = v[i];
+    }
+  }
+  __syncthreads();
+}
+typedef __bf16 bf16x8 __attribute__((ext_vector_type(8)));
+D_ f32x4 mfma_bf16(i32x4 t, uint32_t w, int lane, f32x4 acc) {
+  const i32x4 b = *(lds_i32x4*)(w + lane * 16);
+  return __builtin_amdgcn_mfma_f32_16x16x32_bf16(__builtin_bit_cast(bf16x8, t), __builtin_bit_cast(bf16x8, b), acc, 0, 0, 0);
+}
 D_ f32x4 mfma(i32x8 t, i32x8 w) { return __builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4(t, w, (f32x4){0, 0, 0, 0}, 0, 0, 0, 127, 0, 127); }
 
 // NeoX pairs (i, i + 32), i = 8 c .. + 7 with c = lane % 4: rotated, scaled, fp8.  The lanes of a pair (c, c ^ 1) then swap
@@ -145,7 +178,7 @@ mla_q(const char* __restrict__ q, long qs0, long qs1, const char* __restrict__ w
   const uint32_t weights = (uint32_t)(uintptr_t)lds, tile = weights + WEIGHT_BYTES + wave * 2048;
   int head, block;
   place(head, block);
-  const float bs = *w_scale, iq = 1.0f / q_scale, ik = 1.0f / k_scale;
+  const float bs = BF16 ? 1.0f : *w_scale, iq = 1.0f / q_scale, ik = 1.0f / k_scale;
   const int end = min(T, (block + 1) * U), pc = (lane & 3) * 16;
   const char* qh = q + head * qs1;
   char* oh = out + head * 576;
@@ -157,7 +190,8 @@ mla_q(const char* __restrict__ q, long qs0, long qs1, const char* __restrict__ w
     const char* pr = qh + (long)min(m + (lane >> 2), T - 1) * qs0 + 256 + pc;
     i.p = IDENTITY ? 0 : pos[min(m + (lane >> 2), T - 1)];
 #pragma unroll
-    for (int e = 0; e < 4; e++) i.x[e] = get(qh + (long)min(m + 4 * g + e, T - 1) * qs0 + c * 16);
+    for (int e = 0; e < 4; e++)  // BF16: x[e] = the operand of K step e, row m + c (else rows m + 4 g + e, quantized below)
+      i.x[e] = BF16 ? get(qh + (long)min(m + c, T - 1) * qs0 + e * 64 + g * 16) : get(qh + (long)min(m + 4 * g + e, T - 1) * qs0 + c * 16);
     i.pl = get(pr);
     i.ph = get(pr + 64);
   };
@@ -169,7 +203,11 @@ mla_q(const char* __restrict__ q, long qs0, long qs1, const char* __restrict__ w
   };
   const int first = block * U + wave * 16;
   if (first < end) load_rows(next, first);
+#if BF16
+  load_weights_bf16<16, 128>(wk + (long)head * WEIGHT_BYTES, weights, lane, wave);
+#else
   load_weights<16>(wk + (long)head * WEIGHT_BYTES, weights, lane, wave);
+#endif
   if (first >= end) return;
   load_rot(rot_next, next.p);
   for (int m0 = first; m0 < end; m0 += NW * 16) {
@@ -179,14 +217,18 @@ mla_q(const char* __restrict__ q, long qs0, long qs1, const char* __restrict__ w
     if (more) load_rows(next, m0 + NW * 16);
     fence();
     const int row = min(m0 + (lane >> 2), T - 1);
+#if !BF16
     float as[4];
 #pragma unroll
     for (int e = 0; e < 4; e++)
       *(lds_i32x2*)(tile + (c >> 1 & 1) * 1024 + ((c >> 2) * 16 + 4 * g + e) * 16 + (c & 1) * 8) = quantize_group(in.x[e], as[e]);
     fence();
+#endif
     const i32x4 roped = rope(in.pl, in.ph, rot.c, rot.s, iq, lane);
     fence();
+#if !BF16
     const i32x8 t = operand(tile, lane);
+#endif
 #pragma unroll
     for (int H = 0; H < 2; H++) {
       i32x4 v[4];
@@ -195,9 +237,17 @@ mla_q(const char* __restrict__ q, long qs0, long qs1, const char* __restrict__ w
         f32x2 f[4][2];
 #pragma unroll
         for (int i = 0; i < 4; i++) {
+#if BF16
+          f32x4 a = {0, 0, 0, 0};
+#pragma unroll
+          for (int ks = 0; ks < 4; ks++) a = mfma_bf16(in.x[ks], weights + (ks * 32 + H * 16 + j + i) * 1024, lane, a);
+          f[i][0] = unpack(pack_bf16(a.xy)) * iq;
+          f[i][1] = unpack(pack_bf16(a.zw)) * iq;
+#else
           const f32x4 a = mfma(t, operand(weights + (H * 16 + j + i) * 2048, lane));
           f[i][0] = unpack(pack_bf16(a.xy * (f32x2){as[0], as[1]} * bs)) * iq;
           f[i][1] = unpack(pack_bf16(a.zw * (f32x2){as[2], as[3]} * bs)) * iq;
+#endif
         }
 #pragma unroll
         for (int e = 0; e < 4; e++) v[e][j >> 2] = pack_fp8(sat(f[0][e >> 1][e & 1]), sat(f[1][e >> 1][e & 1]), sat(f[2][e >> 1][e & 1]), sat(f[3][e >> 1][e & 1]));
@@ -237,12 +287,68 @@ mla_v(const char* __restrict__ x, long xs0, long xs1, const char* __restrict__ w
       const float* __restrict__ w_scale, int T, int U
 #if PREQ
       , const float* __restrict__ xsc, long ss0, const char* __restrict__ gate, long gs0, long gs1
+#elif GATE
+      , const char* __restrict__ gate, long gs0, long gs1
 #endif
       ) {
   const int lane = threadIdx.x & 63, wave = rfl(threadIdx.x >> 6), c = lane & 15, g = lane >> 4;
   const uint32_t weights = (uint32_t)(uintptr_t)lds, tile = weights + WEIGHT_BYTES + wave * KGROUPS * 2048;
   int head, block;
   place(head, block);
+#if BF16
+  const int end = min(T, (block + 1) * U);
+  // A operands straight from x, K step ks: row m + c, K 32 ks + 8 g .. + 7; the next tile's are read while one is computed
+  const char* xh = x + head * xs1;
+  i32x4 nx[16];
+  auto load_x = [&](int m) {
+#pragma unroll
+    for (int ks = 0; ks < 16; ks++) nx[ks] = get(xh + (long)min(m + c, T - 1) * xs0 + ks * 64 + g * 16);
+  };
+  if (block * U + wave * 16 < end) load_x(block * U + wave * 16);
+  load_weights_bf16<8, 512>(wv + (long)head * WEIGHT_BYTES, weights, lane, wave);
+  for (int m0 = block * U + wave * 16; m0 < end; m0 += NW * 16) {
+    i32x4 cx[16];
+#pragma unroll
+    for (int ks = 0; ks < 16; ks++) cx[ks] = nx[ks];
+    if (m0 + NW * 16 < end) load_x(m0 + NW * 16);
+#if GATE
+    i32x4 gv[4];
+#pragma unroll
+    for (int e = 0; e < 4; e++) gv[e] = get(gate + (long)min(m0 + 4 * g + e, T - 1) * gs0 + head * gs1 + c * 16);
+#endif
+    fence();
+    f32x4 a[8];
+#pragma unroll
+    for (int f = 0; f < 8; f++) a[f] = (f32x4){0, 0, 0, 0};
+#pragma unroll
+    for (int ks = 0; ks < 16; ks++) {
+#pragma unroll
+      for (int f = 0; f < 8; f++) a[f] = mfma_bf16(cx[ks], weights + (ks * 8 + f) * 1024, lane, a[f]);
+      if (ks & 1) fence();
+    }
+    i32x4 v[4];
+#pragma unroll
+    for (int f = 0; f < 8; f += 2)
+#pragma unroll
+      for (int e = 0; e < 4; e++) v[e][f >> 1] = pack_bf16((f32x2){a[f][e], a[f + 1][e]});
+#if GATE  // as PREQ's below
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+#pragma unroll
+      for (int w = 0; w < 4; w++) {
+        const f32x2 yv = unpack(v[e][w]), gf = unpack(gv[e][w]);
+        f32x2 r;
+        r.x = yv.x * (1.0f / (1.0f + __builtin_exp2f(-(gf.x * 1.44269504089f))));
+        r.y = yv.y * (1.0f / (1.0f + __builtin_exp2f(-(gf.y * 1.44269504089f))));
+        v[e][w] = pack_bf16(r);
+      }
+    }
+#endif
+#pragma unroll
+    for (int e = 0; e < 4; e++) *(i32x4*)(out + (long)min(m0 + 4 * g + e, T - 1) * os0 + head * os1 + c * 16) = v[e];
+    fence();
+  }
+#else
   const float bs = *w_scale;
   load_weights<8>(wv + (long)head * WEIGHT_BYTES, weights, lane, wave);
   const int end = min(T, (block + 1) * U);
@@ -335,5 +441,6 @@ mla_v(const char* __restrict__ x, long xs0, long xs1, const char* __restrict__ w
     for (int e = 0; e < 4; e++) *(i32x4*)(out + (long)min(m0 + 4 * g + e, T - 1) * os0 + head * os1 + c * 16) = v[e];
     fence();
   }
+#endif
 }
 #endif

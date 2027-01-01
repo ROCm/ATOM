@@ -13,6 +13,10 @@ nope  DSA query quantization: ATOM's own Triton kernel with 16 heads a program i
 vg    V-up of sparse MLA's fp8 output (ATOM_K31_KERN ofp8) with the DSA output gate (vgate) in the epilogue
       (``mla.hip`` ``mla_v`` built with PREQ), in place of the plain V-up and sigmoid_mul; bit-identical to them
 
+q and v take BF16 weights too (ATOM_MLA_ABSORB_BF16: no weight scale; ``mla.hip`` built with BF16), in place of
+batched_gemm_bf16 and the rope / cache kernel, or of batched_gemm_bf16 alone; with vg the BF16 V-up applies the gate
+(vgate) as well, in place of sigmoid_mul. Same arithmetic; the GEMM's fp32 sums may round differently.
+
 Every entry returns None / False for a call it does not serve; the caller then runs the stock kernels.
 """
 
@@ -72,12 +76,16 @@ def _function(name: str, device: int) -> ctypes.c_void_p:
     if name == "sort":
         defines = {"C": _SORT_COLS // 32, "NW": _SORT_WAVES}
         return _load(_compile(_SORT, "k31_scale_sort", defines), b"scale_sort", device)
-    if name in ("q", "q_rope"):
-        defines = {"NW": _WAVES, "KGROUPS": 1, "IDENTITY": int(name == "q")}
+    bf16 = name.endswith("_bf16")
+    if name.startswith("q"):
+        defines = {"NW": _WAVES, "KGROUPS": 1, "IDENTITY": int(name in ("q", "q_bf16"))}
+        defines["BF16"] = int(bf16)
         return _load(_compile(_MLA, f"k31_mla_{name}", defines), b"mla_q", device)
-    defines = {"NW": _WAVES, "KGROUPS": 4, "VGPR": 256}
+    defines = {"NW": _WAVES, "KGROUPS": 4, "VGPR": 256, "BF16": int(bf16)}
     if name == "vg":
         defines["PREQ"] = 1
+    if name == "vg_bf16":
+        defines["GATE"] = 1
     return _load(_compile(_MLA, f"k31_mla_{name}", defines), b"mla_v", device)
 
 
@@ -96,6 +104,8 @@ def install(device: torch.device, names: str | None = None) -> None:
         wanted = frozenset()
     for name in wanted - {"nope"}:
         _function(name, device.index or 0)
+        if name in ("q", "v", "vg"):
+            _function(f"{name}_bf16", device.index or 0)
     if "situ" in wanted:
         _situ_table(*_SITU_BETAS, device.index or 0)
     ON = wanted
@@ -137,15 +147,23 @@ def _rows_per_group(t: int) -> int:
 
 
 def _weight_ok(w: torch.Tensor, scale: torch.Tensor | None, n: int, k: int) -> bool:
+    """FP8 weights with one f32 scale, or BF16 ones without a scale."""
+    if scale is None:
+        dtype_ok = w.dtype == torch.bfloat16
+    else:
+        dtype_ok = (
+            w.dtype == _FP8 and scale.numel() == 1 and scale.dtype == torch.float32
+        )
     return (
-        w.dtype == _FP8
+        dtype_ok
         and w.shape == (HEADS, n, k)
         and w.is_contiguous()
         and _aligned(w)
-        and scale is not None
-        and scale.numel() == 1
-        and scale.dtype == torch.float32
     )
+
+
+def _scale_ptr(scale: torch.Tensor | None) -> ctypes.c_void_p:
+    return ctypes.c_void_p(0) if scale is None else _ptr(scale)  # BF16: not read
 
 
 def mla_q(layer, x, x_scale, k_nope, k_rope, positions, kv_cache, metadata):
@@ -197,7 +215,7 @@ def mla_q(layer, x, x_scale, k_nope, k_rope, positions, kv_cache, metadata):
     values += [_ptr(k_rope), _long(k_rope.stride(0) * 2), _ptr(kv_cache)]
     values += [_ptr(out), _long(HEADS * (LORA + ROPE)), _ptr(slots), _ptr(positions)]
     values += [_ptr(cos), _ptr(sin), _long(cos.stride(0) * 2), _long(cos.shape[0])]
-    values += [_ptr(layer.W_K_scale)]
+    values += [_scale_ptr(layer.W_K_scale)]
     values += [ctypes.c_float(_value(s)) for s in (layer._q_scale, layer._k_scale)]
     values += [ctypes.c_int(t), ctypes.c_int(rows_a_group)]
     groups = HEADS * -(-t // rows_a_group)
@@ -206,15 +224,19 @@ def mla_q(layer, x, x_scale, k_nope, k_rope, positions, kv_cache, metadata):
     # K3.1-Pro has no positional encoding: that kernel reads neither positions nor
     # cos / sin.
     name = "q" if isinstance(rope, NoPositionalRotaryEmbedding) else "q_rope"
+    if layer.W_K_scale is None:
+        name += "_bf16"
     function = _function(name, q.device.index or 0)
     _launch(function, q.device, groups, 64 * _WAVES, values)
     return out
 
 
-def mla_v(x, weight, scale, out) -> bool:
-    """V-up GEMM: ``out[t, h] = quant(x[h, t]) @ weight[h]^T``, x [96, T, 512] bf16 by stride, out [T, 96, 128] bf16."""
+def mla_v(x, weight, scale, out, gate=None) -> bool:
+    """V-up GEMM: ``out[t, h] = quant(x[h, t]) @ weight[h]^T``, x [96, T, 512] bf16 by stride, out [T, 96, 128] bf16;
+    BF16 weights (``scale`` None): ``x[h, t] @ weight[h]^T``, and with ``gate`` [T, 96, 128] bf16 (only under vg)
+    times sigmoid(gate) as sigmoid_mul does it."""
     t = x.shape[1]
-    if not _serves("v", t):
+    if not _serves("v", t) or (gate is not None and not _serves("vg", t)):
         return False
     if (
         x.shape != (HEADS, t, LORA)
@@ -224,15 +246,27 @@ def mla_v(x, weight, scale, out) -> bool:
         or out.shape != (t, HEADS, HEAD)
         or out.dtype != torch.bfloat16
         or not _aligned(out)
+        or (
+            gate is not None
+            and (
+                scale is not None
+                or gate.shape != out.shape
+                or gate.dtype != torch.bfloat16
+                or not _aligned(gate)
+            )
+        )
     ):
-        _decline("v", x, weight, out)
+        _decline("v", x, weight, out, *([] if gate is None else [gate]))
         return False
     rows_a_group = 2 * _rows_per_group(t)
     values = [_ptr(x), _long(x.stride(1) * 2), _long(x.stride(0) * 2), _ptr(weight)]
     values += [_ptr(out), _long(out.stride(0) * 2), _long(out.stride(1) * 2)]
-    values += [_ptr(scale), ctypes.c_int(t), ctypes.c_int(rows_a_group)]
+    values += [_scale_ptr(scale), ctypes.c_int(t), ctypes.c_int(rows_a_group)]
+    name = "v" if scale is not None else "v_bf16" if gate is None else "vg_bf16"
+    if gate is not None:
+        values += [_ptr(gate), _long(gate.stride(0) * 2), _long(gate.stride(1) * 2)]
     groups = HEADS * -(-t // rows_a_group)
-    function = _function("v", x.device.index or 0)
+    function = _function(name, x.device.index or 0)
     _launch(function, x.device, groups, 64 * _WAVES, values)
     return True
 

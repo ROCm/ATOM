@@ -148,3 +148,36 @@ def test_scale_sort_dwords_match_the_tile_formula():
             )
             got[y * 256 + lane * 4 : y * 256 + lane * 4 + 4] = torch.stack(four)
     assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("s,k", [(16, 128), (8, 512)])
+def test_bf16_weight_layout(s, k):
+    """``load_weights_bf16`` puts row n = s c + j + 16 s H, K = 32 ks + 8 kc where ``mfma_bf16`` reads it."""
+    n_rows, seen = 65536 // k, set()
+    for b in range(8192):
+        n, kb = divmod(b, k // 8)
+        frag = (kb >> 2) * (n_rows // 16) + n // (16 * s) * s + n % s
+        c = n // s % 16
+        at = frag * 1024 + ((kb & 3) * 16 + c) * 16
+        seen.add(at)
+        ks, fragment = divmod(frag, n_rows // 16)
+        lane = at % 1024 // 16
+        assert n == s * (lane % 16) + fragment % s + 16 * s * (fragment // s)
+        assert kb == 4 * ks + lane // 16
+    assert len(seen) == 8192 and max(seen) == 131072 - 16
+
+
+def test_v_takes_bf16_weights_gate_only_under_vg(small):
+    small.install(torch.device("cpu"), "v")
+    x = torch.zeros(96, 256, 512, dtype=torch.bfloat16)
+    w = torch.zeros(96, 128, 512, dtype=torch.bfloat16)
+    out = torch.zeros(256, 96, 128, dtype=torch.bfloat16)
+    aligned, small._aligned = small._aligned, lambda t: True  # cpu tensors
+    assert small._weight_ok(w, None, 128, 512)
+    assert not small._weight_ok(w, torch.ones(1), 128, 512)  # a scale means FP8
+    assert not small._weight_ok(w.to(torch.float8_e4m3fn), None, 128, 512)
+    small._aligned = aligned
+    assert not small.mla_v(x, w, None, out, out)  # gate without vg: silent
+    assert small._declined == set()
+    assert not small.mla_v(x, w, None, out)  # cpu tensors
+    assert small._declined == {"v"}
