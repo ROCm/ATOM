@@ -2071,14 +2071,16 @@ def test_the_memory_plan_counts_its_margin_in_the_pool_too_small_advice(
         runner.get_num_blocks()
 
 
+@pytest.mark.parametrize("req_sizes", [(), (1, 2)])
 @pytest.mark.parametrize("sizes", ["256,512", "", "8192"])
 def test_the_memory_plan_counts_the_prefill_graph_reserve_once(
-    monkeypatch, caplog, runner_module, sizes
+    monkeypatch, caplog, runner_module, sizes, req_sizes
 ):
-    """The prefill graphs' reserve lives in the graph estimate
-    (`_prefill_token_graph_overhead`); the plan takes it there and adds no
-    reserve of its own, so the KV pool shrinks by it once (nothing when no
-    bucket will be recorded: none set, or all over the limit)."""
+    """The prefill token graphs' reserve lives in the graph estimate
+    (`_prefill_token_graph_overhead`): the plan takes it there and adds no copy
+    of it. Only the request-bucket graphs, which no estimate counts, get the 2%
+    share they otherwise come out of. So the KV pool shrinks by each once
+    (nothing when no bucket will be recorded: none set, or all over the limit)."""
     import torch
 
     gib = 1 << 30
@@ -2086,7 +2088,7 @@ def test_the_memory_plan_counts_the_prefill_graph_reserve_once(
     monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", sizes)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
-    def plan(supports_token_graph):
+    def plan(records):
         runner, _ = _budgeted_runner(
             monkeypatch,
             runner_module,
@@ -2097,30 +2099,35 @@ def test_the_memory_plan_counts_the_prefill_graph_reserve_once(
         runner.label, runner.rank = "stage0", 0
         runner.warmup_max_tokens = lambda: 4096
         runner.warmup_tokens = 4096
-        runner.attn_metadata_builder.supports_token_graph = supports_token_graph
-        reserved = []
+        runner.attn_metadata_builder.supports_token_graph = records
+        runner.attn_metadata_builder.prefill_req_graph_sizes = (
+            req_sizes if records else ()
+        )
+        token = []
         overhead = runner._prefill_token_graph_overhead
         runner._prefill_token_graph_overhead = (
-            lambda act: reserved.append(overhead(act)) or reserved[-1]
+            lambda act: token.append(overhead(act)) or token[-1]
         )
         plans = []
         measure = runner._measured_memory_plan
         runner._measured_memory_plan = lambda *a: plans.append(measure(*a)) or plans[0]
         runner.get_num_blocks()
-        return plans[0], sum(reserved)
+        return plans[0], sum(token)
 
     without, none = plan(False)
     caplog.clear()
     with caplog.at_level("INFO", logger="atom"):
-        memory, reserve = plan(True)
+        memory, token = plan(True)
     assert none == 0
-    assert (reserve > 0) == (sizes == "256,512")
+    assert (token > 0) == (sizes == "256,512")
+    req = int(200 * gib * 0.02) if req_sizes else 0
     reserves = dict(memory.reserves)
     assert "prefill_graphs" not in reserves
-    assert reserves["cudagraph"] - dict(without.reserves)["cudagraph"] == reserve
+    assert reserves["prefill_req_graphs"] == req
+    assert reserves["cudagraph"] - dict(without.reserves)["cudagraph"] == token
     # The budget line names the plan's margin and reserves, not the 2% share.
     (line,) = [r.message for r in caplog.records if "Memory budget:" in r.message]
     assert "safety=" not in line and "free_after_runtime=" in line
     assert f"margin={memory.margin / gib:.2f}GB" in line
-    assert "prefill_graphs:" not in line
-    assert without.kv_by_budget - memory.kv_by_budget == reserve
+    assert f"prefill_req_graphs:{req / gib:.2f}GB" in line
+    assert without.kv_by_budget - memory.kv_by_budget == token + req

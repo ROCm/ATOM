@@ -2826,9 +2826,21 @@ class ModelRunner:
                 non_torch,
                 lazy_non_torch,
                 (
-                    # Holds the prefill graphs' reserve too
+                    # Holds the prefill token graphs' reserve
                     # (`_prefill_token_graph_overhead`), so it is counted once.
                     ("cudagraph", cudagraph_overhead),
+                    # The request-bucket graphs are in no estimate; without the
+                    # plan they come out of the 2% share, so the plan keeps it.
+                    (
+                        "prefill_req_graphs",
+                        (
+                            safety_margin
+                            if not self.config.enforce_eager
+                            and self._records_prefill_graphs()
+                            and self.attn_metadata_builder.prefill_req_graph_sizes
+                            else 0
+                        ),
+                    ),
                     ("extra", extra_reserve),
                     (CONNECTOR_RESERVE, connector_bytes),
                 ),
