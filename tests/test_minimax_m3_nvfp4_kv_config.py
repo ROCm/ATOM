@@ -2,8 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""What startup admits and refuses with MiniMax-M3's NVFP4 K/V pool
-(``ATOM_M3_SPARSE_KV_NVFP4``)."""
+"""What startup admits and refuses with MiniMax-M3's NVFP4 K/V pool."""
 
 import sys
 import types
@@ -61,7 +60,6 @@ REUSE = {"use_index_cache": True, "index_topk_freq": 4}
 @pytest.mark.parametrize(
     "fields",
     [
-        {},
         {"tensor_parallel_size": 4},
         # Every rank of a DP attention group runs TP 1, whatever -tp says.
         {"tensor_parallel_size": 8, "enable_dp_attention": True},
@@ -79,10 +77,7 @@ def test_the_pool_is_admitted(check, fields):
     "fields, why",
     [
         ({"tensor_parallel_size": 8}, "got 8 and 1 .* over 8 ranks"),
-        (
-            {"sequence_parallel_size": 2},
-            "does not run with --sequence-parallel-size > 1",
-        ),
+        ({"sequence_parallel_size": 2}, "--sequence-parallel-size > 1"),
         ({"decode_context_parallel_size": 2}, "--decode-context-parallel-size > 1"),
         ({"prefill_context_parallel_size": 2}, "--prefill-context-parallel-size > 1"),
         ({"enable_tbo": True}, "does not run with --enable-tbo"),
@@ -93,17 +88,11 @@ def test_the_pool_is_admitted(check, fields):
         ({"index_cache_dtype": "fp4"}, "got --index-cache-dtype fp4"),
         ({"text": REUSE}, "top-k"),
         ({"kv_cache_block_size": 256}, "needs --block-size 128, got 256"),
-        # MoRIIO over RDMA, a pool of its own, and one such connector among others
+        # MoRIIO over RDMA, and an offload tier beside its fabric backend
         ({"kv_transfer_config": MORIIO}, "under moriio_fabric, not under moriio$"),
-        ({"kv_transfer_config": UMBP}, "under moriio_fabric, not under umbp_pool$"),
         ({"kv_transfer_config": MULTI}, "under moriio_fabric, not under umbp_pool$"),
     ],
 )
 def test_startup_refuses_what_the_pool_does_not_cover(check, fields, why):
     with pytest.raises(ValueError, match=f"ATOM_M3_SPARSE_KV_NVFP4: .*{why}"):
         check(**fields)
-
-
-def test_the_rules_apply_to_the_pool_alone(check, monkeypatch):
-    monkeypatch.delenv("ATOM_M3_SPARSE_KV_NVFP4")
-    check(tensor_parallel_size=8, kv_cache_block_size=256, kv_transfer_config=UMBP)

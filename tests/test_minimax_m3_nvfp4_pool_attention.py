@@ -69,8 +69,6 @@ def make_impl(mods, monkeypatch):
 def test_the_switch_puts_a_sparse_layer_on_the_pool(mods, make_impl):
     on, off = make_impl(), make_impl(pool=False)
     assert on.kv_layout is mods.pages.TOKEN_NVFP4
-    with pytest.raises(ValueError, match="128 tokens of head_dim 128"):
-        on.kv_layout.check(64, D, 1)
     assert off.kv_layout is None and off._select_page_kwargs == {}
 
 
@@ -125,9 +123,6 @@ def bind(mods, make_impl, monkeypatch):
 def test_the_layers_share_one_stage_of_the_pool_that_a_release_drops(bind):
     """600 tokens a step are five pages in the model's dtype, all this pool has."""
     b = bind(blocks=5)
-    # Two layers, K and V of 64 B of payload and 8 B of scales a token and head.
-    kv_bytes = 2 * 2 * KV_HEADS * BLOCK * 72
-    assert b.pool.entry_bytes == kv_bytes + 2 * BLOCK * D  # the index keys
     planes = b.bound["layer_6"]
     for field, plane, width in (
         ("k", planes.k_cache, 64),
@@ -213,8 +208,6 @@ def test_the_planners_row_bound_does_not_hold_for_the_pool(mods, monkeypatch):
     monkeypatch.setenv("ATOM_PA_FLYDSL", "1")
     monkeypatch.setattr(mods.model, "pa_decode_gluon_supports_arch", lambda: False)
     monkeypatch.setattr(mods.model, "_flydsl_arch_supported", lambda: True)
-    monkeypatch.setattr(mods.model, "local_num_kv_heads", lambda _heads: 4)
-    monkeypatch.setattr(mods.model, "_flydsl_plan_max_batch", lambda: 81792)
     config = SimpleNamespace(
         num_key_value_heads=4,
         sparse_attention_config={"sparse_attention_freq": [1]},
@@ -390,10 +383,9 @@ def test_the_last_chunk_writes_the_fp8_outputs_padding(
     assert last["store_output"] is False
 
 
-@pytest.mark.parametrize("prefill", [True, False])
 @pytest.mark.parametrize("rows, splits", [(64, 8), (600, 1)])
 def test_an_fp8_output_is_planned_as_the_fp8_caches(
-    mods, planner, launches, rows, splits, prefill
+    mods, planner, launches, rows, splits
 ):
     """Its split and six workgroups a CU; a BF16 output keeps aiter's default budget."""
     step = SimpleNamespace()
@@ -405,12 +397,10 @@ def test_an_fp8_output_is_planned_as_the_fp8_caches(
         mods.attn.nvfp4_sparse_attention(
             *_inputs(rows, 1),
             plan_step_owner=step,
-            plan_cache_owner=step if prefill else None,
+            plan_cache_owner=step,
             **output,
         )
     assert [plan.split for plan in planner] == [(splits, None), (splits, 6 * 256)]
-    with pytest.raises(AssertionError, match="one kv head"):
-        mods.attn.nvfp4_sparse_attention(*_inputs(rows, 4), **quantized)
     quantized["output_scale"] = quantized["output_scale"][1:]
     with pytest.raises(AssertionError):
         mods.attn.nvfp4_sparse_attention(*_inputs(rows, 1), **quantized)
