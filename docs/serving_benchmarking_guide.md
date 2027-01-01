@@ -877,6 +877,16 @@ rank-specific subdirectory:
 Traces are saved in gzip-compressed TensorBoard format and can be viewed with
 `tensorboard --logdir <profiler_dir>` or Chrome's `chrome://tracing`.
 
+On supported EP runners, either `--torch-profiler-dir` or
+`ATOM_TORCH_PROFILER_DIR` also enables the [EP expert load dump](environment_variables.md#ep-expert-load-dump).
+Use a fresh directory for each window, including those opened by
+`benchmark_serving --profile` and `atom/examples/profile_offline.py`.
+With EPLB, check the startup log for unplaced layers. Only the layers EPLB
+places have counts. A saturated writer stops the load dump for that window;
+the PyTorch trace continues.
+`ATOM_ONLINE_QUANT_INFO_DIR` falls back to `ATOM_TORCH_PROFILER_DIR`; to save
+online quantization metadata alone, set `ATOM_ONLINE_QUANT_INFO_DIR` directly.
+
 ### Online profiling (HTTP)
 
 While the server is running, start and stop profiling with HTTP requests:
@@ -1006,7 +1016,7 @@ Eagle-style speculative decoding framework.
   rejection; appends a bonus token if all drafts are accepted. By default a
   draft is accepted iff it equals the target's own token: its argmax for a
   greedy request, its temperature/top-k/top-p sample otherwise. With
-  `ATOM_SPEC_LOSSLESS_SAMPLING=1`, sampled DSpark drafts are verified by the
+  `ATOM_SPEC_LOSSLESS_SAMPLING=1`, sampled DSpark and `DeepSeekMTP` drafts are verified by the
   probability ratio instead (`u * q(x) < p(x)`). See `RejectionSampler` in
   [`model_ops_guide.md`](model_ops_guide.md) for every rule.
 

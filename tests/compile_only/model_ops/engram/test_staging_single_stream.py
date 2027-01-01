@@ -35,6 +35,7 @@ def staging(monkeypatch):
     s.side_programs = 32
     s.step = SimpleNamespace(served_by_round=False)
     s._served = s._inline = False
+    s.collective = None
     order = []
     rows = Mock(name="rows")
     s._rows = Mock(return_value=rows)

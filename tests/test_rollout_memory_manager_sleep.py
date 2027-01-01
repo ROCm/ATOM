@@ -713,7 +713,7 @@ def test_distributed_wake_exits_if_peers_can_be_stuck(monkeypatch, failure):
         runner.release_memory(tags=["kv_cache"])
     _report_weights_on_device(runner)
     group = object()
-    monkeypatch.setattr(memory_manager, "_world_cpu_group", lambda: group)
+    monkeypatch.setattr(memory_manager, "world_cpu_group", lambda: group)
     calls = []
 
     def vote(flags, actual_group):
@@ -772,13 +772,13 @@ def test_allocate_kv_cache_takes_its_barrier_only_when_asked(
     monkeypatch.setattr(
         torch.cuda, "memory_stats", lambda: {"allocated_bytes.all.current": 0}
     )
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: barriers.append(1))
+    world = object()
+    monkeypatch.setattr(model_runner, "world_cpu_group", lambda: world)
+    monkeypatch.setattr(model_runner, "kv_ready_barrier", barriers.append)
 
     assert runner.allocate_kv_cache(7, barrier=barrier) is True
     assert runner.config.num_kvcache_blocks == 7
-    assert barriers == ([1] if barrier else [])
+    assert barriers == ([world] if barrier else [])
 
 
 def test_a_wake_does_not_size_the_pool_at_all():
@@ -1120,7 +1120,7 @@ def test_single_rank_recapture_propagates_an_interrupt(monkeypatch):
     runner = _Runner(enforce_eager=False, keep_resident=False)
     runner.release_memory(tags=["kv_cache"])
     _report_weights_on_device(runner)
-    monkeypatch.setattr(memory_manager, "_world_cpu_group", lambda: None)
+    monkeypatch.setattr(memory_manager, "world_cpu_group", lambda: None)
 
     def interrupt():
         raise KeyboardInterrupt("during recapture")

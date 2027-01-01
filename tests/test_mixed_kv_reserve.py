@@ -1193,7 +1193,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
         step_needs_eager=Mock(return_value=False),
         consumes_device_verdict=Mock(return_value=False),
         settles_spec_status=Mock(return_value=False),
-        query_lengths=Mock(return_value=batch.num_scheduled_tokens),
+        query_lengths=Mock(return_value=(batch.num_scheduled_tokens, False)),
         decode_spans=Mock(return_value=(4, lengths, cu)),
     )
     runner.arange_np = np.arange(32, dtype=np.int32)
@@ -1790,8 +1790,8 @@ def _budgeted_runner(
         is_multinode_tp=False,
         enable_rapidserve=False,
         kv_transfer_config=kv_transfer_config,
-        enable_dwdp=False,
         disagg_is_decode=False,
+        enable_dwdp=False,
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
     runner._tr_hybrid_active = lambda: False
@@ -1801,6 +1801,7 @@ def _budgeted_runner(
     )
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
+        supports_token_graph=False,
         state_transfer_slots=lambda: state_transfer_slots,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
@@ -1811,7 +1812,6 @@ def _budgeted_runner(
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
         keeps_request_state=lambda: keeps_request_state,
-        supports_token_graph=False,
         prefill_req_graph_sizes=(),
     )
 
@@ -2071,22 +2071,14 @@ def test_the_memory_plan_counts_its_margin_in_the_pool_too_small_advice(
         runner.get_num_blocks()
 
 
-@pytest.mark.parametrize(
-    "sizes, req_sizes, records",
-    [
-        ("256,512", (), True),
-        ("", (), False),
-        ("8192", (), False),
-        ("", (1, 2), True),
-    ],
-)
-def test_the_memory_plan_keeps_a_reserve_for_recorded_prefill_graphs(
-    monkeypatch, caplog, runner_module, sizes, req_sizes, records
+@pytest.mark.parametrize("sizes", ["256,512", "", "8192"])
+def test_the_memory_plan_counts_the_prefill_graph_reserve_once(
+    monkeypatch, caplog, runner_module, sizes
 ):
-    """The prefill token and request buckets are outside the graph estimate: under
-    the plan they get the 2% share they otherwise come out of, and the KV pool
-    shrinks by it; nothing when no bucket will be recorded (none set, or all token
-    buckets over the limit)."""
+    """The prefill graphs' reserve lives in the graph estimate
+    (`_prefill_token_graph_overhead`); the plan takes it there and adds no
+    reserve of its own, so the KV pool shrinks by it once (nothing when no
+    bucket will be recorded: none set, or all over the limit)."""
     import torch
 
     gib = 1 << 30
@@ -2104,24 +2096,31 @@ def test_the_memory_plan_keeps_a_reserve_for_recorded_prefill_graphs(
         )
         runner.label, runner.rank = "stage0", 0
         runner.warmup_max_tokens = lambda: 4096
+        runner.warmup_tokens = 4096
         runner.attn_metadata_builder.supports_token_graph = supports_token_graph
-        if supports_token_graph:
-            runner.attn_metadata_builder.prefill_req_graph_sizes = req_sizes
+        reserved = []
+        overhead = runner._prefill_token_graph_overhead
+        runner._prefill_token_graph_overhead = (
+            lambda act: reserved.append(overhead(act)) or reserved[-1]
+        )
         plans = []
         measure = runner._measured_memory_plan
         runner._measured_memory_plan = lambda *a: plans.append(measure(*a)) or plans[0]
         runner.get_num_blocks()
-        return plans[0]
+        return plans[0], sum(reserved)
 
-    without = plan(False)
+    without, none = plan(False)
     caplog.clear()
     with caplog.at_level("INFO", logger="atom"):
-        memory = plan(True)
-    reserve = int(200 * gib * 0.02) if records else 0
-    assert dict(memory.reserves)["prefill_graphs"] == reserve
+        memory, reserve = plan(True)
+    assert none == 0
+    assert (reserve > 0) == (sizes == "256,512")
+    reserves = dict(memory.reserves)
+    assert "prefill_graphs" not in reserves
+    assert reserves["cudagraph"] - dict(without.reserves)["cudagraph"] == reserve
     # The budget line names the plan's margin and reserves, not the 2% share.
     (line,) = [r.message for r in caplog.records if "Memory budget:" in r.message]
     assert "safety=" not in line and "free_after_runtime=" in line
     assert f"margin={memory.margin / gib:.2f}GB" in line
-    assert f"prefill_graphs:{reserve / gib:.2f}GB" in line
+    assert "prefill_graphs:" not in line
     assert without.kv_by_budget - memory.kv_by_budget == reserve
