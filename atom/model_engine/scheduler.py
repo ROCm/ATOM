@@ -1551,6 +1551,12 @@ class Scheduler:
         self._local_prefill_coalescing = False
         # ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS: see `_over_context_cap`.
         self._prefill_context_cap = envs.ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS
+        if self._prefill_context_cap and getattr(config, "enable_rapidserve", False):
+            # Its prefill scheduler batches ready prompts without this admission.
+            raise ValueError(
+                "ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS does not apply with "
+                "--enable-rapidserve"
+            )
         self._inflight_prefix_wait: dict[int, int] = {}
         # Tier loads started early, and the skip reasons of those not started.
         self._early_load = EarlyLoadState()

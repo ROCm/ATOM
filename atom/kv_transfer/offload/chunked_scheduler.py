@@ -538,8 +538,12 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         if not self._do_load or int(hbm_tokens) % int(self.chunk_size):
             return 0
         sid = str(seq.id)
+        # Once matched, the load's own hit: the match may have capped it.
+        spec = self._load_specs.get(sid)
         held = self._lookup_results.get(sid)
-        if held is None:
+        if spec is not None:
+            hit = spec.lmcache_cached_tokens
+        elif held is None:
             client = self._lookup_client
             # MP keeps its answer under `answered_hit`, the Store under `peek_hit`.
             probe = getattr(client, "answered_hit", None) or getattr(
@@ -550,7 +554,9 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             hit = held[1] if held[0] is seq else 0
         if not hit:
             return 0
-        hit = self._loadable_hit(int(hit), seq.num_prompt_tokens)
+        if spec is None:
+            hit = self._loadable_hit(int(hit), seq.num_prompt_tokens)
+        hit = int(hit)
         loads = tier_load_tokens(
             int(hbm_tokens), hit, int(self.chunk_size), int(self._min_load_tokens)
         )

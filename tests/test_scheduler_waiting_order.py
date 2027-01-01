@@ -607,3 +607,9 @@ def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
     order."""
     with pytest.raises(ValueError, match=what):
         _choose(age_s, reserve, **setting)
+
+
+def test_context_cap_is_refused_with_rapidserve(monkeypatch):
+    monkeypatch.setenv("ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS", "700")
+    with pytest.raises(ValueError, match="rapidserve"):
+        _sched(4096, enable_rapidserve=True)
