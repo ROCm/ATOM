@@ -1707,7 +1707,7 @@ class ModelRunner:
         for end in (
             getattr(self, "_pp_ipc_rx", None),
             getattr(self, "_pp_ipc_tx", None),
-            self._stage_memory_out,
+            getattr(self, "_stage_memory_out", None),
         ):
             if end is not None:
                 end.close()
