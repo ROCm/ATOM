@@ -201,8 +201,8 @@ def test_dense_metadata_has_a_reader(mod, model, drafter, read):
     assert mod._dense_metadata_read(ns(model=model, drafter=drafter)) is read
 
 
-@pytest.mark.parametrize("read", [True, False])
-def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
+@pytest.mark.parametrize("read", [True, False, None])  # None: left at the default
+def test_steps_skip_the_unread_dense_metadata(mod, monkeypatch, read):
     calls = []
     monkeypatch.setattr(
         mod, "kv_indices_generate_triton", lambda *a: calls.append("kv_indices")
@@ -212,7 +212,8 @@ def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
     monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("ub"))
     b = object.__new__(mod.AiterAttentionMetadataBuilder)
     b.block_size, b.block_ratio, b._has_sparse_attention = 128, 1, False
-    b._dense_metadata_read = read
+    if read is not None:
+        b._dense_metadata_read = read
     b.refresh_flydsl_plan = lambda *a: calls.append("plan")
     attn = types.SimpleNamespace(
         max_seqlen_k=8,
@@ -223,4 +224,35 @@ def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
     )
     b.finish_decode(None, attn, 8, 8, 1)
     b.finish_ubatch(0, types.SimpleNamespace(running_bs=4), attn, 1)
-    assert calls == (["kv_indices", "plan", "ub"] if read else [])
+    assert calls == ([] if read is False else ["kv_indices", "plan", "ub"])
+    attn.context_lens = torch.tensor([3, 2, 0], dtype=torch.int32)
+    for cached in (True, False):
+        attn.has_cached, attn.total_kv, attn.batch_id_per_k_token = cached, 5, None
+        b._finish_prefill_batch(None, attn)
+        ids = attn.batch_id_per_k_token
+        want = [0, 0, 0, 1, 1] if cached and read is not False else None
+        assert (None if ids is None else ids.tolist()) == want
+
+
+@pytest.mark.parametrize(
+    "cls,freq,reads",
+    [
+        ("MiniMaxM3SparseForConditionalGenerationTextOnly", [1, 1, 1], False),  # M3.1
+        ("MiniMaxM3SparseForCausalLM", [0, 1, 1], True),  # M3: a dense layer
+    ],
+)
+def test_a_dense_m3_layer_reads_dense_metadata(load, monkeypatch, cls, freq, reads):
+    m3, ns = load("atom.models.minimax_m3.model"), types.SimpleNamespace
+    part = ns(make_empty_intermediate_tensors=None)
+    monkeypatch.setattr(m3, "MiniMaxM3Model", lambda **kw: part)
+    monkeypatch.setattr(m3, "MonoDecode", lambda *a: None)
+    monkeypatch.setattr(m3, "get_pp_group", lambda: ns(is_last_rank=False))  # no head
+    sparse = {"use_sparse_attention": True, "sparse_attention_freq": freq}
+    config = ns(num_hidden_layers=3, sparse_attention_config=sparse)
+    assert getattr(m3, cls)(ns(hf_config=config)).reads_dense_metadata is reads
+
+
+def test_which_drafts_read_dense_metadata(load):
+    eagle = load("atom.spec_decode.eagle_proposer").EagleProposer
+    dspark = load("atom.spec_decode.dspark_proposer").DSparkProposer
+    assert eagle.reads_dense_metadata and not dspark.reads_dense_metadata
