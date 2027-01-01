@@ -759,7 +759,9 @@ class ParallelLMHead(VocabParallelEmbedding):
           winner -> ``(num_local_tokens,)`` ids, still packed as fp32
           (drafting, or the decode head under ``ATOM_DP_LM_HEAD_MODE=argmax``;
           the caller narrows into its own).
-        - ``"all2all"``: send each rank its tokens of this rank's slice ->
+        - ``"all2all"``: send each rank its tokens of this rank's slice, through
+          aiter's ``all_to_all`` where its custom kernels take the exchange ->
+          ``(num_local_tokens, 1, vocab_size)``, else RCCL ->
           ``(num_local_tokens, dp_size, vocab_shard_size)``, the receive buffer
           read in place (a strided view, `forward`'s layout; the decode head).
         - ``"allgather"``: materialise the full vocab on every rank ->
@@ -807,6 +809,17 @@ class ParallelLMHead(VocabParallelEmbedding):
             # Send each destination rank only the tokens it owns; receive this
             # rank's tokens on every peer's vocab shard.
             logits_shard = logits_shard.contiguous()
+            ca_comm = dp_group.device_communicator.ca_comm
+            if (
+                use_custom
+                and ca_comm is not None
+                and ca_comm.should_custom_a2a(logits_shard)
+            ):
+                # aiter picks the kernel by size and writes each token's vocab
+                # contiguous. The result may be a buffer the next exchange
+                # overwrites: the step's sampler reads it before that.
+                logits = dp_group.all_to_all(logits_shard, 0, -1)
+                return logits[:num_local_tokens].unsqueeze(1)
             recv = torch.empty_like(logits_shard)
             torch.distributed.all_to_all_single(
                 recv.view(-1), logits_shard.view(-1), group=dp_group.device_group
