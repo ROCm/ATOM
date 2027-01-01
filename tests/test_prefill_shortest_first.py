@@ -718,3 +718,17 @@ def test_the_lmcache_shells_pass_lookup_ready_on():
             connector, impl, inner if impl == "_impl" else lambda inner=inner: inner
         )
         assert connector.lookup_ready(1) and not connector.lookup_ready(2)
+
+
+def test_a_load_in_flight_counts_the_rows_it_replays(monkeypatch, seq_factory):
+    """16 tokens past its load, 144 from where its forward starts: past `ahead`."""
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _sched(monkeypatch)
+    sched.prefill_order.credit = 0.0
+    monkeypatch.setattr(sched, "_resume_start_after_tier_load", lambda s, at: at - 128)
+    first = _add(sched, seq_factory, 10_000, 1040, hit=1024, age=1.0)
+    _step(sched)
+    assert first.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    second = _add(sched, seq_factory, 20_000, 1168, hit=1024)
+    _step(sched)
+    assert second.status == SequenceStatus.WAITING and not second.block_table
