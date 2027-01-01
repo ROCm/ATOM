@@ -2310,6 +2310,36 @@ def test_async_renewal_runs_on_the_real_renewal_executor(
         scheduler.close()
 
 
+@pytest.mark.parametrize(
+    "chunks,first,last",
+    [
+        (3, 0, 3),
+        (3, 1, 5),  # past the end of the chain
+        (3, -2, 2),  # a negative start slices from the end, as per chunk
+        (3, 4, 6),  # wholly past the end
+        (3, 2, 1),  # empty
+    ],
+)
+def test_rank_keys_match_the_workers_spelling_for_any_range(
+    cluster, chunks, first, last
+):
+    """The batched encoding covers complete in-chain ranges only. Any other
+    range keeps the worker's per-chunk slicing, key for key."""
+    scheduler = MooncakeStoreOffloadScheduler(_config("kv_consumer", pp=2))
+    backend = scheduler._lookup_client.backend
+    try:
+        hashes = bytes(range(16 * chunks))
+        assert backend._rank_keys(hashes, first, last) == [
+            key
+            for rank in range(backend._world)
+            for key in keys.chunk_keys(
+                backend._namespace, rank, backend._world, hashes, first, last
+            )
+        ]
+    finally:
+        scheduler.close()
+
+
 @pytest.mark.parametrize("pp", [1, 2])
 @pytest.mark.parametrize(
     "num_tokens,start,end",
@@ -2339,12 +2369,24 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
         seq = _seq(70, num_tokens)
         backend.renew(seq, start, end)
         sync_asked, asked[:] = asked[:], []
-        backend.renew_keys(backend.renew_key_snapshot(seq, start, end))
+        snapshot = backend.renew_key_snapshot(seq, start, end)
+        # Both paths share the scheduler's encoder. Check the keys against
+        # the worker's independent spelling, including the rank order.
+        chunk = backend._chunk_tokens
+        hashes = keys.chunk_hash_chain(seq.token_ids, chunk)
+        first, last = start // chunk, min(end, num_tokens) // chunk
+        assert snapshot == tuple(
+            key
+            for rank in range(backend._world)
+            for key in keys.chunk_keys(
+                backend._namespace, rank, backend._world, hashes, first, last
+            )
+        )
+        backend.renew_keys(snapshot)
         assert asked == sync_asked
         # Both renew paths ask with the leasing `exists`.
         assert all(method == "exists" for method, _ in sync_asked + asked)
-        chunk = backend._chunk_tokens
-        if start // chunk < min(end // chunk, num_tokens // chunk):
+        if first < last:
             assert sync_asked  # the comparison is not vacuous
     finally:
         scheduler.close()
