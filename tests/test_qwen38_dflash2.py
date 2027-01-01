@@ -822,6 +822,8 @@ def _kv_writing_attention(mod, monkeypatch, num_kv_heads=1, head_dim=2):
                 slots=slots,
                 k_weight=rest[1],
                 w_stride_l=rest[2],
+                k_cache=rest[6],
+                v_cache=rest[7],
                 cache_stride_l=rest[8],
             )
         )
@@ -974,6 +976,66 @@ def test_context_kv_plan_needs_caches_at_one_stride_and_follows_the_binding():
     empty = torch.tensor([])
     m = model([attention(i, empty, empty, None) for i in range(layers)])
     assert m._context_kv_plan() is None
+    last = layers - 1  # one pool, bound last layer first: a negative stride
+    m = model(
+        [
+            attention(i, pool[last - i, 0], pool[last - i, 1], scale)
+            for i in range(layers)
+        ]
+    )
+    assert m._context_kv_plan()[2] == -pool.stride(0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_context_kv_plan_feeds_the_one_fused_write(monkeypatch, reverse):
+    """`DFlash2Model._context_kv_plan` over layers bound to one pool hands
+    `write_context_rows` one launch for every layer: the pool's layer stride
+    (negative for layers bound last first) from the first layer's caches, and
+    the layers' k-norm weights stacked one row a layer."""
+    mod = _attention()
+    layers, hidden = 3, 4
+    attns = []
+    for i in range(layers):
+        attention, writes = _kv_writing_attention(mod, monkeypatch)
+        attention.qkv_proj = types.SimpleNamespace(
+            weight=torch.full((attention.q_size + 2 * attention.kv_size, hidden), i)
+        )
+        attention.k_norm.weight = torch.full((attention.head_dim,), float(i))
+        attns.append(attention)
+    pool = torch.zeros(layers, 2, 32, 1, 1, attns[0].head_dim)
+    rows_of = list(range(layers))[::-1] if reverse else list(range(layers))
+    scale = attns[0].kv.k_scale
+    for i, attention in enumerate(attns):
+        row = rows_of[i]
+        attention.kv.k_cache, attention.kv.v_cache = pool[row, 0], pool[row, 1]
+        attention.kv.k_scale = attention.kv.v_scale = scale
+    m = _dflash2().DFlash2Model.__new__(_dflash2().DFlash2Model)
+    nn.Module.__init__(m)
+    m.layers = [types.SimpleNamespace(self_attn=a) for a in attns]
+
+    weight, norm_weight, cache_stride_l = m._context_kv_plan()
+    rows = 5
+    kv = torch.zeros(rows, weight.shape[0])
+    positions, slots = torch.arange(rows), torch.arange(rows) + 7
+    attns[0].write_context_rows(
+        kv, layers, positions, slots, norm_weight, cache_stride_l
+    )
+
+    (write,) = writes
+    step = -pool.stride(0) if reverse else pool.stride(0)
+    assert cache_stride_l == step
+    assert write.cache_stride_l == step
+    assert write.k_cache is attns[0].kv.k_cache
+    assert write.v_cache is attns[0].kv.v_cache
+    size = pool.element_size()
+    for i, attention in enumerate(attns):  # where the kernel puts layer i
+        at = i * step * size
+        assert write.k_cache.data_ptr() + at == attention.kv.k_cache.data_ptr()
+        assert write.v_cache.data_ptr() + at == attention.kv.v_cache.data_ptr()
+    assert (write.kv_stride_l, write.num_layers) == (2 * attns[0].kv_size, layers)
+    assert write.k_weight is norm_weight and write.w_stride_l == attns[0].head_dim
+    assert norm_weight[:, 0].tolist() == list(range(layers))
+    assert torch.equal(write.slots, slots)
 
 
 def test_validated_architecture_fields_drive_layer_parameter_construction(monkeypatch):

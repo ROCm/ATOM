@@ -14,6 +14,9 @@ import pytest
 import torch
 
 kv_write = importlib.import_module("atom.model_ops.dflash2_kv_write")
+uniform_layer_step = importlib.import_module(
+    "atom.model_ops.triton_fused_qkv_norm_rope_cache"
+).uniform_layer_step
 
 DEV = "cuda"
 D, PAGE, EPS = 128, 16, 1e-6
@@ -151,7 +154,7 @@ def test_one_launch_writes_every_layer_at_its_stride():
     positions = torch.randint(0, 1024, (rows,), device=DEV)
     slots = torch.randperm(entries * PAGE, device=DEV)[:rows]
     caches = [pool[i, 0] for i in range(layers)]
-    stride = kv_write.layer_stride(caches)
+    stride = uniform_layer_step(caches)
     assert stride == pool.stride(0)
 
     kv_write.dflash2_norm_rope_cache(
@@ -315,7 +318,7 @@ def test_mla_one_launch_writes_every_layer_at_its_stride():
     w = torch.rand(layers, LORA, device=DEV).add(0.5).to(torch.bfloat16)
     positions = torch.randint(0, 1024, (rows,), device=DEV)
     slots = torch.randperm(entries * PAGE, device=DEV)[:rows]
-    stride = kv_write.layer_stride([pool[i, 0] for i in range(layers)])
+    stride = uniform_layer_step([pool[i, 0] for i in range(layers)])
 
     assert (
         kv_write.dflash2_mla_rows(
@@ -346,15 +349,6 @@ def test_mla_one_launch_writes_every_layer_at_its_stride():
         _store(expected[i, 0], latent, slots)
         _store(expected[i, 1], latent, slots)
     _close(pool, expected)
-
-
-def test_layer_stride_needs_one_fixed_step():
-    pool = torch.zeros(4, 3, 5, device=DEV)
-    assert kv_write.layer_stride([pool[i] for i in range(4)]) == 15
-    assert kv_write.layer_stride([pool[0]]) == 0
-    assert kv_write.layer_stride([pool[0], pool[1], pool[3]]) == -1
-    assert kv_write.layer_stride([pool[0], pool[1, :2]]) == -1
-    assert kv_write.layer_stride([pool[0], pool[1].view(torch.int32)]) == -1
 
 
 def test_positions_in_range_is_one_flag():
