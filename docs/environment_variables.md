@@ -346,6 +346,165 @@ combine knob as a quality/throughput tradeoff.
 | **ATOM_MORI_COMBINE_QUANT** | str | `none` | Combine-side codec passed into the MoRI config. `none` returns bf16; `fp8_blockwise` selects `EpCombineIntraNodeKernel_*_fp8bwq_*`; MoRI also accepts `fp8_direct_cast`. |
 | **ATOM_MORI_V1_LL** | bool | 0 (false) | With `--all2all-backend low-latency`, run MoRI as vLLM's `mori_low_latency` does. Across nodes it uses `InterNodeV1LL`, launched at the geometry its handle was built with (no per-call block/warp override); aiter sizes that from `MORI_EP_BLOCK_NUM`, `MORI_EP_RDMA_BLOCK_NUM` and `MORI_EP_WARP_PER_BLOCK`, and vLLM uses 64 / 32 / 8 on gfx950. Within a node it uses the `IntraNode` kernel, as high-throughput does. Off keeps aiter's mapping, which picks `AsyncLL` within a node. |
 
+## EP expert load dump
+
+Use the load dump to check whether a slow MoE layer sent more work to a
+particular EP rank. Launch a native EP server with `--torch-profiler-dir DIR`
+or `ATOM_TORCH_PROFILER_DIR=DIR`. Between `/start_profile` and `/stop_profile`
+each worker records the target model's expert assignments next to its trace.
+Use **one window per directory**. `benchmark_serving --profile` and
+`atom/examples/profile_offline.py` open a window themselves.
+
+```bash
+# Launch with --torch-profiler-dir "$TRACE_DIR" and expert parallelism.
+# Run /start_profile, the workload, then /stop_profile. After that, from the
+# ATOM checkout:
+python tools/analyze_ep_load.py "$TRACE_DIR" > load.csv
+# With EPLB off and GPU activity in the trace:
+python tools/analyze_ep_load.py "$TRACE_DIR" --timing > timed.csv
+```
+
+`rank_N/` (TP attention) or `dpN_tpM/` (DP attention) holds `ep_load_<time>.bin`.
+The JSON header describes each layer's physical slots, owning ranks, initial
+physical-to-logical mapping, shared expert layout and row scope. Fixed-size
+binary records follow. `atom.model_ops.ep_load_format.read_dump` reads the
+header, NumPy records and closing record. An EPLB commit records the new map
+for that layer. Each step carries the version used to route it. A clean close
+writes `END`. On a write error, including a short write, the worker logs the
+first failed `forward_id`, stops the dump and tries to write `STOP` at the
+record boundary. Serving continues even if the disk cannot accept `STOP`.
+The analyzer rejects stopped and incomplete files.
+
+- `step_id` counts successful target passes across windows, including idle DP
+  ranks. `forward_id` starts at zero per file. When ranks start or stop at
+  different steps, the analyzer reports the common interval and checks the
+  reconstructed placements and scheduled DP token counts on it. `phase=idle`
+  identifies a synchronization pass with no scheduled tokens on any rank.
+- For MoRI and RCCL it adds the senders' histograms before grouping slots by
+  owner. For TP or a DP gather it checks the replicated histograms agree and
+  uses one copy. Each top-k choice adds one route, even when multiple choices
+  send the same token to the same rank. Padding, warmup and draft passes are
+  excluded. If replicated routes differ, the analyzer names the step, layer
+  and ranks and stops. Check the router's repeatability: an atomic split-K
+  projection can change top-k choices even with identical inputs.
+- `tokens` is the group's scheduled token count, including verification rows;
+  `scheduled_tokens` is the local input. `prefill` and `decode` count requests.
+  `layer_tokens` counts actual input rows: on DeepSeek-V4.1 bounded replay,
+  a decoder layer can see only prompt tails, one query per finishing request,
+  or no rows (`skipped`). The analyzer checks `layer_tokens * top_k` and
+  rejects unexpected zero loads.
+- `routes` is the destination rank's routed workload. `max_over_mean` divides
+  the busiest rank's load by the rank mean. `active_experts` and `peak_routes`
+  refer to physical routed slots. `hottest_expert` gives the logical ID at
+  the busiest slot (lowest slot on ties). `shared_routes` counts shared
+  assignments at the same pre-dispatch point. RCCL can redistribute a
+  replicated shared expert's rows after this point. Legacy AITER shared
+  columns are outside the table and leave this field blank.
+
+With `--timing`, the analyzer follows CPU launch correlations in the per-rank
+Chrome traces (`.json` or `.json.gz`), including graph replays. `ATOM::ep_load`
+labels carry the step ID. `kernel_us` sums selected GPU durations between
+successive layer counters; `--kernel REGEX` selects the kernel family. Missing
+or extra layer markers within a traced step fail the join. When a whole step
+or rank is absent from the traces, the analyzer reports coverage and the first
+missing step per affected rank on stderr, leaving those timings blank. At
+least one trace is required. EPLB's fused counters provide no layer markers.
+
+### Supported configurations
+
+| Layout | EPLB | Routed counts | `shared_routes` for fused shared experts | `--timing` |
+|---|---|---|---|---|
+| TP + EP | Off | One checked replica | Blank (legacy AITER) | Yes |
+| TP + EP | On | Placed layers, one checked replica | Blank (legacy AITER) | No |
+| DP + EP all-to-all | Off | Sum senders | Local replica slots | Yes |
+| DP + EP all-to-all | On | Placed layers, sum senders | Live EPLB placement | No |
+| DP + EP gather | Off | One checked replica | Blank (legacy AITER) | Yes |
+| DP + EP gather | On | Placed layers, one checked replica | Blank (legacy AITER) | No |
+
+Supported layouts use one native EP group on one node. With DP attention,
+each engine runs attention at TP1. Redundant experts require sender-local
+counts: with replicated inputs ranks can choose different local replicas.
+EPLB requires synchronous migration for collection. The dump includes only
+the target layers EPLB places. The startup message and `unplaced_layer_ids`
+in each header list the remaining EP layers. For each one the analyzer prints
+`not recorded (EPLB does not place this layer)` on stderr and omits it from
+the CSV. For example, DeepSeek-V4.1-Flash with bounded replay and the default
+prefill-only policy records layers 0–19 and lists layers 20–39 as unplaced.
+EPLB decode statistics require DP attention with all-to-all dispatch.
+`swap` covers every layer, as does a decode-stats deployment with
+`ATOM_EPLB_DECODER_LAYERS=1`. See [EPLB](eplb_guide.md) for the placement
+and scheduling implications of these options.
+RapidServe, TBO, PP, PCP, Ulysses SP, DWDP, simulated layouts, fake EPLB,
+installed mono-decode wrappers, `StepOverride`, and Muse's row-sharded prefill
+or fused route-and-expert path disable the dump. Triton is required. Check
+the server log for `EP expert-load dump off`. Muse support is limited to
+gfx1250. Muse's native-slot path records
+the outer top-k before expert execution and resolves static placements to
+checkpoint IDs.
+
+Without a profiler directory, the dump installs no hooks and adds no graph
+nodes or compile-cache factor, including on EPLB deployments. On eligible
+runners a configured directory reserves two pinned snapshots. With EPLB on,
+the profiler uses the existing fused counts. With EPLB off, a standalone
+kernel counts physical IDs once per visited layer, including graph replay.
+Outside a window this kernel returns early and the step ID advances; there
+is no dump copy, file I/O or label. In a window, the pass table is copied to
+host asynchronously once per pass. Step and placement records share the two
+buffers and one ordered writer. If both buffers are busy, the producer drops
+the new record and stops collecting for that window. Neither forward nor
+EPLB commit waits for the writer. `/stop_profile` or runner exit drains the
+accepted records and attempts to write `STOP`. Use a fresh directory and
+faster storage if this happens.
+
+### Measured cost
+
+DeepSeek-V4.1-Flash on two MI355X GPUs, TP2 + EP2, EPLB off, level 0,
+FULL graphs, FP8 KV and index caches, Engram UVA and bounded replay enabled.
+Both runs used the same non-split-K AITER prefill router projection for
+repeatable TP routes. The dump does not change the router configuration.
+The table gives rank 0 HIP event times around `ModelRunner.forward` in ms.
+Each engine ran three batches after warmup, then three during profiling.
+Each decode sample is the median of 16 steps at batch size 16; each prefill
+sample is one 4,096-token request. The baseline captured its graphs with no
+profiler directory. For the in-window comparison the test harness started
+the PyTorch trace on both engines, leaving the baseline graph uninstrumented.
+
+| Workload | No dump (ms) | Dump configured (ms) | Change in median |
+|---|---|---|---:|
+| Decode before window | 10.103, 9.941, 9.824 | 9.817, 9.979, 9.993 | +0.37% |
+| Prefill before window | 89.987, 90.342, 90.087 | 90.033, 90.521, 90.426 | +0.38% |
+| Decode in window | 10.564, 10.555, 10.481 | 11.078, 10.928, 10.832 | +3.53% |
+| Prefill in window | 104.104, 104.213, 104.522 | 104.616, 106.355, 105.175 | +0.92% |
+
+These samples include run-to-run variation. Use the dump to relate routing
+skew to kernel time. Measure baseline serving performance with the directory unset.
+
+### Frozen EPLB
+
+On two MI355X GPUs with DeepSeek-V4.1-Flash, DP2 + EP2, MoRI v1, bounded
+replay and eight redundant slots, the synchronous `naive` policy froze after
+one rebalance. Both ranks recorded layers 0–19 and listed 20–39 as unplaced.
+Opening the window re-enabled the fused counter. The placement and EPLB
+window stayed unchanged across all six profiling windows.
+
+The same engine ran three warmups with fixed prompts. Each profiling window
+followed a closed-window run of the same prompts. A measurement extension
+skipped dump startup in the trace-only control. The table reports rank 0 HIP
+event times around `ModelRunner.forward` in ms, medians of three trials per
+arm. Each trial used the last 15 full batch-16 decode steps (eight requests
+per rank), excluding mixed and partially idle steps, and one 4,096-token
+prefill. Engram UVA and prefix caching were off, with level 0 and FULL graphs.
+
+| Workload | Closed before trace | Trace only | Closed before dump | Trace + dump |
+|---|---:|---:|---:|---:|
+| Decode | 135.437 | 149.820 | 157.094 | 150.851 |
+| Prefill | 182.908 | 204.595 | 183.686 | 203.225 |
+
+Opening the full window increased prefill time by 10.64% over its closed
+control, including PyTorch tracing. With tracing already active the two
+prefill medians differed by less than 1%. Decode varied substantially across
+trials (100–154 ms with the dump), limiting conclusions about its overhead.
+
 ## EPLB
 
 Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`
@@ -770,7 +929,7 @@ use different `group`s.
 | **ATOM_METRICS_UPDATE_INTERVAL_S** | float | 1.0 | Shared interval in seconds for ordinary/DP/PP engine metrics pushes and API snapshot refresh. Must be finite and positive; read when each loop starts, so set it before starting every service process. Prometheus scraping is configured independently. Does not cache rendered `/metrics` responses or change when histogram observations are recorded. |
 | **ATOM_ENABLE_METRICS_DEVICE_TIMER** | bool | 0 (false) | Set to `1` before starting the service to collect GPU forward duration and cumulative request prefill GPU time. Uses CUDA/HIP events, a reusable pool capped at 256 pending pairs, and FIFO polling that stops at the first incomplete event. Adds event recording and query overhead; disabled services emit no GPU timing samples. Agentic dashboard CI explicitly enables it. |
 | **ATOM_FORWARD_LAUNCH_LOG** | bool | 0 (false) | Needs `ATOM_ENABLE_METRICS_DEVICE_TIMER=1`; without it nothing is logged. Each worker writes one `fwd launch:` line per target forward once its GPU events complete: engine role (as on the metrics) and DP / PP / TP rank, pass number `n`, wall clock at the launch `t0` (s), host time of the launch `host` and the CPU time of the calling thread `cpu` (ms; with `--enable-tbo` a split step launches on worker threads, which `cpu` leaves out), GPU time `gpu` (ms), `done_at_return` (1: the GPU had already finished the forward when the launch returned), tokens and requests. Dummy forwards write no line but count in `n`, so under DP lockstep the same `n` is the same pass on every rank of one engine role. A forward the timer skips (256 already pending) or whose duration it discards writes none either. |
-| **ATOM_TORCH_PROFILER_DIR** | str | — | When set, enables PyTorch profiler and writes traces to this directory. Create subdirectories per rank (e.g., `rank_0`, `dp0_tp0`). An empty value (`ATOM_TORCH_PROFILER_DIR=`) reads as unset, so a launcher can clear it inline. `--torch-profiler-dir` takes precedence over it. |
+| **ATOM_TORCH_PROFILER_DIR** | str | — | Trace directory, with per-rank subdirectories (`rank_0`, `dp0_tp0`). Also enables the [EP expert load dump](#ep-expert-load-dump) on supported runners: use one profile window per directory. `--torch-profiler-dir` takes precedence; an empty environment value reads as unset. `ATOM_ONLINE_QUANT_INFO_DIR` falls back to this variable. |
 | **ATOM_ONLINE_QUANT_INFO_DIR** | str | — | Directory where rank 0 writes the `online_quant_info_*.json` dump after online quantization. Unset or empty falls back to `ATOM_TORCH_PROFILER_DIR`, then to the working directory. Unlike `ATOM_TORCH_PROFILER_DIR`, setting it does not also give the engine a profiler directory. |
 | **ATOM_PROFILER_MORE** | bool | 0 (false) | When `ATOM_TORCH_PROFILER_DIR` is set and this is `1`, enables detailed profiling: `record_shapes`, `with_stack`, and `profile_memory`. Applies to both the run-phase profiler and the CUDA-graph capture profiler. Each option can be overridden individually by the per-option flags below. |
 | **ATOM_PROFILER_RECORD_SHAPES** | bool | `ATOM_PROFILER_MORE` | Set to `1`/`0` to enable/disable `record_shapes`. Takes precedence over `ATOM_PROFILER_MORE`; unset or empty falls back to it. |

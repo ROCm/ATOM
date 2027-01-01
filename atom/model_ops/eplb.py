@@ -29,6 +29,7 @@ from atom.model_ops.eplb_policy import (
 )
 from atom.model_ops.eplb_slot_order import SlotOrderPolicy
 from atom.model_ops.eplb_swap import SwapPolicy
+from atom.model_ops.expert_load_stats import ExpertLoadStats, count_physical_load
 from atom.utils import envs
 
 try:
@@ -1516,34 +1517,6 @@ def migrate_and_commit_chunk(
         )
 
 
-def count_physical_load(topk_physical: torch.Tensor, num_physical: int) -> torch.Tensor:
-    """Count per-physical expert load for one pass.
-
-    Invalid ids (`<0` or `>= num_physical`) are ignored.
-
-    Capture-safe: uses only fixed-shape elementwise ops + scatter_add_, so it
-    can run inside a hip/cuda graph capture (decode path). Avoids torch.bincount,
-    boolean-mask indexing, and `.any()` host-syncs -- all of which raise
-    "operation not permitted when stream is capturing".
-    """
-    assert topk_physical.dtype in (
-        torch.int32,
-        torch.int64,
-    ), f"topk_physical must be int32 or int64, got {topk_physical.dtype}"
-    counts = torch.zeros(num_physical, dtype=torch.int32, device=topk_physical.device)
-    # numel() reads static shape metadata (a host int), safe during capture.
-    if topk_physical.numel() == 0:
-        return counts
-
-    flat = topk_physical.reshape(-1).to(torch.int64)
-    valid = (flat >= 0) & (flat < num_physical)
-    # Route invalid ids to slot 0 but contribute 0 so they don't affect counts.
-    safe_idx = torch.where(valid, flat, torch.zeros_like(flat))
-    contrib = valid.to(torch.int32)
-    counts.scatter_add_(0, safe_idx, contrib)
-    return counts
-
-
 class ExpertLoadMonitor:
     def __init__(self, *, enabled: bool, window_size: int):
         self.enabled = enabled
@@ -1553,13 +1526,13 @@ class ExpertLoadMonitor:
         self._num_layers = 0
         self._num_physical = 0
         self._device: torch.device | None = None
+        self.stats: ExpertLoadStats | None = None
         self._cur_pass_count: torch.Tensor | None = None
         self._expert_load_window: torch.Tensor | None = None
         self._logged_first_record: bool = False
         self._logged_logical_without_metadata: bool = False
-        # Whether the routes record their load (`set_recording`), and the same
-        # on device ([1] int32): the route kernels read it at run time, so a
-        # captured graph follows it.
+        # Host state gates EPLB alone. The shared device flag also lets a
+        # profiler window read a pass after the placement has frozen.
         self._recording: bool = True
         self._record_on: torch.Tensor | None = None
         self._load_group: Any | None = None
@@ -1615,9 +1588,11 @@ class ExpertLoadMonitor:
                 f"requested=({num_layers}, {num_physical}, {device})."
             )
 
-        self._cur_pass_count = torch.zeros(
-            (num_layers, num_physical), dtype=torch.int32, device=device
+        self.stats = ExpertLoadStats(
+            num_layers, num_physical, device, eplb_recording=self._recording
         )
+        self._cur_pass_count = self.stats.counts
+        self._record_on = self.stats.record_on
         self._expert_load_window = torch.zeros(
             (self.window_size, num_layers, num_physical),
             dtype=torch.int32,
@@ -1626,9 +1601,6 @@ class ExpertLoadMonitor:
         self._num_layers = num_layers
         self._num_physical = num_physical
         self._device = device
-        self._record_on = torch.full(
-            (1,), int(self._recording), dtype=torch.int32, device=device
-        )
 
     def initialize_for_metadata(self, meta: ExpertLocationMetadata) -> None:
         """Preallocate fixed-address load tensors for all EPLB layers of the
@@ -1667,17 +1639,13 @@ class ExpertLoadMonitor:
         return self._recording
 
     def set_recording(self, on: bool) -> None:
-        """Switch the per-route load record on or off. Off once nothing reads
-        the counts again (rebalancing stopped): the route kernels then only map
-        (they read the flag on device, captured graphs included), and the
-        per-pass zero and window commit stop too. On again when the statistics
-        start over."""
+        """Stop EPLB's record and commits on freeze; resume them on reset."""
         on = bool(on)
         if on == self._recording:
             return
         self._recording = on
-        if self._record_on is not None:
-            self._record_on.fill_(int(on))
+        if self.stats is not None:
+            self.stats.set_eplb_recording(on)
         if on and self._cur_pass_count is not None:
             # Off, no pass zeroed it: start the next pass from zero.
             self._cur_pass_count.zero_()
@@ -4152,8 +4120,7 @@ def _route_tables(
     # Record buffer (== the placement window's _cur_pass_count[layer_id]);
     # None disables it. The placement is fixed for the server's lifetime, so
     # RECORD is a compile-time constexpr -> cudagraph capture fixes it, no
-    # per-step host branch; the device flag `record_on` turns the record off
-    # at run time once the placement is frozen (`set_recording`).
+    # per-step host branch; the device flag `record_on` tracks both consumers.
     monitor = placement.monitor
     load = _record_buffer(placement, layer_id)
     record_on = monitor.record_flag() if load is not None else None
