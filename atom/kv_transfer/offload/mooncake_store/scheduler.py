@@ -842,7 +842,6 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         held = self._lookup_results.get(sid)
         if (
             not self._do_load
-            or client is None
             or sid in self._active_load_operations
             or (held is not None and held[0] is not seq)
             or sid in client.pending_ids()

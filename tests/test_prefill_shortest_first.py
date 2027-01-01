@@ -608,8 +608,9 @@ def test_room_for_images_once_a_second_request_has_its_place(monkeypatch, seq_fa
     monkeypatch.setattr(bm, "admission_fits", lambda units: units <= 600)
     first, second = (_add(sched, seq_factory, i, 64) for i in (1000, 2000))
     room = _Room(sched)
-    assert room.take(first, load=False)
-    assert not room.take(second, load=False)
+    assert room.fits(first, load=False)
+    room.take(first, load=False)
+    assert not room.fits(second, load=False)
 
 
 def test_a_request_held_at_the_admission_gate_takes_no_seat(monkeypatch, seq_factory):
@@ -973,6 +974,16 @@ def test_a_drain_gives_no_place_to_what_it_holds(monkeypatch, seq_factory):
     assert _step(sched) == [(begun, 201)]
 
 
+def test_one_whose_prefix_is_being_copied_takes_no_place(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    waits = _add(sched, seq_factory, 20_000, 64)
+    other = _add(sched, seq_factory, 1000, 200)
+    monkeypatch.setattr(
+        sched.block_manager, "shared_prefix_pending", lambda seq: seq is waits
+    )
+    assert _step(sched) == [(other, 200)]
+
+
 def test_a_prompt_that_waits_for_its_checkpoint_leaves_the_step(
     monkeypatch, seq_factory
 ):
@@ -1293,12 +1304,14 @@ def test_loads_arriving_together_count_the_rows_they_replay(monkeypatch, seq_fac
     assert second.status == SequenceStatus.WAITING and not second.block_table
 
 
-@pytest.mark.parametrize("seats, ahead", [(1, "4000"), (32, "100")])
-def test_no_lookup_is_repeated_without_a_seat_or_far_from_its_turn(
-    monkeypatch, seq_factory, seats, ahead
+@pytest.mark.parametrize(
+    "seats, blocks, ahead", [(1, 4000, "4000"), (32, 600, "4000"), (32, 4000, "100")]
+)
+def test_no_lookup_is_repeated_without_a_place_or_far_from_its_turn(
+    monkeypatch, seq_factory, seats, blocks, ahead
 ):
     monkeypatch.setenv(AHEAD, ahead)
-    sched = _sched(monkeypatch, max_num_seqs=seats)
+    sched = _sched(monkeypatch, max_num_seqs=seats, num_kvcache_blocks=blocks)
     running = _add(sched, seq_factory, 1000, 640)
     _step(sched)  # 384 tokens of it go before the next
     waiter = _add(sched, seq_factory, 20_000, 2000)

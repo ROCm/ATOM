@@ -178,6 +178,15 @@ def test_a_waiting_request_is_looked_up_anew(monkeypatch):
         sched._active_load_operations[sid] = (seq, 1)
         assert not sched.ask_tier_again(seq)
         assert sched._lookup_results[sid] == (seq, 3072)
+        sched._active_load_operations.clear()
+        # Nor where the server only saves, or while an earlier request with the same
+        # id holds an answer.
+        other = Sequence([1], 16)
+        for name, value in ("_do_load", False), ("_lookup_results", {sid: (other, 9)}):
+            with monkeypatch.context() as m:
+                m.setattr(sched, name, value)
+                assert not sched.ask_tier_again(seq)
+        assert sched.ask_tier_again(seq)
     finally:
         gate.set()
         client.close()

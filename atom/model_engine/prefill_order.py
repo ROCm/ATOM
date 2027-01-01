@@ -553,7 +553,7 @@ class _Room:
     def has_seat(self, *, load: bool) -> bool:
         return self._seats > (self._loading if load else 0)
 
-    def take(self, seq: Sequence, *, load: bool) -> bool:
+    def fits(self, seq: Sequence, *, load: bool) -> bool:
         """Whether there is room for `seq` beside those that took theirs before."""
         if not self.has_seat(load=load):
             return False
@@ -561,16 +561,16 @@ class _Room:
             return False
         need = self._blocks.admission_need(seq)
         images = self._images if self._others else 0
-        if need < 0 or not self._blocks.admission_fits(images + self._pages + need):
-            return False
+        return need >= 0 and self._blocks.admission_fits(images + self._pages + need)
+
+    def take(self, seq: Sequence, *, load: bool) -> None:
         self._others = True
-        self._pages += need
+        self._pages += self._blocks.admission_need(seq)
         self._slots -= seq.has_per_req_cache
         if load:
             self._loading += 1
         else:
             self._seats -= 1
-        return True
 
 
 class ShortestFirstOrder(ArrivalOrder):
@@ -595,7 +595,9 @@ class ShortestFirstOrder(ArrivalOrder):
     requests of `waiting`.
 
     Seats, state slots and blocks go out by the same key, to loads and to cold
-    requests alike (`_Room`). Phase 2 sees those that got a place and nobody else.
+    requests alike (`_Room`). Phase 2 sees those that got a place and nobody else. No
+    blocks are kept back for a request that finds too few: smaller ones pass it for as
+    long as they keep the pool full, however long it has waited.
 
     With `ahead` a load starts only once less than that many tokens of prefill go
     before its request. A load takes a fraction of a second and a loaded request
@@ -845,13 +847,8 @@ class ShortestFirstOrder(ArrivalOrder):
                 before += work[done][2]
                 done += 1
             if (
-                (
-                    before < self.ahead
-                    and places.has_seat(load=loads)
-                    and self._ask_again(sched, seq, left)
-                )
                 # Its turn is far.
-                or (loads and 0 < self.ahead <= before)
+                (loads and 0 < self.ahead <= before)
                 # With any tier hit admission may still ask for a load's seat, and
                 # stops there, even when HBM turns out to hold it all.
                 or not places.has_seat(
@@ -861,9 +858,12 @@ class ShortestFirstOrder(ArrivalOrder):
                 rest.append(seq)
             elif sched._held_at_admission_gate(seq):
                 gated.append(seq)
-            elif not places.take(seq, load=loads):
+            elif not places.fits(seq, load=loads) or (
+                before < self.ahead and self._ask_again(sched, seq, left)
+            ):
                 rest.append(seq)
             else:  # those without a place do not run before anybody
+                places.take(seq, load=loads)
                 before += left
                 if loads:
                     starts.append(seq)  # takes no tokens: before those that do
@@ -942,8 +942,8 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             )
         if sched._muse_admission:
             raise ValueError(
-                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply to Muse Spark, "
-                "whose admission policy picks from the waiting queue itself"
+                "ATOM_PREFILL_SHORTEST_FIRST_CREDIT does not apply where the admission "
+                "policy picks from the waiting queue itself (Muse Spark)"
             )
         return ShortestFirstOrder(
             credit,
