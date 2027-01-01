@@ -19,7 +19,7 @@ from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortestFirstOrder
 from atom.model_engine.scheduler import Scheduler
-from atom.model_engine.sequence import SequenceStatus
+from atom.model_engine.sequence import Sequence, SequenceStatus
 
 SWITCH = "ATOM_PREFILL_SHORTEST_FIRST_CREDIT"
 
@@ -423,15 +423,18 @@ def test_the_oldest_request_gets_the_next_state_slot(monkeypatch, seq_factory):
 
 
 @pytest.mark.parametrize(
-    "seats, blocks", [(32, 4000), (4, 4000), (3, 1200), (6, 900), (2, 700)]
+    "seats, blocks",
+    [(32, 4000), (4, 4000), (3, 1200), (6, 900), (2, 700), (4, 600)],
 )
 @pytest.mark.parametrize("credit", ["0", "50"])
 @pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("remainders", ["0", "1"])
 def test_every_request_is_computed_once(
-    monkeypatch, seq_factory, credit, seed, seats, blocks
+    monkeypatch, seq_factory, credit, seed, seats, blocks, remainders
 ):
     """Random arrivals, tier hits, late answers and loads: nothing is lost and
-    nothing is computed twice."""
+    nothing is computed twice, and nothing stands still."""
+    monkeypatch.setenv("ATOM_PREFILL_ORDER_REMAINDERS", remainders)
     rnd = random.Random(seed)
     sched = _sched(monkeypatch, credit, max_num_seqs=seats, num_kvcache_blocks=blocks)
     tier, todo, got, loading, at = sched.kv_connector, {}, {}, [], {}
@@ -998,3 +1001,154 @@ def test_a_capped_prompt_no_longer_stalls_the_short_ones(monkeypatch, seq_factor
     assert longest == 0
     # It still moves on every step: done within 8,000 / 64 steps.
     assert steps <= 8000 // 64 + 1
+
+
+REMAINDERS = "ATOM_PREFILL_ORDER_REMAINDERS"
+
+
+def _tail_and_long(monkeypatch, seq_factory, on, short=100, **overrides):
+    """A prompt with a last piece of 44 tokens left, a long one in progress behind
+    it, and a short request that has come meanwhile."""
+    monkeypatch.setenv(REMAINDERS, "1" if on else "0")
+    sched = _sched(monkeypatch, **overrides)
+    long = _add(sched, seq_factory, 5000, 2000)
+    assert _step(sched) == [(long, 256)]
+    tail = _add(sched, seq_factory, 1000, 300)
+    assert _step(sched) == [(tail, 256)]
+    b = _add(sched, seq_factory, 20_000, short)
+    return sched, tail, long, b
+
+
+def test_remainders_off_by_default(monkeypatch):
+    assert _sched(monkeypatch).prefill_order.remainders is False
+    monkeypatch.setenv(REMAINDERS, "1")
+    assert _sched(monkeypatch).prefill_order.remainders is True
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("bound, share", [(None, None), ("0.5", "64")])
+def test_remainders_off_changes_nothing(monkeypatch, seq_factory, seed, bound, share):
+    """Unset or 0: the same batches, step for step, with and without aged shares."""
+    if share:
+        monkeypatch.setenv(SHARE, share)
+    monkeypatch.delenv(REMAINDERS, raising=False)
+    unset = _trace(monkeypatch, seq_factory, "100", bound, seed)
+    monkeypatch.setenv(REMAINDERS, "0")
+    assert _trace(monkeypatch, seq_factory, "100", bound, seed) == unset
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_remainders_on_every_request_is_computed(monkeypatch, seq_factory, seed):
+    monkeypatch.setenv(REMAINDERS, "1")
+    _trace(monkeypatch, seq_factory, "100", "0.5", seed)
+
+
+def test_a_short_request_goes_before_the_remainder_behind_a_last_piece(
+    monkeypatch, seq_factory
+):
+    sched, tail, long, b = _tail_and_long(monkeypatch, seq_factory, on=False)
+    # Off: the last piece sets the bar, and the long remainder takes the rest.
+    assert _step(sched) == [(tail, 44), (long, 192)]
+    assert b.status == SequenceStatus.WAITING
+    sched, tail, long, b = _tail_and_long(monkeypatch, seq_factory, on=True)
+    assert _step(sched) == [(tail, 44), (b, 100), (long, 64)]
+
+
+def test_the_last_piece_still_goes_first(monkeypatch, seq_factory):
+    """A waiting request of a better key than the last piece still comes after it."""
+    sched, tail, long, b = _tail_and_long(monkeypatch, seq_factory, on=True, short=20)
+    assert _step(sched) == [(tail, 44), (b, 20), (long, 192)]
+
+
+def test_an_aged_prompt_keeps_its_share_beside_remainders(monkeypatch, seq_factory):
+    monkeypatch.setenv(REMAINDERS, "1")
+    sched = _aged_sched(monkeypatch, "64")
+    a = _add(sched, seq_factory, 1000, 2000, age=10.0)
+    assert _step(sched) == [(a, 256)]
+    tail = _add(sched, seq_factory, 5000, 232)
+    assert _step(sched) == [(a, 64), (tail, 192)]
+    long = _add(sched, seq_factory, 9000, 1000)
+    b = _add(sched, seq_factory, 20_000, 100)
+    # The last piece first, then the share, then the others by their keys.
+    assert _step(sched) == [(tail, 40), (a, 64), (b, 100)]
+    assert _step(sched) == [(a, 64), (long, 192)]
+
+
+def _passed_over(
+    monkeypatch, seq_factory, on, seed, *, mix, load, size=1024, steps=6000
+):
+    """yuhua-k31's count of the order fault on run 8's prefill log (16.7 % of the
+    passes there), at 16,384 / `size` scale: the share of passes that give a prompt
+    in progress more than a quarter of the pass (4,096) while a request with a key
+    500 tokens better, ready since before the pass before, has not begun. Credit
+    250 tokens a second, a pass every 0.278 s, prompts of `mix` x 64 tokens and a
+    last piece, arriving at `load` of what the passes hold."""
+    monkeypatch.setenv(REMAINDERS, "1" if on else "0")
+    scale = size / 16384
+    credit = 250 * scale
+    rng = random.Random(seed)
+    sched = _sched(
+        monkeypatch,
+        str(credit),
+        max_num_seqs=8,
+        max_model_len=65536,
+        max_num_batched_tokens=size,
+        num_kvcache_blocks=40000,
+    )
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    finalize = sched._finalize_prefill_chunk
+
+    def last_piece_apart(seq, start, chunk):
+        # As on run 8: the last rung of the grid ends a pass, the last piece (98 % of
+        # the prompts have one) goes in the pass after.
+        chunk = finalize(seq, start, chunk)
+        piece = seq.num_tokens % 64
+        if start + chunk == seq.num_tokens and chunk > piece > 0:
+            chunk -= piece
+        return chunk
+
+    sched._finalize_prefill_chunk = last_piece_apart
+    rate = load * size / (64 * sum(mix) / len(mix) + 32)
+    seen: list[Sequence] = []
+    ready: set[int] = set()
+    passes = faults = 0
+    for step in range(steps):
+        clock[0] += 0.278
+        before = ready  # waiting since before the pass before
+        ready = {seq.id for seq in sched.waiting}
+        while step < steps // 2 and rng.random() < rate / (1 + rate):
+            length = 64 * rng.choice(mix) + rng.randrange(1, 64)
+            seq = _add(sched, seq_factory, 100_000 * (len(seen) + 1), length)
+            seq.arrive_time = clock[0]
+            seen.append(seq)
+        done = {seq.id: seq.num_cached_tokens for seq in seen}
+        batch = _step(sched)
+        if not batch:
+            continue
+        passes += 1
+        now = clock[0]
+        keys = [
+            seq.num_prompt_tokens - done[seq.id] - credit * (now - seq.arrive_time)
+            for seq, tokens in batch
+            if done[seq.id] > 0 and tokens > size // 4
+        ]
+        faults += bool(keys) and any(
+            seq.id in before
+            and seq.num_prompt_tokens - credit * (now - seq.arrive_time)
+            < max(keys) - 500 * scale
+            for seq in sched.waiting
+        )
+    assert not sched.waiting and not sched.running
+    return faults / passes
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_remainders_end_most_passes_over(monkeypatch, seq_factory, seed):
+    """At 95 % load: 3.0-4.5 % of the passes off (run 8: 16.7 %, with nine passes
+    in flight and tier loads), under 0.1 % on."""
+    kwargs = dict(mix=(4, 8, 16, 32, 32, 128), load=0.95, steps=6000)
+    off = _passed_over(monkeypatch, seq_factory, False, seed, **kwargs)
+    on = _passed_over(monkeypatch, seq_factory, True, seed, **kwargs)
+    assert off > 0.02
+    assert on < 0.005

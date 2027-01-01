@@ -281,6 +281,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_AGED_SHARE_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_PREFILL_AGED_SHARE_TOKENS", 0
     ),
+    # With the credit: the prompts in progress that do not finish in a pass compete
+    # with the waiting requests by their key, after the last pieces. 0: they go first.
+    "ATOM_PREFILL_ORDER_REMAINDERS": lambda: os.getenv(
+        "ATOM_PREFILL_ORDER_REMAINDERS", "0"
+    ).lower()
+    in {"1", "true", "yes", "on"},
     # With it: a waiting request's tier load starts once less than this many tokens of
     # prefill go before it, on an answer of the tier not older than the seconds below.
     # 0: as soon as its lookup answers.

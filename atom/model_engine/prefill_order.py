@@ -773,7 +773,16 @@ class ShortestFirstOrder(ArrivalOrder):
     in their own order, and what they will not take goes to those past the bound.
     And `ahead` counts the requests past the bound as that many
     tokens together, not their whole remainders: one long prompt past the bound would otherwise take every step alone
-    and hold back every load behind it."""
+    and hold back every load behind it.
+
+    With `remainders` only the last pieces of the prompts in progress (a block of
+    the grid or less) go before the waiting requests; the rest of each prompt in
+    progress competes with them by its key, keeping its seat and blocks. Without
+    it the best key in progress, most often a last piece, sets the bar: a waiting
+    request worse than it waits behind every prompt in progress, the long
+    remainder that takes the rest of the step included. A prompt in progress ages
+    from its arrival, as a waiting one does, so `credit` and `max_wait` still
+    bound how long it is passed over."""
 
     SCAN = 256
     # Tier answers read in one step, and lookups sent anew in one.
@@ -794,10 +803,15 @@ class ShortestFirstOrder(ArrivalOrder):
         stale: float = 2.0,
         max_wait: float | None = None,
         share: int = 0,
+        remainders: bool = False,
     ) -> None:
         self.credit = credit
         self.max_wait = max_wait
         self.share = share
+        self.remainders = remainders
+        # With `remainders`: the prompts in progress of the step that go before its
+        # first waiting request to run.
+        self._lead = 0
         self.ahead = ahead
         self.stale = stale
         # When the tier's answer for each request of `waiting` was read.
@@ -841,8 +855,25 @@ class ShortestFirstOrder(ArrivalOrder):
             # Past the bound: the lowest keys, first.
             aged = [entry for entry in partials if entry[0] < self.AGED]
             partials = partials[len(aged) :]
-        ahead, self.phase2_heads, tokens, _ = self._order_waiting(sched, partials, aged)
+        tails = []
+        if self.remainders:
+            # The last pieces go first; the rest competes with `waiting` by its key.
+            # A prompt's last piece is what follows the last rung of its block grid.
+            unit = max(sched._chunk_alignment(), sched.block_manager.hash_block_size)
+            tails = [entry for entry in partials if entry[2] <= unit]
+            partials = [entry for entry in partials if entry[2] > unit]
+        ahead, self.phase2_heads, tokens, _ = self._order_waiting(
+            sched, partials, aged, sum(entry[2] for entry in tails)
+        )
         counts = num_seqs_prefill, num_batched_tokens
+        if tails:
+            counts = sched._resume_partial_prefills(
+                [seq for _, _, _, seq in tails],
+                scheduled_seqs,
+                num_scheduled_tokens,
+                *counts,
+                budget,
+            )
         self._aged_limit = math.inf
         others = partials or len(self._placed) > len(self._placed_aged)
         if (aged or self._placed_aged) and others:
@@ -866,6 +897,16 @@ class ShortestFirstOrder(ArrivalOrder):
             # Nobody else is ready: they take the step as without the share.
             partials = aged
             self._best = aged[0][0]
+        if self._lead:
+            # Better than every waiting request that runs: before Phase 2.
+            counts = sched._resume_partial_prefills(
+                [seq for _, _, _, seq in partials[: self._lead]],
+                scheduled_seqs,
+                num_scheduled_tokens,
+                *counts,
+                budget,
+            )
+            partials = partials[self._lead :]
         self._spare = (
             budget - counts[1] - tokens - sum(left for _, _, left, _ in partials)
         )
@@ -1010,6 +1051,7 @@ class ShortestFirstOrder(ArrivalOrder):
         sched: Scheduler,
         partials: list[tuple[float, int, int, Sequence]],
         aged: list[tuple[float, int, int, Sequence]] = (),
+        tails: int = 0,
     ) -> tuple[int, int, int, list[Sequence]]:
         """Put the head of `waiting` in this step's order. Returns how many requests
         Phase 2 has to see before the prompts in progress run, how many it may see at
@@ -1025,7 +1067,12 @@ class ShortestFirstOrder(ArrivalOrder):
         loads whose turn is far (`ahead`): `partials`, the prompts in progress, and
         everybody of a better key count as going before. `aged`: the prompts in
         progress past the bound that take their `share` of the step before all of
-        these; they count for loads only."""
+        these; they count for loads only. `tails`: the tokens of the last pieces that
+        go before everybody (`remainders`).
+
+        With `remainders` the prompts in progress whose key beats that of every
+        waiting request that runs go first (`_lead`); the waiting requests that beat
+        the next one go before it and the rest of them."""
         ended: list[Sequence] = []
         # Each with its key, its place in `waiting` and the tokens it takes: now for
         # those that run, after its load (True) for those that need one first.
@@ -1072,7 +1119,8 @@ class ShortestFirstOrder(ArrivalOrder):
             if self.ahead
             else []
         )
-        done = before = 0
+        done = 0
+        before = tails
         # The requests past the bound go before those behind them with `share`
         # tokens at most, all of them together.
         aged_share = self.share
@@ -1104,6 +1152,12 @@ class ShortestFirstOrder(ArrivalOrder):
                 runs.append((key, i, left, seq))
             before += counted(key, left)
         runs.sort(key=lambda entry: (entry[0], entry[-1].arrive_time, entry[-1].id))
+        self._lead = 0
+        if self.remainders and partials and runs:
+            self._lead = sum(1 for entry in partials if entry[0] < runs[0][0])
+            partial = self._best = (
+                partials[self._lead][0] if self._lead < len(partials) else None
+            )
         # A request past the bound goes before the prompts in progress past it that
         # are older only; the others before the rest of the prompts in progress.
         oldest = aged[0][0] if aged else None
@@ -1211,6 +1265,7 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
             envs.ATOM_PREFILL_LOOKUP_STALE_S,
             max_wait,
             share,
+            envs.ATOM_PREFILL_ORDER_REMAINDERS,
         )
     elif rows == 0:
         # Refused where it has not been run: it was measured only with DP=1
