@@ -137,8 +137,11 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// first answer, which a dispatch reads; an ATOM prefill that answered its
     /// handoff early is reported until its decode's first answer. A vLLM or
     /// SGLang worker's failure is its call's gRPC status where that stands
-    /// for a server error, and SGLang's error message where it names no
-    /// client error; of a vLLM or SGLang pair, a leg whose call does not open.
+    /// for a server error or comes from a failed connection, whatever its
+    /// code, and SGLang's error message where it names no client error; of a
+    /// vLLM or SGLang pair, a leg whose call does not open, and of a vLLM
+    /// Mooncake pair (`--backend vllm`), a leg that fails, by the same rule,
+    /// before decode's first answer.
     /// `worker` is the worker the request was sent to, after DP rank mapping.
     /// Under ATOM PD idx2idx rank mapping, a failed prefill is also reported to
     /// the decode policy for the decode worker, although the decode was never
