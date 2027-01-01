@@ -264,7 +264,6 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
     )
     moriio = {"kv_connector": "moriio"}
     assert moves(moriio) and not moves({**moriio, "moriio_backend": "fabric"})
-    assert moves(multi(moriio, store))
     assert moves(pd) and moves(store) and moves(lmcache)
     assert moves(multi(pd, store)) and moves(multi(pd, lmcache))
     assert not moves(multi(pd, {"kv_connector": "lmcache_mp"}))

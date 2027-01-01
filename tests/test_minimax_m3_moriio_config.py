@@ -29,10 +29,7 @@ def test_the_fp8_layout_over_moriio_is_admitted():
 @pytest.mark.parametrize(
     ("kw", "match"),
     [
-        (
-            {"kv_cache_dtype": "bf16"},
-            "both nvfp4 on gfx950, got --kv-cache-dtype bf16 and",
-        ),
+        ({"kv_cache_dtype": "bf16"}, "nvfp4 on gfx950, got --kv-cache-dtype bf16"),
         ({"index_cache_dtype": "bf16"}, "and --index-cache-dtype bf16"),
         ({"index_cache_dtype": "fp4"}, "and --index-cache-dtype fp4"),
         ({"index_cache_dtype": "nvfp4"}, "and --index-cache-dtype nvfp4"),

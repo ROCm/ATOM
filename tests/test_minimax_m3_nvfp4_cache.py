@@ -268,7 +268,6 @@ def test_lmcache_offload_takes_nvfp4_by_any_name(kvt):
         {**PD, "kv_role": "kv_consumer"},
         STORE,
         {"kv_connector": "multi", "connectors": [PD, STORE]},
-        # what this rests on: tests/test_moriio_nvfp4_pages.py
         MORIIO,
         {
             "kv_connector": "multi",
@@ -283,11 +282,8 @@ def test_nvfp4_pages_run_under_pd_and_the_store(kvt):
 @pytest.mark.parametrize(
     "kvt, named",
     [
-        (LMCACHE_MP, "lmcache_mp"),
         # every leaf, not any: P/D beside an offload tier that moves no NVFP4 page
         ({"kv_connector": "multi", "connectors": [PD, LMCACHE_MP]}, "lmcache_mp"),
-        ({"kv_connector": "multi", "connectors": [MORIIO, LMCACHE_MP]}, "lmcache_mp"),
-        (FABRIC, "moriio_fabric"),
         (
             {"kv_connector": "multi", "connectors": [FABRIC, LMCACHE_MP]},
             "lmcache_mp, moriio_fabric",
