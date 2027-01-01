@@ -84,6 +84,17 @@ _BEFORE_THE_FORWARD = (
 )
 
 OPTIONS: dict[str, Option] = {
+    "algorithm.dapo.prefilter.enabled": Option(
+        lambda cfg: cfg.algorithm.dapo.prefilter.enabled,
+        lambda cfg, path: path.trainer == "rl"
+        and path.rollout != "fifo"
+        and cfg.algorithm.name.lower() == "dapo"
+        and cfg.algorithm.dapo.filter_groups.enable
+        and cfg.algorithm.dapo.filter_groups.metric == "acc"
+        and cfg.algorithm.dapo.num_generations >= 2,
+        "RLTrainer with DAPO, filter_groups.enable=true, metric=acc, "
+        "num_generations >= 2 and transport=ray_http when using Ray",
+    ),
     **{
         f"policy.training.megatron_cfg.{field}": Option(
             lambda cfg, name=field: bool(

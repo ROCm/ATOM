@@ -476,13 +476,17 @@ class _RayRolloutGroups:
         want_lp = bool(trainer.config.policy.generation.vllm_cfg.calculate_log_probs)
         self._sampling_params = trainer._ray_sampling_params(want_lp)
         self._load = [0] * len(self._servers)
-        self._groups: dict[Any, tuple[int, str, int]] = {}
+        self._groups: dict[Any, tuple[int, str, int, int | None]] = {}
         # Insight: each finished group's id, rows and response tokens, kept or
         # dropped, until StreamingRollout asks through group_stats().
         self._stats: dict[Any, dict[str, Any]] = {}
 
     def submit(self, index: int) -> Any:
-        prompts, gts = self._trainer._get_prompts_range(index, 1)
+        sample_id = None
+        if self._trainer._prefilter is None:
+            prompts, gts = self._trainer._get_prompts_range(index, 1)
+        else:
+            prompts, gts, (sample_id,) = self._trainer._select_greso(1)
         [prompt_ids] = self._trainer._ray_rollout_prompt_ids(prompts)
         replica = min(range(len(self._servers)), key=self._load.__getitem__)
         if self._trainer._leaves_no_room(prompt_ids):
@@ -499,7 +503,7 @@ class _RayRolloutGroups:
                 self._sampling_params,
             )
         self._load[replica] += 1
-        self._groups[handle] = (replica, gts[0], index)
+        self._groups[handle] = (replica, gts[0], index, sample_id)
         return handle
 
     def group_stats(self, handle: Any) -> dict[str, Any] | None:
@@ -526,7 +530,7 @@ class _RayRolloutGroups:
 
         from atomrl.algorithms.dapo_sampling import filter_groups_keep_mask
 
-        replica, gt, index = self._groups.pop(handle)
+        replica, gt, index, sample_id = self._groups.pop(handle)
         self._load[replica] -= 1
         results = (
             handle.results if isinstance(handle, _NoRoomGroup) else ray.get(handle)
@@ -556,6 +560,8 @@ class _RayRolloutGroups:
             gts,
             verbose=False,
         )
+        if sample_id is not None:
+            self._trainer._prefilter.observe([sample_id], accs)
         kept = True
         if self._use_filter:
             _, kept_uids = filter_groups_keep_mask(accs, [0] * self._num_generations)
@@ -594,6 +600,9 @@ class RLTrainer:
     observer: Observer = NULL_OBSERVER
     launch_hook: LaunchHook = NULL_LAUNCH_HOOK
     _insight_sync_id: int = 0
+    _prefilter = None
+    _saved_greso = None
+    _greso_boundary = None
     # Weight-sync bookkeeping; class defaults so a trainer built without
     # __init__ starts at version 0 with nothing pending.
     _rollout_weight_version: int = 0
@@ -3269,6 +3278,8 @@ class RLTrainer:
         # {"step": N, "state_dict": {actual_data}}, so model_state_dict and
         # optimizer_state_dict live one level deeper than expected.
         inner = payload.get("state_dict", {})
+        if isinstance(inner, dict):
+            self._saved_greso = inner.get("greso")
         if isinstance(inner, dict) and "model_state_dict" in inner:
             logger.info("[rank %d] Unwrapping nested checkpoint structure.", self._rank)
             payload = inner
@@ -3442,6 +3453,7 @@ class RLTrainer:
         metadata_path = Path(actor_dir).parent / f"checkpoint_{step}.pt"
         metadata_payload = CheckpointManager.load(metadata_path)
         metadata = metadata_payload.get("state_dict", {})
+        self._saved_greso = metadata.get("greso")
         if "actor_checkpoint_manifest" not in metadata:
             # Checkpoints written before per-rank commit files existed carry no
             # manifest; there is nothing to cross-check them against.
@@ -3503,6 +3515,105 @@ class RLTrainer:
         start = step * num_prompts
         return self._get_prompts_range(start, num_prompts)
 
+    def _init_greso(self, group_size, *, supported=True):
+        cfg = getattr(self.config.algorithm.dapo, "prefilter", None)
+        if cfg is None or not cfg.enabled:
+            return
+        from atomrl.algorithms.greso import GRESOPrefilter
+
+        if not supported:
+            raise ValueError("GRESO on Ray requires transport=ray_http")
+        if not self._dataset or group_size < 2:
+            raise ValueError("GRESO requires a dataset and group size >= 2")
+        self._prefilter = GRESOPrefilter(cfg, self.config.seed)
+        saved = self._saved_greso
+        if saved is not None:
+            path, size, fingerprint, shuffled, seed = saved["dataset"]
+            current = self._greso_dataset()
+            if (size, shuffled) != (current[1], current[3]) or (
+                shuffled and seed != current[4]
+            ):
+                raise ValueError(
+                    "GRESO dataset size or shuffle order changed since checkpoint"
+                )
+            if (path, fingerprint) != (current[0], current[2]):
+                logger.warning(
+                    "GRESO dataset path or fingerprint changed. Verify that row IDs still match."
+                )
+            self._prompt_cursor = saved["cursor"]
+            self._prefilter.load_state_dict(saved["sampler"])
+        elif self._resume_step:
+            logger.warning(
+                "No GRESO history in checkpoint; starting with empty history"
+            )
+
+    def _greso_dataset(self):
+        shuffled = self._prompt_perm is not None
+        seed = self.config.reward.shuffle_seed
+        if seed is None:
+            seed = self.config.seed
+        return (
+            self.config.reward.dataset,
+            len(self._dataset),
+            getattr(self._dataset, "_fingerprint", None),
+            shuffled,
+            seed if shuffled else None,
+        )
+
+    def _collect_one_step(self, step, group_size):
+        batch = self._collect_rollout_batch(step, group_size)
+        if self._prefilter is None:
+            return batch
+        # Return the completed batch's state before take() starts prefetch.
+        metrics = self._prefilter.end_step()
+        return batch, metrics, self._snapshot_greso()
+
+    def _take_rollout(self, step, version, mode):
+        batch, elapsed, metrics = self._rollout_pipeline.take(step, version)
+        if mode == "one_step" and self._prefilter is not None:
+            batch, prefilter_metrics, self._greso_boundary = batch
+            metrics.update(prefilter_metrics)
+        return batch, elapsed, metrics
+
+    def checkpoint_extra_state(self):
+        return {"greso": self._greso_state()} if self._prefilter is not None else {}
+
+    def _greso_state(self):
+        if self._greso_boundary is not None:
+            return self._greso_boundary
+        return self._snapshot_greso()
+
+    def _snapshot_greso(self):
+        with self._prefilter.lock:
+            return {
+                "dataset": self._greso_dataset(),
+                "cursor": self._prompt_cursor,
+                "sampler": self._prefilter.state_dict(),
+            }
+
+    def _select_greso(self, count):
+        """Scan in dataset order. After 16 candidates per slot force progress."""
+        ids = []
+        sampler = self._prefilter
+        with sampler.lock:
+            first = self._prompt_cursor
+            while len(ids) < count:
+                key = self._prompt_key(self._prompt_cursor)
+                force = self._prompt_cursor - first >= 16 * count
+                self._prompt_cursor += 1
+                if sampler.select(key, force=force):
+                    ids.append(key)
+        return *self._prompts_for(ids), ids
+
+    def _prompt_key(self, cursor):
+        pos = cursor % len(self._dataset)
+        perm = getattr(self, "_prompt_perm", None)
+        return perm[pos] if perm is not None else pos
+
+    def _prompts_for(self, ids):
+        pairs = [self._extract_prompt_gt(self._dataset[i]) for i in ids]
+        return [p for p, _ in pairs], [gt for _, gt in pairs]
+
     def _get_prompts_range(self, start: int, count: int) -> tuple[list[str], list[str]]:
         """Get ``count`` (prompt, ground_truth) pairs starting at global index ``start``.
 
@@ -3514,20 +3625,7 @@ class RLTrainer:
             gts = [str(2 * (start + i) + 1) for i in range(count)]
             return prompts, gts
 
-        dataset_len = len(self._dataset)
-        indices = [(start + i) % dataset_len for i in range(count)]
-        perm = getattr(self, "_prompt_perm", None)
-        if perm is not None:
-            indices = [perm[idx] for idx in indices]
-        samples = [self._dataset[idx] for idx in indices]
-
-        prompts = []
-        gts = []
-        for s in samples:
-            p, gt = self._extract_prompt_gt(s)
-            prompts.append(p)
-            gts.append(gt)
-        return prompts, gts
+        return self._prompts_for(self._prompt_key(start + i) for i in range(count))
 
     def _extract_prompt_gt(
         self,
@@ -4476,9 +4574,13 @@ class RLTrainer:
 
         while kept_prompts < train_prompts and rounds < max_rounds:
             rounds += 1
-            prompts, gts = self._get_prompts_range(self._prompt_cursor, gen_prompts)
             first_group = self._prompt_cursor
-            self._prompt_cursor += gen_prompts
+            sampler = self._prefilter
+            if sampler is None:
+                prompts, gts = self._get_prompts_range(self._prompt_cursor, gen_prompts)
+                self._prompt_cursor += gen_prompts
+            else:
+                prompts, gts, sample_ids = self._select_greso(gen_prompts)
             seqs, mask, plen, lp, rag = _one_round(prompts)
             if observed:
                 rag = {**rag, **_insight_ids(first_group, int(seqs.shape[0]), g)}
@@ -4489,6 +4591,8 @@ class RLTrainer:
             )
 
             uids = [i // g for i in range(seqs.shape[0])]
+            if sampler is not None:
+                sampler.observe(sample_ids, list(accs))
             keep_mask, kept_uids = filter_groups_keep_mask(accs, uids)
             kept_idx = [i for i, k in enumerate(keep_mask.tolist()) if k]
             if observed:
@@ -5544,6 +5648,7 @@ class RLTrainer:
             )
 
         self._prompt_cursor = self._resume_prompt_cursor(start_step, num_generations)
+        self._init_greso(num_generations)
 
         # On resume, push the restored actor weights to the rollout engine BEFORE
         # the first rollout. Otherwise the engine would start from the base model
@@ -6206,6 +6311,8 @@ class RLTrainer:
                 val_metrics = self.run_validation()
                 metrics.update(val_metrics)
 
+            if self._prefilter is not None:
+                metrics.update(self._prefilter.end_step())
             self.last_metrics = metrics
             for k, v in metrics.items():
                 self._metrics.update(k, v)
@@ -6853,6 +6960,7 @@ class RLTrainer:
             )
             and self._ray_vllm_engine is not None
         )
+        self._init_greso(num_generations, supported=use_ray_rollout)
         if start_step > 0:
             logger.info(
                 "Skipping global steps 1..%d (resuming from checkpoint).", start_step
@@ -6872,7 +6980,7 @@ class RLTrainer:
             from atomrl.trainer.one_step_off_policy import OneStepOffPolicyRollout
 
             self._rollout_pipeline = OneStepOffPolicyRollout(
-                lambda s: self._collect_rollout_batch(s, num_generations),
+                lambda s: self._collect_one_step(s, num_generations),
                 total_steps,
                 observer=self.observer,
             )
@@ -6923,9 +7031,8 @@ class RLTrainer:
             )
             rollout_lp = None
             if self._rollout_pipeline is not None:
-                rollout, gen_time, async_metrics = self._rollout_pipeline.take(
-                    step,
-                    rollout_version,
+                rollout, gen_time, async_metrics = self._take_rollout(
+                    step, rollout_version, pipeline_mode
                 )
                 (
                     sequences,
@@ -7410,6 +7517,8 @@ class RLTrainer:
                 response_lengths,
             )
 
+            if pipeline_mode != "one_step" and self._prefilter is not None:
+                metrics.update(self._prefilter.end_step())
             self.last_metrics = metrics
             for k, v in metrics.items():
                 self._metrics.update(k, v)
