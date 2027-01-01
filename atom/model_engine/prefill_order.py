@@ -864,7 +864,7 @@ class ShortestFirstOrder(ArrivalOrder):
                 before += work[done][2]
                 done += 1
             near = before < self.ahead
-            if near and self._ask_again(sched, seq, left):
+            if near and room.has_seat(load=load) and self._ask_again(sched, seq, left):
                 ask.append(seq)
             elif load and self.ahead and not near:
                 blocked.append(seq)  # its turn is far: nothing is taken for it yet

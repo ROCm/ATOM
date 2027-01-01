@@ -888,3 +888,17 @@ def test_the_lmcache_shells_pass_chunk_size_on():
         outer = shell.__new__(shell)
         outer._impl = SimpleNamespace(chunk_size=256)
         assert outer.chunk_size == 256
+
+
+def test_no_lookup_is_repeated_while_every_seat_is_taken(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    monkeypatch.setenv(AHEAD, "100")
+    sched.prefill_order.ahead = 100
+    sent = []
+    sched.kv_connector.ask_tier_again = lambda seq: sent.append(seq) or True
+    running = _add(sched, seq_factory, 1000, 640)
+    _step(sched)
+    waiter = _add(sched, seq_factory, 20_000, 2000)
+    sched.prefill_order.on_tier_answer(waiter)
+    sched.prefill_order._answered[waiter] -= sched.prefill_order.stale + 1
+    assert _step(sched)[0][0] is running and not sent

@@ -5844,10 +5844,10 @@ class Scheduler:
             it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
             does not push it to the tail) -- unless
-            `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` or
             `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
             which puts a load in flight behind the rest of the first 64 and a
-            settled one in front;
+            settled one in front, or `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` does,
+            over the first 256, placing a settled one by its key;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.

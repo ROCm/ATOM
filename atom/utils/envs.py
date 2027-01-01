@@ -273,8 +273,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         else None
     ),
     # With it: a waiting request's tier load starts once less than this many tokens of
-    # prefill go before it, on an answer of the tier not older than the seconds below.
-    # 0: as soon as its lookup answers.
+    # prefill go before it; an answer older than the seconds below is first asked for
+    # again where that could help. 0: as soon as its lookup answers.
     "ATOM_PREFILL_LOAD_AHEAD_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_PREFILL_LOAD_AHEAD_TOKENS", 0
     ),

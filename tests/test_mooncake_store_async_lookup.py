@@ -161,9 +161,11 @@ def test_a_repeated_lookup_that_fails_keeps_the_old_answer(
     """And one that could never lead to a load is not sent."""
     from atom.model_engine.sequence import Sequence
 
-    held = [512]
+    held, gate = [512], Event()
+    gate.set()
 
     def lookup(_seq, lookup_id=None):
+        assert gate.wait(WAIT_S)
         return held[0]
 
     monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", min_load)
@@ -178,10 +180,18 @@ def test_a_repeated_lookup_that_fails_keeps_the_old_answer(
         sched.offer_lookups([seq])
         wait_until(lambda: client.answered(sid), "first answer")
         assert sched.get_num_new_matched_tokens(seq) == (512, True)
-        held[0] = None
+        held[0], asked_at = None, sched._looked_up_at[sid]
         assert sched.ask_tier_again(seq)
         wait_until(lambda: client.answered(sid), "second answer")
         assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        assert sched._looked_up_at[sid] == asked_at
+        # Still out when admission asks: the old answer, and it can be asked again.
+        gate.clear()
+        assert sched.ask_tier_again(seq)
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        gate.set()
+        wait_until(lambda: sid not in client.pending_ids(), "the dropped query")
+        assert sched.ask_tier_again(seq)
     finally:
         client.close()
 

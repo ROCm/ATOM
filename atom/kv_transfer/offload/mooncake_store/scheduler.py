@@ -774,8 +774,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         namespace = store_namespace(config, cfg.chunk_tokens)
         # time.monotonic() of each request's last lookup; see `_ensure_lookup_pin`.
         self._looked_up_at: dict[str, float] = {}
-        # Hits that a repeated lookup replaced, until the new one answers.
-        self._replaced_hits: dict[str, int] = {}
+        # (hit, when asked) that a repeated lookup replaced, until it answers.
+        self._replaced_hits: dict[str, tuple[int, float | None]] = {}
         self._async_renew = envs.ATOM_STORE_ASYNC_RENEW and self.supports_async_renew
         if envs.ATOM_STORE_ASYNC_RENEW and not self._async_renew:
             logger.warning(
@@ -858,7 +858,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq)
         ):
             if held is not None:
-                self._replaced_hits[sid] = held[1]
+                self._replaced_hits[sid] = (held[1], looked_up_at)
             return True
         # Not taken (a full queue, or closed): keep the answer there was.
         if held is not None:
@@ -882,7 +882,14 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         old = self._replaced_hits.pop(sid, None)
         if hit is None and old is not None:
             # The repeat failed or is still out: what was known still holds.
-            hit = old
+            hit, looked_up_at = old
+            # A later answer would be hidden by the kept one: drop the query.
+            self._lookup_client.discard(sid)
+            # As old as it was, so a load renews its leases.
+            if looked_up_at is None:
+                self._looked_up_at.pop(sid, None)
+            else:
+                self._looked_up_at[sid] = looked_up_at
             self._lookup_results[sid] = (seq, hit)
             self._remember_tier_hit(seq, sid, hit)
         return hit
