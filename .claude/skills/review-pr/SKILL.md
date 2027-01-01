@@ -18,7 +18,7 @@ A change here can break inference for all models using the affected kernel path.
 ## Step 0 — Fetch, once per review
 
 Whoever starts the review runs this once, before any finder. The scripts need Python 3.10
-or later as `python3`. `fetch.sh` runs from anywhere inside the repository (it moves to
+or later as `python3` and git 2.43 or later (`fetch.sh` checks both before it writes anything). `fetch.sh` runs from anywhere inside the repository (it moves to
 the top level itself); the paths below are from the top level.
 
 ```bash
@@ -461,8 +461,8 @@ diff>", "validation": {...}}`, `validation` the facts of the Validation line (be
 object a finding (`_panel.py` lists the fields): `file` (a path, or `PR title` / `PR
 body`), `side` (`head`, or `base` for a K3 caller only the base tip has; no other
 class is on the base; PR text is `head`), `line` (a line of that file
-in that tree, or null; null for PR text and for a symbolic link, whose text is a path,
-no source), `sev` (`red`,
+in that tree, or null; null for PR text, for a symbolic link, whose text is a path,
+no source, and for a submodule's gitlink, whose pin is the path alone), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `basis` (`verified` or `inferred`, below), `refutation` (Step
 7.6), Step 1a's `via` (only on a K2, K3 or K8 site outside the PR's files, else left

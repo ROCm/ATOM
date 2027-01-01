@@ -11,6 +11,13 @@ set -euo pipefail
 # The skill's Python is 3.10 or later: said here, before anything is written.
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || {
   echo "review-pr needs Python 3.10 or later as python3" >&2; exit 1; }
+# And git 2.43 or later: every attribute-sensitive git call passes --attr-source (git_attr,
+# _scope.git_at), which git 2.40 rejects, and 2.43 is the oldest git this was run on. An older git would fail with the run half written.
+python3 - "$(git --version)" <<'PY' || { echo "review-pr needs git 2.43 or later ($(git --version))" >&2; exit 1; }
+import re, sys
+m = re.search(r"(\d+)\.(\d+)", sys.argv[1])
+sys.exit(not m or (int(m[1]), int(m[2])) < (2, 43))
+PY
 
 # Per-invocation scratch dir, so two reviews running at once never share a pr.diff. The
 # caller may make it and name it (REVIEW_WORK, an empty directory it just made: SKILL.md
@@ -211,7 +218,9 @@ triage_artifacts
 # locked with the reason `review-pr` (below), so git's record names them, wherever their
 # WORK was. A merge target still on disk is a run someone may still read -- this
 # repository's other sessions' among them -- and is theirs to delete, never this fetch's.
-git -C "$PROJECT_ROOT" worktree list --porcelain -z 2>/dev/null \
+# Every worktree call is git_pinned's: an inherited GIT_DIR (git sets one in hooks) would
+# list, unlock or add worktrees of another repository.
+git_pinned worktree list --porcelain -z 2>/dev/null \
   | python3 -c '
 import sys
 # Each record is its NUL-ended lines, an empty one between records (git-worktree(1)).
@@ -223,12 +232,12 @@ for rec in sys.stdin.buffer.read().split(b"\0\0"):
   | while IFS= read -r -d '' w; do
       # `if`, not an `&&` chain: a worktree still there must not end the loop non-zero.
       if [ ! -d "$w" ]; then
-        git -C "$PROJECT_ROOT" worktree unlock "$w" >/dev/null 2>&1 || true
+        git_pinned worktree unlock "$w" >/dev/null 2>&1 || true
       fi
     done || true
 # The tree that decides a finding's premise about base code, at BASE_SHA.
 TARGET_WT="$WORK/merge-target"
-if git -C "$PROJECT_ROOT" worktree add --lock --reason review-pr --detach \
+if git_pinned worktree add --lock --reason review-pr --detach \
   "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
   echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA, the base branch's tip)" \
     | tee "$WORK/merge_target.txt"
