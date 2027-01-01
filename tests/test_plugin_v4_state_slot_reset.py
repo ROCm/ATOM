@@ -155,6 +155,43 @@ def test_fresh_sglang_slots_are_cleared_and_no_other_byte_changes(
     _check_compressor_states(attns, fresh_slots)
 
 
+@pytest.mark.parametrize("live_bs", [3, 0])
+@pytest.mark.parametrize("kind", ["decode", "verify"])
+def test_graph_padding_has_no_kv(bridges, sglang_bound, kind, live_bs, monkeypatch):
+    """A SGLang graph of 4, 2 tokens a request, for 3 or for an idle DP rank's none. The
+    draft's verify graph is its draft-extend, where only the raw slots tell the live."""
+    from atom import utils
+    from atom.model_ops import v4_kernels
+    from atom.plugin.sglang.attention_backend import deepseek_v4_backend as sgl
+
+    monkeypatch.setitem(utils.CpuGpuBuffer.__init__.__kwdefaults__, "pin_memory", False)
+    for name in ("write_v4_paged_decode_indices", "write_v4_paged_prefill_indices"):
+        monkeypatch.setattr(v4_kernels, name, getattr(v4_kernels, f"{name}_reference"))
+    hca_writer = "atom.plugin.vllm.deepseek_v4_ops.write_v4_decode_hca_compress_tail"
+    monkeypatch.setattr(hca_writer, lambda **_: None)
+    pool, live = sglang_bound[2], torch.arange(4 * 2) < live_bs * 2
+    pool.num_slots = 4  # no more than the graph has requests
+    extend = kind == "verify" and pool.stage_ratios == COMPRESS_RATIOS["draft"]
+    mode = SimpleNamespace(is_idle=lambda: False, is_draft_extend=lambda **_: extend)
+    view = SimpleNamespace(batch_size=4, forward_mode=mode, num_padding=int(not extend))
+    view.req_pool_indices, view.seq_lens = torch.arange(4), torch.full((4,), 384)
+    view.actual_forward_mode = SimpleNamespace(is_idle=lambda: not live_bs)
+    if extend:
+        view.out_cache_loc = torch.zeros(live_bs * 2)
+        pad = sgl.ATOMDeepseekV4BackendForSgl._build_draft_extend_replay_metadata_view
+        view = pad(None, view, SimpleNamespace(buffers=view, num_tokens_per_bs=2))
+    build = getattr(bridges.sglang, f"build_atom_v4_{kind}_graph_metadata_from_sglang")
+    positions = torch.tensor([382, 383] * 4)  # 383 closes a CSA and an HCA group
+    blocks = SimpleNamespace(req_to_token=torch.arange(4 * 384).view(4, 384))
+    md = build(view, positions, proxy_pool=pool, req_to_token_pool=blocks)
+    assert torch.equal(md.batch_id_per_q_token >= 0, live)
+    kv = [v.diff() for name, v in vars(md).items() if name.startswith("kv_indptr_")]
+    assert not torch.stack([md.csa_n_committed_per_token, *kv])[:, ~live].any()
+    assert kind == "decode" or not md.kv_indices_extend[md.kv_indptr_extend[-1] :].any()
+    for p in md.compress_plans.values():
+        assert set(p.write_plan_gpu[: p.num_write, 1].tolist()) == set(range(live_bs))
+
+
 @pytest.fixture(params=[None, 0, 4], ids=["no-draft", "dense-draft", "csa-draft"])
 def vllm_bound(request, bridges, monkeypatch):
     """A target, and an MTP draft sharing its slots, FP8, every byte in use. The

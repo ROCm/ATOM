@@ -475,7 +475,6 @@ def test_qkn_routes_only_decode_rows_to_fused_swa(monkeypatch, mixed, decode, fp
         state=AttnState.DECODE if decode else AttnState.PREFILL_NATIVE,
         swa_dest_rows={4: rows},
         batch_id_per_q_token=mask,
-        swa_batch_ids=torch.tensor([0, 1, -1]),
     )
     monkeypatch.setattr(
         model,
@@ -508,8 +507,7 @@ def test_qkn_routes_only_decode_rows_to_fused_swa(monkeypatch, mixed, decode, fp
     )
     kw = calls[0]
     enabled = mixed or decode
-    write_ids = mask if mixed else md.swa_batch_ids
-    assert kw["batch_id_per_q_token"] is (write_ids if enabled else None)
+    assert kw["batch_id_per_q_token"] is (mask if enabled else None)
     assert kw["swa_dest_rows"] is (rows if enabled else None)
     key = "swa_nope_scale_buff" if fp8 else "swa_kv"
     assert kw[key] is (layer.swa_plane if enabled else None)

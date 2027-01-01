@@ -138,8 +138,6 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
         reference the padded CUDA graph buffers because those are the tensors
         captured by the graph.
         """
-        from atom.plugin.sglang.deepseek_v4_bridge import graph_live_requests
-
         buffers = getattr(runner, "buffers", None)
         if buffers is None:
             return forward_batch
@@ -158,9 +156,9 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
             return value[:stop] if value is not None else None
 
         values = dict(getattr(forward_batch, "__dict__", {}))
-        # Off the raw batch's `out_cache_loc`, which the padded one replaces below.
-        values["num_padding"] = bs - graph_live_requests(forward_batch, tokens_per_req)
         values.update(
+            # The raw batch's slots are the live requests' alone.
+            num_padding=bs - forward_batch.out_cache_loc.numel() // tokens_per_req,
             actual_forward_mode=getattr(
                 forward_batch, "actual_forward_mode", forward_batch.forward_mode
             ),
