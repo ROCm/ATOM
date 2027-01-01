@@ -847,29 +847,23 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             or not self._lookup_wanted(seq)
         ):
             return False
-        memo = (self._tier_hit_memo or {}).get(sid)
         looked_up_at = self._looked_up_at.get(sid)
         self.cancel_pending_load(seq)
+        if not client.submit(
+            self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq)
+        ):
+            # Not taken (a full queue, or closed): the memo keeps the old answer.
+            if looked_up_at is not None:
+                self._looked_up_at[sid] = looked_up_at
+            return False
+        old = self._last_tier_hit(seq, sid)
+        if old is not None:
+            self._replaced_hits[sid] = (old, looked_up_at)
         self._lookup_results.pop(sid, None)
         self._forget_tier_hit(sid)
         self._lookup_defer_since.pop(sid, None)
         self._perf_bump("lookup_asked_again")
-        if client.submit(
-            self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq)
-        ):
-            # A held answer goes with its load spec; the memo keeps the hit.
-            old = held[1] if held is not None else memo and memo[1]
-            if old is not None:
-                self._replaced_hits[sid] = (old, looked_up_at)
-            return True
-        # Not taken (a full queue, or closed): keep the answer there was.
-        if held is not None:
-            self._lookup_results[sid] = held
-        if memo is not None:
-            self._tier_hit_memo[sid] = memo
-        if looked_up_at is not None:
-            self._looked_up_at[sid] = looked_up_at
-        return False
+        return True
 
     def _lookup_starting(self, sid: str) -> None:
         # Stamped before asking: the lease runs from the master's answer.
