@@ -75,8 +75,7 @@ class DemoteSuperseded(StateRetention):
         # for this store, and its rewarm goes out with the next metadata: a
         # re-store leaves a demote in place on both sides, since the worker's
         # put and the demote can reach a codec in either order while the
-        # index sees the store only at its report. A queued demote left by an
-        # image trimmed before it went out is dropped. An image the index
+        # index sees the store only at its report. An image the index
         # trimmed while demoted is rewarmed too: a codec may have kept it.
         left = self._left_demoted.pop(h, 1) is None
         used = left or h in self._demoted
@@ -89,7 +88,9 @@ class DemoteSuperseded(StateRetention):
     def forgotten(self, index, h: int) -> None:
         parent = self._parent.get(h, -1)
         live = h not in self._demoted
-        if h in self._rewarm_wanted or not (live or h in self._demote_wanted):
+        # A demote not yet out is dropped: a codec may still hold `h`.
+        sent = self._demote_wanted.pop(h, 1) is not None
+        if h in self._rewarm_wanted or (sent and not live):
             self._left_demoted[h] = None
             if len(self._left_demoted) > index.capacity:
                 del self._left_demoted[next(iter(self._left_demoted))]

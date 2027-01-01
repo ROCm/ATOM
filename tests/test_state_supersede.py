@@ -435,16 +435,22 @@ def test_the_index_and_a_codec_trim_alike(case, offload_clock, plain_meta):
         tier.run("store:55 send store:66 send store:77 send store:88 send")
 
 
-def test_an_image_the_index_trimmed_demoted_is_rewarmed_when_stored_again(
-    offload_clock, plain_meta
+@pytest.mark.parametrize(
+    "cap, ops",
+    [  # Its demote out before the trim, or not yet.
+        (4, f"{_D} send store:44 store:11 send store:55 store:66"),
+        (3, "turns:11,22,33 store:44 send forget:33 store:11 send store:55 store:66"),
+    ],
+)
+def test_an_image_the_index_trimmed_demoted_is_warm_when_stored_again(
+    cap, ops, offload_clock, plain_meta
 ):
-    """The codec trims at a larger cap than the index (its margin), so it may
-    keep a demoted image the index trimmed: stored again, both rewarm it."""
-    t = _Tier(4, offload_clock)
-    t.codec._max_entries = 5
-    t.run(f"{_D} send")
-    for op in ("store:44", "store:11", "send", "store:55", "store:66"):
-        getattr(t, op.partition(":")[0])(*map(int, op.split(":")[1:]))
+    """A codec trims at a larger cap: stored again, it holds it warm too."""
+    t = _Tier(cap, offload_clock)
+    t.codec._max_entries = cap + 1
+    for op in ops.split():
+        name, _, args = op.partition(":")
+        getattr(t, name)(*(int(a) for a in args.split(",") if a))
     assert 11 in t.ix.hashes and 11 in t.codec._eviction
 
 
