@@ -222,7 +222,7 @@ class KVBlockPool(ABC):
     ) -> bool:
         """`fetch_async`, without the caller waiting to hear what other pools
         hold: True, and `fetch_pending`, from the ask on. A later `poll_fetches`
-        takes in the answer and starts the copy. `reports_miss`: whether
+        takes in the answer and starts the copy, once there is room for all of it. `reports_miss`: whether
         `take_removals` may tell of what was asked here."""
         return False
 

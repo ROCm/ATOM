@@ -51,7 +51,8 @@ class PrefixCopies:
         return 0
 
     def landed(self) -> None:
-        """Copies that finished have been indexed."""
+        """The index may have gained blocks: copies that finished, or what a
+        forward computed."""
 
     def release(self, seq: Sequence) -> None:
         """`seq` has claimed its prefix at its admission, or is gone."""
@@ -128,7 +129,7 @@ class PoolReservations(PrefixCopies):
     def _to_take(self, reservation: _Reservation) -> int:
         """Blocks its admission has still to take from the free ones."""
         copying = self.kv.fetch_size(reservation.seq.id)
-        # A block computed here since the ask is held and copied too.
+        # A block computed here while it is copied may be held twice.
         return max(0, reservation.num_blocks - len(reservation.held) - copying)
 
     def kept_from(self, seq: Sequence, num_new_blocks: int) -> int:

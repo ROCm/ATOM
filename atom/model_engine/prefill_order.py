@@ -88,6 +88,9 @@ class ArrivalOrder:
     def no_room(self, sched: Scheduler, seq: Sequence) -> None:
         """Phase 2 reached `seq`, and the KV pool has no room for it."""
 
+    def admission_closed(self, sched: Scheduler) -> None:
+        """A drain holds back every waiting request that has no token yet."""
+
     def after_admission(
         self,
         sched: Scheduler,
@@ -543,6 +546,12 @@ class ReservedOrder(ArrivalOrder):
     def no_room(self, sched: Scheduler, seq: Sequence) -> None:
         sched.block_manager.prefix_copies.refuse(seq)
 
+    def admission_closed(self, sched: Scheduler) -> None:
+        # No step may follow, and a preempted request may need the room.
+        reservations = sched.block_manager.prefix_copies
+        for seq in filter(sched._held_back, reservations.reserved()):
+            reservations.drop(seq)
+
     def arrange_waiting(self, sched: Scheduler) -> None:
         if not sched.waiting:
             return
@@ -568,13 +577,10 @@ class ReservedOrder(ArrivalOrder):
     def _reserve(self, sched: Scheduler) -> None:
         reservations = sched.block_manager.prefix_copies
         for seq in reservations.reserved():
-            # Aborted in place; or not admitted before a drain ends, which a
-            # preempted request may need the room to finish; or decode took back
-            # its room for this one, and may have it for a later one first, which
-            # needs what is held here.
+            # Aborted in place; or decode took back its room for this one, and
+            # may have it for a later one first, which needs what is held here.
             if (
                 seq.status == SequenceStatus.ABORTED
-                or sched._held_back(seq)
                 or not reservations.is_pending(seq)
                 and sched._held_at_admission_gate(seq)
             ):
@@ -599,7 +605,7 @@ class ReservedOrder(ArrivalOrder):
     def _leaves_room(sched: Scheduler, ready: list[Sequence]) -> bool:
         """Whether the prefills in progress and the `ready` requests leave a
         seat and part of this step's token budget."""
-        if len(sched.running) >= sched.max_num_seqs:
+        if len(sched.running) + len(ready) >= sched.max_num_seqs:
             return False
         reservations = sched.block_manager.prefix_copies
         left = sched.max_num_batched_tokens - sched._partial_prefill_remaining_tokens()

@@ -228,6 +228,16 @@ def test_a_step_waits_for_the_answers_only_while_it_has_room(make):
     assert not b.asks[0].done()  # the long one fills the step
 
 
+def test_a_step_waits_for_no_answer_when_those_ready_fill_the_seats(make):
+    _, b = make(blocks=400)
+    b.sched.add(first := request(1, 2))
+    b.hold_admission()
+    b.sched.max_num_seqs = 1
+    b.sched.add(request(2, 2))
+    b.sched.schedule()
+    assert list(b.sched.running) == [first] and not b.asks[0].done()
+
+
 @pytest.fixture
 def resumes_at(monkeypatch):
     """`resumes_at[request id] = blocks`: no state for a hit past that."""
@@ -300,6 +310,22 @@ def test_an_abort_or_a_cleared_cache_gives_everything_back(make, stage):
     assert b.run(seq) == [24]
 
 
+def test_a_copy_waits_until_all_of_it_fits(make):
+    """Decodes have taken room kept for it."""
+    store, b = make()
+    put(store, 1, 24)
+    b.sched.add(seq := request(1, 24, 2))
+    b.sched.max_num_seqs, seats = 0, b.sched.max_num_seqs
+    b.sched.schedule()
+    decodes = take(b.kv, 50)
+    b.asks.run()
+    b.bm.poll_shared_fetches()
+    assert b.bm.prefix_copies.is_pending(seq) and not b.copies
+    b.kv.free_many(decodes)
+    b.sched.max_num_seqs = seats
+    assert b.run(seq) == [24]
+
+
 def test_a_drain_takes_back_what_waiting_requests_hold(make):
     """A preempted request needs 40 of the 60 blocks, a waiting one holds 24."""
     store, b = make()
@@ -307,10 +333,11 @@ def test_a_drain_takes_back_what_waiting_requests_hold(make):
     b.sched.add(seq := request(1, 24, 2))
     b.hold_admission()
     assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 24
+    b.sched.close_admission()
+    assert b.sched.is_finished() and b.kv.num_used == 0  # with no step
     preempted = request(2, 40)
     preempted.append_token(7)
     b.sched.add(preempted)
-    b.sched.admission_closed = True
     for _ in range(20):
         b.step()
     assert preempted.id in b.hits and list(b.sched.waiting) == [seq]
@@ -357,10 +384,10 @@ def test_one_whose_copy_was_cleared_is_copied_for_again(make):
     assert b.run(seq) == [24]
 
 
-@pytest.mark.parametrize("asked, kept", [(True, 0), (False, 1)])
-def test_what_is_computed_here_meanwhile_is_held_too(make, asked, kept):
-    """While its ask is out, or its copy under way. The index names the other
-    request's blocks then, which it lets go of."""
+@pytest.mark.parametrize("asked", [True, False])
+def test_what_is_computed_here_meanwhile_is_held_too(make, asked):
+    """While its ask is out: it is not copied then. Or its copy under way: the
+    index names the other request's blocks then, which it lets go of."""
     store, b = make()
     put(store, 1, 24)
     b.sched.add(seq := request(1, 24, 2))
@@ -374,7 +401,8 @@ def test_what_is_computed_here_meanwhile_is_held_too(make, asked, kept):
     b.bm.poll_shared_fetches()
     b.asks.run()
     b.bm.poll_shared_fetches()
-    assert b.bm.prefix_copies.stats()["blocks_kept_for_waiting"] == kept
+    assert b.kv.fetch_size(seq.id) == (12 if asked else 24)
+    assert b.bm.prefix_copies.stats()["blocks_kept_for_waiting"] == 1
     b.copies.run()
     b.bm.poll_shared_fetches()
     put(b.bm, 1, 24)

@@ -1894,6 +1894,8 @@ class BlockManager:
         then computes after them, whose parent it has not seen stored here.
         `wait_asks`: hear first what other pools hold for every request asked
         for (`KVBlockPool.ask_async`)."""
+        # First hold what was computed here since: no copy may evict it.
+        self.prefix_copies.landed()
         for owner, indexed in self.kv.poll_fetches(wait_asks=wait_asks):
             entry = self._shared_fetches.pop(owner, None)
             if entry is not None and indexed:

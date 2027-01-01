@@ -2862,6 +2862,11 @@ class Scheduler:
             and not self.deferred_free_blocks
         )
 
+    def close_admission(self) -> None:
+        """Hold back the requests that have not started, until a drain has ended."""
+        self.admission_closed = True
+        self.prefill_order.admission_closed(self)
+
     def _held_back(self, seq: Sequence) -> bool:
         """Whether ``seq`` waits for the drain to end (``admission_closed``): it has
         produced no token (an aborted one is reclaimed as always). A remote-KV receive in

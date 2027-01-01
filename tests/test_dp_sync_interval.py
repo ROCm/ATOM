@@ -110,6 +110,9 @@ class _Scheduler(SimpleNamespace):
         self.__dict__["_closed"] = closed
         self.admission_log.append("close" if closed else "open")
 
+    def close_admission(self):
+        self.admission_closed = True
+
 
 def _drain_handler(scope):
     """The repository's own handlers of ``pause_generation`` (``mode="drain"``) and ``resume_generation``."""

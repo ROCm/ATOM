@@ -608,19 +608,28 @@ class UmbpL1Pool(KVBlockPool):
 
     def _take_answers(self, wait: bool) -> list[tuple[Hashable, list[int]]]:
         """Start the copies of the asks that have answered, or `wait` for all.
-        Returns the owners it started none for, as `poll_fetches` does."""
+        Returns the owners it started none for, as `poll_fetches` does. An ask
+        whose blocks do not all fit now stays: a part would be all it gets."""
         nothing = []
         for owner, ask in list(self._asks.items()):
             if not wait and not ask.future.done():
                 continue
-            del self._asks[owner]
             available = self._heard(ask.future.result)
+            first = 0
             if available is None or ask.generation != self._clear_generation:
                 available = 0
-            elif ask.reports_miss:
-                self._note_miss(ask.hashes, available)
+            else:
+                # Not what was computed here since.
+                index = self._hash_to_block_id
+                while first < available and ask.hashes[first] in index:
+                    first += 1
+                if available - first > self._room():
+                    continue
+                if ask.reports_miss:
+                    self._note_miss(ask.hashes, available)
+            del self._asks[owner]
             if not self._start_copy(
-                owner, ask.keys, ask.hashes, ask.tokens_of, available
+                owner, ask.keys, ask.hashes, ask.tokens_of, available, first
             ):
                 nothing.append((owner, []))
         return nothing
@@ -658,11 +667,11 @@ class UmbpL1Pool(KVBlockPool):
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
         available: int,
+        first: int = 0,
     ) -> bool:
-        """Copy in the leading `available` of `hashes`; True when that started."""
-        # The stash is room too: granted already, and `prepare` asks for the rest.
-        room = self.num_free - len(self._granted)
-        n = min(available, room)
+        """Copy in the leading `available` of `hashes`, from number `first` on;
+        True when that started."""
+        n = min(available - first, self._room())
         if n <= 0:
             return False
         self.prepare(n)
@@ -674,17 +683,23 @@ class UmbpL1Pool(KVBlockPool):
             # Held at UMBP since it granted them; nothing to tell it.
             self.allocate(block_id)
         future = self._fetch_executor().submit(
-            self._client.fetch, self.pool_id, keys[:n], dst_slots=ids
+            self._client.fetch, self.pool_id, keys[first : first + n], dst_slots=ids
         )
         self._fetches[owner] = (
             future,
             ids,
-            list(hashes[:n]),
+            list(hashes[first : first + n]),
+            first,
             tokens_of,
             time.perf_counter(),
             self._clear_generation,
         )
         return True
+
+    def _room(self) -> int:
+        """Blocks a copy may take. The stash is room too: granted already, and
+        `prepare` asks for the rest."""
+        return self.num_free - len(self._granted)
 
     def fetch_pending(self, owner: Hashable) -> bool:
         self._check_fetch_state()
@@ -712,7 +727,9 @@ class UmbpL1Pool(KVBlockPool):
         finished = self._take_answers(wait_asks)
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
         for owner in done:
-            future, ids, hashes, tokens_of, started, generation = self._fetches[owner]
+            future, ids, hashes, first, tokens_of, started, generation = self._fetches[
+                owner
+            ]
             try:
                 slots, _, copied, copied_bytes, *_ = future.result()
                 if self._fabric and list(slots) != ids[: len(slots)]:
@@ -743,8 +760,8 @@ class UmbpL1Pool(KVBlockPool):
                 h = hashes[i]
                 # Computed here meanwhile: keep that copy, drop this one.
                 if i < landed and h not in index:
-                    self.publish(block_id, h, tokens_of(i))
-                    indexed.append(i)
+                    self.publish(block_id, h, tokens_of(first + i))
+                    indexed.append(first + i)
                 self.free(block_id)
             if indexed:
                 # A memoised walk stops at a miss it rereads; make it reread.
