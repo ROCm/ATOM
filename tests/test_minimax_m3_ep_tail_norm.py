@@ -10,7 +10,7 @@
   other than the recorded output while one is pending (a copy of unwritten rows);
 * a MoE layer defers only when the next layer's norm is the output's only reader; the input-norm op falls back to
   the TP 1 norm; the model pairs EP MoE layers with the next layer only at TP 1 with the flags on.
-The launches are stubbed; the kernels themselves are ``test_minimax_m3_ep_tail_norm_gpu.py``'s.
+The launches are stubbed; the kernels themselves are ``tests/gpu/models/test_minimax_m3_ep_tail_norm_gpu.py``'s.
 """
 
 import itertools
@@ -386,6 +386,19 @@ def test_model_hands_the_min_rows_env_to_the_paired_layers(monkeypatch, env, bou
     assert moes[0]._ep_tail_next and moes[0]._ep_tail_min_rows == bound
     # an unpaired layer keeps no bound
     assert not hasattr(moes[1], "_ep_tail_min_rows")
+
+
+def test_min_rows_env_above_the_deferral_cap_is_refused(monkeypatch):
+    # a bound no step reaches would pair every layer and defer nothing
+    monkeypatch.setenv(
+        "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", str(T.TAIL_NORM_MAX_ROWS + 1)
+    )
+    monkeypatch.setattr(mm.envs, "ATOM_MINIMAX_M3_EP_TAIL_NORM", True, raising=False)
+    monkeypatch.setattr(mm, "get_tensor_model_parallel_world_size", lambda: 1)
+    layers = [_decoder_layer(_ep_moe()), _decoder_layer(_ep_moe())]
+    model = types.SimpleNamespace(layers=layers, start_layer=0, end_layer=len(layers))
+    with pytest.raises(ValueError, match="ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS"):
+        mm.MiniMaxM3Model._bind_ep_tail_norm(model)
 
 
 def test_min_rows_env_refuses_a_non_positive_bound(monkeypatch):

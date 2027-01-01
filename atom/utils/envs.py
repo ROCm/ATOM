@@ -1147,7 +1147,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # group's height, so these are the step's rows, not a rank's own requests).
     # Unset: mono/gfx1250/ep_combine_tail.TAIL_NORM_MIN_ROWS (64), where the fused
     # launch -- one workgroup a row -- started to win on DP4 / EP4. An A/B knob
-    # for layouts whose ranks run fewer rows (DEP8); read at construction.
+    # for layouts whose ranks run fewer rows (DEP8); read when the model pairs the
+    # layers (post_load), at most TAIL_NORM_MAX_ROWS (256).
     "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS": lambda: _optional_int_env(
         "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", min_value=1
     ),

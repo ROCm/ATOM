@@ -4,7 +4,7 @@
 
 aiter's MegaMoE fused-scatter combine asks a registered launcher to run its barrier + reduce together with a
 pending ``moe_output_epilogue``: the routed scale and the shared expert's output, which ATOM's MiniMax-M3 MoE
-hands over as its glue epilogue. This module is that launcher.
+passes through ``experts.forward_add_shared``. This module is that launcher.
 
 It declines anything it was not written for. aiter then keeps its own sync + reduce, and the caller applies the
 epilogue as separate ops. Declined cases:
@@ -39,9 +39,9 @@ _MAX_POLLS = 1 << 24
 TAIL_MAX_TOKENS = 2048
 #: The fewest rows a call defers its tail into the next layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM). The fused
 #: launch takes one workgroup a row, so few rows leave the GPU mostly idle where the plain tail (three workgroups a
-#: row) plus the separate norm keep it busy: on MI455X D-single (DP4 / EP4, DSpark verify 8 rows a request) the
-#: fused launch was 1.8% slower a step at 32 rows a rank and 1.1-1.2% faster at 96-128 (fork B's S3 ABBA,
-#: 2026-12-03). Below this the tail runs plainly.
+#: row) plus the separate norm keep it busy: on a 4-way DP-attention / EP decode (8 verify rows a request) the
+#: fused launch was 1.8% slower a step at 32 rows a rank and 1.1-1.2% faster at 96-128. Below this the tail runs
+#: plainly.
 TAIL_NORM_MIN_ROWS = 64
 #: The most rows a call defers its tail into the next input norm: decode-sized passes only (32 requests x 8 DSpark
 #: verify rows). A prefill pass (up to TAIL_MAX_TOKENS) keeps the plain tail + norm: deferring it has no measured gain.

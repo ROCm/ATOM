@@ -1743,7 +1743,8 @@ class MiniMaxM3Model(nn.Module):
 
     def _bind_ep_tail_norm(self) -> None:
         """ATOM_MINIMAX_M3_EP_TAIL_NORM: pair every EP MoE layer whose combine tail
-        is ATOM's one-launch tail (the glue epilogue on MegaMoE) with the next layer's
+        is ATOM's one-launch tail (MegaMoE's combine with the routed scale and the shared
+        add, `reduce_adds_shared`) with the next layer's
         TP 1 MXFP8 input norm, which then takes that tail when the MoE defers it
         (`MiniMaxM3MoE._defer_ep_tail_now`). TP 1 (DP attention) only: a TP > 1 norm
         all-reduces first. Re-run on every `post_load` (a weight-cache hit runs it
@@ -1760,11 +1761,17 @@ class MiniMaxM3Model(nn.Module):
         ):
             return
         from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+            TAIL_NORM_MAX_ROWS,
             TAIL_NORM_MIN_ROWS,
         )
 
         # read once: the per-call check runs on every MoE layer of an eager step
         min_rows = envs.ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS
+        if (min_rows or TAIL_NORM_MIN_ROWS) > TAIL_NORM_MAX_ROWS:
+            raise ValueError(
+                f"ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS={min_rows} is above the "
+                f"{TAIL_NORM_MAX_ROWS} rows the tail norm serves: no step would defer"
+            )
         pairs = 0
         for idx in range(self.start_layer, self.end_layer - 1):
             layer, nxt = self.layers[idx], self.layers[idx + 1]
@@ -1804,8 +1811,8 @@ class MiniMaxM3Model(nn.Module):
             pairs += 1
         logger.info(
             f"MiniMax-M3: {pairs} EP MoE layer(s) hand their combine tail to the next "
-            "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM) on steps of at least "
-            f"{min_rows or TAIL_NORM_MIN_ROWS} rows",
+            "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM) on steps of "
+            f"{min_rows or TAIL_NORM_MIN_ROWS} to {TAIL_NORM_MAX_ROWS} rows",
         )
 
     def post_load(self) -> None:

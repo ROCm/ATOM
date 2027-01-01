@@ -21,10 +21,10 @@ This launch does all four, with the same bytes:
   - Every workgroup, one lane per peer: polls its own slot of that peer until it holds at least the phase, with
     a bounded poll count that traps.
   - The reduce then reads comb_inp with system-scope loads (served coherently with the peers' fabric writes; no
-    lane touched those lines before the polls), the same hand-off the S1F kernel uses for its rows. v1 put a
-    system acquire fence in every wave and gave every 256 lanes a workgroup: it lost 6.9 µs to the four-launch
-    path at 160 tokens (480 workgroups) while winning 3.9 at 8, so v2 drops the fence and caps the grid.
-* **Reduce (16 bytes a lane: 8 bf16 of one token row; grid-strided over at most 128 workgroups).**
+    lane touched those lines before the polls). A system acquire fence in every wave, with a workgroup for
+    every 256 lanes, lost to the four-launch path at 160 tokens while winning at 8, so there is no fence and the
+    grid is capped.
+* **Reduce (16 bytes a lane: 8 bf16 of one token row; grid-strided over at most MAX_BLOCKS workgroups).**
   - ``acc = +0``, then ``acc += float(slot[t * topk + k])`` for k in order, all in fp32.
   - Round to bf16 (round to nearest even). This is ``ep_combine_fused``'s arithmetic.
   - Then ``float(r) * scale`` rounded to bf16 (skipped at scale 1.0), and ``float(r) + float(addend)`` rounded,
@@ -103,7 +103,7 @@ def _lds_barrier():
 
 
 def _mx_code(amax):
-    """E8M0 code of a group whose |max| is ``amax`` (k5: floor 1e-10, ceil pow2 of amax / 448)."""
+    """E8M0 code of a group whose |max| is ``amax`` (floor 1e-10, ceil pow2 of amax / 448)."""
     a = fx.Float32(amax)
     a = (a < fx.Float32(1e-10)).select(fx.Float32(1e-10), a)
     scaled = a * fx.Int32(0x3B124925).bitcast(fx.Float32)  # fp32(1 / 448)
@@ -383,7 +383,7 @@ def make_ep_combine_tail_norm(
     * sums the squares of the unrounded fp32 sums (lanes in index order, then the wave and workgroup trees),
       ``rstd = v_rsq(sum / hidden + eps)`` and writes the Gemma-normalised row ``(s * rstd) * (w + 1)`` as
       group-32 MXFP8: E4M3 and its E8M0 scale (ceil pow2 of amax / 448, amax floored at 1e-10) of the bf16 row,
-      the TP1 norm's ``fused_qk_rmsnorm_group_quant`` arithmetic. Only the order of the square sum differs from
+      the TP 1 MXFP8 norm's arithmetic (``gemma_rmsnorm_mxfp8``). Only the order of the square sum differs from
       that kernel's, so a bf16 value of the normalised row, and with it an E4M3 code or a group scale, can differ
       by one step where the reciprocal root rounds differently.
 
