@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`ATOM_REPLAYSSM_RECORD_DTYPE`: what sizes, allocates, moves and publishes a
 KDA state slot follows the dtype of its records, and a checkpoint image, which
 holds none, does not. No GPU."""
