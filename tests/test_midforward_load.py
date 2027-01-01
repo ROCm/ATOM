@@ -684,7 +684,7 @@ def test_a_load_waiting_for_the_lock_is_dropped_at_shutdown():
 def test_a_load_sent_while_a_forward_is_awaited_does_not_wait_for_it():
     mgr, sent = _manager(), []
     mgr.side_kv_sockets = (SimpleNamespace(send=sent.append),)
-    for func_name in ("dummy_execution", "forward"):
+    for func_name in ("get_num_blocks", "dummy_execution", "forward"):
         mgr.outputs_queue.put_nowait("an earlier reply")
         mgr.call_func(func_name, "batch", wait_out=True)
     mgr.while_forward = lambda: mgr.send_side_kv("load")
