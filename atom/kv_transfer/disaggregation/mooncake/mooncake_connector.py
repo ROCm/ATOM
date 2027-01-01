@@ -1145,10 +1145,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     # scheduler first schedules the request's prefill, not at DP dispatch: when
     # it commits positive prefill work (`note_scheduled_tokens`), after source
     # allocation; with ATOM_PD_EARLY_HANDOFF_LAST_PASS, near the end of the
-    # prompt instead (`_note_last_passes`). A Store-only early load can allocate and register its owned
-    # source internally on a HOLD tick without scheduling prefill, so
-    # allocation alone must not notify D. Until
-    # then D knows nothing of the request, so a request queued behind P's own
+    # prompt instead (`_note_last_passes`). A Store-only early load can allocate
+    # and register its owned source internally on a HOLD tick without scheduling
+    # prefill, so allocation alone must not notify D. Until then D knows nothing
+    # of the request, so a request queued behind P's own
     # work makes D reserve no pages and starts neither P's admission clock
     # (`chunked_admission_timeout_s`) nor the worker's lookup clock
     # (PREFILL_LOOKUP_TIMEOUT, which starts at D's write request). The answer
@@ -1167,8 +1167,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
     def note_scheduled_tokens(
         self, scheduled_seqs: dict[ReqId, Sequence], num_scheduled_tokens: list[int]
     ) -> None:
-        """Answer only when the batch commits prefill work (with
-        ATOM_PD_EARLY_HANDOFF_LAST_PASS, work that ends the prompt), before dispatch.
+        """Answer only when the batch commits prefill work, before dispatch. With
+        ATOM_PD_EARLY_HANDOFF_LAST_PASS hand over the requests whose prompt the batch
+        ends instead, each answered then or some passes later (`_note_last_passes`).
 
         Allocation has already charged pins and protected the source, even
         for an early Store load on a HOLD tick. Empty/zero-work ticks expose
