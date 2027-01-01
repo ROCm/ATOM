@@ -6,7 +6,8 @@
 
 The pools' clients are fakes of the master's lease rules (Mooncake 206d6340):
 ``exists`` leases every key it finds, ``probe`` with ``LastHitOnly`` only the
-last group of ``candidate_size`` keys it holds whole, a lease runs ``TTL``
+last group of ``candidate_size`` keys it still holds whole when it leases it
+(the answer it returns shows that recheck), a lease runs ``TTL``
 seconds, and an unforced remove of a leased key is refused (OBJECT_HAS_LEASE).
 """
 
@@ -61,6 +62,7 @@ class LeasingMaster:
         self.deadline: dict[str, float] = {}
         self.calls: list[tuple] = []
         self.before_exists = None
+        self.before_lease = None
 
     def _lease(self, key):
         # `Lease::GrantReadLease`: the later of the deadline and now + TTL.
@@ -86,9 +88,19 @@ class LeasingMaster:
             if len(asked) % candidate_size:
                 return [store_client.INVALID_PARAMS] * len(asked)
             for start in reversed(range(0, len(asked), candidate_size)):
-                if all(codes[start : start + candidate_size]):
-                    for key in asked[start : start + candidate_size]:
+                end = start + candidate_size
+                if not all(codes[start:end]):
+                    continue
+                if self.before_lease is not None:
+                    self.before_lease()
+                # `BatchProbeKey` leases the group key by key and publishes
+                # the fresh answer: a group lost meanwhile is not all 1, and
+                # the group before is tried.
+                codes[start:end] = [int(k in self.objects) for k in asked[start:end]]
+                for key, code in zip(asked[start:end], codes[start:end]):
+                    if code:
                         self._lease(key)
+                if all(codes[start:end]):
                     break
         return codes
 
@@ -251,6 +263,22 @@ def test_a_lease_that_ran_out_before_the_load_falls_back_never_partial(
     assert lookup.take_found_images("L") == IMAGES[:-1]
     assert master.leased() & _parts(*IMAGES) == _parts(IMAGES[-2])
     assert lookup.image_fallbacks == 1
+
+
+def test_a_part_lost_while_the_master_leases_reports_the_group_it_leased(
+    monkeypatch, clock
+):
+    lookup = _lookup(monkeypatch, clock, on=True)
+    master = lookup._pools[0].client
+    _fill(master)
+    # Gone between the master's probe and its lease of the deepest group.
+    master.before_lease = lambda: master.objects.discard(_part(1, IMAGES[-1]))
+    assert lookup.lookup(SEQ, "L") == 48
+    # The reported deepest image is the group the master leased instead.
+    assert lookup.take_found_images("L") == IMAGES[:-1]
+    assert _parts(IMAGES[-2]) <= master.leased()
+    assert _part(1, IMAGES[-1]) not in master.leased()
+    assert (lookup.image_keys_leased, lookup.image_fallbacks) == (len(HOLDERS), 1)
 
 
 def test_no_lookup_id_probes_no_image(monkeypatch, clock):
