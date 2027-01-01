@@ -33,7 +33,8 @@ SWITCH = "ATOM_PREFILL_SHORTEST_FIRST_CREDIT"
 
 class _Tier(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     """`hits`: prompt tokens the tier holds, by request id. `silent`: requests
-    whose lookup has not answered yet."""
+    whose lookup has not answered yet. `cold`: those without one, which only
+    `get_num_new_matched_tokens` asks for."""
 
     is_producer = False
     is_offload = True
@@ -44,6 +45,7 @@ class _Tier(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     def __init__(self):
         self.hits = {}
         self.silent = set()
+        self.cold = set()
         self.asked_again = []
 
     def ask_tier_again(self, seq):
@@ -63,7 +65,7 @@ class _Tier(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         return seq.id in self.silent
 
     def lookup_ready(self, seq):
-        return seq.id not in self.silent
+        return seq.id not in self.silent | self.cold
 
     def get_num_new_matched_tokens(self, seq):
         hit = self.hits.get(seq.id, 0)
@@ -76,7 +78,7 @@ class _Tier(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         seq.offload_loaded_tokens = self.hits.get(seq.id, 0)  # the planned boundary
 
     def should_park_for_load_after_alloc(self, seq):
-        return self.hits.get(seq.id, 0) > 0
+        return self.hits.get(seq.id, 0) > seq.num_cached_tokens
 
     def build_connector_meta(self):
         return None
@@ -557,15 +559,6 @@ def test_an_old_answer_is_asked_for_again(monkeypatch, seq_factory, cold):
     assert tier.asked_again == [b]
 
 
-def test_without_a_connector_nobody_is_asked_again(monkeypatch, seq_factory):
-    """A long prompt near its turn, on a server that has no tier to ask."""
-    monkeypatch.setenv(AHEAD, "4000")
-    sched = _sched(monkeypatch)
-    sched.kv_connector = None
-    a = _add(sched, seq_factory, 1000, 2048)
-    assert _step(sched) == [(a, 256)]
-
-
 def test_what_a_new_answer_cannot_save_is_not_asked_for(monkeypatch, seq_factory):
     monkeypatch.setenv(AHEAD, "4000")
     sched = _sched(monkeypatch)
@@ -698,11 +691,11 @@ def test_loads_on_their_way_count_towards_the_distance(monkeypatch, seq_factory)
         assert _loading(loads) == loads[:2]
 
 
-def test_a_load_found_after_the_asks_waits_for_its_distance(monkeypatch, seq_factory):
+def test_a_load_found_in_phase_2_waits_for_its_distance(monkeypatch, seq_factory):
     monkeypatch.setenv(AHEAD, "100")
     sched = _sched(monkeypatch, max_num_seqs=8)
-    monkeypatch.setattr(sched.prefill_order, "ASKS", 0)
     loads = _loads(sched, seq_factory, [10_000], asked=False)
+    sched.kv_connector.cold.update(seq.id for seq in loads)
     _step(sched)
     assert _loading(loads) == []
     _step(sched)
@@ -836,17 +829,6 @@ def test_a_load_in_flight_counts_the_rows_it_replays(monkeypatch, seq_factory):
     assert second.status == SequenceStatus.WAITING and not second.block_table
 
 
-def test_a_repeated_prompt_in_both_caches_is_not_held_back(monkeypatch, seq_factory):
-    """The pass placed it among those that run, and the connector still loads."""
-    monkeypatch.setenv(AHEAD, "100")
-    sched = _sched(monkeypatch)
-    seq = _add(sched, seq_factory, 1000, 64)
-    order = sched.prefill_order
-    assert order.passes_over(sched, seq, True, 0)
-    order._placed = {seq.id}
-    assert not order.passes_over(sched, seq, True, 0)
-
-
 def test_loads_arriving_together_count_the_rows_they_replay(monkeypatch, seq_factory):
     """16 tokens past its load, 144 from where its forward starts: past `ahead`."""
     monkeypatch.setenv(AHEAD, "100")
@@ -862,7 +844,7 @@ def test_loads_arriving_together_count_the_rows_they_replay(monkeypatch, seq_fac
     assert second.status == SequenceStatus.WAITING and not second.block_table
 
 
-def test_a_prompt_cached_in_hbm_and_tier_still_starts_its_load(
+def test_a_prompt_cached_in_hbm_and_tier_is_not_held_for_a_load(
     monkeypatch, seq_factory
 ):
     monkeypatch.setenv(AHEAD, "100")
@@ -874,12 +856,7 @@ def test_a_prompt_cached_in_hbm_and_tier_still_starts_its_load(
     bm.deallocate(warm)
     sched.waiting.remove(warm)
     again = _add(sched, seq_factory, 1000, 1064, hit=1000)
-    for _ in range(3):
-        _step(sched)
-        if again.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
-            break
-    assert bm.can_allocate(again, record=False) > 0
-    assert again.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert _step(sched) == [(again, 4)]
 
 
 def test_the_lmcache_shells_pass_chunk_size_on():
@@ -902,3 +879,66 @@ def test_no_lookup_is_repeated_while_every_seat_is_taken(monkeypatch, seq_factor
     sched.prefill_order.on_tier_answer(waiter)
     sched.prefill_order._answered[waiter] -= sched.prefill_order.stale + 1
     assert _step(sched)[0][0] is running and not sent
+
+
+@pytest.mark.parametrize(
+    "running, answered, asked, want",
+    [
+        (1600, 60, 100, {"answered": 60, "asked": 100, "running": 64}),
+        (None, 60, 640, {"answered": 60, "asked": 192}),
+        (320, None, 640, {"running": 64, "asked": 192}),
+        (320, 128, 160, {"running": 64, "answered": 128}),
+    ],
+)
+def test_whom_a_request_first_asked_in_phase_2_waits_for(
+    monkeypatch, seq_factory, running, answered, asked, want
+):
+    """Those who go before it and have not had their tokens yet, nobody else."""
+    sched = _sched(monkeypatch)
+    seqs = {}
+    if running:
+        seqs["running"] = _add(sched, seq_factory, 1000, running)
+        assert _step(sched) == [(seqs["running"], 256)]
+    if answered:
+        seqs["answered"] = _add(sched, seq_factory, 20_000, answered)
+    seqs["asked"] = _add(sched, seq_factory, 30_000, asked)
+    sched.kv_connector.cold.add(seqs["asked"].id)
+    assert _step(sched) == [(seqs[name], tokens) for name, tokens in want.items()]
+
+
+def test_a_tier_hit_that_hbm_covers_waits_for_its_place(monkeypatch, seq_factory):
+    """The connector reports a load before anybody has looked at HBM."""
+    sched = _sched(monkeypatch, enable_prefix_caching=True)
+    bm = sched.block_manager
+    before = seq_factory(list(range(20_000, 20_256)))
+    bm.can_allocate(before)
+    bm.allocate(before)
+    bm.hash_blocks(before, 256)
+    bm.deallocate(before)
+    a = _add(sched, seq_factory, 1000, 640)
+    assert _step(sched) == [(a, 256)]
+    b = _add(sched, seq_factory, 20_000, 1024, hit=256)
+    sched.kv_connector.cold.add(b.id)
+    assert bm.can_allocate(b) * bm.hash_block_size == 256
+    assert _step(sched) == [(a, 256)]
+    assert b.status == SequenceStatus.WAITING
+
+
+def test_a_step_asks_the_tier_for_a_bounded_number_of_requests(
+    monkeypatch, seq_factory
+):
+    sched = _sched(monkeypatch)
+    a = _add(sched, seq_factory, 1000, 1600)
+    assert _step(sched) == [(a, 256)]
+    cold = [_add(sched, seq_factory, 10_000 * i, 2000) for i in range(2, 52)]
+    tier = sched.kv_connector
+    tier.cold.update(seq.id for seq in cold)
+    asked, ahead = [], []
+    answer = tier.get_num_new_matched_tokens
+    tier.get_num_new_matched_tokens = lambda seq: asked.append(seq) or answer(seq)
+    tier.prefetch_lookups = lambda seqs: ahead.append(list(seqs))
+    _step(sched)
+    assert len(asked) == ShortestFirstOrder.ASKS
+    assert ahead[-1] == cold[:16]  # OFFLOAD_ASYNC_LOOKUP_DEPTH
+    _step(sched)
+    assert set(asked) == set(cold) and ahead[-1] == cold[32:48]

@@ -5948,17 +5948,19 @@ class Scheduler:
             logger.debug("[EARLY-LOAD] parked %d tier load(s)", parked)
         return parked
 
-    def _prefetch_waiting_lookups(self) -> None:
+    def _prefetch_waiting_lookups(self, seqs: list[Sequence] | None = None) -> None:
         """Submit the async tier lookups of the head of `waiting`, once per
         tick, with that tick's early tier load (`_schedule`, unless the pass
-        already ran ahead of it: `EarlyLoadState.take_tick_pass`)."""
+        already ran ahead of it: `EarlyLoadState.take_tick_pass`). `seqs`: of
+        these instead, which the prefill order has Phase 2 ask next."""
         if self.kv_connector is None or not self.waiting:
             return
         prefetch = getattr(self.kv_connector, "prefetch_lookups", None)
         if prefetch is not None:
             # Includes requests whose lookup will be detached: the lookup
             # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
-            prefetch(itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
+            heads = self.waiting if seqs is None else seqs
+            prefetch(itertools.islice(heads, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
 
     def _early_load_admit(
         self,
