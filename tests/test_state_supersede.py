@@ -371,12 +371,13 @@ _CASES = [
         "turns:11,22,33 turns:40,41,42 turns:44,45,46 send forget:33 turn:22,35 "
         "send -> 40 44 11 22 41 42 45 46 35 ; 4 0"
     ),
-    # A trim, with the rewarm not sent: stored again, it is judged by
-    # what is left, two turns behind 33 still or the fallback once 33 went.
+    # A trim, with the demote or the rewarm not sent: stored again, it is
+    # judged by what is left, two turns behind 33 still or the fallback once
+    # 33 went; a rewarm owed goes out then.
     "cap:3 turns:11,22,33 store:44 store:55 store:66 store:11 send -> 55 66 11 ; 1 0",
     (
         "cap:3 turns:11,22,33 send use:11 store:44 store:55 store:66 store:11 send "
-        "-> 55 66 11 ; 1 0"
+        "-> 55 66 11 ; 1 1"
     ),
     "cap:3 turns:11,22,33 store:44 forget:44 store:11 send -> 11 22 33 ; 2 0",
     "cap:3 turns:11,22,33 store:44 forget:33 store:11 send -> 22 44 11 ; 1 0",
@@ -432,6 +433,19 @@ def test_the_index_and_a_codec_trim_alike(case, offload_clock, plain_meta):
     ]
     if cap == 4:
         tier.run("store:55 send store:66 send store:77 send store:88 send")
+
+
+def test_an_image_the_index_trimmed_demoted_is_rewarmed_when_stored_again(
+    offload_clock, plain_meta
+):
+    """The codec trims at a larger cap than the index (its margin), so it may
+    keep a demoted image the index trimmed: stored again, both rewarm it."""
+    t = _Tier(4, offload_clock)
+    t.codec._max_entries = 5
+    t.run(f"{_D} send")
+    for op in ("store:44", "store:11", "send", "store:55", "store:66"):
+        getattr(t, op.partition(":")[0])(*map(int, op.split(":")[1:]))
+    assert 11 in t.ix.hashes and 11 in t.codec._eviction
 
 
 def test_requests_never_released_leave_nothing_behind(monkeypatch):

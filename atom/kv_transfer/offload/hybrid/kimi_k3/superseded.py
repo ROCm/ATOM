@@ -63,6 +63,9 @@ class DemoteSuperseded(StateRetention):
         self._demoted: set[int] = set()
         self._demote_wanted: dict[int, None] = {}
         self._rewarm_wanted: dict[int, None] = {}
+        # Trimmed from the index with its demote out or its rewarm not yet
+        # out: a codec, which trims at a larger cap, may hold it demoted.
+        self._left_demoted: dict[int, None] = {}
         self.superseded_demoted = 0
         self.superseded_rewarmed = 0
 
@@ -73,15 +76,23 @@ class DemoteSuperseded(StateRetention):
         # re-store leaves a demote in place on both sides, since the worker's
         # put and the demote can reach a codec in either order while the
         # index sees the store only at its report. A queued demote left by an
-        # image trimmed before it went out is dropped.
-        used = h in self._demoted
+        # image trimmed before it went out is dropped. An image the index
+        # trimmed while demoted is rewarmed too: a codec may have kept it.
+        left = self._left_demoted.pop(h, 1) is None
+        used = left or h in self._demoted
         self._demote_wanted.pop(h, None)
         self._undemote(h)
+        if left:
+            self._rewarm_wanted[h] = None
         self._demote_around(index, h, itself=not used)
 
     def forgotten(self, index, h: int) -> None:
         parent = self._parent.get(h, -1)
         live = h not in self._demoted
+        if h in self._rewarm_wanted or not (live or h in self._demote_wanted):
+            self._left_demoted[h] = None
+            if len(self._left_demoted) > index.capacity:
+                del self._left_demoted[next(iter(self._left_demoted))]
         self._unlink(h)
         self._demoted.discard(h)
         self._rewarm_wanted.pop(h, None)
