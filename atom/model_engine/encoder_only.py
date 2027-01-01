@@ -9,10 +9,17 @@ weights, skipping the language model's. Each image request is encoded on one
 thread, in arrival order, into an ``atom.ec_transfer`` writer (Mooncake) that
 a prefill server reads; the chat handler answers with the writer's handle as
 ``ec_transfer_params``.
+``/start_profile`` and ``/stop_profile`` trace that thread: the trace lands in
+``--torch-profiler-dir``/encoder, with ``encode[imgs= rows=]`` around each
+request and ``mm_vision_tower`` around its tower.
 """
 
 import asyncio
+import gzip
 import logging
+import os
+import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar
 
@@ -24,7 +31,7 @@ from atom.model_engine.multimodal_runtime import multimodal_cache_seed
 from atom.model_loader.loading_core import load_weights_into_model
 from atom.model_loader.weight_iterator import safetensors_weights_iterator
 from atom.models.registry import support_model_arch_dict
-from atom.utils import resolve_obj_by_qualname
+from atom.utils import envs, resolve_obj_by_qualname
 
 logger = logging.getLogger("atom")
 
@@ -88,6 +95,7 @@ class EncoderOnly:
         self._device = device
         # One thread, fed by the executor's queue.
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="atom-encoder")
+        self._profiler = None
 
     async def encode(self, data: dict[str, Any]) -> dict[str, Any]:
         """``ec_transfer_params`` for ``data`` as ``_prepare_multimodal_inputs``
@@ -96,19 +104,82 @@ class EncoderOnly:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._thread, self._encode, data)
 
+    async def start_profile(self) -> None:
+        """Start a torch profiler on the encoder thread, which runs every
+        encode, with the ATOM_PROFILER_* options the engine's ranks take."""
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self._thread, self._start_profile)
+
+    async def stop_profile(self) -> list[dict[str, Any]]:
+        """Stop the profiler and write its trace under ``--torch-profiler-dir``
+        in ``encoder/``; answers as the engine's ``stop_profile`` does."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._thread, self._stop_profile)
+
+    def _start_profile(self) -> None:
+        if self.config.torch_profiler_dir is None:
+            raise RuntimeError("profiling needs --torch-profiler-dir")
+        if self._profiler is not None:
+            return
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        if torch.device(self._device).type == "cuda":
+            activities.append(torch.profiler.ProfilerActivity.CUDA)
+        self._profiler = torch.profiler.profile(
+            activities=activities,
+            record_shapes=envs.ATOM_PROFILER_RECORD_SHAPES,
+            with_stack=envs.ATOM_PROFILER_WITH_STACK,
+            profile_memory=envs.ATOM_PROFILER_PROFILE_MEMORY,
+        )
+        self._profiler.start()
+        logger.info("Encoder-only: profiler started")
+
+    def _stop_profile(self) -> list[dict[str, Any]]:
+        trace_dir = os.path.join(self.config.torch_profiler_dir or "", "encoder")
+        if self._profiler is None:
+            return [{"trace_dir": trace_dir, "elapsed": 0.0}]
+        started = time.monotonic()
+        if torch.device(self._device).type == "cuda":
+            torch.cuda.synchronize(self._device)
+        profiler, self._profiler = self._profiler, None
+        profiler.stop()
+        os.makedirs(trace_dir, exist_ok=True)
+        model = os.path.basename(self.config.model.rstrip("/"))
+        name = "".join(c if c.isalnum() or c in "_-." else "_" for c in model)
+        ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        ms = int((time.time() % 1) * 1000)
+        path = os.path.join(
+            trace_dir, f"{name or 'encoder'}_ts_{ts}_{ms:03d}.pt.trace.json"
+        )
+        profiler.export_chrome_trace(path)
+        # Level 3 as the engine's ranks write theirs: stop_profile waits for it.
+        with (
+            open(path, "rb") as src,
+            gzip.open(path + ".gz", "wb", compresslevel=3) as dst,
+        ):
+            shutil.copyfileobj(src, dst, 64 << 20)
+        os.remove(path)
+        elapsed = round(time.monotonic() - started, 1)
+        logger.info("Encoder-only: trace exported to %s.gz (%.1fs)", path, elapsed)
+        return [{"trace_dir": trace_dir, "elapsed": elapsed}]
+
     @torch.inference_mode()
     def _encode(self, data: dict[str, Any]) -> dict[str, Any]:
-        pixel_values = data["pixel_values"].to(
-            device=self._device, dtype=self.config.torch_dtype
-        )
-        rows = self._encoder(pixel_values, data["image_grid_thw"])
         expected = sum(count for _, count in data["embedding_spans"])
-        if rows.shape[0] != expected:
-            raise RuntimeError(
-                f"Vision output has {rows.shape[0]} rows; the image spans "
-                f"hold {expected}"
-            )
-        return self._pool.put(multimodal_cache_seed(data), rows)
+        # encode[...] spans the tower and the write into the pool; mm_vision_tower
+        # is the tower alone, named as the prefill ranks name theirs.
+        label = f"encode[imgs={len(data['image_grid_thw'])} rows={expected}]"
+        with torch.profiler.record_function(label):
+            with torch.profiler.record_function("mm_vision_tower"):
+                pixel_values = data["pixel_values"].to(
+                    device=self._device, dtype=self.config.torch_dtype
+                )
+                rows = self._encoder(pixel_values, data["image_grid_thw"])
+            if rows.shape[0] != expected:
+                raise RuntimeError(
+                    f"Vision output has {rows.shape[0]} rows; the image spans "
+                    f"hold {expected}"
+                )
+            return self._pool.put(multimodal_cache_seed(data), rows)
 
     def close(self) -> None:
         self._thread.shutdown(wait=False, cancel_futures=True)
