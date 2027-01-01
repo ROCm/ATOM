@@ -545,15 +545,21 @@ def _random_step(rng, var, max_bs, max_tokens):
     return slots, running_bs, running_tokens
 
 
-def test_a_steps_ring_slots_match_a_scatter_max_of_each_requests_end():
+@pytest.mark.parametrize("alone", ["0", "1"])
+def test_a_steps_ring_slots_match_a_scatter_max_of_each_requests_end(
+    monkeypatch, alone
+):
     """`stage_step` reads a request's end off its last row (`cu_seqlens_q`):
-    the same slots as a scatter-max over every row, on random steps."""
+    the same slots as a scatter-max over every row, on random steps. `ring_rows` leaves
+    every row, and under ATOM_DSPARK_CTX_RING_ROWS those with a slot, the taps joined,
+    unless none drops or fewer than a ring's are left."""
+    monkeypatch.setenv("ATOM_DSPARK_CTX_RING_ROWS", alone)
     max_bs, max_tokens = 8, 2048
     runner = _runner(max_bs=max_bs, tokens=max_tokens)
     builder = _builder(runner)
     builder.declare_step_buffers(runner.forward_vars)
     var = runner.forward_vars
-    rng = np.random.default_rng(0)
+    rng, gaps = np.random.default_rng(0), set()
     for _ in range(500):
         slots, bs, tokens = _random_step(rng, var, max_bs, max_tokens)
         rows = np.flatnonzero(slots >= 0)
@@ -569,6 +575,15 @@ def test_a_steps_ring_slots_match_a_scatter_max_of_each_requests_end():
         )
         assert (var["draft_ring_slots"].np[:tokens] == expected).all()
         assert (var["draft_ring_starts"].np[:bs, 0] == WINDOW.ring_starts(slots)).all()
+        rows, to = torch.arange(tokens), torch.from_numpy(expected)
+        left = rows[to >= 0]
+        drops = WINDOW.ring_tokens <= len(left) < var["cu_seqlens_q"].np[bs]
+        left = left if alone == "1" and drops else rows
+        taps, *got = builder.ring_rows([rows[:, None], -rows[:, None]], rows, to)
+        assert torch.equal(torch.cat(tuple(taps), 1), torch.stack((left, -left), 1))
+        assert torch.equal(got[0], left) and torch.equal(got[1], to[left])
+        gaps.add(int((left.diff() > 1).sum()))
+    assert gaps == {0} if alone == "0" else max(gaps) > 1
 
 
 def _segments_by_address(regions, unit_ids, units, image):

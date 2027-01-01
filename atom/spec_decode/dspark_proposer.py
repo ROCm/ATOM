@@ -1110,9 +1110,14 @@ class DSparkProposer(Drafter):
     ) -> None:
         """`compute_draft_kv`'s write for a draft window kept as per-request
         state (`DraftWindowStateBuilder`): its rows go to the ring's slots,
-        which the builder staged (`draft_ring_slots`)."""
+        which the builder staged (`draft_ring_slots`); the builder also says which
+        rows to write from (`ring_rows`)."""
         num_rows = positions.shape[0]
         slot_mapping = self.runner.forward_vars["draft_ring_slots"].gpu[:num_rows]
+        if not kw:  # else the taps are a PCP rank's stripe, which the model gathers
+            taps, positions, slot_mapping = self.runner.draft_kv_builder.ring_rows(
+                taps, positions, slot_mapping
+            )
         scheduled_bs = forward_context.context.scheduled_bs
         with record_function(f"draft_kv[bs={scheduled_bs} tok={min(n, num_rows)}]"):
             self.model.write_context_kv(taps, positions, slot_mapping, **kw)

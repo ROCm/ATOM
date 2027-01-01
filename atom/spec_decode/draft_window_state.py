@@ -32,7 +32,7 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
 )
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS, DraftKvBuilder
 from atom.spec_decode.draft_window import DraftWindow
-from atom.utils import CpuGpuBuffer
+from atom.utils import CpuGpuBuffer, envs
 
 logger = logging.getLogger("atom")
 
@@ -71,6 +71,10 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._copy_plan_cache = None
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
+        # ATOM_DSPARK_CTX_RING_ROWS, and under it the step's rows that have a ring slot,
+        # as runs `[first, end)`; None: the draft writes from every row (`ring_rows`)
+        self._ring_rows_alone = envs.ATOM_DSPARK_CTX_RING_ROWS
+        self._kept_runs: list[list[int]] | None = None
         if self.has_pool:
             # The geometry P and D must agree on (slot size, layout id), one
             # line per draft-holding rank, to compare the two servers' logs.
@@ -87,6 +91,12 @@ class DraftWindowStateBuilder(DraftKvBuilder):
                 window.extra_blocks,
                 window.late_anchor_tokens,
             )
+            if self._ring_rows_alone:
+                logger.info(
+                    "ATOM_DSPARK_CTX_RING_ROWS: a prefill computes the draft's context "
+                    "K/V for the last %d rows of each request",
+                    window.ring_tokens,
+                )
 
     @property
     def has_pool(self) -> bool:
@@ -449,6 +459,8 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         )
         ring_slots.np[scheduled:running_tokens] = -1
         group.set_count(ring_slots, running_tokens)
+        if self._ring_rows_alone:
+            self._kept_runs = self._runs_kept(ring_slots.np[:scheduled])
         group.publish()
         # Column j of a row holding a ring: start + j % ring_blocks; all 0 without
         # one. On the stream the starts went up on, ahead of the draft reading it.
@@ -456,6 +468,34 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         table = var["draft_block_tables"][:running_bs]
         torch.mul(rows[:, 1:], self._ring_columns, out=table)
         table.add_(rows[:, :1])
+
+    def _runs_kept(self, slots: np.ndarray) -> list[list[int]] | None:
+        """The rows of a step that have a slot in ``slots``, as runs `[first, end)`.
+        None where all have one, and where fewer do than a ring holds: aiter picks a
+        GEMM's kernel by its row count, and that few rows could round otherwise."""
+        kept = slots >= 0
+        if not self.window.ring_tokens <= np.count_nonzero(kept) < kept.size:
+            return None
+        edges = np.flatnonzero(np.diff(kept, prepend=False, append=False))
+        return edges.reshape(-1, 2).tolist()
+
+    def ring_rows(
+        self, taps: Sequence[torch.Tensor], positions: torch.Tensor, slots: torch.Tensor
+    ) -> tuple[Sequence[torch.Tensor], torch.Tensor, torch.Tensor]:
+        """What the draft writes the staged step's context K/V from: every row as given,
+        or under ATOM_DSPARK_CTX_RING_ROWS only the rows with a ring slot, their taps
+        joined. The K/V of the others would be computed for the write to drop."""
+        runs = self._kept_runs
+        if runs is None:
+            return taps, positions, slots
+        sizes = [end - first for first, end in runs]
+        joined = taps[0].new_empty(sum(sizes), sum(tap.shape[1] for tap in taps))
+        for (first, end), rows in zip(runs, joined.split(sizes), strict=True):
+            torch.cat([tap[first:end] for tap in taps], dim=1, out=rows)
+        positions, slots = (
+            torch.cat([x[first:end] for first, end in runs]) for x in (positions, slots)
+        )
+        return [joined], positions, slots
 
 
 def _unit_regions(regions) -> tuple[np.ndarray, np.ndarray]:

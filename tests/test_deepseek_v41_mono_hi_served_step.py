@@ -81,20 +81,25 @@ def test_a_draft_window_kept_as_state_writes_the_context_at_its_ring_slots(
     monkeypatch, proposer_module
 ):
     """Each row's ring slot (`draft_ring_slots`), not the target's slot, which
-    would address the ring pool with the target's page ids."""
+    would address the ring pool with the target's page ids; of the rows the builder
+    leaves (`ring_rows`), but for a PCP rank's stripe, which the model gathers."""
     slots = []
     _context(monkeypatch, proposer_module, RoundService.NONE, torch.arange(6))
     p = _proposer(proposer_module, [])
-    p.model.write_context_kv = lambda taps, positions, slot_mapping: slots.append(
-        slot_mapping
+    p.model.write_context_kv = lambda taps, positions, slot_mapping, **kw: slots.append(
+        slot_mapping.tolist()
     )
     ring = SimpleNamespace(gpu=torch.arange(100, 108))
-    p.runner = SimpleNamespace(forward_vars={"draft_ring_slots": ring})
+    builder = SimpleNamespace(ring_rows=lambda taps, pos, to: (taps, pos[2:], to[2:]))
+    p.runner = SimpleNamespace(
+        forward_vars={"draft_ring_slots": ring}, draft_kv_builder=builder
+    )
     # What `_build_draft_model` binds for a `DraftWindowStateBuilder`.
     p._write_context = p._write_window_state_context
     p.compute_draft_kv(torch.arange(6), torch.zeros(6, 4), None)
-    [written] = slots
-    assert written.tolist() == list(range(100, 106))
+    step = SimpleNamespace(context=SimpleNamespace(scheduled_bs=1))
+    p._write_context([], torch.arange(6), {"pcp_num_tokens": 6}, step, 6)
+    assert slots == [list(range(102, 106)), list(range(100, 106))]
 
 
 @pytest.mark.parametrize(

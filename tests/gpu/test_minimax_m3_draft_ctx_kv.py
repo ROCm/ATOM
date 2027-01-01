@@ -62,7 +62,7 @@ def _qkv(layer):
         quant_type=QuantType.per_1x32, quant_dtype=dtypes.fp8, weight_block_size=(1, 32)
     )
     lin = QKVParallelLinear(
-        H, HEAD, NQ, 1, bias=False, quant_config=qc,
+        H, HEAD, NQ, KV // HEAD, bias=False, quant_config=qc,
         prefix=f"layers.{layer}.self_attn.qkv_proj",
     ).cuda()  # fmt: skip
     g = torch.Generator(device="cuda").manual_seed(layer)
@@ -162,6 +162,29 @@ def test_one_gemm_context_kv_writes_each_layers_kv(projs, rows):
         ulps = _row_ulps(torch.cat([k, v], 1), torch.cat([rk, rv], 1))
         worst = max(worst, float(ulps.max()))
     assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
+
+
+@pytest.mark.arch("gfx1250")
+def test_a_steps_last_rows_get_the_same_bits_without_the_others(monkeypatch):
+    """What ATOM_DSPARK_CTX_RING_ROWS rests on, at the draft's own TP1 shapes: aiter
+    picks the kernels of the fc and of the K/V GEMM by the row count, and a row's K/V
+    are the same bits among a ring's rows (4,224; 4,480 on a P/D pair) or more."""
+    for name, size in {"H": 6144, "NQ": 64, "KV": 4 * HEAD}.items():
+        monkeypatch.setitem(globals(), name, size)
+    torch.manual_seed(0)
+    writes = []
+    model = _model([_qkv(i) for i in range(LAYERS)], writes)
+    model.fc = model.build_context_fc(5 * H, H).cuda()
+    model.fc.weight.data = (torch.randn(H, 5 * H, device="cuda") * 0.02).bfloat16()
+    taps = [torch.randn(16384, H, device="cuda").bfloat16() for _ in range(5)]
+    rows = torch.arange(16384, device="cuda")
+    for last in (16384, 4224, 4480, 6500, 10501):  # each kind of K/V kernel it picks
+        kept = rows[-last:]
+        model.write_context_kv([tap[-last:] for tap in taps], kept, kept)
+    assert model._ctx_kv, "the fused path did not serve these layers"
+    for layer, *kv in writes[LAYERS:]:
+        for got, whole in zip(kv, writes[layer][1:], strict=True):
+            assert torch.equal(got, whole[-len(got) :]), (layer, len(got))
 
 
 class _Proj(nn.Module):

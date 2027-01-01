@@ -1127,6 +1127,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_FUSED_CTX_KV": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_CTX_KV", "1") == "1"
     ),
+    # A DSpark draft whose window is kept as per-request rings (`draft_window_state`):
+    # a prefill computes the draft's context K/V for the rows the rings keep, each
+    # request's last ones, not for the rows in front of them, which the write drops
+    # (`DraftWindowStateBuilder.ring_rows`). Off by default, for A/B.
+    "ATOM_DSPARK_CTX_RING_ROWS": lambda: _flag_env("ATOM_DSPARK_CTX_RING_ROWS"),
     "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION": lambda: (
         os.getenv("ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION", "1") == "1"
     ),
