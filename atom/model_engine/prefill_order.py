@@ -765,6 +765,18 @@ class ShortestFirstOrder(ArrivalOrder):
             return None
         return seq.num_tokens - bm.replay_start(seq, hit, hit=True)
 
+    def _work_ahead(
+        self, sched: Scheduler, entries: list[tuple[float, int, int, Sequence]]
+    ) -> list[tuple[float, int, int]]:
+        """What computes in key order before a load not yet started: `entries`, and
+        the loads on their way, anywhere in `waiting`."""
+        work = [entry[:3] for entry in entries]
+        for seq in sched.waiting:
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                left = sched.pending_prefill_tokens(seq)
+                work.append((self._key(seq, left), -1, left))
+        return sorted(work)
+
     def _order_waiting(
         self, sched: Scheduler, partials: list[tuple[float, int, int, Sequence]]
     ) -> tuple[int, int, int]:
@@ -821,14 +833,8 @@ class ShortestFirstOrder(ArrivalOrder):
         room = _Room(sched)
         starts: list[Sequence] = []
         blocked: list[Sequence] = []
-        work = sorted(entry[:3] for entry in [*partials, *runs]) if self.ahead else []
-        done = 0
-        # Loads already on their way go before every load not yet started.
-        before = sum(
-            max(1, seq.num_tokens - seq.offload_joint.kv_prefix_tokens)
-            for seq in parked
-            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-        )
+        work = self._work_ahead(sched, [*partials, *runs]) if self.ahead else []
+        done = before = 0
         for key, i, left, load, seq in takers:
             while done < len(work) and work[done][0] <= key:
                 before += work[done][2]

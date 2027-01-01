@@ -65,7 +65,8 @@ class _Tier(OffloadSchedulerMixin, KVConnectorSchedulerBase):
     def should_park_partial_prefill_for_load(self, seq):
         return False
 
-    def update_state_after_alloc(self, seq): ...
+    def update_state_after_alloc(self, seq):
+        seq.offload_loaded_tokens = self.hits.get(seq.id, 0)  # the planned boundary
 
     def should_park_for_load_after_alloc(self, seq):
         return self.hits.get(seq.id, 0) > 0
@@ -680,3 +681,25 @@ def test_a_load_found_after_the_asks_waits_for_its_distance(monkeypatch, seq_fac
     assert _loading(loads) == []
     _step(sched)
     assert _loading(loads) == loads
+
+
+@pytest.mark.parametrize("scan", [256, 1])
+def test_loads_in_flight_are_found_past_the_scan(monkeypatch, seq_factory, scan):
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _sched(monkeypatch, max_num_seqs=8)
+    monkeypatch.setattr(sched.prefill_order, "SCAN", scan)
+    loads = _loads(sched, seq_factory, [10_000 * i for i in range(1, 7)])
+    for _ in range(6):
+        _step(sched)
+    assert len(_loading(loads)) == 2
+
+
+def test_a_longer_load_in_flight_holds_no_shorter_one(monkeypatch, seq_factory):
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _sched(monkeypatch)
+    big = _add(sched, seq_factory, 10_000, 3000, hit=1000)
+    _step(sched)
+    assert big.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    small = _add(sched, seq_factory, 20_000, 1064, hit=1000)
+    _step(sched)
+    assert small.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
