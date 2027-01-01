@@ -64,8 +64,12 @@ def test_a_raising_sink_is_logged_once_and_disarmed(notes, monkeypatch):
         calls.append(note)
         raise OverflowError("ring full")
 
+    def emit(record):
+        logged.append((record.exc_info[0], tp.ON))
+        raise OSError("log host gone")
+
     handler = logging.Handler()
-    handler.emit = lambda record: logged.append((record.exc_info[0], tp.ON))
+    handler.emit = emit
     monkeypatch.setattr(tp.logger, "handlers", [handler])
     tp.arm(refuse)
     tp.note(tp.REQ_ADMIT, 1, 6)  # never raises into the site

@@ -78,6 +78,7 @@ is unique within one server launch only.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
@@ -144,7 +145,8 @@ def note(kind: int, a: int = 0, b: int = 0) -> None:
         sink(kind, a, b)
     except Exception:
         _disarm(only=sink)
-        logger.exception("A tracepoint sink raised; it is disarmed")
+        with contextlib.suppress(Exception):  # a handler may raise too
+            logger.exception("A tracepoint sink raised; it is disarmed")
 
 
 def key(*parts) -> int:
