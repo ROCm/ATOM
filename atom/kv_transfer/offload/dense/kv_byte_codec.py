@@ -448,10 +448,14 @@ class DenseKVByteCodec:
     ) -> None:
         """Fill a run of Store slots, chunk c at ``c * chunk_stride_bytes``; the
         padding between them is not written."""
-        pad = self._chunk_pad(
-            owner, group_index, stream, items_per_chunk, chunk_stride_bytes
+        self._copy_prepared(
+            device_buf,
+            owner,
+            group_index,
+            stream,
+            pack=True,
+            strided=(items_per_chunk, chunk_stride_bytes),
         )
-        self._copy_prepared(device_buf, owner, group_index, stream, pack=True, pad=pad)
 
     def chunk_major_strided_buffer_to_gpu_prepared(
         self,
@@ -464,25 +468,14 @@ class DenseKVByteCodec:
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         """Drain a run of Store slots; the padding between them is not read."""
-        pad = self._chunk_pad(
-            owner, group_index, stream, items_per_chunk, chunk_stride_bytes
+        self._copy_prepared(
+            device_buf,
+            owner,
+            group_index,
+            stream,
+            pack=False,
+            strided=(items_per_chunk, chunk_stride_bytes),
         )
-        self._copy_prepared(device_buf, owner, group_index, stream, pack=False, pad=pad)
-
-    def _chunk_pad(
-        self,
-        owner: _PreparedDenseBlockIdGroups,
-        group_index: int,
-        stream: torch.cuda.Stream | None,
-        items_per_chunk: int,
-        chunk_stride_bytes: int,
-    ) -> int:
-        """The bytes between one chunk's end and the next one's start."""
-        _, chunks = self._validate_prepared_owner(owner, group_index, stream)
-        pad = int(chunk_stride_bytes) - int(items_per_chunk) * self.bytes_per_block
-        if pad < 0 or any(len(chunk) != int(items_per_chunk) for chunk in chunks):
-            raise ValueError("DenseKVByteCodec: invalid strided chunk geometry")
-        return pad
 
     def _copy_prepared(
         self,
@@ -492,7 +485,7 @@ class DenseKVByteCodec:
         stream: torch.cuda.Stream | None,
         *,
         pack: bool,
-        pad: int = 0,
+        strided: tuple[int, int] | None = None,
     ) -> None:
         index, block_id_groups = self._validate_prepared_owner(
             owner, group_index, stream
@@ -500,6 +493,15 @@ class DenseKVByteCodec:
         self._validate_device_buf(
             device_buf, sum(len(block_ids) for block_ids in block_id_groups)
         )
+        # The bytes between one chunk's end and the next one's start.
+        chunk_pad_bytes = 0
+        if strided is not None:
+            items_per_chunk, chunk_stride_bytes = strided
+            if any(len(chunk) != items_per_chunk for chunk in block_id_groups):
+                raise ValueError("DenseKVByteCodec: invalid strided chunk geometry")
+            chunk_pad_bytes = (
+                chunk_stride_bytes - items_per_chunk * self.bytes_per_block
+            )
         staging = self._fused_kv_staging
         copy = (
             staging.fused_pack_chunk_major_prepared
@@ -509,7 +511,12 @@ class DenseKVByteCodec:
         with self._device_ctx():
             stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullctx()
             with stream_ctx:
-                copy(owner._triton_metadata, index, device_buf, chunk_pad=pad)
+                copy(
+                    owner._triton_metadata,
+                    index,
+                    device_buf,
+                    chunk_pad_bytes=chunk_pad_bytes,
+                )
 
     def _host_segment_meta(self):
         meta = getattr(self, "_host_seg_meta", None)

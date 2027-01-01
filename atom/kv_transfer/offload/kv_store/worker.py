@@ -1490,9 +1490,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return run, None
         codec = self._codec
         if not (
-            getattr(codec, "supports_strided_save", False)
-            if save
-            else codec.supports_strided_restore
+            codec.supports_strided_save if save else codec.supports_strided_restore
         ):
             return None, None
         run = pool.strided_view(slots)

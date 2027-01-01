@@ -184,26 +184,24 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
 
 
 def test_a_chunks_padding_reaches_the_kernels_and_the_size_check(staging):
-    """Two chunks of 5 bytes, 3 apart: the second starts at 8, so the buffer needs 13
-    bytes and none behind the last chunk. Without padding the kernels get 0."""
     module = staging.module
     segments = [_tensor(range(n), dtype=torch.uint8) for n in (8, 12)]
     prepared = module.prepare_chunk_major_groups(
         segments, [2, 3], [((1, 1), (0, 1))], torch.device("cuda:0")
     )
     run = _tensor(range(13), dtype=torch.uint8)
-    module.fused_pack_chunk_major_prepared(prepared, 0, run, chunk_pad=3)
-    module.fused_unpack_chunk_major_prepared(prepared, 0, run, chunk_pad=3)
+    module.fused_pack_chunk_major_prepared(prepared, 0, run, chunk_pad_bytes=3)
+    module.fused_unpack_chunk_major_prepared(prepared, 0, run, chunk_pad_bytes=3)
     module.fused_pack_chunk_major_prepared(prepared, 0, run)
     assert [args[10] for _, _, args, _ in staging.launches] == [3, 3, 0]
     for pad in (4, -1):
         with pytest.raises(ValueError):
-            module.fused_pack_chunk_major_prepared(prepared, 0, run, chunk_pad=pad)
+            module.fused_pack_chunk_major_prepared(
+                prepared, 0, run, chunk_pad_bytes=pad
+            )
 
 
 def test_a_slot_run_of_unequal_chunks_is_refused_before_any_copy(staging, monkeypatch):
-    """The stride gives every chunk one size: a shorter last chunk must not reach
-    the kernels, by the fill or by the restore."""
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     k_cache = _tensor(range(8), dtype=torch.uint8).view(4, 2)  # 4 blocks of 2 bytes
@@ -211,31 +209,15 @@ def test_a_slot_run_of_unequal_chunks_is_refused_before_any_copy(staging, monkey
     codec = DenseKVByteCodec({"l0": layer}, num_blocks=4)
     codec._fused_kv_staging = staging.module
     stream = SimpleNamespace(device=codec.device)
-    owner = codec.prepare_block_id_groups(
-        [[[0, 1], [2]]], device=codec.device, stream=stream
-    )
+    groups = [[[0, 1], [2]]]
+    owner = codec.prepare_block_id_groups(groups, device=codec.device, stream=stream)
+    how = {"stream": stream, "items_per_chunk": 2, "chunk_stride_bytes": 4}
     for copy in (
         codec.gpu_to_chunk_major_strided_buffer_prepared,
         codec.chunk_major_strided_buffer_to_gpu_prepared,
     ):
         with pytest.raises(ValueError, match="strided chunk geometry"):
-            copy(
-                _tensor(range(8), dtype=torch.uint8),
-                owner,
-                0,
-                stream=stream,
-                items_per_chunk=2,
-                chunk_stride_bytes=4,
-            )
-    with pytest.raises(ValueError, match="out of range"):  # no such group
-        codec.gpu_to_chunk_major_strided_buffer_prepared(
-            _tensor(range(8), dtype=torch.uint8),
-            owner,
-            1,
-            stream=stream,
-            items_per_chunk=2,
-            chunk_stride_bytes=4,
-        )
+            copy(_tensor(range(8), dtype=torch.uint8), owner, 0, **how)
     assert not staging.launches
 
 

@@ -404,7 +404,7 @@ def _install_fake_fused_chunk_major(codec: DenseKVByteCodec) -> None:
             upload_count=int(any(ids for _counts, ids in normalized)),
         )
 
-    def _pack_prepared(prepared, group_index, device_buf, *, chunk_pad=0):
+    def _pack_prepared(prepared, group_index, device_buf, *, chunk_pad_bytes=0):
         prepared_pack_indices.append(group_index)
         counts, ids = prepared.groups[group_index]
         _pack(
@@ -415,7 +415,7 @@ def _install_fake_fused_chunk_major(codec: DenseKVByteCodec) -> None:
             device_buf,
         )
 
-    def _unpack_prepared(prepared, group_index, device_buf, *, chunk_pad=0):
+    def _unpack_prepared(prepared, group_index, device_buf, *, chunk_pad_bytes=0):
         prepared_unpack_indices.append(group_index)
         counts, ids = prepared.groups[group_index]
         _unpack(
@@ -5464,7 +5464,7 @@ def _install_byte_addressing_fused(codec: DenseKVByteCodec) -> None:
             upload_count=int(any(ids for _counts, ids in normalized)),
         )
 
-    def _pack_prepared(prepared, group_index, device_buf, *, chunk_pad=0):
+    def _pack_prepared(prepared, group_index, device_buf, *, chunk_pad_bytes=0):
         counts, ids = prepared.groups[group_index]
         _pack(
             prepared.segments,
@@ -5474,7 +5474,7 @@ def _install_byte_addressing_fused(codec: DenseKVByteCodec) -> None:
             device_buf,
         )
 
-    def _unpack_prepared(prepared, group_index, device_buf, *, chunk_pad=0):
+    def _unpack_prepared(prepared, group_index, device_buf, *, chunk_pad_bytes=0):
         counts, ids = prepared.groups[group_index]
         _unpack(
             device_buf,

@@ -82,7 +82,7 @@ def _pack_chunk_major_kernel(
     block_ids,
     tile_job,
     tile_pos,
-    chunk_pad,
+    chunk_pad_bytes,
     NUM_SEGMENTS: tl.constexpr,
     BLOCK_BYTES: tl.constexpr,
 ):
@@ -114,7 +114,7 @@ def _pack_chunk_major_kernel(
     dst = (
         device_buf
         + tl.load(chunk_output_bases + chunk_id).to(tl.int64)
-        + chunk_id.to(tl.int64) * chunk_pad
+        + chunk_id.to(tl.int64) * chunk_pad_bytes
         + tl.load(segment_prefix_bytes + seg_id).to(tl.int64) * nblocks
         + offsets
     )
@@ -134,7 +134,7 @@ def _unpack_chunk_major_kernel(
     block_ids,
     tile_job,
     tile_pos,
-    chunk_pad,
+    chunk_pad_bytes,
     NUM_SEGMENTS: tl.constexpr,
     BLOCK_BYTES: tl.constexpr,
 ):
@@ -162,7 +162,7 @@ def _unpack_chunk_major_kernel(
     src = (
         device_buf
         + tl.load(chunk_output_bases + chunk_id).to(tl.int64)
-        + chunk_id.to(tl.int64) * chunk_pad
+        + chunk_id.to(tl.int64) * chunk_pad_bytes
         + tl.load(segment_prefix_bytes + seg_id).to(tl.int64) * nblocks
         + offsets
     )
@@ -830,7 +830,7 @@ def _prepared_launch_meta(
     prepared: PreparedChunkMajorGroups,
     group_index: int,
     device_buf: torch.Tensor,
-    chunk_pad: int = 0,
+    chunk_pad_bytes: int,
 ) -> tuple[torch.Tensor, ...] | None:
     if not isinstance(prepared, PreparedChunkMajorGroups):
         raise TypeError("invalid prepared chunk-major metadata")
@@ -846,9 +846,9 @@ def _prepared_launch_meta(
     if index < 0 or index >= prepared.group_count:
         raise ValueError("prepared group_index is out of range")
     group = prepared.groups[index]
-    if chunk_pad < 0:
+    if chunk_pad_bytes < 0:
         raise ValueError("a chunk's padding must be non-negative")
-    padding = max(group.chunk_count - 1, 0) * int(chunk_pad)
+    padding = max(group.chunk_count - 1, 0) * chunk_pad_bytes
     if int(device_buf.numel()) < group.total_bytes + padding:
         raise ValueError("device_buf is smaller than chunk-major staging output")
     if group.total_bytes == 0:
@@ -874,9 +874,9 @@ def fused_pack_chunk_major_prepared(
     group_index: int,
     device_buf: torch.Tensor,
     *,
-    chunk_pad: int = 0,
+    chunk_pad_bytes: int = 0,
 ) -> None:
-    launch = _prepared_launch_meta(prepared, group_index, device_buf, chunk_pad)
+    launch = _prepared_launch_meta(prepared, group_index, device_buf, chunk_pad_bytes)
     if launch is None:
         return
     (
@@ -905,7 +905,7 @@ def fused_pack_chunk_major_prepared(
         block_ids,
         tile_job,
         tile_pos,
-        chunk_pad,
+        chunk_pad_bytes,
         NUM_SEGMENTS=prepared.num_segments,
         BLOCK_BYTES=_BLOCK_BYTES,
         num_warps=_NUM_WARPS,
@@ -917,9 +917,9 @@ def fused_unpack_chunk_major_prepared(
     group_index: int,
     device_buf: torch.Tensor,
     *,
-    chunk_pad: int = 0,
+    chunk_pad_bytes: int = 0,
 ) -> None:
-    launch = _prepared_launch_meta(prepared, group_index, device_buf, chunk_pad)
+    launch = _prepared_launch_meta(prepared, group_index, device_buf, chunk_pad_bytes)
     if launch is None:
         return
     (
@@ -948,7 +948,7 @@ def fused_unpack_chunk_major_prepared(
         block_ids,
         tile_job,
         tile_pos,
-        chunk_pad,
+        chunk_pad_bytes,
         NUM_SEGMENTS=prepared.num_segments,
         BLOCK_BYTES=_BLOCK_BYTES,
         num_warps=_NUM_WARPS,
