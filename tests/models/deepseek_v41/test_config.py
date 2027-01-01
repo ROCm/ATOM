@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+"""V4.1's HF config, quantization formats, attention topology and parallel
+shards. The quantization parsers that resolve AITER quant types are checked in
+tests/compile_only/models/deepseek_v41/test_config.py (the published block's
+group32 spec) and tests/gpu/models/deepseek_v41/test_config.py."""
+
 import json
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 
 import pytest
-from conftest import require_gpu_stack
 
 from atom.config import SpeculativeConfig, get_hf_config
 from atom.models.deepseek_v41.config import (
@@ -15,7 +19,6 @@ from atom.models.deepseek_v41.config import (
     normalize_hf_config,
     quantization_format,
 )
-from atom.quant_spec import get_quant_parser
 from atom.utils.selector import Family, attn_family, get_attn_backend_cls
 
 from .reference import FIXTURES, FP4PTPC_QUANTIZATION, fp4ptpc_config
@@ -55,23 +58,6 @@ def test_the_published_quantization_blocks_are_accepted(raw_config):
     assert quantization_format(FP4PTPC_QUANTIZATION) == "fp4ptpc"
 
 
-def test_the_published_block_parses_to_the_group32_spec(raw_config):
-    """The parser resolves AITER quant types, so it needs the runtime."""
-    pytest.importorskip("aiter", reason="the FP8 parser resolves AITER quant types")
-    parsed = get_quant_parser("fp8").parse(raw_config["quantization_config"])
-    assert parsed.global_spec.quant_type.name == "per_1x32"
-    assert parsed.global_spec.weight_block_size == (32, 32)
-    for shape, expected in [
-        ([1, 32], "per_1x32"),
-        ([1, 128], "per_1x128"),
-        ([128, 128], "per_1x128"),
-    ]:
-        cfg = {**raw_config["quantization_config"], "weight_block_size": shape}
-        assert (
-            get_quant_parser("fp8").parse(cfg).global_spec.quant_type.name == expected
-        )
-
-
 @pytest.mark.parametrize("fmt", ["native", "fp4ptpc"])
 @pytest.mark.parametrize(
     "field,value,message",
@@ -109,25 +95,6 @@ def test_fp4ptpc_reads_as_native_outside_its_converted_linears(raw_config):
     assert native.fp4ptpc is False and ptpc.fp4ptpc is True
     assert native.quantization_config == raw_config["quantization_config"]
     assert quantization_format(ptpc.quantization_config) == "native"
-
-
-def test_fp4ptpc_keeps_online_quant_and_fp4_routed_experts():
-    """The two readers the native contract is for: online quant (the routed
-    experts' FP4 -> FP8) stays enabled, and V4's routed-expert detection still
-    sees FP4 experts."""
-    require_gpu_stack("aiter", reason="the quant types are AITER enums")
-    from aiter import QuantType
-
-    from atom.models.deepseek_v4 import make_v4_quant_config
-
-    ptpc = fp4ptpc_config()
-    config = make_v4_quant_config(
-        ptpc,
-        online_quant_config={"layer_quant_config": {"*.ffn.experts*": "ptpc_fp8"}},
-    )
-    assert config.online_quant
-    routed = config.get_layer_quant_config("layers.0.ffn.experts")
-    assert routed.quant_type == QuantType.per_1x32
 
 
 def test_topology_resolves_four_physical_owners(raw_config):

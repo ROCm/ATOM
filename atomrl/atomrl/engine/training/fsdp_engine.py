@@ -51,7 +51,9 @@ from atomrl.engine.training.base_engine import (
     _sent_itemsize,
 )
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
+from atomrl.engine.training.packing import sampled_token_log_probs
 from atomrl.utils.fsdp_utils import (
+    _clip_cpu_sharded_grad_norm_,
     fsdp2_clip_grad_norm_,
     load_fsdp_model_to_gpu,
     load_fsdp_optimizer,
@@ -65,7 +67,6 @@ from atomrl.utils.lr_scheduler import (
 from atomrl.utils.torch_functional import (
     calculate_sum_pi_squared_from_logits,
     entropy_from_logits,
-    logprobs_from_logits,
 )
 
 logger = logging.getLogger(__name__)
@@ -111,7 +112,6 @@ class FSDP2Engine(BaseEngine):
         self.mode: str | None = None
         self.rank = dist.get_rank() if dist.is_initialized() else 0
 
-        self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
         self._is_lora = (
             self.model_config.lora.enabled and self.model_config.lora.rank > 0
@@ -120,10 +120,20 @@ class FSDP2Engine(BaseEngine):
         self.module: nn.Module | None = None
         self.optimizer: torch.optim.Optimizer | None = None
         self.lr_scheduler = None
+        self.draft_capture_service = None
+        self.draft_trainer = None
+        self.last_optimizer_step_applied = True
 
     @property
     def is_param_offload_enabled(self) -> bool:
-        return self._is_offload_param
+        # Without a process group the backend returns an unsharded model.
+        return (
+            self.engine_config.param_offload and not self.uses_fsdp2_cpu_offload_policy
+        )
+
+    @property
+    def uses_fsdp2_cpu_offload_policy(self) -> bool:
+        return bool(getattr(self.module, "_atomrl_cpu_offload_policy", False))
 
     @property
     def is_optimizer_offload_enabled(self) -> bool:
@@ -134,22 +144,21 @@ class FSDP2Engine(BaseEngine):
         self._build_model_optimizer()
         self.to(
             device="cpu",
-            model=self._is_offload_param,
+            model=self.is_param_offload_enabled,
             optimizer=self._is_offload_optimizer,
-            grad=self._is_offload_param,
+            grad=self.is_param_offload_enabled,
         )
 
     def _build_model_optimizer(self) -> None:
         training_cfg = self._make_backend_config()
-
-        module = FSDP2Backend.build_model(self.model_name, training_cfg)
-        module = FSDP2Backend.apply_lumen_optimizations(module, self.quant_config)
-
-        if self._is_lora:
-            module = self._build_lora_module(module)
-
         fsdp_cfg = self._make_fsdp_config()
-        module = FSDP2Backend.apply_fsdp2(module, fsdp_cfg)
+        module = FSDP2Backend.build_sharded_model(
+            self.model_name,
+            training_cfg,
+            fsdp_cfg,
+            self.quant_config,
+            model_transform=self._build_lora_module if self._is_lora else None,
+        )
 
         self.module = module
 
@@ -182,6 +191,7 @@ class FSDP2Engine(BaseEngine):
             "param_dtype": mp.get("param_dtype", self.engine_config.model_dtype),
             "reduce_dtype": mp.get("reduce_dtype", "fp32"),
             "reshard_after_forward": self.engine_config.reshard_after_forward,
+            "dcp_path": self.engine_config.dcp_path,
             "param_offload": self.engine_config.param_offload,
         }
 
@@ -284,6 +294,23 @@ class FSDP2Engine(BaseEngine):
         # (which the AITER attention bias path does not reliably mask). This is
         # the path validated to match verl to 1e-4; the padded SDPA path is not.
         use_packing = bool(data.get("use_packed_forward"))
+        draft_trainer = getattr(self, "draft_trainer", None)
+        if draft_trainer is not None and not forward_only:
+            if not use_packing:
+                raise ValueError("online draft co-training requires packed forward")
+            from atomrl.engine.training.packing import pack_sequences
+
+            device = self._device_or_cuda()
+            for micro_batch in micro_batches:
+                ids = micro_batch["input_ids"]
+                attention_mask = micro_batch.get("attention_mask")
+                if attention_mask is None:
+                    attention_mask = torch.ones_like(ids)
+                micro_batch["_packed"] = pack_sequences(
+                    ids.to(device), attention_mask.to(device)
+                )
+                micro_batch["_padded_seq_len"] = int(ids.shape[1])
+            draft_trainer.prepare_microbatch_loss_metadata(micro_batches)
 
         output_lst: list[dict] = []
         ctx = torch.no_grad() if forward_only else nullcontext()
@@ -303,15 +330,17 @@ class FSDP2Engine(BaseEngine):
                 )
                 from atomrl.moe.rollout_routing import RoutingReplayContext
 
-                ids = mb["input_ids"]
-                am = mb.get("attention_mask")
-                if am is None:
-                    am = torch.ones_like(ids)
-                packed = pack_sequences(
-                    ids.to(self._device_or_cuda()), am.to(self._device_or_cuda())
-                )
-                mb["_packed"] = packed
-                mb["_padded_seq_len"] = int(ids.shape[1])
+                packed = mb.get("_packed")
+                if packed is None:
+                    ids = mb["input_ids"]
+                    am = mb.get("attention_mask")
+                    if am is None:
+                        am = torch.ones_like(ids)
+                    packed = pack_sequences(
+                        ids.to(self._device_or_cuda()), am.to(self._device_or_cuda())
+                    )
+                    mb["_packed"] = packed
+                    mb["_padded_seq_len"] = int(ids.shape[1])
                 r3_idx, r3_valid = self._packed_rollout_routing(mb, packed)
                 # Both contexts must stay alive through backward so gradient
                 # checkpointing recompute sees the same varlen metadata and the
@@ -330,6 +359,10 @@ class FSDP2Engine(BaseEngine):
                     if not forward_only:
                         loss.backward()
 
+            # Padding micro-batches only keep the collectives aligned; their
+            # rows are copies, so per-row outputs must not grow the batch.
+            if mb.get("_padding_micro_batch"):
+                meta = {k: v for k, v in meta.items() if k != "model_output"}
             output_lst.append(meta)
 
             # verl-aligned (VERL_EMPTY_CACHE_PER_MICRO_BATCH): free the allocator's
@@ -361,17 +394,35 @@ class FSDP2Engine(BaseEngine):
 
         input_ids = micro_batch["input_ids"].to(device)
 
+        capture = None
         packed = micro_batch.get("_packed")
         if packed is not None:
             # Packed (varlen) forward: no pad tokens, exact per-token positions.
-            raw_output = self.module(
-                input_ids=packed.input_ids,
-                position_ids=packed.position_ids,
-                attention_mask=None,
-                use_cache=False,
+            capture_service = getattr(self, "draft_capture_service", None)
+            draft_trainer = getattr(self, "draft_trainer", None)
+            capture_context = (
+                capture_service.capture(packed, micro_batch["draft_loss_mask"])
+                if (
+                    not forward_only
+                    and draft_trainer is not None
+                    and capture_service is not None
+                    and capture_service.enabled
+                )
+                else nullcontext(None)
             )
+            # Hooks exist only for this initial policy forward. In particular,
+            # they are gone before loss/backward can trigger checkpoint recompute.
+            with capture_context as capture:
+                raw_output = self.module(
+                    input_ids=packed.input_ids,
+                    position_ids=packed.position_ids,
+                    attention_mask=None,
+                    use_cache=False,
+                )
             logits = raw_output.logits if hasattr(raw_output, "logits") else raw_output
             model_output = self._prepare_packed_outputs(logits, packed, micro_batch)
+            if capture is not None and capture.batch is not None:
+                model_output["draft_teacher_batch"] = capture.batch
         else:
             attention_mask = micro_batch.get("attention_mask")
             position_ids = micro_batch.get("position_ids")
@@ -387,12 +438,19 @@ class FSDP2Engine(BaseEngine):
 
             model_output = self._prepare_model_outputs(logits, input_ids, micro_batch)
 
-        if loss_function is not None:
-            loss, metrics = loss_function(model_output=model_output, data=micro_batch)
-        else:
-            assert forward_only
-            loss = torch.tensor(0.0, device=device)
-            metrics = {}
+        try:
+            if loss_function is not None:
+                loss, metrics = loss_function(
+                    model_output=model_output, data=micro_batch
+                )
+            else:
+                assert forward_only
+                loss = torch.tensor(0.0, device=device)
+                metrics = {}
+        finally:
+            model_output.pop("draft_teacher_batch", None)
+            if capture is not None:
+                capture.batch = None
 
         # The score-centering head ([mb, S-1, k]) is only needed by the loss;
         # keeping it in the per-step outputs would hold it for every micro.
@@ -419,7 +477,7 @@ class FSDP2Engine(BaseEngine):
         shift_logits = logits[:, :-1].contiguous()
         shift_labels = input_ids[:, 1:].contiguous()
 
-        log_probs = logprobs_from_logits(shift_logits, shift_labels)
+        log_probs = sampled_token_log_probs(shift_logits, shift_labels)
         result: dict[str, torch.Tensor] = {"log_probs": log_probs}
 
         meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}
@@ -439,7 +497,7 @@ class FSDP2Engine(BaseEngine):
         logits: torch.Tensor,
         packed: Any,
         micro_batch: dict[str, Any],
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, Any]:
         """Compute log_probs (and optionally entropy) from packed (flat) logits.
 
         Mirrors :meth:`_prepare_model_outputs` but on the varlen-packed forward,
@@ -606,6 +664,11 @@ class FSDP2Engine(BaseEngine):
                         dummy["response_mask"] = torch.zeros_like(
                             dummy["response_mask"]
                         )
+                    dummy["_padding_micro_batch"] = True
+                    if isinstance(dummy.get("draft_loss_mask"), torch.Tensor):
+                        dummy["draft_loss_mask"] = torch.zeros_like(
+                            dummy["draft_loss_mask"]
+                        )
                     batches.append(dummy)
         return batches
 
@@ -624,7 +687,7 @@ class FSDP2Engine(BaseEngine):
                 for key, val in o["metrics"].items():
                     aggregated_metrics.setdefault(key, []).append(val)
 
-        concat_output: dict[str, torch.Tensor] = {}
+        concat_output: dict[str, Any] = {}
         for key, vals in model_output.items():
             if all(isinstance(v, torch.Tensor) for v in vals):
                 concat_output[key] = torch.cat(vals, dim=0)
@@ -645,32 +708,53 @@ class FSDP2Engine(BaseEngine):
         if self.optimizer is not None:
             self.optimizer.zero_grad(set_to_none=True)
 
-    def optimizer_step(self) -> float:
-        assert self.optimizer is not None
+    def optimizer_grad_norm(self) -> torch.Tensor:
         assert self.module is not None
         clip = self.optimizer_config.clip_grad
 
-        try:
-            grad_norm = fsdp2_clip_grad_norm_(self.module.parameters(), max_norm=clip)
-        except RuntimeError:
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                self.module.parameters(), max_norm=clip
+        if self.uses_fsdp2_cpu_offload_policy:
+            grad_norm = _clip_cpu_sharded_grad_norm_(
+                self.module,
+                clip,
+                torch.device("cuda", torch.cuda.current_device()),
+                self.get_data_parallel_group(),
             )
+        else:
+            try:
+                grad_norm = fsdp2_clip_grad_norm_(
+                    self.module.parameters(), max_norm=clip
+                )
+            except RuntimeError:
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    self.module.parameters(), max_norm=clip
+                )
 
         if isinstance(grad_norm, DTensor):
             grad_norm = grad_norm.full_tensor()
+        return torch.as_tensor(grad_norm)
 
+    def optimizer_apply_step(self) -> None:
+        assert self.optimizer is not None
+        self.optimizer.step()
+
+    def optimizer_step(self) -> float:
+        assert self.optimizer is not None
+        grad_norm = self.optimizer_grad_norm()
         if not torch.isfinite(grad_norm):
             logger.warning("grad_norm is not finite: %s — skipping update", grad_norm)
             self.optimizer.zero_grad(set_to_none=True)
         else:
-            self.optimizer.step()
+            self.optimizer_apply_step()
 
         return grad_norm.item()
 
     def lr_scheduler_step(self) -> float:
         if self.lr_scheduler is not None:
-            self.lr_scheduler.step()
+            draft_trainer = getattr(self, "draft_trainer", None)
+            if draft_trainer is None or getattr(
+                self, "last_optimizer_step_applied", True
+            ):
+                self.lr_scheduler.step()
             return self.lr_scheduler.get_last_lr()[0]
         return 0.0
 
@@ -689,15 +773,23 @@ class FSDP2Engine(BaseEngine):
         if self.module is None:
             return
         if device in ("cuda", "gpu"):
-            if model:
+            if model and not self.uses_fsdp2_cpu_offload_policy:
                 load_fsdp_model_to_gpu(self.module)
-            if optimizer and self.optimizer is not None:
+            if (
+                optimizer
+                and self.optimizer is not None
+                and not self.uses_fsdp2_cpu_offload_policy
+            ):
                 load_fsdp_optimizer(self.optimizer, device)
             gc.collect()
         elif device == "cpu":
-            if model:
+            if model and not self.uses_fsdp2_cpu_offload_policy:
                 offload_fsdp_model_to_cpu(self.module)
-            if optimizer and self.optimizer is not None:
+            if (
+                optimizer
+                and self.optimizer is not None
+                and not self.uses_fsdp2_cpu_offload_policy
+            ):
                 offload_fsdp_optimizer(self.optimizer)
 
     # ------------------------------------------------------------------
@@ -712,7 +804,7 @@ class FSDP2Engine(BaseEngine):
         **kwargs: Any,
     ) -> None:
         assert self.module is not None
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             load_fsdp_model_to_gpu(self.module)
 
         state = {
@@ -732,12 +824,12 @@ class FSDP2Engine(BaseEngine):
         if dist.is_initialized():
             dist.barrier()
 
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
 
     def load_checkpoint(self, local_path: str, **kwargs: Any) -> None:
         assert self.module is not None
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             load_fsdp_model_to_gpu(self.module)
 
         rank = self.rank
@@ -756,7 +848,7 @@ class FSDP2Engine(BaseEngine):
         if dist.is_initialized():
             dist.barrier()
 
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
         if self._is_offload_optimizer and self.optimizer is not None:
             offload_fsdp_optimizer(self.optimizer)
@@ -774,11 +866,28 @@ class FSDP2Engine(BaseEngine):
             default=0,
         )
 
-    def get_per_tensor_param(self, **kwargs):
+    def get_per_tensor_param(self, *, stage_on_gpu: bool = True, **kwargs):
+        """Return named tensors and adapter metadata.
+
+        With FSDP2 CPU offload, GPU staging yields a single-pass iterator
+        to stage one shard at a time. IPC sizes buckets separately via
+        largest_export_tensor_bytes() and passes stage_on_gpu=False to
+        stage CPU shards in the sender.
+        """
         assert self.module is not None
+        if self.uses_fsdp2_cpu_offload_policy:
+            params = self.module.state_dict().items()
+            if not stage_on_gpu:
+                return params, None
+            device = torch.device("cuda", torch.cuda.current_device())
+            # Stage one shard at a time for GPU-mesh collectives. The training
+            # parameter and its optimizer state stay on the CPU.
+            return (
+                (name, param.to(device, non_blocking=True)) for name, param in params
+            ), None
         load_fsdp_model_to_gpu(self.module)
         params = self.module.state_dict()
-        if self._is_offload_param:
+        if self.is_param_offload_enabled:
             offload_fsdp_model_to_cpu(self.module)
         return params.items(), None
 

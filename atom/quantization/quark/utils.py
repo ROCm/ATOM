@@ -159,7 +159,7 @@ def _dequantize_nvfp4_torch(
     """Reference NVFP4 decode in pure torch.
 
     Kept as the CPU path (Triton needs a GPU) and as the oracle the Triton
-    kernel is checked against in ``tests/test_nvfp4_dequant_triton.py``. It
+    kernel is checked against in ``tests/gpu/test_nvfp4_dequant_triton.py``. It
     shares :func:`_check_nvfp4_inputs` and :func:`_nvfp4_global_scale_per_row`
     with the Triton path so the two accept and reject exactly the same inputs --
     a decoder that validates differently depending on the device is a trap.

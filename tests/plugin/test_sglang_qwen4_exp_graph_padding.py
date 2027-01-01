@@ -1161,7 +1161,7 @@ def test_eager_ple_preserves_state_indices_and_acceptance(
     if has_gdn:
         assert md.num_accepted_tokens is accepted
     else:
-        assert md.num_accepted_tokens.tolist() == [1, 1]
+        assert md.num_accepted_tokens.tolist() == [0, 0]
     # Padding must not modify scheduler-owned state indices.
     assert idx.tolist() == [1, 2]
     assert idx_in.tolist() == [0, 3]

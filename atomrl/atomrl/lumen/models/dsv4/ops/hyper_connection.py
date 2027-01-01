@@ -42,6 +42,11 @@ class HCHeadParams(MegatronModule):
 
         for p in [self.hc_head_fn, self.hc_head_base, self.hc_head_scale]:
             p._keep_fp32 = True
+        # Random init as Megatron-LM's DSV4 HC head: zero fn and zero scale would give each other a
+        # zero gradient. fn is Xavier-uniform, scale one, base zero; a loaded checkpoint overwrites them.
+        with torch.no_grad():
+            torch.nn.init.xavier_uniform_(self.hc_head_fn)
+            self.hc_head_scale.fill_(1.0)
 
     def forward(self):
         raise NotImplementedError

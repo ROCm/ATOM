@@ -578,11 +578,12 @@ def test_b7_is_derived_from_the_path_alone(tmp_path, path, line, b7):
     "path", ["tests/test_m.py", "atom/models/m.py", "CMakeLists.txt"]
 )
 def test_every_review_md_check_is_asked_of_a_pr_with_code(tmp_path, path):
-    """REVIEW.md's K1 to K11 for a tests-only PR as for a product one: K4 (a test the
-    CPU lane skips, order-dependent, setting private state) is about tests, and K11
-    (the code is wrong) about any code."""
+    """REVIEW.md's K1 to K13 for a tests-only PR as for a product one: K4 (a test its
+    suite skips, order-dependent, setting private state) and K13 (a test in the wrong
+    suite) are about tests, and K11 (the code is wrong) and K12 (a lint check silenced)
+    about any code."""
     facts = facts_of(tmp_path, {path: "a\n"}, {path: "b\n"})
-    assert {f"K{i}" for i in range(1, 12)} <= set(facts["rules"])
+    assert {f"K{i}" for i in range(1, 14)} <= set(facts["rules"])
     assert "review-md" in facts["families"]
 
 

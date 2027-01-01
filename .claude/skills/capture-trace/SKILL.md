@@ -57,8 +57,9 @@ Pull these out of the user's request; everything except `MODEL` has a sensible d
 TRACE_DIR=/app/logs_claude/traces/<run-name>
 mkdir -p "$TRACE_DIR"
 
-# ATOM_PROFILER_MORE on the server env — not the client.
-ATOM_PROFILER_MORE=0 \
+# ATOM_PROFILER_MORE on the server env — not the client. The image sets
+# ROCPROFILER_REGISTER_ENABLED=0, under which the trace has no GPU kernels.
+ROCPROFILER_REGISTER_ENABLED=1 ATOM_PROFILER_MORE=0 \
   bash /app/ATOM/scripts/start_atom_server.sh \
     "$MODEL" "$TP" 8000 \
     --torch-profiler-dir "$TRACE_DIR" \
@@ -157,12 +158,12 @@ ATOM annotates the critical path with `torch.profiler.record_function`. The **ki
 | `dummy_decode[...]` | **DP-sync dummy** (idle rank keeps the MoE collective aligned) |
 | `dummy_eager_decode[...]` | DP-sync dummy, forced eager |
 | `dummy_prefill[...]` | DP-sync dummy in a prefilling group |
-| `propose_eagle[i/k tok= bs=<real>/<pad> (graph)]` | eagle/MTP draft step `i` of `k` |
+| `propose_eagle[i/k tok= bs=<real>/<pad> (graph) (sampled<i>)]` | eagle/MTP draft step `i` of `k` |
 | `propose_dspark[bs=<real>/<pad> T= (graph)]` | DSpark block draft (one parallel pass) |
 | `draft_kv[bs= tok=]` | DSpark rolling-window KV write, after every target forward |
 | `dspark_sched[bs=]` | DSpark confidence-schedule ell computation |
 
-Every drafter's propose pass shares the `propose_` prefix, so one grep covers all flavors; `draft_kv` and `dspark_sched` keep their own names because neither is a propose. The `/<pad>` field marks a pass that *can* pad — eagle's step 0 cannot, so it carries no field at all — and padding actually happened only when the two numbers differ (`bs=44/44` is a pass that declined). The trailing ` graph` is the one that appears only on a replay, which makes "did the draft get into a graph" a grep rather than an inference.
+Every drafter's propose pass shares the `propose_` prefix, so one grep covers all flavors; `draft_kv` and `dspark_sched` keep their own names because neither is a propose. The `/<pad>` field marks a pass that *can* pad — eagle's step 0 cannot, so it carries no field at all — and padding actually happened only when the two numbers differ (`bs=44/44` is a pass that declined). The ` graph` after `bs=` (a pass variant such as ` sampled1` may follow it) is the one that appears only on a replay, which makes "did the draft get into a graph" a grep rather than an inference.
 
 `bs` and `tok` are different counts on purpose: `bs` is sequences, `tok` the rows of that particular forward. An eagle step 0 runs the whole token stream while steps 1+ run one row per sequence, and the draft's shape-driven JIT tracks `tok`.
 

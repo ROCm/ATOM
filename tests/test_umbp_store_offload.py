@@ -441,6 +441,7 @@ def test_umbp_pool_with_a_share_stays_the_pool():
         ({"share_ratio": 0, "placement": "shared"}, "belong to the shared pool"),
         ({"share_ratio": 0, "fetch": False}, "belong to the shared pool"),
         ({"share_ratio": 0, "namespace": "x"}, "belong to the shared pool"),
+        ({"share_ratio": 0, "store": "dram"}, "belong to the shared pool"),
         ({"share_ratio": 0.5, "chunk_tokens": 256}, "belong to the host-memory"),
         ({"share_ratio": 0.5, "load_pool_mib": 8}, "belong to the host-memory"),
         ({"chunk_tokens": 256}, "belong to the host-memory"),

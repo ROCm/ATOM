@@ -4,7 +4,6 @@
 """Exercise real subprocess/HTTP cleanup without loading an engine or GPU."""
 
 import json
-import os
 import shlex
 import signal
 import subprocess
@@ -15,6 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from wait_helpers import WAIT_S
+
+from atom.benchmarks.results.lifecycle import stop_group
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -41,8 +43,8 @@ def test_replay_profiler_window_and_cleanup(tmp_path, mode):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             # The success replay's last step: it ends once the profiler window
-            # has closed, or after 5 s if nothing closes it before its end.
-            stopped_before_the_replay_ended.append(stopped.wait(5))
+            # has closed, or after WAIT_S if nothing closes it before its end.
+            stopped_before_the_replay_ended.append(stopped.wait(WAIT_S))
             self.send_response(200)
             self.end_headers()
             self.wfile.write(b"{}")
@@ -84,9 +86,14 @@ def test_replay_profiler_window_and_cleanup(tmp_path, mode):
         )
         + (
             f"urllib.request.urlopen('http://127.0.0.1:{server.server_port}/', "
-            "timeout=30).read()\n"
+            f"timeout={2 * WAIT_S}).read()\n"
             if mode == "success"
-            else "time.sleep(0.8)\n"
+            # A cancelled replay runs until the cancel ends it.
+            else (
+                f"time.sleep({2 * WAIT_S})\n"
+                if mode in ("cancel", "shell_cancel")
+                else "time.sleep(0.8)\n"
+            )
         )
         + f"sys.exit({17 if mode == 'client_failure' else 0})\n"
     )
@@ -115,28 +122,13 @@ def test_replay_profiler_window_and_cleanup(tmp_path, mode):
     )
     try:
         if mode == "cancel":
-            assert started.wait(5)
+            assert started.wait(WAIT_S)
             process.send_signal(signal.SIGTERM)
         elif mode == "shell_cancel":
-            assert started.wait(5)
-            cleanup = subprocess.run(
-                [
-                    "bash",
-                    "-c",
-                    "source .github/scripts/benchmark_bundle.sh; stop_benchmark_client",
-                ],
-                cwd=ROOT,
-                env={
-                    **os.environ,
-                    "CLIENT_PID": str(process.pid),
-                    "ENABLE_TORCH_PROFILER": "1",
-                },
-                capture_output=True,
-                timeout=8,
-                check=False,
-            )
-            assert cleanup.returncode == 0, cleanup.stderr
-        stdout, stderr = process.communicate(timeout=10)
+            assert started.wait(WAIT_S)
+            # The bundle owner's stop of a session, with the profiler grace.
+            stop_group(process.pid, 135)
+        stdout, stderr = process.communicate(timeout=WAIT_S)
         data = json.loads(report.read_text())
         paths = [path for path, _ in calls]
         if mode == "no_phase":

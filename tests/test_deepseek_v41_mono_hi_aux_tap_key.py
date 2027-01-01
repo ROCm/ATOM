@@ -4,7 +4,8 @@
 """The DSpark aux taps under the hi runtime's sharded residual: ``HiLayers._key`` gives the tap layers, and only them, a
 program of their own (``window_layer_blocks(full_r_a=True)``: R_A whole) at the widths where the hi runtime's
 ``layer.residual_layout`` says "sharded"; replicated, every key is the plain one. The keys are pure Python
-(``hi_compose``); the hi layer needs FlyDSL and the GPU stack (its test skips without them).
+(``hi_compose``); the hi layer needs FlyDSL and aiter, and its test is in
+tests/compile_only/test_deepseek_v41_mono_hi_aux_tap_key.py, which imports `_layers` from here.
 """
 
 import inspect
@@ -13,7 +14,6 @@ import types
 
 import pytest
 from aiter_stub import atom_without_aiter
-from conftest import require_gpu_stack
 
 from atom.models.deepseek_v41.mono import hi_compose
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -83,25 +83,6 @@ def test_keys_differ_only_for_the_taps(name, layout):
 
 def test_program_takes_the_tap():
     assert "full_r_a" in inspect.signature(hi_compose.HiPrograms._program).parameters
-
-
-def test_hi_layer_takes_full_r_a():
-    """Where FlyDSL and the GPU stack run: the hi runtime's ``window_layer_blocks`` takes ``full_r_a`` and
-    ``residual_layout`` leaves 1 row replicated under "auto"."""
-    require_gpu_stack("flydsl")
-    pytest.importorskip(
-        "aiter"
-    )  # (the hi device code re-exports atom.mono.device's primitives)
-    from atom.models.deepseek_v41.mono.hi.v41 import layer as L
-
-    assert "full_r_a" in inspect.signature(L.window_layer_blocks).parameters
-    # (RESIDUAL "auto", the schedules' default; the same at every served TP size)
-    for tp in (2, 4, 8):
-        assert L.residual_layout(tp, rows=6) == "sharded"
-        assert L.residual_layout(tp, rows=1) == "replicated"
-    m = _layers(L)
-    assert m._key(37, 6)[-1] == "full_r_a"
-    assert m._key(36, 6)[-1] is False and m._key(37, 1)[-1] is False
 
 
 def test_first_served_step_writes_the_taps(monkeypatch):

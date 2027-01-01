@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from atom.config import DCPConfig
+from atom.config import DCPConfig, is_muse_spark_hf
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.distributed.ulysses_sp import attn_head_shard_size
 from atom.model_engine.page_unit_checkpoint import (
@@ -121,6 +121,10 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
 
+    def recapture_block_reason(self) -> str | None:
+        """Return a reason if this builder's state cannot be recaptured in place."""
+        return None
+
     @abstractmethod
     def __init__(self, block_size: int) -> None:
         """Create the builder, remember some configuration and parameters."""
@@ -170,10 +174,12 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
 
     def query_lengths(
         self, batch: ScheduledBatch, is_prefill: bool, running_tokens: int
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         """The query lengths a step's query layout lays out
-        (`prepare_query_metadata`): its scheduled requests'."""
-        return np.asarray(batch.num_scheduled_tokens[: batch.total_seqs_num], np.int32)
+        (`prepare_query_metadata`), and whether they are padding alone: its
+        scheduled requests', no padding."""
+        lengths = batch.num_scheduled_tokens[: batch.total_seqs_num]
+        return np.asarray(lengths, np.int32), False
 
     def commit_speculative_state(self, metadata, last_token_indices):
         """Commit accepted target rows before draft reads and state checkpoints.
@@ -257,7 +263,9 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         most ignore `only_update` / `num_reject_tokens`.
 
         Returns per-forward metadata the caller installs on `attn_metadata`;
-        `{}` when the backend mutates it in place.
+        `{}` when the backend mutates it in place. A returned `slot_mapping` is
+        each row's KV write slot for the step's draft token, `PAD_SLOT_ID` on
+        every row from `bs` on, and is installed as it is.
         """
         raise NotImplementedError
 
@@ -452,6 +460,13 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
                 f"{type(self).__name__} does not implement PAGE-backed state copy"
             )
 
+    def execute_swa_window_copies(self, store_ops, restore_ops) -> None:
+        """Copy SWA windows between the window pool's pages and PAGE units. Only the dense builder with the window pool has any."""
+        if store_ops or restore_ops:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not implement SWA window checkpoints"
+            )
+
     def reserve_checkpoint_descriptors(self, descriptor_slots) -> None:
         """Allocate staging for out-of-band copy slots before serving.
 
@@ -583,6 +598,20 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        """Whether live pools exist outside the runner's shared paged buffer."""
+        return False
+
+    @property
+    def kv_release_refusal(self) -> str | None:
+        """Why a KV release must keep this builder's memory resident, if it must."""
+        return None
+
+    def clear_private_kv_pools(self) -> None:
+        """Restore a live private pool to its initial contents on rollout reset."""
+        self.reset_cache_after_capture()
+
     def release_kv_pools(self) -> None:
         """Drop the backing of every pool this builder holds, keeping the
         declarations. A rollout sleep frees the runner's paged buffer, and a
@@ -628,6 +657,35 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         return
 
 
+def block_table_width(max_model_len: int, block_size: int, block_ratio: int) -> int:
+    """Scheduler-block columns of a block table covering ``max_model_len`` tokens.
+
+    ``block_size`` is the backend's page (kernel page) and each scheduler block
+    expands to ``block_ratio`` backend pages, so the columns must round **up**:
+    ``floor(ceil(max_model_len / block_size) / block_ratio)`` leaves the
+    expanded page table one scheduler block short whenever the page count is
+    not a multiple of ``block_ratio``.
+    """
+    pages = (max_model_len + block_size - 1) // block_size
+    return (pages + block_ratio - 1) // block_ratio
+
+
+def block_table_columns(
+    max_model_len: int, block_size: int, block_ratio: int, hf_config
+) -> int:
+    """``block_tables`` buffer width for this model.
+
+    The ceil-rounded width is applied to Muse Spark only, whose expanded kernel
+    page table must cover ``max_model_len`` for the FlyDSL/Muse attention path;
+    every other model keeps the existing floor width so buffer shapes, hashes
+    and CUDA-graph layouts are unchanged (``block_ratio == 1`` is identical
+    either way)."""
+    pages = (max_model_len + block_size - 1) // block_size
+    if is_muse_spark_hf(hf_config):
+        return block_table_width(max_model_len, block_size, block_ratio)
+    return pages // block_ratio
+
+
 class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic[T]):
     def __init__(self, model_runner):
         self.model_runner = model_runner
@@ -666,7 +724,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             config.max_model_len + self.block_size - 1
         ) // self.block_size
         # Width of every `block_tables` buffer, and of anything gathered from one.
-        self.block_table_cols = self.max_num_blocks_per_seq // self.block_ratio
+        self.block_table_cols = block_table_columns(
+            config.max_model_len, self.block_size, self.block_ratio, hf_config
+        )
         # Per-rank attention head count. EagleProposer._propose's mid-step path reads
         # this to gate the `do_attn_metadata_update` branch. Subclasses that
         # need a kernel-minimum-padded count set `self.padded_num_attention_heads`
@@ -1206,6 +1266,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         running_bs: int,
         running_tokens: int,
         decode_ubatch_slices: tuple[UBatchSlice, ...] | None = None,
+        is_padding: bool = False,
     ) -> dict[str, int]:
         """Stage the query-side metadata of ``lengths`` (each scheduled
         request's query tokens): what depends on the query layout alone, and
@@ -1213,7 +1274,8 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         `prepare_prefill` / `prepare_decode`.
 
         `cu_seqlens_q`, the token -> request map (`batch_id_per_q_token`, out
-        to `running_tokens`, `-1` past the scheduled tokens), and a split
+        to `running_tokens`, `-1` past the scheduled tokens, and for all of
+        them with ``is_padding``, see `build_query_layout`), and a split
         decode's token order (`decode_ubatch_token_order`) with each
         micro-batch's scheduled tokens. Returns each staged buffer's count:
         `prepare_model` publishes them with the token inputs, everything else
@@ -1226,6 +1288,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             running_tokens,
             cu_seqlens_q=var["cu_seqlens_q"].np,
             batch_ids=var["batch_id_per_q_token"].np,
+            is_padding=is_padding,
         )
         counts = {
             "cu_seqlens_q": running_bs + 1,
@@ -1420,6 +1483,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
                 ub.running_tokens,
                 cu_seqlens_q=var[f"{prefix}cu_seqlens_q"].np,
                 batch_ids=var[f"{prefix}batch_id_per_q_token"].np,
+                is_padding=ub_batch.is_padding,
             )
             group.set_counts(
                 {
@@ -1529,10 +1593,11 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
 
     def query_lengths(
         self, batch: ScheduledBatch, is_prefill: bool, running_tokens: int
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, bool]:
         # A prefill with no request lays out its padding request.
         if is_prefill and not batch.total_seqs_num:
-            return self.prefill_batch(batch, running_tokens).seqlens_q
+            padding = self.prefill_batch(batch, running_tokens)
+            return padding.seqlens_q, padding.is_padding
         return super().query_lengths(batch, is_prefill, running_tokens)
 
     def prefill_batch(self, batch: ScheduledBatch, running_tokens: int) -> PrefillBatch:
@@ -1722,6 +1787,10 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         if state_ops.checkpoint_stores or state_ops.checkpoint_restores:
             owner.execute_paged_state_copies(
                 state_ops.checkpoint_stores, state_ops.checkpoint_restores
+            )
+        if state_ops.window_stores or state_ops.window_restores:
+            self.execute_swa_window_copies(
+                state_ops.window_stores, state_ops.window_restores
             )
         if state_ops.block_copies:
             self.copy_paged_blocks(state_ops.block_copies)

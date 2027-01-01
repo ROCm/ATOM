@@ -2043,6 +2043,7 @@ build_torch_profiler_args() {
   (( ATOMESH_TORCH_PROFILE_DURATION > 0 )) || return 0
   local dir="${RUN_DIR}/torch_traces/${log_name}"
   mkdir -p "${dir}"
+  export ROCPROFILER_REGISTER_ENABLED=1
   out_args=(--torch-profiler-dir "${dir}")
 }
 

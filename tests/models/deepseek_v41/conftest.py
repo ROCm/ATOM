@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import require_gpu_stack
+from conftest import atom_config_double
 
-from atom.model_ops.deepseek_v41.fused_route import FusedRoute
+from atom.config import use_custom_atom_config
 
 from .reference import load_reference
 
@@ -27,8 +27,8 @@ def reference():
 
 @pytest.fixture
 def linear_modules(monkeypatch):
-    """ATOM's real linear module, on a fake 4-rank TP group a test resizes."""
-    require_gpu_stack("aiter", reason="ATOM's linear module is AITER-backed")
+    """ATOM's real linear module (AITER-backed: GPU suite only), on a fake
+    4-rank TP group a test resizes."""
     from atom.model_ops import linear
 
     group = SimpleNamespace(rank_in_group=0, world_size=4)
@@ -47,10 +47,8 @@ def per_channel_config(linear_modules):
 
 @pytest.fixture
 def single_rank(monkeypatch):
-    # Every module patched here reaches AITER, so a test that asks for this
-    # fixture cannot run without it; say so as a skip rather than letting the
-    # import fail during setup.
-    require_gpu_stack("aiter", reason="the patched layers are AITER-backed")
+    # Every module patched here reaches AITER: only a GPU-suite test asks for
+    # this fixture.
     from atom.model_ops import embed_head, layernorm, linear
     from atom.model_ops import moe as fused_moe
     from atom.models.deepseek_v41 import attention, model
@@ -78,17 +76,29 @@ def single_rank(monkeypatch):
 
 
 @pytest.fixture
-def unallocated_moe(monkeypatch):
+def engine_config():
+    """The engine-wide config the model's constructors read
+    (`get_current_atom_config`: the draft's EPLB slots, the indexer's cache
+    layout), for builds made outside an engine: a `Config` stand-in at its
+    defaults, current for this test only."""
+    with use_custom_atom_config(atom_config_double()) as config:
+        yield config
+
+
+@pytest.fixture
+def unallocated_moe(monkeypatch, engine_config):
     """Build the real model, Block, DraftBlock and V4.1 MoE constructors.
 
     Stubbed out is only what needs a GPU or a checkpoint: weight allocation,
     attention, and V4's `MoE.__init__` -- the last replaced by a recorder, so
     what the V4.1 layer passes down to V4 is readable as plain attributes.
     A test that wants a constructor exercised for real must not find it here.
+    The engine config they read is `engine_config`'s.
     """
     from torch import nn
 
     from atom.config import get_hf_config
+    from atom.model_ops.deepseek_v41.fused_route import FusedRoute, PlacedTopk
     from atom.models.deepseek_v4 import MoE as V4MoE
     from atom.models.deepseek_v41 import dspark, model, multimodal
 
@@ -140,6 +150,7 @@ def unallocated_moe(monkeypatch):
     # the one-launch routing kernel reads the experts' FusedMoE layout, which
     # the recorder's unallocated experts do not have: no layer routes by it
     monkeypatch.setattr(FusedRoute, "for_layer", staticmethod(lambda *a, **k: None))
+    monkeypatch.setattr(PlacedTopk, "for_layer", staticmethod(lambda *a, **k: None))
 
     hf = get_hf_config(str(FIXTURES))
     hf.engram_layer_ids = ()
@@ -147,7 +158,7 @@ def unallocated_moe(monkeypatch):
 
 
 @pytest.fixture
-def build_v41(unallocated_moe, monkeypatch):
+def build_v41(unallocated_moe):
     """Build one V4.1 entry point by name, on the meta device.
 
     All three are here because the model is reachable three ways and each
@@ -158,15 +169,6 @@ def build_v41(unallocated_moe, monkeypatch):
 
     from atom.config import DSparkConfig
     from atom.models.deepseek_v41 import dspark, model, runtime
-
-    # ForCausalLM.__init__ reads the engine config to decide whether to
-    # register the fused-indexer cos|sin table. These builds have no engine.
-    # Only NATURAL allocates it, so an unset layout skips the table.
-    monkeypatch.setattr(
-        model,
-        "get_current_atom_config",
-        lambda: SimpleNamespace(index_cache_layout=None),
-    )
 
     hf = unallocated_moe
 

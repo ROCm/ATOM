@@ -135,18 +135,21 @@ async def ensure_async_iterator(iterable):
     if hasattr(iterable, "__aiter__"):
         async for item in iterable:
             yield item
+            del item
     else:
         for item in iterable:
             yield item
+            del item
 
 
 def check_bucket_version(metadata: dict, expected_version: int | None) -> None:
     """Reject buckets that do not belong to the sync the receiver was told to expect.
 
-    Equality, not monotonicity: ``_sync_weights_ipc`` runs more than once per
-    ``global_step`` (main loop, the pre-rollout refresh when the engine was
-    sleeping, and the first sync after resume), so the same version
-    legitimately repeats. This mirrors the RDMA path's per-header check.
+    Equality only: every bucket must carry the version this sync was started
+    for, as the RDMA path checks each header. Ordering is the receiver's job,
+    not this check's: ``ATOMRayServer`` refuses a version at or below the one
+    it serves before the first bucket arrives, so a version never repeats
+    there.
 
     ``expected_version=None`` disables the check, which is what keeps senders
     that predate the version field working.
@@ -157,6 +160,14 @@ def check_bucket_version(metadata: dict, expected_version: int | None) -> None:
     if version is None or int(version) != int(expected_version):
         raise RuntimeError(
             f"IPC weight version mismatch: expected {expected_version}, got {version!r}"
+        )
+
+
+def check_bucket_scope(metadata: dict, expected_scope: str) -> None:
+    scope = metadata.get("scope", "policy")
+    if scope != expected_scope:
+        raise RuntimeError(
+            f"IPC weight scope mismatch: expected {expected_scope!r}, got {scope!r}"
         )
 
 
@@ -208,6 +219,8 @@ class BucketedWeightSender:
         bucket_size_mb: int = 512,
         use_shm: bool = False,
         version: int | None = None,
+        scope: str = "policy",
+        expected_names: Iterable[str] | None = None,
         min_bucket_bytes: int = 0,
         gc_collect: bool = False,
         double_buffer: bool = True,
@@ -222,6 +235,17 @@ class BucketedWeightSender:
         self.bucket_size = max(int(bucket_size_mb) << 20, int(min_bucket_bytes))
         self.use_shm = use_shm
         self.version = version
+        if scope not in {"policy", "draft"}:
+            raise ValueError(f"invalid weight scope {scope!r}")
+        self.scope = scope
+        self.expected_names = (
+            tuple(str(name) for name in expected_names)
+            if expected_names is not None
+            else None
+        )
+        if self.scope == "draft" and self.expected_names is None:
+            raise ValueError("draft weight sender requires expected_names")
+        self._first_bucket = True
         self.gc_collect = gc_collect
         self.double_buffer = double_buffer
         self.num_slots = 2 if double_buffer else 1
@@ -249,9 +273,16 @@ class BucketedWeightSender:
         feeds straight to ``rebuild_ipc``. Per-bucket also matches the RDMA
         path, where every header carries the version.
         """
-        message = {"bucket_meta": bucket_meta, "is_last": is_last}
+        message = {
+            "bucket_meta": bucket_meta,
+            "is_last": is_last,
+            "scope": self.scope,
+        }
         if self.version is not None:
             message["version"] = int(self.version)
+        if self._first_bucket and self.expected_names is not None:
+            message["expected_names"] = list(self.expected_names)
+        self._first_bucket = False
         if ack_early:
             message["ack_early"] = True
         return message
@@ -269,6 +300,7 @@ class BucketedWeightSender:
             "bytes": 0,
         }
         self._slot = 0
+        self._first_bucket = True
 
         def _flush(meta: dict, is_last: bool) -> None:
             t0 = time.perf_counter()
@@ -307,10 +339,9 @@ class BucketedWeightSender:
                         f"bucket size; increase update_weights_bucket_megabytes "
                         f"({self.bucket_size_mb} MB)."
                     )
-                    t0 = time.perf_counter()
                     self._direct_send_large_weight(name, weight)
-                    st["ack_s"] += time.perf_counter() - t0
                     st["direct"] += 1
+                    del name, weight
                     continue
 
                 start = self._slot * self.bucket_size + offset
@@ -325,6 +356,7 @@ class BucketedWeightSender:
                     weight.view(-1).view(torch.uint8), non_blocking=True
                 )
                 offset += weight.nbytes
+                del name, weight
 
             _flush(bucket_meta, True)
         finally:
@@ -389,6 +421,11 @@ class BucketedWeightSender:
         )
 
     def _direct_send_large_weight(self, name: str, weight: torch.Tensor) -> None:
+        # A first or consecutive oversized tensor bypasses _flush's fence.
+        t0 = time.perf_counter()
+        torch.cuda.synchronize(weight.device)
+        t1 = time.perf_counter()
+        self.stats["sync_s"] += t1 - t0
         handle = reduce_tensor(weight)
         bucket_meta: dict[str, TensorMetadata] = {
             name: {
@@ -401,6 +438,7 @@ class BucketedWeightSender:
         }
         self.socket.send_pyobj(self._control(bucket_meta, False))
         self.socket.recv()
+        self.stats["ack_s"] += time.perf_counter() - t1
 
 
 class BucketedWeightReceiver:
@@ -412,11 +450,13 @@ class BucketedWeightReceiver:
         device: torch.device,
         use_shm: bool = False,
         expected_version: int | None = None,
+        expected_scope: str = "policy",
     ):
         self.zmq_handle = zmq_handle
         self.device = device
         self.use_shm = use_shm
         self.expected_version = expected_version
+        self.expected_scope = expected_scope
 
         self.zmq_context = zmq.Context.instance()
         self.socket = None
@@ -448,6 +488,7 @@ class BucketedWeightReceiver:
                 metadata = self.socket.recv_pyobj()
                 st["wait_s"] += time.perf_counter() - t0
                 check_bucket_version(metadata, self.expected_version)
+                check_bucket_scope(metadata, self.expected_scope)
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
                     shape, dtype, offset, handle = (

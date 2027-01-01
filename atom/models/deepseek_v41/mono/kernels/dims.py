@@ -57,7 +57,7 @@ MOE_PAD = 128
 # (``linear.fp8_group32_k_pad_align``: TP8's 288 stored as 320): the kernels read
 # that stride (``Dims.sh_stored``) and compute the share alone (``sh_inter``).
 # Must equal ``linear.GROUP32_FP8_K_ALIGN`` (this module stays free of AITER;
-# tests/test_fp8_group32_k_pad_pair.py holds the two equal)
+# tests/gpu/test_fp8_group32_k_pad_pair.py holds the two equal)
 SHARED_PAD = 64
 ROWS = 16  # GEMV rows a task
 WOA_ROWS = 32  # a wo_a task's rows: one FP8 group of y

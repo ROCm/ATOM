@@ -179,6 +179,28 @@ def abi_for(key: K2Build) -> KernelAbi:
     return ABI_POST if key.mla_post else ABI
 
 
+# K2's hand-offs between its stages, each the same sums (only the round trips
+# between them move):
+# - every pass's pairs in one poll: the route's RLOGP and ROUTE, the AttnRes
+#   and final reduces, lnorm (``k2b.stage_lnorm``; ``ranks.sum_partials_batch``)
+# - the router's K parts to every rank's RLOGP, added by the route
+#   (``k2b.route_logits``): no part-to-part hop
+# - lnorm's sums of squares from the owner beside LATG (LSQ): no hop between
+#   a rank's lnorm tasks
+# - where ``k2b.latq_first`` (bf16 planes, up to ``k2b.LATQ_FIRST_ROWS`` rows)
+#   the latent gathered before the route is waited for (``k2b.load_latq``; the
+#   route's bitmaps past the latent's LDS, ``k2b.mask_lds``)
+# - two of the latent's gather passes a poll (``k2b.LATQ_BATCH``)
+# - where ``k2b.yield_pays`` (bf16 planes), the shared gate/up stages x once
+#   this rank's router and latent tasks multiplied theirs (ESTG,
+#   ``k2b.early_compute``)
+# Measured against K2 without them (8 ranks, K4, C12-weighted, bf16 planes):
+# -1.29% K2 for the first four, -0.31% more for the last two together with x
+# staged ahead (since replaced by main's LDS-DMA staging). The latent first
+# and the yield did not pay on FP8 planes at S15 (``k2b.latq_first``,
+# ``k2b.yield_pays``), so FP8 builds keep main's order there.
+
+
 def peer_layout(s) -> PeerLayout:
     """K2a's AR and DG regions, then K2b's, every one put into by the TP
     ranks."""
@@ -377,13 +399,12 @@ def _body(
         "xrdy",
         "sgu",
         "h",
-        "rpart",
         "lpart",
         "route",
         "ugf",
-        "lmsq",
         "lnrdy",
         "shrdy",
+        "estg",
     ):
         c[region] = sreg(scratch, lay[region][0], region)
     if const_expr(key.mla_post):
@@ -435,12 +456,19 @@ def _body(
         stamp(on, tls, tid, 2)
     # ---- the routed experts
     # the route table first: its bitmaps share LDS with the latent
-    # (``k2b.mask_lds``)
+    # (``k2b.mask_lds``); ``latq_first``: the latent, which lands before
+    # the route, gathered while the route is still coming
     enter_stage("k2.ug")
-    nu = k2b.load_route(c)
-    stamp(on, tls, tid, 11)
-    k2b.load_latq(c)
-    stamp(on, tls, tid, 12)
+    if const_expr(k2b.latq_first(s, key.w8)):
+        k2b.load_latq(c)
+        stamp(on, tls, tid, 12)
+        nu = k2b.load_route(c)
+        stamp(on, tls, tid, 11)
+    else:
+        nu = k2b.load_route(c)
+        stamp(on, tls, tid, 11)
+        k2b.load_latq(c)
+        stamp(on, tls, tid, 12)
     k2b.run_ug(c, bid, nu)
     stamp(on, tls, tid, 3)
     # the shared SiTU after ug, on the shared down's CTAs: only the shared
@@ -510,6 +538,7 @@ def build(key: K2Build):
     plain_lay = plain_layout(key)
     play = peer_layout(s)
     RouteLds = k2b.route_lds(s)
+    latq_first = k2b.latq_first(s, key.w8)
 
     @fx.struct
     class EarlyLds:
@@ -553,7 +582,7 @@ def build(key: K2Build):
             attn: AttnLds
             ug: k2b.ug_lds(s)
             down: k2b.down_lds(s)
-            rmask: k2b.mask_lds(s)
+            rmask: k2b.mask_lds(s, latq_first)
             rsel: k2b.RouteSelLds
             post: PostLds
 
@@ -566,7 +595,7 @@ def build(key: K2Build):
             attn: AttnLds
             ug: k2b.ug_lds(s)
             down: k2b.down_lds(s)
-            rmask: k2b.mask_lds(s)
+            rmask: k2b.mask_lds(s, latq_first)
             rsel: k2b.RouteSelLds
 
     keyed = key_tuple(key, _SOURCES)

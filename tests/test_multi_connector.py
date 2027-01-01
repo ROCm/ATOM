@@ -28,6 +28,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     SaveOperationId,
 )
+from atom.model_engine.kv_block_pool import KVPoolMemory
 
 # ---------------------------------------------------------------------------
 # Mock sub-connectors
@@ -38,6 +39,8 @@ class FakeSchedSub:
     """Scheduler-side sub-connector mock."""
 
     cancels_undispatched_loads = False
+    blocked_head_walk = None  # FIFO admission, as `KVConnectorSchedulerBase`
+    runs_no_prefill = None
 
     def make_block_pool(self, config, num_blocks, **kwargs):
         return None  # keeps ATOM's own pool, as `KVConnectorSchedulerBase` does
@@ -47,6 +50,9 @@ class FakeSchedSub:
 
     def lookup_would_defer(self, seq):
         return False
+
+    def take_aborted_waiting(self):
+        return []  # aborts nothing in place, as `KVConnectorSchedulerBase`
 
     def __init__(
         self,
@@ -348,6 +354,15 @@ def test_pd_winner_inheriting_the_base_default_is_never_cancelled(monkeypatch):
     assert scheduler._load_winner[seq.id] is pd
     assert scheduler.cancel_undispatched_load(seq) is False
     assert scheduler._load_winner[seq.id] is pd
+
+
+def test_requests_any_sub_aborted_in_place_are_reported():
+    """`multi` forwards every sub's record of the waiting requests it aborted
+    in place (`take_aborted_waiting`), which the scheduler reads."""
+    pd, offload = FakeSchedSub(is_producer=True), FakeSchedSub(is_offload=True)
+    pd.take_aborted_waiting = lambda: ["a", "b"]
+    offload.take_aborted_waiting = lambda: ["c"]
+    assert _sched([pd, offload]).take_aborted_waiting() == ["a", "b", "c"]
 
 
 def test_state_is_supplied_when_any_sub_supplies_it():
@@ -1257,7 +1272,24 @@ class _PoolProvider:
         return ("pool", num_blocks, kwargs.get("reserve_null_block"))
 
     def kv_pool_memory(self, config, rank):
-        return ("memory", rank)
+        return _PoolMemory(rank)
+
+
+class _PoolMemory(KVPoolMemory):
+    def __init__(self, rank):
+        self.rank = rank
+
+    def allocate(self, nbytes, device):
+        raise AssertionError("not allocated here")
+
+
+class _TransportOnlyMemory:
+    """A sub that offers pool memory only so it can move it, as moriio fabric does."""
+
+    def kv_pool_memory(self, config, rank):
+        memory = _PoolMemory(rank)
+        memory.transport_only = True
+        return memory
 
 
 def test_the_one_pool_provider_supplies_the_pool_and_its_memory():
@@ -1268,7 +1300,7 @@ def test_the_one_pool_provider_supplies_the_pool_and_its_memory():
         True,
     )
     worker = _worker([FakeWorkerSub(), _PoolProvider()])
-    assert worker.kv_pool_memory(None, 3) == ("memory", 3)
+    assert worker.kv_pool_memory(None, 3).rank == 3
     assert _sched([FakeSchedSub()]).make_block_pool(None, 8) is None
     assert _worker([FakeWorkerSub()]).kv_pool_memory(None, 0) is None
 
@@ -1278,3 +1310,19 @@ def test_two_pool_providers_are_refused():
         _sched([_PoolProvider(), _PoolProvider()]).make_block_pool(None, 8)
     with pytest.raises(ValueError, match="at most one"):
         _worker([_PoolProvider(), _PoolProvider()]).kv_pool_memory(None, 0)
+
+
+def test_a_transport_only_memory_gives_way_to_the_pool_provider():
+    alone = _worker([_TransportOnlyMemory()]).kv_pool_memory(None, 0)
+    assert alone.transport_only
+    worker = _worker([_TransportOnlyMemory(), _PoolProvider()])
+    assert not worker.kv_pool_memory(None, 0).transport_only
+    assert (
+        not _worker([_PoolProvider(), _TransportOnlyMemory()])
+        .kv_pool_memory(None, 0)
+        .transport_only
+    )
+    with pytest.raises(ValueError, match="at most one"):
+        _worker([_TransportOnlyMemory(), _TransportOnlyMemory()]).kv_pool_memory(
+            None, 0
+        )

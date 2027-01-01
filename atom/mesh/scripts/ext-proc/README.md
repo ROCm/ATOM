@@ -27,10 +27,9 @@ Set `ATOM_SOURCE_REPO` to your fork if needed. The Dockerfile clones that reposi
 so `ATOM_SOURCE_REF` must exist there; uncommitted local changes are not included.
 The build image must provide `protoc` (`protobuf-compiler` on Debian/Ubuntu).
 
-You can also use `-f docker/Dockerfile` with the same arguments. Retain any
-base-image or GPU-architecture arguments required by your environment. To skip
-AITER kernel precompilation, add `--build-arg PREBUILD_KERNELS=0`; kernels will
-compile when needed at runtime.
+Retain any base-image or GPU-architecture arguments required by your environment.
+To skip AITER kernel precompilation, add `--build-arg PREBUILD_KERNELS=0`; kernels
+will compile when needed at runtime.
 
 ## Start Services
 

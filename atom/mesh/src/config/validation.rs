@@ -135,6 +135,7 @@ impl ConfigValidator {
         Self::validate_mode(&config.mode)?;
         Self::validate_encode(config)?;
         Self::validate_policy(&config.policy)?;
+        config.session_affinity.validate()?;
         Self::validate_server_settings(config)?;
 
         if let Some(metrics) = &config.metrics {
@@ -235,7 +236,7 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::LeastLoad { .. } => {}
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -244,6 +245,28 @@ impl ConfigValidator {
                     field: "dp_sticky_rebalance_factor".to_string(),
                     value: factor.to_string(),
                     reason: "Must be a finite number >= 1.0".to_string(),
+                });
+            }
+            PolicyConfig::DpSticky {
+                migrate_gap: Some(0),
+                ..
+            } => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_migrate_gap".to_string(),
+                    value: "0".to_string(),
+                    reason: "Must be >= 1 (unset never moves a session)".to_string(),
+                });
+            }
+            PolicyConfig::DpSticky {
+                migrate_gap: None,
+                migrate_prefix_tokens: Some(tokens),
+                ..
+            } => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_migrate_prefix_tokens".to_string(),
+                    value: tokens.to_string(),
+                    reason: "Needs dp_sticky_migrate_gap: without a gap no session moves"
+                        .to_string(),
                 });
             }
             PolicyConfig::DpSticky { .. } => {}
@@ -402,12 +425,17 @@ impl ConfigValidator {
             });
         }
 
-        if !(0.0..=1.0).contains(&config.kv_storage_weight) {
-            return Err(ConfigError::InvalidValue {
-                field: "kv_storage_weight".to_string(),
-                value: config.kv_storage_weight.to_string(),
-                reason: "Must be between 0 and 1".to_string(),
-            });
+        for (field, weight) in [
+            ("kv_storage_weight", config.kv_storage_weight),
+            ("kv_share_weight", config.kv_share_weight),
+        ] {
+            if !(0.0..=1.0).contains(&weight) {
+                return Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: weight.to_string(),
+                    reason: "Must be between 0 and 1".to_string(),
+                });
+            }
         }
 
         Ok(())
@@ -605,13 +633,32 @@ impl ConfigValidator {
                     }
                 }
 
-                // Decode has no prefill charge, so agentic would pin long sessions to it.
-                if let PolicyConfig::Agentic { .. } = config.mode.get_decode_policy(&config.policy)
-                {
+                // Encode is checked only when configured, so `--policy least_load
+                // --prefill-policy <other>` still runs without encode workers.
+                let encode_in_use = !encode.urls.is_empty() || encode.policy.is_some();
+                for (pool, policy) in [
+                    ("prefill", config.mode.get_prefill_policy(&config.policy)),
+                    ("decode", config.mode.get_decode_policy(&config.policy)),
+                    ("encode", config.mode.get_encode_policy(&config.policy)),
+                ] {
+                    let (pools, why) = policy.pools();
+                    if (pool != "encode" || encode_in_use) && !pools.contains(&pool) {
+                        return Err(ConfigError::IncompatibleConfig {
+                            reason: format!(
+                                "{} {why}; set --{pool}-policy to another policy",
+                                policy.name()
+                            ),
+                        });
+                    }
+                }
+            } else {
+                let (pools, why) = config.policy.pools();
+                if !pools.contains(&"regular") {
                     return Err(ConfigError::IncompatibleConfig {
-                        reason:
-                            "agentic places prefill only; set --decode-policy to another policy"
-                                .to_string(),
+                        reason: format!(
+                            "{} {why}; a regular router cannot use it",
+                            config.policy.name()
+                        ),
                     });
                 }
             }
@@ -783,6 +830,12 @@ mod tests {
             };
             let error = config.validate().unwrap_err();
             assert!(error.to_string().contains("kv_storage_weight"), "{error}");
+            let config = RouterConfig {
+                kv_share_weight: weight,
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("kv_share_weight"), "{error}");
         }
     }
 
@@ -1124,6 +1177,8 @@ mod tests {
                 request_token_equivalent,
                 rebalance_factor: factor,
                 rebalance_slack,
+                migrate_gap: None,
+                migrate_prefix_tokens: None,
             })
         };
         assert!(with_factor(None).is_ok());
@@ -1136,6 +1191,138 @@ mod tests {
                 "{bad}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_dp_sticky_migrate_gap() {
+        let with_gap = |migrate_gap| {
+            let PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+                ..
+            } = PolicyConfig::dp_sticky()
+            else {
+                unreachable!()
+            };
+            ConfigValidator::validate_policy(&PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+                migrate_gap,
+                migrate_prefix_tokens: None,
+            })
+        };
+        assert!(with_gap(None).is_ok());
+        assert!(with_gap(Some(1)).is_ok());
+        assert!(with_gap(Some(4)).is_ok());
+        let error = with_gap(Some(0)).unwrap_err().to_string();
+        assert!(error.contains("dp_sticky_migrate_gap"), "{error}");
+    }
+
+    #[test]
+    fn test_validate_dp_sticky_migrate_prefix_tokens() {
+        let with = |migrate_gap, migrate_prefix_tokens| {
+            let mut policy = PolicyConfig::dp_sticky();
+            if let PolicyConfig::DpSticky {
+                migrate_gap: gap,
+                migrate_prefix_tokens: prefix_tokens,
+                ..
+            } = &mut policy
+            {
+                *gap = migrate_gap;
+                *prefix_tokens = migrate_prefix_tokens;
+            }
+            ConfigValidator::validate_policy(&policy)
+        };
+        let tokens = std::num::NonZeroU32::new;
+        assert!(with(Some(4), None).is_ok());
+        assert!(with(Some(4), tokens(1)).is_ok());
+        assert!(with(Some(4), tokens(16384)).is_ok());
+        // Without a gap no session moves, so the prefix has nothing to weigh.
+        let error = with(None, tokens(16384)).unwrap_err().to_string();
+        assert!(error.contains("dp_sticky_migrate_prefix_tokens"), "{error}");
+        // 0 tokens a unit cannot be written: the setting does not parse.
+        let zero = r#"{"type":"dp_sticky","migrate_gap":4,"migrate_prefix_tokens":0}"#;
+        assert!(serde_json::from_str::<PolicyConfig>(zero).is_err());
+    }
+
+    #[test]
+    fn test_validate_least_load_places_pd_decode_only() {
+        let least_load = PolicyConfig::LeastLoad {
+            request_token_equivalent: 512,
+            order: Default::default(),
+        };
+        let regular = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            least_load.clone(),
+        );
+        let error = ConfigValidator::validate(&regular).unwrap_err().to_string();
+        assert!(
+            error.contains("least_load places PD decode only"),
+            "{error}"
+        );
+
+        let pd = |main: PolicyConfig, prefill, decode| {
+            ConfigValidator::validate(&RouterConfig::new(
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode1:8000".to_string()],
+                    prefill_policy: prefill,
+                    decode_policy: decode,
+                    encode: Default::default(),
+                },
+                main,
+            ))
+        };
+        assert!(pd(
+            PolicyConfig::Random,
+            Some(PolicyConfig::dp_sticky()),
+            Some(least_load.clone())
+        )
+        .is_ok());
+        let prefill_error = pd(PolicyConfig::Random, Some(least_load.clone()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            prefill_error.contains("set --prefill-policy"),
+            "{prefill_error}"
+        );
+        // No encode configured: least_load as the main policy also falls back to decode.
+        assert!(pd(least_load.clone(), Some(PolicyConfig::Random), None).is_ok());
+        let fallback_error = pd(least_load.clone(), None, None).unwrap_err().to_string();
+        assert!(
+            fallback_error.contains("set --prefill-policy"),
+            "{fallback_error}"
+        );
+
+        let with_encode = |encode_policy| {
+            let mut config = RouterConfig::new(
+                RoutingMode::PrefillDecode {
+                    prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode1:8000".to_string()],
+                    prefill_policy: Some(PolicyConfig::Random),
+                    decode_policy: None,
+                    encode: EncodeConfig {
+                        urls: vec!["http://encode1:8000".to_string()],
+                        policy: encode_policy,
+                        ..Default::default()
+                    },
+                },
+                least_load.clone(),
+            );
+            // Only the atom backend's HTTP PD router sends to encode workers.
+            config.backend = BackendType::Atom;
+            ConfigValidator::validate(&config)
+        };
+        let encode_error = with_encode(None).unwrap_err().to_string();
+        assert!(
+            encode_error.contains("set --encode-policy"),
+            "{encode_error}"
+        );
+        assert!(with_encode(Some(PolicyConfig::Random)).is_ok());
     }
 
     #[test]

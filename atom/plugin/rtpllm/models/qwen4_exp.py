@@ -778,6 +778,11 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
                     orig_to_new_prefix={"model.language_model.": "model."}
                 ),
             )
+            from atom.plugin.prepare import install_extension_model
+
+            atom_model = install_extension_model(
+                atom_model, atom_model.atom_config, allow_replace=False
+            )
             named = dict(atom_model.named_parameters(remove_duplicate=False))
             required = {
                 W.embedding: "model.embed_tokens.weight",

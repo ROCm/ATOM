@@ -169,19 +169,9 @@ def test_a_moe_layer_with_mixed_projections_is_refused(monkeypatch, bf16):
         W.bind_moe(layer, 1, Dims(8), 0)
 
 
-def test_the_kernels_index_through_these():
-    # what the test below checks is what K1 calls
-    kda = pytest.importorskip(
-        "atom.models.kimi_k3.mono.kernels.attention.kda", exc_type=ImportError
-    )
-    assert kda.fb_w8_dword is kda_plan.fb_w8_dword
-    assert kda.HD == HEAD_DIM
-    for h, wave, lane in ((0, 0, 0), (1, 7, 63), (3, 2, 17)):
-        c = {"lane": lane, "wave": wave, "w8": True}
-        assert kda.fb_offset(c, h) == kda_plan.fb_w8_offset(h, wave, lane)
-
-
 def test_fb_offset_indexes_the_production_preshuffle():
+    # what K1 calls (tests/compile_only/models/test_kimi_k3_mono_dense_bind.py
+    # checks it)
     # kda_gates' f_b operands as fb_loads reads them (fb_offset's FP8 branch,
     # fb_w8_dword's 16 B halves, then operand q's 2 dwords of half q / 2): wave
     # w's rows 16 w .. of head h, lane group g's K columns 32 g + 8 q

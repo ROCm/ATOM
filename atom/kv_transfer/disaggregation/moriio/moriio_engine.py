@@ -66,8 +66,9 @@ class MoRIIOWrapper:
         self.local_memory_registered: bool = False
         # Raw-pointer registration produces multiple MemoryDesc per layer
         # (e.g. K + V on MHA) to keep each ibv_reg_mr below the AINIC ~2 GiB
-        # limit. We retain handles here purely so they aren't GC'd; nothing
-        # in the active session/transfer path indexes into this list.
+        # limit. We retain handles here until teardown
+        # (`deregister_local_buffers`); nothing in the active session/transfer
+        # path indexes into this list.
         self.local_memory_descs: list[Any] = []
         self.transfer_status: list[Any] = []
         self.remote_engine_ip: str | None = None
@@ -130,6 +131,16 @@ class MoRIIOWrapper:
         self.local_memory_descs.append(desc)
         self.local_memory_registered = True
         return packed
+
+    def deregister_local_buffers(self) -> None:
+        """Deregister every local memory handle retained by this wrapper."""
+        for desc in self.local_memory_descs:
+            try:
+                self.moriio_engine.deregister_memory(desc)
+            except Exception:
+                logger.exception("MoRIIO: deregister_memory failed during teardown")
+        self.local_memory_descs.clear()
+        self.local_memory_registered = False
 
     def register_local_tensor(self, tensor):
         """Back-compat helper: register an entire contiguous torch tensor.

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Run DeepSeek-V4.1 (CSA2) on SGLang's plugin path against an ATOM-owned pool.
 
-SGLang 0.5.22 renames V4.1 to ``DeepseekV4ForCausalLM`` (``model_type`` stays
+SGLang 0.5.22 and 0.5.23 rename V4.1 to ``DeepseekV4ForCausalLM`` (``model_type`` stays
 ``deepseek_v41``), forces ``page_size=256`` and builds a DSV4 pool.
 
 SGLang owns scheduling, page allocation and sampling; ATOM owns the model and
@@ -43,7 +43,7 @@ schedule):
   tentative step staged outside the graph per replay, its accepted prefix
   committed eagerly after it. Prefill stays eager.
 
-DSpark under the overlap schedule (SGLang 0.5.22 ``event_loop_overlap``):
+DSpark under the overlap schedule (SGLang 0.5.22 and 0.5.23 ``event_loop_overlap``):
 
 - Overlap does not split a round. ``DSparkWorkerV2._forward_decode`` runs the
   whole round -- draft block, verify, accept, ``on_publish``, the commit hook,
@@ -2675,8 +2675,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
     from aiter.dist.parallel_state import graph_capture
 
     from atom.plugin.sglang.runtime.context import plugin_runtime_scope
-    from atom.utils import envs
-    from atom.utils.region_graph import TokenGraph
+    from atom.utils.region_graph import TokenGraph, prefill_token_buckets
 
     builder = get_deepseek_v41_builder()
     wrapper = model_runner.model
@@ -2693,11 +2692,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
             "decoder bounded replay (its aux taps sit inside the recorded unit)"
         )
         return ()
-    limit = _prefill_chunk_budget(builder)
-    sizes = sorted(
-        {int(n) for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < int(n) <= limit},
-        reverse=True,
-    )
+    sizes = prefill_token_buckets(_prefill_chunk_budget(builder))
     if not sizes:
         return ()
     ids = _PREFILL_GRAPHS.ids_buffer(sizes[0], builder.cache.backing.device)
@@ -3033,7 +3028,7 @@ def install_deepseek_v41_dspark_commit_patch() -> None:
         )
         # ScheduleBatch's own CPU mirror of the request rows (every writer
         # of the rows sets it, filter/merge keep it in step); SGLang 0.5.22
-        # Req has no req_pool_idx.
+        # and 0.5.23 Req has no req_pool_idx of its own (it lives under req.kv).
         commit_deepseek_v41_dspark_verify(
             self.target_worker.model_runner.token_to_kv_pool,
             req_slots=batch.req_pool_indices_cpu.tolist(),

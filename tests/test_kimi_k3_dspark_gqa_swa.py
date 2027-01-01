@@ -5,7 +5,8 @@
 """Unit tests for the released Kimi-K3.1 DSpark draft
 (``Inferact/Kimi-K3.1-Pro-DSpark`` @ e4e6e626, a speculators checkpoint).
 
-Config flattening runs on CPU; the model hooks need the aiter/triton stack.
+Config flattening and attention-flavor resolution; the model hooks, which
+import the aiter/triton stack, are tests/gpu/test_kimi_k3_dspark_gqa_swa.py.
 The window ring and its read are tested in `test_dspark_window_ring.py`.
 """
 
@@ -13,7 +14,8 @@ import copy
 import json
 
 import pytest
-from conftest import gpu_stack_import
+
+from atom.utils import selector
 
 # The checkpoint's config.json at e4e6e626, less `auto_map` and
 # `speculators_config`, which nothing reads.
@@ -165,42 +167,7 @@ def test_explicit_causality_overrides_the_sliding_default():
 def test_the_swa_draft_resolves_to_mha():
     """No latent rank: an MHA draft with a pool of its own, as the RadixArk
     draft, though its model_type is the `qwen3` a target could carry."""
-    selector = gpu_stack_import("atom.utils.selector")
     assert selector.attn_family(_flat()) is selector.Family.MHA
-
-
-# --------------------------------------------------------------------------
-# Model hooks (GPU stack)
-# --------------------------------------------------------------------------
-
-
-def test_swa_draft_taps_the_running_prefix_and_loads_the_released_names():
-    """No aggregate tap: the proposer falls back to the running prefix. The
-    checkpoint's names load as the RadixArk draft's do."""
-    from atom.model_loader.weight_names import CheckpointNameRewriter
-
-    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
-    cls = m.KimiK3DSparkGQASWA
-    assert cls.target_aux_capture_spec is None
-    assert m.KimiK3DSparkGQA.target_aux_capture_spec is not None
-    assert cls.decoder_layer_cls.attention_cls is m.KimiK3DSparkGQASWAAttention
-    drafter = gpu_stack_import("atom.spec_decode.drafter")
-    registry = next(
-        v
-        for v in vars(drafter).values()
-        if isinstance(v, dict) and "K3DSparkGQAModel" in v
-    )
-    assert registry["K3DSparkGQASWAModel"].endswith("KimiK3DSparkGQASWA")
-    rewriter = CheckpointNameRewriter(
-        weights_mapper=cls.weights_mapper,
-        skip_weight_prefixes=cls.skip_weight_prefixes,
-        spec_decode=True,
-        num_hidden_layers=5,
-    )
-    assert rewriter.rewrite("norm.weight") == "final_norm.weight"
-    for name in ("fc.weight", "hidden_norm.weight", "markov_head.markov_w2.weight"):
-        assert rewriter.rewrite(name) == name
-    assert rewriter.rewrite("confidence_head.proj.bias") is None
 
 
 def test_the_swa_draft_sizes_its_ring_from_the_engine_config(monkeypatch):

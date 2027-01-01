@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DCP sparse prefill, "kv" transport: gather the step's KV rows, index them.
 
 Covers ``dcp_sparse_prefill_kv_plan``, ``dcp_gather_sparse_prefill_kv``'s local
@@ -6,12 +8,9 @@ half and ``triton_dcp_sparse_prefill_kv_index`` in ``atom/model_ops/dcp_ops.py``
 and the wiring around them: the builder's per-step plan and the attention's
 kernel arguments for a "kv" step.
 
-The end-to-end check simulates the DCP group on one device: each rank's cache
-is filled where the WRITE side puts its tokens (``dcp_prefill_slot_mapping``,
-checked against decode's ``_dcp_round_robin_slot``), the gather concatenates
-every rank's plan rows rank-major as the all-gather does, and every candidate
-the index kernel emits must read back the KV of the position the top-k named.
-A wrong owner, local index or shard base reads another token's row.
+The Triton index kernel end to end and the memory profile of a dummy prefill
+run on a GPU, in tests/gpu/test_dcp_sparse_prefill_kv.py, which imports
+`_plan`, `_dummy_attention` and the `_modules` fixture from here.
 """
 
 import inspect
@@ -22,11 +21,6 @@ import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
-
-# The CPU job runs everything but the Triton kernels and the memory profile.
-gpu = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="Triton kernels and memory stats need a GPU"
-)
 
 dcp_ops = aiter_mla = attention_mla = indexer_forward = None
 mla_dcp_sparse_prefill_kv_splits = PERSISTENT_WORK_BUFFERS = None
@@ -70,74 +64,6 @@ def _modules():
         yield
 
 
-def decode_writer_slot(block_table_row, pos, rank, world, page, interleave):
-    """Where decode writes global position ``pos`` on ``rank``; -1 if another
-    rank owns it."""
-    stub = SimpleNamespace(
-        dcp_world_size=world,
-        dcp_rank=rank,
-        cp_kv_cache_interleave_size=interleave,
-        model_runner=SimpleNamespace(block_size=page),
-    )
-    return int(
-        aiter_mla.AiterMLAMetadataBuilder._dcp_round_robin_slot(
-            stub, block_table_row, pos
-        )
-    )
-
-
-def _case(context_lens, q_lens, world, page, interleave, seed=0):
-    rng = np.random.default_rng(seed)
-    vbs = page * world
-    tables, next_block = [], 0
-    for n in context_lens:
-        blocks = -(-n // vbs) + 1  # one spare local block, as a real table may have
-        tables.append(list(range(next_block, next_block + blocks)))
-        next_block += blocks
-    num_slots = next_block * page
-    kv = [torch.randn(n, D, device=DEV).to(torch.float8_e4m3fn) for n in context_lens]
-    flat_kv = torch.cat(kv)
-    caches = []
-    for r in range(world):
-        slots = dcp_ops.dcp_prefill_slot_mapping(
-            tables, [0] * len(context_lens), context_lens, page, world, r, interleave
-        )
-        # Prefill and decode write a position to the same slot.
-        p = 0
-        for i, n in enumerate(context_lens):
-            for pos in range(n):
-                want = decode_writer_slot(tables[i], pos, r, world, page, interleave)
-                assert slots[p] == want, (r, i, pos)
-                p += 1
-        slots = torch.tensor(slots, device=DEV)
-        mine = slots >= 0
-        cache = torch.zeros(num_slots, 1, D, device=DEV, dtype=torch.float8_e4m3fn)
-        cache[slots[mine], 0] = flat_kv[mine]
-        caches.append(cache)
-    # Query tokens: the last q_lens[i] positions of each request, each with a
-    # causal top-k of its visible positions (-1 past them).
-    batch_id, topk, counts = [], [], []
-    for i, (n, q) in enumerate(zip(context_lens, q_lens)):
-        for pos in range(n - q, n):
-            visible = rng.permutation(pos + 1)[:TOPK]
-            row = np.full(TOPK, -1, dtype=np.int32)
-            row[: len(visible)] = visible
-            batch_id.append(i)
-            topk.append(row)
-            counts.append(len(visible))
-    indptr = np.zeros(len(counts) + 1, dtype=np.int32)
-    np.cumsum(counts, out=indptr[1:])
-    return SimpleNamespace(
-        tables=tables,
-        kv=kv,
-        caches=caches,
-        batch_id=torch.tensor(batch_id, dtype=torch.int32, device=DEV),
-        topk=torch.from_numpy(np.stack(topk)).to(DEV),
-        indptr=torch.from_numpy(indptr).to(DEV),
-        counts=counts,
-    )
-
-
 def _plan(context_lens, tables, world, page, **kw):
     kw.setdefault("max_tokens", 1 << 20)
     return dcp_ops.dcp_sparse_prefill_kv_plan(
@@ -148,90 +74,6 @@ def _plan(context_lens, tables, world, page, **kw):
         device=torch.device(DEV),
         **kw,
     )
-
-
-def _index(c, plan, world, interleave, topk=None):
-    out = torch.full((int(c.indptr[-1]),), -7, dtype=torch.int32, device=DEV)
-    dcp_ops.triton_dcp_sparse_prefill_kv_index(
-        c.indptr,
-        c.batch_id,
-        c.topk if topk is None else topk,
-        plan,
-        world,
-        out=out,
-        NUM_TOPK_TOKENS=TOPK,
-        cp_kv_cache_interleave_size=interleave,
-    )
-    return out
-
-
-def _compiled(kernel):
-    return sum(len(c[0]) for c in kernel.device_caches.values())
-
-
-@gpu
-def test_the_warmup_compiles_what_a_live_kv_step_runs():
-    """A "kv" step launches the index kernel that the builder warmed: its
-    sizes vary per step but key no new compile."""
-    kernel = dcp_ops._dcp_sparse_prefill_kv_index_kernel
-    dcp_ops.warm_dcp_sparse_prefill_kv_index(4, 1, TOPK, torch.device(DEV))
-    warmed = _compiled(kernel)
-    for tokens, reqs, rows_pad, out_rows in [(1, 1, 1, 7), (17, 3, 17, 333)]:
-        topk = torch.randint(
-            0, 1 << 16, (tokens + 8, TOPK), dtype=torch.int32, device=DEV
-        )
-        indptr = torch.zeros(tokens + 1, dtype=torch.int32, device=DEV)
-        indptr[1:] = torch.randint(0, TOPK, (tokens,), device=DEV).cumsum(0)
-        base = torch.arange(reqs + 1, dtype=torch.int32, device=DEV) * rows_pad
-        dcp_ops.triton_dcp_sparse_prefill_kv_index(
-            indptr,
-            torch.randint(0, reqs, (tokens,), dtype=torch.int32, device=DEV),
-            topk[:tokens],
-            dcp_ops.DcpSparsePrefillKV(base[:0], base, rows_pad),
-            4,
-            torch.empty(out_rows + 13, dtype=torch.int32, device=DEV)[:out_rows],
-            NUM_TOPK_TOKENS=TOPK,
-        )
-    assert _compiled(kernel) == warmed
-
-
-@gpu
-@pytest.mark.parametrize(
-    "world,page,interleave",
-    [(4, 16, 1), (8, 16, 1), (4, 16, 4), (2, 1, 1)],
-)
-def test_every_candidate_reads_the_kv_of_its_position(world, page, interleave):
-    context_lens = [300, 37, 129]
-    q_lens = [40, 37, 9]
-    c = _case(context_lens, q_lens, world, page, interleave)
-    plan = _plan(context_lens, c.tables, world, page)
-    assert plan is not None
-    # The all-gather: every rank's plan rows, rank-major.
-    workspace = torch.cat(
-        [dcp_ops.dcp_gather_compressed_kv(cache, plan.slot_ids) for cache in c.caches]
-    )
-    assert workspace.shape[0] == world * plan.rows_pad
-    rows = _index(c, plan, world, interleave).long()
-    got = workspace[rows].view(torch.uint8)
-    starts = c.indptr.tolist()
-    for t, n in enumerate(c.counts):
-        req = int(c.batch_id[t])
-        pos = c.topk[t, :n].long()
-        want = c.kv[req][pos].view(torch.uint8)
-        assert torch.equal(got[starts[t] : starts[t] + n], want), f"token {t}"
-
-
-@gpu
-def test_a_position_past_the_request_reads_row_zero():
-    """A position past the request's padded rows would land in the next
-    request's shard; it is written as the dcp=1 kernel writes an invalid one."""
-    context_lens, q_lens = [37, 64], [1, 1]
-    c = _case(context_lens, q_lens, 4, 16, 1)
-    plan = _plan(context_lens, c.tables, 4, 16)
-    topk = c.topk.clone()
-    topk[0, 0] = 64  # request 0 has 16 rows a rank: local index 16 is past them
-    rows = _index(c, plan, 4, 1, topk=topk)
-    assert int(rows[0]) == 0
 
 
 def test_plan_rows_and_bases():
@@ -353,12 +195,14 @@ def _finisher(monkeypatch, mode, prefix=""):
     seen = []
     b = object.__new__(aiter_mla.AiterMLAMetadataBuilder)
     b._dcp_sparse_prefill_mode = mode
-    b.dcp_world_size = 1
+    b.dcp_rank, b.dcp_world_size = 0, 1
     b.sparse_prefill_num_heads = 64
     b.attn_prefill_chunk_size = 0
     b.kv_shuffled = False
     b.model_runner = SimpleNamespace(forward_vars={})
-    staged = SimpleNamespace(index_rows=SimpleNamespace(passes=None), pcp_split=False)
+    staged = SimpleNamespace(
+        index_rows=SimpleNamespace(rows=3, passes=None), pcp_split=False
+    )
     staged.total_kv, staged.sparse_counts = None, np.ones(3)
     b._sparse_prefill_staged = {prefix: staged}
     b._sparse_prefill_work_plan = lambda md, prefix, heads, *a, **k: seen.append(
@@ -847,6 +691,7 @@ def test_a_kv_prefill_projects_only_this_ranks_heads(monkeypatch, kv, env, group
             attn_metadata=SimpleNamespace(
                 run_sparse=True,
                 dcp_sparse_prefill_kv=object() if kv else None,
+                dsa_row_parallel=None,
                 dtype_q=torch.float8_e4m3fn,
             ),
             context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
@@ -871,10 +716,12 @@ def test_a_kv_prefill_projects_only_this_ranks_heads(monkeypatch, kv, env, group
     assert seen == {"group": group}
 
 
-@pytest.mark.parametrize("kv", [True, False])
+@pytest.mark.parametrize("kv", [True, False, "row-parallel"])
 def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
     """A "kv" step's top-k goes to rows of the gathered KV, not through the
-    owned-slot filter."""
+    owned-slot filter; a row-parallel step scores and maps its own rows."""
+    from atom.model_ops.indexer import RowSplit
+
     f = indexer_forward
     called = []
     for name in (
@@ -890,8 +737,10 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
     monkeypatch.setattr(f, "pcp_is_enabled", lambda: False)
     monkeypatch.setattr(f, "indexer_k_quant_and_cache", lambda *a, **kw: None)
     monkeypatch.setattr(f, "_index_cache", lambda *a: None)
-    topk = object()
-    monkeypatch.setattr(f, "score_topk", lambda *a, out, **kw: topk)
+    topk, scored = torch.arange(4).view(2, 2), []
+    monkeypatch.setattr(
+        f, "score_topk", lambda *a, out, **kw: scored.append(a[3]) or topk
+    )
     indexer = SimpleNamespace(
         _indexer_fp4=False,
         use_nope_cache_fusion=False,
@@ -907,16 +756,18 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
             compilation_config=SimpleNamespace(static_forward_context={"idx": indexer}),
         ),
     )
+    rows = SimpleNamespace(split=RowSplit.of(2, 1, 4), kv=object())
     md = SimpleNamespace(
         slot_mapping=None,
         run_sparse=True,
-        index_rows=SimpleNamespace(out_rows=2),
-        dcp_sparse_prefill_kv=object() if kv else None,
-        sparse_kv_indptr=torch.zeros(3, dtype=torch.int32),
+        index_rows=SimpleNamespace(out_rows=2, _replace=lambda **kw: kw),
+        dcp_sparse_prefill_kv=object() if kv is True else None,
+        dsa_row_parallel=rows if kv == "row-parallel" else None,
+        sparse_kv_indptr=torch.arange(3, dtype=torch.int32),
+        batch_id_per_q_token=torch.arange(2),
         **{
             n: object()
             for n in (
-                "batch_id_per_q_token",
                 "sparse_kv_indices",
                 "block_tables",
                 "dcp_sparse_kv_indptr",
@@ -930,6 +781,7 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
         lambda: SimpleNamespace(
             attn_metadata=md,
             context=SimpleNamespace(is_dummy_run=False, is_prefill=True),
+            tr_graph=None,
         ),
     )
     args = dict.fromkeys(inspect.signature(f.sparse_attn_indexer).parameters)
@@ -943,7 +795,11 @@ def test_a_kv_prefill_indexes_rows_of_the_gathered_kv(monkeypatch, kv):
     f.sparse_attn_indexer(**args)
     (name, a, kw), *rest = called
     assert rest == []
-    if kv:
+    if kv == "row-parallel":
+        assert scored == [{"split": rows.split._replace(world=1)}]
+        assert [t.tolist() for t in a[:3]] == [[1, 2], [1], [[2, 3]]]
+        assert a[3:] == (rows.kv, 4) and kw["out"] is md.sparse_kv_indices
+    elif kv:
         assert name == "triton_dcp_sparse_prefill_kv_index"
         assert a == (
             md.sparse_kv_indptr,
@@ -1081,72 +937,6 @@ def _dummy_attention(
     return a
 
 
-def _profiled_peak(a, num_tokens):
-    """Peak allocation a dummy forward adds, as the memory profile sees it."""
-    q = torch.zeros(num_tokens, 16, 576, device=DEV)
-    torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    before = torch.cuda.memory_allocated()
-    attention_mla.MLAAttention.forward_impl(a, q, None, None)
-    torch.cuda.synchronize()
-    return torch.cuda.max_memory_allocated() - before
-
-
-@gpu
-@pytest.mark.parametrize(
-    "env,dtype,held",
-    [
-        ("auto", "fp8", True),
-        ("kv", "fp8", True),
-        ("q", "fp8", False),
-        ("auto", "bf16", False),
-    ],
-)
-def test_a_dummy_prefill_profiles_the_kv_scratch(monkeypatch, env, dtype, held):
-    """The memory profile's peak includes the gathered KV at the cap exactly
-    when a step can take "kv"."""
-    cap = 1 << 16
-    a = _dummy_attention(monkeypatch, env, dtype, is_prefill=True, cap=cap)
-    kv = dcp_ops.dcp_sparse_prefill_kv_scratch_bytes(5, 16, 16, 512, 64, 1, 4, cap)
-    assert (_profiled_peak(a, 5) >= kv) == held
-
-
-@gpu
-def test_a_dummy_prefill_under_auto_holds_less_than_the_cap(monkeypatch):
-    """A 5-token profile under "auto" can gather ~200K rows, not 2^20."""
-    cap = 1 << 20
-    a = _dummy_attention(monkeypatch, "auto", "fp8", is_prefill=True, cap=cap)
-    rows = dcp_ops.dcp_sparse_prefill_kv_profile_rows("auto", 5, 16, 256, 16, 4, cap)
-    held = dcp_ops.dcp_sparse_prefill_kv_scratch_bytes(5, 16, 16, 512, 64, 1, 4, rows)
-    at_cap = dcp_ops.dcp_sparse_prefill_kv_scratch_bytes(5, 16, 16, 512, 64, 1, 4, cap)
-    assert held <= _profiled_peak(a, 5) < at_cap
-
-
-@gpu
-def test_a_short_dummy_prefill_holds_the_rows_of_a_full_batch(monkeypatch):
-    """A dummy prefill shorter than the batch budget still holds what a step
-    at the budget adds: its gathered rows and its per-token scratch."""
-    cap, budget = 1 << 20, 8192
-    a = _dummy_attention(
-        monkeypatch, "auto", "fp8", is_prefill=True, cap=cap, batch_tokens=budget
-    )
-    rows = dcp_ops.dcp_sparse_prefill_kv_profile_rows(
-        "auto", budget, 16, 256, 16, 4, cap
-    )
-    held = dcp_ops.dcp_sparse_prefill_kv_scratch_bytes(
-        budget, 16, 16, 512, 64, 1, 4, rows
-    )
-    assert _profiled_peak(a, 5) >= held
-
-
-@gpu
-def test_a_dummy_decode_profiles_no_kv_scratch(monkeypatch):
-    cap = 1 << 16
-    a = _dummy_attention(monkeypatch, "auto", "fp8", is_prefill=False, cap=cap)
-    kv = dcp_ops.dcp_sparse_prefill_kv_scratch_bytes(5, 16, 16, 512, 64, 1, 4, cap)
-    assert _profiled_peak(a, 5) < kv
-
-
 def _held_bytes(monkeypatch, a, num_tokens):
     """The scratch a dummy forward holds, recorded instead of allocated."""
     held, real = [], torch.empty
@@ -1181,7 +971,8 @@ def test_a_dummy_prefill_holds_the_kv_scratch_of_a_full_batch(
 ):
     """A dummy prefill holds, once, what a "kv" step at the batch budget adds
     for this layer's heads and padded heads; nothing where no step can take
-    "kv". The GPU tests above check the same against the allocator."""
+    "kv". The GPU tests in tests/gpu/test_dcp_sparse_prefill_kv.py check the
+    same against the allocator."""
     cap, budget = 1 << 20, 8192
     monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", page)
     a = _dummy_attention(

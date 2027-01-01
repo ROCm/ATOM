@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The draft-pass machine's invariants, with no aiter and no GPU.
 
-These are what the whole padding scheme rests on, so they belong where CI can
-run them. `tests/test_dspark.py` keeps the DSpark-integration half, which needs
-the compiled draft and is therefore skipped on a CPU runner -- if the invariants
-lived only there, nothing would check them at all.
+These are what the whole padding scheme rests on, so they belong in the CPU
+suite, which every change runs. `tests/gpu/test_dspark.py` keeps the
+DSpark-integration half, which needs the compiled draft and so runs in the GPU
+suite only.
 """
 
 import dataclasses
