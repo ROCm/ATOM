@@ -11,8 +11,7 @@ from atom.metrics import background
 
 
 def test_one_thread_observes_what_others_queued(monkeypatch, tmp_path, caplog):
-    """Once a second, and only with a metrics directory. A failure loses its own
-    observation, and only the first is logged."""
+    """Once a second, with a metrics directory. Only the first failure is logged."""
     thread = MagicMock()
     monkeypatch.setattr(background.threading, "Thread", thread)
     monkeypatch.setattr(background, "_observer", None)

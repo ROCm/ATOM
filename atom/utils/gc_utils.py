@@ -232,7 +232,7 @@ class _GCCallback:
             )
 
 
-def setup_process_gc(context: str, process: str, **ranks) -> None:
+def setup_process_gc(context: str, process: str, **labels) -> None:
     """A serving process's GC policy, called once before it serves: the
     thresholds (`tune_gc`), and one callback that times its collections for
     `atom:gc_pause_seconds`, where a metrics directory exists, and logs them
@@ -240,12 +240,13 @@ def setup_process_gc(context: str, process: str, **ranks) -> None:
     EngineCore idles the workers, and an idle worker emits no trace event.
 
     ``context`` names the process in the log. ``process``, its kind, and
-    ``ranks`` (`atom.utils.rank_labels`) label its series, one per process.
+    ``labels`` (`atom.utils.rank_labels`, or an API server's ``frontend``) label
+    its series, one per process.
     """
     from atom.utils import envs
 
     tune_gc()
-    record = gc_pause_recorder(process, **ranks)
+    record = gc_pause_recorder(process, **labels)
     if record is not None or envs.ATOM_GC_DEBUG:
         gc.callbacks.append(_GCCallback(context, record, envs.ATOM_GC_DEBUG))
     if envs.ATOM_GC_DEBUG:

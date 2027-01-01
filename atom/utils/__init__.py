@@ -235,17 +235,22 @@ def worker_process_name(config: "Config | None", rank: int) -> str:
     return f"TP{rank}"
 
 
+# What tells an engine's processes apart on ``/metrics``: `rank_labels`' names.
+RANK_LABELS = ("dp_rank", "pp_rank", "tp_rank", "engine_role")
+
+
 def rank_labels(config: "Config", tp_rank: int | None = None) -> dict:
-    """What tells an engine's processes apart on ``/metrics``: the ranks and,
-    under RapidServe, the half. An engine core has no TP rank."""
+    """The value of each of `RANK_LABELS`: the ranks and, under RapidServe, the
+    half. An engine core has no TP rank."""
     pc = config.parallel_config
     role = "decode" if config.disagg_is_decode else "prefill"
-    return {
-        "dp_rank": pc.data_parallel_rank,
-        "pp_rank": pc.pipeline_parallel_rank,
-        "tp_rank": "" if tp_rank is None else tp_rank,
-        "engine_role": role if config.enable_rapidserve else "default",
-    }
+    values = (
+        pc.data_parallel_rank,
+        pc.pipeline_parallel_rank,
+        "" if tp_rank is None else tp_rank,
+        role if config.enable_rapidserve else "default",
+    )
+    return dict(zip(RANK_LABELS, values, strict=True))
 
 
 def shutdown_all_processes(procs: list[BaseProcess], allowed_seconds: int = 2):

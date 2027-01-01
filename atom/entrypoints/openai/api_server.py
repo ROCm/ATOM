@@ -2494,8 +2494,8 @@ async def lifespan(app: FastAPI):
     metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
     logger.info("Server started successfully and ready to accept requests")
     # Each front-end worker (--api-server-count > 1) is a process of its own.
-    worker = "" if _frontend_stats is None else f"_worker{_frontend_stats[1]}"
-    setup_process_gc("api_server", f"api_server{worker}")
+    frontend = "hub" if _frontend_stats is None else f"worker{_frontend_stats[1]}"
+    setup_process_gc("api_server", "api_server", frontend=frontend)
     # A front-end worker holds no engine metrics: the hub answers /metrics.
     refresh_metrics = _frontend_hub_uds is None
     if refresh_metrics:

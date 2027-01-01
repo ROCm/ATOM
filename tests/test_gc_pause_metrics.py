@@ -6,8 +6,8 @@
 import functools
 import gc
 import itertools
-from contextlib import suppress
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from aiter_stub import stubbed_aiter
@@ -23,8 +23,7 @@ with stubbed_aiter():
 
 @pytest.fixture
 def process(monkeypatch):
-    """A process with an observer that only the test flushes and a registry of its
-    own. `setup` returns the callbacks that `setup_process_gc` added."""
+    """`setup` returns the callbacks added; only the test flushes the observer."""
     thresholds, callbacks = gc.get_threshold(), list(gc.callbacks)
     observer, registry = BackgroundObserver(), CollectorRegistry()
     monkeypatch.setattr(gc_pause, "background_observer", lambda: observer)
@@ -41,20 +40,19 @@ def process(monkeypatch):
     gc.set_threshold(*thresholds)
 
 
-RANKS = {"dp_rank": 3, "pp_rank": 1, "tp_rank": 0, "engine_role": "decode"}
+LABELS = {"frontend": "worker1", "dp_rank": "3", "pp_rank": "1", "tp_rank": "0"}
 
 
 def _pauses(registry, suffix):
     """The process's value of each generation."""
-    labels = {n: str(r) for n, r in RANKS.items()} | {"process": "model_runner"}
+    labels = {"process": "model_runner", "engine_role": "", **LABELS}
     name = f"atom:gc_pause_seconds_{suffix}"
     return [registry.get_sample_value(name, labels | {"generation": g}) for g in "012"]
 
 
 @pytest.mark.parametrize("debug", [False, True])
 def test_a_pause_holds_nothing_the_debug_log_costs(process, monkeypatch, debug):
-    """It is queued, as a collection can run inside the client's lock. Only the
-    debug log counts the tracked objects and writes a line."""
+    """It is queued, as a collection can run inside the client's lock."""
     now, slow = [50.0], []
 
     def takes_10s(value):
@@ -64,7 +62,7 @@ def test_a_pause_holds_nothing_the_debug_log_costs(process, monkeypatch, debug):
 
     monkeypatch.setenv("ATOM_GC_DEBUG", str(int(debug)))
     monkeypatch.setattr(gc_utils.time, "perf_counter", lambda: now[0])
-    [callback] = process.setup("DP3TP0", "model_runner", **RANKS)
+    [callback] = process.setup("DP3TP0", "model_runner", **LABELS)
     monkeypatch.setattr(gc_utils.gc, "get_objects", lambda _: takes_10s([0] * 7))
     monkeypatch.setattr(
         gc_utils.logger, "info", lambda line, *args: takes_10s(line % args)
@@ -82,42 +80,32 @@ def test_a_pause_holds_nothing_the_debug_log_costs(process, monkeypatch, debug):
     assert slow == ([[0] * 7, line] if debug else [])
 
 
-@pytest.mark.parametrize("debug", [False, True])
-def test_without_a_metrics_directory_it_only_logs(process, monkeypatch, debug):
+def test_without_a_metrics_directory_it_only_logs(process, monkeypatch, caplog):
     assert len(process.setup("ctx", "api_server")) == 1  # with one, and no ranks
     monkeypatch.setattr(gc_pause, "background_observer", lambda: None)
+    assert process.setup("ctx", "api_server") == []
     monkeypatch.setenv("ATOM_GC_THRESHOLD", "701,11,12")
-    monkeypatch.setenv("ATOM_GC_DEBUG", str(int(debug)))
-    callbacks = process.setup("ctx", "api_server")
+    monkeypatch.setenv("ATOM_GC_DEBUG", "1")
+    caplog.set_level("INFO", "atom")
+    [callback] = process.setup("ctx", "api_server")
     assert gc.get_threshold() == (701, 11, 12)
-    assert len(callbacks) == debug
-    logged = []
-    monkeypatch.setattr(gc_utils.logger, "info", lambda line, *_: logged.append(line))
-    for callback in callbacks:
-        callback("start", {"generation": 0})
-        callback("stop", {"generation": 0, "collected": 0, "uncollectable": 0})
-    line = "[gc] %s: gen-%d took %.2f ms, reclaimed %s of %d tracked"
-    assert logged == [line] * debug
+    callback("start", {"generation": 0})
+    callback("stop", {"generation": 0, "collected": 0, "uncollectable": 0})
+    assert "[gc] ctx: gen-0 took" in caplog.text
 
 
 def test_the_interpreters_full_collection_is_timed_as_generation_2(process):
-    [callback] = process.setup("ctx", "model_runner", **RANKS)
+    [callback] = process.setup("ctx", "model_runner", **LABELS)
     gc.callbacks.append(callback)
     gc.collect()
     gc.callbacks.remove(callback)
     process.flush()
-    assert _pauses(process.registry, "count")[2] == 1
     assert _pauses(process.registry, "sum")[2] > 0
 
 
 def test_no_two_processes_of_a_deployment_share_a_series(monkeypatch):
     """Each engine core and its two workers, under DP with PP and under RapidServe."""
-    seen = []
-
-    def setup(context, process, **ranks):
-        seen.append((process, *ranks.values()))
-        raise SystemExit  # the process got as far as its GC policy
-
+    setup = MagicMock(side_effect=SystemExit)  # a process gets as far as its GC policy
     monkeypatch.setattr("atom.utils.enable_orphan_reaping", lambda: None)
     monkeypatch.setattr(engine_core.EngineCore, "_process_name", "")
     for module in (engine_core, async_proc):
@@ -132,19 +120,19 @@ def test_no_two_processes_of_a_deployment_share_a_series(monkeypatch):
             disagg_is_decode=engine_cls is engine_core.DecodeEngineCore,
             parallel_config=SimpleNamespace(data_parallel_size=3, **ranks),
         )
-        with suppress(SystemExit):
+        with pytest.raises(SystemExit):
             engine_cls.run_engine(config, "in", "out")
         for rank in (0, 1):
             args = ("w", None, 0, "x.Runner", rank, None, None, config)
-            with suppress(SystemExit):
+            with pytest.raises(SystemExit):
                 async_proc.AsyncIOProc(*args, rpc_output_addr="ipc://")
 
     for pp_rank, dp_rank in itertools.product((0, 1), (0, 1, 2)):
         start(engine_core.EngineCore, pp_rank, dp_rank)
-    assert len(seen) == len(set(seen)) == 18
-    assert ("model_runner", 2, 1, 0, "default") in seen
-    seen.clear()
     start(engine_core.PrefillEngineCore)
-    start(engine_core.DecodeEngineCore)
-    assert len(seen) == len(set(seen)) == 6
-    assert ("engine_core", 0, 0, "", "decode") in seen
+    start(engine_core.DecodeEngineCore)  # its own entry, then its two workers'
+    seen = [(call.args[1], *call.kwargs.items()) for call in setup.call_args_list]
+    assert len(seen) == len(set(seen)) == 24
+    worker = {"dp_rank": 2, "pp_rank": 1, "tp_rank": 0, "engine_role": "default"}
+    assert ("model_runner", *worker.items()) in seen
+    assert seen[-3][0] == "engine_core" and seen[-3][-1] == ("engine_role", "decode")

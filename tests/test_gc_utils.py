@@ -224,9 +224,8 @@ def test_every_serving_frontend_applies_the_gc_policy():
 
 
 def test_the_gc_policy_does_not_import_prometheus_client():
-    """prometheus_client picks its storage when it is imported. The SGLang plugin
-    imports this module before SGLang sets PROMETHEUS_MULTIPROC_DIR; with the client
-    in tow SGLang's main process would keep its metrics where /metrics never looks."""
+    """The client picks its storage when it is imported, and the SGLang plugin imports
+    this module before SGLang sets PROMETHEUS_MULTIPROC_DIR."""
     import subprocess
     import sys
 

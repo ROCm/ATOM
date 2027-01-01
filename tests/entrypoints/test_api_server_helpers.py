@@ -1056,15 +1056,13 @@ class TestLifespanOwnsTheBackgroundTasks:
         _run_bounded(drive())
         return started
 
-    @pytest.mark.parametrize(
-        "stats, process", [(None, "api_server"), ((None, 1), "api_server_worker1")]
-    )
-    def test_each_front_end_process_has_gc_series_of_its_own(
-        self, monkeypatch, stats, process
-    ):
+    @pytest.mark.parametrize("stats, frontend", [(None, "hub"), ((None, 1), "worker1")])
+    def test_each_front_end_has_its_gc_series(self, monkeypatch, stats, frontend):
         monkeypatch.setattr(api_server, "_frontend_stats", stats)
         self._run(monkeypatch)
-        api_server.setup_process_gc.assert_called_once_with("api_server", process)
+        api_server.setup_process_gc.assert_called_once_with(
+            "api_server", "api_server", frontend=frontend
+        )
 
     def test_both_jobs_get_a_task_of_their_own(self, monkeypatch):
         """Two cadences and two failure meanings, so two tasks. Riding one loop

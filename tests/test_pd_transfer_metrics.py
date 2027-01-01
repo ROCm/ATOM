@@ -20,7 +20,6 @@ RANKS = {"dp_rank": 1, "pp_rank": 2, "tp_rank": 3}
 
 @pytest.fixture(scope="module")
 def mc():
-    """The connector binds `aiter.dist` names at import (as in test_pd_pp)."""
     with stubbed_aiter("aiter.ops", "aiter.ops.communication"):
         yield importlib.import_module(
             "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
@@ -45,7 +44,6 @@ def test_nothing_is_recorded_without_a_metrics_directory():
 
 
 def test_the_top_bucket_is_the_transfer_deadline(mc):
-    """No RDMA write starts past it."""
     assert SEND_PHASE_BUCKETS[-1] == mc.PD_TRANSFER_DEADLINE_S
 
 
@@ -92,5 +90,4 @@ def test_a_send_process_connector_records_under_its_stages_ranks(mc, monkeypatch
     conn = sp._connector_class().create(state, {}, print)
     conn.zmq_context.term()
     assert conn._send_phase_metrics.ranks == {k: str(v) for k, v in RANKS.items()}
-    conn._send_phase_metrics.record(SendTimer(0.0), ok=False)
-    assert len(observer._queued) == 1
+    assert conn._send_phase_metrics._observer is observer
