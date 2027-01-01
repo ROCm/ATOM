@@ -58,11 +58,9 @@ use tracing::{debug, warn};
 
 use super::payload_to_proto::{to_vllm_decode_leg, to_vllm_prefill_leg};
 use super::proto_stream_wrapper::ProtoStream;
-use super::vllm_engine::{
-    is_transport_failure, never_reached_worker, AbortOnDropStream, VllmEngineClient,
-};
+use super::vllm_engine::{never_reached_worker, AbortOnDropStream, VllmEngineClient};
 use super::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
-use super::{is_server_status, DispatchContext, ProtoErrorRole, ProtoStreamSource};
+use super::{call_error, is_transport_failure, DispatchContext, ProtoErrorRole, ProtoStreamSource};
 use crate::core::placement::backend::vllm::{
     decode_kv_transfer_params, downcast, prefill_kv_transfer_params, VllmAdapter,
 };
@@ -125,29 +123,26 @@ impl Drop for VllmCall {
     }
 }
 
-/// A leg's error status as the request's error, by `call_error`'s rule: a
-/// server's status ([`is_server_status`]) is the leg's failure, and so is any
-/// status a failed connection gave ([`is_transport_failure`]: tonic reads a
-/// GOAWAY `ENHANCE_YOUR_CALM` as `ResourceExhausted`). Any other status the
-/// worker answered with is the request's own (the servicer's
-/// `INVALID_ARGUMENT` is HTTP 400 on vLLM's API server): the client's error,
-/// not worth a retry, and not told to the leg's policy
-/// (`DispatchContext::failed`).
+/// A leg's error status as the request's error: its kind is `call_error`'s, the one rule
+/// for every gRPC call (a server's status, or any status a failed connection gave, is the
+/// leg's failure; any other the worker answered with is the request's own, a 400 not told
+/// to the leg's policy); its message names the leg's worker and a failed connection.
 fn leg_error(role: ProtoErrorRole, worker: &str, status: tonic::Status) -> EngineError {
-    let (leg, text) = match role {
-        ProtoErrorRole::Prefill => ("prefill", status_text(&status)),
-        ProtoErrorRole::Decode => ("decode", status_text(&status)),
-        ProtoErrorRole::Worker => return EngineError::Transport(status),
+    let leg = match role {
+        ProtoErrorRole::Prefill => "prefill",
+        _ => "decode",
     };
-    if !is_server_status(status.code()) && !is_transport_failure(&status) {
-        return EngineError::RequestBuildFailed(format!(
-            "{leg} {worker} refused the request: {text}"
-        ));
-    }
-    let message = format!("{leg} {worker}: {text}{}", transport_note(&status));
-    match role {
-        ProtoErrorRole::Prefill => EngineError::Prefill(message),
-        _ => EngineError::DecodeError(message),
+    let text = status_text(&status);
+    let note = transport_note(&status);
+    match call_error(role, status) {
+        EngineError::RequestBuildFailed(_) => {
+            EngineError::RequestBuildFailed(format!("{leg} {worker} refused the request: {text}"))
+        }
+        EngineError::Prefill(_) => EngineError::Prefill(format!("prefill {worker}: {text}{note}")),
+        EngineError::DecodeError(_) => {
+            EngineError::DecodeError(format!("decode {worker}: {text}{note}"))
+        }
+        other => other,
     }
 }
 

@@ -1349,9 +1349,30 @@ mod g_worker_failures {
     const MOVED: &str = r#"mesh_session_worker_change_total{pool="regular",reason="rebind"} 1"#;
 
     /// A server's status is one that gRPC's HTTP mapping answers with a 5xx; any other
-    /// is the request's own.
+    /// is the request's own. So is a status from a failed connection, whatever its code,
+    /// on one worker as on a pair's leg: tonic reads a GOAWAY `ENHANCE_YOUR_CALM` as
+    /// `ResourceExhausted`, with the transport's error as the status's source. The same
+    /// code answered by the worker carries none and stays the request's own.
     #[test]
     fn the_statuses_of_a_server_error_are_the_worker_s() {
+        use super::super::{call_error, open_error, ProtoErrorRole};
+        let mut goaway = Status::resource_exhausted("connection closed");
+        let cause = std::io::Error::other("GOAWAY ENHANCE_YOUR_CALM too_many_data_frames");
+        goaway.set_source(Arc::new(cause));
+        let answered = Status::resource_exhausted("queue full");
+        for role in [
+            ProtoErrorRole::Worker,
+            ProtoErrorRole::Prefill,
+            ProtoErrorRole::Decode,
+        ] {
+            assert!(call_error(role, goaway.clone()).is_server_failure());
+            assert!(!call_error(role, answered.clone()).is_server_failure());
+        }
+        let one_worker = open_error(ProtoErrorRole::Worker, Box::new(goaway));
+        assert!(
+            matches!(one_worker, EngineError::Transport(_)),
+            "{one_worker:?}"
+        );
         let servers = [
             Code::Unknown,
             Code::DeadlineExceeded,

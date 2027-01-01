@@ -549,11 +549,22 @@ fn is_server_status(code: tonic::Code) -> bool {
     )
 }
 
+/// Whether `status` is a failure of the connection under the call (a GOAWAY, a reset, an
+/// I/O error), not an answer the worker gave. tonic builds such a status from the
+/// transport's error and keeps it as the status's source (hyper's error over h2's, or
+/// tonic's transport error); a status the worker answered with, read from its trailers,
+/// has none. The code cannot tell them apart: tonic reads `ENHANCE_YOUR_CALM` as
+/// `RESOURCE_EXHAUSTED`.
+pub(crate) fn is_transport_failure(status: &tonic::Status) -> bool {
+    std::error::Error::source(status).is_some()
+}
+
 /// The status a vLLM or SGLang call ended with before its first answer, as the error of
 /// its `role`: the worker's failure where the status is a server's (the worker cannot be
-/// reached, refuses for now, failed), else a request that could not be built, a 400.
+/// reached, refuses for now, failed) or came from a failed connection, whatever its code
+/// ([`is_transport_failure`]); else the request's own, a 400 its policy is not told of.
 fn call_error(role: ProtoErrorRole, status: tonic::Status) -> EngineError {
-    if !is_server_status(status.code()) {
+    if !is_server_status(status.code()) && !is_transport_failure(&status) {
         return EngineError::RequestBuildFailed(status.to_string());
     }
     match role {

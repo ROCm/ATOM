@@ -31,8 +31,10 @@ use crate::routers::grpc::engine::vllm_engine::proto::{
     self, generate_response,
     vllm_engine_server::{VllmEngine, VllmEngineServer},
 };
-use crate::routers::grpc::engine::vllm_engine::{is_transport_failure, VllmEngineClient};
-use crate::routers::grpc::engine::{DispatchContext, GrpcEngine, PairMode, PlanLoads};
+use crate::routers::grpc::engine::vllm_engine::VllmEngineClient;
+use crate::routers::grpc::engine::{
+    is_transport_failure, DispatchContext, GrpcEngine, PairMode, PlanLoads,
+};
 use crate::routers::grpc::pd_router::GrpcPDRouter;
 use crate::routers::prepare::generation_payload::{
     GenerationPayload, LogprobConfig, SamplingParams, StopConfig,

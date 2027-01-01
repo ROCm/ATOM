@@ -200,16 +200,6 @@ pub fn configured_endpoint(endpoint: &str) -> Result<Endpoint, tonic::transport:
         .initial_connection_window_size(Some(CONNECTION_WINDOW)))
 }
 
-/// Whether `status` is a failure of the connection under the call (a GOAWAY,
-/// a reset, an I/O error), not an answer the worker gave. tonic builds such a
-/// status from the transport's error and keeps it as the status's source
-/// (hyper's error over h2's, or tonic's transport error); a status the worker
-/// answered with, read from its trailers, has none. The code cannot tell them
-/// apart: tonic reads `ENHANCE_YOUR_CALM` as `RESOURCE_EXHAUSTED`.
-pub fn is_transport_failure(status: &tonic::Status) -> bool {
-    std::error::Error::source(status).is_some()
-}
-
 /// Whether the call behind `status` never reached the worker: the channel
 /// could not open a connection to it (refused, unreachable, or past the
 /// connect timeout), so no request went out. tonic's connector reports every
