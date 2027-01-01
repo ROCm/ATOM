@@ -46,51 +46,56 @@ def tp1_gemma_rms_norm_mxfp8(x, res, w, eps):
     return q, qs, ro
 
 H, TOPK, EPS = 6144, 4, 1e-6
-SLOT = H * 2 + 512  # a padded slot pitch: the reduce must stay inside each slot's row
 BOUND = 256  # the build's token bound (the buffer resources' range)
 PAD = 3  # rows past the token count whose bytes must stay untouched
 
 
-def make_case(n, scale, seed):
+def make_case(n, scale, seed, h=H):
     g = torch.Generator(device="cuda").manual_seed(seed)
+    slot = h * 2 + 512  # a padded slot pitch: the reduce must stay inside each slot's row
     comb = (
-        torch.randn(BOUND * TOPK, SLOT // 2, generator=g, device="cuda") * 0.5
+        torch.randn(BOUND * TOPK, slot // 2, generator=g, device="cuda") * 0.5
     ).bfloat16()
     c = types.SimpleNamespace(
         n=n,
+        h=h,
         scale=scale,
         comb=comb,
-        add=(torch.randn(n, H, generator=g, device="cuda") * 0.5).bfloat16(),
-        res=(torch.randn(n, H, generator=g, device="cuda") * 2.0).bfloat16(),
-        w=(torch.randn(H, generator=g, device="cuda") * 0.1).bfloat16(),
+        add=(torch.randn(n, h, generator=g, device="cuda") * 0.5).bfloat16(),
+        res=(torch.randn(n, h, generator=g, device="cuda") * 2.0).bfloat16(),
+        w=(torch.randn(h, generator=g, device="cuda") * 0.1).bfloat16(),
     )
     c.args = types.SimpleNamespace(
         arena=0, xdb_offset=0, phase_flag=torch.zeros(1, dtype=torch.int64, device="cuda"),
-        comb_inp=comb.data_ptr(), comb_inp_nbytes=comb.numel() * 2, slot_stride=SLOT, topk=TOPK, hidden=H,
+        comb_inp=comb.data_ptr(), comb_inp_nbytes=comb.numel() * 2, slot_stride=slot, topk=TOPK, hidden=h,
         rank=0, world_size=1, max_tokens=BOUND, token_count=n, addend=c.add, scale=scale, before=None,
     )  # fmt: skip
     return c
 
 
-def unfused(c):
-    """The combine tail's output, then the TP 1 input norm (production's two launches)."""
-    slots = c.comb[: c.n * TOPK, :H].float().view(c.n, TOPK, H)
-    acc = torch.zeros(c.n, H, device="cuda")
+def combined(c):
+    """The combine tail's output, emulated with the kernel's rounding steps."""
+    slots = c.comb[: c.n * TOPK, : c.h].float().view(c.n, TOPK, c.h)
+    acc = torch.zeros(c.n, c.h, device="cuda")
     for k in range(TOPK):
         acc = acc + slots[:, k]
     out = acc.bfloat16()
     if c.scale != 1.0:
         out = (out.float() * c.scale).bfloat16()
-    out = (out.float() + c.add.float()).bfloat16()
-    return tp1_gemma_rms_norm_mxfp8(out, c.res, c.w, EPS)
+    return (out.float() + c.add.float()).bfloat16()
+
+
+def unfused(c):
+    """The combine tail's output, then the TP 1 input norm (production's two launches)."""
+    return tp1_gemma_rms_norm_mxfp8(combined(c), c.res, c.w, EPS)
 
 
 def fused(c):
-    q = torch.full((c.n + PAD, H), 0x7F, dtype=torch.uint8, device="cuda")
-    qs = torch.full((c.n + PAD, H // 32), 0x7F, dtype=torch.uint8, device="cuda")
-    ro = torch.full((c.n + PAD, H), -3.0, dtype=torch.bfloat16, device="cuda")
+    q = torch.full((c.n + PAD, c.h), 0x7F, dtype=torch.uint8, device="cuda")
+    qs = torch.full((c.n + PAD, c.h // 32), 0x7F, dtype=torch.uint8, device="cuda")
+    ro = torch.full((c.n + PAD, c.h), -3.0, dtype=torch.bfloat16, device="cuda")
     call = T._Call(
-        args=c.args, out=None, n=c.n, hidden=H, bound=BOUND, scale=float(c.scale)
+        args=c.args, out=None, n=c.n, hidden=c.h, bound=BOUND, scale=float(c.scale)
     )
     T._norm_launch(call, c.res, c.w, EPS, q, qs, ro, barrier=False)
     torch.cuda.synchronize()
@@ -135,6 +140,17 @@ def test_fused_matches_the_two_launches(n, scale):
         and torch.equal(qs, qs2)
         and torch.equal(ro.view(torch.int16), ro2.view(torch.int16))
     )
+
+
+@pytest.mark.parametrize("n", [1, 7, 64])
+def test_a_row_width_not_a_multiple_of_the_block_keeps_its_rows(n):
+    """hidden 3072 is 384 packs a row, not a multiple of the 256-lane block: the lanes past a row's last pack
+    address the next row and must not store there (nor past the last row)."""
+    c = make_case(n, 2.0, seed=n + 3, h=3072)
+    q, qs, ro = fused(c)
+    want = (combined(c).float() + c.res.float()).bfloat16()
+    assert torch.equal(ro[:n].view(torch.int16), want.view(torch.int16))
+    assert (q[n:] == 0x7F).all() and (qs[n:] == 0x7F).all() and (ro[n:] == -3.0).all()
 
 
 def test_zero_rows_launch_writes_nothing():

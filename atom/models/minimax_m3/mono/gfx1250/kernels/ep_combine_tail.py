@@ -446,7 +446,12 @@ def make_ep_combine_tail_norm(
                 for i in range_constexpr(8):
                     sq = sq + sj[i] * sj[i]
                 s.append(sj)
-                buffer_store(Vec.from_elements(ro, fx.Int32).ir_value(), rs_res_out, off_o)
+                res_v = Vec.from_elements(ro, fx.Int32).ir_value()
+                if const_expr(not full):
+                    # a lane past the row's last pack addresses the next row
+                    buffer_store(res_v, rs_res_out, off_o, mask=live[j])
+                else:
+                    buffer_store(res_v, rs_res_out, off_o)
             for d_ in range_constexpr(5):
                 sq = sq + sq.shuffle_xor(fx.Int32(1 << d_), fx.Int32(WAVE))
             if lane == 0:
