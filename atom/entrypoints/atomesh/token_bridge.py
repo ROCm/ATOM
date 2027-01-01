@@ -362,8 +362,7 @@ class TokenBridge:
             seq.max_tokens = min(seq.max_tokens, remaining)
         _validate_context_length(seq.num_prompt_tokens, seq.max_tokens, limit)
         _validate_prompt_limit(
-            seq.num_prompt_tokens,
-            getattr(self.engine.core_mgr, "max_prompt_tokens", None),
+            seq.num_prompt_tokens, self.engine.core_mgr.max_prompt_tokens
         )
 
     def _forget(self, seq_ids: list[int]) -> None:

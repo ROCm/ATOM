@@ -185,7 +185,7 @@ class FrontendHub:
             "request_address": self.request_address,
             "output_address": self.output_addresses[worker_index],
             "admin_uds": self.admin_uds,
-            "max_prompt_tokens": getattr(self.core_mgr, "max_prompt_tokens", None),
+            "max_prompt_tokens": self.core_mgr.max_prompt_tokens,
             "stats": self.stats,
         }
 
@@ -380,7 +380,7 @@ class RemoteCoreManager:
 
     def __init__(self, info: dict):
         self.index = info["index"]
-        self.max_prompt_tokens = info.get("max_prompt_tokens")
+        self.max_prompt_tokens = info["max_prompt_tokens"]
         self.ctx = zmq.Context.instance()
         self._send_socket = make_zmq_socket(
             self.ctx, info["request_address"], zmq.PUSH, bind=False
