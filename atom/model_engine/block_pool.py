@@ -921,7 +921,9 @@ class PinningBlockPool(BlockPool):
     def free_leased(self, block_ids: Iterable[int]) -> None:
         """A block whose last share this is goes where its release time belongs in
         its half (one SLRU demoted from the protected half: ahead of the newer ones
-        it waited behind). Not for a pool with `dedupe`."""
+        it waited behind). Under SLRU it can land behind newer ones, when the block
+        the last walk ended at was hit and demoted since: eviction order only. Not
+        for a pool with `dedupe`."""
         back: tuple[list[int], list[int]] = ([], [])
         for block_id in block_ids:
             block = self.blocks[block_id]

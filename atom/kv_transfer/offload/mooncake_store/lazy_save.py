@@ -150,7 +150,12 @@ class LazyMooncakeStoreScheduler(MooncakeStoreOffloadScheduler):
         self._horizon = min(
             envs.ATOM_STORE_LAZY_SAVE_HORIZON or blocks * 3 // 16, blocks
         )
-        logger.info("[OFFLOAD-LAZY] horizon %d of %d blocks", self._horizon, blocks)
+        logger.info(
+            "[OFFLOAD-LAZY] horizon %d of %d blocks, at most %d saves in flight",
+            self._horizon,
+            blocks,
+            self._max_pending_saves,
+        )
         block_manager.on_release = self._note_released
 
     # -- what a request leaves -------------------------------------------------
