@@ -4,8 +4,9 @@
 
 """A DFlash2 draft checkpoint must supply every draft-owned parameter.
 
-The loader only warns about a parameter no checkpoint tensor wrote
-(`loading_core._report_coverage`); `DFlash2Proposer.load_weights` refuses it
+The loader only warns about a parameter no checkpoint tensor wrote, or a
+packed one it wrote only some shards of (`loading_core._report_coverage`);
+`DFlash2Proposer.load_weights` refuses it
 (`DFlash2Model.check_checkpoint_coverage`), for every shipped profile. Both
 take the parameters from `loading_core.unloaded_param_names`.
 """
@@ -98,27 +99,57 @@ def test_draft_checkpoint_missing_a_draft_owned_tensor_is_refused(
     profile = _profile(profile_id)
     model_class = _model_class(modules, profile)
     full_model, checkpoint = synthetic_draft_checkpoint(model_class, profile)
-    # A packed parameter counts as loaded once any of its shards is, so a
-    # dropped shard leaves no parameter unwritten.
-    sources = tuple(f".{source}." for source in model_class.packed_modules_mapping)
-    targets = {target for target, _ in model_class.packed_modules_mapping.values()}
+    packed = model_class.packed_modules_mapping
     refused = set()
     for missing_index, (missing_name, _tensor) in enumerate(checkpoint):
-        if any(source in missing_name for source in sources):
-            continue
         model, fresh = synthetic_draft_checkpoint(model_class, profile)
         without = fresh[:missing_index] + fresh[missing_index + 1 :]
-        parameter = {"norm.weight": "final_norm.weight"}.get(missing_name, missing_name)
+        # The first rule naming the tensor routes it, as the loader picks.
+        source = next((key for key in packed if f".{key}." in missing_name), None)
+        if source is None:
+            parameter = {"norm.weight": "final_norm.weight"}.get(
+                missing_name, missing_name
+            )
+            unloaded = parameter
+        else:
+            # A dropped shard: the packed parameter loaded its others.
+            target, shard_id = packed[source]
+            parameter = missing_name.replace(source, target)
+            unloaded = f"{parameter} (shard {shard_id} missing)"
         with pytest.raises(ValueError, match=profile_id) as refusal:
             _load(modules, monkeypatch, model, without)
-        assert parameter in str(refusal.value)
+        assert f"first unloaded: {unloaded}" in str(refusal.value)
         refused.add(parameter)
-    # Every parameter not packed from shards.
-    assert refused == {
-        name
-        for name, _ in full_model.named_parameters()
-        if name.split(".")[-2] not in targets
-    }
+    # Every draft parameter, a packed one for each of its shards.
+    assert refused == {name for name, _ in full_model.named_parameters()}
+
+
+@pytest.mark.parametrize("profile_id", PROFILE_IDS)
+def test_draft_checkpoint_missing_only_k_proj_is_refused(
+    modules, monkeypatch, profile_id
+):
+    """#4861: the loader counted a packed parameter loaded once any shard was,
+    so a draft without one layer's ``k_proj`` (GQA) or ``kv_a_proj_with_mqa``
+    (MLA) loaded and served from the uninitialized k rows."""
+    profile = _profile(profile_id)
+    model, checkpoint = synthetic_draft_checkpoint(
+        _model_class(modules, profile), profile
+    )
+    if profile.mla_geometry is None:
+        missing, parameter, shard = "k_proj", "qkv_proj", "k"
+    else:
+        missing, parameter, shard = "kv_a_proj_with_mqa", "fused_qkv_a_proj", 1
+    dropped = f"layers.0.self_attn.{missing}.weight"
+    without = [(name, tensor) for name, tensor in checkpoint if name != dropped]
+    assert len(without) == len(checkpoint) - 1
+
+    with pytest.raises(ValueError) as refusal:
+        _load(modules, monkeypatch, model, without)
+
+    assert str(refusal.value).endswith(
+        f"first unloaded: layers.0.self_attn.{parameter}.weight "
+        f"(shard {shard} missing)"
+    )
 
 
 def test_load_dummy_reads_no_checkpoint_and_is_not_refused(modules, monkeypatch):

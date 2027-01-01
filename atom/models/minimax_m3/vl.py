@@ -27,6 +27,7 @@ from aiter.dist.parallel_state import get_pp_group
 from torch import nn
 
 from atom.config import Config
+from atom.model_loader.weight_dispatch import PackedModule
 from atom.models.minimax_m3.image_processing import (
     image_input_refusal,
     image_token_id,
@@ -46,6 +47,16 @@ def _load_qkv_shard(param: nn.Parameter, loaded_weight: torch.Tensor, shard_id):
     index = "qkv".index(shard_id)
     size = param.shape[0] // 3
     param.data[index * size : (index + 1) * size].copy_(loaded_weight)
+
+
+class _VisionQKVLinear(nn.Linear, PackedModule):
+    """The vision attention's fused projection, written shard by shard
+    (`_load_qkv_shard`)."""
+
+    @property
+    def shard_ids(self) -> frozenset:
+        """``q``, ``k`` and ``v``."""
+        return frozenset(("q", "k", "v"))
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -113,7 +124,7 @@ class MiniMaxM3VisionAttention(nn.Module):
         self.embed_dim = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.head_dim = self.embed_dim // self.num_heads
-        self.qkv_proj = nn.Linear(self.embed_dim, 3 * self.embed_dim, bias=True)
+        self.qkv_proj = _VisionQKVLinear(self.embed_dim, 3 * self.embed_dim, bias=True)
         self.qkv_proj.weight.weight_loader = _load_qkv_shard
         self.qkv_proj.bias.weight_loader = _load_qkv_shard
         self.out_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=True)

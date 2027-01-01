@@ -36,8 +36,73 @@ _PLAIN_FLOAT_DTYPES = frozenset({torch.float32, torch.bfloat16, torch.float16})
 # Where a load leaves a parameter's (runtime name, checkpoint name), for its
 # messages: no part of the weights.
 LOAD_NAMES_ATTR = "_atom_load_names"
+# A routed MoE expert's checkpoint tensors: the packed rules leave them to the
+# expert paths (`WeightDispatcher._packed_targets`). Module-name substrings, as
+# the model's expert mapping cannot say it: the packed rules run first, before
+# any expert path; `get_expert_mapping` names checkpoint name parts
+# (``experts.0.gate_proj.``), not every expert tensor, and the models without
+# it (the merged path, `extract_expert_target_and_id`; the fused-expert format,
+# told only from the first stacked tensor) route expert tensors too.
+_ROUTED_EXPERT_MARKERS = ("mlp.experts.", "ffn.experts.", "block_sparse_moe.experts.")
 
 logger = logging.getLogger("atom")
+
+
+class LoadedWeightsRecord(set):
+    """The parameter names a load wrote, and the shards it left out.
+
+    ``missing_shards`` maps a packed parameter's weight
+    (`packed_modules_mapping`) that the checkpoint wrote shard by shard to
+    the shard ids no tensor supplied. A parameter is in it only while a shard
+    is missing: never once every shard arrived, or a tensor wrote it whole
+    (already fused, loaded without a shard id), nor a routed expert's
+    parameter, nor a scale or bias, nor one written by any other path.
+    `loading_core.unloaded_param_names` reports both."""
+
+    def __init__(self, names=()):
+        super().__init__(names)
+        self.missing_shards: dict[str, set] = {}
+
+    def without_prefix(self, prefix: str) -> "LoadedWeightsRecord":
+        """The same record with `prefix` taken off every name."""
+        record = LoadedWeightsRecord(name.removeprefix(prefix) for name in self)
+        record.missing_shards = {
+            name.removeprefix(prefix): set(shard_ids)
+            for name, shard_ids in self.missing_shards.items()
+        }
+        return record
+
+
+class PackedModule:
+    """A module whose weight a checkpoint can ship shard by shard
+    (`packed_modules_mapping`): the packed linears.
+
+    ``shard_ids`` are the shard ids its weight loader takes. Of a weight the
+    checkpoint writes shard by shard, the loader expects each of them a
+    packed rule routes into it (`WeightDispatcher._expected_shards`) and
+    reports one that never arrives. The weight of a module that is not a
+    `PackedModule` is not tracked by shard."""
+
+    @property
+    def shard_ids(self) -> frozenset:
+        raise NotImplementedError(f"{type(self).__name__} declares no shard_ids")
+
+
+def _shard_ids(shard_id) -> frozenset:
+    """The shards one packed write covers: a tuple id covers each of its
+    elements (``(0, 1, 2)``, a checkpoint's ``in_proj_qkv``)."""
+    return frozenset(shard_id if isinstance(shard_id, tuple) else (shard_id,))
+
+
+def _shard_slots(module: nn.Module) -> frozenset:
+    """The shard ids `module`'s weight loader takes (`PackedModule.shard_ids`:
+    q / k / v, MiniMax-M3's index_q / index_k only on its indexer layers, a
+    merged linear's output numbers, GLM-5.2's IndexShare layers two and the
+    indexer-folded ones four). Empty for a module that declares none: its
+    weight is not tracked by shard."""
+    if isinstance(module, PackedModule):
+        return module.shard_ids
+    return frozenset()
 
 
 @dataclass(frozen=True)
@@ -72,7 +137,8 @@ class WeightDispatcher:
     """Writes checkpoint tensors into model parameters.
 
     Accumulates `loaded_weights_record` (parameter names that were written, for
-    the plugin hosts' own load checks) and `dropped_ckpt_keys` (tensors whose
+    the plugin hosts' own load checks, and the shards a packed parameter
+    written shard by shard is missing) and `dropped_ckpt_keys` (tensors whose
     rewritten name matches no parameter, which is almost always a rewrite-rule
     bug and is reported after loading).
     """
@@ -119,7 +185,7 @@ class WeightDispatcher:
         # Fused writes bypass `submit` and need storage prepared first.
         self.on_fused_param = on_fused_param
 
-        self.loaded_weights_record: set[str] = set()
+        self.loaded_weights_record = LoadedWeightsRecord()
         self.dropped_ckpt_keys: list[tuple[str, str]] = []
         # (checkpoint name, its dtype, the parameter's) where both are plain
         # floats that differ: the copy converts, so the model runs at a
@@ -187,47 +253,49 @@ class WeightDispatcher:
         it, with nothing to write: the search stops there rather than falling
         through to the expert paths, which is what the original `break` did.
         """
-        for k in self.packed_modules_mapping:
-            # We handle the experts below in expert_params_mapping
-            if (
-                "mlp.experts." in name
-                or "ffn.experts." in name
-                or "block_sparse_moe.experts." in name
-            ) and name not in self.params_dict:
+        targets = self._packed_targets(name)
+        if targets is None:
+            return None
+        writes, dropped = [], []
+        for param_name, shard_id in targets:
+            # FIXME output_scale has a value, so accuracy is incorrect. this should be loaded and used in llfp4.
+            if "output_scale" in param_name:
                 continue
-            if k not in name:
-                continue
-            packed_value = self.packed_modules_mapping[k]
-            writes, dropped = [], []
-            # Handle both tuple (fuse parameter) and list (shard parameter)
-            if isinstance(packed_value, list):
-                # Checkpoint has fused weight, split into separate params
-                for shard_idx, target_name in enumerate(packed_value):
-                    param_name = name.replace(k, target_name)
-                    if "output_scale" in param_name:
-                        continue
-                    param = self._find_parameter(param_name)
-                    if param is None:
-                        dropped.append(param_name)
-                    else:
-                        writes.append(
-                            Write(param_name, param, "packed", shard_id=shard_idx)
-                        )
+            param = self._find_parameter(param_name)
+            if param is None:
+                dropped.append(param_name)
             else:
-                # Checkpoint has separate weights, load into fused param
-                v, shard_id = packed_value
-                param_name = name.replace(k, v)
-                # FIXME output_scale has a value, so accuracy is incorrect. this should be loaded and used in llfp4.
-                if "output_scale" not in param_name:
-                    param = self._find_parameter(param_name)
-                    if param is None:
-                        dropped.append(param_name)
-                    else:
-                        writes.append(
-                            Write(param_name, param, "packed", shard_id=shard_id)
-                        )
-            return Route(writes=tuple(writes), dropped=tuple(dropped))
-        return None
+                writes.append(Write(param_name, param, "packed", shard_id=shard_id))
+        return Route(writes=tuple(writes), dropped=tuple(dropped))
+
+    def _packed_targets(self, name: str) -> tuple[tuple[str, Any], ...] | None:
+        """The ``(parameter name, shard id)`` pairs the packed rule claiming
+        the checkpoint tensor *name* routes it to, or None where no rule
+        claims it: the first `packed_modules_mapping` key in *name*, none for a
+        routed expert's tensor that is not itself a parameter (the expert
+        paths load those, `_ROUTED_EXPERT_MARKERS`). A tuple rule packs the
+        tensor into one parameter as its shard; a list rule splits a fused
+        tensor into one parameter a shard. The one routing decision of the
+        packed rules: `_route_packed` writes it, `_expected_shards` inverts
+        it."""
+        if (
+            any(marker in name for marker in _ROUTED_EXPERT_MARKERS)
+            and name not in self.params_dict
+        ):
+            return None
+        rule = next((k for k in self.packed_modules_mapping if k in name), None)
+        if rule is None:
+            return None
+        packed_value = self.packed_modules_mapping[rule]
+        if isinstance(packed_value, list):
+            # Checkpoint has fused weight, split into separate params
+            return tuple(
+                (name.replace(rule, target_name), shard_idx)
+                for shard_idx, target_name in enumerate(packed_value)
+            )
+        # Checkpoint has separate weights, load into fused param
+        target_name, shard_id = packed_value
+        return ((name.replace(rule, target_name), shard_id),)
 
     # ── expert paths ──────────────────────────────────────────────────────
 
@@ -283,6 +351,7 @@ class WeightDispatcher:
             shard_id,
             num_experts,
         ):
+            self._record_shards(name_mapped, None)
             self._record(name_mapped)
             return True
         return False
@@ -368,6 +437,7 @@ class WeightDispatcher:
                     self.submit(weight_loader, param, tensor, "", "", write.expert_id)
                 else:
                     self.submit(weight_loader, param, tensor)
+        self._record_shards(name, write.shard_id if write.kind == "packed" else None)
         self._record(name)
 
     # ── helpers ───────────────────────────────────────────────────────────
@@ -402,6 +472,50 @@ class WeightDispatcher:
             and tensor.dtype in _PLAIN_FLOAT_DTYPES
         ):
             self.dtype_mismatches.append((orig_ckpt_name, tensor.dtype, param.dtype))
+
+    def _record_shards(self, param_name: str, shard_id) -> None:
+        """Note the shards of `param_name` one write supplied, before
+        `_record`: a packed write's `shard_id`, or ``None`` for a write that
+        covers the whole parameter (any other path, or a packed rule with no
+        shard id). Only a parameter whose first write is a shard is tracked
+        (`LoadedWeightsRecord.missing_shards`)."""
+        name = self.prefix + param_name
+        missing_shards = self.loaded_weights_record.missing_shards
+        if shard_id is None:
+            missing_shards.pop(name, None)
+        elif name in missing_shards:
+            missing_shards[name] -= _shard_ids(shard_id)
+            if not missing_shards[name]:
+                del missing_shards[name]
+        elif name not in self.loaded_weights_record:
+            missing = self._expected_shards(param_name) - _shard_ids(shard_id)
+            if missing:
+                missing_shards[name] = set(missing)
+
+    def _expected_shards(self, param_name: str) -> frozenset:
+        """The shard ids a checkpoint that ships `param_name` shard by shard
+        must supply: those of the `packed_modules_mapping` rules that route a
+        checkpoint name into it (`_packed_targets`, the routing itself, so
+        never a routed expert's tensor), among the ones its module has a slot
+        for (`_shard_slots`). Empty for any parameter but a weight: a scale
+        ships only for the shards that are quantized (DeepSeek-V3.2's and
+        GLM-5's FP8 ``indexer.wk`` beside the BF16 ``weights_proj``, both in
+        ``indexer.wk_weights_proj``)."""
+        if param_name.rpartition(".")[2] != "weight":
+            return frozenset()
+        expected = set()
+        for source, target in self.packed_modules_mapping.items():
+            if isinstance(target, list):
+                continue
+            target_name, shard_id = target
+            if shard_id is None or target_name not in param_name:
+                continue
+            ckpt_name = param_name.replace(target_name, source)
+            if (param_name, shard_id) in (self._packed_targets(ckpt_name) or ()):
+                expected |= _shard_ids(shard_id)
+        # A packed write found its parameter, so the module holding it exists.
+        module = self.model.get_submodule(param_name.rpartition(".")[0])
+        return frozenset(expected & _shard_slots(module))
 
     def _record(self, param_name: str) -> None:
         self.loaded_weights_record.add(self.prefix + param_name)

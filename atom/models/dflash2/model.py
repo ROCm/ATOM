@@ -14,6 +14,7 @@ from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.model_loader.loading_core import unloaded_param_names
+from atom.model_loader.weight_dispatch import LoadedWeightsRecord
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.dflash2_kv_write import layer_stride, positions_in_range
 from atom.model_ops.layernorm import RMSNorm
@@ -255,22 +256,22 @@ class DFlash2Model(DSparkDraftModel):
         self._ctx_kv = None
 
     def check_checkpoint_coverage(
-        self, param_names: Iterable[str], loaded: set[str]
+        self, param_names: Iterable[str], loaded: LoadedWeightsRecord
     ) -> None:
         """Refuse a draft checkpoint that loaded no tensor into one of the
-        draft's own parameters.
+        draft's own parameters, or not into every shard of a packed one.
 
         ``param_names`` are the draft's parameters before the load, ``loaded``
-        the ones the load wrote (`Drafter.load_weights`), both as the model
-        names them (``qkv_proj``, not the checkpoint's ``q_proj``). Which of
+        the load's record (`Drafter.load_weights`): the ones it wrote and the
+        shards it left out, both as the model names them (``qkv_proj``, not the checkpoint's ``q_proj``). Which of
         them went unwritten is the loader's coverage check
         (`loading_core.unloaded_param_names`), which elsewhere only warns
         (`_report_coverage`); here the parameter would keep its uninitialized
         storage and the draft would serve proposals from it. Not the
         checkpoint's to supply: what the draft shares with its target
-        (`skip_weight_prefixes`, bound by `share_with_target`). The check is
-        per parameter: a packed parameter one of whose shards loaded passes,
-        even if another shard is missing.
+        (`skip_weight_prefixes`, bound by `share_with_target`). A packed
+        parameter needs every shard: a draft missing only ``k_proj`` is
+        refused, naming ``qkv_proj`` and the shard.
         """
         shared = tuple(self.skip_weight_prefixes)
         unloaded = [
@@ -282,7 +283,8 @@ class DFlash2Model(DSparkDraftModel):
             raise ValueError(
                 f"DFlash2 profile {self.profile.profile_id!r}: no draft "
                 f"checkpoint tensor loaded into {len(unloaded)} of the draft's "
-                f"own parameters; first unloaded: {', '.join(unloaded[:8])}"
+                f"own parameters or their shards; first unloaded: "
+                f"{', '.join(unloaded[:8])}"
             )
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:

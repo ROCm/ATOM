@@ -26,7 +26,7 @@ from aiter.dist.parallel_state import get_tp_group
 
 from atom.model_loader.loading_core import load_weights_into_model, rank_tag
 from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
-from atom.model_loader.weight_dispatch import LOAD_NAMES_ATTR
+from atom.model_loader.weight_dispatch import LOAD_NAMES_ATTR, LoadedWeightsRecord
 from atom.model_loader.weight_iterator import (
     safetensors_weights_iterator,
 )
@@ -121,7 +121,7 @@ def load_model_in_plugin_mode(
     spec_decode: bool = False,
     hf_config_override: AutoConfig | None = None,
     model_name_or_path_override: str | None = None,
-) -> set[str]:
+) -> LoadedWeightsRecord:
 
     # during loading model, the outplace operation may consume more
     # GPU mem, which cached in torch caching allocator, here actively
@@ -317,7 +317,7 @@ def load_model(
     weights_mapper: WeightsMapper | None = None,
     load_fused_expert_weights_fn=None,
     units=None,
-):
+) -> LoadedWeightsRecord:
     """Load a checkpoint into `model` and run post-load weight processing.
 
     ``units`` has a group of modules loaded and processed at a time, so that

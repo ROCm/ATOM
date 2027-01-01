@@ -30,6 +30,7 @@ from aiter.utility import fp4_utils
 from torch import nn
 
 from atom.config import QuantizationConfig, get_current_atom_config
+from atom.model_loader.weight_dispatch import PackedModule
 from atom.model_ops.blockscale import dequantize_fp8_weight
 from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
 from atom.model_ops.utils import (
@@ -2113,7 +2114,7 @@ class ColumnParallelLinear(LinearBase):
         param.weight_loader_process(param_data, loaded_weight)
 
 
-class MergedColumnParallelLinear(LinearBase):
+class MergedColumnParallelLinear(LinearBase, PackedModule):
     def __init__(
         self,
         input_size: int,
@@ -2147,6 +2148,11 @@ class MergedColumnParallelLinear(LinearBase):
         )
         if self.output_sizes != self._ckpt_output_sizes:
             _zero_k_pad(self, quant_config, prefix)
+
+    @property
+    def shard_ids(self) -> frozenset:
+        """One per output size: ``0`` to ``len(output_sizes) - 1``."""
+        return frozenset(range(len(self.output_sizes)))
 
     def weight_loader(
         self,
@@ -2261,7 +2267,7 @@ class MergedColumnParallelLinear(LinearBase):
         )
 
 
-class QKVZBAParallelLinear(ColumnParallelLinear):
+class QKVZBAParallelLinear(ColumnParallelLinear, PackedModule):
     """Fused QKVZBA linear with deinterleaved output layout.
 
     Output layout is always ``[q | k | v | z | b | a]`` contiguous on dim-0,
@@ -2310,6 +2316,12 @@ class QKVZBAParallelLinear(ColumnParallelLinear):
             source_quant_dtype=source_quant_dtype,
             prefix=prefix,
         )
+
+    @property
+    def shard_ids(self) -> frozenset:
+        """Qwen3-Next's interleaved ``qkvz`` / ``ba``, or Qwen3.5's ``qkv`` /
+        ``z`` / ``b`` / ``a``: two ways of covering the same rows."""
+        return frozenset(("qkvz", "ba", "qkv", "z", "b", "a"))
 
     # -- helpers for deinterleaving during weight loading --
 
@@ -2610,7 +2622,7 @@ class BAParallelLinear(ColumnParallelLinear):
         super().process_weights_after_loading()
 
 
-class QKVGParallelLinear(ColumnParallelLinear):
+class QKVGParallelLinear(ColumnParallelLinear, PackedModule):
     """QKV + output-Gate parallel linear.
 
     Rearranges interleaved Q+Gate weights from HF checkpoint into grouped
@@ -2657,6 +2669,11 @@ class QKVGParallelLinear(ColumnParallelLinear):
             source_quant_dtype=source_quant_dtype,
             prefix=prefix,
         )
+
+    @property
+    def shard_ids(self) -> frozenset:
+        """``q`` (with its interleaved gate), ``k`` and ``v``."""
+        return frozenset(("q", "k", "v"))
 
     def _deinterleave(
         self, weight: torch.Tensor, head_stride: int | None = None
@@ -2755,7 +2772,7 @@ class QKVGParallelLinear(ColumnParallelLinear):
             param.weight_loader_process(param_data, loaded_weight)
 
 
-class QKVParallelLinear(ColumnParallelLinear):
+class QKVParallelLinear(ColumnParallelLinear, PackedModule):
     _nvfp4_global_scale_shard_map: ClassVar[dict[str, int]] = {
         "q": 0,
         "k": 1,
@@ -2807,6 +2824,11 @@ class QKVParallelLinear(ColumnParallelLinear):
             source_quant_dtype=source_quant_dtype,
             prefix=prefix,
         )
+
+    @property
+    def shard_ids(self) -> frozenset:
+        """``q``, ``k`` and ``v``."""
+        return frozenset(("q", "k", "v"))
 
     def weight_loader(
         self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str
@@ -2925,6 +2947,11 @@ class MinimaxM3QKVParallelLinearWithIndexer(QKVParallelLinear):
             prefix=prefix,
             **kwargs,
         )
+
+    @property
+    def shard_ids(self) -> frozenset:
+        """``q``, ``k``, ``v`` and the indexer's ``index_q`` / ``index_k``."""
+        return frozenset(("q", "k", "v", "index_q", "index_k"))
 
     def _shard_offset_size(self, loaded_shard_id: str) -> tuple[int, int]:
         h = self.head_size
@@ -3060,7 +3087,7 @@ class RowParallelLinear(LinearBase):
             )
 
 
-class MergedReplicatedLinear(ReplicatedLinear):
+class MergedReplicatedLinear(ReplicatedLinear, PackedModule):
     def __init__(
         self,
         input_size: int,
@@ -3082,6 +3109,11 @@ class MergedReplicatedLinear(ReplicatedLinear):
             prefix=prefix,
             output_row_alignment=output_row_alignment,
         )
+
+    @property
+    def shard_ids(self) -> frozenset:
+        """One per output size: ``0`` to ``len(output_sizes) - 1``."""
+        return frozenset(range(len(self.output_sizes)))
 
     def shard_view(self, index: int) -> "LinearBase":
         """A layer computing only the rows shard `index` was declared with.

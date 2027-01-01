@@ -26,7 +26,7 @@ from transformers import AutoConfig
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from atom.model_loader.expert_staging import ExpertStagingPool
-from atom.model_loader.weight_dispatch import WeightDispatcher
+from atom.model_loader.weight_dispatch import LoadedWeightsRecord, WeightDispatcher
 from atom.model_loader.weight_names import (
     CheckpointNameRewriter,
     WeightsMapper,
@@ -245,7 +245,7 @@ def load_weights_into_model(
     online_quant_streamer: "OnlineQuantStreamer | None" = None,
     groups: Iterable[tuple[Callable[[str], bool], Callable[[], None]]] | None = None,
     kept: Callable[[str], bool] | None = None,
-) -> set[str]:
+) -> LoadedWeightsRecord:
     """Copy every checkpoint tensor into the model parameter it belongs to.
 
     ``groups`` loads a group of parameters at a time instead: each item is
@@ -511,25 +511,42 @@ def load_weights_into_model(
 
 
 def unloaded_param_names(
-    expected_param_names: Iterable[str], loaded_param_names: set[str]
+    expected_param_names: Iterable[str], loaded: LoadedWeightsRecord
 ) -> list[str]:
     """The parameters among `expected_param_names` that no checkpoint tensor
-    wrote, sorted: the loader's coverage check. `_report_coverage` warns about
+    wrote, and the packed ones a checkpoint wrote shard by shard but for a
+    shard, sorted: the loader's coverage check. `_report_coverage` warns about
     them; a model that must not serve such a parameter can refuse them
-    instead. Both sets name a parameter as the model does, so a packed
-    parameter counts as loaded once any of its shards is. Known-OK skips are
-    left out: a parameter derived after the load, anything ending in one of
+    instead. Both name a parameter as the model does (``qkv_proj``, not
+    ``k_proj``); a missing shard is named after it,
+    ``layers.0.self_attn.qkv_proj.weight (shard k missing)``, from `loaded`'s
+    `LoadedWeightsRecord.missing_shards`. Known-OK skips are left out: a
+    parameter derived after the load, anything ending in one of
     `POST_LOAD_PARAM_SUFFIXES`."""
-    return sorted(
+    expected = {
         name
-        for name in set(expected_param_names) - loaded_param_names
+        for name in expected_param_names
         if not name.endswith(POST_LOAD_PARAM_SUFFIXES)
+    }
+    return sorted(
+        list(expected - loaded)
+        + [
+            _missing_shards_entry(name, shard_ids)
+            for name, shard_ids in loaded.missing_shards.items()
+            if name in expected
+        ]
     )
+
+
+def _missing_shards_entry(param_name: str, shard_ids: set) -> str:
+    plural = "s" if len(shard_ids) > 1 else ""
+    named = ", ".join(sorted(str(shard_id) for shard_id in shard_ids))
+    return f"{param_name} (shard{plural} {named} missing)"
 
 
 def _report_coverage(
     *,
-    loaded_weights_record: set[str],
+    loaded_weights_record: LoadedWeightsRecord,
     params_dict: dict,
     dropped_ckpt_keys: list[tuple[str, str]],
     prefix: str,
@@ -550,9 +567,7 @@ def _report_coverage(
     # RMSNorm, all-zeros for newly-allocated buffers), corrupting forward
     # outputs in ways that are extremely hard to diagnose. WARN loudly here
     # so the failure surfaces at load time instead of at generation time.
-    loaded_param_names = {
-        n.removeprefix(prefix) if prefix else n for n in loaded_weights_record
-    }
+    loaded_param_names = loaded_weights_record.without_prefix(prefix)
     expected_param_names = {n for n in params_dict if kept is None or not kept(n)}
     truly_unloaded = unloaded_param_names(expected_param_names, loaded_param_names)
     # Only report from rank 0 (other ranks have the same view).
@@ -560,7 +575,8 @@ def _report_coverage(
         sample = truly_unloaded[:20]
         logger.warning(
             "load_model: %d/%d model parameters were NOT loaded from "
-            "checkpoint and keep the values they had (their init values, or "
+            "checkpoint (or only some of their shards were) and keep the "
+            "values they had (their init values, or "
             "those of the weights it was loaded into). This is almost "
             "always a bug (typically a `weights_mapping` substring rule "
             "that accidentally renames a param to something the model "

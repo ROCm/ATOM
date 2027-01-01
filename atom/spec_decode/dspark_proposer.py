@@ -11,6 +11,7 @@ from torch import nn
 from torch.profiler import record_function
 
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
+from atom.model_loader.weight_dispatch import LoadedWeightsRecord
 from atom.spec_decode.draft_graph import DraftGraph, StagedInput
 from atom.spec_decode.drafter import (
     AuxCaptureSpec,
@@ -1838,7 +1839,7 @@ class DFlash2Proposer(DSparkProposer):
             self.speculative_config.dflash2_profile.model_class
         )
 
-    def load_weights(self) -> set[str]:
+    def load_weights(self) -> LoadedWeightsRecord:
         """Load the draft checkpoint; refuse one that loaded no tensor into a
         draft-owned parameter (`DFlash2Model.check_checkpoint_coverage`)
         rather than serve a draft with uninitialized weights. Not under
