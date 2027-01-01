@@ -194,6 +194,9 @@ WRITE_FENCE_POLL_S = 0.0002
 # it has not acknowledged the request. A live one does that on arrival.
 STAGE_TURN_MAX_S = 30.0
 STAGE_ACK_MAX_S = 1.0
+# The longest turn of a chunked receive: where the decode asks first
+# (`enable_chunked_transfer`), a prefill starts only once all its stages were asked.
+CHUNKED_TURN_MAX_S = 1.0
 
 
 class SlotPool:
@@ -1548,7 +1551,7 @@ class _StageTurns:
 
     def __init__(self, limit: int, chunked_turn_s: float):
         self.limit = limit
-        self.chunked_turn_s = min(chunked_turn_s, STAGE_TURN_MAX_S)
+        self.chunked_turn_s = min(chunked_turn_s, CHUNKED_TURN_MAX_S)
         # (req_id, nonce, stage) -> when its turn ends by itself, now and once its rank
         # has acknowledged.
         self._open: dict[tuple, tuple[float, float]] = {}

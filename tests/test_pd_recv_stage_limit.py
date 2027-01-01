@@ -232,9 +232,10 @@ def test_the_stages_of_a_chunked_receive_may_take_short_turns(consumer, monkeypa
 
 def test_a_chunked_stage_that_reports_ends_its_turn(consumer, monkeypatch):
     """A prefill that is over sends all it has and reports at once: nobody waits."""
-    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "1e9")  # the 30 s bound holds
-    mc, conn, sent = consumer(1)
-    assert conn._stage_turns.chunked_turn_s == mc.STAGE_TURN_MAX_S
+    monkeypatch.setenv("ATOM_PD_RECV_CHUNKED_TURN_MS", "1e9")
+    _, conn, sent = consumer(1)
+    assert conn._stage_turns.chunked_turn_s == 1.0
+    conn._stage_turns.chunked_turn_s = 30.0  # however slow this machine is
     receive(conn, "r0", chunked=True)
     posting = Posting(conn)
     for i in range(STAGES):
