@@ -627,6 +627,8 @@ class ShortestFirstOrder(ArrivalOrder):
         self._now = 0.0
         self._best: float | None = None
         self._placed: set[int] = set()
+        # The loads this step's ordering let start.
+        self._starts: set[int] = set()
         self._spare = 0
         self._asks = 0
 
@@ -698,7 +700,12 @@ class ShortestFirstOrder(ArrivalOrder):
         self, sched: Scheduler, seq: Sequence, needs_remote_load: bool
     ) -> bool:
         self._answered[seq.id] = self._now
-        if needs_remote_load or self._best is None or seq.id in self._placed:
+        needs_remote_load = needs_remote_load or seq.replay_kv_load
+        if needs_remote_load:
+            # With `ahead`, a load the ordering has not judged (its answer came
+            # after `ASKS` ran out) waits a step for its distance.
+            return bool(self.ahead) and seq.id not in self._starts
+        if self._best is None or seq.id in self._placed:
             return False
         left = self._left(sched, seq)
         if left is None:
@@ -792,6 +799,7 @@ class ShortestFirstOrder(ArrivalOrder):
             elif (
                 seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or sched._held_back(seq)
+                or sched._held_at_admission_gate(seq)
                 or sched.block_manager.shared_prefix_pending(seq)
             ):
                 parked.append(seq)
@@ -800,7 +808,8 @@ class ShortestFirstOrder(ArrivalOrder):
                 if sched._is_offload_prefill_resume(seq):
                     runs.append((key, i, left, seq))
                 else:
-                    takers.append((key, i, left, False, seq))
+                    # A replay that loads its KV first parks like any load.
+                    takers.append((key, i, left, seq.replay_kv_load, seq))
             elif seq in self._answers:
                 # What the tier holds is not to be computed; without room the
                 # difference between a load and a cold request is not known yet.
@@ -813,9 +822,15 @@ class ShortestFirstOrder(ArrivalOrder):
         starts: list[Sequence] = []
         blocked: list[Sequence] = []
         work = sorted(entry[:3] for entry in [*partials, *runs]) if self.ahead else []
-        done = before = 0
+        done = 0
+        # Loads already on their way go before every load not yet started.
+        before = sum(
+            max(1, seq.num_tokens - seq.offload_joint.kv_prefix_tokens)
+            for seq in parked
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+        )
         for key, i, left, load, seq in takers:
-            while done < len(work) and work[done][0] < key:
+            while done < len(work) and work[done][0] <= key:
                 before += work[done][2]
                 done += 1
             near = before < self.ahead
@@ -839,6 +854,7 @@ class ShortestFirstOrder(ArrivalOrder):
         order += [entry[3] for entry in runs[len(first) :]] + parked + blocked
         tokens = sum(entry[2] for entry in first)
         self._placed = {entry[3].id for entry in runs}
+        self._starts = {seq.id for seq in starts}
         if first:
             self._best = first[0][0]
         if len(self._answered) > 4 * self.SCAN:
