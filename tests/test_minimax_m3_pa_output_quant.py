@@ -102,6 +102,34 @@ def test_the_fp8_op_returns_what_the_impl_wrote(monkeypatch, m, dummy):
     assert dummy or seen == {}
 
 
+def test_a_dummy_run_fills_mxfp8_scales_with_one(monkeypatch, m):
+    """1.0 is byte 127 of an E8M0 scale."""
+    ctx = SimpleNamespace(context=SimpleNamespace(is_dummy_run=True))
+    monkeypatch.setattr(m.attention_mha, "get_forward_context", lambda: ctx)
+    codes, scale = (torch.full((3, n), 5, dtype=torch.uint8) for n in (64, 2))
+    m.attention_mha.PagedAttentionImpl.forward_impl(
+        *(None,) * 4,
+        quantized_output=codes,
+        output_scale=scale.view(torch.float8_e8m0fnu),
+    )
+    assert not codes.any() and (scale == 127).all()
+
+
+def test_forward_mxfp8_asks_for_one_e8m0_scale_per_32_values(monkeypatch, m):
+    from atom.model_ops.paged_attention import Attention
+
+    seen = []
+    monkeypatch.setattr(
+        torch.ops.aiter, "unified_attention_fp8", lambda *args: seen.extend(args)
+    )
+    q, k, v, positions, qkv = (torch.ones(3, 256) for _ in range(5))
+    layer = SimpleNamespace(layer_name="L")
+    _, scale = Attention.forward_mxfp8(layer, q, k, v, positions, qkv=qkv)
+    want = (q, k, v, positions, "L", qkv, scale)
+    assert all(a is b for a, b in zip(seen, want, strict=True))
+    assert (scale.dtype, scale.shape) == (torch.float8_e8m0fnu, (3, 8))
+
+
 @pytest.mark.parametrize("sp", [False, True])
 def test_attention_hands_o_proj_the_fp8_pair(monkeypatch, m, sp):
     from atom.model_ops.paged_attention import Attention

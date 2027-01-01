@@ -51,6 +51,7 @@ from atom.model_ops.linear import (
     mxfp4_k_pad_align,
 )
 from atom.model_ops.minimax_m3 import tp1_prefill
+from atom.model_ops.minimax_m3.nvfp4_pages import TOKEN_NVFP4
 from atom.model_ops.minimax_m3.sparse_attn import (
     SPARSE_BLOCK_SIZE,
     QkvChainCodes,
@@ -726,6 +727,21 @@ def _enable_tbo() -> bool:
     return bool(getattr(get_current_atom_config(), "enable_tbo", False))
 
 
+def _sparse_attention_writes_mxfp8(attn: nn.Module, o_proj: nn.Module) -> bool:
+    """Whether the sparse attention writes o_proj's MXFP8 input itself
+    (`Attention.forward_mxfp8`): over the NVFP4 K/V pool, for an o_proj that is a
+    native group-32 A8 GEMM, whose own input quant (``quantize_fp8``) that output
+    equals bit for bit. A BF16-fallback o_proj takes no quantized input.
+
+    Decided at construction: torch.compile traces the forward once, in the warmup
+    run, before the KV cache is bound, and keeps the branch it saw."""
+    return (
+        attn.impl.kv_layout is TOKEN_NVFP4
+        and o_proj.native_a8_group_rows is not None
+        and not o_proj.runs_bf16
+    )
+
+
 def _attn_qout_kernel_served() -> bool:
     """`attn_qout.kernel_served` (imported here: the module needs aiter)."""
     from atom.model_ops.minimax_m3 import attn_qout
@@ -969,7 +985,8 @@ class MiniMaxM3SparseAttention(nn.Module):
         # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
         # load (`post_load`); `qkv_chain` stays False wherever that never runs.
         self.qkv_chain = False
-        # Attention -> o_proj MXFP8 hand-off (`_attn_qout`), decided in `post_load`:
+        # Attention -> o_proj MXFP8 hand-off of `--kv-cache-dtype nvfp4` (`_attn_qout`;
+        # the NVFP4 K/V pool's is `writes_mxfp8`), decided in `post_load`:
         # outside the traced forward, whose aiter probes would break the graph.
         self.attn_qout = False
         # The qkv projection `forward` calls, bound per layer: the qkv linear (main's
@@ -982,6 +999,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
         )
         self.qkv_front_name = prefix
+        self.writes_mxfp8 = _sparse_attention_writes_mxfp8(self.attn, self.o_proj)
         # `--kv-cache-dtype nvfp4` runs on gfx950 only (`config.py`), the arch the chain
         # serves.
         self.qkv_chain_eligible = False
@@ -1087,6 +1105,10 @@ class MiniMaxM3SparseAttention(nn.Module):
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
         # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load).
         qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
+        if self.writes_mxfp8:
+            q, k, v = self._split_qkv(qkv)
+            codes, scales = self.attn.forward_mxfp8(q, k, v, positions, qkv=qkv)
+            return self.o_proj(codes, x_scale=scales)
         attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
@@ -1097,8 +1119,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             return self.o_proj(x, x_scale=x_scale)
         return self.o_proj(attn_output)
 
-    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
-        """The attention on the packed qkv projection, before o_proj."""
+    def _split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """(q, k, v) of the packed qkv projection."""
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -1109,11 +1131,19 @@ class MiniMaxM3SparseAttention(nn.Module):
             ],
             dim=-1,
         )
+        return q, k, v
+
+    def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
+        """The attention on the packed qkv projection, before o_proj. Never o_proj's
+        MXFP8 input (``writes_mxfp8``): sequence-parallel prefill and the TP1 prefill
+        layers, which call this, run o_proj's quant or BF16 GEMM themselves."""
+        q, k, v = self._split_qkv(qkv)
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:
-        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950, TP4) and
-        with a native E4M3FN MXFP8 o_proj that does not run BF16, ``--kv-cache-dtype nvfp4``, no indexer
+        """Whether the ``--kv-cache-dtype nvfp4`` attention writes o_proj's MXFP8 input (the NVFP4 K/V
+        pool's: ``writes_mxfp8``): only where it was measured (gfx950, TP4) and
+        with a native E4M3FN MXFP8 o_proj that does not run BF16, no indexer
         CP, no TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by ``post_load``, never in the
         traced forward.
         """

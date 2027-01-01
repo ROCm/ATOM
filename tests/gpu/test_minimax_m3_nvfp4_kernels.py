@@ -9,7 +9,7 @@
 - a layer's write of a step (gfx1250), at scattered slots, against the fused kernel's
   own BF16 write;
 - the attention (gfx1250) against softmax attention over the dequantized cache, and its
-  FP8 output against its own BF16 output quantized.
+  FP8 and MXFP8 outputs against its own BF16 output quantized.
 """
 
 import importlib
@@ -264,3 +264,31 @@ def test_the_fp8_output_is_the_bf16_output_quantized(rows, pad, monkeypatch):
     torch.cuda.synchronize()
     assert torch.equal(fp8, want_fp8) and torch.equal(scales, want_scales)
     torch.testing.assert_close(out.float(), want, atol=5e-2, rtol=2e-2)
+
+
+@pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize("kv_heads", [1, 4])
+@pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 3)])
+def test_the_mxfp8_output_is_the_bf16_output_quantized(rows, pad, kv_heads):
+    """Bit for bit the BF16 output's codes and scales from o_proj's ``quantize_fp8``; a
+    padded bucket's rows are zeros with scales of 1.0 (byte 127)."""
+    from atom.model_ops.blockscale import quantize_fp8
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
+
+    args, _ = attention_case(kv_heads, rows, first=1)
+    args[0][:, ::5] *= 16  # heads of very different output magnitude
+    bf16 = nvfp4_sparse_attention(*args, D**-0.5)
+    codes, scales = quantize_fp8(bf16.view(rows, -1))
+    width = 16 * kv_heads * D
+    fp8 = torch.full((rows + pad, width), 0x7F, dtype=torch.uint8, device=DEV)
+    fp8_scales = torch.full_like(fp8[:, : width // 32], 0xFF)
+    nvfp4_sparse_attention(
+        *args,
+        D**-0.5,
+        quantized_output=fp8.view(torch.float8_e4m3fn),
+        output_scale=fp8_scales.view(torch.float8_e8m0fnu),
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(fp8[:rows], codes.view(torch.uint8))
+    assert torch.equal(fp8_scales[:rows], scales.view(torch.uint8))
+    assert not fp8[rows:].any() and (fp8_scales[rows:] == 127).all()

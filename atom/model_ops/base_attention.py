@@ -1240,7 +1240,9 @@ def unified_attention_fp8(
 ) -> torch.Tensor:
     """`unified_attention_with_output_base` for a layer whose impl writes its
     output as OCP FP8 plus per-token descales (`supports_output_quant`): the
-    output, and its descales into ``scale``."""
+    output, and its descales into ``scale``. An E8M0 ``scale`` ``[tokens, heads *
+    head_dim // 32]`` asks for o_proj's MXFP8 input instead
+    (`Attention.forward_mxfp8`)."""
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]

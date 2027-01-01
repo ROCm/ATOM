@@ -29,7 +29,8 @@ the FP8 sparse path runs on gfx1250: every (row, kv head) is a length-1 sequence
 its own compacted table of selected pages, and the plan's partitions merge in the
 kernel or the reducer. The top-k selection emits that table (``pages_per_block`` =
 ``block_page_stride`` = 1), in the same launch except where aiter's selector serves the
-step. aiter decides which shapes the attention serves.
+step. Beside the BF16 output the attention can write o_proj's per-token FP8 input, as the
+FP8 path does, or its MXFP8 input. aiter decides which shapes it serves.
 """
 
 import torch
@@ -88,10 +89,18 @@ def _flydsl_attention(
     (row, kv head), planned and scratch-cached like the FP8 sparse path's. Rows past one
     plan's run in chunks of whole tokens, a plan segment each.
 
-    ``quantized_output`` / ``output_scale``: o_proj's per-token FP8 input and
-    descales, written by the attention's epilogue instead of the BF16 output
-    (one kv head a rank; rows past q's are a padded token bucket's, written
-    inert)."""
+    ``quantized_output`` / ``output_scale``: o_proj's FP8 input, written by the
+    attention's epilogue instead of the BF16 output (rows past q's are a padded
+    token bucket's, written inert).
+
+    FP32 ``[rows, 1]`` per-token descales need one kv head a rank: a token's scale
+    spans every head.
+
+    E8M0 ``[rows, heads * D // 32]`` MXFP8 scales keep the BF16 output's plan: aiter
+    writes them in every output mode, bit for bit the BF16 output quantized as
+    o_proj's ``quantize_fp8`` would. A group of 32 never spans two heads, so with
+    several kv heads the (row, kv head) sequences write the row-major values and
+    scales through ``[rows * Hkv, group * D // 32]`` views."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
@@ -114,14 +123,21 @@ def _flydsl_attention(
     ]
     k_view, v_view = caches[0], caches[1]
     ks_view, vs_view = (t.view(torch.float8_e4m3fn) for t in caches[2:])
-    # The FP8 sparse path's plan: a bounded top-k window per row, and for an FP8
-    # output the budget that path was measured with.
+    # The FP8 sparse path's plan: a bounded top-k window per row, and for a per-token
+    # FP8 output the budget that path was measured with.
     workgroup_budget = None
     if quantized_output is not None:
-        assert num_kv_heads == 1, "per-token o_proj quantization needs one kv head"
+        mxfp8 = output_scale.dtype == torch.float8_e8m0fnu
+        assert (
+            mxfp8 or num_kv_heads == 1
+        ), "per-token o_proj quantization needs one kv head"
         quantized_view = quantized_output.view(-1, group, head_dim)
-        assert output_scale.shape[0] == quantized_view.shape[0] >= rows
-        workgroup_budget = _fp8_output_plan_budget(q.device)
+        quant_seqs = quantized_view.shape[0]
+        assert output_scale.shape[0] * num_kv_heads == quant_seqs >= rows * num_kv_heads
+        # A sequence's slice of its row's scales (MXFP8).
+        scale_view = output_scale.view(quant_seqs, -1)
+        if not mxfp8:
+            workgroup_budget = _fp8_output_plan_budget(q.device)
     context_bound = table.shape[1] * BLOCK
     scratch_plans = {}
     for segment, (start, end) in enumerate(row_chunks(rows, num_kv_heads)):
@@ -158,7 +174,7 @@ def _flydsl_attention(
             tail = slice(seqs.start, None if end == rows else seqs.stop)
             quant_args = {
                 "quantized_output": quantized_view[tail],
-                "output_scale": output_scale[tail],
+                "output_scale": scale_view[tail],
                 # Nothing reads the BF16 output.
                 "store_output": False,
                 "quantized_pad_rows": quantized_view[tail].shape[0] - num_seqs,

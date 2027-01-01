@@ -82,6 +82,66 @@ def test_the_other_layouts_bind_nothing_and_name_the_caches_dtype(mods):
         assert layout.unit_format(pool, "k") == (D, torch.bfloat16)
 
 
+@pytest.mark.parametrize(
+    "pool, o_proj, writes",
+    [
+        (True, {}, True),
+        (False, {}, False),  # the fp8 KV
+        (True, {"native_a8_group_rows": None}, False),
+        (True, {"runs_bf16": True}, False),  # refuses a quantized input
+    ],
+)
+def test_a_layer_hands_a_native_o_proj_the_mxfp8_codes(
+    mods, monkeypatch, pool, o_proj, writes
+):
+    """Decided by the layer's own constructor, its parts stand-ins. ``attend``, whose
+    callers run o_proj themselves, returns the BF16 output."""
+
+    class OProj(SimpleNamespace):
+        native_a8_group_rows, runs_bf16 = 1, False
+
+        def __call__(self, x, x_scale=None):
+            return x, x_scale
+
+    class Attention:
+        impl = SimpleNamespace(kv_layout=mods.pages.TOKEN_NVFP4 if pool else None)
+        __call__ = lambda self, *_args, **_kw: "bf16"
+        forward_mxfp8 = lambda self, *_args, **_kw: ("codes", "scales")
+
+    model = mods.model
+    for name, part in (
+        ("MinimaxM3QKVParallelLinearWithIndexer", lambda x, x_scale=None: x),
+        ("RowParallelLinear", OProj(**o_proj)),
+        ("GemmaRMSNorm", SimpleNamespace(weight=None)),
+        ("get_rope", None),
+        ("Attention", Attention()),
+    ):
+        monkeypatch.setattr(model, name, lambda *_args, part=part, **_kw: part)
+    monkeypatch.setattr(model, "_minimax_m3_cos_sin_cache", lambda *_args: None)
+    monkeypatch.setattr(model, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(model, "indexer_cp_enabled", lambda: False)
+    monkeypatch.setattr(model, "effective_layer_quant", lambda *_args: None)
+    config = SimpleNamespace(
+        hidden_size=8,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=4096,
+        rope_theta=1e6,
+        sparse_attention_config={
+            "sparse_block_size": BLOCK,
+            "sparse_num_index_heads": 1,
+            "sparse_index_dim": 4,
+            "sparse_topk_blocks": TOPK,
+        },
+    )
+    layer = model.MiniMaxM3SparseAttention(config, 0, cache_config="fp8")
+    x = torch.zeros(3, 8 + 2 * 4 + 4 + 4)
+    assert layer(None, x) == (("codes", "scales") if writes else ("bf16", None))
+    assert layer.attend(None, x) == "bf16"
+
+
 @pytest.fixture
 def bind(mods, make_impl, monkeypatch):
     """Two sparse layers and their metadata builder, bound to a pool of its own making."""
@@ -369,25 +429,32 @@ def test_a_long_step_plans_each_chunk_once_for_all_layers(
     assert torch.equal(torch.cat([t for t, _ in launches[:2]]), table)
 
 
+@pytest.mark.parametrize("kv_heads, mxfp8", [(1, False), (4, True)])
 def test_the_last_chunk_writes_the_fp8_outputs_padding(
-    mods, monkeypatch, planner, launches
+    mods, monkeypatch, planner, launches, kv_heads, mxfp8
 ):
-    """A per-token FP8 output (one KV head) splits with its rows."""
+    """An FP8 output splits with its (row, KV head) sequences, each with its slice of its
+    row's scales. The MXFP8 one keeps the BF16 output's plan."""
     monkeypatch.setattr(mods.base, "_FLYDSL_PLAN_MAX_BATCH", 1)
-    monkeypatch.setattr(mods.base, "_flydsl_plan_max_batch", lambda: 4)
+    monkeypatch.setattr(mods.base, "_flydsl_plan_max_batch", lambda: 4 * kv_heads)
     rows, pad = 7, 3
-    quant = torch.zeros(rows + pad, 2, 8, dtype=torch.uint8)
-    scale = torch.arange(rows + pad, dtype=torch.float32).view(-1, 1)
+    quant = torch.zeros(rows + pad, kv_heads * 2, 8, dtype=torch.uint8)
+    scale = torch.arange((rows + pad) * kv_heads, dtype=torch.uint8)
+    scale = scale.view(torch.float8_e8m0fnu) if mxfp8 else scale.float()
     mods.attn.nvfp4_sparse_attention(
-        *_inputs(rows, 1), quantized_output=quant, output_scale=scale
+        *_inputs(rows, kv_heads),
+        quantized_output=quant,
+        output_scale=scale.view(rows + pad, -1),
     )
     first, last = (kw for _, kw in launches)
-    assert (first["quantized_pad_rows"], last["quantized_pad_rows"]) == (0, pad)
+    pads = (first["quantized_pad_rows"], last["quantized_pad_rows"])
+    assert pads == (0, pad * kv_heads)
     assert first["quantized_output"].data_ptr() == quant.data_ptr()
     assert last["quantized_output"].data_ptr() == quant[4:].data_ptr()
-    assert torch.equal(first["output_scale"], scale[:4])
-    assert torch.equal(last["output_scale"], scale[4:])
+    scales = torch.cat([first["output_scale"], last["output_scale"]])
+    assert torch.equal(scales.view(torch.uint8), scale.view(-1, 1).view(torch.uint8))
     assert last["store_output"] is False
+    assert {plan.split[1] for plan in planner} == {None if mxfp8 else 6 * 256}
 
 
 @pytest.mark.parametrize("prefill", [True, False])
