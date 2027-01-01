@@ -985,7 +985,8 @@ class MiniMaxM3SparseAttention(nn.Module):
         # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
         # load (`post_load`); `qkv_chain` stays False wherever that never runs.
         self.qkv_chain = False
-        # Attention -> o_proj MXFP8 hand-off (`_attn_qout`), decided in `post_load`:
+        # Attention -> o_proj MXFP8 hand-off of `--kv-cache-dtype nvfp4` (`_attn_qout`;
+        # the NVFP4 K/V pool's is `writes_mxfp8`), decided in `post_load`:
         # outside the traced forward, whose aiter probes would break the graph.
         self.attn_qout = False
         # The qkv projection `forward` calls, bound per layer: the qkv linear (main's
@@ -1140,8 +1141,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:
-        """Whether the attention writes o_proj's MXFP8 input: only where it was measured (gfx950, TP4) and
-        with a native E4M3FN MXFP8 o_proj that does not run BF16, ``--kv-cache-dtype nvfp4``, no indexer
+        """Whether the ``--kv-cache-dtype nvfp4`` attention writes o_proj's MXFP8 input (the NVFP4 K/V
+        pool's: ``writes_mxfp8``): only where it was measured (gfx950, TP4) and
+        with a native E4M3FN MXFP8 o_proj that does not run BF16, no indexer
         CP, no TR_HYBRID token graphs and no Ulysses SP. Sets ``attn_qout``; called by ``post_load``, never in the
         traced forward.
         """
