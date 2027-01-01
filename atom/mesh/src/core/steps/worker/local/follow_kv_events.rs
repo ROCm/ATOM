@@ -1,11 +1,12 @@
 //! With `--kv-events`, the KV event stream of each worker registered by rank (and of a
 //! worker of one rank) is followed from its registration to its removal, at the endpoint
 //! the worker reports for the rank: at `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it
-//! too), or, an ATOM gRPC worker, in its GetServerInfo. The rank reads meanwhile the store
-//! it reports offloading to, and every store declared to the router that names it. A
-//! worker of several ranks that is registered as one worker (its pool is left out of
-//! `--dp-aware-pools`, or the router is not DP-aware) has none of them followed: one worker
-//! follows one rank.
+//! too), or, an ATOM gRPC worker, in its GetServerInfo. Or at the one declared to the
+//! router for it (`--kv-event-source`), as for a vLLM gRPC worker, which reports none. The
+//! rank reads meanwhile the store it reports offloading to, and every store declared to
+//! the router that names it. A worker of several ranks that is registered as one worker
+//! (its pool is left out of `--dp-aware-pools`, or the router is not DP-aware) has none of
+//! them followed: one worker follows one rank.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -17,6 +18,7 @@ use crate::{
     app_context::AppContext,
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
+        worker::RuntimeType,
         ConnectionMode, Worker,
     },
     kv_events::{source, KvEventSource},
@@ -63,22 +65,43 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         let Some(first) = workers.first() else {
             return Ok(StepResult::Skip);
         };
-        // Every rank of an instance registers together: the first one's answer is theirs.
-        let Some(sources) = read_sources(app_context, first).await else {
-            info!(
-                worker = first.base_url(),
-                runtime = %first.metadata().runtime_type,
-                "KV events are not followed: over gRPC only an ATOM worker reports its sources"
-            );
-            return Ok(StepResult::Skip);
-        };
-        let sources = sources.map_err(|message| {
-            warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
-            WorkflowError::StepFailed {
-                step_id: StepId::new("follow_kv_events"),
-                message,
+        let profile = app_context.backend_profile;
+        // The sources declared for the worker stand for its own report: it is not asked.
+        // Its stream is read as the backend's the router is started for, or as vLLM's
+        // where the worker's gRPC service was detected as vLLM's.
+        let first_batch_holds_events = profile.first_kv_batch_holds_events
+            || first.metadata().runtime_type == RuntimeType::Vllm;
+        let declared = &app_context.router_config.kv_event_sources;
+        let declared = source::declared(declared, first.base_url(), first_batch_holds_events);
+        let sources = if !declared.is_empty() {
+            // A report of its own: an HTTP worker's route, an ATOM gRPC worker's GetServerInfo.
+            if matches!(first.connection_mode(), ConnectionMode::Http) || first.is_atom() {
+                // With its report goes what only the report carries: the store an ATOM
+                // engine names in it, and the block size read from a vLLM engine.
+                info!(
+                    worker = first.base_url(),
+                    "KV event sources are declared for the worker: its own report is not read"
+                );
             }
-        })?;
+            declared
+        } else {
+            // Every rank of an instance registers together: the first one's answer is theirs.
+            let Some(sources) = read_sources(app_context, first).await else {
+                warn!(
+                    worker = first.base_url(),
+                    runtime = %first.metadata().runtime_type,
+                    "KV events are not followed: over gRPC only an ATOM worker reports its sources. Declare where the worker's ranks publish their KV events with --kv-event-source"
+                );
+                return Ok(StepResult::Skip);
+            };
+            sources.map_err(|message| {
+                warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
+                WorkflowError::StepFailed {
+                    step_id: StepId::new("follow_kv_events"),
+                    message,
+                }
+            })?
+        };
         // The answer is all the ranks read now: a store it leaves out is no longer theirs.
         if let Some(storage) = &app_context.kv_storage {
             for worker in workers {

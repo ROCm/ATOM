@@ -657,6 +657,66 @@ async fn a_vllm_worker_is_still_detected_as_vllm() {
     assert_eq!(labels.get("max_context_length").unwrap(), "2048");
 }
 
+/// A vLLM gRPC worker reports no KV event sources: the source declared to the router for
+/// it (`--kv-event-source`) is followed from its registration, under the rank and the
+/// block size declared, and the worker reads the store declared for its URL. One with none
+/// declared registers and is not followed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grpc_worker_is_followed_at_the_kv_event_source_declared_for_it() {
+    use zeromq::Socket;
+    let mut publisher = zeromq::PubSocket::new();
+    let bound = publisher.bind("tcp://127.0.0.1:0").await.unwrap();
+    let port = bound.to_string().rsplit_once(':').unwrap().1.to_string();
+    let declared = vllm_worker("vllm-events").await;
+    let undeclared = vllm_worker("vllm-events").await;
+    let url = |worker: &Value| worker["url"].as_str().unwrap().to_string();
+    let source = json!({"worker": url(&declared), "rank": 1, "endpoint": format!("tcp://*:{port}"),
+        "block_size": 128, "topic": "kv"});
+    let rule = json!({"key_prefix": "vllm-events@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
+        "hash_block_size": 128, "block_size": 128});
+    let store = json!({"id": "p-store", "model": "vllm-events",
+        "backend": {"mooncake_admin": ["http://127.0.0.1:9"]}, "key_rule": {"vllm_block": rule},
+        "readers": ["grpc://127.0.0.1:*"]});
+    // The router is started for no backend: the worker's service is detected as vLLM's.
+    let ctx = context_with(RouterConfig {
+        kv_events: true,
+        kv_event_sources: vec![serde_json::from_value(source).unwrap()],
+        kv_storage_sources: vec![serde_json::from_value(store).unwrap()],
+        ..Default::default()
+    });
+    register(&ctx, declared.clone()).await.unwrap();
+    register(&ctx, undeclared.clone()).await.unwrap();
+    for worker in [&declared, &undeclared] {
+        assert!(ctx.worker_registry.get_by_url(&url(worker)).is_some());
+    }
+
+    let monitor = ctx.kv_event_monitor.as_ref().unwrap();
+    let followed = monitor.sources();
+    assert_eq!(followed.len(), 1, "{followed:?}");
+    let source = &followed[0].source;
+    assert_eq!(
+        (followed[0].worker.as_str(), followed[0].dp_rank),
+        (url(&declared).as_str(), 1)
+    );
+    assert_eq!(source.endpoint, format!("tcp://127.0.0.1:{port}"));
+    assert_eq!((source.block_size, source.topic.as_str()), (128, "kv"));
+    // A vLLM publisher's first batch holds events: so the stream is read.
+    assert!(source.first_batch_holds_events);
+    for _ in 0..500 {
+        if monitor.sources()[0].connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(monitor.sources()[0].connected);
+    // The declared store names both workers' URLs: the one followed reads it.
+    let stores = ctx.kv_storage.as_ref().unwrap().status().await;
+    let readers: Vec<&str> = (stores[0].source.readers.iter())
+        .map(String::as_str)
+        .collect();
+    assert_eq!(readers, [url(&declared).as_str()]);
+}
+
 /// A model whose workers advertise no rendering keeps its tokenizer when its last worker
 /// leaves, as on main, so its next worker's chats need no reload.
 #[tokio::test]
@@ -908,6 +968,40 @@ async fn an_atom_grpc_worker_whose_kv_event_sources_do_not_read_still_registers(
     assert!(followed(&ctx).is_empty());
     // Its sources were asked for, and the answer did not read.
     assert!(matches!(read_sources(&ctx, &worker).await, Some(Err(_))));
+}
+
+/// A source declared for an ATOM gRPC worker (`--kv-event-source`) stands for the report
+/// in its GetServerInfo, as for an HTTP worker's: the rank is followed where declared, and
+/// the store only the report names is not read.
+#[tokio::test]
+async fn a_declared_kv_event_source_stands_for_an_atom_grpc_worker_s_own_report() {
+    let store = json!({
+        "backend": "mooncake_store", "masters": ["127.0.0.1:26051"],
+        "namespace": "atomkv1-5f0e3c9a2b7d41e6a8c3f1d2", "chunk_tokens": 256, "world": 2,
+        "min_load_tokens": 8192, "chain_check": "368bbb8bdb74a66c980c2a9762fef7fa",
+    });
+    let reported = json!({"0": {"endpoint": "tcp://*:5557", "block_size": 16, "offload": store}});
+    let url = serve_atom_with_sources("atom-kv-declared", 1, &reported.to_string()).await;
+    let declared = json!({"worker": url, "endpoint": "tcp://*:6001", "block_size": 32});
+    let ctx = context_with(RouterConfig {
+        kv_events: true,
+        kv_event_sources: vec![serde_json::from_value(declared).unwrap()],
+        ..Default::default()
+    });
+    register(&ctx, json!({ "url": url })).await.unwrap();
+
+    let stream = (url.clone(), 0, "tcp://127.0.0.1:6001".to_string(), None);
+    assert_eq!(followed(&ctx), [stream]);
+    let monitor = ctx.kv_event_monitor.as_ref().unwrap();
+    let source = monitor.sources().remove(0).source;
+    // An ATOM publisher's seq 0 is its startup clear, declared or reported.
+    assert_eq!(
+        (source.block_size, source.first_batch_holds_events),
+        (32, false)
+    );
+    // The store is in the report alone.
+    let stores = ctx.kv_storage.as_ref().unwrap().status().await;
+    assert!(stores.is_empty(), "{stores:?}");
 }
 
 #[tokio::test]
