@@ -65,15 +65,48 @@ def test_a_failed_send_is_retried_once_then_dropped_and_the_rest_go_out(caplog):
             raise ConnectionError("notify socket gone")
         sent.append(parts[0])
 
-    notifier = sp.Notifier(send)
+    notifier, dropped = sp.Notifier(send), []
     for part in (b"ack", b"lost", b"retried", b"write-done"):
-        notifier.put("tcp://d:1", [part])
+        notifier.put(
+            "tcp://d:1", [part], on_drop=lambda part=part: dropped.append(part)
+        )
     wait_until(lambda: b"write-done" in sent, "the write-done")
     assert sent == [b"ack", b"retried", b"write-done"]
+    assert dropped == [b"lost"]  # only after its retry failed too
     assert tries == {b"ack": 1, b"lost": 2, b"retried": 2, b"write-done": 1}
     assert notifier.thread.is_alive() and notifier.error is None
     assert caplog.text.count("notification to tcp://d:1 failed, retrying") == 2
     assert caplog.text.count("notification to tcp://d:1 failed, dropped") == 1
+
+
+def test_a_dropped_release_notice_goes_to_the_outbox_and_is_sent_again(monkeypatch):
+    """A release notice to a later PP stage whose send (and its retry) raises on the
+    notifier thread is kept in the outbox, as a raising send of the stage's own is,
+    and the write listener's next `_resend_stage_messages` sends it."""
+    c = as_child(Harness(LAST, 1), monkeypatch)
+    del c._send_on_socket  # the send process's own: through its notifier
+    sent, tries = [], []
+
+    def send(addr, parts, repeat=1):
+        tries.append(parts[0])
+        if len(tries) <= 2:
+            raise ConnectionError("no file descriptor left")
+        sent.append((addr, parts))
+
+    c._notifier = sp.Notifier(send)  # what `serve` starts
+    c._ask_stages_to_retire("xfer-a", [1], answer=False)  # a release notice
+    wait_until(lambda: c._unpulled.outbox, "the dropped notice in the outbox")
+    assert not sent and [stage for stage, _ in c._unpulled.outbox] == [1]
+    c._resend_stage_messages()
+    wait_until(lambda: sent, "the notice sent again")
+    assert sent[0][0] == c._stage_listener_path(1)
+    assert sent[0][1][0] == mc.MSG_RETIRE_SOURCE and not c._unpulled.outbox
+    # A retire request (stage 0 asks again until answered) is not kept.
+    tries.clear()
+    c._ask_stages_to_retire("xfer-a", [1], answer=True)
+    wait_until(lambda: len(tries) == 2, "the retire request's two tries")
+    c._notifier.close(5)
+    assert not c._unpulled.outbox
 
 
 class Exited(Exception):

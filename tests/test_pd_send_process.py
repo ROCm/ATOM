@@ -1129,7 +1129,7 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
 
     to_stages = []
 
-    def notify(addr, parts, repeat=1):
+    def notify(addr, parts, repeat=1, on_drop=None):
         if parts[0] == mc.MSG_WRITE_DONE:
             write_dones.append(msgpack.loads(parts[-1]))
         elif parts[0] == mc.MSG_RETIRE_SOURCE:

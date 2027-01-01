@@ -395,8 +395,9 @@ class ReadyTable:
 
 class Notifier:
     """One thread makes the sends handed to `put`, in the order they came. A send
-    that raises is retried once, then dropped, as the caller's send would have
-    failed; only a failure of the loop itself ends it, leaving it in `error`."""
+    that raises is retried once, then dropped (its ``on_drop`` called), as the
+    caller's send would have failed; only a failure of the loop itself ends it,
+    leaving it in `error`."""
 
     def __init__(self, send) -> None:
         self._send = send
@@ -407,8 +408,8 @@ class Notifier:
         )
         self.thread.start()
 
-    def put(self, addr: str, parts: list, repeat: int = 1) -> None:
-        self._queue.put((addr, parts, repeat))
+    def put(self, addr: str, parts: list, repeat: int = 1, on_drop=None) -> None:
+        self._queue.put((addr, parts, repeat, on_drop))
 
     def close(self, timeout_s: float) -> None:
         """Make the sends already handed over, for at most ``timeout_s``."""
@@ -418,15 +419,19 @@ class Notifier:
     def _run(self) -> None:
         try:
             while (message := self._queue.get()) is not None:
+                *send_args, on_drop = message
                 # A failed send dropped its socket: the retry connects a new one.
                 for attempt in ("retrying", "dropped"):
                     try:
-                        self._send(*message)
+                        self._send(*send_args)
                         break
                     except Exception:
                         logger.exception(
-                            "notification to %s failed, %s", message[0], attempt
+                            "notification to %s failed, %s", send_args[0], attempt
                         )
+                else:
+                    if on_drop is not None:
+                        on_drop()
         except BaseException as exc:
             self.error = exc
             logger.exception("notifier failed: no further notification goes out")
@@ -560,9 +565,21 @@ def _connector_class():
             super()._drop_ready_event(req_id)
             self._ready.drop(req_id)
 
-        def _send_on_socket(self, addr: str, parts: list, repeat: int = 1) -> None:
+        def _send_on_socket(
+            self, addr: str, parts: list, repeat: int = 1, on_drop=None
+        ) -> None:
             # Queued: no send worker or listener waits on a socket or its lock.
-            self._notifier.put(addr, parts, repeat)
+            self._notifier.put(addr, parts, repeat, on_drop)
+
+        def _send_to_stage(self, pp_rank: int, parts: list, keep: bool = False) -> None:
+            # The queued send cannot raise here: a kept message's final drop puts
+            # it in the outbox, which the write listener sends again.
+            def on_drop() -> None:
+                with self._completed_prefills_lock:
+                    self._unpulled.outbox.append((pp_rank, parts))
+
+            path = self._stage_listener_path(pp_rank)
+            self._send_on_socket(path, parts, on_drop=on_drop if keep else None)
 
         def _mark_done_sending(self, transfer_id) -> None:
             self._done(transfer_id)
