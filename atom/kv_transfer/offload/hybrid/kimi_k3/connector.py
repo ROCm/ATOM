@@ -737,8 +737,6 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._pending_state_touches: list[StateTouchId] = []
         self._touch_generation = 0
         self._state_touch_verdicts: dict[int, bool] = {}
-        # Touches each merged verdict settles: one per generation.
-        self._state_touches_settled: dict[int, int] = {}
         self._state_touches_unrefreshed = 0
         # A finished request whose save is queued keeps its blocks pinned
         # (`should_defer_free`), so the queue depth is also how much of the pool
@@ -798,14 +796,6 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._state_touch_verdicts = {}
         return verdicts
 
-    def take_state_touches_settled(self) -> dict[int, int]:
-        """`{hash: touches}` the verdicts `take_state_touch_verdicts` returned
-        settle: generations of one hash that reach quorum together merge into
-        one verdict, and each was one touch out."""
-        settled = self._state_touches_settled
-        self._state_touches_settled = {}
-        return settled
-
     def get_statistics(self) -> dict[str, int]:
         # Touches that only confirmed presence, without refreshing the LRU.
         return {
@@ -825,9 +815,21 @@ class KimiK3StateScheduling(StateOffloadFace):
         # already released.
         meta.state_stores = self._pending_state_stores
         self._pending_state_stores = []
+        self._take_state_reorders(meta)
         meta.state_touches = self._pending_state_touches
         self._pending_state_touches = []
+        if meta.state_touches:
+            # The engine's index applies each touch's move now, after this
+            # metadata's demotes and rewarms, as each worker codec does when
+            # the metadata reaches it (`KimiK3OffloadConnector._start_legs`).
+            self._block_manager.state_offload.apply_sent_touches(
+                t.prefix_hash for t in meta.state_touches
+            )
         return meta
+
+    def _take_state_reorders(self, meta) -> None:
+        """Fill `meta`'s eviction reorders, for a tier whose retention policy
+        makes them; none here."""
 
     def _may_emit_save(self) -> bool:
         """Nothing new goes out while the backend is stalled, and never more
@@ -1041,7 +1043,6 @@ class KimiK3StateScheduling(StateOffloadFace):
             self._state_touch_verdicts[h] = (
                 self._state_touch_verdicts.get(h, True) and completion.succeeded
             )
-            self._state_touches_settled[h] = self._state_touches_settled.get(h, 0) + 1
             # Handled, but not a terminal save: `process_completions` would
             # file the touch id under `finished_saving`.
             return None
@@ -1115,12 +1116,10 @@ class KimiK3OffloadScheduler(KimiK3StateScheduling, DenseOffloadScheduler):
             self._superseded = DemoteSuperseded()
             block_manager.state_offload.retention = self._superseded
 
-    def build_connector_meta(self) -> LMCacheOffloadMetadata:
-        meta = super().build_connector_meta()
+    def _take_state_reorders(self, meta) -> None:
         # Not in `has_pending_work`: an eviction order is only needed by the
         # next store or load, and rides the same metadata as that one.
         if self._superseded is not None:
             meta.state_demotes, meta.state_rewarms = self._superseded.take_reorders(
                 self._block_manager.state_offload
             )
-        return meta

@@ -1587,10 +1587,9 @@ class TestPagedCopyCheckpoint:
         assert policy._uses == {h1: 2}
 
     def test_a_disowned_restore_is_not_the_parent_of_what_it_recomputes(self):
-        """A restore whose prefix is disowned (the KV leg refused, the
-        scheduler recomputes from 0) was not resumed from. The images the
-        recompute stores, those below the restored one too, must not name it
-        as their parent, or restoring one of them would demote it."""
+        """A restore whose prefix is disowned (the KV leg refused, a recompute
+        from 0) was not resumed from: no image the recompute stores, those
+        below it too, names it as its parent."""
         from atom.kv_transfer.offload.hybrid.kimi_k3.superseded import (
             DemoteSuperseded,
         )
@@ -1637,10 +1636,8 @@ class TestPagedCopyCheckpoint:
     def test_a_retreat_whose_hit_comes_from_the_tier_drops_the_restore(
         self, monkeypatch
     ):
-        """`retreat_joint_to_hbm` drops the boundary restore
-        (`_drop_boundary_state`). When the lowered hit's state then comes
-        from the tier, the dropped HBM image is not what the request resumed
-        from, and must not be the parent of what it stores."""
+        """A retreat whose lowered hit's state comes from the tier drops the
+        boundary restore: the dropped HBM image is not what it resumed from."""
         bm = make_block_manager(
             paged_copy_config(),
             state_runtime=PAGED_COPY_RUNTIME,
@@ -5771,10 +5768,7 @@ def test_the_scheduler_applies_touch_verdicts(offload_clock):
     idx.want_touch(7)
     assert idx.take_touches() == [7]
     s = Scheduler.__new__(Scheduler)
-    s.kv_connector = SimpleNamespace(
-        take_state_touch_verdicts=lambda: {7: False},
-        take_state_touches_settled=lambda: {7: 1},
-    )
+    s.kv_connector = SimpleNamespace(take_state_touch_verdicts=lambda: {7: False})
     s.block_manager = SimpleNamespace(state_offload=idx)
     s.finished_recving_kv_req_ids = []
     s.failed_recving_kv_req_ids = []

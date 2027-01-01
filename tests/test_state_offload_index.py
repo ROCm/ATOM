@@ -131,9 +131,11 @@ class TestIndexTouches:
         assert idx.could_serve(7) is not dropped
         assert idx.stats()["touch_misses"] == int(dropped)
 
-    def test_a_resident_verdict_refreshes_the_cap_order(self, offload_clock):
+    def test_a_sent_touch_refreshes_the_cap_order(self, offload_clock):
+        # At the send, as the codec; a resident verdict only confirms.
         idx = _index(1, 2, 3, max_cpu_entries=19)  # cap 3
-        idx.apply_touch_verdict(1, True)
+        idx.apply_sent_touches([1])
+        idx.apply_touch_verdict(2, True)
         idx.note_stored(4)
         assert idx.could_serve(1) and not idx.could_serve(2)
 
@@ -162,28 +164,6 @@ class TestIndexTouches:
             idx._hold_started_at,
         ):
             assert set(table) <= idx.hashes
-        # The touches out wait for their verdicts, which then clear them.
-        assert set(idx._touches_out) == {1, 2, 3}
-        for h in (1, 2, 3):
-            idx.apply_touch_verdict(h, True)
-        assert not idx._touches_out
-
-    def test_a_touch_out_across_a_drop_keeps_its_own_count(self, offload_clock):
-        """A touch of 7 is out, 7 is forgotten and stored again, and a second
-        touch goes out at once: the first verdict takes off only its own
-        touch, so the second still reads as out until its verdict."""
-        idx = _index(7)
-        offload_clock[0] += 1
-        idx.want_touch(7)
-        assert idx.take_touches() == [7]
-        idx.forget(7)
-        idx.note_stored(7)
-        idx.want_touch(7)
-        assert idx.take_touches() == [7]
-        idx.apply_touch_verdict(7, True)
-        assert idx.is_touch_out(7), "the second touch is still out"
-        idx.apply_touch_verdict(7, True)
-        assert not idx.is_touch_out(7)
 
 
 class TestHoldAdmission:

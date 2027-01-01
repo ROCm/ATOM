@@ -118,15 +118,6 @@ class StateOffloadIndex:
         # image was resident.
         self._touch_sent_at: dict[int, float] = {}
         self._verified_at: dict[int, float] = {}
-        # hash -> touches sent and not answered yet (`is_touch_out`); a hash
-        # is re-sent every `_TIER_TOUCH_INTERVAL_S`, so more than one can be
-        # out. Apart from `_verified_at`: a store landing meanwhile does not
-        # answer a touch, whose move the index still applies at its verdict.
-        # A verdict that settles several touches of one hash takes all of them
-        # off (`collect_touch_verdicts`). Kept when the hash is trimmed or
-        # forgotten: the verdicts of touches already sent still come back, and
-        # each must take off its own touch, not one sent after a re-store.
-        self._touches_out: dict[int, int] = {}
         # hash -> monotonic of the first held admission; `defer_s` runs from
         # here, so re-sent touches cannot extend a hold.
         self._hold_started_at: dict[int, float] = {}
@@ -138,9 +129,8 @@ class StateOffloadIndex:
         self.verify_holds_expired = 0
         # A tier's own retention policy (a `StateRetention`), told of landed
         # loads, landed stores, HBM restores, released requests, forgotten
-        # hashes, offered loads, touches sent and touches that found their
-        # image, and asked for its counters (`stats`); None for a tier without
-        # one.
+        # hashes, offered loads and touches that found their image, and asked
+        # for its counters (`stats`); None for a tier without one.
         self.retention: StateRetention | None = None
 
     # ------------------------------- stores -------------------------------- #
@@ -187,14 +177,6 @@ class StateOffloadIndex:
         """Whether a tier load of `h` is offered and not yet settled."""
         return h in self.pending_loads.values()
 
-    def is_touch_out(self, h: int) -> bool:
-        """Whether a touch of `h` was sent whose verdict has not come back:
-        each verdict takes off the touches it settles, so a second touch out
-        keeps it out. A store, trim or forget of `h` in between does not clear
-        it: the index still applies each touch's move when its verdict comes
-        back."""
-        return h in self._touches_out
-
     def demote(self, h: int) -> bool:
         """Have the cap trim `h` before every image not demoted, after those
         demoted earlier; False if it is not indexed."""
@@ -205,7 +187,6 @@ class StateOffloadIndex:
         return self._eviction.use(h)
 
     def _drop_touch_state(self, h: int) -> None:
-        # `_touches_out` stays: each touch out still gets its verdict.
         self._touch_wanted.discard(h)
         self._touch_sent_at.pop(h, None)
         self._verified_at.pop(h, None)
@@ -256,24 +237,23 @@ class StateOffloadIndex:
             if now - self._touch_sent_at.get(h, -inf) < _TIER_TOUCH_INTERVAL_S:
                 continue
             self._touch_sent_at[h] = now
-            self._touches_out[h] = self._touches_out.get(h, 0) + 1
             out.append(h)
         self._touch_wanted.clear()
         self.touches_sent += len(out)
-        if self.retention is not None:
-            # Before the metadata that carries them is built, so a move the
-            # policy makes for a touched image rides the same metadata.
-            for h in out:
-                self.retention.touch_sent(self, h)
         return out
 
-    def apply_touch_verdict(self, h: int, resident: bool, settled: int = 1) -> None:
-        """`settled` touches of `h` came back with this one verdict (the
-        connector merges the touches of one hash that settle together); gone
-        drops `h` before a request parks on it."""
-        out = self._touches_out.pop(h, 0) - settled
-        if out > 0:
-            self._touches_out[h] = out
+    def apply_sent_touches(self, hashes) -> None:
+        """The metadata carrying touches of `hashes` is built: move each to the
+        warm end now, as each worker codec does when the metadata reaches it,
+        after that metadata's demotes and rewarms, so the cap keeps trimming
+        what the codecs trim."""
+        for h in hashes:
+            self.move_to_warm_end(h)
+
+    def apply_touch_verdict(self, h: int, resident: bool) -> None:
+        """A touch came back; gone drops `h` before a request parks on it.
+        Found only confirms `h`: its move was applied when it went out
+        (`apply_sent_touches`)."""
         if h not in self.hashes:
             return
         if not resident:
@@ -284,8 +264,6 @@ class StateOffloadIndex:
             self.forget(h)
             return
         self._mark_verified(h)
-        # The touch made it LMCache's youngest image; keep the cap's order.
-        self.move_to_warm_end(h)
         if self.retention is not None:
             self.retention.touched(self, h)
 
@@ -308,20 +286,14 @@ class StateOffloadIndex:
             type(connector).__name__,
         )
         self.refresh_hits = False
-        # No verdict will come back for them.
-        self._touches_out.clear()
 
     def collect_touch_verdicts(self, connector) -> None:
         """Apply the verdicts `connector` reached TP quorum on."""
         take = getattr(connector, "take_state_touch_verdicts", None)
         if take is None:
             return
-        verdicts = take()
-        # How many touches each verdict settles: every connector that returns
-        # verdicts also counts them.
-        settled = connector.take_state_touches_settled()
-        for h, resident in verdicts.items():
-            self.apply_touch_verdict(h, resident, settled.get(h, 1))
+        for h, resident in take().items():
+            self.apply_touch_verdict(h, resident)
 
     def hold_admission(self, h: int) -> bool:
         """Whether an admission restoring its state from `h` (-1: nothing

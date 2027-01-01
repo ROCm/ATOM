@@ -36,16 +36,18 @@ class DemoteSuperseded(StateRetention):
     metadata (`take_reorders`), so a trim in between takes the same image on
     both sides. It stays loadable until it is trimmed.
 
-    An image resumed from more than once (a shared prefix), one a load is
-    still bringing back, and one a touch was sent for whose verdict has not
-    come back, are not demoted: the codecs apply a load's or a touch's move
-    when it goes out and the index when it settles, so a demote decided in
+    An image resumed from more than once (a shared prefix), and one a load
+    is still bringing back, are not demoted: the codecs apply a load's move
+    when it goes out and the index when it lands, so a demote decided in
     between would reach the two sides in opposite orders. Such an image is
-    left to the LRU. For the same reason a demote decided before a load or a
-    touch, sent or not, is undone when the load is offered or the touch is
-    sent (`load_offered`, `touch_sent`): its rewarm rides the same metadata
-    and is applied first on both sides. Decided here, not on the worker:
-    only the engine sees HBM restores and offered loads.
+    left to the LRU. For the same reason a demote decided before a load, sent
+    or not, is undone when the load is offered (`load_offered`): its rewarm
+    rides the same metadata and is applied first on both sides. A touch needs
+    neither: the index applies its move when the metadata carrying it is
+    built, after that metadata's demotes and rewarms, as the codecs do
+    (`StateOffloadIndex.apply_sent_touches`), and a touch that finds a demoted
+    image is a use (`touched`). Decided here, not on the worker: only the
+    engine sees HBM restores and offered loads.
     """
 
     def __init__(self) -> None:
@@ -94,20 +96,9 @@ class DemoteSuperseded(StateRetention):
         # so no store queued ahead of the load evicts it.
         self._undemote(h)
 
-    def touch_sent(self, index, h: int) -> None:
-        # The codecs move `h` to the warm end when the touch goes out, the
-        # index when its verdict comes back. A demote of `h` already decided
-        # is undone now, as for an offered load: its rewarm rides the touch's
-        # metadata and is applied before the touch, so no trim before the
-        # verdict takes `h` on one side only.
-        self._undemote(h)
-
     def touched(self, index, h: int) -> None:
-        # Undone at the send (`touch_sent`), and none decided while any touch
-        # of `h` is out (`_demote_around`; a re-store does not end one), so
-        # `h` is not demoted here. Kept for a verdict that outlives its count
-        # (`StateOffloadIndex._touches_out`): the rewarm then moves `h` on
-        # both sides with the next metadata.
+        # A use: a demote of `h`, decided before or after the touch went out,
+        # is undone by a rewarm with the next metadata, on both sides.
         self._undemote(h)
 
     def restored(self, index, h: int) -> None:
@@ -148,7 +139,9 @@ class DemoteSuperseded(StateRetention):
         rewarms, as `KimiK3OffloadConnector._reorder_states` does: the codecs
         apply them only now, after every store put since they were decided,
         so until now both trim by the order they had, and stores reported
-        meanwhile, and touches, sit before the rewarms in both."""
+        meanwhile sit before the rewarms in both. Run before the index applies
+        the same metadata's touches (`StateOffloadIndex.apply_sent_touches`),
+        as the codecs apply those after the reorders."""
         demotes, rewarms = list(self._demote_wanted), list(self._rewarm_wanted)
         self._demote_wanted.clear()
         self._rewarm_wanted.clear()
@@ -200,14 +193,12 @@ class DemoteSuperseded(StateRetention):
             # The refusals before the scan: a shared prefix has one child per
             # request that resumed from it, and every turn would scan them.
             # Childless (or -1): never superseded. `is_loading`, O(loads in
-            # flight), and `is_touch_out`, a dict lookup, only for an image
-            # the scan found superseded.
+            # flight), only for an image the scan found superseded.
             if (
                 x in self._children
                 and self._demotable(index, x)
                 and self._superseded(index, x)
                 and not index.is_loading(x)
-                and not index.is_touch_out(x)
             ):
                 self._queue_demote(x)
 
@@ -222,7 +213,7 @@ class DemoteSuperseded(StateRetention):
 
     def _demotable(self, index, h: int) -> bool:
         """The O(1) refusals: `h` is not indexed, already demoted, or shared.
-        (An image being loaded or touched is refused too, after the scan.)"""
+        (An image being loaded is refused too, after the scan.)"""
         return not (
             h not in index.hashes
             or h in self._demoted  # already demoted: once, until used again

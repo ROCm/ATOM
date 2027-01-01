@@ -171,7 +171,6 @@ def test_state_touches_round_trip_through_the_scheduler_shells(
     impl._pending_state_touches = []
     impl._touch_generation = 0
     impl._state_touch_verdicts = {}
-    impl._state_touches_settled = {}
     connector = LMCacheOffloadConnectorScheduler.__new__(
         LMCacheOffloadConnectorScheduler
     )
@@ -191,37 +190,3 @@ def test_state_touches_round_trip_through_the_scheduler_shells(
     )
     idx.collect_touch_verdicts(connector)
     assert not idx.could_serve(7), "the verdict came back"
-
-
-@pytest.mark.parametrize("composite", [False, True], ids=["shell", "multi"])
-def test_two_touches_settling_together_both_come_back(composite, offload_clock):
-    """Two touches of one image settle in one step: the connector merges them
-    into one verdict, and the index counts both back, so no touch stays out."""
-    impl = KimiK3OffloadScheduler.__new__(KimiK3OffloadScheduler)
-    impl._pending_state_touches = []
-    impl._touch_generation = 0
-    impl._state_touch_verdicts = {}
-    impl._state_touches_settled = {}
-    connector = LMCacheOffloadConnectorScheduler.__new__(
-        LMCacheOffloadConnectorScheduler
-    )
-    connector._impl = impl
-    if composite:
-        shell = connector
-        connector = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
-        connector._connectors = [SimpleNamespace(), shell]
-    idx = StateOffloadIndex(verified_for_s=5.0)
-    idx.note_stored(7)
-    for _ in range(2):
-        offload_clock[0] += 1
-        idx.want_touch(7)
-        idx.publish_touches(connector)
-    assert impl._pending_state_touches == [StateTouchId(7, 0), StateTouchId(7, 1)]
-    assert idx.is_touch_out(7)
-    for generation in (0, 1):
-        impl.connector_completion(
-            ConnectorCompletion(STATE_TOUCH_CHANNEL, StateTouchId(7, generation), True)
-        )
-    idx.collect_touch_verdicts(connector)
-    assert not idx.is_touch_out(7), "both touches came back"
-    assert idx.could_serve(7)

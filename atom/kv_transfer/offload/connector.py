@@ -386,11 +386,6 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         callback = getattr(self._impl, "take_state_touch_verdicts", None)
         return callback() if callback is not None else {}
 
-    def take_state_touches_settled(self) -> dict:
-        """`{hash: touches}` those verdicts settle."""
-        callback = getattr(self._impl, "take_state_touches_settled", None)
-        return callback() if callback is not None else {}
-
     def take_state_reports(self):
         # Contract is a 2-tuple (indexed, failed) -- matched by the kimi_k3 impl
         # and by the sole caller `indexed, failed = take()` in

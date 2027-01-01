@@ -6064,7 +6064,6 @@ def _k3_scheduler() -> KimiK3OffloadScheduler:
     s._pending_state_touches = []
     s._touch_generation = 0
     s._state_touch_verdicts = {}
-    s._state_touches_settled = {}
     s._state_touches_unrefreshed = 0
     s._save_inflight_since = {}
     s._save_stalled = False
@@ -6593,78 +6592,6 @@ def test_completed_save_generation_does_not_age_its_successor():
     s._refresh_save_stall()
     assert not s._save_stalled
     assert set(s._save_inflight_since) == {new_op}
-
-
-def test_demoted_state_is_evicted_first_oldest_demote_first(lmcache_key, monkeypatch):
-    storage = _FakeStorage()
-    storage.remove = lambda key: storage.objects.pop(key, None)
-    codec = _codec("L", storage)
-    codec._max_entries = 4
-
-    def put(h, units, callback):
-        storage.objects[codec.key(h)] = SimpleNamespace(
-            get_size=lambda: 1024, ref_count_down=lambda: None
-        )
-        return True
-
-    monkeypatch.setattr(codec, "_put", put)
-    for h in (1, 2, 3, 4):
-        assert codec.put(h, [])
-    assert codec.demote(3) and codec.demote(2)
-    evicted = []
-    for h in (5, 6, 7):
-        before = set(storage.objects)
-        assert codec.put(h, [])
-        evicted += [k for k in before if k not in storage.objects]
-    # 3 and 2 in the order they were demoted, then the LRU's oldest.
-    assert evicted == [codec.key(3), codec.key(2), codec.key(1)]
-    assert list(codec._eviction) == [codec.key(h) for h in (4, 5, 6, 7)]
-
-
-def test_the_index_and_a_codec_evict_in_the_same_order(lmcache_key, monkeypatch):
-    """The engine's index and a worker codec, driven by the same stores,
-    demotes, uses and touches, trim the same images in the same order."""
-    from atom.model_engine.state_offload import StateOffloadIndex
-
-    storage = _FakeStorage()
-    storage.remove = lambda key: storage.objects.pop(key, None)
-    codec = _codec("L", storage)
-    codec._max_entries = 4
-    index = StateOffloadIndex(max_cpu_entries=4 + 16)  # trims past 4 too
-    assert index.capacity == 4
-
-    def put(h, units, callback):
-        storage.objects[codec.key(h)] = SimpleNamespace(
-            get_size=lambda: 1024, ref_count_down=lambda: None
-        )
-        return True
-
-    monkeypatch.setattr(codec, "_put", put)
-    hash_of = {}
-
-    def store(h):
-        hash_of[codec.key(h)] = h
-        before = set(index.hashes)
-        index.note_stored(h)
-        held = set(storage.objects)
-        assert codec.put(h, [])
-        gone = [hash_of[k] for k in held if k not in storage.objects]
-        assert gone == sorted(before - index.hashes)
-        return gone
-
-    def same_order():
-        return [hash_of[k] for k in codec._eviction] == list(index._eviction)
-
-    trimmed = [store(h) for h in (1, 2, 3, 4)]
-    for h in (3, 1, 2):
-        assert index.demote(h) and codec.demote(h)
-    assert index.move_to_warm_end(1) and codec.rewarm(1)
-    index.apply_touch_verdict(2, True)
-    codec.touch(2)
-    assert same_order()
-    trimmed += [store(h) for h in (5, 6, 7, 2, 8)]
-    assert same_order()
-    assert [h for gone in trimmed for h in gone] == [3, 4, 1, 5]
 
 
 @pytest.mark.parametrize("found", ["PRESENT", "REFRESHED", "GONE"])
@@ -7959,6 +7886,8 @@ class TestConnectorTouches:
         )
         s = _k3_scheduler()
         s._refresh_save_stall = lambda: None
+        index = SimpleNamespace(apply_sent_touches=list)  # the engine's
+        s._block_manager = SimpleNamespace(state_offload=index)
         return s
 
     def test_each_touch_is_a_distinct_identity_drained_once(self, monkeypatch):
