@@ -128,7 +128,7 @@ def replicated_tokens(max_num_tokens: int) -> int:
 #: Its build is no arch-specific code (every target's compiles), but no other
 #: GPU has timed it; elsewhere a batch takes the owner launch unless
 #: ``ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS`` says otherwise.
-REPLICATED_LAUNCH_ARCHS = ("gfx950",)
+REPLICATED_LAUNCH_ARCHS = ("gfx950", "gfx1250")
 
 
 def _runtime_arch() -> str:
