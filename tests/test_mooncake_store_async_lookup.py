@@ -101,6 +101,7 @@ def _store_scheduler(lookup):
     client = AsyncStoreLookup(SimpleNamespace(lookup=lookup, close=lambda: None))
     sched = MooncakeStoreOffloadScheduler.__new__(MooncakeStoreOffloadScheduler)
     sched._looked_up_at = {}
+    sched._replaced_hits = {}
     ChunkedOffloadSchedulerBase.__init__(
         sched, MockConfig(kv_cache_block_size=16), chunk_size=256, lookup_client=client
     )
@@ -150,6 +151,38 @@ def test_a_waiting_request_is_looked_up_anew(monkeypatch):
         assert sched._lookup_results[sid] == (seq, 3072)
     finally:
         gate.set()
+        client.close()
+
+
+@pytest.mark.parametrize("min_load, asked", [("0", True), ("8192", False)])
+def test_a_repeated_lookup_that_fails_keeps_the_old_answer(
+    monkeypatch, min_load, asked
+):
+    """And one that could never lead to a load is not sent."""
+    from atom.model_engine.sequence import Sequence
+
+    held = [512]
+
+    def lookup(_seq, lookup_id=None):
+        return held[0]
+
+    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", min_load)
+    sched, client = _store_scheduler(lookup)
+    seq = Sequence(list(range(4096)), 16)
+    sid = str(seq.id)
+    try:
+        if not asked:
+            sched.get_num_new_matched_tokens(seq)
+            assert not sched.ask_tier_again(seq)
+            return
+        sched.offer_lookups([seq])
+        wait_until(lambda: client.answered(sid), "first answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+        held[0] = None
+        assert sched.ask_tier_again(seq)
+        wait_until(lambda: client.answered(sid), "second answer")
+        assert sched.get_num_new_matched_tokens(seq) == (512, True)
+    finally:
         client.close()
 
 

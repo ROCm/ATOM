@@ -19,7 +19,12 @@ from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
 from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
 from atom.kv_transfer.offload.mp.connector import LMCacheMPConnectorScheduler
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.prefill_order import ARRIVAL_ORDER, ShortestFirstOrder, _Room
+from atom.model_engine.prefill_order import (
+    ARRIVAL_ORDER,
+    ShortestFirstOrder,
+    _Room,
+    choose_prefill_order,
+)
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
@@ -111,6 +116,10 @@ def _sched(monkeypatch, credit="0", **overrides):
         "enable_rapidserve": False,
         **overrides,
     }
+    # The order refuses at startup a scheduler without a tier.
+    monkeypatch.setattr(
+        "atom.utils.forward_context.get_kvconnector", lambda *_: _Tier()
+    )
     sched = Scheduler(MockConfig(**config))
     sched.kv_connector = _Tier()
     return sched
@@ -722,6 +731,69 @@ def test_a_longer_load_in_flight_holds_no_shorter_one(monkeypatch, seq_factory):
     assert small.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
 
 
+def test_refuses_a_server_without_a_tier_and_muse_spark(monkeypatch):
+    with pytest.raises(ValueError, match="loads prefixes"):
+        choose_prefill_order(
+            SimpleNamespace(kv_connector=None, _muse_admission=False),
+            _sched(monkeypatch).config,
+        )
+    hf = SimpleNamespace(model_type="muse_spark")
+    with pytest.raises(ValueError, match="Muse Spark"):
+        _sched(monkeypatch, hf_config=hf)
+
+
+def test_passes_over_what_computes_without_an_answer_but_no_load(
+    monkeypatch, seq_factory
+):
+    """A request with a detached lookup has no answer; a replay that loads first
+    takes no tokens."""
+    sched = _sched(monkeypatch)
+    seq = _add(sched, seq_factory, 1000, 64)
+    order = sched.prefill_order
+    order._best, order._spare, order._now = 0.0, 0, time.time()
+    assert order.passes_over(sched, seq, False, 0)
+    seq.replay_kv_load = True
+    assert not order.passes_over(sched, seq, False, 0)
+
+
+def test_a_hit_too_small_to_load_is_computed(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    sched.config.offload_min_load_tokens = 128
+    seq = _add(sched, seq_factory, 1000, 256)
+    seq.offload_joint.kv_prefix_tokens = 64
+    sched.prefill_order.on_tier_answer(seq)
+    assert sched.prefill_order._left(sched, seq) == 256
+    seq.offload_joint.kv_prefix_tokens = 128
+    assert sched.prefill_order._left(sched, seq) is None
+
+
+def test_a_pending_send_counts_as_kv_in_the_pool(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    assert not _Room(sched)._others
+    sched.deferred_free_blocks[0] = seq_factory([1, 2])
+    assert _Room(sched)._others
+
+
+def test_an_answer_is_dated_when_first_read_and_repeats_are_bounded(
+    monkeypatch, seq_factory
+):
+    sched = _sched(monkeypatch)
+    order = sched.prefill_order
+    sent = []
+    sched.kv_connector.ask_tier_again = lambda seq: sent.append(seq) or True
+    seqs = [_add(sched, seq_factory, 10_000 * i, 64) for i in range(1, 11)]
+    for seq in seqs:
+        order.on_tier_answer(seq)  # as the early-load pass does
+    order._now, order._again = time.time(), order.AGAIN
+    assert not order._ask_again(sched, seqs[0], order.WORTH)
+    order._now += order.stale + 1
+    order.on_tier_answer(seqs[0])  # the same answer again: still old
+    assert [order._ask_again(sched, s, order.WORTH) for s in seqs] == (
+        [True] * order.AGAIN + [False] * (10 - order.AGAIN)
+    )
+    assert sent == seqs[: order.AGAIN]
+
+
 def test_the_lmcache_shells_pass_lookup_ready_on():
     for shell, impl in (
         (LMCacheOffloadConnectorScheduler, "_impl"),
@@ -755,9 +827,9 @@ def test_a_repeated_prompt_in_both_caches_is_not_held_back(monkeypatch, seq_fact
     sched = _sched(monkeypatch)
     seq = _add(sched, seq_factory, 1000, 64)
     order = sched.prefill_order
-    assert order.passes_over(sched, seq, True)
+    assert order.passes_over(sched, seq, True, 0)
     order._placed = {seq.id}
-    assert not order.passes_over(sched, seq, True)
+    assert not order.passes_over(sched, seq, True, 0)
 
 
 def test_loads_arriving_together_count_the_rows_they_replay(monkeypatch, seq_factory):

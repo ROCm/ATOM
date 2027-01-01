@@ -3868,7 +3868,7 @@ class Scheduler:
             lookup_detachable = decision.is_lookup_detachable
 
             if not decision.is_offload_resume and self.prefill_order.passes_over(
-                self, seq, needs_remote_load
+                self, seq, needs_remote_load, start
             ):
                 order_waiters.append(seq)
                 continue
@@ -5844,6 +5844,7 @@ class Scheduler:
             it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
             does not push it to the tail) -- unless
+            `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` or
             `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
             which puts a load in flight behind the rest of the first 64 and a
             settled one in front;
@@ -7426,7 +7427,8 @@ class Scheduler:
         With neither trigger the method returns without copying `waiting`: a
         settled early load behind a head that can run keeps its arrival
         position, and nothing is re-sorted on those ticks (save by
-        `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
+        `ATOM_PREFILL_SHORTEST_FIRST_CREDIT`, whose order is made anew in every
+        step, and by `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
         it keeps a load in flight behind and moves a settled one, which owns
         its blocks, to the front). The other ways a
         blocker gets ahead of a resume are `preempt` and parking

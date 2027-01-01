@@ -774,6 +774,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         namespace = store_namespace(config, cfg.chunk_tokens)
         # time.monotonic() of each request's last lookup; see `_ensure_lookup_pin`.
         self._looked_up_at: dict[str, float] = {}
+        # Hits that a repeated lookup replaced, until the new one answers.
+        self._replaced_hits: dict[str, int] = {}
         self._async_renew = envs.ATOM_STORE_ASYNC_RENEW and self.supports_async_renew
         if envs.ATOM_STORE_ASYNC_RENEW and not self._async_renew:
             logger.warning(
@@ -842,6 +844,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             or sid in self._active_load_operations
             or (held is not None and held[0] is not seq)
             or sid in client.pending_ids()
+            or not self._lookup_wanted(seq)
         ):
             return False
         memo = (self._tier_hit_memo or {}).get(sid)
@@ -854,6 +857,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         if client.submit(
             self._lookup_token_ids(seq), sid, **self._tier_lookup_kwargs(seq)
         ):
+            if held is not None:
+                self._replaced_hits[sid] = held[1]
             return True
         # Not taken (a full queue, or closed): keep the answer there was.
         if held is not None:
@@ -874,6 +879,12 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         started = self._lookup_client.query_started(sid)
         if started is not None and started < self._looked_up_at.get(sid, started):
             self._looked_up_at[sid] = started
+        old = self._replaced_hits.pop(sid, None)
+        if hit is None and old is not None:
+            # The repeat failed or is still out: what was known still holds.
+            hit = old
+            self._lookup_results[sid] = (seq, hit)
+            self._remember_tier_hit(seq, sid, hit)
         return hit
 
     def _ensure_lookup_pin(
@@ -932,6 +943,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     def _clear_pending_load(self, sid: str) -> None:
         super()._clear_pending_load(sid)
         self._looked_up_at.pop(sid, None)
+        self._replaced_hits.pop(sid, None)
 
     def _renew_before_load_async(
         self, seq: Any, sid: str, start: int, end: int
