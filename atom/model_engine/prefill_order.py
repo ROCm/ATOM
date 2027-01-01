@@ -844,22 +844,24 @@ class ShortestFirstOrder(ArrivalOrder):
                 before < self.ahead
                 and places.has_seat(load=loads)
                 and self._ask_again(sched, seq, left)
-            ):
-                rest.append(seq)
-            elif (loads and 0 < self.ahead <= before) or not (
+            ) or (
+                # Its turn is far.
+                (loads and 0 < self.ahead <= before)
                 # With any tier hit admission may still ask for a load's seat, and
                 # stops there, even when HBM turns out to hold it all.
-                places.has_seat(load=loads or seq.offload_joint.kv_prefix_tokens > 0)
-                and not sched._held_at_admission_gate(seq)
-                and places.take(seq, load=loads)
+                or not places.has_seat(
+                    load=loads or seq.offload_joint.kv_prefix_tokens > 0
+                )
+                or sched._held_at_admission_gate(seq)
+                or not places.take(seq, load=loads)
             ):
                 rest.append(seq)
-                continue
-            elif loads:
+                continue  # nobody waits for what does not run
+            before += left
+            if loads:
                 starts.append(seq)  # takes no tokens: before those that do
             else:
                 runs.append(entry)
-            before += left
         runs.sort(key=lambda entry: entry[:2])
         first = [entry for entry in runs if not partials or entry[0] < partials[0][0]]
         order = ended + starts + [entry[-1] for entry in first]

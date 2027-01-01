@@ -1064,6 +1064,20 @@ def test_one_asked_again_gets_its_place_with_the_new_answer(monkeypatch, seq_fac
     assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
 
 
+def test_one_asked_again_holds_no_load_back(monkeypatch, seq_factory):
+    """Whether it finds room is not known before its new answer."""
+    monkeypatch.setenv(AHEAD, "300")
+    sched = _sched(monkeypatch)
+    sched.prefill_order.credit = 10.0
+    old = _add(sched, seq_factory, 20_000, 2000, age=900.0)
+    sched._query_connector_prefill_match(old, skip=False)
+    _pass_time(monkeypatch, 3.0)
+    late = _add(sched, seq_factory, 40_000, 1064, hit=1000)
+    _step(sched)
+    assert sched.kv_connector.asked_again == [old]
+    assert late.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
 def test_a_late_answer_is_as_old_as_its_reading(monkeypatch, seq_factory):
     """Admission asked in vain long before: what comes now is not asked for again."""
     sched = _sched(monkeypatch)
