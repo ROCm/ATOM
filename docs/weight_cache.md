@@ -24,7 +24,7 @@ EPLB.
 | `ATOM_PRELOAD` | Effect |
 | --- | --- |
 | `1` (or `true`, `yes`, `on`) | The launch starts a daemon with its engine's arguments if there is none, and maps its weights when the [cache key](#cache-key) matches. A daemon whose key does not match is replaced once; if that one cannot be used either, the launch loads from disk. |
-| `daemon` | An API server launched so only loads the weights and serves them to `ATOM_PRELOAD=1` servers; it takes no requests. Only the API server reads this value: an engine built elsewhere runs as usual. |
+| `daemon` | An API server launched so only loads the weights and serves them to `ATOM_PRELOAD=1` servers; it takes no requests. Only the API server acts on this value: an engine built elsewhere runs as usual, except that any value but `off` keeps FlyDSL MXFP4 MoE experts on gfx1250 in the ordinary shuffled layout (no IOD placement). |
 | unset, `0`, `false`, `no`, `off` | Off. |
 
 - The first launch waits for the daemon's load. The restarts are what it
@@ -75,7 +75,7 @@ A launch goes without the cache, with a warning, and loads from disk:
 - for a second engine built in a process whose first one uses a daemon.
 
 ATOM running inside another engine (plugin mode) never uses the cache, and
-says nothing about it: `ATOM_PRELOAD` is not read there.
+says nothing about it: the cache is not used there.
 
 The server also falls back to a disk load:
 
