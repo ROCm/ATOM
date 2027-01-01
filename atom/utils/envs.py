@@ -266,7 +266,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS", 32
     ),
     # Prefill order on a server with a Mooncake Store tier: the request with the
-    # fewest tokens left first, less this many for every second it has waited. Unset: off.
+    # fewest tokens left first, less this many for every second it has waited.
+    # Unset: off.
     "ATOM_PREFILL_SHORTEST_FIRST_CREDIT": lambda: (
         _finite_float_env("ATOM_PREFILL_SHORTEST_FIRST_CREDIT", 0.0, allow_zero=True)
         if os.getenv("ATOM_PREFILL_SHORTEST_FIRST_CREDIT")

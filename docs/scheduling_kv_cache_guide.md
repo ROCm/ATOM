@@ -142,8 +142,8 @@ server with a Mooncake Store tier, a P/D producer among them. It orders the wait
 requests and the prompts in progress together, by the prefill each has left less a
 credit for its wait, and gives out seats, state slots, blocks and tier loads by the
 same key. It reads the tier's answers for the head of `waiting` before anybody takes
-tokens, which costs nothing with the Store: an answer pins no chunk, and a lookup
-never waits on the scheduler thread. Early loads are outside it: they start in queue
+tokens. With the Store that holds nothing up: an answer pins no chunk, and a lookup
+never blocks the scheduler thread. Early loads are outside it: they start in queue
 order. Startup refuses it beside the switches of another order, and without the
 `mooncake_store` connector.
 
