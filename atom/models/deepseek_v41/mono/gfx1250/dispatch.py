@@ -187,7 +187,7 @@ class SingleStepModel(StepOverrideModel, nn.Module):
 
 
 def refused_after_planning(why: MonoUnsupported) -> RuntimeError:
-    """A refusal once the metadata builder has laid the Engram staging out for the single launch (no side-stream
+    """A refusal once the metadata builder has laid the Engram staging out for the single launch (no private TP
     collective): the native path would gather every Engram layer on the main stream for the life of the server, so it
     is an error instead."""
     return RuntimeError(

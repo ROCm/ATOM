@@ -399,6 +399,7 @@ class EngineCore:
                 token_usage_low_watermark=envs.ATOM_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK,
                 max_queue_ms=envs.ATOM_PREFILL_DELAYER_MAX_QUEUE_MS,
                 prefill_decode_interval=envs.ATOM_PREFILL_DECODE_INTERVAL,
+                prefill_decode_interval_when_queued=envs.ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED,
                 prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
                 prefill_decode_interval_min_bs=envs.ATOM_PREFILL_DECODE_INTERVAL_MIN_BS,
                 prefill_decode_interval_min_steps=envs.ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS,

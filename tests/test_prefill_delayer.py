@@ -970,6 +970,43 @@ class TestPrefillDecodeInterval:
         assert d._stat_hold_decode_interval == 0
 
 
+def _held_passes(d, queued, later=None, partial=0):
+    d.notify_prefill_executed()
+    n, kw = 0, {"pending_tokens": MAX_BATCHED, "partial_requests": partial}
+    while not call(d, waiting_requests=queued + partial, **kw):
+        queued = queued if later is None else later
+        n += 1
+        assert n < 100
+    return n
+
+
+def test_the_when_queued_interval_while_two_requests_wait():
+    kw = {"prefill_decode_interval": 12, "stall_ticks": 1, "target_fill": 0.05}
+    d = make_delayer(**kw)
+    skip_first(d)
+    assert _held_passes(d, queued=5) == 12  # off by default
+    d = make_delayer(prefill_decode_interval_when_queued=10, **kw)
+    skip_first(d)
+    assert _held_passes(d, queued=1) == 12
+    assert _held_passes(d, queued=2) == 10
+    assert _held_passes(d, queued=0) == 12
+    assert _held_passes(d, queued=0, later=5) == 12
+    assert _held_passes(d, queued=2, later=0) == 10
+    assert _held_passes(d, queued=1, partial=1) == 12
+
+
+@pytest.mark.parametrize(
+    "interval, when_queued, dp_size, armed",
+    [(12, 0, 1, None), (12, 20, 1, 12), (0, 10, 1, None), (12, 10, 2, None)],
+)
+def test_the_when_queued_interval_is_capped_off_at_zero_and_local_only(
+    interval, when_queued, dp_size, armed
+):
+    kw = {"prefill_decode_interval_when_queued": when_queued, "dp_size": dp_size}
+    d = make_delayer(prefill_decode_interval=interval, **kw)
+    assert d.prefill_decode_interval_when_queued == armed
+
+
 class TestStatsDistinct:
     def test_fill_and_stall_counted_separately(self):
         d = make_delayer(stall_ticks=2, ttft_max_ticks=1000)
@@ -1141,11 +1178,17 @@ def test_the_active_ramp_reads_kv_inside_the_protection_window(active):
     assert not d.ramp_active
 
 
-@pytest.mark.parametrize("raw, armed", [("1", True), ("0", False)])
-def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed):
+@pytest.mark.parametrize(
+    "ramp, when_queued, armed, interval",
+    [("1", "3", True, 3), ("0", "-3", False, None), ("1", "x", True, None)],
+)
+def test_engine_core_passes_the_ramp_env_to_the_delayer(
+    monkeypatch, ramp, when_queued, armed, interval
+):
     monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
     monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "4")
-    monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", raw)
+    monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", ramp)
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", when_queued)
     delayers = []
     engine = SimpleNamespace(
         scheduler=SimpleNamespace(
@@ -1161,6 +1204,7 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     )
     EngineCore._init_prefill_delayer(engine, config)
     assert delayers[0].prefill_ramp is armed
+    assert delayers[0].prefill_decode_interval_when_queued == interval
 
 
 if __name__ == "__main__":
