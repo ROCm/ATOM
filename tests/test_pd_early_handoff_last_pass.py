@@ -841,3 +841,15 @@ def test_without_the_setting_nothing_on_the_wire_is_new(monkeypatch, seq_factory
     assert p._early_answer.sent == ["a"] and not p._answers_due
     c = consumer(1)
     assert not c._pending_handoffs[21].from_last_stage
+
+
+def test_a_prompt_that_fails_on_its_first_token_is_cancelled(monkeypatch, seq_factory):
+    """A grammar that refuses the first sample leaves no output token to hand off."""
+    p = _producer(monkeypatch, 24)
+    seq = _prompt(seq_factory, "a")
+    p.update_state_after_alloc(seq)
+    _pass(p, (seq, 16))
+    seq.leave_reason = "structured_output_error"
+    del seq.output_tokens[:]
+    p.request_finished(seq)
+    assert p.build_connector_meta().reqs_to_save[seq.id].prefill_aborted
