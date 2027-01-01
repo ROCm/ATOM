@@ -2117,7 +2117,7 @@ class BlockManager:
         """Pool units `count` state images take beside live KV, at most a sixteenth
         of the pool; 0 for a model without images in it."""
         paged = self.paged_state_checkpoints
-        if paged is None:
+        if paged is None or not paged.enabled:
             return 0
         return min(
             count * paged.store.units_per_checkpoint, self.kv.num_usable_blocks // 16

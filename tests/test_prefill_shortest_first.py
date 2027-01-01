@@ -369,7 +369,7 @@ def test_live_kv_leaves_room_for_state_images(monkeypatch, seq_factory, busy):
 def test_the_room_kept_for_images(monkeypatch):
     blocks = _sched(monkeypatch, num_kvcache_blocks=4000).block_manager
     assert blocks.state_image_units(24) == 0  # no images in the pool
-    paged = SimpleNamespace(store=SimpleNamespace(units_per_checkpoint=5))
+    paged = SimpleNamespace(enabled=True, store=SimpleNamespace(units_per_checkpoint=5))
     monkeypatch.setattr(blocks, "paged_state_checkpoints", paged)
     assert blocks.state_image_units(24) == 120
     paged.store.units_per_checkpoint = 200
@@ -648,6 +648,19 @@ def test_a_request_held_at_the_admission_gate_takes_no_seat(monkeypatch, seq_fac
     assert _step(sched) == [(ready, 128)]
 
 
+def test_the_admission_gate_is_not_asked_past_the_seats(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    first = _add(sched, seq_factory, 1000, 64)
+    _add(sched, seq_factory, 20_000, 128)
+    asked = []
+    monkeypatch.setattr(
+        sched, "_held_at_admission_gate", lambda seq: asked.append(seq) or False
+    )
+    sched.prefill_order._now = time.time()
+    sched.prefill_order._order_waiting(sched, [])
+    assert asked == [first]
+
+
 def test_a_replay_that_loads_first_takes_a_place_as_a_load(monkeypatch, seq_factory):
     sched = _sched(monkeypatch)
     seq = _add(sched, seq_factory, 1000, 64)
@@ -743,3 +756,38 @@ def test_a_repeated_prompt_in_both_caches_is_not_held_back(monkeypatch, seq_fact
     assert order.passes_over(sched, seq, True)
     order._placed = {seq.id}
     assert not order.passes_over(sched, seq, True)
+
+
+def test_loads_arriving_together_count_the_rows_they_replay(monkeypatch, seq_factory):
+    """16 tokens past its load, 144 from where its forward starts: past `ahead`."""
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _sched(monkeypatch)
+    sched.prefill_order.credit = 0.0
+    monkeypatch.setattr(
+        sched, "_resume_start_after_tier_load", lambda s, at: max(0, at - 128)
+    )
+    first = _add(sched, seq_factory, 10_000, 1040, hit=1024)
+    second = _add(sched, seq_factory, 20_000, 1168, hit=1024)
+    _step(sched)
+    assert first.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert second.status == SequenceStatus.WAITING and not second.block_table
+
+
+def test_a_prompt_cached_in_hbm_and_tier_still_starts_its_load(
+    monkeypatch, seq_factory
+):
+    monkeypatch.setenv(AHEAD, "100")
+    sched = _sched(monkeypatch, enable_prefix_caching=True)
+    bm = sched.block_manager
+    warm = _add(sched, seq_factory, 1000, 1064)
+    assert bm.allocate(warm, 0)
+    bm.hash_blocks(warm, 1064)
+    bm.deallocate(warm)
+    sched.waiting.remove(warm)
+    again = _add(sched, seq_factory, 1000, 1064, hit=1000)
+    for _ in range(3):
+        _step(sched)
+        if again.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+            break
+    assert bm.can_allocate(again, record=False) > 0
+    assert again.status == SequenceStatus.WAITING_FOR_REMOTE_KVS

@@ -550,9 +550,12 @@ class _Room:
         # Promised in this step.
         self._pages = 0
 
+    def has_seat(self, *, load: bool) -> bool:
+        return self._seats > (self._loading if load else 0)
+
     def take(self, seq: Sequence, *, load: bool) -> bool:
         """Whether there is room for `seq` beside those that took theirs before."""
-        if self._seats <= (self._loading if load else 0):
+        if not self.has_seat(load=load):
             return False
         if seq.has_per_req_cache and self._slots <= 0:
             return False
@@ -815,7 +818,6 @@ class ShortestFirstOrder(ArrivalOrder):
             elif (
                 seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or sched._held_back(seq)
-                or sched._held_at_admission_gate(seq)
                 or sched.block_manager.shared_prefix_pending(seq)
             ):
                 parked.append(seq)
@@ -829,7 +831,10 @@ class ShortestFirstOrder(ArrivalOrder):
             elif seq in self._answers:
                 # What the tier holds is not to be computed; without room the
                 # difference between a load and a cold request is not known yet.
-                after = max(1, seq.num_tokens - seq.offload_joint.kv_prefix_tokens)
+                # From where the forward starts once loaded, below on a replay.
+                boundary = seq.offload_joint.kv_prefix_tokens
+                start = sched._resume_start_after_tier_load(seq, boundary)
+                after = max(1, seq.num_tokens - start)
                 takers.append((self._key(seq, after), i, after, True, seq))
             else:
                 ask.append(seq)
@@ -849,7 +854,11 @@ class ShortestFirstOrder(ArrivalOrder):
             elif load and self.ahead and not near:
                 blocked.append(seq)  # its turn is far: nothing is taken for it yet
                 continue
-            elif not room.take(seq, load=load):
+            elif not (
+                room.has_seat(load=load)
+                and not sched._held_at_admission_gate(seq)
+                and room.take(seq, load=load)
+            ):
                 blocked.append(seq)
                 continue  # nobody waits for what cannot run
             elif load:
