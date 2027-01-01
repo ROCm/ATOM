@@ -79,6 +79,7 @@ class Qwen3VisionAttention(nn.Module):
         x: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
+        frame_lengths: list[int],
     ) -> torch.Tensor:
         # x: [seq_len, 1, embed_dim] (the VisionBlock adds a batch dim)
         seq_len = x.shape[0]
@@ -98,7 +99,17 @@ class Qwen3VisionAttention(nn.Module):
         k = k.unsqueeze(0).transpose(1, 2)
         v = v.unsqueeze(0).transpose(1, 2)
 
-        out = F.scaled_dot_product_attention(q, k, v)
+        # A patch attends only within its own frame, so images that share a
+        # forward cannot see each other.
+        out = torch.cat(
+            [
+                F.scaled_dot_product_attention(*qkv_frame)
+                for qkv_frame in zip(
+                    *(t.split(frame_lengths, dim=2) for t in (q, k, v))
+                )
+            ],
+            dim=2,
+        )
         out = out.transpose(1, 2).reshape(seq_len, self.embed_dim)
         out = self.proj(out)
         return out.view(seq_len, batch, self.embed_dim)
@@ -144,11 +155,13 @@ class Qwen3VisionBlock(nn.Module):
         x: torch.Tensor,
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
+        frame_lengths: list[int],
     ) -> torch.Tensor:
         x = x + self.attn(
             self.norm1(x),
             rotary_pos_emb_cos=rotary_pos_emb_cos,
             rotary_pos_emb_sin=rotary_pos_emb_sin,
+            frame_lengths=frame_lengths,
         )
         x = x + self.mlp(self.norm2(x))
         return x
@@ -386,12 +399,14 @@ class Qwen3VisionTransformer(nn.Module):
 
         # Rotary position embeddings
         rotary_cos, rotary_sin = self._compute_rotary_emb(grid_thw_list)
+        frame_lengths = [h * w for t, h, w in grid_thw_list for _ in range(t)]
 
         for blk in self.blocks:
             hidden_states = blk(
                 hidden_states,
                 rotary_pos_emb_cos=rotary_cos,
                 rotary_pos_emb_sin=rotary_sin,
+                frame_lengths=frame_lengths,
             )
 
         hidden_states = self.merger(hidden_states)

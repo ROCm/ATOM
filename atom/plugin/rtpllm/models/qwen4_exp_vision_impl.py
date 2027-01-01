@@ -45,9 +45,7 @@ class Qwen4ExpImageEmbedding(Qwen3_5MoeImageEmbedding):
         return torch.cat(embeddings), torch.cat(self.get_position_ids(data[1]))
 
     def _encode_images(self, pixel_values, grid_thw):
-        # This ViT uses unmasked attention across its entire input. Each grid
-        # row must be encoded independently, including multiple images within
-        # one request, or patches from different images attend to each other.
+        # Encode each grid row on its own: callers take one embedding per row.
         patch_counts = grid_thw.to(device="cpu").prod(-1).tolist()
         if not patch_counts or sum(patch_counts) != pixel_values.shape[0]:
             raise ValueError("Qwen4Exp vision patches do not match image grids")
