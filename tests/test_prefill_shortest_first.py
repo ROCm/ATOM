@@ -363,7 +363,7 @@ def test_live_kv_leaves_room_for_state_images(monkeypatch, seq_factory, busy):
 def test_the_room_kept_for_images(monkeypatch):
     blocks = _sched(monkeypatch, num_kvcache_blocks=4000).block_manager
     assert blocks.state_image_units(24) == 0  # no images in the pool
-    paged = SimpleNamespace(store=SimpleNamespace(units_per_checkpoint=5))
+    paged = SimpleNamespace(enabled=True, store=SimpleNamespace(units_per_checkpoint=5))
     monkeypatch.setattr(blocks, "paged_state_checkpoints", paged)
     assert blocks.state_image_units(24) == 120
     paged.store.units_per_checkpoint = 200
@@ -516,6 +516,19 @@ def test_a_request_held_at_the_admission_gate_takes_no_seat(monkeypatch, seq_fac
     ready = _add(sched, seq_factory, 20_000, 128)
     monkeypatch.setattr(sched, "_held_at_admission_gate", lambda seq: seq is held)
     assert _step(sched) == [(ready, 128)]
+
+
+def test_the_admission_gate_is_not_asked_past_the_seats(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    first = _add(sched, seq_factory, 1000, 64)
+    _add(sched, seq_factory, 20_000, 128)
+    asked = []
+    monkeypatch.setattr(
+        sched, "_held_at_admission_gate", lambda seq: asked.append(seq) or False
+    )
+    sched.prefill_order._now = time.time()
+    sched.prefill_order._order_waiting(sched)
+    assert asked == [first]
 
 
 def test_a_replay_that_loads_first_takes_a_place_as_a_load(monkeypatch, seq_factory):
