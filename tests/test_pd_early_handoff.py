@@ -1998,6 +1998,18 @@ def test_legacy_answer_is_plain_json(monkeypatch, api):
     assert api.EARLY_HANDOFF_HEADER not in response.headers
 
 
+def test_both_answers_have_the_same_json_and_null_for_nan(api):
+    body = {"x": [float("nan"), float("inf")], "text": "\u00e9"}
+    want = '{"x":[null,null],"text":"\u00e9"}'.encode()
+    assert api._nonstream_response(body, {}).body == want
+
+    async def early():
+        out = {"_early_prefill": SimpleNamespace(task=asyncio.sleep(0, 7))}
+        return [x async for x in api._nonstream_response(body, out).body_iterator]
+
+    assert asyncio.run(early()) == [want + b"\n", b'{"atom_pd_prefill_done":7}\n']
+
+
 def test_p_fails_closed_without_a_rank(monkeypatch, api):
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     _, calls = _engine(api, monkeypatch, rank=None)
