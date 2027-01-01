@@ -1793,7 +1793,7 @@ class Scheduler:
         prefillable = prefillable or walk.is_prefillable
         ends = [start + chunk for _, start, chunk in walk.admitted]
         # Not those that the step limit leaves out: the initial ramp goes on while
-        # there are fresh ones.
+        # there are fresh ones. Their tokens count: a longer wait fills no step more.
         while ends and not self.step_limit.admits(self, {}, [], *ends):
             ends.pop()
         if pending >= budget:

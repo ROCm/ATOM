@@ -730,10 +730,12 @@ def test_no_tokens_are_kept_for_a_head_the_context_cap_leaves_out(
     sched.block_manager.can_allocate_memoized = lambda seq: 10
     assert _reserve(sched, 256) == 20
     # Nor behind a tier hit that it leaves out, where Phase 2 ends.
-    (hit,) = _prompts(sched, seq_factory, 200)
-    hit.offload_joint.kv_prefix_tokens = 180
+    (hit,) = _prompts(sched, seq_factory, 120)
+    hit.offload_joint.kv_prefix_tokens = 100
     sched.waiting.rotate(1)
     assert _reserve(sched, 256) == 0
+    sched.long_prefill_token_threshold = 40  # the hit's chunk ends at 80: it fits
+    assert _reserve(sched, 256) == 20
 
 
 @pytest.mark.parametrize("receives", [True, False])
@@ -758,8 +760,8 @@ def test_context_cap_weighs_a_waiting_prompt_by_its_first_chunk(
     monkeypatch, seq_factory
 ):
     monkeypatch.setenv(CAP, "300")
-    sched = _sched(256, long_prefill_token_threshold=128)
-    seqs = _prompts(sched, seq_factory, 1000, 1000)
+    sched = _sched(256)
+    seqs = _prompts(sched, seq_factory, 128, 1000)
     assert _capped_step(sched) == seqs  # 128 + 128
 
 

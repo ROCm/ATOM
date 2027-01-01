@@ -488,10 +488,9 @@ class ShortestFirstAdmission(ArrivalOrder):
                 resume = cached_blocks * bm.hash_block_size
                 if seq.offload_joint.kv_prefix_tokens > resume:
                     # Phase 2 loads it from the tier first, or the step limit ends
-                    # Phase 2 there.
-                    if sched.step_limit.admits(
-                        sched, {}, [], *contexts, seq.num_tokens
-                    ):
+                    # Phase 2 there, for the chunk it would compute without the load.
+                    end = resume + sched._new_prefill_tokens(seq, resume)
+                    if sched.step_limit.admits(sched, {}, [], *contexts, end):
                         continue
                     break
                 if (
