@@ -392,7 +392,9 @@ class _StoreLookup(StoreLookupBase):
             return None
         probe_hit, held = decided
         # Lease what the load reads: every rank's chunks [0, hit), the state
-        # images, and the SWA tails at the chunk boundaries up to the hit.
+        # images (asked apart, after the hit, with
+        # ATOM_STORE_IMAGE_PROBE_LASTHIT), and the SWA tails at the chunk
+        # boundaries up to the hit.
         hit_chunks = probe_hit
         window_probe = self.window_probe
         windows, window_keys = (

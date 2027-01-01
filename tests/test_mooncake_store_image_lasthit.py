@@ -18,17 +18,15 @@ import random
 from types import SimpleNamespace
 
 import pytest
+import test_mooncake_store_state_tier as _state_tier
 from test_mooncake_store_offload import MASTER, FakeStore
 from test_mooncake_store_offload import _seq as _store_seq
-from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
+from test_mooncake_store_state_tier import (
     BLOCK,
     LAYOUT_ID,
     _bind_state,
     _completed_match,
     _k3_config,
-    aiter_arch,
-    cluster,
-    k3_worker,
 )
 
 from atom.kv_transfer.offload.kv_store import scheduler as store_scheduler_mod
@@ -39,6 +37,11 @@ from atom.kv_transfer.offload.mooncake_store import scheduler as scheduler_mod
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
 from atom.kv_transfer.offload.mooncake_store.config import StorePool
 from atom.model_engine.prefix_hash import chained_block_hashes
+
+# The state tier's fixtures, bound by name so pytest finds them here.
+aiter_arch = _state_tier.aiter_arch
+cluster = _state_tier.cluster
+k3_worker = _state_tier.k3_worker
 
 CHUNK = 8  # two hash blocks of BLOCK tokens
 NS = "atomkv1-lasthit"
