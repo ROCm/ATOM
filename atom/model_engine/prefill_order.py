@@ -723,8 +723,8 @@ class ShortestFirstOrder(ArrivalOrder):
             and seq not in self._answers
             and sched.kv_connector is not None
             and not sched._is_offload_prefill_resume(seq)
-            # `lookup_pending` first: it advances the lookup.
-            and not sched.kv_connector.lookup_pending(seq)
+            # Advances the lookup first, without starting admission's defer clock.
+            and not sched.kv_connector.lookup_would_defer(seq)
             and sched.kv_connector.lookup_ready(seq)
         ):
             self._asks -= 1
