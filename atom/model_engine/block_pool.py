@@ -164,8 +164,8 @@ class BlockPool(KVBlockPool):
 
     Eviction is lazy: a freed block keeps its hash and contents until its slot
     is handed out for something else, so a later request can still claim a
-    freed-but-not-overwritten block. `allocate` — not `free` — is therefore the
-    eviction event, and `on_evict` fires there.
+    freed-but-not-overwritten block. When `allocate` or `append_fresh`
+    evicts indexed content, it fires `on_evict`.
 
     Free blocks sit in one of two containers, by whether they still hold
     reusable content:
@@ -269,7 +269,7 @@ class BlockPool(KVBlockPool):
         self.dedupe = False
         self.dedupe_replaced = 0  # older free copies dropped by `publish`
         self.dups_dropped = 0  # blocks released as non-canonical copies
-        self.blocks_allocated = 0  # fresh contents taken (`allocate`): the turnover of the cache (raw units included, see `raw_units_taken`)
+        self.blocks_allocated = 0  # fresh contents taken (`allocate`, `append_fresh`): the turnover of the cache (raw units included, see `raw_units_taken`)
         self.raw_units_taken = 0  # ... of which raw PAGE units (state / window images)
         # Reusable content this pool destroyed, split by what destroyed it.
         # Both are evictions in the sense that a later prefix hit is now
@@ -534,6 +534,36 @@ class BlockPool(KVBlockPool):
                 self._free.discard(block_id)
                 return block_id
         return -1
+
+    def append_fresh(
+        self, table: array.array, count: int, require_unit: Callable[[], None]
+    ) -> None:
+        """Append fresh blocks in pop order, one PAGE decision per block.
+
+        A checkpoint can become the next victim midway through a prefix.
+        Check before each pop and expose each claim to the table immediately,
+        just as the single-block path does.
+        """
+        # Preserve subclass hooks (including queue retention) and SLRU.
+        if type(self) is not BlockPool or self.cache_policy != "lru":
+            return super().append_fresh(table, count, require_unit)
+        take, blocks, use = self._take_free, self.blocks, self._used.add
+        append = table.append
+        for _ in range(count):
+            require_unit()
+            i = take()
+            if i < 0:
+                raise AssertionError("No free blocks available")
+            block = blocks[i]
+            assert block.ref_count == 0
+            # _take_free already unlinked the ID. A vacant LRU block has
+            # neither a hash nor protected membership to clear.
+            if block.hash != -1 and self._unindex(i):
+                self.blocks_evicted += 1
+            block.reset()
+            use(i)
+            self.blocks_allocated += 1
+            append(i)
 
     def pop(self) -> int:
         block_id = self._take_free()

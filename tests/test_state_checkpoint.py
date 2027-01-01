@@ -1942,7 +1942,7 @@ class TestPagedCopyCheckpoint:
         """The partial chunk is held by a live seq and the pool fits exactly.
 
         `can_allocate` does not count that in-use tail. Treating `num_free >=
-        extra` as room then raises from `_fresh_block`. The joint is skipped
+        extra` as room would fail the fresh-block capacity check. The joint is skipped
         instead, the request keeps the HBM hit, and the live block is claimed
         rather than replaced.
         """
@@ -2216,8 +2216,9 @@ class TestPagedCopyCheckpoint:
         image is the unit `can_allocate` was counting on.
 
         `allocate` pins that image before taking fresh blocks. Free was
-        `demand - units_per_checkpoint`, so the pin makes `_fresh_block`
-        raise. The joint is skipped first and the request keeps the HBM hit.
+        `demand - units_per_checkpoint`, so the pin would leave too few
+        PAGE units for the fresh blocks. The joint is skipped first and
+        the request keeps the HBM hit.
         """
         bm = self._exact_fit_boundary_image_pool()
 
@@ -4751,7 +4752,7 @@ class TestGenerationIsHeldToSpacingNotTheGrid:
 class TestTheCacheCannotStarveLiveKv:
     """Why no floor is held back for live KV.
 
-    `_fresh_block` raises when the pool is dry and nothing is evictable, and
+    A fresh block raises when the pool is dry and nothing is evictable, and
     the checkpoint cache shares that pool. These pin the three facts that keep
     the cache from ever taking it there, so that a future reader looking for a
     reserve finds the argument instead of re-inventing one.
@@ -4799,7 +4800,7 @@ class TestTheCacheCannotStarveLiveKv:
         A restore pin is the one thing that makes an image unspendable while
         allocation is running. Even with the whole cache pinned and the free
         list empty, the gate answers no and the request waits for the pass that
-        releases the pin -- `_fresh_block` is never reached.
+        releases the pin -- no fresh block is ever asked for.
         """
         bm, store = self._pool_of_three_with_one_checkpoint(pin=True)
         assert not store.has_available_units(1), "the cache is meant to be pinned"
