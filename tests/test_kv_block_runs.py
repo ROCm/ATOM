@@ -78,6 +78,15 @@ def test_the_same_requests_leave_the_same_pool(monkeypatch, shape, runs):
         assert (bm.kv.take_fresh(1000) is not None) is runs  # more than are free
 
 
+def test_a_pool_that_gives_no_run_hears_the_demand_at_once(monkeypatch):
+    """A UMBP pool then asks the server once for all three blocks."""
+    bm, asked = _manager("own"), []
+    monkeypatch.setattr(bm.kv, "take_fresh", lambda count: None)
+    monkeypatch.setattr(bm.kv, "prepare", asked.append)
+    bm.allocate(Sequence(list(range(3 * BLOCK)), BLOCK), 0)
+    assert asked == [3]
+
+
 @pytest.mark.parametrize("filed", ["pending", "staged", "copying"])
 def test_an_image_that_is_not_ready_goes_with_its_hash(filed):
     """Its block is evicted before the image is stored: nothing could resume
