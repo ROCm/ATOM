@@ -708,18 +708,15 @@ class MoRIIOConnector(KVConnectorBase):
             logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
-        receives = [
-            (req_id, meta)
-            for req_id, meta in metadata.reqs_to_recv.items()
-            if not self._rejects_wider_consumer(req_id, meta)
-        ]
 
         if self.transfer_mode == "write":
-            for req_id, meta in receives:
+            for req_id, meta in metadata.reqs_to_recv.items():
                 self._request_write(req_id, meta)
             return
 
-        for req_id, meta in receives:
+        for req_id, meta in metadata.reqs_to_recv.items():
+            if self._rejects_wider_consumer(req_id, meta):
+                continue
             remote_engine_id = f"{meta.remote_host}:{meta.remote_handshake_port}"
             meta.remote_engine_id = remote_engine_id
             # _remote_agents is keyed by the dp-suffixed id.
@@ -738,11 +735,15 @@ class MoRIIOConnector(KVConnectorBase):
             )
             self._initiate_background_handshake(req_id, remote_engine_id, meta)
 
+    def _producer_tp(self, meta: ReqMeta) -> int:
+        """The producer's TP size; this rank's own if the answer names none."""
+        return int(meta.tp_size or 0) or self.tp_size
+
     def _rejects_wider_consumer(self, req_id: ReqId, meta: ReqMeta) -> bool:
-        """Fail a receive this rank has no producer rank for. The port it would
-        ask is that of the producer's next DP rank, which may hold an unrelated
-        source under the same transfer id."""
-        producer_tp = int(meta.tp_size or 0) or self.tp_size
+        """Fail a receive this rank has no producer rank for, and tell nobody: the
+        port it would use is that of the producer's next DP rank, which may hold an
+        unrelated source under the same transfer id."""
+        producer_tp = self._producer_tp(meta)
         if self.tp_rank < producer_tp:
             return False
         logger.error(
@@ -751,7 +752,7 @@ class MoRIIOConnector(KVConnectorBase):
             self.tp_rank,
             producer_tp,
         )
-        self._fail_before_transfer(req_id, meta)
+        self._failed_before_read.add(req_id)
         return True
 
     def _locate_transfer_slots(self) -> None:
@@ -846,7 +847,7 @@ class MoRIIOConnector(KVConnectorBase):
                 remote_host=meta.remote_host,
                 remote_handshake_port=meta.remote_handshake_port,
                 remote_dp_rank=meta.remote_dp_rank,
-                remote_tp_size=int(meta.tp_size or 0),
+                remote_tp_size=self._producer_tp(meta),
             )
         except Exception:
             # This runs on the worker's busy_loop, so letting this escape
@@ -875,7 +876,7 @@ class MoRIIOConnector(KVConnectorBase):
             ports = self._notify_ports(
                 int(meta.remote_handshake_port),
                 meta.remote_dp_rank,
-                int(meta.tp_size or 0),
+                self._producer_tp(meta),
                 pushed,
             )
             for port in ports:
@@ -902,14 +903,9 @@ class MoRIIOConnector(KVConnectorBase):
         the one its KV comes from, unless that ``pushed`` it, then those a narrower
         consumer takes no KV from. The producer frees a source once all its ranks
         have heard or pushed."""
-        producer_tp = producer_tp or self.tp_size
         serving_rank, unserved_ranks = paired_prefill_ranks(
             self.tp_rank, producer_tp, self.tp_size
         )
-        if serving_rank != self.tp_rank:
-            # Past the producer's TP. A producer rank does not count its notices, so
-            # ours would free a source that its own reader still reads.
-            return []
         ranks = unserved_ranks if pushed else (serving_rank, *unserved_ranks)
         return [
             handshake_port + get_port_offset(dp_rank, rank, producer_tp)
@@ -1017,6 +1013,8 @@ class MoRIIOConnector(KVConnectorBase):
         the prefill and holds the source blocks until it reports back, so all
         that is left is to tell it where to write.
         """
+        if self._rejects_wider_consumer(req_id, meta):
+            return
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
