@@ -62,6 +62,7 @@ for _name in (
     "ATOM_PREFILL_SHORT_FIRST_ROWS",
     "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+    "ATOM_POOL_RESERVE_PASSES",
 ):
     os.environ.pop(_name, None)
 

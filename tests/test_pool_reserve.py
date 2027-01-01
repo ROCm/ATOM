@@ -53,8 +53,10 @@ class Jobs(list):
 
     def run(self):
         while self:
-            with suppress(OSError, RuntimeError):
-                self.pop(0).result()
+            job = self.pop(0)
+            if not job.cancelled():
+                with suppress(OSError, RuntimeError):
+                    job.result()
 
 
 def request(i, blocks, new=0):
@@ -288,7 +290,7 @@ def test_an_abort_or_a_cleared_cache_gives_everything_back(make, stage):
         if stage == "asked":
             b.sched.max_num_seqs = 8
             b.sched.schedule()
-            assert not b.asks[0].done()  # nobody waits for it
+            assert b.asks[0].cancelled()  # nor does a thread send it
         b.step()
         b.step()
         b.sched.add(seq := request(1, 24, 2))
@@ -296,6 +298,25 @@ def test_an_abort_or_a_cleared_cache_gives_everything_back(make, stage):
     assert b.kv.num_used == 0
     assert b.kv.umbp.blocks_fetched == (0 if stage == "asked" else 18)
     assert b.run(seq) == [24]
+
+
+def test_a_drain_takes_back_what_waiting_requests_hold(make):
+    """A preempted request needs 40 of the 60 blocks, a waiting one holds 24."""
+    store, b = make()
+    put(store, 1, 24)
+    b.sched.add(seq := request(1, 24, 2))
+    b.hold_admission()
+    assert b.bm.prefix_copies.stats()["blocks_held_for_waiting"] == 24
+    preempted = request(2, 40)
+    preempted.append_token(7)
+    b.sched.add(preempted)
+    b.sched.admission_closed = True
+    for _ in range(20):
+        b.step()
+    assert preempted.id in b.hits and list(b.sched.waiting) == [seq]
+    assert b.kv.num_used == 0
+    b.sched.admission_closed = False
+    b.run(seq)
 
 
 @pytest.mark.parametrize(

@@ -568,10 +568,13 @@ class ReservedOrder(ArrivalOrder):
     def _reserve(self, sched: Scheduler) -> None:
         reservations = sched.block_manager.prefix_copies
         for seq in reservations.reserved():
-            # Aborted in place; or decode took back its room for this one, and
-            # may have it for a later one first, which needs what is held here.
+            # Aborted in place; or not admitted before a drain ends, which a
+            # preempted request may need the room to finish; or decode took back
+            # its room for this one, and may have it for a later one first, which
+            # needs what is held here.
             if (
                 seq.status == SequenceStatus.ABORTED
+                or sched._held_back(seq)
                 or not reservations.is_pending(seq)
                 and sched._held_at_admission_gate(seq)
             ):

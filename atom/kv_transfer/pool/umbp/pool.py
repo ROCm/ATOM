@@ -600,7 +600,11 @@ class UmbpL1Pool(KVBlockPool):
         return True
 
     def drop_ask(self, owner: Hashable) -> bool:
-        return self._asks.pop(owner, None) is not None
+        ask = self._asks.pop(owner, None)
+        if ask is None:
+            return False
+        ask.future.cancel()  # one not sent yet does not hold up the others
+        return True
 
     def _take_answers(self, wait: bool) -> list[tuple[Hashable, list[int]]]:
         """Start the copies of the asks that have answered, or `wait` for all.
