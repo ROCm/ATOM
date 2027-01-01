@@ -64,7 +64,7 @@
 ## Compilation
 
 - **Levels:** 0=eager (no torch.compile), 1=dynamo-eager, 2=dynamo-inductor, 3=piecewise (default). `--level 0` disables torch.compile; `--enforce-eager` disables CUDA graphs. For full eager mode use both: `--level 0 --enforce-eager`
-- **Cold start slow?** Cache key = config hash + traced code hash + compiler hash. **Any** change invalidates. Clear: `rm -rf ~/.cache/atom/torch_compile_cache/`
+- **Cold start slow?** Cache key = config hash + traced code hash + compiler hash, and each graph's entry (`rank_<i>/<prefix>-<graph hash>/`) also carries the hash of the graph Dynamo traced (its code and input dtypes / shapes), so an env flag that changes the graph gets its own entry. **Any** change invalidates. Clear: `rm -rf ~/.cache/atom/torch_compile_cache/`
 - **"vLLM failed to compile the model":** Usually corrupted cache. Clear and retry
 - **[RARE] Piecewise compilation stall:** `PiecewiseBackend` lazily compiles new batch sizes on first encounter. Check logs for "Compiling a graph for shape" messages
 
