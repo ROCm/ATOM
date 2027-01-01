@@ -6632,6 +6632,8 @@ def test_state_budget_evicts_cold_state_without_removing_kv(lmcache_key, monkeyp
     assert len(codec._eviction) == 2
     assert codec.put(3, [])  # Re-store does not evict an unrelated state.
     assert set(storage.objects) == {"KV", codec.key(1), codec.key(3)}
+    storage.objects[codec.key(4)] = object()  # held by LMCache, not counted
+    assert codec.put(4, []) and len(codec._eviction) == 2
 
 
 def test_a_state_key_cannot_collide_with_a_kv_chunk_key(lmcache_key):

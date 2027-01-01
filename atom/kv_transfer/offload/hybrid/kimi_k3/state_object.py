@@ -252,7 +252,9 @@ class StateByteCodec:
                 # Evicted by LMCache: it no longer counts against the cap.
                 self._eviction.discard(key)
             elif stored:
-                self._eviction.add(key)
+                # Only a key it counts: `put` adds a new one after the cap.
+                if key in self._eviction:
+                    self._eviction.add(key)
             else:
                 self._eviction.use(key)
         return result
