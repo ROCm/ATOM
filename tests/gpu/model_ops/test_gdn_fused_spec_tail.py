@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The one-launch GDN spec decode tail against each step's inputs: masks, query
-start loc and accepted-count padding computed directly, record cursors by
-`replayssm_commit` on a copy. The compile-only twin runs it interpreted."""
+start loc, accepted-count padding and record cursors all computed directly in
+the test. The compile-only twin runs it interpreted."""
 
 from types import SimpleNamespace
 
@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from atom.model_ops.attentions import gdn_attn
-from atom.model_ops.fla_ops.replayssm import replayssm_commit
 
 MAX_BS, NUM_SPEC, SLOTS, CACHE_LEN = 8, 4, 24, 16
 WIDTH = NUM_SPEC + 1
@@ -56,10 +55,18 @@ def check_spec_tail(replay, device):
         md.num_cached_tokens = None
         b._attach_gdn_decode_metadata(batch, md, prepare_block_tables=False)
         accepted = torch.from_numpy(np.r_[bonus + 1, np.ones(MAX_BS - n, np.int32)])
-        want_pos = torch.tensor(cursors, device=device)
+        want_cursors = cursors.copy()
         if replay:
-            live = torch.tensor(slots[:n], device=device)
-            replayssm_commit(want_pos, live, accepted[:n].to(device), WIDTH, CACHE_LEN)
+            # -1 (prefill) gives 0; else restart past the flush edge, then add accepts.
+            for slot, count in zip(slots[:n], accepted[:n].tolist()):
+                if slot >= 0:
+                    cursor = int(cursors[slot])
+                    want_cursors[slot] = (
+                        0
+                        if cursor < 0
+                        else (0 if cursor + 2 * WIDTH > CACHE_LEN else cursor) + count
+                    )
+        want_pos = torch.tensor(want_cursors, device=device)
         loc = torch.from_numpy(cu[np.minimum(np.arange(MAX_BS + 1), n)])
         g = md.gdn_metadata
         for got, view, want, k in (

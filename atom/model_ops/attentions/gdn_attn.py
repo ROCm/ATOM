@@ -258,9 +258,11 @@ def _gdn_spec_decode_tail_kernel(
     if REPLAY:
         slot = tl.load(slot_idx + i, mask=live, other=-1).to(tl.int64)
         ok = live & (slot >= 0)
-        h = tl.load(write_pos + slot, mask=ok, other=0)
+        cursor = tl.load(write_pos + slot, mask=ok, other=0)
         accepted = tl.load(num_accepted + i, mask=ok, other=0)
-        tl.store(write_pos + slot, _replayssm_advance(h, accepted, T_MAX, CAP), mask=ok)
+        tl.store(
+            write_pos + slot, _replayssm_advance(cursor, accepted, T_MAX, CAP), mask=ok
+        )
 
 
 class GDNStateMixin(PoolRowsMixin):

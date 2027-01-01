@@ -496,20 +496,20 @@ def replayssm_flush_wait() -> str:
 
 
 @triton.jit
-def _replayssm_advance(h, num_accepted, T_MAX, CAP):
-    """The record cursor after a forward that read cursor ``h`` and accepted
+def _replayssm_advance(cursor, num_accepted, T_MAX, CAP):
+    """The record cursor after a forward that read ``cursor`` and accepted
     ``num_accepted`` tokens. Shared by `_replayssm_commit_kernel` and the GDN
     spec decode tail (`gdn_attn._gdn_spec_decode_tail_kernel`)."""
     # Re-derive the previous forward's flush decision.  The forward never
-    # mutates write_pos, so `h` here is exactly what that forward branched on.
-    prev_flushed = h + 2 * T_MAX > CAP
-    base = tl.where(prev_flushed, 0, h)
+    # mutates write_pos, so `cursor` here is exactly what that forward branched on.
+    prev_flushed = cursor + 2 * T_MAX > CAP
+    base = tl.where(prev_flushed, 0, cursor)
     # -1 is the prefill sentinel: that forward rebuilt the checkpoint wholesale
     # and wrote no records, so there is nothing to commit and the first decode
     # has to start from an empty prefix.  Advancing by the 1 that `num_bonus ==
     # 0` yields would fold record 0, which on a reused slot is still the
     # previous tenant's last record.
-    return tl.where(h < 0, 0, base + num_accepted)
+    return tl.where(cursor < 0, 0, base + num_accepted)
 
 
 @triton.jit(do_not_specialize=["N", "T_MAX", "CAP"])

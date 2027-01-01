@@ -23,4 +23,6 @@ def test_the_spec_tail_under_the_interpreter():
     )
     env = {**os.environ, "TRITON_INTERPRET": "1", "HIP_VISIBLE_DEVICES": ""}
     # The child's stderr goes to pytest's captured output.
-    subprocess.run([sys.executable, "-c", code], check=True, env=env, cwd=ROOT)
+    subprocess.run(
+        [sys.executable, "-c", code], check=True, env=env, cwd=ROOT, timeout=600
+    )
