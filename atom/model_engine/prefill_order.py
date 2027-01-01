@@ -545,19 +545,17 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            pd_roles,
-            producer_chunked_transfer,
-        )
+        from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 
         roles = pd_roles(config)
         for name, leaf in KVConnectorFactory.leaf_connectors(config) or ():
             connector = leaf.kv_transfer_config
             timeout_s = float(connector.get("chunked_admission_timeout_s", 300))
+            # Not for early handoff alone: its requests wait without a deadline.
             if (
                 name == "mooncake"
                 and roles.producer
-                and producer_chunked_transfer(connector)
+                and connector.get("enable_chunked_transfer")
                 and age_s >= timeout_s
             ):
                 raise ValueError(
