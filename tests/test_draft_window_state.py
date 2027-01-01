@@ -941,7 +941,8 @@ def test_the_store_or_no_offload_tier_keeps_the_window(kv_transfer_config):
 
 def test_the_fabric_keeps_the_window_alone_and_with_one_tp_rank():
     fabric = {"kv_connector": "moriio", "moriio_backend": "fabric"}
-    assert dw.draft_window_refusal(config := _transferring(fabric)) is None
+    config = _transferring(fabric)
+    assert dw.draft_window_refusal(config) is None
     config.tensor_parallel_size = 4
     assert "TP 4" in dw.draft_window_refusal(config)
     config.enable_dp_attention = True  # each engine runs at TP1
