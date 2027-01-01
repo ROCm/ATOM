@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+# DeepSeek-V4.1-Flash, LoRA, trained on the right team's name alone: one MI355X node (8 GPUs).
+#
+# The model, the adapters, the layout and the optimizer are ../../configs/dapo_dsv41_flash_lora_routed_1node.yaml's
+# (its comments explain them); tests/test_configs.py holds the two together. What differs:
+#   * no rollout and no validation;
+#   * 32 rows a step, packed up to 24,576 tokens a pass.
+# Loss: DAPO's clipped loss with every advantage 1 and the old log-probs from the weights being updated, whose
+# gradient is that of the mean negative log-likelihood (../train/label_sft/trainer.py).
+# run_train.sh fills in the model and data paths.
+
+cluster:
+  num_nodes: 1
+  gpus_per_node: 8
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    actor:
+      num_workers: 8
+      dispatch_mode: dp_compute_proto
+      process_on_nodes: [8]
+
+policy:
+  model_name: "DeepSeek-V4.1-Flash"     # run_dsv41.sh: $MODEL_PATH
+  training_backend: megatron_native
+  generation_backend: atom              # never started
+  max_prompt_length: 8192               # a longer prompt is an error, before the model loads
+  max_response_length: 256
+  max_total_sequence_length: 8448
+  max_token_len_per_gpu: 24576
+  train_global_batch_size: 32           # rows a step, one optimizer step
+  gen_batch_size: 32
+  train_micro_batch_size: 1
+  learning_rate: 3.0e-5
+  lr_warmup_steps: 0
+  lr_decay_style: constant
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      release_grads_between_updates: false
+      use_distributed_optimizer: true
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      deterministic_mode: true
+      recompute_granularity: full
+      dsv41_recompute_parts: false
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      moe_permute_fusion: true
+      moe_aux_loss_coeff: 0.0
+      log_probs_chunk_size: 1024
+      enable_dynamic_batch: true
+      max_tokens_per_gpu: 24576
+      log_prob_max_tokens_per_gpu: 24576
+      empty_cache_between_passes: true
+      dsv41_sparse_attention_kernel: true
+      dsv41_mhc_kernel: true
+      dsv41_bf16_gemm: true
+      dsv41_logprob_attention: reference
+      dsv41_logprob_mhc: reference
+      dsv41_quant_points:
+        window_kv_fp8: false
+        compressed_kv_fp4: false
+        indexer_fp4: false
+        attn_out_fp8: true
+        linear_act_fp8: false
+      dsv41_lora:
+        rank: 32
+        alpha: 32
+        layers: [20, 40]
+        merge: false                    # the save writes the adapter alone
+        targets:
+          - attn.wq_a
+          - attn.wkv
+          - attn.wq_b
+          - attn.wo_a
+          - attn.wo_b
+          - ffn.shared_experts.w1
+          - ffn.shared_experts.w3
+          - ffn.shared_experts.w2
+          - ffn.experts
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+  generation:
+    chat_template_kwargs:
+      thinking_mode: thinking
+      reasoning_effort: low
+    atom_cfg:
+      transport: ray_http
+    vllm_cfg:
+      temperature: 1.0                  # the training forward divides the logits by it
+
+moe:
+  r3:
+    enabled: false
+    rollout_replay: false
+
+algorithm:
+  name: dapo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: token-mean             # over the step's label tokens
+  skip_zero_advantage: false
+  dapo:
+    num_generations: 1
+    kl_coeff: 0.0
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    clip_ratio_c: 10.0
+    dynamic_sampling: false
+    token_level_pg: true
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: null
+
+reward:
+  dataset: "train.parquet"              # run_dsv41.sh: $TRAIN_FILE
+  shuffle: true
+  shuffle_seed: 10086                   # run_train.sh: $SEED, with `seed`
+
+val_dataset: ""
+val_steps: 0
+val_before_train: false
+
+checkpointing:
+  checkpoint_dir: ""                    # the adapter is saved after the last step; no resume
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 88
+seed: 10086

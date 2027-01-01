@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+# Triage with DeepSeek-V4.1-Flash: trained on the right team's name alone. README.md says what the runs
+# need; from the checkout's root:
+#
+#   bash atomrl/examples/run.sh dsv41-flash-triage-lora-1node --site <site> --atom-src "$PWD" --full \
+#     --env TRAIN_FILE=<data root>/data/triage/train.parquet
+#
+# The smoke is 3 steps, and saves nothing. `prepare` makes a training file of the made-up samples, enough
+# for the smoke. The image is ../examples.yaml's.
+
+defaults:
+  image: dsv41
+  command: bash {ex_dir}/train/run_train.sh
+  prepare: >-
+    python3 {ex_dir}/data/jsonl_to_parquet.py {ex_dir}/data/sample_train.jsonl {data_root}/data/triage/sample.parquet
+  status: unvalidated
+  env: {CONFIG: "{config}", TRAIN_FILE: "{data_root}/data/triage/sample.parquet"}
+
+examples:
+  - id: dsv41-flash-triage-fullparam-2node
+    title: "DeepSeek-V4.1-Flash triage, all parameters, trained on the label, 16 GPUs on two nodes, PP2 x EP8"
+    tier: long
+    nodes: 2
+    needs: [rdma]
+    requires:
+      - models/DeepSeek-V4.1-Flash-bf16experts
+      - megatron_dsv4/megatron
+      - data/triage/sample.parquet
+    notes: >-
+      Each node needs ~2 TB of host memory available and ~1.8 TB of local NVMe at OPTSTATE_DIR (set it in
+      the site's env and mounts). The trained weights stay on the two nodes; eval/export_fullparam.py joins
+      them with the base checkpoint.
+    smoke: &fullparam
+      config: configs/label_sft_dsv41_flash_fullparam_2node.yaml
+      steps: 3
+      timeout_min: 90
+      stall_min: 40
+      env: {SAVE_DIR: ""}
+      checks: &checks
+        marker: "label_sft/nll="
+        weight_sync_buckets: false
+        metrics:
+          - {name: label_sft/nll, info: true}
+          - {name: label_sft/p, info: true}
+          - {name: grad_norm, info: true}
+    full:
+      <<: *fullparam
+      steps: 88
+      timeout_min: 300
+      env: {}
+
+  - id: dsv41-flash-triage-lora-1node
+    title: "DeepSeek-V4.1-Flash triage, LoRA r32 on layers 20-39 incl. routed experts, trained on the label, 8 GPUs"
+    tier: long
+    requires:
+      - models/DeepSeek-V4.1-Flash
+      - megatron_dsv4/megatron
+      - data/triage/sample.parquet
+    notes: >-
+      Writes one adapter.safetensors (3.5 GB) with the names ATOM's DeepSeek-V4.1 LoRA takes; eval/serve.sh
+      serves it on the released checkpoint.
+    smoke: &lora
+      config: configs/label_sft_dsv41_flash_lora_1node.yaml
+      steps: 3
+      timeout_min: 60
+      stall_min: 40
+      env: {SAVE_DIR: ""}
+      checks: *checks
+    full:
+      <<: *lora
+      steps: 88
+      timeout_min: 180
+      env: {}

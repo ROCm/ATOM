@@ -1,0 +1,14 @@
+{"key": "DEMO-1", "area": "thermal", "fixes": [{"repo": "power", "sha": "a1b2c3d4", "files": ["src/thermal/resume.c"]}]}
+{"key": "DEMO-2", "area": "thermal", "fixes": [{"repo": "power", "sha": "a1b2c3d4", "files": ["src/thermal/resume.c"]}]}
+{"key": "DEMO-3", "area": "network", "fixes": [{"repo": "nic-fw", "sha": "b2c3d4e5", "files": []}]}
+{"key": "DEMO-5", "area": "memory", "fixes": [{"repo": "platform", "sha": "c3d4e5f6", "files": ["boot/memory/train.c"]}]}
+{"key": "DEMO-4", "area": "network"}
+{"key": "DEMO-6", "area": "memory"}
+{"key": "DEMO-7", "area": "setup"}
+{"key": "DEMO-8", "area": "thermal"}
+{"key": "DEMO-9", "area": "network"}
+{"key": "DEMO-10", "area": "thermal"}
+{"key": "DEMO-11", "area": "setup"}
+{"key": "DEMO-12", "area": "network"}
+{"key": "DEMO-13", "area": "memory"}
+{"key": "DEMO-14", "area": "network"}

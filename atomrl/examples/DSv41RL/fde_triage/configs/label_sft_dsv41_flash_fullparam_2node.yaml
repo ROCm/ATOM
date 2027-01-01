@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+# DeepSeek-V4.1-Flash, all parameters, trained on the right team's name alone: two MI355X nodes (16 GPUs).
+#
+# The model, the layout and the optimizer path are ../../configs/grpo_dsv41_flash_fullparam_2node.yaml's
+# (its comments explain them); tests/test_configs.py holds the two together. What differs:
+#   * no rollout and no validation, so the trainer's parameters and gradient buffers stay on the GPUs;
+#   * 32 rows a step, the loss averaged over the label tokens, logits at temperature 1.0;
+#   * no weight decay, beta2 0.95.
+# Loss: GRPO's clipped loss with every advantage 1 and the old log-probs from the weights being updated, whose
+# gradient is that of the mean negative log-likelihood (../train/label_sft/trainer.py).
+#
+# A node needs, besides its 8 GPUs, ~2 TB of host memory available (the routed experts' fp32 master, 1.09 TB,
+# is pinned there) and local NVMe at OPTSTATE_DIR: ~1.1 TB for the experts' Adam moments and ~0.55 TB for the
+# trained weights. run_train.sh fills in the model, data and NVMe paths.
+
+cluster:
+  num_nodes: 2
+  gpus_per_node: 8
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    actor:
+      num_workers: 16
+      dispatch_mode: dp_compute_proto
+      process_on_nodes: [8, 8]
+
+policy:
+  model_name: "DeepSeek-V4.1-Flash-bf16experts"   # run_dsv41.sh: $MODEL_PATH
+  training_backend: megatron_native
+  generation_backend: atom              # never started
+  max_prompt_length: 8192               # a longer prompt is an error, before the model loads
+  max_response_length: 256
+  max_total_sequence_length: 8448
+  max_token_len_per_gpu: 8448
+  train_global_batch_size: 32           # rows a step, one optimizer step
+  gen_batch_size: 32
+  train_micro_batch_size: 1
+  learning_rate: 1.0e-6
+  lr_warmup_steps: 0
+  lr_decay_style: constant
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  adam_beta1: 0.9
+  adam_beta2: 0.95
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      release_grads_between_updates: false
+      use_distributed_optimizer: true
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 2
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      deterministic_mode: true
+      recompute_granularity: full
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      moe_aux_loss_coeff: 0.0
+      log_probs_chunk_size: 1024
+      enable_dynamic_batch: false       # one row a forward
+      dsv41_train_routed_experts: true
+      dsv41_sync_routed_experts: true   # the save takes what a weight sync would send
+      moe_router_freeze_gate: true
+      offload_params_during_rollout: false
+      dsv41_bf16_gemm: true
+      dsv41_sparse_attention_kernel: true
+      dsv41_mhc_kernel: true
+      moe_permute_fusion: true
+      empty_cache_between_passes: true
+      expert_optimizer_stream:
+        dir: optstate                   # run_dsv41.sh: $OPTSTATE_DIR, local NVMe
+        master: host
+        moments: disk
+        moment_dtype: bf16
+        check: true
+      dsv41_quant_points:
+        window_kv_fp8: false
+        compressed_kv_fp4: false
+        indexer_fp4: false
+        attn_out_fp8: true
+        linear_act_fp8: false
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+  generation:
+    chat_template_kwargs:
+      thinking_mode: thinking
+      reasoning_effort: low
+    atom_cfg:
+      transport: ray_http
+    vllm_cfg:
+      temperature: 1.0                  # the training forward divides the logits by it
+
+moe:
+  r3:
+    enabled: false                      # no rollout whose routing could be replayed
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: token-mean             # over the step's label tokens
+  clip_ratio_high: 0.28
+  skip_zero_advantage: false
+  grpo:
+    num_generations: 1
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: ""
+
+reward:
+  dataset: "train.parquet"              # run_dsv41.sh: $TRAIN_FILE
+  shuffle: true
+  shuffle_seed: 20086                   # run_train.sh: $SEED, with `seed`
+
+val_dataset: ""
+val_steps: 0
+val_before_train: false
+
+checkpointing:
+  checkpoint_dir: ""                    # the trained weights are saved after the last step; no resume
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 88
+seed: 20086

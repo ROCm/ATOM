@@ -1,0 +1,36 @@
+# Everything that is specific to one company lives in this file and the files it names.
+# All values here are made up, for the tickets in tickets.jsonl.
+jira:
+  url: http://127.0.0.1:8089   # example/fake_jira.py; a real site: https://jira.example.com
+  fields: "*all"
+  pause: 0                     # seconds between two tickets
+files:                         # relative to this file
+  records: records.jsonl       # {"key", "area", "fixes": [{"repo", "sha", "files"}]}
+  teams: teams.txt             # one line for each candidate: "team: what it covers"
+  holdout: holdout.tsv         # optional: ticket, use (see build.py), why
+  logs: logs.jsonl             # optional: {"key", "text"}: lines read from the attached logs
+candidates: [boot, network, power]
+owners:
+  # who owns a repository as a whole, or only some paths in it; the order is kept
+  teams:
+    - {team: boot, repos: [platform]}
+    - {team: network, repos: [nic-fw]}
+    - {team: power, paths: {power: [src/thermal/, "src/*/fan*.c"]}}
+  areas: {memory: boot, setup: boot, thermal: power}   # area of the bug: team, when no owner is known
+  never: []                    # teams that are never an answer
+  shared: []                   # {repos: [a, b], when: [x], then: [y, x]}: fixed in both a and b
+filters:                       # for tickets without a fix record
+  closed: [Closed, Resolved, Done]
+  not_bugs: [Task, Story, Epic]
+  bad_outcome: "reject|invalid|duplicate|won.t|cannot reproduce"
+  min_chars: 100
+mask:
+  admin_logins: [root, admin, administrator]
+  user_logins: [ubuntu, test, user]
+  known_passwords: []          # default passwords of your products
+  names: []                    # people no Jira account shows
+  not_names: []                # words that are also someone's name
+  logins: []
+  name_forms: []               # patterns for a name that is also a word: '(?<=asked )Will\b'
+  hosts: ['\blab-\d+[\w.-]*']  # patterns of machine names; also: sites, serials, secrets
+  tickets: []                  # patterns with one group, for ticket numbers in an unusual form

@@ -12,6 +12,8 @@ the full-parameter examples with Miles' DeepSeek-V4.1-Flash recipe. [中文](REA
 - Reports (Chinese): [Miles ported to the same 16 MI355X](report/miles-mi355x.zh.md), where
   AtomRL is about 2.0x faster than the tuned port on the same work, and
   [LoRA RL with bitwise train-rollout parity](report/lora-kl0.zh.md) (KL=0, `kl0/`).
+- [`fde_triage/`](fde_triage/README.md): a complete example that trains the model to route bug tickets to
+  the right team, with LoRA and with full parameters.
 
 ## Examples
 

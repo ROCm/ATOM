@@ -1,0 +1,3 @@
+boot: Start-up code: memory training, boot order, the setup menu.
+network: Network adapters and their firmware: links, ports, throughput.
+power: Power and cooling: fans, temperature targets, suspend and resume.
