@@ -683,6 +683,7 @@ class ShortestFirstOrder(ArrivalOrder):
     def passes_over(
         self, sched: Scheduler, seq: Sequence, needs_remote_load: bool
     ) -> bool:
+        needs_remote_load = needs_remote_load or seq.replay_kv_load
         if needs_remote_load or self._best is None or seq.id in self._placed:
             return False
         left = self._left(sched, seq)
@@ -755,6 +756,7 @@ class ShortestFirstOrder(ArrivalOrder):
             elif (
                 seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or sched._held_back(seq)
+                or sched._held_at_admission_gate(seq)
                 or sched.block_manager.shared_prefix_pending(seq)
             ):
                 parked.append(seq)
@@ -763,7 +765,8 @@ class ShortestFirstOrder(ArrivalOrder):
                 if sched._is_offload_prefill_resume(seq):
                     runs.append((key, i, left, seq))
                 else:
-                    takers.append((key, i, left, False, seq))
+                    # A replay that loads its KV first parks like any load.
+                    takers.append((key, i, left, seq.replay_kv_load, seq))
             elif seq in self._answers:
                 # What the tier holds is not to be computed; without room the
                 # difference between a load and a cold request is not known yet.

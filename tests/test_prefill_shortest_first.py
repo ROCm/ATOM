@@ -506,3 +506,26 @@ def test_room_for_images_once_a_second_request_has_its_place(monkeypatch, seq_fa
     room = _Room(sched)
     assert room.take(first, load=False)
     assert not room.take(second, load=False)
+
+
+def test_a_request_held_at_the_admission_gate_takes_no_seat(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    held = _add(sched, seq_factory, 1000, 64)
+    ready = _add(sched, seq_factory, 20_000, 128)
+    monkeypatch.setattr(sched, "_held_at_admission_gate", lambda seq: seq is held)
+    assert _step(sched) == [(ready, 128)]
+
+
+def test_a_replay_that_loads_first_takes_a_place_as_a_load(monkeypatch, seq_factory):
+    sched = _sched(monkeypatch)
+    seq = _add(sched, seq_factory, 1000, 64)
+    seq.replay_kv_load = True
+    monkeypatch.setattr(sched.prefill_order, "_left", lambda *_: 64)
+    taken = []
+    take = _Room.take
+    monkeypatch.setattr(
+        _Room, "take", lambda s, q, *, load: taken.append(load) or take(s, q, load=load)
+    )
+    sched.prefill_order._now = time.time()
+    sched.prefill_order._order_waiting(sched)
+    assert taken == [True] and seq.replay_kv_load
