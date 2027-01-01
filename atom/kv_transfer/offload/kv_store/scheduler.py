@@ -359,6 +359,10 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             return 0
         return end
 
+    def _note_tail(self, seq: Any, tail: int, digest: bytes) -> None:
+        """A save puts the tail ending at ``tail`` under ``digest``; a backend
+        that removes images may remove it with its anchor's image."""
+
     def _is_tail_hit(self, hit: int, num_prompt: int) -> bool:
         """A lookup hit that ends in a tail object (`_StoreLookup` reports one
         only short of the prompt's end): never a whole number of chunks."""
@@ -463,6 +467,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             # The save reaches the chunk holding the tail: put the tail there.
             hashes = tail_chunk_hashes(seq, self.chunk_size, tail)
             tail_tokens = tail % self.chunk_size
+            self._note_tail(seq, tail, chunk_digest(hashes, tail // self.chunk_size))
         return LMCacheReqMeta(
             req_id=seq.id,
             token_ids=[],

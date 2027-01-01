@@ -38,6 +38,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     make_in_place_worker,
     make_worker,
 )
+from test_mooncake_store_state_tier import k3_worker  # noqa: F401  # fixture
 from test_state_checkpoint import TestPagedCopyCheckpoint
 from test_state_checkpoint import TestPromptEndAnchorTemplateMargin as _GridBase
 
@@ -51,6 +52,7 @@ from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
 from atom.model_engine import state_offload
+from atom.model_engine.prefix_hash import chained_block_hashes
 from atom.model_engine.sequence import OffloadJointRecord, Sequence
 
 LAYOUT_ID = "kda:test-layout"
@@ -192,6 +194,9 @@ def tail_scheduler(cluster, monkeypatch):
                 state_offload=index if probe else None,
                 hash_block_size=BLOCK,
                 keep_anchor_in_tail=kept.append,
+                prefix_hash_chain=lambda seq, _hashes, blocks: chained_block_hashes(
+                    seq.token_ids, BLOCK, 0, blocks, seq.cache_seed
+                ),
             )
         )
         scheduler.kept = kept
@@ -544,3 +549,66 @@ def test_in_place_a_tail_is_packed_and_unpacked_alone(cluster, make_in_place_wor
     unpacks = [call[1] for call in codec.calls if call[0] == "unpack"]
     assert unpacks == [[100, 101, 102, 103], [104]]
     assert [codec.kv[100 + b] for b in range(5)] == [_page_pattern(b) for b in range(5)]
+
+
+# ── Tails leave with their anchor's image; the tail ask pauses no pool ─────
+
+
+@pytest.mark.parametrize("asks_again", [True, False])
+def test_a_tail_is_dropped_with_its_anchor_image(tail_scheduler, asks_again):
+    scheduler = tail_scheduler(chunk=16)
+    scheduler._asks_drops_again = asks_again
+    seq = _tail_seq(1, 41, anchor=36, cached=41)
+    save = scheduler._build_save_request(
+        seq, 0, 48, SaveOperationId(1, 0), list(seq.block_table), True
+    )
+    digest = keys.chunk_digest(save.chunk_hashes, 2)
+    anchor = chained_block_hashes(seq.token_ids, BLOCK, 0, 9, -1)[-1]
+    scheduler.enqueue_state_drops([anchor + 1])  # another image: no tail
+    assert scheduler.build_connector_meta().tail_drops == []
+    scheduler.enqueue_state_drops([anchor])
+    meta = scheduler.build_connector_meta()
+    assert meta.tail_drops == [digest]
+    assert anchor in (meta.state_removes if asks_again else meta.state_drops)
+    scheduler.enqueue_state_drops([anchor])  # dropped once
+    assert scheduler.build_connector_meta().tail_drops == []
+
+
+def test_a_worker_removes_its_rank_of_a_dropped_tail(k3_worker):
+    worker, _backend, store = k3_worker()
+    worker._rank, worker._world = 0, 1
+    digest = keys.tail_digest(bytes(keys.DIGEST_BYTES), [1, 2, 3, 4])
+    other = keys.tail_digest(bytes(keys.DIGEST_BYTES), [1, 2, 3, 5])
+    tail_key, other_key = (
+        keys.rank_key_prefix(worker._namespace, 0, 1) + d.hex() for d in (digest, other)
+    )
+    store.objects.update({tail_key: b"t", other_key: b"o"})
+    worker._drop_tails(SimpleNamespace(tail_drops=[digest]))
+    worker._touch_executor.submit(lambda: None).result(timeout=5)
+    assert tail_key not in store.objects and other_key in store.objects
+    assert ("batch_remove", [tail_key], False) in store.calls
+    worker._drop_tails(SimpleNamespace())  # a step without any
+
+
+def test_a_pool_failing_the_tail_ask_is_not_paused(
+    cluster, tail_scheduler, monkeypatch
+):
+    scheduler = tail_scheduler()
+    backend = scheduler._lookup_client.backend
+    seq = _tail_seq(1, 30)
+    _put(cluster, scheduler, prompt_chunk_hashes(seq, CHUNK), [0, 1])
+    _put(cluster, scheduler, tail_chunk_hashes(seq, CHUNK, 20), [2])
+    ask = backend._ask
+    calls = []
+
+    def failing_second(keys_, chunks, pools=None):
+        calls.append(len(keys_))
+        if len(calls) == 2:  # the tail ask: the pool fails and is paused
+            for pool in backend._pools:
+                pool.paused_until = 1e18
+            return None
+        return ask(keys_, chunks, pools)
+
+    monkeypatch.setattr(backend, "_ask", failing_second)
+    assert backend.lookup(seq, "1") == 16
+    assert all(pool.paused_until < 1e18 for pool in backend._pools)

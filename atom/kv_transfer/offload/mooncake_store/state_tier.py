@@ -39,6 +39,7 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
+from atom.kv_transfer.offload.mooncake_store.keys import rank_key_prefix
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
     monotonic_clock_id,
@@ -925,6 +926,7 @@ class MooncakeStoreStateConnector(
 
     def start_load_kv(self, metadata) -> None:
         self._drop_states(metadata)
+        self._drop_tails(metadata)
         with self._park_lock:
             super().start_load_kv(metadata)
 
@@ -976,6 +978,20 @@ class MooncakeStoreStateConnector(
             return
         codec = self._state_tier.codec
         drop = self._touch_executor.submit(codec.remove_many, hashes)
+        drop.add_done_callback(self._drop_done)
+        self._drops_inflight = [f for f in self._drops_inflight if not f.done()]
+        self._drops_inflight.append(drop)
+
+    def _drop_tails(self, metadata) -> None:
+        """Remove this rank's object of each prompt tail whose anchor image the
+        step removes (``ATOM_STORE_PROMPT_TAIL``), off the step thread, as
+        `_drop_states` does: non-force, one that stays is left to eviction."""
+        digests = getattr(metadata, "tail_drops", None)
+        if not digests or self._state_tier is None:
+            return
+        prefix = rank_key_prefix(self._namespace, self._rank, self._world)
+        keys = [prefix + bytes(digest).hex() for digest in digests]
+        drop = self._touch_executor.submit(self._client.remove_many, keys)
         drop.add_done_callback(self._drop_done)
         self._drops_inflight = [f for f in self._drops_inflight if not f.done()]
         self._drops_inflight.append(drop)
@@ -1080,6 +1096,17 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         super().__init__(config)
         self._pending_state_drops: list[int] = []
         self._asks_drops_again = state_drop_retry_s() >= 0
+        # ATOM_STORE_PROMPT_TAIL: anchor image hash -> its tail's digest.
+        self._tail_of_image: OrderedDict[int, bytes] = OrderedDict()
+
+    def _note_tail(self, seq, tail: int, digest: bytes) -> None:
+        manager = self._block_manager
+        hbs = manager.hash_block_size
+        h = manager.prefix_hash_chain(seq, [], tail // hbs)[-1]
+        self._tail_of_image[h] = digest
+        self._tail_of_image.move_to_end(h)
+        while len(self._tail_of_image) > _RETENTION_CAP:
+            self._tail_of_image.popitem(last=False)
 
     def enqueue_state_drops(self, hashes) -> bool:
         """Superseded images for every worker to remove its part of."""
@@ -1126,6 +1153,13 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             meta.state_removes = drops
         else:
             meta.state_drops = drops
+        tails = self._tail_of_image
+        if tails:
+            meta.tail_drops = [
+                tails.pop(h)
+                for h in (*meta.state_removes, *meta.state_drops)
+                if h in tails
+            ]
         return meta
 
     def bind_block_manager(self, block_manager) -> None:

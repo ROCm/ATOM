@@ -239,6 +239,7 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         "state_touches",
         "state_removes",
         "state_drops",
+        "tail_drops",
     )
 
     def __init__(self) -> None:
@@ -267,6 +268,9 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # Prefix hashes of superseded state images each holding worker removes
         # from the Store (`ATOM_STORE_STATE_DROP_SUPERSEDED`); no report back.
         self.state_removes: list[int] = []
+        # Digests of the prompt tails (``ATOM_STORE_PROMPT_TAIL``) whose anchor
+        # image this step removes: each worker removes its rank's object too.
+        self.tail_drops: list[bytes] = []
         # The same under `ATOM_STATE_TIER_DROP_SUPERSEDED_S`, the other rule for
         # which images those are. An engine runs at most one of the two. With
         # `ATOM_STATE_TIER_DROP_RETRY_S` this rule's go in `state_removes` too.

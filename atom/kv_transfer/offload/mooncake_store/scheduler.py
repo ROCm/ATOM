@@ -277,7 +277,12 @@ class _StoreLookup(StoreLookupBase):
             probe.keys_at(seq, ends) if probe is not None else ([], [], {})
         )
         self.tail_probes += 1
+        # A pool that fails this optional ask means no tail, not a pause that
+        # would cost other requests their whole-chunk hits.
+        paused = [(pool, pool.paused_until) for pool in self._pools]
         merged = self._ask(keys + image_keys, len(ends))
+        for pool, until in paused:
+            pool.paused_until = until
         if merged is None:
             return hit
         n = len(ends)
