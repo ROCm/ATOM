@@ -4368,11 +4368,15 @@ class MooncakeConnector(KVConnectorBase):
                 )
                 self._send_transfer.posted = False
             handoff = None
-            if not (
+            if (
                 state.last_pass
                 and self.pp_rank < self.pp_size - 1
                 and request_data.get("handoff_from_last_stage")
             ):
+                # No handoff to wait for, which is where a cancellation would show.
+                if state.cancelled:
+                    raise RuntimeError("prefill cancelled during its last writes")
+            else:
                 handoff = state.wait_handoff()
                 if has_slots and not state.last_pass:
                     self._send_final_state(

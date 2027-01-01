@@ -853,3 +853,17 @@ def test_a_prompt_that_fails_on_its_first_token_is_cancelled(monkeypatch, seq_fa
     del seq.output_tokens[:]
     p.request_finished(seq)
     assert p.build_connector_meta().reqs_to_save[seq.id].prefill_aborted
+
+
+def test_a_cancellation_during_a_front_stages_last_write_is_no_success():
+    c, source, request = _stage(0)
+    write = c.transfer_engine.batch_transfer_sync_write
+
+    def cancel_then_write(*args):
+        source.cancel()
+        return write(*args)
+
+    c.transfer_engine.batch_transfer_sync_write = cancel_then_write
+    publish(source, 10)
+    _dispatch(c, request)
+    c._notify_transfer_result.assert_called_once_with(request, success=False)
