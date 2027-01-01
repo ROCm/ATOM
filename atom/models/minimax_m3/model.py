@@ -804,21 +804,21 @@ class MiniMaxM3MoE(nn.Module):
     def _defer_ep_tail_now(self, hidden_states: torch.Tensor) -> bool:
         """Whether this call's EP combine tail may run in the next layer's input norm
         (ATOM_MINIMAX_M3_EP_TAIL_NORM): that norm is the output's only reader -- a
-        decode-sized call of at least TAIL_NORM_MIN_ROWS rows (fewer ran faster as the
-        plain tail + norm on DP4 / EP4; ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS moves the
-        bound), a next layer that takes it, no hook on this layer (a DSpark tap reads
+        decode-sized call of TAIL_NORM_MIN_ROWS to TAIL_NORM_MAX_ROWS rows (fewer ran
+        faster as the plain tail + norm on DP4 / EP4; ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS
+        moves the lower bound), a next layer that takes it, no hook on this layer (a DSpark tap reads
         the layer's output) or on the next one, no global module hook."""
         if not getattr(self, "_ep_tail_next", False):
             return False
         from torch.nn.modules import module as _nn_module
 
         from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
-            TAIL_MAX_TOKENS,
+            TAIL_NORM_MAX_ROWS,
             TAIL_NORM_MIN_ROWS,
         )
 
         min_rows = getattr(self, "_ep_tail_min_rows", None) or TAIL_NORM_MIN_ROWS
-        if not min_rows <= hidden_states.shape[0] <= TAIL_MAX_TOKENS:
+        if not min_rows <= hidden_states.shape[0] <= TAIL_NORM_MAX_ROWS:
             return False
         if _nn_module._global_forward_hooks or _nn_module._global_forward_pre_hooks:
             return False

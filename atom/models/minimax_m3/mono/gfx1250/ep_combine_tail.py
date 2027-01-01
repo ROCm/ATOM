@@ -43,6 +43,9 @@ TAIL_MAX_TOKENS = 2048
 #: fused launch was 1.8% slower a step at 32 rows a rank and 1.1-1.2% faster at 96-128 (fork B's S3 ABBA,
 #: 2026-12-03). Below this the tail runs plainly.
 TAIL_NORM_MIN_ROWS = 64
+#: The most rows a call defers its tail into the next input norm: decode-sized passes only (32 requests x 8 DSpark
+#: verify rows). A prefill pass (up to TAIL_MAX_TOKENS) keeps the plain tail + norm: deferring it has no measured gain.
+TAIL_NORM_MAX_ROWS = 256
 
 _RUNS: dict = {}
 _COUNTERS: dict = {}

@@ -177,12 +177,13 @@ def test_moe_defers_only_into_a_norm_that_is_the_only_reader():
     assert defer(_moe(owner), x)
     assert not defer(_moe(owner, flag=False), x)  # not paired
     assert not defer(
-        _moe(owner), torch.zeros(T.TAIL_MAX_TOKENS + 1, 8)
-    )  # prefill-sized
+        _moe(owner), torch.zeros(T.TAIL_NORM_MAX_ROWS + 1, 8)
+    )  # prefill-sized: keeps the plain tail + norm
+    assert not defer(_moe(owner), torch.zeros(T.TAIL_MAX_TOKENS, 8))
     # few rows: the fused launch (a workgroup a row) is slower than the plain tail + norm there
     assert not defer(_moe(owner), torch.zeros(T.TAIL_NORM_MIN_ROWS - 1, 8))
     assert defer(_moe(owner), torch.zeros(T.TAIL_NORM_MIN_ROWS, 8))
-    assert defer(_moe(owner), torch.zeros(T.TAIL_MAX_TOKENS, 8))
+    assert defer(_moe(owner), torch.zeros(T.TAIL_NORM_MAX_ROWS, 8))
     assert not defer(_moe(_Layer(None)), x)  # the last layer: the final norm reads it
     assert not defer(
         _moe(_Layer(_Layer(takes=False))), x
