@@ -3896,7 +3896,7 @@ class Scheduler:
             ) and self._over_context_cap(
                 scheduled_seqs,
                 num_scheduled_tokens,
-                start + min(num_new_tokens, budget_remaining),
+                start + chunk,
             ):
                 # Back at the head after the pass; those behind are still tried.
                 prefix_waiters.append(seq)

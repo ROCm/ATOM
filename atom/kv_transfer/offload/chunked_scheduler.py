@@ -533,13 +533,19 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def loadable_tier_hit(self, seq, hbm_tokens: int) -> int:
         """`KVConnectorSchedulerBase.loadable_tier_hit`, by the rule the load
         itself is decided with (`_decide_load_after_alloc`)."""
-        answered = getattr(self._lookup_client, "answered_hit", None)
-        if not self._do_load or not callable(answered):
+        # Off the chunk grid HBM prefills up to the next boundary first: this
+        # request computes in the step.
+        if not self._do_load or int(hbm_tokens) % int(self.chunk_size):
             return 0
         sid = str(seq.id)
         held = self._lookup_results.get(sid)
         if held is None:
-            hit = answered(sid)
+            client = self._lookup_client
+            # MP keeps its answer under `answered_hit`, the Store under `peek_hit`.
+            probe = getattr(client, "answered_hit", None) or getattr(
+                client, "peek_hit", None
+            )
+            hit = probe(sid) if probe is not None else 0
         else:
             hit = held[1] if held[0] is seq else 0
         if not hit:

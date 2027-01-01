@@ -292,6 +292,10 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
     def should_park_for_load_after_alloc(self, seq) -> bool:
         return self._impl.should_park_for_load_after_alloc(seq)
 
+    def loadable_tier_hit(self, seq, hbm_tokens: int) -> int:
+        probe = getattr(self._impl, "loadable_tier_hit", None)
+        return probe(seq, hbm_tokens) if probe is not None else 0
+
     def should_defer_free(self, seq) -> bool:
         return self._impl.should_defer_free(seq)
 

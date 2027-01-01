@@ -10,6 +10,9 @@ import pytest
 from conftest import MockConfig, with_min_load
 from test_lmcache_mp_async_lookup import _Adapter, _Client
 
+from atom.kv_transfer.disaggregation.multi.multi_connector import (
+    MultiConnectorScheduler,
+)
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     KVConnectorOutput,
@@ -18,6 +21,7 @@ from atom.kv_transfer.disaggregation.types import (
     SaveSourceGroupId,
 )
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
+from atom.kv_transfer.offload.connector import LMCacheOffloadConnectorScheduler
 from atom.kv_transfer.offload.mp import deployment, transfer
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp.connector import LMCacheMPConnectorScheduler
@@ -1823,3 +1827,25 @@ def test_no_floor_without_image_saves_or_with_the_switch_off(monkeypatch, off):
     keeps the anchors where they are."""
     assert _anchor_chunk(monkeypatch) == 8
     assert _anchor_chunk(monkeypatch, **off) == 0
+
+
+def test_loadable_tier_hit_off_the_grid_and_by_the_stores_probe(monkeypatch):
+    """An unaligned HBM hit prefills before its load, and a client without
+    `answered_hit` (Mooncake Store) is asked by `peek_hit`."""
+    _, connector, _, _ = _switched_engine(monkeypatch)
+    impl = connector._require_impl()
+    impl._lookup_client = SimpleNamespace(peek_hit=lambda sid: 24)
+    seq = Sequence(list(range(25)), 4, has_per_req_cache=True)
+    assert connector.loadable_tier_hit(seq, 0) == 24
+    assert connector.loadable_tier_hit(seq, 4) == 0
+
+
+def test_loadable_tier_hit_passes_through_the_shell_and_the_composite():
+    seq = Sequence(list(range(8)), 4, has_per_req_cache=True)
+    owner = SimpleNamespace(loadable_tier_hit=lambda seq, hbm: hbm + 8)
+    shell = SimpleNamespace(_impl=owner)
+    assert LMCacheOffloadConnectorScheduler.loadable_tier_hit(shell, seq, 8) == 16
+    composite = SimpleNamespace(_load_owner=lambda seq: owner)
+    assert MultiConnectorScheduler.loadable_tier_hit(composite, seq, 8) == 16
+    composite._load_owner = lambda seq: None
+    assert MultiConnectorScheduler.loadable_tier_hit(composite, seq, 8) == 0
