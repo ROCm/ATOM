@@ -322,8 +322,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds up the runner thread's next launch (a DP-wide decode stall).
     # 0 restores the device synchronize.
     "ATOM_PD_WRITE_EVENT_FENCE": lambda: _flag_env("ATOM_PD_WRITE_EVENT_FENCE", "1"),
-    # Mooncake P/D consumer: at most this many producer ranks write into this
-    # decode rank at once, over all its receives (0 = no limit). A receive sends
+    # Mooncake P/D consumer: at most this many producer ranks have their turn to
+    # write into this decode rank at once, over all its receives (0 = no limit). A
+    # turn lasts at most 30 s, whatever becomes of its write. A receive sends
     # its write request to every pipeline stage together, so PP8 is 8 senders
     # into one NIC port, and under expert parallelism over nodes the instance's
     # expert exchange shares that port. With 1 the stages take turns; set

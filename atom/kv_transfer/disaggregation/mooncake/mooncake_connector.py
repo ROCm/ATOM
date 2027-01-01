@@ -189,10 +189,10 @@ KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 # How often the consumer's write-request thread polls the compute-stream events
 # its queued write requests wait for (`_wait_write_fences`).
 WRITE_FENCE_POLL_S = 0.0002
-# Under ATOM_PD_RECV_STAGE_LIMIT, a producer rank that has not reported this long
-# after its write request went out stops counting against the limit, and no other
-# rank of its prefill counts until it does: a dead prefill holds the other receives
-# of this decode rank for one turn.
+# Under ATOM_PD_RECV_STAGE_LIMIT, a producer rank stops counting against the limit
+# this long after its write request went out, whatever becomes of its write: a
+# prefill that dies must not hold the other receives of this decode rank for long
+# (`_StageTurns`).
 STAGE_TURN_MAX_S = 30.0
 
 
@@ -1533,61 +1533,76 @@ class _RdmaBatch:
 
 
 class _StageTurns:
-    """Which producer ranks may be writing into this decode rank now
-    (``ATOM_PD_RECV_STAGE_LIMIT``): a write request is posted only while fewer
-    than ``limit`` earlier ones are open. A turn ends with its rank's write-done, or
-    ``STAGE_TURN_MAX_S`` after its request went out; then its prefill is taken for
-    dead and the requests to it go out without a turn until that rank reports or its
-    receive ends. A chunked receive is written while its prompt is computed, so its
+    """Which producer ranks have their turn to write into this decode rank
+    (``ATOM_PD_RECV_STAGE_LIMIT``): a write request is posted only while fewer than
+    ``limit`` earlier ones have theirs. A turn ends with its rank's write-done, or
+    ``STAGE_TURN_MAX_S`` after its request went out, though its write may go on. A
+    rank that has not even acknowledged the request by then is taken for dead, and
+    its prefill with it: requests to that take no turn until one of its ranks
+    answers. A chunked receive is written while its prompt is computed, so its
     turns end after ``chunked_turn_s`` at the latest
-    (``ATOM_PD_RECV_CHUNKED_TURN_MS``); 0: it takes none. A turn is keyed by
-    the receive's id and nonce and the stage, so a repeated or late write-done of
-    another attempt ends nothing. Guarded by the connector's ``_write_cv``.
+    (``ATOM_PD_RECV_CHUNKED_TURN_MS``); 0: it takes none. A request is known by the
+    receive's id and nonce and the stage, so a repeated or late answer to another
+    attempt ends nothing. Guarded by the connector's ``_write_cv``.
     """
 
     def __init__(self, limit: int, chunked_turn_s: float):
         self.limit = limit
         self.chunked_turn_s = min(chunked_turn_s, STAGE_TURN_MAX_S)
-        # (req_id, nonce, stage) -> (when its turn ends by itself, whether the receive
-        # is chunked, its prefill)
-        self._open: dict[tuple, tuple[float, bool, tuple]] = {}
-        # Those whose full turn ran out without a report, each with its prefill.
-        self._silent: dict[tuple, tuple] = {}
+        # Each request without a write-done, (req_id, nonce, stage) -> (when its turn
+        # ends by itself, whether its rank is dead if it does, its prefill).
+        self._asked: dict[tuple, tuple[float, bool, tuple]] = {}
+        self._dead: set[tuple] = set()
 
     def free_in(self, now: float, prefill: tuple) -> float:
         """Seconds until a request to ``prefill`` may go out by expiry alone; 0: now."""
-        for key, (end, chunked, source) in list(self._open.items()):
-            if now < end:
-                continue
-            del self._open[key]
-            if not chunked:
-                self._silent[key] = source
+        for (req_id, _, stage), (end, unheard, source) in self._asked.items():
+            if unheard and end <= now and source not in self._dead:
+                self._dead.add(source)
                 logger.error(
-                    "[CONSUMER] producer stage %s of req %s has not reported in "
-                    "%.0fs; requests to %s take no turn until it does",
-                    key[2],
-                    key[0],
+                    "[CONSUMER] producer stage %s of req %s has not answered its write "
+                    "request in %.0fs; requests to prefill %s take no turn until it "
+                    "answers one",
+                    stage,
+                    req_id,
                     STAGE_TURN_MAX_S,
                     source,
                 )
-        if len(self._open) < self.limit or prefill in self._silent.values():
+        ends = [
+            end
+            for end, _, source in self._asked.values()
+            if end > now and source not in self._dead
+        ]
+        if len(ends) < self.limit or prefill in self._dead:
             return 0.0
-        return min(end for end, *_ in self._open.values()) - now
+        return min(ends) - now
 
     def begin(self, key: tuple, now: float, chunked: bool, prefill: tuple) -> None:
-        if prefill not in self._silent.values():
-            length = self.chunked_turn_s if chunked else STAGE_TURN_MAX_S
-            self._open[key] = (now + length, chunked, prefill)
+        length = self.chunked_turn_s if chunked else STAGE_TURN_MAX_S
+        # A chunked request is acknowledged only once its prefill has admitted it.
+        self._asked[key] = (now + length, not chunked, prefill)
+
+    def heard(self, key: tuple) -> None:
+        """The rank has acknowledged the request: its prefill is not dead, whatever
+        else it was asked so far."""
+        if key not in self._asked:
+            return
+        prefill = self._asked[key][2]
+        self._dead.discard(prefill)
+        for asked, (end, _, source) in self._asked.items():
+            if source == prefill:
+                self._asked[asked] = (end, False, source)
 
     def end(self, key: tuple) -> bool:
-        self._silent.pop(key, None)
-        return self._open.pop(key, None) is not None
+        """The rank has sent its write-done; whether it was waited for."""
+        self.heard(key)
+        return self._asked.pop(key, None) is not None
 
     def end_request(self, req_id) -> bool:
-        """End every turn of a receive that settled another way (expiry)."""
-        keys = [key for key in (*self._open, *self._silent) if key[0] == req_id]
+        """Forget a receive that settled another way (expiry)."""
+        keys = [key for key in self._asked if key[0] == req_id]
         for key in keys:
-            self.end(key)
+            del self._asked[key]
         return bool(keys)
 
 
@@ -1766,8 +1781,8 @@ class MooncakeConnector(KVConnectorBase):
                 chunked_turn_ms = envs.ATOM_PD_RECV_CHUNKED_TURN_MS
                 self._stage_turns = _StageTurns(limit, chunked_turn_ms / 1000)
                 logger.info(
-                    "Mooncake receives: at most %d producer rank(s) write into "
-                    "this decode rank at once%s",
+                    "Mooncake receives: at most %d producer rank(s) have their turn "
+                    "to write into this decode rank at once%s",
                     limit,
                     (
                         f"; one of a chunked receive counts for {chunked_turn_ms:g} ms"
@@ -3265,9 +3280,13 @@ class MooncakeConnector(KVConnectorBase):
                     [MSG_WRITE_REQUEST, stage_requests.get(stage, write_request)],
                 )
                 if turns is not None:
-                    prefill = (meta.remote_host, meta.remote_handshake_port)
+                    prefill = (
+                        meta.remote_host,
+                        meta.remote_handshake_port,
+                        meta.remote_dp_rank,
+                    )
                     key = (req_id, write_nonce, stage)
-                    entry += (key, meta.chunked_transfer, prefill)
+                    entry += ((key, meta.chunked_transfer, prefill),)
                 write_requests.append(entry)
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
@@ -3370,19 +3389,23 @@ class MooncakeConnector(KVConnectorBase):
                 torch.cuda.synchronize(self._cuda_device)
             elif not self._wait_write_fences(events):
                 return False
-            for addr, parts, *turn in batch:
+            for addr, parts, *turns in batch:
                 if addr not in self._verified_producers:
                     self._verify_producer(addr)
                     self._verified_producers.add(addr)
-                if turn:
-                    self._await_stage_turn(*turn)
                 # Under the lock `close()` takes: once it returns nothing more
                 # is posted, since teardown then releases the memory a late
                 # request would have the producer write into.
                 with self._write_cv:
+                    for _, _, prefill in turns:
+                        self._await_stage_turn(prefill)
                     if self._write_closed:
                         return False
                     self._send_on_socket(addr, parts)
+                    for key, chunked, prefill in turns:
+                        # Its answer waits for this lock.
+                        now = time.monotonic()
+                        self._stage_turns.begin(key, now, chunked, prefill)
         except Exception as e:
             logger.exception("[CONSUMER] failed to post write requests")
             self._write_request_error = e
@@ -3392,19 +3415,15 @@ class MooncakeConnector(KVConnectorBase):
             return False
         return True
 
-    def _await_stage_turn(self, key: tuple, chunked: bool, prefill: tuple) -> None:
-        """Block the write-request thread until ``key``'s producer rank may
-        write, and open its turn, or until the connector closes. Opened before
-        the request goes out: its write-done may beat this thread back."""
-        turns = self._stage_turns
-        with self._write_cv:
-            while not self._write_closed:
-                now = time.monotonic()
-                wait_s = turns.free_in(now, prefill)
-                if wait_s <= 0:
-                    turns.begin(key, now, chunked, prefill)
-                    return
-                self._write_cv.wait(wait_s)
+    def _await_stage_turn(self, prefill: tuple) -> None:
+        """Wait until a request to ``prefill`` may go out, or until the connector
+        closes. Called by the write-request thread, which alone begins turns, with
+        ``_write_cv`` held."""
+        while not self._write_closed:
+            wait_s = self._stage_turns.free_in(time.monotonic(), prefill)
+            if wait_s <= 0:
+                return
+            self._write_cv.wait(wait_s)
 
     def _end_stage_turn(self, req_id, write_nonce: int, stage: int) -> None:
         """A producer rank reported (success or failure): the next may write."""
@@ -5970,6 +5989,9 @@ class MooncakeConnector(KVConnectorBase):
         pp_rank = int(data.get("pp_rank", 0))
         tp_rank = int(data.get("tp_rank", 0))
         nonce = data.get("write_nonce", 0)
+        if self._stage_turns is not None:
+            with self._write_cv:
+                self._stage_turns.heard((req_id, nonce, pp_rank))
         window = data.get("write_window_s")
         if (
             isinstance(window, bool)
