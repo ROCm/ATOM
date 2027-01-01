@@ -4652,8 +4652,8 @@ class Config:
         # VLLM_PP_LAYER_PARTITION does not fit its own layer count.
         from atom.models.utils import pp_stage_layer_spans, pp_world_size
 
-        if pp_world_size(self) > 1 and not getattr(
-            self.plugin_config, "vllm_standalone_draft", False
+        if pp_world_size(self) > 1 and not (
+            self.plugin_config is not None and self.plugin_config.vllm_standalone_draft
         ):
             factors.append(("pp_layers", pp_stage_layer_spans(self)))
         # PCP changes the compiled graph: when pcp>1 the indexer runs through the

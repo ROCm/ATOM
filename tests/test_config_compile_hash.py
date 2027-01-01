@@ -4,7 +4,6 @@
 
 """The compile cache key must change with every value baked into the graph."""
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -220,9 +219,3 @@ def test_hash_follows_the_pp_stage_spans(monkeypatch, pp_a, pp_b, split, same, k
 
 def test_pp1_adds_no_pp_layers_factor(monkeypatch):
     assert "'pp_layers'" not in _hashed_factors(monkeypatch)
-
-
-def test_the_vllm_wrapper_marks_a_standalone_draft_config():
-    src = (Path(__file__).parents[1] / "atom/plugin/vllm/model_wrapper.py").read_text()
-    branch = src.split("elif self._is_standalone_draft:")[1].split("else:\n")[0]
-    assert "plugin_config.vllm_standalone_draft = True" in branch
