@@ -115,7 +115,7 @@ sequenceDiagram
     M->>M: media present, so relay mode, not chunked
     M->>P: body plus kv_transfer_params
     P->>P: fetch, preprocess, encode, prefill
-    P-->>M: kv_transfer_params with prompt_token_ids, cache_seed, mrope_position_delta
+    P-->>M: kv_transfer_params with prompt_token_ids_b64, cache_seed, mrope_position_delta
     M->>D: body plus kv_transfer_params
     D->>D: is_multimodal cleared, image parts ignored
     P->>D: KV over Mooncake
@@ -306,7 +306,7 @@ branch, worker, `match_ratio` and, from #3407, the request's `media_count`.
 
 **D5. Decode clears `is_multimodal` when P kept the media.** *#3410.* In
 `_chat_completions`, `is_multimodal` is false when both of these hold:
-- the request carries `prompt_token_ids`,
+- the request carries the prompt's ids,
 - `kv_transfer_params` has `do_remote_prefill` and a `cache_seed`
   (`atom/model_engine/sequence.py: leaves_media_on_prefill`).
 
@@ -318,8 +318,8 @@ blocks would hash as text.
   `multimodal_data`. Branching on the pretokenized ids alone would still
   send a media request to `generate_async_multimodal` with
   `multimodal_data` `None`.
-  `atom/mesh/src/core/placement/backend/atom.rs:
-  AtomAdapter::carry_prompt_token_ids` already sends P's expanded ids to D.
+  P's expanded ids reach D inside its `kv_transfer_params`
+  (`api_server._echo_prompt_ids`), which ATOMesh hands on.
 - Rejected: ATOMesh strips image parts from D's body. That saves bytes no
   item measures, and other routers would still hit the engine's refetch.
 

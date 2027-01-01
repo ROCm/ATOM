@@ -38,7 +38,6 @@ from dataclasses import replace
 from functools import partial
 from typing import Any
 
-import msgspec
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exception_handlers import (
@@ -125,7 +124,7 @@ from .protocol import (
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K,
     DEFAULT_TOP_P,
-    ECHOED_PROMPT_IDS,
+    ECHOED_PROMPT_ID_KEYS,
     PROMPT_TOKEN_IDS_B64,
     BetaChatCompletionRequest,
     BetaCompletionRequest,
@@ -136,8 +135,8 @@ from .protocol import (
     ModelList,
     ServerAborted,
     check_media_handoff,
+    encode_prompt_token_ids_b64,
     ended_by_stop,
-    pack_echoed_prompt_ids,
     pack_token_ids,
     raise_for_server_abort,
     unpack_echoed_prompt_ids,
@@ -1454,9 +1453,6 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
     answer (line 1 now, line 2 when the prefill ends)."""
     early = final_output.get("_early_prefill")
     if early is None:
-        if PROMPT_TOKEN_IDS_B64 in (body.get("kv_transfer_params") or ()):
-            # The stdlib encoder of JSONResponse takes milliseconds over that string.
-            return Response(msgspec.json.encode(body), media_type="application/json")
         return JSONResponse(content=body)
 
     async def lines():
@@ -1483,17 +1479,13 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
 def _echo_prompt_ids(
     response: dict[str, Any], seq, kv_transfer_params: dict[str, Any] | None
 ) -> None:
-    """Give a response the prompt's ids: as a JSON list, or, on a P/D prefill leg
-    under ATOM_PD_ECHO_IDS_B64, packed into what its router hands to decode."""
+    """Give a response the prompt's ids: on a P/D prefill leg as one string in the
+    params its router hands to decode, else as a JSON list."""
     handoff = response.get("kv_transfer_output_meta_info")
-    if (
-        envs.ATOM_PD_ECHO_IDS_B64
-        and handoff
-        and (kv_transfer_params or {}).get("do_remote_decode")
-    ):
+    if handoff and (kv_transfer_params or {}).get("do_remote_decode"):
         response["kv_transfer_output_meta_info"] = {
             **handoff,
-            **pack_echoed_prompt_ids(seq.prompt_token_ids),
+            PROMPT_TOKEN_IDS_B64: encode_prompt_token_ids_b64(seq.prompt_token_ids),
         }
     else:
         # Convert the token array to a JSON-serializable list.
@@ -1794,7 +1786,7 @@ async def generate_async_multimodal(
             "mrope_position_delta": seq.mrope_position_delta,
         }
     if return_token_ids:
-        response["prompt_token_ids"] = list(seq.prompt_token_ids)
+        _echo_prompt_ids(response, seq, kv_transfer_params)
     yield response
 
 
@@ -2010,7 +2002,7 @@ def _validate_kv_transfer_params(params: dict[str, Any] | None) -> None:
     """Refuse handoff metadata no leg can serve, before enqueue or SSE headers.
 
     Every endpoint that takes `kv_transfer_params` calls this first. A prompt
-    echoed in them is held packed from here on (`pack_token_ids`): the request
+    echoed in them, a string or a list, is held packed from here on: the request
     keeps the dict for as long as it runs. `/v1/messages` and `/v1/responses`,
     which do not read the echo, drop it before this call.
     """
@@ -2028,9 +2020,11 @@ def _engine_kv_transfer_params(
     kv_transfer_params: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     """Copy KV metadata without IDs already passed as the engine prompt."""
-    if not kv_transfer_params or ECHOED_PROMPT_IDS.isdisjoint(kv_transfer_params):
+    if not kv_transfer_params or ECHOED_PROMPT_ID_KEYS.isdisjoint(kv_transfer_params):
         return kv_transfer_params
-    return {k: v for k, v in kv_transfer_params.items() if k not in ECHOED_PROMPT_IDS}
+    return {
+        k: v for k, v in kv_transfer_params.items() if k not in ECHOED_PROMPT_ID_KEYS
+    }
 
 
 def _prepare_prompt(
@@ -2930,9 +2924,9 @@ def _release_parsed_body(raw_request: Request | None) -> None:
     Starlette keeps the dict as ``Request._json`` for as long as the request
     lives, and FastAPI, which validates a route's model from it, until the
     handler returns: for the whole generation. A pre-tokenized prompt is a
-    JSON list there, one boxed int per prompt token (and a second one when the
-    router echoes the prefill's ids in ``kv_transfer_params``), and every gen-2
-    pass in this process visits each of them. The handler keeps the ids it
+    JSON list there, one boxed int per prompt token (and a second one when an
+    older prefill echoes its ids as a list in ``kv_transfer_params``), and every
+    gen-2 pass in this process visits each of them. The handler keeps the ids it
     reads, packed. A later ``request.json()`` parses the still-cached raw body
     anew.
     """
@@ -3188,9 +3182,9 @@ async def _chat_completions(
             raise ValueError("an encoder-only server takes image requests only")
         # ATOM_PROMPT_IDS_B64 on a P/D prefill leg: the caller sent these ids
         # itself, and the PD router forwards that same field to decode.
-        # Echoing them as a JSON list would have the router carry a second
-        # copy into decode's kv_transfer_params, which decode then has to
-        # parse and compare. Any other request (a single server's
+        # Echoing them would have the router carry a second copy into
+        # decode's kv_transfer_params, which decode then has to read and
+        # compare. Any other request (a single server's
         # `return_token_ids`) still echoes, and so does a multimodal prefill:
         # its ids have the image placeholders expanded, which decode needs.
         echo_ids = bool(request.return_token_ids) and not (

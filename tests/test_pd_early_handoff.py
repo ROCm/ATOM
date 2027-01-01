@@ -14,7 +14,6 @@ CPU only. Reuses the chunked-transfer protocol fixtures (real schedulers, real
 producer/consumer workers, CPU buffers in place of HBM and the NIC).
 """
 
-import array
 import asyncio
 import json
 import time
@@ -1790,21 +1789,6 @@ def _generate(api, params, return_ids=True):
     )
 
 
-def test_an_early_answer_can_echo_the_ids_in_base64(monkeypatch, api):
-    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
-    monkeypatch.setenv("ATOM_PD_ECHO_IDS_B64", "1")
-    seq, _ = _engine(api, monkeypatch)
-    seq.prompt_token_ids = array.array("i", [1, 2, 3])
-
-    async def params():
-        async for out in _generate(api, dict(ROUTER_ASKS)):
-            return out["kv_transfer_output_meta_info"]
-
-    echo = asyncio.run(params())
-    api.unpack_echoed_prompt_ids(echo)
-    assert echo["prompt_token_ids"] == seq.prompt_token_ids
-
-
 async def _body_lines(response):
     lines = []
     async for chunk in response.body_iterator:
@@ -1845,8 +1829,9 @@ def test_p_answers_when_scheduled_and_ends_the_body_when_the_prefill_ends(
             "chunked_transfer": True,
             "transfer_id": tid,
             "dp_rank": 2,
+            "prompt_token_ids_b64": "AQAAAAIAAAADAAAA",
         }
-        body = {"kv_transfer_params": kv, "prompt_token_ids": out["prompt_token_ids"]}
+        body = {"kv_transfer_params": kv}
 
         class Sent(dict):
             "A body a weak reference can watch."

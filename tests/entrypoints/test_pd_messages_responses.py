@@ -135,7 +135,11 @@ class TestMessages:
     def test_handoff_reaches_the_engine_and_comes_back(self, server):
         response = _messages(
             max_tokens=1,
-            kv_transfer_params={**HANDOFF, "prompt_token_ids": [1, 2, 3]},
+            kv_transfer_params={
+                **HANDOFF,
+                "prompt_token_ids": [1],
+                "prompt_token_ids_b64": "AQAAAA==",
+            },
         )
 
         assert server.generate[0][1]["kv_transfer_params"] == HANDOFF

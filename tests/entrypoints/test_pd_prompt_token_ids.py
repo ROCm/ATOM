@@ -9,7 +9,6 @@ import base64
 import importlib.util
 import pathlib
 from types import SimpleNamespace
-from unittest.mock import Mock
 from uuid import UUID
 
 import fastapi.routing
@@ -25,7 +24,6 @@ from atom.entrypoints.openai.protocol import (
     ChatCompletionRequest,
     ChatMessage,
     CompletionRequest,
-    pack_echoed_prompt_ids,
 )
 from atom.model_engine.multimodal_runtime import multimodal_cache_seed
 from atom.model_engine.sequence import Sequence, SequenceStatus
@@ -773,8 +771,7 @@ class TestMultimodalPD:
         assert kv["cache_seed"] == pd_engine.media_seed
         assert kv["mrope_position_delta"] == -2
 
-        # As ATOMesh's relay builds D's body: P's metadata plus its ids.
-        kv["prompt_token_ids"] = prefill.json()["prompt_token_ids"]
+        # ATOMesh's relay adds to P's metadata, which has its ids.
         decode_body = {
             "model": "m",
             "messages": IMAGE_MESSAGES,
@@ -802,7 +799,6 @@ class TestMultimodalPD:
         # placeholders not expanded, and the router forwards that body to D
         # unchanged; P's expanded ids reach D in kv_transfer_params.
         monkeypatch.setenv("ATOM_PROMPT_IDS_B64", "1")
-        monkeypatch.setenv("ATOM_PD_ECHO_IDS_B64", "1")
         unexpanded = [101, 7]
         assert unexpanded != PROMPT_IDS
         client_body = {
@@ -827,11 +823,9 @@ class TestMultimodalPD:
         )
         assert prefill.status_code == 200, prefill.text
         # A media prefill still echoes its expanded ids.
-        assert prefill.json()["prompt_token_ids"] == PROMPT_IDS
         kv = prefill.json()["kv_transfer_params"]
         if not with_cache_seed:
             kv.pop("cache_seed")
-        kv["prompt_token_ids"] = prefill.json()["prompt_token_ids"]
 
         (decode,) = _post_chat([{**client_body, "kv_transfer_params": kv}])
         assert decode.status_code == 200, decode.text
@@ -895,59 +889,41 @@ class TestMultimodalPD:
         assert len(pd_engine.prepared) == 1 and seq.multimodal_data is not None
 
 
-PREFILL_LEG = {"do_remote_decode": True, "do_remote_prefill": False}
+TEXT_CHAT = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
 
 
-class TestEchoedIdsB64:
-    """ATOM_PD_ECHO_IDS_B64: a text prefill's ids reach decode as one string."""
+def test_a_text_decode_runs_on_its_prefills_ids(server, pd_engine):
+    ask = {"prompt_token_ids": PROMPT_IDS, "return_token_ids": True}
+    leg = {"do_remote_decode": True}
+    (prefill,) = _post_chat([{**TEXT_CHAT, **ask, "kv_transfer_params": leg}])
+    assert prefill.json()["prompt_token_ids"] is None
+    kv = prefill.json()["kv_transfer_params"]
+    (decode,) = _post_chat([{**TEXT_CHAT, "kv_transfer_params": kv}])
+    assert decode.status_code == 200, decode.text
+    seq = pd_engine.seqs[1]
+    assert list(seq.token_ids) == PROMPT_IDS and server.templates == 0
+    del kv[PROMPT_TOKEN_IDS_B64]
+    assert seq.kv_transfer_params == kv
 
-    @pytest.fixture(autouse=True)
-    def render(self, monkeypatch, pd_engine):
-        monkeypatch.setenv("ATOM_PD_ECHO_IDS_B64", "1")
-        render = Mock(return_value=list(PROMPT_IDS))
-        monkeypatch.setattr(api_server, "apply_chat_template", render)
-        return render
 
-    def _answer(self, **fields):
-        chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
-        (answer,) = _post_chat([{**chat, **fields}])
-        assert answer.status_code == 200, answer.text
-        return answer.json()
+@pytest.mark.parametrize("text", ["ZQAAAGY", PROMPT_IDS])
+def test_a_string_decode_cannot_read_is_dropped_and_it_renders(server, text):
+    kv = {"do_remote_prefill": True, PROMPT_TOKEN_IDS_B64: text}
+    (answer,) = _post_chat([{**TEXT_CHAT, "kv_transfer_params": kv}])
+    assert answer.status_code == 200, answer.text
+    ((prompt, options),) = server.generate
+    assert prompt == "<rendered prompt>"
+    assert options["kv_transfer_params"] == {"do_remote_prefill": True}
 
-    def test_decode_runs_on_them_and_renders_nothing(self, pd_engine, render):
-        answer = self._answer(return_token_ids=True, kv_transfer_params=PREFILL_LEG)
-        assert answer["prompt_token_ids"] is None
-        # ATOMesh adds to P's params and sends them to D.
-        self._answer(kv_transfer_params=answer["kv_transfer_params"])
-        p_seq, d_seq = pd_engine.seqs
-        assert d_seq.token_ids == p_seq.token_ids and render.call_count == 1
-        assert d_seq.kv_transfer_params["remote_block_ids"] == [3, 4]
-        assert PROMPT_TOKEN_IDS_B64 not in d_seq.kv_transfer_params
 
-    # Cut off, the first two ids only, and a list.
-    @pytest.mark.parametrize("text", ["ZQAAAGY", "ZQAAAGYAAAA=", PROMPT_IDS])
-    def test_damaged_ones_are_dropped_and_decode_renders(self, pd_engine, render, text):
-        echo = pack_echoed_prompt_ids(array.array("i", PROMPT_IDS))
-        echo[PROMPT_TOKEN_IDS_B64] = text
-        self._answer(kv_transfer_params={"do_remote_prefill": True, **echo})
-        assert render.call_count == 1
-        assert pd_engine.seqs[0].kv_transfer_params == {"do_remote_prefill": True}
-
-    @pytest.mark.parametrize(
-        "setting,asked,handoff",
-        [("0", PREFILL_LEG, {"x": 1}), ("1", None, {"x": 1}), ("1", PREFILL_LEG, None)],
-    )
-    def test_any_other_answer_has_the_list(self, monkeypatch, setting, asked, handoff):
-        monkeypatch.setenv("ATOM_PD_ECHO_IDS_B64", setting)
-        response = {"kv_transfer_output_meta_info": handoff}
-        seq = SimpleNamespace(prompt_token_ids=array.array("i", PROMPT_IDS))
-        api_server._echo_prompt_ids(response, seq, asked)
-        assert response.pop("prompt_token_ids") == PROMPT_IDS
-        assert response == {"kv_transfer_output_meta_info": handoff}
-
-    def test_a_route_that_does_not_read_them_drops_them(self):
-        echo = pack_echoed_prompt_ids(array.array("i", PROMPT_IDS))
-        assert api_server._engine_kv_transfer_params({"x": 1, **echo}) == {"x": 1}
+@pytest.mark.parametrize("asked", [None, {"do_remote_decode": True}])
+def test_an_answer_that_hands_nothing_to_decode_has_the_list(asked):
+    handoff = None if asked else {"x": 1}
+    response = {"kv_transfer_output_meta_info": handoff}
+    seq = SimpleNamespace(prompt_token_ids=PROMPT_IDS)
+    api_server._echo_prompt_ids(response, seq, asked)
+    assert response.pop("prompt_token_ids") == PROMPT_IDS
+    assert response == {"kv_transfer_output_meta_info": handoff}
 
 
 IMAGE_DECODE_KV = {
