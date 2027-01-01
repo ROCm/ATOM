@@ -59,15 +59,20 @@ def _emulate_tail(slots, add, scale):
         out = (out.float() * scale).bfloat16()
     return (out.float() + add.float()).bfloat16()
 
+
 def tp1_gemma_rms_norm_mxfp8(x, res, w, eps):
     """The TP 1 input norm the fused launch mirrors: aiter's fused_qk_rmsnorm_group_quant (residual add + Gemma
     RMSNorm + group-32 MXFP8): (E4M3, E8M0, residual)."""
     from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
 
     q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
-    qs = torch.empty((x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+    qs = torch.empty(
+        (x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device
+    )
     ro = torch.empty_like(x)
-    fused_qk_rmsnorm_group_quant(q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True)
+    fused_qk_rmsnorm_group_quant(
+        q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True
+    )
     return q, qs, ro
 
 
@@ -98,10 +103,22 @@ def _round(rank, comm_arena, flag, rows, scale, seed, failures):
     res = (torch.randn(n, H, generator=g, device="cuda") * 2.0).bfloat16()
     w = (torch.randn(H, generator=g, device="cuda") * 0.1).bfloat16()
     args = types.SimpleNamespace(
-        arena=arena.handle, xdb_offset=arena.offset("cross_device_barrier"), phase_flag=flag,
-        comb_inp=arena.local_ptr("comb_inp"), comb_inp_nbytes=arena.size("comb_inp"), slot_stride=SLOT, topk=TOPK,
-        hidden=H, rank=rank, world_size=WORLD, max_tokens=BOUND, token_count=n, addend=add, scale=scale, before=None,
-    )  # fmt: skip
+        arena=arena.handle,
+        xdb_offset=arena.offset("cross_device_barrier"),
+        phase_flag=flag,
+        comb_inp=arena.local_ptr("comb_inp"),
+        comb_inp_nbytes=arena.size("comb_inp"),
+        slot_stride=SLOT,
+        topk=TOPK,
+        hidden=H,
+        rank=rank,
+        world_size=WORLD,
+        max_tokens=BOUND,
+        token_count=n,
+        addend=add,
+        scale=scale,
+        before=None,
+    )
 
     # both launches first, on every rank (each is a barrier round the peers wait in), then the reference
     out = torch.empty(n, H, dtype=torch.bfloat16, device="cuda")

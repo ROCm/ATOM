@@ -40,10 +40,15 @@ def tp1_gemma_rms_norm_mxfp8(x, res, w, eps):
     from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
 
     q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
-    qs = torch.empty((x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+    qs = torch.empty(
+        (x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device
+    )
     ro = torch.empty_like(x)
-    fused_qk_rmsnorm_group_quant(q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True)
+    fused_qk_rmsnorm_group_quant(
+        q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True
+    )
     return q, qs, ro
+
 
 H, TOPK, EPS = 6144, 4, 1e-6
 BOUND = 256  # the build's token bound (the buffer resources' range)
@@ -52,7 +57,9 @@ PAD = 3  # rows past the token count whose bytes must stay untouched
 
 def make_case(n, scale, seed, h=H):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    slot = h * 2 + 512  # a padded slot pitch: the reduce must stay inside each slot's row
+    slot = (
+        h * 2 + 512
+    )  # a padded slot pitch: the reduce must stay inside each slot's row
     comb = (
         torch.randn(BOUND * TOPK, slot // 2, generator=g, device="cuda") * 0.5
     ).bfloat16()
@@ -66,10 +73,22 @@ def make_case(n, scale, seed, h=H):
         w=(torch.randn(h, generator=g, device="cuda") * 0.1).bfloat16(),
     )
     c.args = types.SimpleNamespace(
-        arena=0, xdb_offset=0, phase_flag=torch.zeros(1, dtype=torch.int64, device="cuda"),
-        comb_inp=comb.data_ptr(), comb_inp_nbytes=comb.numel() * 2, slot_stride=slot, topk=TOPK, hidden=h,
-        rank=0, world_size=1, max_tokens=BOUND, token_count=n, addend=c.add, scale=scale, before=None,
-    )  # fmt: skip
+        arena=0,
+        xdb_offset=0,
+        phase_flag=torch.zeros(1, dtype=torch.int64, device="cuda"),
+        comb_inp=comb.data_ptr(),
+        comb_inp_nbytes=comb.numel() * 2,
+        slot_stride=slot,
+        topk=TOPK,
+        hidden=h,
+        rank=0,
+        world_size=1,
+        max_tokens=BOUND,
+        token_count=n,
+        addend=c.add,
+        scale=scale,
+        before=None,
+    )
     return c
 
 
