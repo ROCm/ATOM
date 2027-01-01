@@ -953,6 +953,44 @@ def test_a_hit_without_a_state_image_is_computed_in_its_turn(monkeypatch, seq_fa
     assert long.status == SequenceStatus.WAITING
 
 
+def test_a_state_is_loaded_with_however_little_kv(monkeypatch, seq_factory):
+    """The Store's state scheduler does not hold such a load to the minimum."""
+    sched = _sched(monkeypatch)
+    sched.kv_connector.chunk_size = sched.config.offload_min_load_tokens = 256
+    seq = _add(sched, seq_factory, 1000, 384)
+    sched.prefill_order._answers[seq] = 0.0, 192
+    assert sched.prefill_order._left(sched, seq) == (384, False)
+    bm = sched.block_manager
+    seq.has_per_req_cache, bm.state_offload = True, object()
+    assert sched.prefill_order._left(sched, seq) == (192, True)
+    # All of that KV is in HBM: the state alone may still have to be loaded.
+    sched.prefill_order._answers[seq] = 0.0, 0
+    monkeypatch.setattr(bm, "can_allocate_memoized", lambda *_: 48)
+    for off_hbm in (False, True):
+        monkeypatch.setattr(
+            bm, "state_off_hbm", lambda _, n, off=off_hbm: off and n == 48
+        )
+        assert sched.prefill_order._left(sched, seq) == (192, off_hbm)
+
+
+def test_one_whose_load_failed_is_ordered_by_what_it_computes(monkeypatch, seq_factory):
+    """A joint load fails and takes the blocks with it; the connector tries no second
+    one."""
+    sched = _sched(monkeypatch)
+    long = _add(sched, seq_factory, 1000, 3000, hit=1000)
+    assert _step(sched) == []
+    for name in ("retreat_joint_to_hbm", "disown_claimed_prefix"):
+        monkeypatch.setattr(sched.block_manager, name, lambda seq: False)
+    long.offload_joint.boundary_tokens = 1000
+    sched.kv_connector.hits[long.id] = 0
+    sched.kv_connector.taken.add(long.id)  # no answer waits to be read
+    sched.failed_recving_kv_req_ids.append(long.id)
+    short = _add(sched, seq_factory, 20_000, 300)
+    assert _step(sched) == [(short, 256)]
+    assert long.offload_load_failed and not long.block_table
+    assert long.offload_joint.kv_prefix_tokens == 0  # needs no load's seat
+
+
 def test_requests_held_at_the_gate_do_not_fill_the_scan(monkeypatch, seq_factory):
     """The decode has made room for the last one alone."""
     sched = _sched(monkeypatch)

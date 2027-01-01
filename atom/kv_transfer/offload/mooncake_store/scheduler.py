@@ -845,6 +845,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             or sid in self._active_load_operations
             or (held is not None and held[0] is not seq)
             or sid in client.pending_ids()
+            or self._load_failed_seqs.get(sid) is seq  # no second load for it
             or not self._lookup_wanted(seq)
         ):
             return False
