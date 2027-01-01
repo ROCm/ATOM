@@ -463,7 +463,8 @@ class ShortestFirstAdmission(ArrivalOrder):
         slots = sched.max_num_seqs - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
-        need = context = 0
+        need = 0
+        contexts: list[int] = []
         bm = sched.block_manager
         bypass = sched._prefix_bypass_limit()  # how far Phase 2 walks past parked heads
         for seq in sched._waiting_prefills():
@@ -497,9 +498,9 @@ class ShortestFirstAdmission(ArrivalOrder):
                     break
                 tokens = _hit_prefill_tokens(bm, seq, resume)
             # The whole prefill, not one long-prefill-capped chunk.
-            context += seq.num_tokens
+            contexts.append(seq.num_tokens)
             if need + tokens > cap or not sched.step_limit.admits(
-                sched, {}, [], context, context
+                sched, {}, [], *contexts
             ):
                 break
             need += tokens
@@ -513,44 +514,53 @@ class ShortestFirstAdmission(ArrivalOrder):
 
 class ContextCap:
     """ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS (0: none): the most context a prefill
-    step's requests may have together. It goes with any order above."""
+    step's requests may have together, each padded to whole hash blocks. A step's
+    first request is always taken. It goes with any order above."""
 
     def __init__(self, tokens: int = 0) -> None:
         self.tokens = tokens
+
+    def fits(
+        self,
+        sched: Scheduler,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        *ends: int,
+    ) -> bool:
+        """Whether chunks that end at these tokens can join the step's."""
+        if not self.tokens:
+            return True
+        contexts = [
+            seq.num_cached_tokens + chunk
+            for seq, chunk in zip(scheduled_seqs.values(), num_scheduled_tokens)
+        ]
+        contexts += ends
+        block = sched.block_manager.hash_block_size
+        padded = sum(-(-tokens // block) * block for tokens in contexts)
+        return len(contexts) == 1 or padded <= self.tokens
 
     def admits(
         self,
         sched: Scheduler,
         scheduled_seqs: dict[int, Sequence],
         num_scheduled_tokens: list[int],
-        end: int,
-        total: int,
+        *ends: int,
     ) -> bool:
-        """Whether the step can take a waiting request of `total` tokens whose chunk
-        would end at `end`: with it the contexts, each padded to whole hash blocks,
-        stay within the cap. If it would go on after this step beside another prompt,
-        all count at their full length. A step's first request always can, and
-        admission stops at one that cannot, so that one is a step's first in the
-        end."""
+        """The same for waiting requests, beside the prompts in progress that are not in
+        the step: those that wait for room in it, which goes to them first, and those
+        the prefill order resumes after admission. Admission stops at one that does not
+        fit, so that one is a step's first in the end."""
         if not self.tokens:
             return True
-        chunks = dict(zip(scheduled_seqs, num_scheduled_tokens))
-        # A prompt in progress that is not in the step: the prefill order may still
-        # resume it, after admission.
         budget = sched.max_num_batched_tokens
-        spans = [
-            (seq.num_cached_tokens + chunks.get(seq.id, budget), seq.num_tokens)
+        resumed = [
+            min(seq.num_tokens, seq.num_cached_tokens + budget)
             for seq in sched.running
-            if seq.id in chunks
-            or (seq.is_partial_prefill and seq.id not in sched._checkpoint_holds)
+            if seq.is_partial_prefill
+            and seq.id not in scheduled_seqs
+            and seq.id not in sched._checkpoint_holds
         ]
-        if not spans:
-            return True
-        if end < total and any(at < length for at, length in spans):
-            end, spans = total, [(length, length) for _, length in spans]
-        block = sched.block_manager.hash_block_size
-        contexts = (end, *(min(span) for span in spans))
-        return sum(-(-tokens // block) * block for tokens in contexts) <= self.tokens
+        return self.fits(sched, scheduled_seqs, num_scheduled_tokens, *resumed, *ends)
 
 
 def choose_step_limit(config: Config) -> ContextCap:

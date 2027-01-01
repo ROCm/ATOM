@@ -2535,6 +2535,10 @@ class Scheduler:
                 cap_from=max(resume, seq.replay_until),
                 budget=budget,
             )
+            if not self.step_limit.fits(
+                self, scheduled_seqs, num_scheduled_tokens, start + chunk
+            ):
+                break  # waits for those in front of it
             if chunk:
                 self._resume_prefill(seq, start, hit=False)
                 chunk = self._finalize_prefill_chunk(seq, start, chunk)
@@ -3871,11 +3875,7 @@ class Scheduler:
             # Asked of one with a tier load too, whose chunk runs here if the tier
             # refuses the load once its blocks are allocated.
             if not self.step_limit.admits(
-                self,
-                scheduled_seqs,
-                num_scheduled_tokens,
-                start + chunk,
-                seq.num_tokens,
+                self, scheduled_seqs, num_scheduled_tokens, start + chunk
             ) and not self._runs_no_prefill(seq):
                 self.waiting.appendleft(seq)
                 break

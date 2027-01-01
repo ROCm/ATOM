@@ -702,14 +702,20 @@ def test_context_cap_ignores_a_prompt_that_cannot_run_yet(monkeypatch, seq_facto
     assert list(sched.schedule()[1].values()) == [head]
 
 
-def test_context_cap_bounds_prompts_that_go_on_together(monkeypatch, seq_factory):
-    """Two whose first chunks fit would both grow: the second starts beside the
-    first one's last chunk."""
+def test_context_cap_holds_back_prompts_in_progress(monkeypatch, seq_factory):
+    """Prompts whose first chunks fit all grow: one that does not fit any more waits
+    for those in front of it, and nothing behind it, new or not, takes its room."""
+    sched = _sched(384, long_prefill_token_threshold=128)
+    both = _prompts(sched, seq_factory, 500, 500)
+    assert [_capped_step(sched) for _ in range(3)] == [both] * 3  # no cap
     monkeypatch.setenv(CAP, "700")
-    sched = _sched(256, long_prefill_token_threshold=128)
-    long, other = _prompts(sched, seq_factory, 500, 500)
-    steps = [_capped_step(sched) for _ in range(7)]
-    assert steps == [[long]] * 3 + [[long, other]] + [[other]] * 3
+    sched = _sched(384, long_prefill_token_threshold=128)
+    a, b, c = _prompts(sched, seq_factory, 500, 500, 300)
+    steps = [_capped_step(sched), _capped_step(sched)]
+    new = seq_factory(list(range(50_000, 50_040)))
+    sched.add(new)
+    steps += [_capped_step(sched) for _ in range(5)]
+    assert steps == [[a, b, c], [a, b], [a], [a], [b, c, new], [b], [c]]
 
 
 def test_no_tokens_are_kept_for_a_head_the_context_cap_leaves_out(
