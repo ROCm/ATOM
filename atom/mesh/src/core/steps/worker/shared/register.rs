@@ -170,15 +170,11 @@ mod tests {
             }
         });
         thread::sleep(Duration::from_millis(200));
-        assert!(
-            !router.is_finished(),
-            "the router read the registry mid-registration"
-        );
+        let waiting = !router.is_finished();
+        assert!(waiting, "the router read the registry mid-registration");
         drop(profiles);
-        registration
-            .join()
-            .unwrap()
-            .expect("registered before the router's check");
+        let registered = registration.join().unwrap();
+        registered.expect("registered before the router's check");
         let read = router.join().unwrap();
         assert!(read.iter().any(|url| url.contains("late")), "{read:?}");
         let later = context.admit_worker(worker.as_ref()).unwrap_err();

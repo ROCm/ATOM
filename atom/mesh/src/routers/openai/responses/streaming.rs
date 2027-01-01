@@ -959,21 +959,18 @@ mod tests {
         ));
         let chunk = json!({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
             "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": null}]});
-        up.send(Ok(Bytes::from(format!("data: {chunk}\n\n"))))
-            .unwrap();
+        let data = Bytes::from(format!("data: {chunk}\n\n"));
+        up.send(Ok(data)).unwrap();
         let mut events = UnboundedReceiverStream::new(rx);
         for _ in 0..3 {
             let event = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
-            event
-                .expect("an event")
-                .expect("the stream is open")
-                .unwrap();
+            let event = event.expect("an event").expect("the stream is open");
+            event.unwrap();
         }
         // The upstream pauses; the client leaves.
         drop(events);
-        tokio::time::timeout(Duration::from_secs(5), up.closed())
-            .await
-            .expect("the paused upstream was not dropped");
+        let closed = tokio::time::timeout(Duration::from_secs(5), up.closed()).await;
+        closed.expect("the paused upstream was not dropped");
         let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
         assert!(ended.expect("the converter returned").unwrap().is_err());
     }

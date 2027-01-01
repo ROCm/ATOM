@@ -179,7 +179,7 @@ fn seed_refused() -> Response {
 #[cfg(test)]
 mod tests {
     use http::StatusCode;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     use super::Capabilities;
     use crate::protocols::{chat::ChatCompletionRequest, generate::GenerateRequest};
@@ -195,36 +195,26 @@ mod tests {
         };
         assert!(route.reads_chat_as_sent());
         assert!(!Capabilities::default().reads_chat_as_sent());
-        let chat = |extra: Value| {
-            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
-            body.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            body
-        };
-        for (extra, seeded) in [
-            (json!({"seed": 7}), true),
-            (json!({"sampling_seed": 7}), true),
-            (json!({}), false),
+        let hi = json!([{"role": "user", "content": "hi"}]);
+        for (sent, seeded) in [
+            (json!({"model": "m", "messages": hi, "seed": 7}), true),
+            (
+                json!({"model": "m", "messages": hi, "sampling_seed": 7}),
+                true,
+            ),
+            (json!({"model": "m", "messages": hi}), false),
         ] {
-            let sent = chat(extra);
             let typed: ChatCompletionRequest = serde_json::from_value(sent.clone()).unwrap();
             let sent = sent.as_object();
-            let refused = route.refuse_chat(&typed, sent);
-            assert_eq!(
-                refused.map(|r| r.status()),
-                seeded.then_some(StatusCode::BAD_REQUEST)
-            );
+            let refused = route.refuse_chat(&typed, sent).map(|r| r.status());
+            assert_eq!(refused, seeded.then_some(StatusCode::BAD_REQUEST));
             assert!(Capabilities::default().refuse_chat(&typed, sent).is_none());
         }
         for (params, seeded) in [(json!({"sampling_seed": 7}), true), (json!({}), false)] {
             let generate = json!({"text": "hi", "sampling_params": params});
             let generate: GenerateRequest = serde_json::from_value(generate).unwrap();
-            let refused = route.refuse_generate(&generate);
-            assert_eq!(
-                refused.map(|r| r.status()),
-                seeded.then_some(StatusCode::BAD_REQUEST)
-            );
+            let refused = route.refuse_generate(&generate).map(|r| r.status());
+            assert_eq!(refused, seeded.then_some(StatusCode::BAD_REQUEST));
             assert!(Capabilities::default().refuse_generate(&generate).is_none());
         }
     }
