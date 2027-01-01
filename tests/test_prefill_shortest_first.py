@@ -374,6 +374,8 @@ def test_the_room_kept_for_images(monkeypatch):
     assert blocks.state_image_units(24) == 120
     paged.store.units_per_checkpoint = 200
     assert blocks.state_image_units(24) == blocks.kv.num_usable_blocks // 16
+    paged.enabled = False
+    assert blocks.state_image_units(24) == 0
 
 
 def test_the_end_of_a_prompt_does_not_run_alone(monkeypatch, seq_factory):
