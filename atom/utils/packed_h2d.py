@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: MIT
 """Pack metadata into one pinned arena, upload once, scatter to stable addresses.
-With ATOM_PACKED_H2D_ZEROCOPY=1 nothing is uploaded: the scatter reads the
-pinned arena in place."""
+With ATOM_PACKED_H2D_ZEROCOPY=1 the packed upload is dropped: the scatter reads
+a coherent pinned arena in place. Where coherent host memory cannot be
+allocated the group keeps the upload, and a publish with one active member
+still copies that member directly."""
+
+import logging
 
 import numpy as np
 import torch
@@ -10,6 +14,8 @@ import triton.language as tl
 
 from atom.utils import envs
 from atom.utils.h2d import gather_rows
+
+logger = logging.getLogger("atom")
 
 _WORDS = 1024
 _PROGRAM_BYTES = _WORDS * 8
@@ -168,6 +174,12 @@ class PackedCopy:
             words = coherent_words(-(-capacity // 8))
             if words is not None:
                 result.host = words.view(torch.uint8)[:capacity]
+            else:
+                logger.warning(
+                    "ATOM_PACKED_H2D_ZEROCOPY=1 but no coherent host memory: "
+                    "packed group %s keeps the H2D path",
+                    members[0].name,
+                )
         result.zero_copy = result.host is not None
         if not result.zero_copy:
             result.host = torch.empty(

@@ -10,6 +10,7 @@ time, and runs the `after_publish` callbacks only when it succeeds. The device
 prefix must equal the host's after every successful publish."""
 
 import functools
+import logging
 import random
 
 import numpy as np
@@ -609,7 +610,7 @@ class _ScatterEmulator:
 
 
 @pytest.mark.parametrize("zero_copy", ["0", "1", "1-no-coherent"])
-def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
+def test_the_real_packed_transport_carries_the_plans(monkeypatch, caplog, zero_copy):
     """The real `PublicationGroup` and `PackedCopy` (Triton stubbed, both
     scatter kernels emulated from the uploaded arena) under scheduler churn
     with the real changed-row rule: `set_row_plan`, `plan_rows`,
@@ -663,10 +664,13 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
             monkeypatch.setattr(
                 packed_h2d, f"scatter_packed_{name}{suffix}", scatter.kernel(planned)
             )
-    packed, why = packed_h2d.PackedCopy.create(group.members, _PackedDevice())
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        packed, why = packed_h2d.PackedCopy.create(group.members, _PackedDevice())
     assert packed is not None, why
     assert packed.row_kernel is not None  # compiled when the group is created
     assert (packed.device is None) == (zero_copy == "1")
+    # A refused coherent allocation says the group keeps the H2D path.
+    assert ("keeps the H2D path" in caplog.text) == (zero_copy == "1-no-coherent")
     # The zero-copy arena is the coherent allocation; the compile launch read
     # its header, so create waited for it before the host writes it again.
     assert cpu_torch.cuda.synchronized == (zero_copy == "1")
@@ -715,8 +719,11 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
 @pytest.mark.parametrize("refused", [False, True])
 def test_coherent_words_asks_hip_for_coherent_memory(monkeypatch, refused):
     """`coherent_words` allocates with `hipHostMallocCoherent` and returns the
-    zeroed words; None without a HIP runtime or when HIP refuses."""
+    zeroed words; None without a HIP runtime or when HIP refuses. The flag is
+    checked where the real `_HipHostAllocator` hands it to hipHostMalloc; a
+    plain `alloc` still passes 0."""
     import ctypes
+    from types import SimpleNamespace
 
     from atom.model_ops.engram import host_memory
 
@@ -727,17 +734,25 @@ def test_coherent_words_asks_hip_for_coherent_memory(monkeypatch, refused):
     backing = (ctypes.c_char * 32)()
     backing[:] = b"\xff" * 32
 
-    class _Allocator:
-        def alloc(self, nbytes, flags=0):
-            calls.append((nbytes, flags))
-            return None if refused else ctypes.addressof(backing)
+    def malloc(ptr, nbytes, flags):
+        calls.append((nbytes, flags))
+        if refused:
+            return 1
+        ptr._obj.value = ctypes.addressof(backing)
+        return 0
 
-        def free(self, ptr):
-            freed.append(ptr)
-
-    monkeypatch.setattr(host_memory, "_host_allocator", _Allocator)
+    hip = SimpleNamespace(
+        hipHostMalloc=malloc, hipHostFree=lambda ptr: freed.append(ptr) or 0
+    )
+    allocator = host_memory._HipHostAllocator(
+        hip, SimpleNamespace(prctl=lambda *args: 0)
+    )
+    monkeypatch.setattr(host_memory.hip_runtime, "clear_hip_last_error", lambda: None)
+    monkeypatch.setattr(host_memory, "_host_allocator", lambda: allocator)
     words = host_memory.coherent_words(4)
     assert calls == [(32, 0x40000000)]
+    allocator.alloc(32)
+    assert calls[-1] == (32, 0)
     if refused:
         assert words is None
         return

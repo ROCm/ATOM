@@ -1972,9 +1972,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GRPC_PACKED_INT_LISTS": lambda: (
         os.getenv("ATOM_GRPC_PACKED_INT_LISTS", "1") == "1"
     ),
-    # 1: a packed metadata group uploads nothing; its scatter kernel reads the
-    # pinned host arena in place (atom/utils/packed_h2d.py). A publish with one
-    # active member still copies that member directly, as with 0.
+    # 1: a packed metadata group drops its packed upload; its scatter kernel
+    # reads a coherent pinned host arena in place (atom/utils/packed_h2d.py).
+    # Where coherent host memory cannot be allocated the group keeps the upload,
+    # and a publish with one active member still copies that member directly.
     "ATOM_PACKED_H2D_ZEROCOPY": lambda: _flag_env("ATOM_PACKED_H2D_ZEROCOPY", "0"),
     # Read a chat request's `prompt_token_ids_b64` (base64 of
     # `array("I", ids).tobytes()`, uint32 little-endian) instead of a JSON id
