@@ -634,29 +634,26 @@ class ShortestFirstOrder(ArrivalOrder):
     ) -> tuple[int, int]:
         self._now = time.time()
         self._deferred = []
-        partials: list[tuple[float, int, int, Sequence]] = []
+        partials: list[tuple[float, int, int, int, Sequence]] = []
         if sched._partial_prefill_count > 0:
             holds = sched._checkpoint_holds
             for i, seq in enumerate(sched.running):
                 if seq.is_partial_prefill and seq.id not in holds:
-                    left = seq.num_tokens - seq.num_cached_tokens
-                    partials.append((self._key(seq, left), i, left, seq))
+                    # As its next chunk is sized, with the rows it replays.
+                    has = seq.num_cached_tokens
+                    start = sched.block_manager.replay_start(seq, has, hit=False)
+                    left = seq.num_tokens - start
+                    asks = sched._new_prefill_tokens(
+                        seq, start, max(has, seq.replay_until)
+                    )
+                    partials.append((self._key(seq, left), i, left, asks, seq))
             partials.sort()
         ahead, self.phase2_heads, first = self._order_waiting(sched, partials)
         counts = num_seqs_prefill, num_batched_tokens
         if not partials:
             return counts
-        ordered = [seq for _, _, _, seq in partials]
-
-        def takes(seq: Sequence, left: int) -> int:
-            return sched._new_prefill_tokens(seq, seq.num_tokens - left)
-
-        # A step gives a long prompt its cap, but all it has left after a load.
-        tokens = sum(takes(seq, left) for _, _, left, seq in partials)
-        tokens += sum(
-            left if sched._is_offload_prefill_resume(seq) else takes(seq, left)
-            for _, _, left, _, seq in first
-        )
+        ordered = [entry[-1] for entry in partials]
+        tokens = sum(entry[3] for entry in (*partials, *first))
         if ahead and num_batched_tokens + tokens >= budget:
             self._deferred = ordered
             self.phase2_heads = ahead
@@ -711,13 +708,16 @@ class ShortestFirstOrder(ArrivalOrder):
         self._windows -= 1
         return conn.lookup_pending(seq)
 
-    def _left(self, sched: Scheduler, seq: Sequence) -> tuple[int, bool] | None:
-        """Tokens `seq` has to compute, and whether it loads from the tier first. None
-        while it waits for a prefix that a prompt in progress is computing."""
+    def _left(self, sched: Scheduler, seq: Sequence) -> tuple[int, int, bool] | None:
+        """Tokens `seq` has to compute, those it asks of its first step, and whether it
+        loads from the tier first. None while it waits for a prefix that a prompt in
+        progress is computing."""
         waiter = sched._tier_waiter_resume(seq)
         if waiter is not None:
-            # From where the forward starts, below the load's end on a replay.
-            return seq.num_tokens - waiter[1], False
+            # From where the forward starts, below the load's end on a replay. The
+            # long-prefill cap does not cut what a load left.
+            left = seq.num_tokens - waiter[1]
+            return left, left, False
         if seq.offload_load_failed and seq in self._answers:
             # The load this answer led to failed and took the blocks with it: the
             # connector answers differently now.
@@ -751,12 +751,13 @@ class ShortestFirstOrder(ArrivalOrder):
             if loads
             else bm.replay_start(seq, hit, hit=True)
         )
+        asks = sched._new_prefill_tokens(seq, start, hit)
         # A replay that loads its KV first parks like any load.
-        return max(1, seq.num_tokens - start), bool(loads or seq.replay_kv_load)
+        return max(1, seq.num_tokens - start), asks, bool(loads or seq.replay_kv_load)
 
     def _order_waiting(
-        self, sched: Scheduler, partials: list[tuple[float, int, int, Sequence]]
-    ) -> tuple[int, int, list[tuple[float, int, int, bool, Sequence]]]:
+        self, sched: Scheduler, partials: list[tuple[float, int, int, int, Sequence]]
+    ) -> tuple[int, int, list[tuple[float, int, int, int, bool, Sequence]]]:
         """Put the head of `waiting` in this step's order; `partials` are the prompts
         in progress, the best key first. Returns how many requests Phase 2 has to see
         before they run, how many it may see at all, and those among the first that
@@ -771,10 +772,9 @@ class ShortestFirstOrder(ArrivalOrder):
         decode has made no room for yet go behind all of `waiting`: any number of them
         may stand in front of one it has."""
         ended: list[Sequence] = []
-        # Each with its key, its place in `waiting`, the tokens it has left and
-        # whether it loads first.
-        runs: list[tuple[float, int, int, bool, Sequence]] = []
-        takers: list[tuple[float, int, int, bool, Sequence]] = []
+        # Each with its key, its place in `waiting` and what `_left` says of it.
+        runs: list[tuple[float, int, int, int, bool, Sequence]] = []
+        takers: list[tuple[float, int, int, int, bool, Sequence]] = []
         # Out of Phase 2's reach: nobody waits for what cannot run.
         rest: list[Sequence] = []
         gated: list[Sequence] = []
