@@ -626,3 +626,11 @@ def test_the_lmcache_shells_pass_lookup_ready_on():
             connector, impl, inner if impl == "_impl" else lambda inner=inner: inner
         )
         assert connector.lookup_ready(1) and not connector.lookup_ready(2)
+
+
+def test_the_lmcache_shells_pass_chunk_size_on():
+    """The order sizes what a load would move with it."""
+    for shell in (LMCacheOffloadConnectorScheduler, LMCacheMPConnectorScheduler):
+        outer = shell.__new__(shell)
+        outer._impl = SimpleNamespace(chunk_size=256)
+        assert outer.chunk_size == 256
