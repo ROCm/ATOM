@@ -6126,7 +6126,13 @@ class Scheduler:
         # A deferred hold is still in flight: preempting would strip its
         # placeholder while the forward that fills it has already run. (Under
         # PP the in-flight set is checked by each caller, as before.)
-        if self.is_deferred_out and seq.id in self._inflight_token_block:
+        # A prompt handed over from its last pass (`num_prefilled_tokens`) loses
+        # its send claim once the stages have sent it, maybe before that pass is
+        # back at the head.
+        if seq.id in self._inflight_token_block and (
+            self.is_deferred_out
+            or "num_prefilled_tokens" in (seq.kv_transfer_params or {})
+        ):
             return False
         return not self._connector_should_defer_free(seq)
 

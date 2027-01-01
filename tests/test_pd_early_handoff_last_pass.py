@@ -867,3 +867,14 @@ def test_a_cancellation_during_a_front_stages_last_write_is_no_success():
     publish(source, 10)
     _dispatch(c, request)
     c._notify_transfer_result.assert_called_once_with(request, success=False)
+
+
+def test_a_prompt_handed_over_is_not_preempted_while_its_last_pass_is_out():
+    """The stages may have sent it, and its claim gone, before the head has it back."""
+    sched = Scheduler.__new__(Scheduler)
+    sched.is_deferred_out, sched.kv_connector = False, None
+    sched._inflight_token_block = {5}
+    seq = SimpleNamespace(id=5, kv_transfer_params={"num_prefilled_tokens": 12})
+    assert not sched._is_preemptable(seq)
+    sched._inflight_token_block = set()
+    assert sched._is_preemptable(seq)
