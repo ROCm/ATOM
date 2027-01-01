@@ -31,6 +31,11 @@ kernel or the reducer. The top-k selection emits that table (``pages_per_block``
 ``block_page_stride`` = 1), in the same launch except where aiter's selector serves the
 step. Beside the BF16 output the attention can write o_proj's per-token FP8 input, as the
 FP8 path does, or its MXFP8 input. aiter decides which shapes it serves.
+
+Prefills of ``REUSE_PREFILL_MIN_ROWS`` tokens or more take aiter's reuse kernel instead
+(``pa_sparse_prefill_nvfp4``) where it serves the shape, but not with the per-token FP8
+output: a CTA walks the union of the pages a tile of consecutive tokens selected once,
+over the same page table, with no work plan.
 """
 
 import torch
@@ -52,6 +57,18 @@ def prefill_row_positions(
     req = torch.searchsorted(cu_seqlens_q[1:], rows, right=True).clamp_(max=last)
     kv_lens = prefix_lens[req] + (rows - cu_seqlens_q[req]) + 1
     return req.to(torch.int32), kv_lens.to(torch.int32)
+
+
+# The fewest prefill tokens aiter's reuse kernel (ROCm/aiter#8459) takes.
+REUSE_PREFILL_MIN_ROWS = 256
+
+
+def reuse_prefill_module():
+    """The module of aiter's reuse prefill kernel. A layer of the pool asks for it when it
+    is built, so an aiter without it stops the start, not the first long prefill."""
+    from aiter.ops.flydsl import pa_sparse_prefill
+
+    return pa_sparse_prefill
 
 
 def row_chunks(rows: int, num_kv_heads: int) -> list[tuple[int, int]]:
@@ -84,6 +101,7 @@ def _flydsl_attention(
     plan_cache_owner,
     quantized_output=None,
     output_scale=None,
+    prefill=False,
 ):
     """aiter's FlyDSL paged decode over the NVFP4 cache, one length-1 sequence a
     (row, kv head), planned and scratch-cached like the FP8 sparse path's. Rows past one
@@ -100,7 +118,10 @@ def _flydsl_attention(
     writes them in every output mode, bit for bit the BF16 output quantized as
     o_proj's ``quantize_fp8`` would. A group of 32 never spans two heads, so with
     several kv heads the (row, kv head) sequences write the row-major values and
-    scales through ``[rows * Hkv, group * D // 32]`` views."""
+    scales through ``[rows * Hkv, group * D // 32]`` views.
+
+    ``prefill``: the rows are a prefill's, which aiter's reuse kernel serves where it
+    can (`_prefill_reuse`), whole and without a plan: the plan owners are not used."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
@@ -138,6 +159,26 @@ def _flydsl_attention(
         scale_view = output_scale.view(quant_seqs, -1)
         if not mxfp8:
             workgroup_budget = _fp8_output_plan_budget(q.device)
+    # The reuse kernel writes the BF16 output or o_proj's MXFP8 input, no per-token FP8.
+    if (
+        prefill
+        and rows >= REUSE_PREFILL_MIN_ROWS
+        and (quantized_output is None or mxfp8)
+        and _prefill_reuse(
+            out_view,
+            q_view,
+            k_view,
+            v_view,
+            ks_view,
+            vs_view,
+            table,
+            ctx,
+            sm_scale,
+            num_kv_heads,
+            None if quantized_output is None else (quantized_view, scale_view),
+        )
+    ):
+        return output
     context_bound = table.shape[1] * BLOCK
     scratch_plans = {}
     for segment, (start, end) in enumerate(row_chunks(rows, num_kv_heads)):
@@ -200,6 +241,47 @@ def _flydsl_attention(
     return output
 
 
+def _prefill_reuse(
+    out_view,
+    q_view,
+    k_view,
+    v_view,
+    ks_view,
+    vs_view,
+    table,
+    ctx,
+    sm_scale,
+    num_kv_heads,
+    quantized,
+):
+    """Prefill rows on aiter's reuse kernel (``pa_sparse_prefill_nvfp4``), in the
+    implementation and tile aiter names for MiniMax-M3.1 (``M31_PREFILL_CALL``; aiter
+    itself takes another one on small grids), on the paged decode's views. ``quantized``:
+    the views of o_proj's MXFP8 input and its scales, padded rows included, or None.
+    False where the kernel does not serve these shapes."""
+    aiter_prefill = reuse_prefill_module()
+    if not aiter_prefill.pa_sparse_prefill_nvfp4_supported(q_view, k_view, table):
+        return False
+    call = dict(aiter_prefill.M31_PREFILL_CALL)
+    if quantized is not None:
+        call["quantized_output"], call["output_scale"] = quantized
+        call["quantized_pad_rows"] = quantized[0].shape[0] - q_view.shape[0]
+    aiter_prefill.pa_sparse_prefill_nvfp4(
+        out_view,
+        q_view,
+        k_view,
+        v_view,
+        ks_view,
+        vs_view,
+        table,
+        ctx,
+        sm_scale,
+        kv_heads=num_kv_heads,
+        **call,
+    )
+    return True
+
+
 @torch.no_grad()
 def nvfp4_sparse_attention(
     q: torch.Tensor,  # [rows, num_heads, D]
@@ -214,14 +296,16 @@ def nvfp4_sparse_attention(
     plan_cache_owner=None,
     quantized_output: torch.Tensor | None = None,
     output_scale: torch.Tensor | None = None,
+    prefill: bool = False,
 ) -> torch.Tensor:
     """O ``[rows, num_heads, D]`` of every row over its top-k blocks.
 
     ``page_table`` / ``lengths``: the selector's emission, shared by the sparse
     layers that share its top-k.
     ``plan_step_owner`` / ``plan_cache_owner``: as for the FP8 sparse path's
-    ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale``: see
-    ``_flydsl_attention``; the returned BF16 output is then unspecified.
+    ``sparse_pa_per_row``. ``quantized_output`` / ``output_scale`` / ``prefill``:
+    see ``_flydsl_attention``; with the first two the returned BF16 output is
+    unspecified.
     """
     return _flydsl_attention(
         q.contiguous(),
@@ -236,4 +320,5 @@ def nvfp4_sparse_attention(
         plan_cache_owner,
         quantized_output,
         output_scale,
+        prefill,
     )

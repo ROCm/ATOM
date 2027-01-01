@@ -119,8 +119,8 @@ def _validate_sparse_flydsl_config(
         )
     if envs.ATOM_M3_SPARSE_KV_NVFP4:
         # The NVFP4 pool's attention runs rows past one FlyDSL plan (tokens x
-        # local KV heads, e.g. DP x TP1) in chunks
-        # (``sparse_attn_nvfp4.row_chunks``).
+        # local KV heads, e.g. DP x TP1) on aiter's reuse prefill kernel, which needs
+        # no plan, or in chunks (``sparse_attn_nvfp4.row_chunks``).
         return
     local_kv_heads = local_num_kv_heads(int(config.num_key_value_heads))
     max_tokens = int(atom_config.max_num_batched_tokens)

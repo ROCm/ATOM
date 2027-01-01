@@ -29,6 +29,7 @@ from atom.model_ops.base_attention import (
 )
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.model_ops.minimax_m3.nvfp4_pages import TOKEN_NVFP4
+from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import reuse_prefill_module
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
@@ -1395,6 +1396,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         self._select_page_kwargs = {}
         if envs.ATOM_M3_SPARSE_KV_NVFP4:  # under --kv-cache-dtype fp8
             self.kv_layout = TOKEN_NVFP4
+            reuse_prefill_module()  # without it the start stops, not a prefill
             self._select_page_kwargs = {"pages_per_block": 1, "block_page_stride": 1}
             # The step's K/V in the model dtype, bound with the cache by
             # TokenNvfp4Layout.bind.
@@ -1982,6 +1984,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 plan_cache_owner=prefill_md,
                 quantized_output=quantized_output,
                 output_scale=output_scale,
+                prefill=True,
             )
             if quantized_output is not None:
                 output = quantized_output

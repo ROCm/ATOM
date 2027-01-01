@@ -9,7 +9,8 @@
 - a layer's write of a step (gfx1250), at scattered slots, against the fused kernel's
   own BF16 write;
 - the attention (gfx1250) against softmax attention over the dequantized cache, and its
-  FP8 and MXFP8 outputs against its own BF16 output quantized.
+  FP8 and MXFP8 outputs against its own BF16 output quantized, on the paged decode and
+  on aiter's reuse prefill kernel.
 """
 
 import importlib
@@ -208,12 +209,39 @@ def attention_case(kv_heads, rows=96, first=0, full_pages=128, topk=16):
     return (q, *planes, table, lengths), want.view_as(q)
 
 
+def route_prefill(monkeypatch, kernel):
+    """Send every prefill to aiter's ``reuse`` kernel as ATOM calls it (v2 on grids as
+    small as these) or to its v3; ``paged`` changes nothing. Returns the list its launches
+    are counted in: an unserved shape falls back to the paged decode without a word."""
+    from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
+
+    launches = []
+    if kernel == "paged":
+        return launches
+    module = sparse_attn_nvfp4.reuse_prefill_module()
+    launch = module.pa_sparse_prefill_nvfp4
+    monkeypatch.setattr(
+        module,
+        "pa_sparse_prefill_nvfp4",
+        lambda *args, **kw: launches.append(kw) or launch(*args, **kw),
+    )
+    monkeypatch.setattr(sparse_attn_nvfp4, "REUSE_PREFILL_MIN_ROWS", 1)
+    if kernel == "v3":
+        call = {"impl": "v3", "tile_rows": 8, "v3": {"min_ctas": 0, "mxfp8": True}}
+        monkeypatch.setattr(module, "M31_PREFILL_CALL", call)
+    return launches
+
+
 @pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize("kernel", ["paged", "reuse", "v3"])
 @pytest.mark.parametrize(
     "kv_heads, plan_rows", [(1, None), (4, None), (4, 25)], ids=["tp4", "tp1", "chunks"]
 )
-def test_attention_matches_the_dequantized_reference(kv_heads, plan_rows, monkeypatch):
-    """One and four KV heads a rank (TP4, TP1), and rows past one plan's in chunks."""
+def test_attention_matches_the_dequantized_reference(
+    kv_heads, plan_rows, kernel, monkeypatch
+):
+    """One and four KV heads a rank (TP4, TP1), and rows past one plan's: in chunks, or
+    whole on the reuse kernel."""
     from atom.model_ops import base_attention
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
 
@@ -221,8 +249,10 @@ def test_attention_matches_the_dequantized_reference(kv_heads, plan_rows, monkey
         limit = plan_rows * kv_heads
         monkeypatch.setattr(base_attention, "_FLYDSL_PLAN_MAX_BATCH", 1)
         monkeypatch.setattr(base_attention, "_flydsl_plan_max_batch", lambda: limit)
+    launches, prefill = route_prefill(monkeypatch, kernel), kernel != "paged"
     args, want = attention_case(kv_heads)
-    out = nvfp4_sparse_attention(*args, D**-0.5)
+    out = nvfp4_sparse_attention(*args, D**-0.5, prefill=prefill)
+    assert len(launches) == prefill
     # aiter multiplies V by FP8 weights; a wrong page, head, length or scale is
     # an error of 0.1 or more here.
     torch.testing.assert_close(out.float(), want, atol=5e-2, rtol=2e-2)
@@ -267,17 +297,21 @@ def test_the_fp8_output_is_the_bf16_output_quantized(rows, pad, monkeypatch):
 
 
 @pytest.mark.arch("gfx1250")
+@pytest.mark.parametrize("kernel", ["paged", "reuse", "v3"])
 @pytest.mark.parametrize("kv_heads", [1, 4])
 @pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 3)])
-def test_the_mxfp8_output_is_the_bf16_output_quantized(rows, pad, kv_heads):
-    """Bit for bit the BF16 output's codes and scales from o_proj's ``quantize_fp8``; a
+def test_the_mxfp8_output_is_the_bf16_output_quantized(
+    rows, pad, kv_heads, kernel, monkeypatch
+):
+    """Bit for bit the same kernel's BF16 output's codes and scales from o_proj's ``quantize_fp8``; a
     padded bucket's rows are zeros with scales of 1.0 (byte 127)."""
     from atom.model_ops.blockscale import quantize_fp8
     from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import nvfp4_sparse_attention
 
+    launches, prefill = route_prefill(monkeypatch, kernel), kernel != "paged"
     args, _ = attention_case(kv_heads, rows, first=1)
     args[0][:, ::5] *= 16  # heads of very different output magnitude
-    bf16 = nvfp4_sparse_attention(*args, D**-0.5)
+    bf16 = nvfp4_sparse_attention(*args, D**-0.5, prefill=prefill)
     codes, scales = quantize_fp8(bf16.view(rows, -1))
     width = 16 * kv_heads * D
     fp8 = torch.full((rows + pad, width), 0x7F, dtype=torch.uint8, device=DEV)
@@ -287,7 +321,9 @@ def test_the_mxfp8_output_is_the_bf16_output_quantized(rows, pad, kv_heads):
         D**-0.5,
         quantized_output=fp8.view(torch.float8_e4m3fn),
         output_scale=fp8_scales.view(torch.float8_e8m0fnu),
+        prefill=prefill,
     )
+    assert len(launches) == 2 * prefill
     torch.cuda.synchronize()
     assert torch.equal(fp8[:rows], codes.view(torch.uint8))
     assert torch.equal(fp8_scales[:rows], scales.view(torch.uint8))

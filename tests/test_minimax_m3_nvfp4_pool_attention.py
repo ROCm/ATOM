@@ -5,7 +5,9 @@
 built on, the binding, the write, the attention, its plans and the P/D units. AITER, Triton and the
 kernels are stand-ins; the kernels themselves are tested in tests/gpu."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,6 +15,7 @@ import torch
 from tests.aiter_stub import atom_without_aiter, stubbed_flydsl
 
 HEADS, KV_HEADS, D, TOPK, BLOCK = 32, 2, 128, 16, 128
+REUSE_MODULE = "aiter.ops.flydsl.pa_sparse_prefill"
 
 
 @pytest.fixture(scope="module")
@@ -268,7 +271,7 @@ def test_a_step_goes_through_the_stage_to_its_slots(mods, bind, monkeypatch):
 
 
 def test_the_planners_row_bound_does_not_hold_for_the_pool(mods, monkeypatch):
-    """65,536 tokens x 4 KV heads outgrow one plan; the pool runs them in chunks."""
+    """65,536 tokens x 4 KV heads outgrow one plan; the pool needs no one plan."""
     monkeypatch.setenv("ATOM_M3_SPARSE_KV_NVFP4", "1")
     monkeypatch.setenv("ATOM_PA_FLYDSL", "1")
     monkeypatch.setattr(mods.model, "pa_decode_gluon_supports_arch", lambda: False)
@@ -337,7 +340,7 @@ def test_the_attention_of_a_padded_step(
     step_owner = md if local_blocks else None
     cache_owner = md if mode == "prefill" else None
     want = (k, k_scale, v, v_scale, table, lengths, impl.scale, step_owner, cache_owner)
-    want += out or (None, None)
+    want += (*(out or (None, None)), mode == "prefill")
     assert torch.equal(seen["args"][0], q[:rows])
     assert all(a is b for a, b in zip(seen["args"][1:], want, strict=True))
     if quantized:
@@ -481,3 +484,75 @@ def test_an_fp8_output_is_planned_as_the_fp8_caches(
     quantized["output_scale"] = quantized["output_scale"][1:]
     with pytest.raises(AssertionError):
         mods.attn.nvfp4_sparse_attention(*_inputs(rows, 1), **quantized)
+
+
+@pytest.fixture
+def reuse(mods, monkeypatch):
+    """aiter's module of the reuse kernel, a stand-in."""
+    module = SimpleNamespace(
+        M31_PREFILL_CALL={"impl": "v3", "tile_rows": 8, "v3": {"mxfp8": True}},
+        pa_sparse_prefill_nvfp4=Mock(),
+        pa_sparse_prefill_nvfp4_supported=Mock(return_value=True),
+    )
+    monkeypatch.setitem(sys.modules, REUSE_MODULE, module)
+    monkeypatch.setattr(sys.modules["aiter.ops.flydsl"], "pa_sparse_prefill", module)
+    return module
+
+
+def _prefill(mods, rows=256, kv_heads=1, scales=None, prefill=True):
+    """One step, in a bucket three rows larger with an FP8 output."""
+    output = {}
+    if scales is not None:
+        output["quantized_output"] = torch.zeros(rows + 3, kv_heads * 2, 8)
+        output["output_scale"] = torch.zeros(rows + 3, kv_heads, dtype=scales)
+    mods.attn.nvfp4_sparse_attention(
+        *_inputs(rows, kv_heads), prefill=prefill, **output
+    )
+
+
+@pytest.mark.parametrize("scales", [None, torch.float8_e8m0fnu])  # BF16, MXFP8
+@pytest.mark.parametrize("kv_heads", [1, 4])
+def test_a_long_prefill_takes_the_reuse_kernel(mods, reuse, launches, scales, kv_heads):
+    """With the arguments aiter names for MiniMax-M3.1, over the paged decode's views."""
+    named = dict(reuse.M31_PREFILL_CALL)
+    _prefill(mods, kv_heads=kv_heads, scales=scales)
+    assert launches == []
+    args, kw = reuse.pa_sparse_prefill_nvfp4.call_args
+    assert args[1].shape == (256 * kv_heads, 2, 8)
+    assert kw["kv_heads"] == kv_heads
+    assert {name: kw[name] for name in named} == named == reuse.M31_PREFILL_CALL
+    if scales:
+        assert kw["quantized_pad_rows"] == 3 * kv_heads
+        assert kw["quantized_output"].shape == (259 * kv_heads, 2, 8)
+        assert kw["output_scale"].shape == (259 * kv_heads, 1)
+
+
+@pytest.mark.parametrize(
+    "step, served",
+    [
+        ({"rows": 255}, True),
+        ({"prefill": False}, True),
+        ({"scales": torch.float32}, True),  # the per-token FP8 output
+        ({}, False),  # a shape aiter does not serve
+    ],
+)
+def test_every_other_step_runs_the_paged_decode(
+    mods, planner, reuse, launches, step, served
+):
+    reuse.pa_sparse_prefill_nvfp4_supported.return_value = served
+    _prefill(mods, **step)
+    assert len(launches) == 1 and not reuse.pa_sparse_prefill_nvfp4.called
+
+
+def test_an_aiter_without_the_reuse_kernel_stops_the_start(
+    mods, make_impl, reuse, monkeypatch
+):
+    """Falling back would hide it behind a slower prefill."""
+    make_impl()
+    # The stand-in of the package has every name; this one has none.
+    package = ModuleType("aiter.ops.flydsl")
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", package)
+    monkeypatch.delitem(sys.modules, REUSE_MODULE)
+    with pytest.raises(ImportError, match="pa_sparse_prefill"):
+        make_impl()
+    make_impl(pool=False)  # no other cache asks for it
