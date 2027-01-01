@@ -799,7 +799,9 @@ class ShortestFirstOrder(ArrivalOrder):
         blocked: list[Sequence] = []
         for key, i, left, load, seq in takers:
             if not (
-                room.has_seat(load=load)
+                # With any tier hit admission may still ask for a load's seat, and
+                # stops there, even when HBM turns out to hold it all.
+                room.has_seat(load=load or seq.offload_joint.kv_prefix_tokens > 0)
                 and not sched._held_at_admission_gate(seq)
                 and room.take(seq, load=load)
             ):

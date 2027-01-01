@@ -600,6 +600,21 @@ def test_a_pending_send_counts_as_kv_in_the_pool(monkeypatch, seq_factory):
     assert _Room(sched)._others
 
 
+def test_a_hit_that_computes_does_not_stop_admission_before_a_landed_load(
+    monkeypatch, seq_factory
+):
+    """The one seat is the landed load's: a request the connector would park
+    must not stand in front of it."""
+    sched = _sched(monkeypatch, max_num_seqs=1)
+    sched.config.offload_min_load_tokens = 8
+    loaded = _add(sched, seq_factory, 1000, 384, hit=256)
+    _step(sched)
+    assert loaded.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    _add(sched, seq_factory, 20_000, 32, hit=4)
+    _land(sched, loaded)
+    assert _step(sched) == [(loaded, 128)]
+
+
 def test_the_lmcache_shells_pass_lookup_ready_on():
     for shell, impl in (
         (LMCacheOffloadConnectorScheduler, "_impl"),
