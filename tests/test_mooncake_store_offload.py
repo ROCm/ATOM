@@ -4147,20 +4147,15 @@ def test_a_terminal_the_head_pipe_refuses_goes_to_the_poll(cluster, make_worker,
 
 
 @pytest.mark.parametrize("takes", [True, False])
-def test_a_pushed_load_terminal_is_noted_at_the_push(cluster, make_worker, takes):
+def test_a_pushed_load_terminal_is_noted(cluster, make_worker, monkeypatch, takes):
     worker, _ = make_worker()
-    worker._load_terminal_pusher = _Pusher(takes=takes)
-    request = _load_req(38, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
-    notes = []
-    tracepoints = store_worker_mod.tracepoints
-    tracepoints.arm(lambda *note: notes.append(note))
-    try:
-        worker._do_load_req(request)
-    finally:
-        tracepoints.disarm()
+    worker._load_terminal_pusher = pusher = _Pusher(takes=takes)
+    noted = []
+    monkeypatch.setattr(store_worker_mod.tracepoints, "ON", True)
+    monkeypatch.setattr(store_worker_mod, "note_worker_loads", noted.append)
+    worker._do_load_req(_load_req(38, hbm=16, lmc=16, block_ids=[0, 1, 2, 3]))
     # Refused, it stays for the poll, whose caller notes it.
-    generation = request.load_operation.generation
-    assert notes == ([(tracepoints.LOAD_JOINT_OK, 38, generation)] if takes else [])
+    assert noted == pusher.sent and len(noted) == takes
 
 
 def test_registration_opens_the_pusher_and_close_closes_it(cluster, one_rank, tmp_path):
