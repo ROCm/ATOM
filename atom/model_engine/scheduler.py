@@ -1833,27 +1833,27 @@ class Scheduler:
         *,
         first_only: bool = False,
         stop_when_uncertain: bool = True,
-        parks_tier_loads: bool = False,
     ) -> AdmissionWalk:
         """The waiting requests Phase 2 would admit to prefill this tick, in
         order, as `(seq, start, chunk)`, after `num_batched_tokens` of `budget`
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
         own (`AdmissionPass.is_walk`: each question that has an effect is
         asked without it, but for the two `_admission_decision` names). The
-        one walk the prefill probes, the DP cost estimate and the
-        partial-prefill reserve (`ShortestFirstAdmission.reserve`) read. What an
-        admission ahead takes is taken (`BlockManager.admission_walk`: blocks, a
-        shared prefix once, state slots), and it is a running request whose
-        prefix the ones behind can wait for. A receive parked for its load takes
-        a seat and blocks, not a row. It admits nothing; asking admission's
-        questions does what asking them does: a shared prefix starts copying in,
-        and the connector's admission gate (registered at arrival, or by the
-        walk's gate check) can notice an expired admission. It does not foresee
-        what Phase 2 learns only by admitting: a prefill order's hold
-        (`PrefillOrder.resume`, decided in Phase 1), `pd_admission`'s check, an
-        allocation that fails, a tier load (only the connector's match can tell;
-        such a request counts as a local prefill, unless `parks_tier_loads`
-        estimates it), an eviction (an earlier admission's blocks can evict a
+        one walk the prefill probes, the DP cost estimate and the reserve of
+        `ShortestFirstAdmission` read. What an
+        admission ahead takes is taken (`BlockManager.admission_walk`: blocks,
+        a shared prefix once, state slots), and it is a running request whose
+        prefix the ones behind can wait for. A receive parked for its load
+        takes a seat and blocks, not a row. It admits nothing; asking
+        admission's questions does what asking them does: a shared prefix
+        starts copying in, and the connector's admission gate (registered at
+        arrival, or by the walk's gate check) can notice an expired
+        admission. It does not foresee what Phase 2 learns only by admitting:
+        a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
+        `pd_admission`'s check, an allocation that fails, a tier load (only
+        the connector's match can tell; such a request counts as a local
+        prefill until then, and after as that answered last), an eviction (an
+        earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
         or does not fit), the prefix a receive landing this tick publishes
         (`register_received_prefix`), a prefill cut at the prompt-end anchor
@@ -1869,12 +1869,7 @@ class Scheduler:
         recompute); with `stop_when_uncertain` the walk ends there, else it
         goes on as if the request ran no load. `is_budget_stopped`: it stopped
         where the budget left cannot take the next request. `first_only`
-        stops after the first prefill admitted. `parks_tier_loads`: a request
-        whose tier hit, as the connector's match last recorded it, is past its
-        HBM hit parks for that load, like a receive, instead of counting as a
-        local prefill. That is an estimate: before its match a request counts as
-        a local prefill, and the tier's rules for a load (its minimum, its
-        chunks, one of a state image or a replay's KV alone) are not asked."""
+        stops after the first prefill admitted."""
         counts = self._dynamic_chunking_counts.copy()
         bm = self.block_manager
         try:
@@ -1957,11 +1952,7 @@ class Scheduler:
                                 seq
                             ),
                         )
-                    if decision.needs_remote_load or (
-                        parks_tier_loads
-                        and not decision.is_offload_resume
-                        and seq.offload_joint.kv_prefix_tokens > decision.resume
-                    ):
+                    if decision.needs_remote_load:
                         admission.num_parked_remote_kv += 1
                         continue
                     chunk = self._preview_prefill_chunk(
@@ -2074,7 +2065,15 @@ class Scheduler:
         elif self._runs_no_prefill(seq):
             needs_remote_load = True
         elif self._connector_flag("is_offload"):
-            needs_remote_load = None  # only the tier's match can tell
+            # Only the tier's match can tell: what it answered last, unless the
+            # HBM hit has reached that since.
+            bm, joint = self.block_manager, seq.offload_joint
+            needs_remote_load = None
+            if joint.needs_load and (
+                joint.kv_prefix_tokens
+                > bm.can_allocate_memoized(seq) * bm.hash_block_size
+            ):
+                needs_remote_load = True
         else:
             needs_remote_load = False  # without a tier only a receive loads
 
@@ -2132,7 +2131,7 @@ class Scheduler:
             if num_cached_blocks < 0:
                 return AdmissionDecision(AdmissionAction.BLOCKED)
             if needs_remote_load and num_cached_blocks > 0:
-                # The walk's needs a load only for a receive, never a tier's.
+                # The walk leaves out where a tier's load starts.
                 if not admission.is_walk and self._lower_hbm_hit_for_tier(
                     seq, hbm_probe
                 ):
@@ -5001,6 +5000,7 @@ class Scheduler:
         seq.offload_joint.kv_prefix_tokens = int(ext_tokens) + int(
             seq.num_cached_tokens
         )
+        seq.offload_joint.needs_load = needs_remote_load
         return needs_remote_load
 
     def _refuse_prefill_without_media(self, seq: Sequence) -> bool:

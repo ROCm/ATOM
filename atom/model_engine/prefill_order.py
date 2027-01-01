@@ -373,10 +373,10 @@ class ShortestFirstAdmission(ArrivalOrder):
         blocks longer), preemption victims (`Scheduler.preempt` put them back
         at the head after KV pressure freed their blocks: requests admitted
         ahead would take the KV they need) with the requests that have waited
-        at least the age cap or carry no arrival stamp (so the sort starves
-        no request, with a cap below the P/D connector's own admission timeout,
-        `chunked_admission_timeout_s`; what admission holds back is passed as in
-        arrival order), the rest by the prefill tokens they would compute -- the
+        at least the age cap or carry no arrival stamp (so the sort starves no
+        request: startup refuses a cap Mooncake's `chunked_admission_timeout_s`
+        would end first; what admission holds back is passed as in arrival
+        order), the rest by the prefill tokens they would compute -- the
         prompt from where Phase 2 starts past the memoised HBM prefix probe,
         as the reserve counts it, or the whole prompt when the probe refuses
         --, then requests parked for a remote/tier load, behind as Phase 2
@@ -451,32 +451,21 @@ class ShortestFirstAdmission(ArrivalOrder):
         to waiting requests, so a long prefill does not hold short requests
         behind it until its last chunk: the whole prefill of the requests Phase
         2 would admit, in order, while it fits the reserve. Which those are is
-        the admission walk's answer (`Scheduler._admission_walk`): it leaves out
-        whom Phase 2 parks, passes over or does not reach. It is an estimate: the
-        walk admits nobody, so it does not see all that one admission changes for
-        the next (pages an early P/D handoff pins, a cached prefix it evicts),
-        nor a tier load before its match. A request
-        that would not finish in the reserve, or that the long-prefill cap
-        would cut (a tier resume is never cut), ends the count, as it would
+        the admission walk's answer (`Scheduler._admission_walk`, which says what
+        it cannot foresee), over no more than the reserve: where a pool copies
+        prefixes in on demand, the walk starts the copies of whom it reaches. A
+        request that would not finish in the reserve, or that the long-prefill
+        cap would cut (a tier resume is never cut), ends the count, as it would
         only become one more partial. 0 when off, or when the partials would be
         left less than one aligned chunk unit."""
-        cap = self.reserve_tokens
+        cap = min(self.reserve_tokens, budget)
         if cap <= 0 or not sched.waiting:
             return 0
-        bm = sched.block_manager
         need = 0
-        walk = sched._admission_walk(budget, 0, parks_tier_loads=True)
-        for seq, start, _ in walk.admitted:
-            if sched._tier_waiter_resume(seq) is None:
-                resume = bm.can_allocate_memoized(seq) * bm.hash_block_size
-                # The long-prefill cap would cut it: one more partial.
-                if sched._new_prefill_tokens(seq, resume) < seq.num_tokens - resume:
-                    break
-            # The whole prefill, not one long-prefill-capped chunk.
-            tokens = seq.num_tokens - start
-            if need + tokens > cap:
+        for seq, start, chunk in sched._admission_walk(cap, 0).admitted:
+            if chunk < seq.num_tokens - start:
                 break
-            need += tokens
+            need += chunk
         # A partial's chunk is floored onto the grid: less room starves it.
         if budget - need < sched._chunk_alignment():
             return 0
@@ -517,8 +506,19 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # has been written or run for it.
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
-        from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            mooncake_producer_connectors,
+            pd_roles,
+        )
 
+        for connector in mooncake_producer_connectors(config):
+            timeout_s = float(connector.get("chunked_admission_timeout_s", 300))
+            if connector.get("enable_chunked_transfer") and age_s >= timeout_s:
+                raise ValueError(
+                    f"ATOM_SCHED_SHORTEST_FIRST_AGE_S ({age_s:g}) must be below "
+                    f"chunked_admission_timeout_s ({timeout_s:g}): the connector "
+                    "would abort a long prompt before the sort lets it pass"
+                )
         if config.parallel_config.data_parallel_size > 1:
             # The sort runs before the delayer reads the queue, so it would
             # change what a rank reports to the group.
