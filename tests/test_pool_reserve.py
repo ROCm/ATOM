@@ -253,6 +253,15 @@ def test_the_lookahead_of_a_draft_is_reserved(make):
     assert b.run(seq, other) == [23, 0]
 
 
+def test_a_prompt_that_fits_no_pool_with_its_lookahead_is_rejected(make):
+    """It would reserve never, and keep those behind it from reserving."""
+    _, b = make()
+    b.sched.draft_lookahead = b.bm.draft_lookahead = 1
+    b.sched.add(request(1, POOL))
+    b.sched.add(seq := request(2, 4))
+    assert b.run(seq) == [0]
+
+
 def test_a_clear_by_the_connector_ends_a_walk_before_it(make):
     """A weight update clears the pool itself; refused, serving goes on without
     `clear_cache`. A request that found no room before must not hold those blocks."""
