@@ -987,13 +987,12 @@ def test_a_recapture_votes_before_every_pass_that_runs_collectives(
 
     # The token graphs: the same, a vote before each of a bucket's two passes.
     world = _World()
-    monkeypatch.setattr(
-        model_runner, "envs", SimpleNamespace(ATOM_TOKEN_GRAPH_SIZES=(64, 32))
-    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (0, 0))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 0)
     runner = _prefill_runner(
         model_runner, monkeypatch, group=world.group, agree=world.group_agree
     )
-    runner.warmup_max_tokens = lambda: 128
+    runner.prefill_token_buckets = lambda: [64, 32]
     runner.attn_metadata_builder.build_for_token_graph_capture = object()
 
     model_runner.ModelRunner._record_tr_graphs(runner)
