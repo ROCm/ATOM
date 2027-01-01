@@ -163,33 +163,60 @@ are validated and source ownership acquired before any host write.
 CPU preparation and successful GPU publication have separate revisions.
 Prefill can prepare CPU slots without uploading a table. Publication reuses the
 GPU table only when its destination, prepared revision and requested row count
-match. A table whose buffer is at most `WHOLE_PREFIX_BYTES` (4 MiB), or whose
-rows are not whole 16-byte words, is a plain `BlockTableState` and always goes
-up whole. A larger buffer gets a `TrackedBlockTableState`, which runs the same
-plain code while untracked: at a count whose prefix fits in 4 MiB, on a step
-whose prepare wrote nothing, on a busy step (its prepare changed more than half
-of the published rows) and for a group that is not packed. Above 4 MiB it
-counts the rows each prepare writes; any other step enters the tracking, from
-unknown, so that first stage sends every row at full width. Tracked, a step
-sends only the rows the destination does not hold, each only as wide as its
-pages and the destination's old nonzero bound need (`_row_plan`); a busy step,
-a step at a small count (a prefill staging the same buffer) or a plan covering
-more than half of the rows goes up whole instead, and the rows sent stay
-recorded either way, so the next step can plan. Eight busy steps in a row, or
-eight small stages in a row, leave the tracking; a whole copy because of a wide
-plan counts as neither. A stage into a group that is not packed, or a direct
-`publish()`, stops the tracking at once. The transport also copies whole a
-member that is the group's only active one. Provided the table is not prepared
-again between its stage and the publish, the destination ends byte-identical to
-a whole-prefix copy. A tracked stage whose plan was fixed at stage time (rows to
-send, or none found) makes its publish raise `PublicationError` if the table is
-prepared again before it; a whole-prefix stage uploads the host as it stands
-then and records nothing; a stage of an unchanged table (same revision and count
-as its last publish) uploads and checks nothing. Rows a failed or interrupted
-publish covered are unknown until a later publish succeeds and are sent again; a
-new destination gets every row at full width. A combined group omits an
-unchanged table but consumers retain its GPU view. Failed publication never
-marks the new revision as published.
+match. A table whose buffer is at most its plain prefix bound, or whose rows
+are not whole 16-byte words, is a plain `BlockTableState` and always goes up
+whole. Within the fitted byte-budget domain (ROCm `gfx950`, `gfx1250`, and
+`gfx1250-strict`, matched via AITER's `get_gfx_runtime()` and
+`is_gfx1250_family()`, for tables up to `256` rows and `8192` int32 columns),
+that bound is `WHOLE_PREFIX_BYTES` (1 MiB, a chosen hysteresis bound above the
+512 KiB savings floor: a 1-row plan passes from just above 512 KiB, while a
+plan at the 0.5 fraction ceiling needs at least 2.5 MiB because of the 1.6x
+slope). Buffers in `(1, 4]` MiB inside that domain (for example `160 x 4096`
+int32 = 2.5 MiB) therefore use `TrackedBlockTableState` and precompile
+`scatter_packed_rows` in `PackedCopy.create`. Outside that domain (e.g.
+`gfx942`, non-CUDA buffers, or wider/taller tables), tables keep the legacy
+`LEGACY_WHOLE_PREFIX_BYTES` (4 MiB) bound and the row-count gate
+(`PLAN_MAX_CHANGED_FRACTION * count`). A larger buffer gets a
+`TrackedBlockTableState`, which runs the same plain code while untracked: at a
+count within its plain prefix bound, on a step whose prepare wrote nothing, on
+a busy step, and for a group that is not packed. Within the byte-budget domain,
+a candidate byte count `bytes_planned` passes when both
+`bytes_planned <= PLAN_MAX_CHANGED_FRACTION * whole_bytes` (`0.5`) and
+`whole_bytes - PLAN_BYTE_COST_FACTOR * bytes_planned >= MIN_PLAN_SAVED_BYTES`
+(`1.6` and `512 KiB`), evaluated via a precomputed per-count integer limit.
+`stage()` applies this limit to its busy-step estimate
+`changed * active_row_bytes` (16-byte-aligned `max_length` from `prepare()`
+when `count <= zero_to`, or full row width when `count > zero_to`), whereas
+`_stage_tracked()` re-checks the actual `RowPlan` bytes `len(rows) * row_bytes`
+(where `row_bytes` also covers the destination's old nonzero `gpu_bound`);
+outside the byte-budget domain, `stage()` and `_stage_tracked()` compare row
+counts against `0.5 * count`. Above the plain bound it counts the rows each
+prepare writes (reusing `prepare`'s `max_length` in O(1)); any other step
+enters the tracking, from unknown, so that first stage sends every row at full
+width. Tracked, a step sends only the rows the destination does not hold, each
+only as wide as its pages and the destination's old nonzero bound need
+(`_row_plan`); a busy step, a step at a small count (a prefill staging the same
+buffer) or a plan exceeding its budget goes up whole instead, and the rows sent
+stay recorded either way, so the next step can plan. Gating on transfer bytes
+within the fitted domain lets narrow active-context batches (e.g. 4K-64K
+context in a 128K table) keep using `RowPlan` even when 65%-100% of rows
+change per step, while full-width high churn still falls back to whole-prefix
+copies to avoid CPU `gather_rows` overhead. Eight busy steps in a row, or
+eight small stages in a row, leave the tracking; a whole copy because of a
+wide plan counts as neither. A stage into a group that is not packed, or a
+direct `publish()`, stops the tracking at once.
+The transport also copies whole a member that is the group's only active one.
+Provided the table is not prepared again between its stage and the publish, the
+destination ends byte-identical to a whole-prefix copy. A tracked stage whose
+plan was fixed at stage time (rows to send, or none found) makes its publish
+raise `PublicationError` if the table is prepared again before it; a
+whole-prefix stage uploads the host as it stands then and records nothing; a
+stage of an unchanged table (same revision and count as its last publish)
+uploads and checks nothing. Rows a failed or interrupted publish covered are
+unknown until a later publish succeeds and are sent again; a new destination
+gets every row at full width. A combined group omits an unchanged table but
+consumers retain its GPU view. Failed publication never marks the new revision
+as published.
 Padding, TBO slices and capture table preparation use the same state. Direct
 writes to the CPU/GPU table outside these entry points invalidate this contract.
 

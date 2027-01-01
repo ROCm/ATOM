@@ -185,12 +185,16 @@ class PackedCopy:
         result.planned_prefixes = {}
         result.row_launch = scatter_packed_rows
         result.row_kernel = None
-        from atom.utils.block_tables import WHOLE_PREFIX_BYTES
+        from atom.utils.block_tables import whole_prefix_bytes
 
-        if any(
-            rows and b.capacity * b.bytes_per_count > WHOLE_PREFIX_BYTES
-            for b, rows in zip(members, result.row_members)
-        ):
+        can_plan = False
+        for b, rows in zip(members, result.row_members):
+            if rows and b.capacity * b.bytes_per_count > whole_prefix_bytes(
+                *b.source.shape, device
+            ):
+                can_plan = True
+                break
+        if can_plan:
             # A member that can take plans: compile the planned kernel now, not
             # on the first planned publish mid-serving. Over an all-zero header
             # every member is an empty prefix, so it stores nothing.
