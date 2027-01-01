@@ -1810,6 +1810,7 @@ def _budgeted_runner(
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
         keeps_request_state=lambda: keeps_request_state,
+        kv_bound_bytes=lambda: 0,
     )
 
     def profile(runner):
@@ -1924,6 +1925,21 @@ def test_get_num_blocks_reports_a_deferred_producer_keeps_request_state(
     assert result["state_transfer_slots"] == slots
     assert (runner._final_chunk_ready == {}) is keeps
     assert result["keeps_request_state"] is keeps
+
+
+@pytest.mark.parametrize("utilization", [0.9, 2.0])  # the budget, free memory
+def test_what_binds_beside_the_kv_pool_is_left_free(
+    monkeypatch, runner_module, utilization
+):
+    setup = {"paged_state": False, "daemon_extra_gib": 0, "keeps_request_state": False}
+    blocks = []
+    for bound_gib in (0, 3):  # a block is 1 GiB
+        runner, _ = _budgeted_runner(monkeypatch, runner_module, **setup)
+        runner.config.gpu_memory_utilization = utilization
+        bound = bound_gib << 30
+        runner.attn_metadata_builder.kv_bound_bytes = lambda bound=bound: bound
+        blocks.append(runner.get_num_blocks()["num_kvcache_blocks"])
+    assert blocks[1] == blocks[0] - 3 > 0
 
 
 def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_module):
