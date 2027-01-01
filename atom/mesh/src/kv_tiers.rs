@@ -8,12 +8,15 @@
 //! context is built (`policies::KvTiers`), and `effective_cached` is the one score of the
 //! two. Another tier is a field of each, and its term in the score.
 //!
-//! Two policies read the tiers, and not alike:
-//! - `cache_aware` routes by the weighted score, `effective_cached`: the device tokens,
-//!   the tokens the engine will copy in from its share group at `--kv-share-weight`, and
-//!   the tokens it will load from its store at `--kv-storage-weight`.
-//! - `agentic` reads the device component alone (`TieredHit::device`, from the index):
-//!   neither weight changes where it places a request.
+//! Two policies read the tiers by the weighted score, `effective_cached`, and not alike:
+//! - `cache_aware` holds the score's share of the prompt against `cache_threshold`: the
+//!   device tokens, the tokens the engine will copy in from its share group at
+//!   `--kv-share-weight`, and the tokens it will load from its store at
+//!   `--kv-storage-weight`.
+//! - `agentic` credits a worker the score in its cost, to the nearest token, with its
+//!   share group counting for nothing: `--kv-share-weight` does not change where it
+//!   places a request. It charges the worker it selects what that one computes: the
+//!   prompt less the tokens of the tiers it counts (`TieredHit::cached`).
 
 /// What the router knows of a prompt's leading tokens at one worker, by the tier its
 /// engine will take them from. Each tier holds the tokens past those of the tiers before
@@ -28,9 +31,10 @@ pub(crate) struct TieredHit {
     /// pools of its share group: the blocks the other pools hold in a row past its own,
     /// and the blocks of its own that follow them.
     pub shared: u32,
-    /// The tokens its engine will load from the store it reads. A store that counts for
-    /// nothing is not asked, and this is `Some(0)` whatever it holds; None when the store
-    /// was asked and did not answer.
+    /// The tokens its engine will load from the stores it reads: what the first of them
+    /// that adds to its device gives it. Stores that count for nothing are not asked, and
+    /// this is `Some(0)` whatever they hold; None where a store that could add to its
+    /// device gave no answer, and none before it adds.
     pub stored: Option<u32>,
 }
 
@@ -43,7 +47,8 @@ impl TieredHit {
 
     /// Every tier's tokens: what the worker's engine will report cached where every tier
     /// counts, and less than that by what it takes from a tier that counts for nothing.
-    /// None when the store it reads was asked and did not answer.
+    /// None where a store it reads that could add to its device gave no answer, and none
+    /// before it adds.
     pub(crate) fn cached(&self) -> Option<u32> {
         Some(self.on_device() + self.stored?)
     }
@@ -70,8 +75,10 @@ impl Default for TierWeights {
 }
 
 /// What `hit` is worth in tokens on the device: each tier's tokens at what `weights` counts
-/// one of them for, a store that did not answer adding none. Over the prompt's tokens, it
-/// is the match rate `cache_aware` holds against `cache_threshold`.
+/// one of them for, the stores adding none where what the engine will load from them is
+/// not known (`TieredHit::stored`). Over the prompt's tokens, it is the match rate
+/// `cache_aware` holds against `cache_threshold`; to the nearest token, it is what
+/// `agentic`'s cost credits the worker.
 pub(crate) fn effective_cached(hit: &TieredHit, weights: &TierWeights) -> f64 {
     f64::from(hit.device)
         + weights.shared * f64::from(hit.shared)

@@ -107,8 +107,8 @@ Defaults are the CLI defaults.
 | `power_of_two` | `single_worker` | The only healthy candidate. | |
 | | `token_load` | The lower of two random workers by the load the load monitor last sampled from each: tokens for SGLang, requests for ATOM and vLLM. A sampled request count (ATOM, vLLM) is held to at least this router's own in-flight requests on that worker; SGLang's token count is compared as sampled. | |
 | | `request_load` | The same by active requests, when either worker has no sampled load. | |
-| `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. | ratio |
-| | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. | ratio |
+| `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. A request with a vLLM `cache_salt` is matched to the texts of its salt alone. | ratio |
+| | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. So goes a request a vLLM engine reads no cached block for (prompt logprobs), whose match is not looked for. | ratio |
 | | `imbalanced` | The max minus min load exceeds `--balance-abs-threshold` (64) and the max exceeds `--balance-rel-threshold` (1.5) times the min: the least-loaded worker, without a tree lookup. | |
 | | `no_tree` | No tree for the model and pool: a random healthy worker. | |
 | | `kv_affinity` | With `--kv-events`: the worker with the largest match rate over the KV tiers (its device cache, and its store at `--kv-storage-weight` per token), above the threshold, then the least loaded, at equal load one at random. | ratio |
@@ -119,13 +119,13 @@ Defaults are the CLI defaults.
 | | `no_tokens` | The request has no tokens: no worker. | |
 | `dp_sticky` | `hit`, `new`, `inherit`, `rebind`, `expired`, `rebalance` | See [session affinity](#session-affinity). | |
 | | `no_session` | No session key: the least-loaded worker (in a prefill pool, the least prefill load). | |
-| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
-| | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
-| | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
-| | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
+| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); by the KV event index it is credited the most, what its engine will load from its store counted at `--kv-storage-weight`. | ratio, estimate unless a store the worker reads that could add to its device gave no answer, and none before it adds |
+| | `relocate` | The lowest cost, though the index credits another worker more: that worker's queue outweighs the reuse, whatever the selected worker loads. | ratio, estimate when the index knows the worker, unless a store it reads that could add to its device gave no answer, and none before it adds |
+| | `miss` | The lowest cost; no candidate holds anything that counts, on its device or in its store. | ratio, estimate when the index knows the worker, unless a store it reads that could add to its device gave no answer, and none before it adds |
+| | `text_hit` | The request cannot match the index (no tokens, media, a vLLM `cache_salt`, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree; a request with a `cache_salt` is matched to the texts of its salt alone. | ratio, estimate |
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
-| | `unmatched` | Neither tokens nor text: the lowest cost by load. | |
+| | `unmatched` | Neither tokens nor text, or a request a vLLM engine reads no cached block for (prompt logprobs), which is credited nothing: the lowest cost by load. | |
 | `least_load` | `least_load` | PD decode only, by `--least-load-order`. `tokens` (default): the lowest `mesh_worker_decode_kv_tokens` plus `--agentic-request-token-equivalent` (512) per in-flight request. `requests`: the fewest in-flight requests, then the lowest `mesh_worker_decode_kv_tokens` among workers with equal counts. Under either order, while this request or a healthy candidate's in-flight request has no token count, the gauge is left out: the fewest in-flight requests, and the first of the workers that tie. | |
 
 ## Reading the values
@@ -339,14 +339,23 @@ event index, short of the block of the prompt's last token, which the engine
 always computes. `kv_shared` decisions add what the engine will copy in from
 the device pools of its share group, which it reports cached as well. With
 `--kv-storage-weight`, they add what the engine will load from the Mooncake
-Store the worker reads, by ATOM's load rule. When that store does not answer,
-the match rate leaves the store out and the decision has no estimate. The
+Store the worker reads, by ATOM's load rule or, of a declared store, by that of
+vLLM's connector, whose loads a vLLM engine reports cached too. Where a store
+the selected worker reads that could add to its device gave no answer, and none
+before it adds, the match rate leaves the worker's stores out and the decision
+has no estimate. The
 router drops the estimate when it sends the prompt to a different worker than
 the policy chose, because DP ranks keep separate KV caches; under
 `--atom-pd-rank-mapping-policy idx2idx` that takes a health or membership change
 between planning and reservation.
 `kind="actual"` repeats the engine count for exactly those requests, so
 `estimated` and `actual` compare like for like.
+`agentic` estimates what the selected worker holds on its device and loads
+from its store, at one token each whatever the store's weight: the weight
+ranks the workers, and an engine reports a token it loaded cached like any
+other. Where a store the selected worker reads that could add to its device gave
+no answer, and none before it adds, the decision has no estimate, as
+`cache_aware`'s.
 
 On the tree's branches, the two differ because the ratio counts characters
 while the engine counts tokens in blocks, and the tree does not see engine
@@ -361,12 +370,16 @@ negative one means the engine reused more than predicted.
 
 ### Store lookups
 
-With `--kv-storage-weight` above 0, `cache_aware` asks each Mooncake Store its
-candidate workers read what it holds of the prompt, by ATOM's keys, before
-choosing. `result` says how a lookup ended:
+With `--kv-storage-weight` above 0, `cache_aware` and `agentic` ask each Mooncake
+Store their candidate workers read what it holds of the prompt, before choosing:
+by ATOM's keys of a store its workers report, and by the keys of vLLM's Mooncake
+Store connector of one declared with `--kv-storage-source`. `result` says how a
+lookup ended:
 
 - `skipped`: not asked, as the engine would load nothing past the device
-  cache's hit even if the store held the whole prompt.
+  cache's hit even if the store held every block of the prompt that has a key.
+  A prompt shorter than a block and the lookahead tokens of its key rule has
+  none, nor has one with a token id an engine cannot hold.
 - `hit` or `miss`: the pools' answers say the store holds the prompt's first
   chunks, or not its first one.
 - `timeout`: a request to the pools was still out at
@@ -377,7 +390,9 @@ choosing. `result` says how a lookup ended:
   the store's breaker; after 10 s one lookup probes the store again.
 - `overloaded`: not asked, as its requests would take the store's lookups past
   256 requests out to its pools.
-- `unreadable`: not asked, as the store failed ATOM's chain check.
+- `unreadable`: not asked, as the store failed ATOM's chain check. A declared
+  store has no such check: keys the router computes otherwise than the engines
+  show as `miss` on prompts the engines have stored.
 
 A lookup without an answer gives the workers that read the store no store hit.
 

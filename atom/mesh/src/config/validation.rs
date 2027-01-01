@@ -425,6 +425,24 @@ impl ConfigValidator {
             });
         }
 
+        let mut ids = std::collections::BTreeSet::new();
+        for source in &config.kv_storage_sources {
+            let refused = |reason: String| ConfigError::InvalidValue {
+                field: "kv_storage_sources".to_string(),
+                value: source.id.clone(),
+                reason,
+            };
+            source.check().map_err(refused)?;
+            if !ids.insert(&source.id) {
+                return Err(refused("Two stores have this id".to_string()));
+            }
+            if !config.kv_events {
+                return Err(refused(
+                    "A declared store is read with kv_events (--kv-events)".to_string(),
+                ));
+            }
+        }
+
         for (field, weight) in [
             ("kv_storage_weight", config.kv_storage_weight),
             ("kv_share_weight", config.kv_share_weight),
@@ -819,6 +837,44 @@ mod tests {
             error.to_string().contains("kv_storage_deadline_ms"),
             "{error}"
         );
+    }
+
+    /// A declared store the router could not read fails validation, also in a config
+    /// that was not made from `--kv-storage-source`, whose parser refuses one first.
+    #[test]
+    fn kv_storage_sources_must_pass_their_check() {
+        let source = |id: &str, readers: &[&str]| -> crate::kv_storage::StorageSourceConfig {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "model": "m",
+                "backend": {"mooncake_admin": ["http://10.0.0.9:20472"]},
+                "key_rule": {"vllm_block": {
+                    "key_prefix": "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
+                    "seed": "0",
+                    "hash_block_size": 8,
+                    "block_size": 128,
+                }},
+                "readers": readers,
+            }))
+            .unwrap()
+        };
+        let with = |source| RouterConfig {
+            kv_events: true,
+            kv_storage_sources: vec![source],
+            ..Default::default()
+        };
+        let read = source("p-store", &["http://10.0.0.5:*"]);
+        with(read).validate().unwrap();
+        for (refused, why) in [
+            (source("p-store", &[]), "readers must list"),
+            (source("", &["http://10.0.0.5:*"]), "id must hold"),
+        ] {
+            let error = with(refused).validate().unwrap_err().to_string();
+            assert!(
+                error.contains("kv_storage_sources") && error.contains(why),
+                "{error}"
+            );
+        }
     }
 
     #[test]
