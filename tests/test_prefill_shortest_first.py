@@ -880,3 +880,11 @@ def test_a_prompt_cached_in_hbm_and_tier_still_starts_its_load(
             break
     assert bm.can_allocate(again, record=False) > 0
     assert again.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_the_lmcache_shells_pass_chunk_size_on():
+    """The order sizes what a load would move with it."""
+    for shell in (LMCacheOffloadConnectorScheduler, LMCacheMPConnectorScheduler):
+        outer = shell.__new__(shell)
+        outer._impl = SimpleNamespace(chunk_size=256)
+        assert outer.chunk_size == 256

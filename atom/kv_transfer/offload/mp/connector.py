@@ -198,6 +198,10 @@ class LMCacheMPConnectorScheduler(KVConnectorSchedulerBase):
         if callable(prefetch):
             prefetch(seqs)
 
+    @property
+    def chunk_size(self) -> int:
+        return 0 if self._impl is None else self._impl.chunk_size
+
     def lookup_ready(self, seq: Any) -> bool:
         return self._require_impl().lookup_ready(seq)
 
