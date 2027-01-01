@@ -268,6 +268,20 @@ def test_a_master_without_lasthit_finds_no_image(monkeypatch, clock):
     assert lookup.take_found_images("L") == []
 
 
+@pytest.mark.parametrize("error", [RuntimeError, TypeError])
+def test_a_failed_image_probe_keeps_the_kv_hit(monkeypatch, clock, error):
+    lookup = _lookup(monkeypatch, clock, on=True)
+    master = lookup._pools[0].client
+    _fill(master)
+
+    def fail(*_):
+        raise error("no LastHitOnly")
+
+    master.probe = fail
+    assert lookup.lookup(SEQ, "L") == 48
+    assert lookup.take_found_images("L") == []
+
+
 def _split(lookup):
     """Holder r's parts and rank r's chunks in pool r, as each NIC puts them."""
     for rank, pool in enumerate(lookup._pools):

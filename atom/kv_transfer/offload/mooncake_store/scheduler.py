@@ -169,8 +169,9 @@ class _StoreLookup(StoreLookupBase):
                 pool.executor = DaemonExecutor(f"mooncake-store-lookup-{index}")
         # Per pool master: when its next warning may be logged.
         self._warnings = LookupWarnings("Mooncake Store offload")
-        # A state tier's images, asked in the same RPC as the chunks
-        # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
+        # A state tier's images (`state_tier.StoreImageProbe`), asked in the
+        # same RPC as the chunks, or apart after the hit with
+        # ATOM_STORE_IMAGE_PROBE_LASTHIT; found ones kept by lookup id.
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         # An engine with the SWA tails of Muse Spark's hybrid layout asks for
@@ -344,7 +345,8 @@ class _StoreLookup(StoreLookupBase):
            and no lease mode, which leaves the keys' lease deadlines -- the
            master's eviction order -- as they were. The hit is computed from
            that answer exactly as `lookup` does. Then only every rank's chunks
-           ``[0, hit)`` (and the state images, and the SWA tails at the chunk
+           ``[0, hit)`` (and the state images unless
+           ``ATOM_STORE_IMAGE_PROBE_LASTHIT`` asks them apart, and the SWA tails at the chunk
            boundaries up to the hit) are asked with the leasing
            ``batch_is_exist``, which grants the read lease the load relies
            on; a chunk lost between the two calls shortens the hit, never
@@ -601,7 +603,8 @@ class _StoreLookup(StoreLookupBase):
         for pool in pools:
             try:
                 codes = pool.client.probe(image_keys, policy, holders)
-            except Exception as exc:  # noqa: BLE001  # its images are not found
+            # TypeError: a binding without the policy argument.
+            except (RuntimeError, ValueError, OSError, TypeError) as exc:
                 self._warn(
                     pool,
                     "the Store pool at %s failed a state image probe",
