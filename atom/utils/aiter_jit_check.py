@@ -16,8 +16,11 @@ its arrival: a module built before a pull brought in a commit made earlier than 
 build is not reported (file mtimes would catch it, but would flag every module of a
 JIT dir older than a fresh clone). A clean source whose mtime is older than its commit
 (built, then committed; a shallow update that left it alone) is dated by that mtime.
+In a shallow clone, the oldest commit also holds files it did not change: such a file
+is dated by its mtime where that is older than the module, and otherwise has no date.
 Read-only: only the build entries' `srcs` are evaluated, nothing is rebuilt, moved or
-changed. An AITER without a git checkout (installed in an image) is not checked. A
+changed. An AITER without a git checkout of its own (installed in an image, or in
+another repository) is not checked. A
 module with a source git cannot date (git-ignored, in a submodule such as
 composable_kernel, or outside the checkout), or whose build runs a generator
 (``blob_gen_cmd``), whose output is not dated, is reported when a dated source shows
@@ -102,12 +105,18 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
     if not modules:
         return [], 0, len(sos)
     try:
-        top = _git(root, ["rev-parse", "--show-toplevel"], deadline)
-        if top is None:  # no git checkout: nothing to compare with
+        out = _git(
+            root, ["rev-parse", "--show-toplevel", "--is-shallow-repository"], deadline
+        )
+        top = os.path.realpath(root)
+        # no git checkout, or AITER inside another one (an installed package):
+        # nothing to compare with
+        if out is None or os.path.realpath(out.splitlines()[0]) != top:
             return [], 0, len(sos)
-        top = os.path.realpath(top.strip())
+        shallow = out.splitlines()[1:] == ["true"]
         # a path outside the checkout would fail the one `git log` for all of them;
-        # git has no date for it, so its module is not checked
+        # git has no date for it, so its module is checked only when a dated source
+        # shows it stale
         every = sorted(
             {p for _, ps in modules.values() for p in ps if p.startswith(top + os.sep)}
         )
@@ -115,7 +124,7 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
             return [], 0, len(sos)
         # newest commit time of each path (a file, or a directory: any file under it)
         log = _git(
-            root, ["log", "--format=%x00%ct", "--name-only", "--", *every], deadline
+            root, ["log", "--format=%x00%ct %P", "--name-only", "--", *every], deadline
         )
         status = _git(
             root,
@@ -128,21 +137,28 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
         return [], 0, len(sos)
     committed = {}
     for entry in log.split("\0")[1:]:
-        when, *files = entry.split("\n")
+        head, *files = entry.split("\n")
+        when, _, parents = head.partition(" ")
         for f in files:
             if f and f not in committed:
-                committed[f] = int(when)
+                # a shallow clone's oldest commit lists files it did not change: None
+                committed[f] = int(when) if parents or not shallow else None
     changed = {line[3:].strip() for line in status.splitlines() if len(line) > 3}
 
-    def newest(path):
+    def newest(path, built):
         rel = os.path.relpath(path, top)
         times = []
         for f, t in committed.items():
             if f == rel or f.startswith(rel + "/"):
                 p = os.path.join(top, f)
+                m = os.path.getmtime(p) if os.path.isfile(p) else None
+                if t is None:  # its last change is older than the clone: date unknown
+                    if m is None or (m > built and f not in changed):
+                        return None
+                    t = m  # older than the build, or modified: by its mtime
                 # on disk: its mtime where older (built, then committed, even in part;
                 # a modified file is thus dated by its mtime alone); deleted: its commit
-                times.append(min(t, os.path.getmtime(p)) if os.path.isfile(p) else t)
+                times.append(t if m is None else min(t, m))
         dirty = [f for f in changed if f == rel or f.startswith(rel + "/")]
         times += [
             os.path.getmtime(os.path.join(top, f))
@@ -153,9 +169,9 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
 
     stale, checked = [], 0
     for name, (so, paths) in modules.items():
-        times = [newest(p) for p in paths]
-        dated = [t for t in times if t is not None]
-        built, latest = os.path.getmtime(so), max(dated, default=0)
+        built = os.path.getmtime(so)
+        times = [newest(p, built) for p in paths]
+        latest = max([t for t in times if t is not None], default=0)
         if latest > built:
             stale.append((name, built, latest))
         # a source git has no date for (ignored, in a submodule or outside), or a

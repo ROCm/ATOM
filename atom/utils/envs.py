@@ -2193,15 +2193,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # predict loads with it and check it against an LMCache MP server's chunk
     # at registration.
     "LMCACHE_CHUNK_SIZE": lambda: _int_env("LMCACHE_CHUNK_SIZE", 256),
-    # Native ATOM serving only (ModelRunner; not vLLM / SGLang / RTP-LLM plugin mode
-    # or the diffusion server). At start, the first device's process of each server on
-    # a machine warns about every AITER JIT module (module_*.so in AITER_JIT_DIR) older
-    # than its sources (the files its build lists and the headers they include from
-    # their directories) in the AITER git checkout (their last commit, or mtime where
-    # uncommitted or older; a module with an undated source or a generator is checked
-    # only when a dated source shows it stale): AITER reuses a built module whatever
-    # its sources, so such a module may run old code silently
-    # (utils/aiter_jit_check.py). Read-only, a 10 s budget; on by default, 0 skips it.
+    # Native ATOM serving only (ModelRunner; not vLLM / SGLang / RTP-LLM plugin mode,
+    # the diffusion server or the encoder-only server). At start, the first device's
+    # process of each server on a machine warns about every AITER JIT module
+    # (module_*.so in AITER_JIT_DIR) older than its sources (the files its build lists
+    # and the headers they include from their directories) in the AITER git checkout
+    # (their last commit, or mtime where uncommitted or older; a module with an undated
+    # source or a generator is checked only when a dated source shows it stale): AITER
+    # reuses a built module whatever its sources, so such a module may run old code
+    # silently (utils/aiter_jit_check.py). Read-only, a 10 s budget; on by default, 0
+    # skips it.
     "ATOM_CHECK_AITER_JIT": lambda: _flag_env("ATOM_CHECK_AITER_JIT", "1"),
 }
 

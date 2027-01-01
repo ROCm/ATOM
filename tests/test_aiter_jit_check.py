@@ -80,10 +80,8 @@ def test_stale_modules(tmp_path, caplog):
     for name in ("module_old", "module_new"):
         _built(jit, name, T + 2500)
     assert _stale(jit, root, srcs)[0] == [(n, T + 3000) for n, _ in both]
-    os.utime(src, (T + 2400,) * 2)
-    assert _stale(jit, root, srcs) == ([], 2, 3)
-    # a source outside the checkout: reported if a dated one shows it stale, else
-    # not checked
+    os.utime(src, (T + 2400,) * 2)  # older than the builds: module_old not stale
+    # a source outside the checkout: not checked, unless a dated one shows it stale
     out = srcs | {n: [str(src), str(outside)] for n in ("module_u", "module_new")}
     assert _stale(jit, root, out) == ([("module_u", T + 2400)], 2, 3)
     assert _stale(jit, root, {"module_old": [str(outside)]}) == ([], 0, 3)
@@ -114,14 +112,15 @@ def test_a_directory_source_is_dated_by_the_files_under_it(tmp_path):
     # a committed file deleted from the working tree: dated by the others
     (op / "a.cu").unlink()
     assert _stale(jit, root, srcs)[0] == [("module_op", T + 3000)]
-    # a wholly untracked directory: by the files under it, edited in place after
-    # the build, not by the directory's own mtime
+    # a wholly untracked directory: by its files' mtimes, not the directory's own
     new.mkdir()
     (new / "a.cu").write_text("a")
     os.utime(new / "a.cu", (T + 5000,) * 2)
     os.utime(new, (T + 3000,) * 2)
     _built(jit, "module_op", T + 4000)
     assert _stale(jit, root, {"module_op": [str(new)]})[0] == [("module_op", T + 5000)]
+    # AITER untracked inside another repository (an installed package): not checked
+    assert _stale(jit, new, {"module_op": [str(new / "a.cu")]}) == ([], 0, 1)
 
 
 def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
@@ -144,6 +143,28 @@ def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
     os.utime(src, (T + 3500,) * 2)
     _built(jit, "module_op", T + 4000)
     assert _stale(jit, root, {"module_op": [str(src)]}) == ([], 1, 1)
+
+
+def test_a_shallow_clone_dates_a_file_from_its_oldest_commit_by_mtime(tmp_path):
+    # its one commit holds a.cu and c.cu unchanged, and b.cu changed after the builds
+    up, jit = _checkout(tmp_path, {"a.cu": "a", "b.cu": "b", "c.cu": "c"})
+    (up / "b.cu").write_text("B")
+    _commit(up, when=T + 2000)
+    root = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", "--depth=1", f"file://{up}", str(root))
+    srcs = {f"module_{f}": [str(root / f"{f}.cu")] for f in "abc"}
+    for name in srcs:
+        _built(jit, name, T + 1000)
+    assert _stale(jit, root, srcs) == ([], 0, 3)  # mtimes newer than the builds
+    # an mtime older than the build dates it; edited: its mtime; deleted: no date
+    os.utime(root / "a.cu", (T,) * 2)
+    (root / "b.cu").write_text("BB")
+    os.utime(root / "b.cu", (T + 4000,) * 2)
+    (root / "c.cu").unlink()
+    assert _stale(jit, root, srcs) == ([("module_b", T + 4000)], 2, 3)
+    _commit(root, when=T + 3000)  # a later commit is dated
+    later = [("module_b", T + 3000), ("module_c", T + 3000)]
+    assert _stale(jit, root, srcs) == (later, 3, 3)
 
 
 def test_a_module_with_a_source_git_cannot_date_is_not_checked(tmp_path):
@@ -188,22 +209,19 @@ def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(aiter_jit_check.subprocess, "run", run)
     assert _stale(jit, root, srcs, budget=5) == ([], 0, 1)
     assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
-    # a budget the listing spent: no git call at all
-    timeouts.clear()
+    # a budget the listing spent: no git call at all (the one above only)
     slow = lambda n: time.sleep(0.05) or srcs.get(n)
-    assert _stale(jit, root, slow, budget=0.01) == ([], 0, 1) and timeouts == []
+    assert _stale(jit, root, slow, budget=0.01) == ([], 0, 1) and len(timeouts) == 1
 
 
 def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
     caplog.set_level(logging.DEBUG, logger="atom")
-    skipped = (logging.DEBUG, "AITER JIT check skipped", AttributeError)
     no_local_rank = ns(pipeline_parallel_size=1, parallel_config=ns())
     no_local_rank.parallel_config.pipeline_parallel_rank = 0
     for config in (ns(parallel_config=ns(data_parallel_rank_local=0)), no_local_rank):
-        caplog.clear()
         assert check_aiter_jit(config, 0) == []
-        (r,) = caplog.records
-        assert (r.levelno, r.getMessage(), r.exc_info[0]) == skipped
+    got = [(r.levelno, r.getMessage(), r.exc_info[0]) for r in caplog.records]
+    assert got == [(logging.DEBUG, "AITER JIT check skipped", AttributeError)] * 2
 
 
 def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, caplog):
