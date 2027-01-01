@@ -20,7 +20,12 @@ from torch import nn
 from atom.config import get_current_atom_config
 from atom.utils import envs, mark_spliting_op
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region
+from atom.utils.region_graph import (
+    eager_region,
+    on_scheduled_rows,
+    prefill_token_graph_capture,
+    scheduled_rows,
+)
 from atom.utils.selector import Family, get_attn_backend
 
 from .attention_mla import MLAAttention, MLAModules, _mla_output_width
@@ -1172,7 +1177,9 @@ def unified_attention_with_output_base(
 ) -> torch.Tensor:
     """The attention: an MLA layer's prefill split on a prefill token-graph
     recording and the warmup forward before it
-    (`MLAAttention.records_prefill_split`); otherwise one TR-graph break
+    (`MLAAttention.records_prefill_split`), or there, for an MLA layer that
+    takes none, a break that replays on the live rows
+    (`_attention_live_rows`); otherwise one TR-graph break
     (`_attention_region`) on a recording or inside a graph capture, and a
     plain call when nothing records -- a drafter's eager step under a replay
     included, where no recorder exists and the region would run it the same."""
@@ -1184,6 +1191,10 @@ def unified_attention_with_output_base(
         impl = atom_config.compilation_config.static_forward_context[layer_name].impl
         if isinstance(impl, MLAAttention) and impl.records_prefill_split():
             return impl.forward_prefill_split(q, q_scale, k, v, positions, layer_name)
+        if prefill_token_graph_capture():
+            return _attention_live_region(
+                q, q_scale, k, v, positions, layer_name, use_mla, qkv
+            )
     return _attention_region(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
 
 
@@ -1223,8 +1234,53 @@ def _attention(
         )
 
 
+def _attention_live_rows(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    positions: torch.Tensor,
+    layer_name: str,
+    use_mla: bool,
+    qkv: torch.Tensor,
+) -> torch.Tensor:
+    """`_attention` for an MLA layer's prefill recording that takes no split
+    (a sparse one, `MLAAttention.records_prefill_split`). On a padded prefill
+    replay it attends the scheduled rows alone, which is all the step's sparse
+    metadata covers; the pad rows come back zero (`on_scheduled_rows`)."""
+    fwd_ctx = get_forward_context()
+    # The capture's own forwards, a dummy run and a replay that fills its
+    # bucket attend every row.
+    if (
+        fwd_ctx.tr_graph != "replay"
+        or fwd_ctx.context.is_dummy_run
+        or scheduled_rows(q.shape[0]) == q.shape[0]
+    ):
+        return _attention(q, q_scale, k, v, positions, layer_name, use_mla, qkv)
+    # The model opts only a layer with an unscaled query in
+    # (`MLAAttention.split_prefill_recording`): a scale's layout may not cut.
+    assert q_scale is None, f"{layer_name}: a padded MLA query must be unscaled"
+    return on_scheduled_rows(
+        _attention_slots, q, k, v, layer_name, use_mla, qkv, positions=positions
+    )
+
+
+def _attention_slots(q, k, v, layer_name, use_mla, qkv, positions=None):
+    """`_attention` of an unscaled query over the rows `on_scheduled_rows`
+    hands it: the KV write takes their slots, later readers (the drafter) the
+    bucket's."""
+    metadata = get_forward_context().attn_metadata
+    slots = metadata.slot_mapping
+    metadata.slot_mapping = slots[: q.shape[0]]
+    try:
+        return _attention(q, None, k, v, positions, layer_name, use_mla, qkv)
+    finally:
+        metadata.slot_mapping = slots
+
+
 # The attention as one break in a recorded forward.
 _attention_region = eager_region()(_attention)
+_attention_live_region = eager_region()(_attention_live_rows)
 
 
 @mark_spliting_op(is_custom=True, gen_fake=attention_fp8_fake, mutates_args=["scale"])

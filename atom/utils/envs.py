@@ -400,6 +400,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_RETAIN_WAITING_PREFIX": lambda: _flag_env(
         "ATOM_SCHED_RETAIN_WAITING_PREFIX", "0"
     ),
+    # Release an earlier turn's PAGE prompt-end anchor once a deeper image on
+    # the same prompt chain is READY, instead of keeping it until the LRU
+    # reaches it. Rungs and decode images are kept. Off by default.
+    "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)
@@ -888,6 +894,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole gathered q back to token-major; this removes both. Costs a
     # group-wide q GEMM + W_K bmm per prefill token. Off by default.
     "ATOM_DCP_PREFILL_QREP": lambda: os.getenv("ATOM_DCP_PREFILL_QREP", "0") == "1",
+    # Row-parallel DSA prefill under DCP (atom/model_ops/dsa_row_parallel.py):
+    # a sparse prefill step of at least 4096 new tokens splits its rows across
+    # the DCP group: each rank scores and attends its rows with all the
+    # group's heads over the step's gathered KV (the "kv" transport's, within
+    # ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS), and one all-to-all hands each
+    # rank its heads back. Off by default. Changes numerics against the "q"
+    # transport: one softmax a row, as the "kv" transport.
+    "ATOM_DSA_ROW_PARALLEL_PREFILL": lambda: _flag_env("ATOM_DSA_ROW_PARALLEL_PREFILL"),
     # DCP sparse prefill transport. "q" gathers the group's query heads and
     # merges partials by LSE; "kv" all-gathers the step's KV rows and attends
     # this rank's own heads over the whole top-k, with no merge. "auto" takes
@@ -899,11 +913,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # DSA MTP verify decode under DCP: keep the target's native per-token MLA
+    # template in its buffers while the step's geometry repeats, instead of
+    # planning it again; the layers rewrite only its items' KV ranges.
+    # Bit-identical. Off by default: planned every step.
+    "ATOM_MLA_SPARSE_MTP_PLAN_REUSE": lambda: _flag_env(
+        "ATOM_MLA_SPARSE_MTP_PLAN_REUSE", "0"
+    ),
     # DCP sparse prefill, "q" transport: use the non-persistent fp8 gqa64 MLA
     # kernel, which needs no work metadata; a "kv" step runs the dcp=1 kernel
     # and its plan regardless. On by default; needs an aiter with ROCm/aiter#6132.
     "ATOM_DCP_SPARSE_PREFILL_NONPS": lambda: (
         os.getenv("ATOM_DCP_SPARSE_PREFILL_NONPS", "1") == "1"
+    ),
+    # DSA models under DCP: a decode step on the whole-row sparse template plans
+    # each query row as heads // 16 rows of 16 heads, so a small batch spreads
+    # over that many times the CUs. Changes accumulation order. Off by default.
+    "ATOM_MLA_DCP_DECODE_HEAD_SPLIT": lambda: _flag_env(
+        "ATOM_MLA_DCP_DECODE_HEAD_SPLIT", "0"
+    ),
+    # DSA models under DCP on gfx950 at 96/128 gathered heads: the fewest decode
+    # rows from which an FP8 step takes the whole-row sparse template. 16 by
+    # default (ROCm/ATOM#3622); Kimi-K3.1's recipe sets 1 (measured there only).
+    "ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8": lambda: (
+        _optional_int_env("ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8", min_value=1)
+        or 16
     ),
     # GLM-5.2 (glm_moe_dsa): enable the fused indexer qk-rope + fp8-quant + kv-cache
     # kernel (indexer_qk_rope_quant_and_cache), same path DeepSeek-V3.2 uses. GLM's
@@ -1885,6 +1919,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
         0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
     ),
+    # With an interval set and DP=1: the shorter interval armed instead after a
+    # prefill-only forward while at least two requests wait (capped at the
+    # interval), so a queue drains sooner. 0 (default) keeps one interval.
+    "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED", 0
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and
@@ -2154,6 +2194,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lmcache_mp: hold a decoding request's prompt save until it finishes
     # (emitted then as a late save), off the decode steps. For low load (C1).
     "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),
+    # lmcache_mp worker: take the destruction of interprocess events (which
+    # waits for the GPU) off the step path a save is submitted on. A worker
+    # without a transfer thread reuses producer fences too (unless its adapter
+    # records its own events); finished transfers' futures (the server's
+    # imported completion event, the fence) and replaced fences are held, on
+    # the transfer thread when one runs, and dropped by its rule for the
+    # futures its polls finish: at step boundaries where the GPU is idle, and
+    # 64 a boundary once more than 8192 are held.
+    "OFFLOAD_MP_DEFER_EVENT_DESTROY": lambda: _flag_env(
+        "OFFLOAD_MP_DEFER_EVENT_DESTROY"
+    ),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.
@@ -2206,7 +2257,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
 
 
 def is_set(name: str) -> bool:
-    """Return True if the env var *name* is explicitly set (even if empty)."""
+    """Return True if the env var *name* is set to a non-empty value."""
     val = os.getenv(name)
     return val is not None and val != ""
 
