@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798735955443,
+  "lastUpdate": 1798823245967,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -8534,6 +8534,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8931,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52997062559 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612311459 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1304 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Wang, Yiting",
+            "username": "yitingw1",
+            "email": "yitiwang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "3bdd51ef95fac8cc5e50a3b165d343c45bfadaa9",
+          "message": "docs(offload): every rank answers an LMCache lookup by default (#5036)\n\n## Motivation\n\nThe offload README, a comment in `config.py` and the MiniMax-M3 recipe say that only rank 0 answers an LMCache lookup, and the GLM-5.2 recipe sets a variable to get what is the default by now. Since the default changed, every rank answers and the shortest hit counts. A reader who follows the old text looks at the wrong server, or sets `LMCACHE_LOOKUP_SERVER_WORKER_IDS` because the recipe says that lookup falls back to rank 0 without it.\n\n## Technical Details\n\n- **Lookup scope.** `build_lmcache_config` leaves `lookup_server_worker_ids` empty unless the user sets it. LMCache then starts a lookup server on every worker, and its client takes the smallest answer. Each rank has its own pool and evicts on its own, so a prefix that one rank has lost cannot be restored, whatever rank 0 still holds. The README now says this in the overview, the request walk-through and the TP notes. The row that listed `[0]` as an ATOM override is gone, because there is no such override.\n- **SLOT diagnostics.** The README explained two log lines that no code writes, `SLOT sidecar load missing` and `SLOT ... staging exhausted`. It now names the real ones: `SLOT sidecar load failed` with `reason=sidecar_unavailable` or `reason=staging_or_submission`, and `SLOT sidecar save failed` with `reason=operation`. It also says which boundaries are not offered for a load at all.\n- **Session header.** With `ATOM_DP_SESSION_AFFINITY` the OpenAI server reads `X-Dynamo-Session-ID`, then `X-Session-ID`, then `X-Correlation-ID`. The distributed guide left the second one out, and a DeepSeek-V4 recipe and a comment in the AIPerf script (`.github/scripts/aiperf_agentic.sh`) said that ATOM does not read it.\n\n## Test Plan\n\nDocs and comments only.",
+          "timestamp": "2027-01-01T14:43:09Z",
+          "url": "https://github.com/ROCm/ATOM/commit/3bdd51ef95fac8cc5e50a3b165d343c45bfadaa9"
+        },
+        "date": 1798823245026,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.953,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/53163854190 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202701011520 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9462 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8893,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/53163854190 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202701011520 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1289 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8999,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/53163854190 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202701011520 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1691 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
