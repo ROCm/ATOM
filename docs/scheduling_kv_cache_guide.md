@@ -141,8 +141,9 @@ With `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` the order is `ShortestFirstOrder`, for
 server whose KV connector loads prefixes from a tier, a P/D producer among them. It
 orders the waiting requests and the prompts in progress together, by the prefill
 each has left less a credit for its wait, and gives out seats, state slots, blocks
-and tier loads by the same key. Startup refuses it beside the switches of another
-order.
+and tier loads by the same key. Early loads on a Mooncake Store tier are outside it:
+they start in queue order. Startup refuses it beside the switches of another order,
+and without a KV offload connector.
 
 `ShortFirstOrder`'s order is:
 
