@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A fresh request's state slot under the plugins' DeepSeek-V4 bridges, on CPU.
+"""State slots and the draft window under the plugins' DeepSeek-V4 bridges, on CPU.
 
 Each bridge's own pool, binding and geometry; SGLang, vLLM and AITER are stand-ins.
 """
@@ -257,7 +257,7 @@ def test_no_slot_to_reset_returns_first(bridges, host, slots, monkeypatch):
 
 
 def test_a_draft_step_reads_its_window_alone(bridges, monkeypatch):
-    """128 rows past position 127, from a draft's pool that serves no other class."""
+    """128 rows past position 127, in a pool that serves no other class (stand-in)."""
     from atom.model_ops import v4_kernels as kernels
 
     build = kernels.build_v4_paged_decode_indptr_reference
@@ -268,5 +268,5 @@ def test_a_draft_step_reads_its_window_alone(bridges, monkeypatch):
     md.kv_indptr_swa, md.kv_indptr_csa, md.kv_indptr_hca = tables[:3]
     md.batch_id_per_q_token, md.csa_n_committed_per_token = torch.arange(2), tables[3]
     bridges.sglang.refresh_v4_decode_graph_window(md, torch.tensor([20, 5000]))
-    assert tables[:3].diff().tolist() == [[21, 128], [26, 640], [21, 167]]
-    assert tables[3].tolist() == [5, 1250, -7]  # a row for each token
+    ends = [[0, 21, 21 + 128], [0, 26, 26 + 640], [0, 21, 21 + 167]]
+    assert tables.tolist() == [*ends, [5, 1250, -7]]

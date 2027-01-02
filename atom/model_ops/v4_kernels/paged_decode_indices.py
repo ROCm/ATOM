@@ -285,7 +285,7 @@ def write_v4_paged_decode_indices(
 ) -> None:
     """In-place fill SWA / CSA / HCA window-prefix offsets via a single
     Triton kernel. Replaces the prior `_build_window_topk_np` (CPU O(T·win))
-    + `index_copy_` chain. All inputs are persistent forward_vars buffers —
+    + `index_copy_` chain. All inputs are persistent buffers —
     no allocator churn.
 
     SWA rows are ring-addressed via the request's state slot, one formula per
