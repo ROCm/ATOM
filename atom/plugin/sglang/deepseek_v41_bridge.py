@@ -381,7 +381,6 @@ def refuse_unsupported_sglang_features() -> None:
         ("--disable-hybrid-swa-memory", schedule.disable_hybrid_swa_memory),
         # The ATOM arena is allocated outside SGLang's memory-saver region.
         ("--enable-memory-saver", exec_.features.enable_memory_saver),
-        ("PD disaggregation", str(disagg.disaggregation_mode) != "null"),
         ("DP attention", parallel.enable_dp_attention),
         # Either makes SGLang gather attention inputs across attention-TP
         # ranks (`require_attn_tp_gather`), which the ATOM model does not
@@ -428,6 +427,11 @@ def refuse_unsupported_sglang_features() -> None:
         unsupported += _radix_refusals(memory, schedule)
     refused = [name for name, enabled in unsupported if enabled]
     spec = sglang_config.get_spec()
+    # One prefill and one decode server over SGLang's Mooncake KV manager
+    # (`deepseek_v41_pd`); what they cannot run beside is refused here.
+    from atom.plugin.sglang.deepseek_v41_pd import pd_launch_refusals
+
+    refused.extend(pd_launch_refusals(disagg, memory, parallel, spec, sglang_envs))
     if spec.speculative_algorithm is not None:
         refused.extend(_dspark_launch_refusals(spec, exec_, schedule))
     if refused:
@@ -1204,11 +1208,23 @@ def _make_proxy_pool_cls():
                 "in ATOM's STATE ring"
             )
 
+        # SGLang's V4 PD setup reads it off the pool; no ratio-keyed groups here.
+        compression_ratios = ()
+
         def get_state_buf_infos(self):
+            # The STATE slots go out as one REQUEST_ROW component
+            # (`deepseek_v41_pd.replace_state_components`), not as SWA state.
             return ([], [], [])
 
         def get_contiguous_buf_infos(self):
-            return ([self.raw_arena.data_ptr()], [self.raw_arena.nbytes], [1])
+            from atom.plugin.sglang import deepseek_v41_pd
+
+            return deepseek_v41_pd.kv_buf_infos(self)
+
+        def pd_kv_layout(self) -> str:
+            from atom.plugin.sglang import deepseek_v41_pd
+
+            return deepseek_v41_pd.pd_kv_layout(self)
 
         def get_kv_buffer(self, layer_id: int):
             raise NotImplementedError("ATOM V4.1 proxy pool is owned by ATOM")
@@ -1265,6 +1281,13 @@ def _make_pool_configurator_cls():
 
             # Resolved before the model is built; DP attention is refused.
             self.reqs = int(get_schedule().max_running_requests)
+            # A PD decode server's pool has SGLang's extra rows for requests in
+            # transfer, each with a STATE slot.
+            from sglang.srt.runtime_context import get_disagg
+
+            from atom.plugin.sglang.deepseek_v41_pd import decode_extra_slots
+
+            self.extra_slots = decode_extra_slots(get_disagg())
 
         def _pool_bytes(self, pages: int, slots: int) -> int:
             # `pages` usable PAGEs plus the padding PAGE, the STATE slots of
@@ -1288,7 +1311,7 @@ def _make_pool_configurator_cls():
         ) -> MemoryPoolConfig:
             assert page_size == self.page_size
             # One req_to_token row per request plus SGLang's padding row 0.
-            slots = self.reqs + 1
+            slots = self.reqs + self.extra_slots + 1
             fixed = self._pool_bytes(0, slots)
             pages = max(0, (available_bytes - fixed) // int(self.geometry.paged_bytes))
             # The extents are aligned per owner; step back until they fit.
@@ -1513,6 +1536,9 @@ def install_deepseek_v41_proxy_pool_patch() -> None:
 
     install_v41_extend_rows_at_alloc_patch()
     install_v41_prefill_token_graph_patch()
+    from atom.plugin.sglang.deepseek_v41_pd import install_v41_pd_patch
+
+    install_v41_pd_patch()
     original_pool_cls = dsv4_pool.DeepSeekV4TokenToKVPool
     if getattr(original_pool_cls, "is_atom_v41_proxy_pool", False):
         return
@@ -1576,7 +1602,8 @@ class HostPageRows:
     and again after a retraction) reads the row back anyway and records it
     here; a decode or verify reads it again only when a request has entered a
     page its copy does not hold, the slot's request changed, or a checkpoint
-    dropped the copy.
+    dropped the copy. A PD decode server runs no EXTEND: there a slot's copy is
+    dropped when the slot gets a new request (`deepseek_v41_pd`).
 
     Keyed by STATE slot (``req_pool_idx``) and checked against the request id,
     so a copy is never used for another tenant of the slot.
