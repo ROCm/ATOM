@@ -536,6 +536,9 @@ class MiniMaxM3MoE(nn.Module):
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
             )
+        # Whether the routed experts' last launch also does what `combine` does
+        # (`post_load`).
+        self.reduce_adds_shared = False
 
     def process_weights_after_loading(self) -> None:
         """TP MegaMoE's copy of the shared expert. The loader processes a
@@ -641,7 +644,14 @@ class MiniMaxM3MoE(nn.Module):
         """Once every weight is final (`run_post_load_hooks`): keep the
         decode-size chain only where it is still wanted and aiter takes this
         block's weights (one eager step, outside any graph capture); else
-        MegaMoE on every step."""
+        MegaMoE on every step. And ask whether the routed experts take the
+        scale and the shared expert's output, now that their transport is
+        bound (a TP MegaMoE block has kernels of its own)."""
+        self.reduce_adds_shared = (
+            not self.tp_mega
+            and self.shared_experts is not None
+            and self.experts.reduce_adds_shared()
+        )
         # (Decided afresh on every load: a weight-cache hit restores the
         # exporting process's buffers. And the pairing was made at
         # construction: an online quant recipe (ptpc FP8) can turn the next
@@ -705,7 +715,8 @@ class MiniMaxM3MoE(nn.Module):
 
     # `sp_prefill` mirrors `_forward` on the FlyDSL chain path (`_route`,
     # `_moe_chain`: router, experts, shared expert, `combine`), and
-    # `tp1_prefill.moe_ffn` on TP1 layers: change all three.
+    # `tp1_prefill.moe_ffn` on TP1 layers: change all three. (Neither runs on
+    # gfx1250, where alone `reduce_adds_shared` can hold.)
     def sp_mega_forward(
         self, hidden_states: torch.Tensor, real_rows: int
     ) -> torch.Tensor:
@@ -724,6 +735,13 @@ class MiniMaxM3MoE(nn.Module):
     def _forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         router_logits = self.gate(hidden_states)
 
+        if self.reduce_adds_shared:
+            return self.experts.forward_add_shared(
+                hidden_states,
+                router_logits,
+                self.shared_experts(hidden_states),
+                self.routed_scaling_factor,
+            )
         routed_output = self.experts(
             hidden_states=hidden_states,
             router_logits=router_logits,

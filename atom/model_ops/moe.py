@@ -2419,6 +2419,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         scheduled_tokens_gpu: torch.Tensor | None = None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        routed_scale: float = 1.0,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # ATOM_USE_TRITON_MOE_DECODE splits the two kernels by phase: the weights
@@ -2759,12 +2760,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 num_local_tokens=scheduled_tokens_gpu,
                 **moe_extra_args,
             )
-        # Only the mori v2 modular kernel takes a shared output
+        # Only the mori v2 modular kernel takes a shared output and a scale
         # (FusedMoE.combine_accepts_shared); the other kernels are not passed one.
         shared_kwargs = (
             {}
             if shared_add is None
-            else {"shared_add": shared_add, "shared_ready": shared_ready}
+            else {
+                "shared_add": shared_add,
+                "shared_ready": shared_ready,
+                "routed_scale": routed_scale,
+            }
         )
         return self.fused_experts(
             hidden_states=x,
@@ -3973,6 +3978,53 @@ moe_forward_into_output_op = direct_register_custom_op(
     # Marking a read-only input view mutated makes AOT copy its owning tensor.
     mutates_args=["out"],
     fake_impl=moe_forward_into_output_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+def moe_forward_add_shared(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_output: torch.Tensor,
+    routed_scale: float,
+    layer_name: str,
+) -> torch.Tensor:
+    config = get_current_atom_config()
+    layer = config.compilation_config.static_forward_context[layer_name]
+    if layer.combine_accepts_shared(hidden_states.shape[0]):
+        return layer.forward_impl(
+            hidden_states,
+            router_logits,
+            shared_add=shared_output,
+            routed_scale=routed_scale,
+        )
+    from aiter.ops.flydsl.grouped_moe_gfx1250 import moe_output_epilogue
+
+    with moe_output_epilogue(shared_output, routed_scale) as epilogue:
+        output = layer.forward_impl(hidden_states, router_logits)
+    if epilogue.consumed:
+        return output
+    # The pass ended in another launch than aiter's gather-reduce.
+    if routed_scale != 1.0:
+        output.mul_(routed_scale)
+    return output.add_(shared_output)
+
+
+def moe_forward_add_shared_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_output: torch.Tensor,
+    routed_scale: float,
+    layer_name: str,
+) -> torch.Tensor:
+    return torch.empty_like(hidden_states)
+
+
+moe_forward_add_shared_op = direct_register_custom_op(
+    op_name="moe_forward_add_shared",
+    op_func=moe_forward_add_shared,
+    mutates_args=[],
+    fake_impl=moe_forward_add_shared_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )
 
@@ -6244,8 +6296,9 @@ class FusedMoE(torch.nn.Module):
                         device=router_logits.device,
                     )
 
-                # MiniMax-M3 applies the routed scale outside MoE unless its
-                # shared expert is fused (here or by the all2all dispatch:
+                # MiniMax-M3 applies the routed scale after the routed pass, or in
+                # its last launch (`reduce_adds_shared`), unless its shared expert
+                # is fused (here or by the all2all dispatch:
                 # `routing_folds_routed_scale`); DeepSeek-V4 folds it into routing.
                 route_scale = (
                     routed_scaling_factor
@@ -6312,6 +6365,49 @@ class FusedMoE(torch.nn.Module):
             router_logits,
             self.layer_name,
         )
+
+    def forward_add_shared(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        shared_output: torch.Tensor,
+        routed_scale: float,
+    ) -> torch.Tensor:
+        """``forward(...) * routed_scale + shared_output``, both steps in the
+        launch that ends the routed pass where `reduce_adds_shared` holds: one
+        launch less."""
+        return moe_forward_add_shared_op(
+            hidden_states,
+            self._routing_logits(hidden_states, router_logits),
+            shared_output,
+            routed_scale,
+            self.layer_name,
+        )
+
+    def reduce_adds_shared(self) -> bool:
+        """Whether the last launch of this layer's routed pass takes a scale and
+        a shared-expert output to add (`forward_add_shared`): on gfx1250,
+        MegaMoE's combine under expert parallelism (`combine_accepts_shared`),
+        else aiter's gather-reduce over this rank's own rows, with no reduction
+        after it that would count the shared output more than once. The Triton
+        experts reduce in their second GEMM. Fixed once the weights are loaded
+        (`init_prepare_finalize` binds MegaMoE)."""
+        method = self.quant_method
+        if (
+            not isinstance(method, Mxfp4MoEMethod)
+            or not method.is_gfx1250
+            or method.use_triton
+            or method.use_triton_ep
+        ):
+            return False
+        if self.use_ep:
+            # No backend that picks its steps by their rows (SP, comm-fused).
+            return (
+                self._comm_fused_moe is None
+                and self.sp_mega_moe is None
+                and self.combine_accepts_shared(1)
+            )
+        return not self.gathers_dp_rows and not self.combine_output_is_reduced()
 
     def combine_output_is_reduced(self) -> bool:
         """Whether the routed combine's output is reduced further (an
@@ -6428,6 +6524,7 @@ class FusedMoE(torch.nn.Module):
         gathered: bool = False,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        routed_scale: float = 1.0,
         placed: bool = False,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -6479,7 +6576,11 @@ class FusedMoE(torch.nn.Module):
         shared_kwargs = (
             {}
             if shared_add is None
-            else {"shared_add": shared_add, "shared_ready": shared_ready}
+            else {
+                "shared_add": shared_add,
+                "shared_ready": shared_ready,
+                "routed_scale": routed_scale,
+            }
         )
         if out is not None and not split and self.quant_method.apply_takes_out:
             shared_kwargs["out"] = out
@@ -6517,6 +6618,7 @@ class FusedMoE(torch.nn.Module):
         router_logits: torch.Tensor,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        routed_scale: float = 1.0,
     ):
         # There are three mode
         # 1. Pure DP mode: only DP is used
@@ -6576,6 +6678,7 @@ class FusedMoE(torch.nn.Module):
             use_dp_gather_scatter,
             shared_add=shared_add,
             shared_ready=shared_ready,
+            routed_scale=routed_scale,
             placed=placed,
         )
 
@@ -6610,9 +6713,12 @@ class FusedMoE(torch.nn.Module):
         router_logits: torch.Tensor,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        routed_scale: float = 1.0,
         out: torch.Tensor | None = None,
     ):
-        """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`."""
+        """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`;
+        `routed_scale`: with a `shared_add`, the scale of the routed output
+        before the add (`forward_add_shared`)."""
         assert self.quant_method is not None
 
         # Decided here, at run time: the row count is symbolic while compiling.
@@ -6627,6 +6733,7 @@ class FusedMoE(torch.nn.Module):
                 router_logits,
                 shared_add=shared_add,
                 shared_ready=shared_ready,
+                routed_scale=routed_scale,
             )
 
         # Simulated DP with no peers to gather from: the absent ranks' token
@@ -6655,6 +6762,7 @@ class FusedMoE(torch.nn.Module):
             gathered=dp_repeat > 1,
             shared_add=shared_add,
             shared_ready=shared_ready,
+            routed_scale=routed_scale,
             placed=placed,
             out=out,
         )
