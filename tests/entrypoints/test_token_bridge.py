@@ -296,7 +296,6 @@ def test_a_step_rust_could_not_take_ends_its_requests_with_an_error():
 
 
 def test_a_request_the_server_ended_fails_instead_of_finishing():
-    # A weight cache daemon's `stop` or `load`: no reply cut short as whole.
     bridge = _bridge()
     bridge.submit(7, [1, 2], {"n": 3, "temperature": 0.5})
     a, b, c = bridge.engine.added[0]

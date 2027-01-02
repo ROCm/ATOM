@@ -3,8 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """A request the server ended itself (a weight cache daemon's `stop` or
-`load`, KV that did not reach a P/D decode), as each API's route answers it:
-503 and why, and a stream an error event in that API's form."""
+`load`, or lost KV), as each API's route answers it: 503 and why, and a stream an error
+event in that API's form."""
 
 from types import SimpleNamespace
 
@@ -37,7 +37,7 @@ def why(request):
 
 @pytest.fixture
 def cleaned(server, monkeypatch, why):  # noqa: F811
-    """The engine ends every request as a stop does. Returns what the streams
+    """The engine ends every request for `why`. Returns what the streams
     then abort in it: [(seq id, aborted)]."""
 
     async def generate(prompt, _sampling, _request_id, **kwargs):
@@ -85,7 +85,7 @@ def test_a_stream_the_server_ended_gets_an_error_in_its_apis_form(cleaned, path,
 
 def test_only_a_request_without_its_kv_is_logged(why, caplog):
     manager = CoreManager.__new__(CoreManager)
-    manager.label, manager._seq_id_to_callback = "test", {1: print}
+    manager.label, manager._seq_id_to_callback = "test", {1: lambda output: None}
     seq = SimpleNamespace(id=1, leave_reason=SERVER_ABORT_REASON + why)
     assert manager._deliver_terminal_output(seq)
     assert ("returned without running" in caplog.text) == (why != WHY)
