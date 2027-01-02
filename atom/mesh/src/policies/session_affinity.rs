@@ -789,6 +789,19 @@ impl SessionAffinityPolicy {
         (counts[index] as f64 <= fewest as f64 + slack).then_some(index)
     }
 
+    /// A hit on the bound worker `workers[index]`, which the inner policy
+    /// learns of (`on_session_hit`).
+    fn pinned(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        index: usize,
+        charge: Option<usize>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.inner.on_session_hit(workers, info, index);
+        self.hit(index, charge)
+    }
+
     /// A hit on `workers[index]`; in a prefill pool the decision carries
     /// `charge`, the prompt's growth.
     fn hit(&self, index: usize, charge: Option<usize>) -> (Option<usize>, RouteDecision) {
@@ -958,7 +971,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         // The workers the session failed on since its last hit, which a hit
         // forgets: a move measures against, and moves away from, them.
         let avoided = match self.table.lookup(&key, workers, now, prompt, stays) {
-            Lookup::Hit { index, charge } => return self.hit(index, charge),
+            Lookup::Hit { index, charge } => return self.pinned(workers, info, index, charge),
             Lookup::Leave { avoid, .. } | Lookup::Miss { avoid, .. } => avoid,
         };
 
@@ -996,7 +1009,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                 }
                 placed
             }
-            Lookup::Hit { index, charge } => self.hit(index, charge),
+            Lookup::Hit { index, charge } => self.pinned(workers, info, index, charge),
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
                     if let Some(index) = self.parent_index(info.headers, workers, now) {
@@ -1520,6 +1533,88 @@ mod tests {
                 (branch, Some(charge))
             );
         }
+    }
+
+    /// Places on worker 0 once `open` is notified; counts the hits it hears of.
+    #[derive(Debug, Default)]
+    struct Gated {
+        open: tokio::sync::Notify,
+        hits: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LoadBalancingPolicy for Gated {
+        async fn select_with_decision(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, RouteDecision) {
+            self.open.notified().await;
+            (Some(0), RouteDecision::branch("inner"))
+        }
+
+        fn on_session_hit(&self, _: &[Arc<dyn Worker>], _: &SelectWorkerInfo<'_>, _: usize) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The inner policy hears of a hit that missed before the lock while the
+    /// session's first turn was being placed.
+    #[tokio::test]
+    async fn a_hit_under_the_lock_reaches_the_inner_policy() {
+        let inner = Arc::new(Gated::default());
+        let policy = around(inner.clone());
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let open = async {
+            tokio::task::yield_now().await;
+            inner.open.notify_one();
+        };
+        let (first, second, ()) = tokio::join!(
+            route(&policy, &workers, &headers),
+            route(&policy, &workers, &headers),
+            open,
+        );
+        assert_eq!(
+            (first, second),
+            ((Some(0), "inner"), (Some(0), AFFINITY_HIT))
+        );
+        assert_eq!(inner.hits.load(Ordering::Relaxed), 1);
+    }
+
+    /// A hit teaches a wrapped `cache_aware`'s tree: a request without a
+    /// session key then matches the pinned prompt on the pinned worker.
+    #[tokio::test]
+    async fn a_hit_teaches_a_wrapped_cache_aware_tree() {
+        let cache_aware = Arc::new(crate::policies::CacheAwarePolicy::new());
+        let workers = workers();
+        cache_aware.init_workers(&workers);
+        let policy = around(cache_aware.clone());
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let turn = |text: &'static str| SelectWorkerInfo {
+            request_text: Some(text),
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        let bound = policy.select_worker(&workers, &turn("a")).await;
+        assert_eq!(
+            policy.select_worker(&workers, &turn("abcdefghij")).await,
+            bound
+        );
+        let probe = SelectWorkerInfo {
+            request_text: Some("abcdefghij"),
+            ..Default::default()
+        };
+        let (owner, decision) = cache_aware.select_with_decision(&workers, &probe).await;
+        assert_eq!((owner, decision.branch), (bound, "affinity"));
     }
 
     /// Records each trait call the session layer forwards to it.
