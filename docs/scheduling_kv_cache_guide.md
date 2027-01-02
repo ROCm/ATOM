@@ -135,7 +135,21 @@ rank's requests inside a step the group has already agreed on; the delayer's
 decision, the cost target and the long-prefill cap are untouched.
 (`ShortestFirstAdmission` sorts `waiting` earlier, before the delayer reads the
 queue; it was measured only at DP=1 with an offload connector, and startup refuses
-DP > 1, mixed prefill-decode and P/D with it.) `ShortFirstOrder`'s order is:
+DP > 1, mixed prefill-decode and P/D with it.)
+
+With `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` the order is `ShortestFirstOrder`, for a
+server with a Mooncake Store tier, a P/D producer among them. It orders the waiting
+requests and the prompts in progress together, by the prefill each has left less a
+credit for its wait, and gives out seats, state slots, blocks and tier loads by the
+same key. A step orders the first 256 requests of `waiting` and reads the tier's
+answers for them before anybody takes tokens; those held at the P/D admission gate go
+behind the rest. With the Store that holds nothing up: an answer pins no chunk, and a
+lookup never blocks the scheduler thread. Early loads are outside it: they start in
+queue order. It keeps no blocks back for a request that finds too few, so smaller ones
+can pass that one without a bound while the pool is full. Startup refuses it beside
+the switches of another order, and without the `mooncake_store` connector.
+
+`ShortFirstOrder`'s order is:
 
 1. a preemption victim until it is admitted again, and a request that
    `ATOM_PREFILL_SHORT_FIRST_MAX_SKIPS` steps have overtaken (the starvation
@@ -192,7 +206,7 @@ The scheduler fully deallocates the victim's blocks and re-prefills it from `wai
 
 **Parked partial prefills** follow the same rule. `_park_ready_offload_partial_prefills` moves a running sequence that the connector asks to park for a load (`should_park_partial_prefill_for_load`, e.g. a partial prefill that has reached a handoff boundary with a load pending) back to `waiting` as `WAITING_FOR_REMOTE_KVS`. It is inserted at `_behind_settled_resumes()` (parked requests keep their relative order), which is behind the leading settled resumes only when the connector is an offload tier and index 0 otherwise, instead of always at the front, so that they do not stand in front of a settled resume, as admission and its probes read the queue in order.
 
-Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting` (except `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs every tick, keeps parked loads behind and keeps a preemption victim ahead of the requests it sorts); `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
+Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting` (except `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs every tick, keeps parked loads behind and keeps a preemption victim ahead of the requests it sorts, and `ATOM_PREFILL_SHORTEST_FIRST_CREDIT`, whose order is made anew in every step that may prefill); `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
 
 **Placeholder stripping:** When speculative decoding is active (`mtp_k > 0`) or deferred output is on (the default unless PP, `--enable-dwdp`, or a P/D producer with recurrent state without `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`, turns it off), `postprocess()` appends placeholder tokens (EOS) to running sequences to reserve KV cache slots for the next step (see section 5.6). If a sequence is preempted before those placeholders are consumed, they must be removed so that re-prefill starts from the correct token history. The strip count is `seq.num_placeholder_tokens`, the width `postprocess()` recorded when it appended them (bounded by the generated tokens actually present). The method deletes that many trailing entries from both `seq.token_ids` and `seq.output_tokens` and decrements `seq.num_tokens` accordingly.
 
@@ -601,8 +615,9 @@ Any other MoRIIO receive keeps none.
 The probes that run every tick (the delayer's head check and probe, the DP
 chunk-cost estimate, with `ATOM_PREFILL_SHORT_FIRST_ROWS` the prefill
 order's walk of the waiting queue, with `ATOM_SCHED_SHORTEST_FIRST_AGE_S` the
-shortest-first sort, and with `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` the
-partial-reserve count) call `can_allocate_memoized`. It reuses a seq's walk until
+shortest-first sort, with `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` the order of each
+step, and with `ATOM_SCHED_PARTIAL_RESERVE_TOKENS` the partial-reserve count) call
+`can_allocate_memoized`. It reuses a seq's walk until
 a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.

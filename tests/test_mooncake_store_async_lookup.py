@@ -92,6 +92,21 @@ def test_arrival_offer_cannot_overtake_terminal_cleanup():
         lookup.close()
 
 
+def _store_scheduler(lookup):
+    from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
+    from atom.kv_transfer.offload.mooncake_store.scheduler import (
+        MooncakeStoreOffloadScheduler,
+    )
+
+    client = AsyncStoreLookup(SimpleNamespace(lookup=lookup, close=lambda: None))
+    sched = MooncakeStoreOffloadScheduler.__new__(MooncakeStoreOffloadScheduler)
+    sched._looked_up_at = {}
+    ChunkedOffloadSchedulerBase.__init__(
+        sched, MockConfig(kv_cache_block_size=16), chunk_size=256, lookup_client=client
+    )
+    return sched, client
+
+
 def test_failed_lookup_warning_is_rate_limited_and_preserves_nonanswer(caplog):
     client = AsyncStoreLookup(
         SimpleNamespace(lookup=lambda *args, **kwargs: None, close=lambda: None)
