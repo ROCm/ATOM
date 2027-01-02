@@ -162,6 +162,14 @@ def test_a_run_without_extensions_adds_nothing_to_the_hash(
     assert "extensions" not in _hashed_factors(monkeypatch)
 
 
+def test_profiler_dir_is_not_part_of_the_config_hash(monkeypatch):
+    # The collector registers its own source with the backend before capture.
+    # A path without an installed collector has no effect on the graph.
+    base = _hashed_factors(monkeypatch)
+    assert _hashed_factors(monkeypatch, torch_profiler_dir=None) == base
+    assert _hashed_factors(monkeypatch, torch_profiler_dir="traces") == base
+
+
 def test_hash_follows_the_loaded_extensions_and_their_factors(
     monkeypatch, no_extension_state
 ):

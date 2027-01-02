@@ -18,26 +18,35 @@ import pytest
 import torch
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     CHUNK,
+    MASTER,
+    _completed_match,
     _config,
+    _seq,
     aiter_arch,
     cluster,
+    scheduler_clock,
 )
 from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
     LAYOUT_ID,
     UNIT,
+    _exists_calls,
     _store_kvc,
     k3_worker,
 )
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.kv_transfer.disaggregation.types import KVTransferRegion, KVTransferTensors
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload import muse_swa
 from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
 from atom.kv_transfer.offload.hybrid.dsv4.codec import DSV4PageSlotCodec
 from atom.kv_transfer.offload.kv_store.layouts import (
     DENSE_CODEC_ID,
     MUSE_STATE_CODEC_ID,
 )
+from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_tier
 from atom.kv_transfer.offload.mooncake_store.config import (
@@ -306,3 +315,87 @@ def test_an_image_another_process_stored_is_found_only_whole():
     # Every holder has hash 11's part, but rank 3 never stored 22's: 22 is no hit.
     assert probe.present(hashes, [1] * 4 + [1, 1, 1, 0]) == [11]
     assert probe.present(hashes, [0] * 8) == []
+
+
+@pytest.fixture
+def swa_scheduler(cluster, monkeypatch, request):
+    """The hybrid layout's scheduler on two ranks, and a prompt of five 8-token
+    chunks. The Store holds them and the tails after the second, third and fourth;
+    the third is still being saved. The parameter is ATOM_STORE_ASYNC_RENEW."""
+    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", getattr(request, "param", "0"))
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=_config().kv_transfer_config)
+    )
+    request.addfinalizer(scheduler.close)
+    scheduler.bind_block_manager(SimpleNamespace(swa=object(), swa_checkpoints=None))
+    scheduler._min_load_tokens = 0
+    seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+    hashes = prompt_chunk_hashes(seq, CHUNK)
+    tails = [scheduler._digest(hashes, n * CHUNK) for n in (2, 3, 4)]
+    scheduler._swa_tails.update({tails[0]: 0.0, tails[2]: 0.0})
+    scheduler._swa_inflight.add(tails[1])
+    backend = scheduler._lookup_client.backend
+    held = [*backend.renew_key_snapshot(seq, 0, 40)]
+    held += [key for tail in tails for key in backend.window_probe.tail(tail)]
+    cluster.objects[MASTER] = dict.fromkeys(held, b"")
+    return scheduler, seq, tails
+
+
+def test_what_a_lookup_leased_is_forgotten_with_a_request_never_matched(swa_scheduler):
+    """Aborted in the queue, while its arrival lookup waits for the Store client."""
+    scheduler, seq, _tails = swa_scheduler
+    client = scheduler._lookup_client
+    with client.backend_slot.take(renewal=True):
+        assert client.submit(seq, "1")
+        query = client.pending["1"]
+        wait_until(query.running, "the lookup waits for the client")
+        scheduler.request_finished(seq)
+    assert query.result(WAIT_S) == 40
+    assert not client.backend._leased_beside
+    assert client.query_started("1") is None
+
+
+def test_a_later_lookup_replaces_what_an_earlier_one_leased(cluster, swa_scheduler):
+    """A preempted request is looked up again under its id."""
+    scheduler, seq, tails = swa_scheduler
+    backend = scheduler._lookup_client.backend
+    backend.lookup(seq, "1")
+    assert backend.leased_beside("1") == {tails[2]}
+    del cluster.objects[MASTER][backend.window_probe.tail(tails[2])[0]]
+    backend.lookup(seq, "1")
+    assert backend.leased_beside("1") == set()
+
+
+def test_a_load_that_reads_no_tail_renews_none(swa_scheduler):
+    scheduler, seq, _tails = swa_scheduler
+    load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=3 * CHUNK)
+    assert scheduler._keys_beside_chunks(seq, load) == []
+
+
+@pytest.mark.parametrize("swa_scheduler", ["0", "1"], indirect=True)
+@pytest.mark.parametrize("resumes_at_the_last", [True, False])
+def test_a_fresh_hit_is_renewed_when_its_lookup_did_not_lease_its_tail(
+    cluster, scheduler_clock, swa_scheduler, resumes_at_the_last
+):
+    """The lookup asks for the last of the tails the engine knows. A hit that ends
+    before it resumes at an older one, so the load renews what it reads, once, as
+    an older hit does."""
+    scheduler, seq, tails = swa_scheduler
+    backend = scheduler._lookup_client.backend
+    if not resumes_at_the_last:  # the Store lost the fourth chunk of one rank
+        del cluster.objects[MASTER][backend.renew_key_snapshot(seq, 24, 32)[1]]
+    boundary = (4 if resumes_at_the_last else 2) * CHUNK
+    assert _completed_match(scheduler, seq) == (boundary, True)
+    pin, load = scheduler._ensure_lookup_pin, scheduler._load_specs["1"]
+    wait_until(lambda: pin(seq, "1", load) is True, "the renewal")
+    [_lookup, *renewals] = _exists_calls(cluster)
+    tail = backend.window_probe.tail(tails[0])
+    want = [keys.STORE_TAINT_KEY, *backend.renew_key_snapshot(seq, 0, 16, *tail)]
+    assert renewals == ([] if resumes_at_the_last else [want])
+    # The load reads the tail at its boundary.
+    request = scheduler._build_load_request(seq, load, None, boundary)
+    assert request.swa_load.digest == tails[2 if resumes_at_the_last else 0]
+    # What the lookup leased is remembered for its request only.
+    scheduler._clear_pending_load("1")
+    assert not backend._leased_beside
