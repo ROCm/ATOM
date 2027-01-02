@@ -167,25 +167,30 @@ class StoreTailProbe:
     another process stored, or this one before a restart, are found too. A tail is found when every rank has its first object (the objects of
     one tail share a Mooncake group, evicted whole).
 
-    The lookup runs on the scheduler's lookup thread and `skip` (a read of the scheduler's own index) is only read there: a tail this process
-    knows, or is saving (its first object is there before its last), is not asked for.
+    The lookup runs on the scheduler's lookup thread and `known` and `saving` (reads of the scheduler's own index) are only read there. A tail
+    this process is saving is not asked for (its first object is there before its last), and of those it knows only the prompt's last, where a
+    load resumes when the hit reaches it: its lease is then as fresh as the chunks'. A load that resumes at an older one renews that one itself.
     """
 
-    def __init__(self, namespace: str, world: int, skip) -> None:
+    def __init__(self, namespace: str, world: int, known, saving) -> None:
         self._namespace = namespace
         self._world = int(world)
-        self._skip = skip
+        self._known = known
+        self._saving = saving
 
     def keys(self, hashes: bytes, chunks: int) -> tuple[list[bytes], list[str]]:
-        """The digests of the boundaries still to ask about, and their keys digest by digest, rank by rank."""
+        """The digests of the boundaries to ask about, and their keys digest by digest, rank by rank."""
+        found = [d for d in (chunk_digest(hashes, i) for i in range(chunks)) if d]
+        last = next((d for d in reversed(found) if self._known(d)), None)
         digests = [
-            d
-            for d in (chunk_digest(hashes, i) for i in range(chunks))
-            if d and not self._skip(d)
+            d for d in found if d == last or not (self._known(d) or self._saving(d))
         ]
-        return digests, [
-            tail_keys(self._namespace, rank, self._world, d, 1)[0]
-            for d in digests
+        return digests, [key for d in digests for key in self.tail(d)]
+
+    def tail(self, digest: bytes) -> list[str]:
+        """Every rank's first object of one tail; its group is evicted whole, by the lease its members share."""
+        return [
+            tail_keys(self._namespace, rank, self._world, digest, 1)[0]
             for rank in range(self._world)
         ]
 
@@ -897,8 +902,8 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
                 backend.window_probe = StoreTailProbe(
                     self._namespace,
                     offcfg.lmcache_replica_world_size(self._config),
-                    lambda digest: digest in self._swa_tails
-                    or digest in self._swa_inflight,
+                    lambda digest: digest in self._swa_tails,
+                    lambda digest: digest in self._swa_inflight,
                 )
             logger.info(
                 "[SWA-HYBRID] offload scheduler: hit cap by SWA tail index installed (chunk %d)",
@@ -939,20 +944,23 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         backend = getattr(getattr(self, "_lookup_client", None), "backend", None)
         take = getattr(backend, "take_found_windows", None)
         for digest in (take(str(seq.id)) if take is not None else ()):
+            if digest not in self._swa_tails:
+                self.swa_stats["tail_found"] = self.swa_stats.get("tail_found", 0) + 1
             self._swa_tails[digest] = time.monotonic()
             self._swa_tails.move_to_end(digest)
-            self.swa_stats["tail_found"] = self.swa_stats.get("tail_found", 0) + 1
         while len(self._swa_tails) > _TAIL_INDEX_MAX:
             self._swa_tails.popitem(last=False)
 
     def _host_window_ok(self, seq, boundary: int) -> bool:
         """Whether the Store holds the SWA tail of `seq`'s prompt at `boundary` tokens: a chunk boundary whose tail every rank stored."""
+        return self._held_tail(seq, boundary) is not None
+
+    def _held_tail(self, seq, boundary: int) -> bytes | None:
+        """The digest of the SWA tail of `seq`'s prompt at `boundary` tokens, None if the index has none there."""
         if boundary <= 0 or boundary % self.chunk_size:
-            return False
-        return (
-            self._digest(prompt_chunk_hashes(seq, self.chunk_size), boundary)
-            in self._swa_tails
-        )
+            return None
+        digest = self._digest(prompt_chunk_hashes(seq, self.chunk_size), boundary)
+        return digest if digest in self._swa_tails else None
 
     def _tail_boundary(self, seq) -> int:
         """The chunk boundary whose tail a prompt's save carries: its last full chunk, short of the prompt's final block, which no hit covers
@@ -1278,19 +1286,27 @@ class MuseSwaScheduler(MooncakeStoreOffloadScheduler):
         return meta
 
     # -- loads -------------------------------------------------------------------------------------------------------------------------
+    def _keys_beside_chunks(self, seq, spec, leased=()) -> list[str]:
+        """The tail at the load's boundary, whose lease its renewal renews too: the lookup's may have run out in the wait."""
+        keys = super()._keys_beside_chunks(seq, spec, leased)
+        if self._swa_on:
+            digest = self._held_tail(seq, int(spec.lmcache_cached_tokens))
+            if digest is not None and digest not in leased:
+                keys += self._lookup_client.backend.window_probe.tail(digest)
+        return keys
+
     def _build_load_request(self, seq, load_spec, load_operation, transfer_end):
         req = super()._build_load_request(seq, load_spec, load_operation, transfer_end)
         if not self._swa_on:
             return req
         boundary = int(load_spec.lmcache_cached_tokens)
-        hashes = prompt_chunk_hashes(seq, self.chunk_size)
-        digest = self._digest(hashes, boundary)
+        digest = self._held_tail(seq, boundary)
         self.swa_stats["loads"] += 1
-        if boundary <= 0 or digest not in self._swa_tails:
+        if digest is None:
             self.swa_stats["load_no_tail"] += 1
             return _as_swa_meta(
                 req,
-                swa_load=SwaLoadSpec(digest=digest, boundary_tokens=boundary, pages=()),
+                swa_load=SwaLoadSpec(digest=b"", boundary_tokens=boundary, pages=()),
             )
         k = boundary // self.virtual_block_size
         try:
