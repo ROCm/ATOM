@@ -4675,6 +4675,7 @@ def test_a_prefill_past_its_handoff_boundary_hands_off_again():
     assert parked is False and seq.offload_handoff_boundary_tokens == 8
     sched.build_connector_meta()
     seq.num_cached_tokens = 7
+    assert sched.should_park_partial_prefill_for_load(seq) is False
     assert sched.cap_resumed_prefill_chunk(seq, 7, 8) == 1
     # A replay start below the cached prefix still runs up to the boundary.
     assert sched.cap_resumed_prefill_chunk(seq, 5, 8) == 3

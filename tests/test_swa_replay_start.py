@@ -158,6 +158,8 @@ def test_a_backed_off_chunk_has_to_pass_where_it_resumed():
         )
         == 128
     )
+    scheduler.kv_connector = SimpleNamespace(cap_resumed_prefill_chunk=lambda *a: 100)
+    assert chunk(scheduler, seq, 16256, 16384, 0, budget=16384) == 0
 
 
 def test_a_backed_off_forward_places_checkpoints_from_where_it_resumed():

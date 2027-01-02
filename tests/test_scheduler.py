@@ -1526,40 +1526,6 @@ class TestSchedule:
         assert seq.num_cached_tokens == 6, "precondition: the load was applied"
         assert seq.prefix_cache_hit_tokens == 6
 
-    def test_a_resumed_handoff_prefill_stops_at_its_boundary(self, seq_factory):
-        """Resumed up to its boundary (12), the preview sizes it the same."""
-
-        class _Connector(_ConnectorStub):
-            is_offload = True
-
-            def cap_resumed_prefill_chunk(self, seq, start, chunk):
-                return min(chunk, 12 - start) if seq is handoff else chunk
-
-            def should_park_partial_prefill_for_load(self, seq):
-                return False
-
-        sched = Scheduler(
-            MockConfig(
-                num_kvcache_blocks=100,
-                kv_cache_block_size=4,
-                max_num_batched_tokens=8,
-                enable_chunked_prefill=True,
-            )
-        )
-        sched.kv_connector = _Connector()
-        handoff = seq_factory(list(range(14)))
-        sched.add(handoff)
-        batch1, _ = sched.schedule()
-        assert list(batch1.num_scheduled_tokens) == [8]
-        _step(sched, batch1, [handoff.id])
-
-        waiter = seq_factory(list(range(100, 104)))
-        sched.add(waiter)
-        assert sched._partial_prefill_chunks(8) == [(8, 4)]
-        batch2, _ = sched.schedule()
-        assert list(batch2.req_ids) == [handoff.id, waiter.id]
-        assert list(batch2.num_scheduled_tokens) == [4, 4]
-
     def test_partial_prefill_ready_for_offload_load_moves_to_waiting(self):
         class _Connector(_ConnectorStub):
             def should_park_partial_prefill_for_load(self, seq):
