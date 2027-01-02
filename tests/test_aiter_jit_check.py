@@ -271,6 +271,6 @@ def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, capl
     assert (d, dm) == (logging.DEBUG, "AITER JIT check: no sources for module_bad")
     assert i == logging.INFO and "2 of 5 modules checked" in im
     assert "(not compared: build flags, headers outside" in im
-    assert "committed before the build but pulled in after it)" in im
+    assert "put back after the build at a commit made before it: a pull, a" in im
     assert w == logging.WARNING
     assert f"Delete {jit}/module_old.so and {jit}/build/module_old to rebuild" in wm

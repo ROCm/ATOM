@@ -15,11 +15,12 @@ csrc/include, or one found only through the build's include folders, such as
 the AITER git checkout, or, for a source with uncommitted changes, than that file's
 mtime alone. A change to a module's build flags alone (its optCompilerConfig.json
 entry, or the flags aiter/jit/core.py gives every module) is not compared. A commit
-dates a source, not its arrival: a module built before a pull brought in a commit
-made earlier than the build is not reported (file mtimes would catch it, but would
-flag every module of a JIT dir older than a fresh clone). A clean source whose mtime
-is older than its commit (built, then committed; a shallow update that left it alone)
-is dated by that mtime.
+dates a source, not its arrival: a module built before a source was brought in or
+put back at a commit made earlier than the build (a pull, a branch switch, a discarded
+edit) is not reported (file mtimes would catch it, but would flag every module of a
+JIT dir older than a fresh clone). A clean source whose mtime is older than its
+commit (built, then committed; a shallow update that left it alone) is dated by that
+mtime.
 In a shallow clone, the oldest commit also holds files it did not change: such a file
 is dated by its mtime where that is older than the module, and otherwise has no date.
 Read-only: only the build entries' `srcs` are evaluated, nothing is rebuilt, moved or
@@ -245,8 +246,9 @@ def check_aiter_jit(config, rank):
         "AITER JIT check of %s: %d of %d modules checked (%d not: unknown, undated or "
         "generated sources, no git checkout or the %.0f s budget), %d older than their "
         "sources (not compared: build flags, headers outside the listed files' "
-        "folders or only on the build's include path, and a change committed before "
-        "the build but pulled in after it), %.1f s",
+        "folders or only on the build's include path, and a source brought in or put "
+        "back after the build at a commit made before it: a pull, a branch switch, a "
+        "discarded edit), %.1f s",
         jit_dir,
         checked,
         total,
