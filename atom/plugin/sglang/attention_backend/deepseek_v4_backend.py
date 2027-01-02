@@ -295,6 +295,8 @@ class ATOMDeepseekV4BackendForSgl(AttentionBackend):
             forward_mode=forward_mode,
             actual_forward_mode=actual_forward_mode or forward_mode,
             batch_size=bs,
+            # SGLang 0.5.23 has no `graph_runner`, so it does not get here. A build
+            # that forgot the padding would write state slot 0 once it does.
             num_padding=getattr(self.forward_metadata, "num_padding", 0),
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
