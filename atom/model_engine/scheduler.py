@@ -1848,7 +1848,8 @@ class Scheduler:
         starts copying in, and the connector's admission gate (registered at
         arrival, or by the walk's gate check) can notice an expired
         admission. It does not foresee what Phase 2 learns only by admitting:
-        a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
+        a prefill order's hold and whom it passes over (`PrefillOrder.resume`,
+        decided in Phase 1),
         `pd_admission`'s check, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
         prefill), an eviction (an earlier admission's blocks can evict a
@@ -2047,6 +2048,13 @@ class Scheduler:
                 )
             )
         elif not offload_resume:
+            # Before the connector is asked: the tier's answer stays unread. The walk
+            # runs ahead of Phase 1, which decides this.
+            passes_over = self.prefill_order.passes_over
+            if passes_over is not None and passes_over(
+                self, seq, admission.budget - admission.num_batched_tokens
+            ):
+                return _PARK_COUNTED
             # Side-effect free: the lookup is detached only after `allocate`,
             # so a request held back by the budget or the pool keeps its
             # prefetched lookup for the next pass.

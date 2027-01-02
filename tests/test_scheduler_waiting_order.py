@@ -11,6 +11,9 @@ ATOM_SCHED_PARTIAL_RESERVE_TOKENS: Phase 1 sizes a running chunked prefill's
 chunk on the budget minus a reserve, so Phase 2 admits waiting requests beside
 the long prefill instead of queueing them until its last chunk. The reserve is
 what the waiting heads would compute, capped.
+
+ATOM_SCHED_SHORTEST_FIRST_TIER_HIT and ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG: the
+order past what a tier load brings, and admission past a long request.
 """
 
 import time
@@ -19,6 +22,7 @@ from unittest import mock
 
 import pytest
 from conftest import MockConfig
+from test_scheduler_early_load import _Connector
 
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
@@ -36,6 +40,8 @@ def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096, **config)
         "atom.model_engine.prefill_order.envs",
         ATOM_SCHED_SHORTEST_FIRST_AGE_S=age_s,
         ATOM_SCHED_PARTIAL_RESERVE_TOKENS=reserve,
+        ATOM_SCHED_SHORTEST_FIRST_TIER_HIT=config.pop("tier_hit", False),
+        ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG=config.pop("skip_long", False),
     ):
         return Scheduler(
             MockConfig(
@@ -70,6 +76,16 @@ def _three(seq_factory):
 def _add(sched, seqs):
     for s in seqs:
         sched.add(s)
+
+
+def _tier(loads):
+    """A tier that has answered where the load of a request starts and ends, by id."""
+    tier = _Connector()
+    tier.supports_early_load = tier._do_load = False  # nobody else parks for a load
+    tier.loadable_tier_span = lambda seq, hbm_tokens: loads.get(seq.id)
+    tier.get_num_new_matched_tokens = lambda seq: (0, seq.id in loads)
+    tier.should_park_for_load_after_alloc = lambda seq: seq.id in loads
+    return tier
 
 
 class TestShortestFirst:
@@ -133,6 +149,18 @@ class TestShortestFirst:
         _add(sched, (mid, short))
         _arrange(sched)
         assert list(sched.waiting) == [victim, short, mid]
+
+    @pytest.mark.parametrize("on", [False, True])
+    def test_a_prefix_the_tier_holds_is_not_counted(self, seq_factory, on):
+        sched = _sched(4096, age_s=60.0, tier_hit=on)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        sched.kv_connector = _tier({long_seq.id: (0, 580)})  # 20 of 600 to compute
+        # HBM holds 172 of the 200, the tier nothing: 28.
+        sched.block_manager.can_allocate_memoized = lambda seq: 43 * (seq is mid)
+        _arrange(sched)
+        order = [long_seq, mid, short] if on else [mid, short, long_seq]
+        assert list(sched.waiting) == order
 
     def test_requests_parked_for_a_load_stay_behind(self, seq_factory):
         from atom.model_engine.sequence import SequenceStatus
@@ -253,8 +281,8 @@ def _long_then_short(sched, seq_factory, short_len=64):
     return long_seq, short, batch2
 
 
-def _reserve_sched(reserve):
-    return _sched(BUDGET, reserve=reserve, blocks=800, max_len=2048)
+def _reserve_sched(reserve, **switches):
+    return _sched(BUDGET, reserve=reserve, blocks=800, max_len=2048, **switches)
 
 
 class TestPartialReserve:
@@ -316,9 +344,9 @@ class TestPartialReserve:
         assert short in sched.waiting
 
 
-def _partial_running(sched, seq_factory, *lens):
-    """A 900-token prefill mid-way, then waiting prompts of `lens` tokens."""
-    long_seq = seq_factory(list(range(900)))
+def _partial_running(sched, seq_factory, *lens, running=900):
+    """A `running`-token prefill mid-way, then waiting prompts of `lens` tokens."""
+    long_seq = seq_factory(list(range(running)))
     sched.add(long_seq)
     batch1, _ = sched.schedule()
     sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
@@ -387,6 +415,32 @@ class TestPartialReserveCount:
         a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
         assert _reserve(sched, BUDGET) == 40
 
+    @pytest.mark.parametrize(
+        ("on", "start", "given", "tokens"),
+        [
+            (False, 0, {}, 0),  # its whole prompt ends the count
+            (True, 0, {}, 64),  # computes nothing, but asks for a chunk unit
+            (True, 64, {"replay": 64}, 128),  # or for two, to pass its hit at 64
+            (True, 100, {"asked": 192}, 128 + 40),  # computes 100, in whole units
+            (True, 100, {"cap": 64}, 0),  # the cap would cost it the load
+            (True, 0, {"image": {}}, 0),  # it prefills whole, load or not
+        ],
+    )
+    def test_a_head_the_tier_answered_for(self, seq_factory, on, start, given, tokens):
+        """ATOM_SCHED_SHORTEST_FIRST_TIER_HIT: it counts with what takes it to where its
+        load starts, and the 40 behind it count as well."""
+        sched = _reserve_sched(200, tier_hit=on)
+        a, _ = _partial_running(sched, seq_factory, 240, 40)
+        sched.kv_connector = _tier({a.id: (start, 192)})
+        sched.long_prefill_token_threshold = given.get("cap", 0)
+        a.multimodal_data = given.get("image")
+        a.offload_joint.kv_prefix_tokens = given.get("asked", 0)
+        if back := given.get("replay"):
+            bm = sched.block_manager
+            bm.can_allocate_memoized = lambda seq: back // 4 * (seq is a)
+            bm.replay_start = lambda seq, start, *, hit: max(start - back, 0)
+        assert _reserve(sched, BUDGET) == tokens
+
     def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
         sched = _reserve_sched(200)
         a, _ = _partial_running(sched, seq_factory, 64, 40)
@@ -407,6 +461,68 @@ class TestPartialReserveCount:
         assert _reserve(sched, BUDGET) == 64
         # Decode-first reservation left 100: 100 - 64 is under one 64-token unit.
         assert _reserve(sched, 100) == 0
+
+
+class TestSkipLong:
+    """ATOM_SCHED_PARTIAL_RESERVE_SKIP_LONG, in the second step of a 900-token prompt."""
+
+    def _step(self, seq_factory, *lens, running=900, waited=0.0, start=0, **settings):
+        """Prompts of `lens` tokens wait, and the tier has answered for that of 700.
+        Returns the scheduler and what the step gives each prompt, by its length."""
+        cap, waits, loaded = (settings.pop(k, 0) for k in ("cap", "waits", "loaded"))
+        settings = {"age_s": 60.0, "skip_long": True, "reserve": 128} | settings
+        sched = _sched(BUDGET, **{"blocks": 800} | settings)
+        sched.prefill_order.depth = 1  # as behind more requests than the sort orders
+        heads = _partial_running(sched, seq_factory, *lens, running=running)
+        for seq in heads:
+            seq.arrive_time = time.time() - waited
+            # Asked about before: the tier holds too little of it to load.
+            seq.offload_joint.kv_prefix_tokens = 16 * (seq.num_tokens == 150)
+        sched.long_prefill_token_threshold = cap
+        sched._local_prefill_coalescing = bool(waits)
+        sched._waits_for_inflight_prefix = lambda seq, cached: seq.num_tokens == waits
+        sched._is_offload_prefill_resume = lambda seq: seq.num_tokens == loaded
+        loads = {s.id: (start, 680) for s in heads if s.num_tokens == 700}
+        sched.kv_connector = _tier(loads)
+        batch, seqs = sched.schedule()
+        sched.postprocess(list(seqs.values()), _empty_output(), batch=batch)
+        given = {s.num_tokens: "load" for s in heads if s.block_table}
+        tokens = zip(seqs.values(), batch.num_scheduled_tokens)
+        return sched, given | {s.num_tokens: int(n) for s, n in tokens}
+
+    @pytest.mark.parametrize(
+        ("lens", "case", "given"),
+        [
+            # However many there are, and whatever else admission would hold them for.
+            ((*[150] * 20, 64), {"waits": 150}, {900: 192, 64: 64}),
+            ((10, 150, 40), {"skip_long": False}, {900: 192, 10: 10}),
+            ((10, 150, 40), {"loaded": 150}, {900: 192, 10: 10}),
+            # The prompt in progress leaves room: one more starts, as without the switch.
+            ((150, 64), {"cap": 64}, {900: 64, 150: 64, 64: 64}),
+            # HBM has no room for the 400: those behind would take what it waits for.
+            ((10, 400, 40), {"blocks": 300}, {900: 192, 10: 10}),
+            # The age bounds the wait: no room behind it. Without one nobody is passed.
+            ((10, 150, 60), {"waited": 60.0}, {900: 192, 10: 10}),
+            ((700, 150), {"age_s": 0.0}, {900: 256}),
+            # A load starts in one chunk unit, which a cold prompt does not take.
+            ((800, 10, 700), {}, {900: 128, 10: 10, 700: "load"}),
+            ((700, 150), {"waited": 60.0}, {900: 192, 700: "load"}),
+            # It costs neither the short prompt its room nor the 506 its last chunk.
+            ((192, 700), {"reserve": 192}, {900: 64, 192: 192}),
+            ((700,), {"running": 506}, {506: 250}),
+            # Its 150 tokens before the load do not fit: none of them, not some.
+            ((700, 64), {"start": 150}, {900: 192, 64: 64}),
+        ],
+    )
+    def test_who_runs_beside_a_chunked_prefill(self, seq_factory, lens, case, given):
+        assert self._step(seq_factory, *lens, **case)[1] == given
+
+    def test_a_probe_passes_over_nobody(self, seq_factory):
+        """It runs ahead of the step: after one that the last chunk of a prompt filled,
+        the delayer would find nobody to prefill and hold for good."""
+        sched, _ = self._step(seq_factory, 800, running=512)
+        assert sched.prefill_order.passes_over and not sched._partial_prefill_count
+        assert sched._can_admit_head_prefill(sched._unreserved_prefill_limits)
 
 
 SWITCHES = pytest.mark.parametrize("age_s,reserve", [(3.0, 0), (0.0, 128)])

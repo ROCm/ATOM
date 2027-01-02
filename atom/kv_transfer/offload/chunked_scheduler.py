@@ -25,7 +25,11 @@ from atom.kv_transfer.offload._offload_common import (
     tier_lookup_kwargs,
     validated_kv_role,
 )
-from atom.kv_transfer.offload.load_math import chunk_floor, tier_load_tokens
+from atom.kv_transfer.offload.load_math import (
+    chunk_floor,
+    load_start,
+    tier_load_tokens,
+)
 from atom.kv_transfer.offload.lookup_client import LookupPinStatus, as_lookup_client
 from atom.kv_transfer.offload.metadata import (
     LMCacheOffloadMetadata,
@@ -529,6 +533,27 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         """
         spec = self._load_specs.get(str(seq.id))
         return int(spec.lmcache_cached_tokens) if spec is not None else 0
+
+    def loadable_tier_span(self, seq, hbm_tokens: int) -> tuple[int, int] | None:
+        """`KVConnectorSchedulerBase.loadable_tier_span`, by the rule the load
+        itself is decided with (`_decide_load_after_alloc`), the hand-off to the
+        next chunk boundary included."""
+        answered = getattr(self._lookup_client, "answered_hit", None)
+        if not self._do_load or not callable(answered):
+            return None
+        sid = str(seq.id)
+        held = self._lookup_results.get(sid)
+        if held is None:
+            hit = answered(sid)
+        else:
+            hit = held[1] if held[0] is seq else 0
+        if not hit:
+            return None
+        hit = self._loadable_hit(int(hit), seq.num_prompt_tokens)
+        chunk = int(self.chunk_size)
+        if not tier_load_tokens(hbm_tokens, hit, chunk, int(self._min_load_tokens)):
+            return None
+        return load_start(hbm_tokens, chunk), hit
 
     def lookup_ready(self, seq) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip.
