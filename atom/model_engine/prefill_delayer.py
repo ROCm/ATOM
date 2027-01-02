@@ -126,8 +126,9 @@ of 0 (and no adaptive wait) until the seq slots or the KV fill. A full chunk
 is admission's own probe counting at least one fresh request into a free seq
 slot and filling ``target_fill`` of a prefill chunk, or stopping because the
 batch budget cannot take the next request. One rank that cannot, e.g. a drained
-rank, a saturated one with no free seq slot, or one whose only work is a long
-prompt's partial, ends the ramp for the whole group once the group has decode.
+rank, a saturated one with no free seq slot, one whose only work is a long
+prompt's partial, or one whose waiting requests the step limit leaves out, ends
+the ramp for the whole group once the group has decode.
 It stays off until the group has no decode
 (``G_running_dec == 0``), which re-arms it.
 

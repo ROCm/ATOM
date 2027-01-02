@@ -72,7 +72,9 @@ delayer's probes read the same per-request admission decision Phase 2 acts on
 
 1. Resume partial prefills from `running`, subject to the token budget,
    `long_prefill_token_threshold` and state-checkpoint chunk boundaries.
-2. Admit fresh or offload-resumed prefills from `waiting`. A fresh request calls
+2. Admit fresh or offload-resumed prefills from `waiting`, with
+   `ATOM_SCHED_PREFILL_CONTEXT_CAP_TOKENS` up to the first that would take the
+   step's contexts past it. A fresh request calls
    `can_allocate(seq, record=False, block_hashes=hashes)` to obtain its HBM hit
    and check capacity (`-1` means refusal; `0` is a valid cold admission).
    After dependency-wait and token-budget checks, `record_allocation` commits

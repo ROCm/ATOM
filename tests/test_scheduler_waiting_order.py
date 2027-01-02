@@ -694,7 +694,9 @@ def test_context_cap_counts_a_prompt_in_progress_once(
 
 
 def test_context_cap_looks_at_nothing_while_it_is_off():
-    assert choose_step_limit(MockConfig()).count_fitting(None, None, [1, 2]) == 2
+    off = choose_step_limit(MockConfig())
+    assert off.count_fitting(None, None, [1, 2]) == 2
+    assert off.fits(None, None, None, 1) and off.admits(None, None, None, 1)
 
 
 def test_context_cap_counts_a_replays_rows_too(monkeypatch, seq_factory):
@@ -761,7 +763,8 @@ def test_no_tokens_are_kept_for_a_head_the_context_cap_leaves_out(
     sched.long_prefill_token_threshold = 40
     assert _reserve(sched, 256) == 40
     # Without that, a long hit's first chunk is a step at most, from where it starts:
-    # 512 + 296 + 60. Behind another head both count: 512 + 64 + 80.
+    # 512 + 296 for the hit, which is not counted for the head behind it. Behind another
+    # head both count: 512 + 60 + 80.
     for cap, lengths, kept in (
         (868, (1000, 60), 20),
         (800, (1000, 60), 0),
@@ -837,15 +840,20 @@ def test_requests_the_context_cap_leaves_out_do_not_keep_the_ramp_going(
     _prompts(sched, seq_factory, 200, 200, 200)
     limits = sched._prefill_limits()
     assert sched._probe_local_prefill_work(limits) == (True, 600, 2, False)
-    # A prompt in progress counts up to its next chunk's end, as for admission.
-    for cap, fresh in ("376", 1), ("375", 0):
-        monkeypatch.setenv(CAP, cap)
+    # A prompt in progress counts up to its next chunk's end, as for admission, also
+    # where both fill the step.
+    for cap, new, work in (
+        (376, 120, (True, 248, 1, False)),
+        (375, 120, (True, 248, 0, False)),
+        (384, 128, (True, 256, 1, False)),
+        (383, 128, (True, 256, 0, False)),
+    ):
+        monkeypatch.setenv(CAP, str(cap))
         sched = _sched(256, long_prefill_token_threshold=128)
         (long,) = _prompts(sched, seq_factory, 1000)
         assert _capped_step(sched) == [long]
-        sched.add(seq_factory(list(range(50_000, 50_120))))
-        limits = sched._prefill_limits()
-        assert sched._probe_local_prefill_work(limits) == (True, 248, fresh, False)
+        sched.add(seq_factory(list(range(50_000, 50_000 + new))))
+        assert sched._probe_local_prefill_work(sched._prefill_limits()) == work
 
 
 def test_context_cap_is_refused_with_rapidserve(monkeypatch):
