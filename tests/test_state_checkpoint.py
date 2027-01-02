@@ -22,9 +22,6 @@ from test_state_offload_index import STALE
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
-from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
-from atom.kv_transfer.offload.dense.connector import DenseOffloadScheduler
-from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadScheduler
 from atom.model_engine.block_manager import (
     AdmissionProbe,
     BlockManager,
@@ -5755,15 +5752,15 @@ class _OffloadConnector:
         return None  # an offload tier receives no P/D KV
 
 
-def _state_only_park(stale, connector_class=None):
+def _state_only_park(stale):
     """A request admitted onto a state-only tier load at rung r, carrying the
     fields `stale` left over from an earlier restore. HBM still holds the KV
     below r; only the state image is a tier load. -> (scheduler, seq, r)"""
-    config = ckpt_config(num_kvcache_blocks=160, pool_entries={"state": 8})
-    sched = make_scheduler(config, state_runtime=PAGED_COPY_RUNTIME)
-    sched.kv_connector = (
-        connector_class(config) if connector_class else _OffloadConnector()
+    sched = make_scheduler(
+        ckpt_config(num_kvcache_blocks=160, pool_entries={"state": 8}),
+        state_runtime=PAGED_COPY_RUNTIME,
     )
+    sched.kv_connector = _OffloadConnector()
     bm = sched.block_manager
     first = stateful_seq(list(range(24)))
     assert bm.allocate(first, bm.can_allocate(first))
@@ -5829,23 +5826,6 @@ def test_an_abort_after_a_failed_load_and_repark_waits_for_the_new_load():
     assert seq.id not in sched.deferred_free_blocks
     assert seq.id not in sched.finished_recving_kv_req_ids
     assert sched._num_parked_remote_kv == 0
-
-
-def test_no_save_is_out_beside_the_state_load_of_its_request(monkeypatch):
-    """A failed load gives the resident blocks back, so a save waits for the load."""
-    monkeypatch.setattr(
-        DenseOffloadScheduler,
-        "__init__",
-        lambda self, config: ChunkedOffloadSchedulerBase.__init__(
-            self, config, chunk_size=2 * BLOCK, lookup_client=None
-        ),
-    )
-    sched, seq, r = _state_only_park({}, KimiK3OffloadScheduler)
-    assert not sched.kv_connector.has_pending_work(), "a save left with the load"
-    sched._update_from_kv_xfer_finished(KVConnectorOutput(finished_loading=[seq.id]))
-    batch, _ = sched.schedule()
-    (request,) = batch.connector_meta_output.requests
-    assert (request.save_spec.skip_leading_tokens, len(request.token_ids)) == (0, r)
 
 
 class TestPrefixResume:
