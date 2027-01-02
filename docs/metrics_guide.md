@@ -172,6 +172,67 @@ individual step timestamps or request records. For the time and duration of each
 forward, set `ATOM_FORWARD_LAUNCH_LOG=1` as well: one log line per step on each
 worker.
 
+### PP stage time by part
+
+Counters on every stage of a pipeline-parallel engine, with
+`ATOM_ENABLE_METRICS_DEVICE_TIMER=1`. Labels: `dp_rank`, `pp_rank`, plus `part`
+on the seconds.
+
+| Metric | Type / unit | Definition |
+| --- | --- | --- |
+| `atom:pp_stage_seconds` | Counter, s | Seconds a PP stage spent, by `part` (below). Runner parts come from the stage's TP rank 0 runner process, loop parts from a downstream stage's engine core process; multiprocess storage keeps both under one family as distinct `part` values. |
+| `atom:pp_stage_steps` | Counter, steps | Real forwards the stage's TP rank 0 runner completed through the model forward. Dummy and empty steps are excluded, as for `atom:gpu_forward_seconds`. |
+
+| Part | Recorded by | What it covers |
+| --- | --- | --- |
+| `prepare` | runner, host | From the start of `forward` to the upstream receive (stage 0: to the model call): staging, `prepare_model` and `run_model` up to the receive. It can hold waits for the device, so a large value is not host work alone: `forward` first waits for a staging slot when more forwards are queued than there are slots, and some models wait for an upload, in `prepare_model` (state checkpoint copies) or in `run_model` before the model call (image inputs on stage 0). |
+| `recv_wait` | runner, host | The host's side of the receive, up to the model call: waiting for the upstream stage's metadata, which it sends once it has launched its forward, and issuing the receive of the hidden states (IPC ring or NCCL). Their arrival is the device's wait (`gpu_recv_wait`). 0 on stage 0. |
+| `launch` | runner, host | Issuing the model forward. |
+| `send` | runner, host | The host's side of handing the outputs to the next stage. Over the IPC boundary: the aux pack and issuing the ring copy, whose wait for a free slot is the copy stream's. Over NCCL: the previous step's `commit_pp_send_work` and issuing this step's sends. 0 on the last stage. |
+| `post` | runner, host | The rest of the forward: KV hooks and, on the last stage, LM head, sampling and postprocess. On the last stage it includes the host wait for the sampled ids, so there it follows device time, unless `pp_collect_output` takes them later (`out_wait`). |
+| `connector` | runner, host | `process_kvconnector_output`, the KV connector metadata dispatch outside any forward. |
+| `out_wait` | runner, host | `pp_collect_output`, mostly the wait for a step's sampled ids to reach the host. Only the last stage over the IPC boundary (`ATOM_PP_IPC`) calls it, outside any forward. 0 everywhere else. |
+| `gpu_recv_wait` | runner, device | Device time from the start of the receive to the model forward's start: the wait for the upstream hidden states and, over IPC, their copy out of the ring. 0 on stage 0. |
+| `gpu_forward` | runner, device | Device time of the model forward alone. |
+| `loop_util` | engine loop | Utility queue, metrics push, input queue and hold check. |
+| `loop_held` | engine loop | Iterations while the engine is held, including a held last stage's pending reports. |
+| `loop_meta` | engine loop | A batch-metadata receive that returned a batch, with its wait. |
+| `loop_idle` | engine loop | Metadata receives that timed out, with their idle KV status poll and send flush. |
+| `loop_connector` | engine loop | Sending a batch's KV connector metadata to the runner, without waiting for its dispatch there (`connector`). |
+| `loop_rpc` | engine loop | The forward RPC: what is left of the `connector` dispatch sent just before it, the runner's whole `forward` and the round trip. |
+| `loop_kv` | engine loop | The KV status poll after a batch (KV transfer only). |
+| `loop_report` | engine loop | The last stage's completions to the head; over the IPC boundary this includes `pp_collect_output`. |
+
+Reading them:
+
+- `prepare`, `recv_wait`, `launch`, `send` and `post` sum to the wall time of the
+  stage's counted forwards; the loop parts sum to a downstream engine loop's
+  wall time. Never add the two: the forward runs inside `loop_rpc`, and so does
+  the `connector` dispatch of a batch with a forward; `out_wait` runs inside
+  `loop_report` or `loop_held`.
+- `atom:gpu_forward_seconds` times all of `run_model` from before the receive,
+  so on a downstream stage its sum covers `gpu_recv_wait` + `gpu_forward`, and
+  what `run_model` queues around them. `gpu_forward` alone is the compute of the
+  stage's layers. No device part holds what runs outside the model call: the LM
+  head, sampling and drafts of the last stage, and a vision tower on stage 0.
+- Every series exists at zero from startup, and none without the timer. Stage 0
+  has runner parts only: its engine loop is the scheduler's.
+- Only TP rank 0 of each stage records runner parts. When the stage's engine
+  loop starts, after the warmup, `PPStageMetrics.attach` wraps that runner's own
+  methods and hooks its model: `ModelRunner` holds no mark, and none runs inside
+  compiled code. PP requires `--enforce-eager`, so no step replays a graph.
+
+**Cost.** Without the timer nothing is attached, and a loop lap is an empty
+method call. With it, per real forward on TP rank 0: up to six `perf_counter()`
+reads, one more while sums wait to be written, and two per runner part outside
+it. Per downstream loop iteration: one read per lap. The seconds and steps
+are summed in process and written at most once a second, since each write is a
+locked mmap store with multiprocess storage; an idle runner's last ones go out
+with the engine's metrics push (`ATOM_METRICS_UPDATE_INTERVAL_S`). The device
+timer adds three event records per forward (two on stage 0) and non-blocking
+`query()` polls; nothing synchronizes. At most 256 forwards wait for their
+events; a forward past that gets no device sample.
+
 ### Prefix cache and KV reuse
 
 | Metric | Type / unit | Definition |
@@ -321,5 +382,7 @@ it on the event loop before rendering in a worker thread.
 | `entrypoints/openai/streaming_dispatch.py` | Streaming delivery, observation timing and live stream silence. |
 | `metrics/scheduler.py` | Scheduler observations using standard Histograms. |
 | `metrics/gpu.py` | Bounded device-event lifecycle and standard Histograms. |
+| `metrics/pp_stage.py` | PP stage step and downstream engine-loop time by part. |
+| `metrics/summed_counters.py` | Counter increments summed in process and written at most once a second. |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |

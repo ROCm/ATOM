@@ -68,6 +68,7 @@ from atom.kv_transfer.disaggregation import (
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.metrics.pp_stage import PPStageMetrics
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -1426,6 +1427,12 @@ class ModelRunner:
                 "model's head output, and no speculative decoding"
             )
         self.sampler = GreedyIdsOrSample(self.sampler)
+
+    def time_pp_stage(self) -> None:
+        """A PP stage's engine loop starts, with the device timer on: time
+        this stage's steps by part from here on (`PPStageMetrics.attach`)."""
+        if self.rank == 0:
+            PPStageMetrics.attach(self, lambda: torch.cuda.Event(enable_timing=True))
 
     def poll_forward_metrics(self):
         if self.gpu_forward_metrics is not None:
