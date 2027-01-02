@@ -394,14 +394,14 @@ def test_a_loads_renewal_asks_for_its_state_image_too(cluster, k3_scheduler, loa
 
 def test_a_state_load_without_a_kv_leg_renews_its_image(cluster, k3_scheduler):
     """HBM still holds the KV, so no KV leg's renewal asks for the image: the build
-    that sends the load does. A save of the same request is no such leg."""
+    that sends the load does. No save of the same request leaves beside it."""
     _bind_state(k3_scheduler)
     seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
-    seq.num_cached_tokens = 40
+    seq.num_cached_tokens, seq.offload_joint = 40, SimpleNamespace(load_hash=11)
     k3_scheduler.update_state_after_alloc(seq)
     k3_scheduler.enqueue_state_loads([(1, 11, 0), (2, 22, 1)])
     meta = k3_scheduler.build_connector_meta()
-    assert [(r.req_id, r.load_spec) for r in meta.requests] == [(1, None)]
+    assert not meta.requests
     image_keys = k3_scheduler._lookup_client.backend.image_probe.image_keys
     images = [*image_keys(11), *image_keys(22)]
     assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *images]]
@@ -450,8 +450,8 @@ def test_a_build_without_a_publish_ships_both_legs(cluster, parked_joint_load):
 
 
 def test_a_build_leaves_other_state_loads_for_the_publish(parked_joint_load):
-    """A queued state load whose KV leg is not in the metadata stays queued, also
-    when a save of its request is."""
+    """A queued state load whose KV leg is not in the metadata stays queued, and no
+    save of its request leaves before it has reported."""
     engine, seq = parked_joint_load
     manager = engine.block_manager
     other = stateful_seq(list(range(48)))
@@ -460,7 +460,7 @@ def test_a_build_leaves_other_state_loads_for_the_publish(parked_joint_load):
     other.block_table, other.num_cached_tokens = [*range(100, 112)], 48
     engine.kv_connector.update_state_after_alloc(other)
     meta = engine.kv_connector.build_connector_meta()
-    assert [r.req_id for r in meta.requests if not r.load_spec] == [other.id]
+    assert [r.req_id for r in meta.requests] == [seq.id]
     assert [req_id for req_id, _h, _slot in meta.state_loads] == [seq.id]
     assert manager.take_state_loads() == [(other.id, 0x123, other.state_slot)]
 
