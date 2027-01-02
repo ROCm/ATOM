@@ -2038,7 +2038,7 @@ class Scheduler:
         hbm_probe, probed_tier_kv, lookup_detachable = None, (0, 0), False
         if admission.is_walk:
             if self._head_waits_on_tier_lookup(seq):
-                return AdmissionDecision(AdmissionAction.PARK)
+                return self._passed_over_for_lookup(seq)
             lookup_detachable = (
                 not offload_resume
                 and admission.is_lookup_detach_on
@@ -2053,7 +2053,7 @@ class Scheduler:
             # prefetched lookup for the next pass.
             hbm_probe, probed_tier_kv, lookup_detachable = self._admission_probe(seq)
             if not lookup_detachable and self._awaits_tier_lookup(seq):
-                return AdmissionDecision(AdmissionAction.PARK)
+                return self._passed_over_for_lookup(seq)
         skip_match = offload_resume or lookup_detachable
         if not admission.is_walk:
             needs_remote_load = self._query_connector_prefill_match(
@@ -2656,6 +2656,17 @@ class Scheduler:
             return False
         conn.prefetch_lookups((seq,))
         return conn.lookup_pending(seq)
+
+    def _passed_over_for_lookup(self, seq: Sequence) -> AdmissionDecision:
+        """Let others go ahead of `seq` while its tier lookup is in flight. Where a
+        remembered answer is asked for again that way, `seq` may be held for KV
+        blocks: one without room for them keeps its place, as it did before."""
+        if (
+            self._connector_flag("sends_lookup_at_admission")
+            and self.block_manager.can_allocate_memoized(seq) < 0
+        ):
+            return AdmissionDecision(AdmissionAction.BLOCKED)
+        return AdmissionDecision(AdmissionAction.PARK)
 
     def _kv_usage(self) -> float:
         """Fraction of KV-cache blocks currently in use ∈ [0, 1].

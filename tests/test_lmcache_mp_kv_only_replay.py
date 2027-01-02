@@ -130,9 +130,9 @@ def _freed(adapter):
     return [(f["start"], f["end"]) for f in adapter.freed]
 
 
-def _scheduler(monkeypatch, *, chunks, replay=REPLAY, min_load=0, ranks=1):
+def _scheduler(monkeypatch, *, chunks, replay=REPLAY, min_load=0, n=1):
     """`replay`: the engine's `Config.state_replay_tokens`; with one the layout
-    stores no images, without one (0) it does."""
+    stores no images, without one (0) it does. `n`: the DP ranks."""
     monkeypatch.setenv("OFFLOAD_MIN_SAVE_TOKENS", "0")
     monkeypatch.setattr(
         deployment.offcfg,
@@ -157,9 +157,7 @@ def _scheduler(monkeypatch, *, chunks, replay=REPLAY, min_load=0, ranks=1):
                 "kv_role": "offload",
                 "kv_connector_extra_config": {"lmcache.chunk_size": CHUNK},
             },
-            parallel_config=SimpleNamespace(
-                data_parallel_rank=0, data_parallel_size=ranks
-            ),
+            parallel_config=SimpleNamespace(data_parallel_rank=0, data_parallel_size=n),
             state_replay_tokens=replay,  # what `Config.__post_init__` sets
         )
     )
@@ -250,7 +248,7 @@ def test_a_dp_rank_keeps_a_hit_past_its_memo(monkeypatch, replay, fails):
     thread, once its answer, or a failed lookup's, has no replay left."""
     monkeypatch.setenv("OFFLOAD_LOOKUP_MEMO_STEPS", "2")
     monkeypatch.setenv("OFFLOAD_LOOKUP_RETRY_STEPS", "2")
-    scheduler, _, adapter, _ = _scheduler(monkeypatch, chunks=3, replay=replay, ranks=2)
+    scheduler, _, adapter, _ = _scheduler(monkeypatch, chunks=3, replay=replay, n=2)
     monkeypatch.setattr(adapter, "maybe_submit_lookup_request", None)
     seq = _seq()
     if fails:

@@ -918,12 +918,10 @@ def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, plac
         own, flag = mp_scheduler.LMCacheMPConnectorScheduler, "_queues_unanswered"
         monkeypatch.setattr(own, flag, getattr(PluginMPScheduler, flag))
     parallel = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
+    dwdp = host == "dwdp"
     adapter = _AsyncAdapter(_Client(2, lookup_done=False))
     engine, connector, _ = engine_scheduler(
-        monkeypatch,
-        adapter=adapter,
-        parallel_config=parallel,
-        enable_dwdp=host == "dwdp",
+        monkeypatch, adapter=adapter, parallel_config=parallel, enable_dwdp=dwdp
     )
     seqs = [Sequence([i] * 24, 4, has_per_req_cache=True) for i in range(place + 1)]
     engine.extend(seqs)
@@ -934,11 +932,21 @@ def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, plac
     now[0] = end + 0.1
     _, scheduled = engine.schedule()
     assert seqs[place].id in scheduled and bool(slept) == (end == 1002.0)
-    assert (
-        str(seqs[place].id) not in connector._lookup_defer_since
-    )  # preempted, it waits anew
+    assert str(seqs[place].id) not in connector._lookup_defer_since  # waits anew
     if not slept:  # nor is one asked here, which the adapter would wait for
         assert connector._lookup_client.lookup([9] * 24, "not sent") is None
+
+
+@pytest.mark.parametrize("ranks, blocks, runs", [(2, 8, 2), (2, 40, 3), (1, 8, 3)])
+def test_without_room_a_lookup_keeps_its_place(monkeypatch, ranks, blocks, runs):
+    ranks = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
+    adapter = _AsyncAdapter(_Client(2, lookup_done=False))
+    engine, *_ = engine_scheduler(
+        monkeypatch, adapter=adapter, parallel_config=ranks, num_kvcache_blocks=blocks
+    )
+    engine.extend([Sequence([i] * n, 4) for i, n in enumerate((7, 7, 24, 7))])
+    _, scheduled = engine.schedule()  # the third is looked up: does the last overtake?
+    assert len(scheduled) == runs
 
 
 @pytest.mark.parametrize("sends, depth", [(False, "16"), (True, "0")])
