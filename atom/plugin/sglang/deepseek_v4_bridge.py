@@ -1899,51 +1899,6 @@ def build_atom_v4_decode_graph_metadata_from_sglang(
     return md
 
 
-_V4_DECODE_INDPTR_KERNEL = None
-
-
-def _v4_decode_indptr_kernel():
-    global _V4_DECODE_INDPTR_KERNEL
-    if _V4_DECODE_INDPTR_KERNEL is not None:
-        return _V4_DECODE_INDPTR_KERNEL
-    import triton
-    import triton.language as tl
-
-    @triton.jit
-    def _kernel(
-        pos_ptr,
-        bid_ptr,
-        swa_ptr,
-        csa_ptr,
-        hca_ptr,
-        n_tok,
-        topk,
-        WIN: tl.constexpr,
-    ):
-        acc_s = 0
-        acc_c = 0
-        acc_h = 0
-        tl.store(swa_ptr, 0)
-        tl.store(csa_ptr, 0)
-        tl.store(hca_ptr, 0)
-        for t in tl.range(n_tok):
-            bid = tl.load(bid_ptr + t)
-            pos = tl.load(pos_ptr + t).to(tl.int32)
-            valid = bid >= 0
-            n = tl.where(valid, tl.minimum(pos + 1, WIN), 0)
-            csa_n = tl.where(valid, tl.minimum((pos + 1) // 4, topk), 0)
-            hca_n = tl.where(valid, (pos + 1) // 128, 0)
-            acc_s += n
-            acc_c += n + csa_n
-            acc_h += n + hca_n
-            tl.store(swa_ptr + t + 1, acc_s)
-            tl.store(csa_ptr + t + 1, acc_c)
-            tl.store(hca_ptr + t + 1, acc_h)
-
-    _V4_DECODE_INDPTR_KERNEL = _kernel
-    return _kernel
-
-
 def refresh_v4_decode_graph_window(md, positions: torch.Tensor) -> None:
     """Refill decode-graph SWA indices from the live position tensor.
 
@@ -1967,7 +1922,10 @@ def refresh_v4_decode_graph_window(md, positions: torch.Tensor) -> None:
     if win <= 0:
         return
 
-    from atom.model_ops.v4_kernels import write_v4_paged_decode_indices
+    from atom.model_ops.v4_kernels import (
+        build_v4_paged_decode_indptr,
+        write_v4_paged_decode_indices,
+    )
 
     csa_indptr = md.kv_indptr_csa
     hca_indptr = md.kv_indptr_hca
@@ -1976,15 +1934,18 @@ def refresh_v4_decode_graph_window(md, positions: torch.Tensor) -> None:
     has_csa = _geometry_serves_ratio(geometry, CSA_RATIO)
     has_hca = _geometry_serves_ratio(geometry, HCA_RATIO)
 
-    _v4_decode_indptr_kernel()[(1,)](
-        positions,
-        md.batch_id_per_q_token,
-        swa_indptr,
-        csa_indptr if has_csa else swa_indptr,
-        hca_indptr if has_hca else swa_indptr,
-        total,
-        index_topk,
-        WIN=win,
+    # A table for each class, also one the pool does not serve: the totals differ,
+    # and a table two of them share keeps the last one written.
+    build_v4_paged_decode_indptr(
+        batch_id_per_q_token=md.batch_id_per_q_token,
+        positions=positions,
+        swa_indptr=swa_indptr,
+        csa_indptr=csa_indptr,
+        hca_indptr=hca_indptr,
+        csa_n_committed_per_token=md.csa_n_committed_per_token,
+        T_pad=total,
+        win=win,
+        index_topk=index_topk,
     )
     dest_rows = md.swa_dest_rows
     write_v4_paged_decode_indices(

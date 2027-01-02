@@ -7,6 +7,7 @@ Each bridge's own pool, binding and geometry; SGLang, vLLM and AITER are stand-i
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -253,3 +254,18 @@ def test_no_slot_to_reset_returns_first(bridges, host, slots, monkeypatch):
     bridge = getattr(bridges, host)
     monkeypatch.setattr(bridge, "reset_state_slots", pytest.fail)
     bridge.reset_deepseek_v4_state_slots(SimpleNamespace(), slots)
+
+
+def test_a_draft_step_reads_its_window_alone(bridges, monkeypatch):
+    """128 rows past position 127, from a draft's pool that serves no other class."""
+    from atom.model_ops import v4_kernels as kernels
+
+    build = kernels.build_v4_paged_decode_indptr_reference
+    monkeypatch.setattr(kernels, "build_v4_paged_decode_indptr", build)
+    monkeypatch.setattr(kernels, "write_v4_paged_decode_indices", lambda **_: None)
+    monkeypatch.setattr(bridges.sglang, "_geometry_serves_ratio", lambda *_: False)
+    md, tables = MagicMock(swa_window=128, index_topk=512), torch.zeros(3, 3).int()
+    md.kv_indptr_swa, md.kv_indptr_csa, md.kv_indptr_hca = tables
+    md.batch_id_per_q_token = md.csa_n_committed_per_token = torch.arange(2)
+    bridges.sglang.refresh_v4_decode_graph_window(md, torch.tensor([20, 5000]))
+    assert tables.diff().tolist() == [[21, 128], [26, 640], [21, 167]]
