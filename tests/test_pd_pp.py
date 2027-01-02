@@ -3061,6 +3061,38 @@ def test_only_kimi_slot_backends_build_mla_staging(monkeypatch):
             assert list(conn._kv_source_views) == [0, 1]
 
 
+def test_only_kimi_slot_backends_build_mla_landing(monkeypatch):
+    """A Kimi DCP decode lands its MLA rows only; a slot backend without a
+    ``landing_spec`` (any other but MiniMax's draft ring) gets none."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.staging_config import landing_spec
+    from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE, MLA_KV_ROLE
+
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
+    decode = SimpleNamespace(
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+        decode_context_parallel_size=8,
+        kv_cache_block_size=16,
+        hf_config=SimpleNamespace(model_type="kimi_linear", kv_lora_rank=512),
+    )
+    for kimi in (True, False):
+        conn = object.__new__(mc.MooncakeConnector)
+        conn._has_slot_regions = True
+        conn._landing_spec = landing_spec(decode) if kimi else None
+        conn._block_region_roles = [MLA_KV_ROLE, MLA_KV_ROLE, INDEX_CACHE_ROLE]
+        conn.kv_caches_base_addr = [0, 4096, 8192]
+        conn._per_block_bytes_list = [9216] * 3
+        conn._cuda_device = None
+        conn.local_ip, conn.rpc_port = "d", 1
+        conn._send_on_socket = lambda *_a: None
+        landing = conn._build_landing()
+        assert (landing is not None) is kimi
+        if kimi:
+            assert landing._region_enabled.tolist() == [True, True, False]
+
+
 @pytest.mark.parametrize(
     "producer_tp, consumer_tp, consumer_rank, ssm_segments, match",
     [

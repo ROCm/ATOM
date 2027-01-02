@@ -147,6 +147,9 @@ Its dense graph range matches CI's `cudagraph: auto` calculation:
 `2 * CONC * (1 + 4)` query tokens.
 
 ```bash
+# The prefill runs DCP too, so nothing lands: give the landing pool back to
+# the KV cache.
+export ATOM_PD_MLA_LANDING=0
 GRAPH_MAX=$((MAX_NUM_SEQS * 5))
 CUDAGRAPH_CAPTURE_SIZES="[$(seq -s, 1 "${GRAPH_MAX}")]"
 DECODE_KV_TRANSFER_CONFIG="{\"kv_connector\":\"mooncake\",\"kv_role\":\"kv_consumer\",\"proxy_ip\":\"${ATOM_HOST_IP}\",\"handshake_port\":6301}"

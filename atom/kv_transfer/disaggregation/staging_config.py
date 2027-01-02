@@ -31,12 +31,13 @@ def plain_mla_model(config) -> bool:
     """Whether ``config``'s model keeps plain MLA KV, all MLA staging handles.
 
     One latent row per token and no per-request state (``Family.MLA``), which
-    is what the producer stages and a DCP consumer lands. DeepSeek-V4 carries
+    the block-only path stages and a DCP consumer lands. DeepSeek-V4 carries
     a ``kv_lora_rank`` too (its V3 schema defaults one) but is its own family,
     and the MLA hybrids keep per-request state in slot regions. Neither path
     skips a model for its slot regions, so this test alone keeps both out.
-    Kimi-K3, the one hybrid whose rows the slot path stages, has its own gate
-    (``kimi_mla_admitted``); ``mla_rows_staged`` asks both.
+    Kimi-K3, the one hybrid whose MLA rows the slot path stages and lands, has
+    its own test (``kimi_mla_admitted``); ``mla_rows_staged`` asks both, for
+    staging and landing alike.
     """
 
     hf_config = getattr(config, "hf_config", None)
@@ -46,8 +47,9 @@ def plain_mla_model(config) -> bool:
 
 
 def mla_rows_staged(config) -> bool:
-    """Whether a producer with ``config`` stages MLA token rows: plain MLA on
-    the block-only path, Kimi-K3 on the slot path."""
+    """Whether ``config``'s MLA token rows are staged by a producer and landed
+    by a DCP decode: plain MLA on the block-only path, Kimi-K3 on the slot
+    path."""
 
     return plain_mla_model(config) or kimi_mla_admitted(config)
 
@@ -78,16 +80,17 @@ def mla_landing_configured(config) -> bool:
 
     ``config`` holds one Mooncake connector's ``kv_transfer_config`` (see
     ``KVConnectorFactory.kv_budget_reserve_bytes``). Only a ``kv_consumer``
-    running DCP on a plain MLA model (``plain_mla_model``) lands. The reserve
-    and the allocation in ``register_kv_caches`` both ask this, so no pool
-    goes unreserved.
+    running DCP on a model whose MLA rows are staged (``mla_rows_staged``:
+    plain MLA, or the slot-path hybrid's MLA rows) lands. The reserve and the
+    allocation in ``register_kv_caches`` both ask this, so no pool goes
+    unreserved.
     """
 
     return bool(
         envs.ATOM_PD_MLA_LANDING
         and getattr(config, "decode_context_parallel_size", 1) > 1
         and config.kv_transfer_config.get("kv_role") == "kv_consumer"
-        and plain_mla_model(config)
+        and mla_rows_staged(config)
     )
 
 
@@ -187,7 +190,8 @@ def kimi_k3_model(config) -> bool:
 
 
 def kimi_mla_admitted(config) -> bool:
-    """Whether the slot path stages ``config``'s MLA rows: Kimi-K3 only.
+    """Whether the slot path stages and lands ``config``'s MLA rows: Kimi-K3
+    only.
 
     GLM-5.3-Flash shares the attention family but not the gate.
     """
