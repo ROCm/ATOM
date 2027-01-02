@@ -38,6 +38,7 @@ class Family(StrEnum):
     V4 = "v4"
     QSA_GDN = "qsa_gdn"
     KIMI_MLA = "kimi_mla"
+    LOOP_MLA = "loop_mla"
     MLA = "mla"
     GDN = "gdn"
     MHA = "mha"
@@ -49,7 +50,7 @@ class Family(StrEnum):
         Two questions spelled this as `use_mla or use_kimi_mla`: whether an
         indexer has rows to ride, and what a drafter's target does.
         """
-        return self in (Family.MLA, Family.KIMI_MLA)
+        return self in (Family.MLA, Family.KIMI_MLA, Family.LOOP_MLA)
 
     @property
     def has_recurrent_state(self) -> bool:
@@ -82,6 +83,9 @@ _KIMI_MLA_TYPES = ("kimi_linear", "glm5_next_text")
 # Qwen3.8-Flash-Next is a GDN hybrid too, but its full-attention layers are QSA
 # rather than MHA, so it gets its own backend instead of riding the GDN one.
 _QSA_GDN_TYPES = ("qwen4_exp_text",)
+# MLA whose middle layers run twice, each cycle with a KV row of its own. Named,
+# since its draft (the same schema, one plain MLA layer) is not one.
+_LOOP_MLA_TYPES = ("glm_loop_text",)
 _GDN_TYPES = ("qwen3_next", "qwen3_next_mtp", "qwen3_5_text", "qwen3_5_moe_text")
 _V4_TYPES = ("deepseek_v4", "deepseek_v4_mtp")
 _V41_TYPES = ("deepseek_v41", "deepseek_v41_text", "deepseek_v41_dspark")
@@ -115,6 +119,8 @@ def attn_family(hf_text_config) -> Family:
         return Family.QSA_GDN
     if model_type in _KIMI_MLA_TYPES:
         return Family.KIMI_MLA
+    if model_type in _LOOP_MLA_TYPES:
+        return Family.LOOP_MLA
     if getattr(hf_text_config, "kv_lora_rank", None) is not None:
         return Family.MLA
     if model_type in _GDN_TYPES:
@@ -167,6 +173,12 @@ def get_attn_backend_cls(family: Family, use_sglang: bool, use_vllm: bool) -> st
         return "atom.model_ops.attentions.qwen4_exp_attn.Qwen4ExpBackend"
     if family is Family.KIMI_MLA:
         return "atom.model_ops.attentions.kimi_mla_gdn_attn.KimiMLAGDNBackend"
+    if family is Family.LOOP_MLA:
+        if use_sglang or use_vllm:
+            raise NotImplementedError("looped MLA (GLM-5.4) serves in native ATOM only")
+        if envs.ATOM_USE_TRITON_MLA:
+            raise ValueError("looped MLA does not support ATOM_USE_TRITON_MLA")
+        return "atom.model_ops.attentions.loop_mla.LoopMLABackend"
     if family is Family.MLA:
         if envs.ATOM_USE_TRITON_MLA:
             return "atom.model_ops.attentions.triton_mla.TritonMLABackend"

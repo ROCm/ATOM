@@ -56,6 +56,7 @@
 | [Mixtral](https://huggingface.co/mistralai/Mixtral-8x7B-v0.1) | `MixtralForCausalLM` | MoE | 8 experts, top-2 routing |
 | [GLM-4-MoE](https://huggingface.co/THUDM) | `Glm4MoeForCausalLM` | MoE | |
 | [GLM-5 / GLM-5.2](https://huggingface.co/zai-org/GLM-5.2-FP8) | `GlmMoeDsaForCausalLM` | MoE | MLA + DSA sparse attention, similar to DeepSeek V3.2; GLM-5.2 adds IndexShare. See [recipe](recipes/GLM-5.md) |
+| [GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) | `GlmLoopForConditionalGeneration` | MoE | Text-only; MLA + DSA with the middle 28 layers run twice, 1-layer MTP. See [recipe](recipes/GLM-5.4.md) |
 | [GPT-OSS](https://huggingface.co/openai) | `GptOssForCausalLM` | MoE | Sliding window + attention sinks |
 | [Kimi-K2](https://huggingface.co/moonshotai/Kimi-K2-Thinking) | via `--trust-remote-code` | MoE | See [recipe](recipes/Kimi-K2-Thinking.md) |
 | [MiMo V2/V2.5](https://huggingface.co/XiaomiMiMo) | `MiMoV2ForCausalLM` | MoE | Hybrid full + SWA attention, 3-layer MTP. See [recipe](recipes/MiMo-V2.md) |
@@ -278,6 +279,7 @@ lm_eval --model local-completions \
 - [Qwen3.8-Flash-Next](recipes/Qwen3.8-Flash-Next.md) — Hybrid GDN + sparse attention (QSA) + n-gram memory, multimodal;
 - [Kimi-K2-Thinking](recipes/Kimi-K2-Thinking.md) — MXFP4 MoE on 4 GPUs
 - [GLM-5](recipes/GLM-5.md) — FP8 MoE with MLA on 8 GPUs
+- [GLM-5.4](recipes/GLM-5.4.md) — MXFP4 looped MLA + DSA MoE with MTP on 4 GPUs
 - [GPT-OSS-120B](recipes/GPT-OSS.md) — Single GPU or DP+EP on 2 GPUs
 - [Muse Spark Open](recipes/Muse-Spark-Open.md) — MXFP4 MoE, TP4 or TP8 (+EP)
 - [TBO (Two-Batch Overlap)](recipes/TBO.md) — Compute-communication overlap: MoE models with DP attention, and pure-TP prefill
