@@ -797,21 +797,21 @@ async fn a_pair_that_ends_early_releases_or_aborts_its_running_prefill() {
         Behavior::Status(Code::InvalidArgument, "max_tokens must be at least 1", 50),
         Behavior::Status(Code::Unavailable, "server is overloaded", 50),
     );
-    let error = EngineError::DecodeError(String::new());
+    let decode_error = EngineError::DecodeError(String::new());
     let refusal = EngineError::RequestBuildFailed(String::new());
-    let fails = |text| Some((&error, text));
+    let failing = |text| Some((&decode_error, text));
     let (by_default, by_policy) = (None, Some(aborting));
-    let (hang, answer) = (Some(Behavior::Hang), Some(decode_then_hang()));
+    let (hang, answers_then_hangs) = (Some(Behavior::Hang), Some(decode_then_hang()));
     // Decode's answer (`None`: its connection is gone), the pair policy, the
     // error and what it says (`None`: the client goes away), P aborted.
     let cases = [
-        (Some(released), by_default, fails("engine failed"), false),
-        (Some(failed), by_policy, fails("engine failed"), true),
-        (None, by_default, fails("connection"), true),
+        (Some(released), by_default, failing("engine failed"), false),
+        (Some(failed), by_policy, failing("engine failed"), true),
+        (None, by_default, failing("connection"), true),
         (Some(refused), by_default, Some((&refusal, "refused")), true),
-        (Some(overloaded), by_default, fails("overloaded"), true),
+        (Some(overloaded), by_default, failing("overloaded"), true),
         (hang, by_default, None, false),
-        (answer, by_default, None, false),
+        (answers_then_hangs, by_default, None, false),
     ];
     for (answer, policy, fails, aborted) in cases {
         let case = format!("{fails:?} under {policy:?}");
@@ -1208,7 +1208,7 @@ async fn a_vllm_pair_tells_each_leg_s_policy_of_its_send_and_its_failure() {
             Ok(handle) => drop(collect(handle).await),
             Err(error) if !decode_listens => {
                 let kind = EngineError::ConnectionAcquireFailed(String::new());
-                assert_error(&error, &kind, &legs.d.url[7..], case);
+                assert_error(&error, &kind, legs.dw.url(), case);
                 let sent = legs.p.request_count();
                 assert_eq!(sent, 0, "{case}: prefill must not be sent");
             }

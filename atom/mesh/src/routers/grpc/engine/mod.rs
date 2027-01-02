@@ -535,7 +535,9 @@ impl GrpcEngine {
 }
 
 /// Whether a gRPC status stands for a server error: the codes that gRPC's HTTP mapping
-/// answers with a 5xx. Any other is the request's own, as a 4xx is over HTTP.
+/// answers with a 5xx. Any other status the worker answered with is the request's own, as
+/// a 4xx is over HTTP; `call_error` also counts one from a failed connection, whatever its
+/// code, as the worker's ([`is_transport_failure`]).
 fn is_server_status(code: tonic::Code) -> bool {
     use tonic::Code;
     matches!(
@@ -555,7 +557,7 @@ fn is_server_status(code: tonic::Code) -> bool {
 /// tonic's transport error); a status the worker answered with, read from its trailers,
 /// has none. The code cannot tell them apart: tonic reads `ENHANCE_YOUR_CALM` as
 /// `RESOURCE_EXHAUSTED`.
-pub(crate) fn is_transport_failure(status: &tonic::Status) -> bool {
+fn is_transport_failure(status: &tonic::Status) -> bool {
     std::error::Error::source(status).is_some()
 }
 
@@ -586,11 +588,11 @@ fn open_error(
     }
 }
 
-/// Labels a call's failure by whose it is: a server's status where the call does not
-/// open or, for one worker, ends before its first answer (`call_error`), and a proto
-/// `Error` on its stream (`classify_proto_error`). One worker's is `Transport`, or
-/// `Http` where its `Error` names a client error; the PD merger needs `Prefill` /
-/// `DecodeError` so the spec's typed-error contract holds.
+/// Labels a call's failure by whose it is: a server's status, or a status from a failed
+/// connection, where the call does not open or, for one worker, ends before its first
+/// answer (`call_error`), and a proto `Error` on its stream (`classify_proto_error`). One
+/// worker's is `Transport`, or `Http` where its `Error` names a client error; the PD
+/// merger needs `Prefill` / `DecodeError` so the spec's typed-error contract holds.
 #[derive(Copy, Clone)]
 pub(crate) enum ProtoErrorRole {
     Worker,

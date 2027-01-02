@@ -124,9 +124,10 @@ impl Drop for VllmCall {
 }
 
 /// A leg's error status as the request's error: its kind is `call_error`'s, the one rule
-/// for every gRPC call (a server's status, or any status a failed connection gave, is the
-/// leg's failure; any other the worker answered with is the request's own, a 400 not told
-/// to the leg's policy); its message names the leg's worker and a failed connection.
+/// for every vLLM and SGLang call (a server's status, or any status a failed connection
+/// gave, is the leg's failure; any other the worker answered with is the request's own, a
+/// 400 not told to the leg's policy); its message names the leg's worker and a failed
+/// connection.
 fn leg_error(role: ProtoErrorRole, worker: &str, status: tonic::Status) -> EngineError {
     let leg = match role {
         ProtoErrorRole::Prefill => "prefill",

@@ -1348,11 +1348,11 @@ mod g_worker_failures {
 
     const MOVED: &str = r#"mesh_session_worker_change_total{pool="regular",reason="rebind"} 1"#;
 
-    /// A server's status is one that gRPC's HTTP mapping answers with a 5xx; any other
-    /// is the request's own. So is a status from a failed connection, whatever its code,
-    /// on one worker as on a pair's leg: tonic reads a GOAWAY `ENHANCE_YOUR_CALM` as
-    /// `ResourceExhausted`, with the transport's error as the status's source. The same
-    /// code answered by the worker carries none and stays the request's own.
+    /// A server's status is one that gRPC's HTTP mapping answers with a 5xx; any other the
+    /// worker answered with is the request's own. A status from a failed connection is the
+    /// worker's too, whatever its code, on one worker as on a pair's leg: tonic reads a
+    /// GOAWAY `ENHANCE_YOUR_CALM` as `ResourceExhausted`, with the transport's error as the
+    /// status's source. The same code answered by the worker has none: the request's own.
     #[test]
     fn the_statuses_of_a_server_error_are_the_worker_s() {
         use super::super::{call_error, open_error, ProtoErrorRole};
