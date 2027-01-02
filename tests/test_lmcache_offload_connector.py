@@ -6076,6 +6076,14 @@ def _k3_scheduler() -> KimiK3OffloadScheduler:
     return s
 
 
+def test_k3_saves_nothing_while_the_state_load_is_out(monkeypatch):
+    monkeypatch.setattr(OffloadSchedulerMixin, "_save_frontier", lambda self, seq: 8)
+    seq = SimpleNamespace(offload_joint=SimpleNamespace(load_hash=-3))
+    assert _k3_scheduler()._save_frontier(seq) == 0
+    seq.offload_joint.load_hash = -1
+    assert _k3_scheduler()._save_frontier(seq) == 8
+
+
 def test_only_k3_scales_the_default_pending_saves_with_pp(monkeypatch):
     monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
     monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
