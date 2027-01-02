@@ -9,6 +9,11 @@ use crate::reasoning_parser::{
 
 /// The name prefix of a parser read from the marker an ATOM worker ends reasoning with.
 const MARKERS: &str = "atom_markers:";
+/// MiniMax-M3's reasoning parser: `<mm:think>` … `</mm:think>`, as vLLM's
+/// `minimax_m3` reads it. The crate's `minimax` pattern (MiniMax-M2's `<think>`)
+/// matches M3 model names first, so `model_reasoning_parser` picks this one.
+pub const MINIMAX_M3: &str = "minimax_m3";
+const MINIMAX_M3_END: &str = "</mm:think>";
 
 /// Add this crate's parsers to `factory`, by the names `--reasoning-parser`
 /// takes.
@@ -16,6 +21,14 @@ pub fn register(factory: &ParserFactory) {
     factory
         .registry()
         .register_parser("kimi_k3", || Box::new(kimi_k3::KimiK3Parser::default()));
+    register_markers(factory, MINIMAX_M3, MINIMAX_M3_END);
+}
+
+/// The parser a model takes when none is configured, where the crate's model
+/// patterns would pick the wrong one; None leaves it to the patterns.
+pub fn model_reasoning_parser(model: &str) -> Option<&'static str> {
+    let model = model.to_lowercase();
+    (model.contains("minimax-m3") || model.contains("minimax_m3")).then_some(MINIMAX_M3)
 }
 
 /// The name of the parser for a reasoning channel `<x>` opens and `end` (`</x>`)
@@ -27,10 +40,15 @@ pub fn marker_parser_name(end: &str) -> Option<String> {
 /// Registers the parser `name` stands for in `factory` when it is a marker parser
 /// not registered yet; any other name is left to the factory.
 pub fn register_marker_parser(factory: &ParserFactory, name: &str) {
+    if let Some(end) = name.strip_prefix(MARKERS) {
+        register_markers(factory, name, end);
+    }
+}
+
+/// Registers `name` as the marker parser of the channel `end` closes, unless
+/// `name` is taken or `end` is not a plain `</x>`.
+fn register_markers(factory: &ParserFactory, name: &str, end: &str) {
     let registry = factory.registry();
-    let Some(end) = name.strip_prefix(MARKERS) else {
-        return;
-    };
     let Some(start) = opener(end) else {
         return;
     };
