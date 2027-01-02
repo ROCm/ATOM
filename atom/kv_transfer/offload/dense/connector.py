@@ -202,6 +202,8 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         )
 
     # -- per-step (RPC thread): only enqueue, never copy ------------------
+    # With ATOM_PP_STORE_LOAD_FANOUT the PP load receiver's thread also calls
+    # start_load_kv, under PPLoadReceiver.lock (pp_load_fanout.py).
     def start_load_kv(self, metadata) -> None:
         if not isinstance(metadata, LMCacheOffloadMetadata):
             return
