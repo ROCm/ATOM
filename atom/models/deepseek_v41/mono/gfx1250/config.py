@@ -11,6 +11,7 @@ so a deployment is served only if the objects exist for its KV / index format pa
 one reason and takes the native path.
 """
 
+from atom.models.deepseek_v41.mono import GFX1250_SUPPORTED_TP as SUPPORTED_TP
 from atom.models.deepseek_v41.mono.gfx1250 import abi as _abi
 from atom.models.deepseek_v41.mono.gfx1250 import device_query as _query
 from atom.mono.runtime.build_gate import elf_refusal
@@ -21,9 +22,6 @@ from atom.mono.runtime.deployment import (
     first_refusal,
 )
 
-# the TPs the step is written for; a deployment is served only if the manifest has objects and constants for its TP
-# (``abi.tp_refusal``: "no prebuilt objects for TP 8" when it has none)
-SUPPORTED_TP = (4, 8)
 # the (KV cache, index cache) dtype pairs the prebuilt objects cover; any other pair has no objects
 SUPPORTED_FORMAT_PAIRS = (("fp4", "fp4"), ("bf16", "fp4"))
 SPEC_TOKENS = 5
