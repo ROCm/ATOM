@@ -81,8 +81,8 @@ def _reshape_mtp_hidden_states(hidden_states: torch.Tensor, *, hidden_size: int)
 
 
 def _run_mtp(model, attn_metadata, **inputs) -> torch.Tensor:
-    """The draft's hidden states, zero for the padding of a decode graph: attention
-    leaves those rows unwritten, and SGLang's draft graph reads every row's logits."""
+    """The draft's hidden states, zero for the padding of a decode graph: with FP8 KV
+    attention leaves it unwritten, and SGLang's draft graph reads every row's logits."""
     hidden_states = model(**inputs)
     if getattr(attn_metadata, "v4_decode_graph_replay", False):
         padding = attn_metadata.batch_id_per_q_token < 0

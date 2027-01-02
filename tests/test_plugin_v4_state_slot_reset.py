@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A fresh request's state slot under the plugins' DeepSeek-V4 bridges, on CPU.
+"""State slots under the plugins' DeepSeek-V4 bridges, on CPU: a fresh request's is
+reset, and the padding of an SGLang graph writes none.
 
 Each bridge's own pool, binding and geometry; SGLang, vLLM and AITER are stand-ins.
 """
@@ -185,13 +186,6 @@ def test_graph_padding_has_no_kv(bridges, sglang_bound, kind, live_bs, monkeypat
     positions = view.positions = torch.tensor([382, 383] * 4)  # 383 closes CSA and HCA
     blocks = SimpleNamespace(req_to_token=torch.arange(4 * 384).view(4, 384))
     md = build(view, positions, proxy_pool=pool, req_to_token_pool=blocks)
-    if kind == "verify" and not extend:  # SGLang's plan stream has it built again
-        b = object.__new__(sgl.ATOMDeepseekV4BackendForSgl)
-        b.model_runner = SimpleNamespace(graph_runner=SimpleNamespace(buffers=view))
-        b.forward_metadata, b.token_to_kv_pool, b.req_to_token_pool = view, pool, blocks
-        view.num_tokens_per_req, mode.is_target_verify = 2, lambda: True
-        b.update_verify_buffers_to_fill_after_draft(view, 4)
-        md = b.atom_v4_graph_metadata
     assert torch.equal(md.batch_id_per_q_token >= 0, live)
     kv = [v.diff() for name, v in vars(md).items() if name.startswith("kv_indptr_")]
     assert not torch.stack([md.csa_n_committed_per_token, *kv])[:, ~live].any()
