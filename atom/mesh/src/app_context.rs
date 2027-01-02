@@ -483,9 +483,7 @@ impl AppContextBuilder {
         // Warn only when the operator changed what gRPC turns off.
         let configured = config.session_affinity.settings();
         let defaults = SessionSettings::default();
-        let customized = configured.keys != defaults.keys
-            || configured.mode != defaults.mode
-            || configured.pools != defaults.pools;
+        let customized = configured.keys != defaults.keys || configured.pools != defaults.pools;
         if settings.keys != configured.keys && customized {
             tracing::warn!(
                 "session affinity is not supported with gRPC workers; policies run without \
@@ -660,33 +658,31 @@ mod tests {
         assert_eq!(pool.asked.load(Ordering::Relaxed), 2);
     }
 
-    async fn policies_for(connection_mode: ConnectionMode, policy: PolicyConfig) -> AppContext {
-        let pool =
-            PreparePoolRuntime::new(RouterConfig::default().resolved_prepare_pool().unwrap())
-                .unwrap();
-        let config = RouterConfig {
-            connection_mode,
-            policy,
-            session_affinity: SessionAffinityConfig {
-                pools: vec![SessionAffinityPool::Regular],
-                ..SessionAffinityConfig::default()
-            },
-            ..Default::default()
-        };
-        AppContext::from_config(config, 5, pool.handle())
-            .await
-            .unwrap()
-    }
-
     #[tokio::test]
     async fn grpc_workers_get_policies_without_the_session_table() {
         let grpc = ConnectionMode::Grpc { port: None };
-        let random = policies_for(grpc, PolicyConfig::Random).await;
-        let default = random.policy_registry.get_default_policy();
-        assert!(default.as_any().downcast_ref::<RandomPolicy>().is_some());
-
-        let http = policies_for(ConnectionMode::Http, PolicyConfig::Random).await;
-        let default = http.policy_registry.get_default_policy();
-        assert!(default.as_any().downcast_ref::<RandomPolicy>().is_none());
+        for (connection_mode, bare) in [(grpc, true), (ConnectionMode::Http, false)] {
+            let pool =
+                PreparePoolRuntime::new(RouterConfig::default().resolved_prepare_pool().unwrap())
+                    .unwrap();
+            let session_affinity = SessionAffinityConfig {
+                pools: vec![SessionAffinityPool::Regular],
+                ..SessionAffinityConfig::default()
+            };
+            let config = RouterConfig {
+                connection_mode,
+                policy: PolicyConfig::Random,
+                session_affinity,
+                ..Default::default()
+            };
+            let context = AppContext::from_config(config, 5, pool.handle())
+                .await
+                .unwrap();
+            let default = context.policy_registry.get_default_policy();
+            assert_eq!(
+                default.as_any().downcast_ref::<RandomPolicy>().is_some(),
+                bare
+            );
+        }
     }
 }

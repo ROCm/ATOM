@@ -66,7 +66,6 @@ skipped after a failed prefill adds none.
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
 | `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
-| `mesh_session_affinity_total` | Counter, decisions | `result`: `hit`, `new`, `inherit`, `rebind`, `expired`, `rebalance`; `scope`: `regular`, `prefill`, `decode`, `encode` | Every selection of a request with a session key that picks a worker, in every pool with a session table (see [session affinity](#session-affinity)). |
 | `mesh_session_affinity_entries` | Gauge, bindings | `scope`: `regular`, `prefill`, `decode`, `encode` | A session table is swept; the sum over the scope's tables (see [session affinity](#session-affinity)). |
 | `mesh_session_affinity_evicted_total` | Counter, bindings | `scope` | A sweep finds its table over `--session-affinity-max-entries`. |
 | `mesh_worker_decode_kv_tokens` | Gauge, tokens | `worker` (`url@rank`) | PD routers, whatever the decode policy: a decode worker's charge rises by the prompt tokens when the request is placed and falls when its decode response ends. Only requests the router tokenized add to it. gRPC PD tokenizes every request; HTTP PD tokenizes only when the prefill or the decode policy uses tokens (`least_load` does), so on HTTP with `round_robin` on both pools it stays 0. `least_load` ranks decode workers by it, first under `--least-load-order tokens` and among equal in-flight counts under `requests`, unless a request without a token count is in play (see [Branches](#branches)). |
@@ -168,7 +167,7 @@ the policy alone (`dp_sticky`: the least-loaded worker, `no_session`). An empty
 list, or `grpc://` workers, turn this off, except for `dp_sticky`, which then
 keys on `x-session-id` only, without parent groups. With `grpc://` workers the
 router logs a warning at startup when the session settings were changed.
-`mesh_session_affinity_total` counts each selection of a request with a key:
+Its results:
 
 - `hit`: the pinned worker is healthy and its circuit breaker admits requests,
   and no request of the session has failed since it was last placed;
@@ -233,15 +232,8 @@ router logs a warning at startup when the session settings were changed.
   reported, and what fails after it opened arrives in the stream. For HTTP and
   PD routing a body that breaks after a successful status is not a failure, nor
   for gRPC a stream that breaks after its first answer; ext_proc also reports
-  an upstream reset or timeout after the response started. With
-  `--session-affinity-mode soft`, `cache_aware` in a pool
-  `--session-affinity-pools` lists also rebinds a session whose worker is over
-  `--balance-abs-threshold` and `--balance-rel-threshold` against the
-  least-loaded worker (a `cache_aware` a worker's policy label selects moves at
-  its default thresholds, 32 and 1.1). Soft mode does nothing for any other policy, nor for a
-  `cache_aware` whose pool is not listed; the router warns at startup when no
-  listed pool runs `cache_aware`, and when a listed pool is not one the routing
-  mode starts;
+  an upstream reset or timeout after the response started. The router warns at
+  startup when a listed pool is not one the routing mode starts;
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;
@@ -416,14 +408,8 @@ sum by (pool, policy, branch) (rate(mesh_route_branch_total[5m]))
     sum by (pool, policy) (rate(mesh_route_branch_total[5m]))
 ```
 
-Session affinity hit rate per table, over the requests with a session key:
-
-```promql
-sum by (scope) (rate(mesh_session_affinity_total{result="hit"}[5m]))
-  / sum by (scope) (rate(mesh_session_affinity_total[5m]))
-```
-
-The same for `dp_sticky` from its branches:
+Session affinity hit rate, over the `dp_sticky` decisions of requests with a
+session key:
 
 ```promql
 sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch="hit"}[5m]))
@@ -435,7 +421,7 @@ Session worker changes per session request:
 ```promql
 sum by (pool, reason) (rate(mesh_session_worker_change_total[5m]))
   / ignoring (reason) group_left
-    sum by (pool) (label_replace(rate(mesh_session_affinity_total[5m]), "pool", "$1", "scope", "(.*)"))
+    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired|rebalance"}[5m]))
 ```
 
 Engine-reported cache hit rate, and the router's estimate bias:

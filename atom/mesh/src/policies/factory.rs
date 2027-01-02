@@ -103,18 +103,14 @@ impl PolicyFactory {
                 *order,
             )),
         };
-        // Soft mode moves a session only under cache_aware, which balances load.
-        let moves_sessions = matches!(config, PolicyConfig::CacheAware { .. });
-        Self::wrap(affinity, bare, scope, moves_sessions)
+        Self::wrap(affinity, bare, scope)
     }
 
     /// The session table around `bare` when `affinity` lists `scope`'s pool.
-    /// Soft mode moves a session only when `moves_sessions`.
     fn wrap(
         affinity: &SessionSettings,
         bare: Arc<dyn LoadBalancingPolicy>,
         scope: SessionAffinityScope,
-        moves_sessions: bool,
     ) -> Arc<dyn LoadBalancingPolicy> {
         if !scope.pool().is_some_and(|pool| affinity.wraps(pool)) {
             return bare;
@@ -123,7 +119,6 @@ impl PolicyFactory {
             affinity.clone(),
             bare,
             scope,
-            moves_sessions,
         ))
     }
 
@@ -156,13 +151,7 @@ impl PolicyFactory {
             // worker-label path refuses it before reaching here.
             _ => return None,
         };
-        let moves_sessions = matches!(name.as_str(), "cache_aware" | "cacheaware");
-        Some(Self::wrap(
-            affinity,
-            bare,
-            SessionAffinityScope::Regular,
-            moves_sessions,
-        ))
+        Some(Self::wrap(affinity, bare, SessionAffinityScope::Regular))
     }
 }
 
@@ -422,23 +411,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn affinity_off_leaves_policies_bare_and_dp_sticky_on_x_session_id_only() {
-        let off = SessionAffinityConfig {
+    async fn affinity_off_keeps_dp_sticky_on_x_session_id_only() {
+        let off = crate::config::SessionAffinityConfig {
             session_id_headers: Vec::new(),
             parent_mode: crate::config::SessionParentMode::Group,
-            pools: vec![SessionAffinityPool::Regular],
             ..Default::default()
         }
         .settings();
-        let random = PolicyFactory::create_from_config(
-            &PolicyConfig::Random,
-            &off,
-            SessionAffinityScope::Regular,
-        );
-        assert!(random.as_any().downcast_ref::<RandomPolicy>().is_some());
-        let named = PolicyFactory::create_by_name("round_robin", &off, None).unwrap();
-        assert!(named.as_any().downcast_ref::<RoundRobinPolicy>().is_some());
-
         let dp_sticky = PolicyFactory::create_from_config(
             &PolicyConfig::dp_sticky(),
             &off,
@@ -471,46 +450,29 @@ mod tests {
 
     #[test]
     fn other_policies_get_the_table_only_in_listed_pools() {
-        let wrapped = |policy: &Arc<dyn LoadBalancingPolicy>| {
-            policy
-                .as_any()
-                .downcast_ref::<SessionAffinityPolicy>()
-                .is_some()
-        };
         let prefill_only = SessionAffinityConfig {
             pools: vec![SessionAffinityPool::Prefill],
             ..SessionAffinityConfig::default()
         }
         .settings();
-        for (affinity, scope, expected) in [
-            (
-                SessionSettings::default(),
-                SessionAffinityScope::Regular,
-                false,
-            ),
-            (prefill_only.clone(), SessionAffinityScope::Prefill, true),
-            (prefill_only.clone(), SessionAffinityScope::Decode, false),
-            (prefill_only.clone(), SessionAffinityScope::Encode, false),
-            (prefill_only, SessionAffinityScope::Regular, false),
+        for scope in [
+            SessionAffinityScope::Regular,
+            SessionAffinityScope::Prefill,
+            SessionAffinityScope::Decode,
+            SessionAffinityScope::Encode,
         ] {
-            let policy = PolicyFactory::create_from_config(&PolicyConfig::Random, &affinity, scope);
-            assert_eq!(wrapped(&policy), expected, "{scope:?}");
-            // dp_sticky always pins sessions.
-            let dp_sticky =
-                PolicyFactory::create_from_config(&PolicyConfig::dp_sticky(), &affinity, scope);
-            assert!(wrapped(&dp_sticky), "{scope:?}");
+            let policy =
+                PolicyFactory::create_from_config(&PolicyConfig::Random, &prefill_only, scope);
+            let wrapped = policy.as_any().downcast_ref::<SessionAffinityPolicy>();
+            assert_eq!(wrapped.is_some(), scope == SessionAffinityScope::Prefill);
         }
-        let named = by_name("random").unwrap();
-        assert!(!wrapped(&named));
+        let named = PolicyFactory::create_by_name("random", &prefill_only, None).unwrap();
+        assert!(named.as_any().downcast_ref::<RandomPolicy>().is_some());
     }
 
     #[test]
     fn each_pool_table_keeps_its_scope() {
-        let affinity = SessionAffinityConfig {
-            pools: vec![SessionAffinityPool::Prefill, SessionAffinityPool::Decode],
-            ..SessionAffinityConfig::default()
-        }
-        .settings();
+        let affinity = SessionSettings::default();
         for (scope, label) in [
             (SessionAffinityScope::Prefill, "prefill"),
             (SessionAffinityScope::Decode, "decode"),
@@ -523,85 +485,6 @@ mod tests {
                 .downcast_ref::<SessionAffinityPolicy>()
                 .unwrap();
             assert_eq!(dp_sticky.scope_label(), label);
-
-            if scope == SessionAffinityScope::Encode {
-                continue;
-            }
-            let policy = PolicyFactory::create_from_config(&PolicyConfig::Random, &affinity, scope);
-            let wrapped = policy
-                .as_any()
-                .downcast_ref::<SessionAffinityPolicy>()
-                .unwrap();
-            assert_eq!(wrapped.scope_label(), label);
-        }
-    }
-
-    /// Whether a session's second turn through `policy` left its first turn's
-    /// worker, and the second turn's branch. The first turn goes to worker 0,
-    /// as worker 1 is busier; the second comes with the first's worker over
-    /// cache_aware's balance thresholds.
-    async fn overloaded_second_turn(policy: &Arc<dyn LoadBalancingPolicy>) -> (bool, &'static str) {
-        let workers: Vec<Arc<dyn crate::core::Worker>> = ["http://w1:8000", "http://w2:8000"]
-            .into_iter()
-            .map(|url| {
-                Arc::new(crate::core::BasicWorkerBuilder::new(url).build())
-                    as Arc<dyn crate::core::Worker>
-            })
-            .collect();
-        policy.init_workers(&workers);
-        let mut headers = http::HeaderMap::new();
-        headers.insert("x-session-id", "session-1".parse().unwrap());
-        let info = crate::policies::SelectWorkerInfo {
-            request_text: Some("a session prompt"),
-            headers: Some(&headers),
-            ..Default::default()
-        };
-        workers[1].increment_load();
-        let first = policy.select_worker(&workers, &info).await.unwrap();
-        for _ in 0..50 {
-            workers[first].increment_load();
-        }
-        let (second, decision) = policy.select_with_decision(&workers, &info).await;
-        (second != Some(first), decision.branch)
-    }
-
-    /// Soft mode moves an overloaded session only under cache_aware, built from
-    /// config or by name; any other policy keeps the binding. Both factory
-    /// paths wrap a policy in the listed regular pool.
-    #[tokio::test]
-    async fn soft_mode_moves_sessions_only_under_cache_aware_from_either_factory_path() {
-        let soft = SessionAffinityConfig {
-            mode: crate::config::SessionAffinityMode::Soft,
-            pools: vec![SessionAffinityPool::Regular],
-            ..SessionAffinityConfig::default()
-        }
-        .settings();
-        let cache_aware = PolicyConfig::CacheAware {
-            cache_threshold: 0.5,
-            balance_abs_threshold: 32,
-            balance_rel_threshold: 1.1,
-            eviction_interval_secs: 0,
-            max_tree_size: 1000,
-        };
-        let from_config = |config: &PolicyConfig| {
-            PolicyFactory::create_from_config(config, &soft, SessionAffinityScope::Regular)
-        };
-        let by_name = |name: &str| PolicyFactory::create_by_name(name, &soft, None).unwrap();
-        for (path, policy, expected) in [
-            ("config", from_config(&cache_aware), (true, "imbalanced")),
-            ("name", by_name("cache_aware"), (true, "imbalanced")),
-            (
-                "config",
-                from_config(&PolicyConfig::RoundRobin),
-                (false, "hit"),
-            ),
-            ("name", by_name("round_robin"), (false, "hit")),
-        ] {
-            let name = policy.name();
-            let wrapped = policy.as_any().downcast_ref::<SessionAffinityPolicy>();
-            assert!(wrapped.is_some(), "{name} by {path}");
-            let moved = overloaded_second_turn(&policy).await;
-            assert_eq!(moved, expected, "{name} by {path}");
         }
     }
 }

@@ -70,7 +70,6 @@ const DP_STICKY: SessionProfile = SessionProfile {
     inherit_parent: true,
     load: LoadSignal::Requests,
     moves: None,
-    moves_sessions: false,
 };
 
 /// How `dp_sticky` weighs prefill load in a prefill pool, and when it moves an

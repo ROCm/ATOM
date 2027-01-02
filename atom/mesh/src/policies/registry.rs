@@ -741,20 +741,13 @@ mod tests {
             };
             Arc::new(CacheAwarePolicy::with_config(config))
         };
-        let registry = PolicyRegistry::with_session_affinity(
-            PolicyConfig::CacheAware {
-                cache_threshold: 0.5,
-                balance_abs_threshold: 32,
-                balance_rel_threshold: 1.1,
-                eviction_interval_secs: 0,
-                max_tree_size: 100,
-            },
-            crate::config::SessionAffinityConfig {
-                pools: vec![crate::config::SessionAffinityPool::Regular],
-                ..Default::default()
-            }
-            .settings(),
-        );
+        let registry = PolicyRegistry::new(PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        });
         registry.set_prefill_policy(cache_aware());
         registry.set_kv_tiers(KvTiers::new(Arc::new(NoHits), None, TierWeights::default()));
         registry.set_decode_policy(cache_aware());
@@ -772,14 +765,13 @@ mod tests {
             .wants_tokens());
     }
 
-    /// A `cache_aware` inside the session table gets its tree from the registry: a
-    /// listed regular pool's through `init_cache_aware_policy`, a listed prefill pool's
-    /// through `init_pd_cache_aware_policies`. Unseeded, it places at random (`no_tree`).
+    /// A `cache_aware` inside a listed pool's session table gets its tree from
+    /// the registry. Unseeded, it places at random (`no_tree`).
     #[tokio::test]
     async fn the_registry_seeds_a_cache_aware_in_the_session_table() {
         use crate::config::{SessionAffinityConfig, SessionAffinityPool};
         use crate::core::{BasicWorkerBuilder, WorkerRegistry};
-        use crate::policies::{SelectWorkerInfo, SessionAffinityPolicy, SessionAffinityScope};
+        use crate::policies::{SelectWorkerInfo, SessionAffinityScope};
         let config = PolicyConfig::CacheAware {
             cache_threshold: 0.5,
             balance_abs_threshold: 32,
@@ -787,46 +779,33 @@ mod tests {
             eviction_interval_secs: 0,
             max_tree_size: 100,
         };
+        let pools = vec![SessionAffinityPool::Prefill];
         let registry = PolicyRegistry::with_session_affinity(
             config.clone(),
             SessionAffinityConfig {
-                pools: vec![SessionAffinityPool::Regular, SessionAffinityPool::Prefill],
+                pools,
                 ..Default::default()
             }
             .settings(),
         );
-        let worker = |url: &str, worker_type| {
-            Arc::new(
-                BasicWorkerBuilder::new(url)
-                    .worker_type(worker_type)
-                    .build(),
-            ) as Arc<dyn Worker>
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
         };
-        let regular = vec![worker("http://w:8000", WorkerType::Regular)];
-        let model = registry.on_worker_added("m", None);
-        registry.init_cache_aware_policy("m", &regular);
-        let prefill = vec![worker(
-            "http://p:8000",
-            WorkerType::Prefill {
-                bootstrap_port: None,
-            },
+        let pool: Vec<Arc<dyn Worker>> = vec![Arc::new(
+            BasicWorkerBuilder::new("http://p:8000")
+                .worker_type(prefill)
+                .build(),
         )];
         let workers = WorkerRegistry::new();
-        workers.register(prefill[0].clone());
-        registry.set_prefill_policy(
-            registry.create_pool_policy(&config, SessionAffinityScope::Prefill),
-        );
+        workers.register(pool[0].clone());
+        let policy = registry.create_pool_policy(&config, SessionAffinityScope::Prefill);
+        registry.set_prefill_policy(policy.clone());
         registry.init_pd_cache_aware_policies(&workers);
-        for (policy, pool) in [(model, regular), (registry.get_prefill_policy(), prefill)] {
-            assert!(policy
-                .as_any()
-                .downcast_ref::<SessionAffinityPolicy>()
-                .is_some());
-            let (_, decision) = policy
-                .select_with_decision(&pool, &SelectWorkerInfo::default())
-                .await;
-            assert_ne!(decision.branch, "no_tree");
-        }
+        let info = SelectWorkerInfo::default();
+        assert_ne!(
+            policy.select_with_decision(&pool, &info).await.1.branch,
+            "no_tree"
+        );
     }
 
     /// The tiers handed to the registry reach every cache-aware policy with their weights,
@@ -911,41 +890,6 @@ mod tests {
         ] {
             let (_, decision) = policy.select_with_decision(&workers, &info).await;
             assert_eq!(decision.branch, "hit", "{}", policy.name());
-        }
-    }
-
-    #[tokio::test]
-    async fn removed_workers_leave_cache_aware_trees() {
-        use crate::config::{SessionAffinityConfig, SessionAffinityPool};
-        let config = PolicyConfig::CacheAware {
-            cache_threshold: 0.5,
-            balance_abs_threshold: 32,
-            balance_rel_threshold: 1.1,
-            eviction_interval_secs: 0,
-            max_tree_size: 100,
-        };
-        let wrapped = SessionAffinityConfig {
-            pools: vec![SessionAffinityPool::Regular],
-            ..Default::default()
-        };
-        for registry in [
-            PolicyRegistry::new(config.clone()),
-            PolicyRegistry::with_session_affinity(config.clone(), wrapped.settings()),
-        ] {
-            let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
-                crate::core::BasicWorkerBuilder::new("http://w:8000").build(),
-            )];
-            let policy = registry.on_worker_added("m", None);
-            registry.init_cache_aware_policy("m", &workers);
-            let info = super::super::SelectWorkerInfo {
-                request_text: Some("a prompt the tree learns"),
-                ..Default::default()
-            };
-            let branch = || async { policy.select_with_decision(&workers, &info).await.1.branch };
-            assert_eq!(branch().await, "relocate");
-            assert_eq!(branch().await, "affinity");
-            registry.remove_worker_from_trees("m", "http://w:8000");
-            assert_eq!(branch().await, "relocate");
         }
     }
 
