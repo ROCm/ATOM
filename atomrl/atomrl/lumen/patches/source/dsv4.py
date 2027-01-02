@@ -190,6 +190,13 @@ def patch_moe_sqrtsoftplus(megatron_root: str) -> bool:
             raise ValueError(f"Invalid score_function: {score_function}")""",
             1,
         )
+    # softplus is exactly 0 below about -104, where sqrt's gradient is NaN even for an expert that
+    # is not picked: clamp it in the text above, in a tree an earlier version patched, and in a
+    # Megatron-Core that has the score function itself.
+    moe = moe.replace(
+        "softplus(logits.float()).sqrt()",
+        "softplus(logits.float()).clamp_min(torch.finfo(torch.float32).tiny).sqrt()",
+    )
     if moe != moe_orig:
         with open(moe_path, "w") as f:
             f.write(moe)
@@ -931,7 +938,7 @@ def patch_dsv4_hash_routing(megatron_root: str) -> bool:
         old_sqrt = """    elif score_function == "sqrtsoftplus":
         assert num_groups is None
         assert group_topk is None
-        scores = torch.nn.functional.softplus(logits.float()).sqrt().type_as(logits)
+        scores = torch.nn.functional.softplus(logits.float()).clamp_min(torch.finfo(torch.float32).tiny).sqrt().type_as(logits)
         if expert_bias is not None:
             scores_for_routing = scores + expert_bias
             _, top_indices = compute_topk(scores_for_routing, topk, num_groups, group_topk)
@@ -943,7 +950,7 @@ def patch_dsv4_hash_routing(megatron_root: str) -> bool:
         new_sqrt = """    elif score_function == "sqrtsoftplus":
         assert num_groups is None
         assert group_topk is None
-        scores = torch.nn.functional.softplus(logits.float()).sqrt().type_as(logits)
+        scores = torch.nn.functional.softplus(logits.float()).clamp_min(torch.finfo(torch.float32).tiny).sqrt().type_as(logits)
         if tid2eid is not None:
             assert not tid2eid.requires_grad
             assert input_ids is not None and not input_ids.requires_grad

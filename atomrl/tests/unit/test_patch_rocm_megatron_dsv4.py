@@ -1942,7 +1942,7 @@ def test_patch_moe_utils_adds_unbiased_sqrtsoftplus_routing(tmp_path) -> None:
 
     patched = moe_utils.read_text()
     assert 'elif score_function in ("sigmoid", "sqrtsoftplus"):' in patched
-    assert "torch.nn.functional.softplus(logits.float()).sqrt()" in patched
+    assert ".clamp_min(torch.finfo(torch.float32).tiny).sqrt()" in patched
     assert "torch.sigmoid(logits.float()).type_as(logits)" in patched
     assert "scores_for_routing = scores + expert_bias" in patched
     assert "compute_topk(scores_for_routing, topk, num_groups, group_topk)" in patched
@@ -2166,8 +2166,14 @@ def test_sqrtsoftplus_exact_golden_bias_normalization_and_scaling(tmp_path) -> N
         score_function="sqrtsoftplus",
         scaling_factor=1.5,
     )
-    assert torch.isfinite(clamped_probs).all()
-    torch.testing.assert_close(clamped_probs, torch.zeros_like(clamped_probs))
+    torch.testing.assert_close(clamped_probs, torch.full_like(clamped_probs, 0.75))
+
+    logits = torch.tensor([[1.0, -200.0, 2.0, 0.5]], requires_grad=True)
+    probs, _ = route(
+        logits, 2, score_function="sqrtsoftplus", expert_bias=torch.zeros(4)
+    )
+    probs[0, 0].backward()
+    assert torch.isfinite(logits.grad).all() and logits.grad.any()
 
 
 def _write_checkpoint_runtime_fixture(path: Path) -> None:
@@ -2511,6 +2517,23 @@ def test_main_validates_required_patches_and_reports_actual_router_source(
     patcher.main(str(tmp_path))
     second_output = capsys.readouterr().out
     assert "transformer/moe/moe_utils.py" in second_output
+
+
+def test_main_clamps_the_router_score_of_a_tree_an_earlier_version_patched(
+    tmp_path, monkeypatch
+) -> None:
+    _disable_optional_patchers(monkeypatch)
+    _, moe_utils, _ = _write_required_main_fixtures(tmp_path)
+    patcher.main(str(tmp_path))
+    patched = moe_utils.read_text()
+    clamp = ".clamp_min(torch.finfo(torch.float32).tiny)"
+    assert patched.count(clamp) == 1
+    moe_utils.write_text(patched.replace(clamp, ""))
+
+    patcher.main(str(tmp_path))
+
+    assert moe_utils.read_text() == patched
+    assert not patcher.patch_moe_router_score_function(str(tmp_path))
 
 
 def test_main_registers_streamed_adam_between_foreach_and_sgd(

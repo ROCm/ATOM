@@ -215,7 +215,17 @@ def patch_moe_router_score_function(megatron_root: str) -> bool:
     path, content, function_start, function_end = definition
     function_source = content[function_start:function_end]
     if 'elif score_function in ("sigmoid", "sqrtsoftplus"):' in function_source:
-        return False
+        # A tree an earlier version patched has the score without its clamp.
+        clamped = function_source.replace(
+            "softplus(logits.float()).sqrt()",
+            "softplus(logits.float())"
+            ".clamp_min(torch.finfo(torch.float32).tiny).sqrt()",
+        )
+        if clamped == function_source:
+            return False
+        with open(path, "w") as f:
+            f.write(content[:function_start] + clamped + content[function_end:])
+        return True
 
     branch = re.search(
         r'(?m)^(?P<indent>[ \t]*)elif score_function == ["\']sigmoid["\']:\s*$',
@@ -239,8 +249,10 @@ def patch_moe_router_score_function(megatron_root: str) -> bool:
         f'{indent}    if score_function == "sigmoid":\n'
         f"{indent}        scores = torch.sigmoid(logits.float()).type_as(logits)\n"
         f"{indent}    else:\n"
-        f"{indent}        scores = torch.nn.functional.softplus("
-        "logits.float()).sqrt().type_as(logits)\n"
+        # softplus is exactly 0 below about -104, where sqrt's gradient is NaN even
+        # for an expert that is not picked
+        f"{indent}        scores = torch.nn.functional.softplus(logits.float())"
+        ".clamp_min(torch.finfo(torch.float32).tiny).sqrt().type_as(logits)\n"
         f"{indent}    if expert_bias is not None:\n"
         f"{indent}        scores_for_routing = scores + expert_bias\n"
         f"{indent}        _, top_indices = compute_topk("
@@ -2831,7 +2843,7 @@ def _validate_required_patches(megatron_root: str) -> str:
         router_source = router_content[router_start:router_end]
         required_router_markers = (
             'elif score_function in ("sigmoid", "sqrtsoftplus"):',
-            "torch.nn.functional.softplus(logits.float()).sqrt().type_as(logits)",
+            "torch.nn.functional.softplus(logits.float()).clamp_min(torch.finfo(torch.float32).tiny).sqrt().type_as(logits)",
             "scores_for_routing = scores + expert_bias",
             "scores.sum(dim=-1, keepdim=True).clamp(min=1e-20)",
         )

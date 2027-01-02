@@ -48,6 +48,20 @@ repository root.
     `nvidia/OpenMathInstruct-2`), a writable Hugging Face cache (`HF_HOME`; a
     read-only mount fails), and takes about 18 minutes.
 
+  On a GPU, `unit/models/deepseek_v41/` needs more than either image has:
+  - `test_sparse_attention_kernel.py`, `test_mhc_kernel.py` and three cases of
+    `test_model_gpu.py` call `sparse_mla_dsv4_train(query_chunk=)` and
+    `mhc_pre_dsv4(pre_mix=)`, which come with ROCm/aiter#10302 and
+    ROCm/aiter#10303. With an older AITER they fail with a `TypeError`; the
+    `unit-tests` example leaves them out.
+  - `test_atom_kernels_gpu.py` runs ATOM's own kernels and needs this checkout's
+    `atom`; the images' is older. The `unit-tests` example leaves it out.
+  - `test_megatron_moe_gpu.py` needs ROCm/Megatron-LM with the DeepSeek-V4 source
+    patches (`lumen/examples/dsv4/PATCHES.md`), as
+    `lumen/examples/dsv4/prepare_rocm_megatron.sh` clones and patches it, and skips
+    itself without them. The patches do not fit the image's `megatron-core` wheel.
+    `bash examples/run.sh unit-tests-dsv41-moe` prepares the tree and runs it.
+
   The SonicMoE, grouped-GEMM and dispatch-overlap files listed under
   "Running" work on the release image.
 - **Import path.** The image also ships its own copy of `atom` and `atomrl`
@@ -102,7 +116,9 @@ docker run --rm --init \
   bash -c 'cd /workspace/ATOM/atomrl && python -m pytest -q -p no:cacheprovider -rfE tests/unit'
 ```
 
-Replace `tests/unit` with another path to run a subset. The command above does
+On this image, `unit/models/deepseek_v41/` also needs the options that the
+`unit-tests` example passes (see "Environment"). Replace `tests/unit` with another
+path to run a subset. The command above does
 not set `HF_HUB_OFFLINE`, so the GRPO test can download its config when the
 container has network access (`--network=host`). Set `-e HF_HUB_OFFLINE=1` to
 force cache-only behaviour.
@@ -110,7 +126,9 @@ force cache-only behaviour.
 ## Running
 
 ```bash
-# All unit and integration tests (the same command examples/examples.yaml uses)
+# All unit and integration tests. On a GPU whose AITER lacks ROCm/aiter#10302 or
+# #10303, add the --rootdir, --ignore and --deselect options of the unit-tests
+# example (examples/examples.yaml).
 cd atomrl && python3 -m pytest tests/unit tests/integration -q -p no:cacheprovider -rfE
 
 # One file

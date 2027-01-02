@@ -233,7 +233,8 @@ without GPUs on its Python 3.10 base, its MORI step, the same as on main,
 fails in pip's isolated build, and Accelerate 1.16, which AtomRL requires,
 does not install on Python 3.10.
 
-Every t0, t1 and t2 example on the release image has a run at `9afd8548` above.
+Every t0, t1 and t2 example on the release image has a run at `9afd8548` above,
+except `unit-tests-dsv41-moe`, which was added later (its run is under 261125 below).
 The four plugin examples of tier t1, which use their own images, and the long-tier
 examples were not run. The references come from
 the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has moved with
@@ -280,6 +281,14 @@ All 16 pass, one run each, the ATOM examples without `--atom-src`.
 | GRPO Qwen3-30B-A3B, two nodes, ATOM | PASS | 0.00184 | 0.0017, ×3 band | +8.3% | 28.4 min |
 | SDDD Eagle3 smoke | PASS | loss 36.2, position 0: 12.3 | bounds 29–60, 10–20 | | 0.8 min |
 | Quick start, Qwen3-0.6B GRPO, one GPU | PASS | `grad_norm` 0 at step 2 (every sample wrong) | | | 13.8 min |
+
+On 2026-12-26 `unit-tests` ran again on this image, and `unit-tests-dsv41-moe` for the first
+time, on one node, from later checkouts:
+
+| Example | ATOM | Verdict | Result | Wall clock |
+|---|---|---|---|---|
+| `unit-tests`, with `--env MODEL_PATH=<a local Qwen3-8B>` | `6c50311a2` | PASS | 2656 passed, 21 skipped, 3 deselected | 37.3 min |
+| `unit-tests-dsv41-moe` | `e41b5e122` | PASS | 7 passed | 1.3 min |
 
 GRPO with ATOM rollout, two nodes, 5 steps: steps 2–5 take 176–189 s (244–261 s on 261119),
 generation 78–80 s (103–107 s), training 72–81 s, weight sync 4.5–4.9 s.
