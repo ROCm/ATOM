@@ -894,11 +894,9 @@ class TestForkLifecycle:
         assert not any(bm.checkpointers_at(seq, pos) for pos in range(BLOCK, 40, BLOCK))
 
     def test_prompt_shorter_than_the_interval_publishes_nothing(self):
-        """The zero-cost case: no reuse to be had, so no forward is spent.
-
-        A prompt that cannot even reach one rung must not be cut, or every
-        request on a short-prompt workload pays an extra forward for a
-        checkpoint nothing will ever hit.
+        """The ladder is free here: a prompt that cannot reach one rung is not cut
+        for one, or every request on a short-prompt workload pays an extra forward
+        for a checkpoint nothing will ever hit. (The anchor at its end still cuts.)
         """
         bm = make_block_manager(ckpt_config(state_checkpoint_interval_tokens=8 * BLOCK))
         seq = stateful_seq(list(range(30)))  # 30 < 8 * BLOCK
@@ -1172,7 +1170,7 @@ class TestPrefillChunkAlignment:
     job is to keep that off prompts too short to have anything to publish.
     """
 
-    def test_prompt_shorter_than_the_interval_is_not_cut(self):
+    def test_prompt_shorter_than_the_interval_is_not_cut_for_a_rung(self):
         sched = make_scheduler(ckpt_config(state_checkpoint_interval_tokens=8 * BLOCK))
         seq = stateful_seq(list(range(30)))  # 30 < 8 * BLOCK
         assert sched._finalize_prefill_chunk(seq, 0, 30) == 30
@@ -3984,6 +3982,7 @@ class TestPromptEndAnchorTemplateMargin:
         )
         stats = engine.get_cache_statistics()
         assert stats["state_rebuilt"] == 2
+        assert {key for key in rank if key.startswith("demands_")} <= stats.keys()
         assert stats["joint_boundaries"] == (
             stats["state_hbm"] + stats["state_tier"] + stats["state_rebuilt"]
         )

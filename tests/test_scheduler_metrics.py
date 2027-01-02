@@ -399,6 +399,10 @@ def test_cache_tiers_preserve_admitted_reuse_through_snapshots():
         assert values[("atom:prefix_cache_offload_tokens_total", ())] == 3000
         assert values[("atom:prefix_cache_full_tokens_total", ())] == 20000
         assert values[("atom:lmcache_loaded_tokens_total", ())] == 99999
+    demands = {key for key in ranks[0]["cache"] if key.startswith("demands_")}
+    assert (
+        demands and demands <= LLMEngine.get_metrics_statistics(engine)["cache"].keys()
+    )
     # No-LMCache is a measured zero, while an old snapshot is unknown.
     engine.core_mgr.latest_metrics = {1: ranks[1]}
     exporter.update(LLMEngine.get_metrics_statistics(engine))
