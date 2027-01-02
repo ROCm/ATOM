@@ -131,6 +131,54 @@ def test_the_manager_interface_matches_the_vllm_one():
     assert hasattr(_mgr(1, 1), "rdma_group_name")
 
 
+def test_rdma_versions_count_refits_not_optimizer_steps(monkeypatch):
+    """A fresh start's refit and the first update's sync both run at global step
+    0. They publish versions 1 and 2, since the receiver refuses one it has had."""
+    import sys
+    from types import SimpleNamespace
+
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    class _Ray:
+        @staticmethod
+        def get(refs, timeout=None):
+            return refs
+
+    class _Actors:
+        def __init__(self):
+            self.versions = []
+
+        def execute_all_async(self, method, **kwargs):
+            self.versions.append(kwargs["version"])
+            return [{"writer": True}]
+
+    class _Rollout:
+        rdma_group_name = "weights"
+
+        def __init__(self):
+            self.versions = []
+
+        def start_receive_weights_rdma(self, version, **kwargs):
+            self.versions.append(version)
+            return [{}]
+
+    monkeypatch.setitem(sys.modules, "ray", _Ray)
+    trainer = RLTrainer(AtomRLConfig())
+    trainer._actor_wg = _Actors()
+    trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
+    monkeypatch.setattr(
+        trainer, "_release_actor_memory_for_colocated_rollout", lambda: None
+    )
+    rollout = _Rollout()
+    trainer._sync_weights_rdma(rollout)  # the refit before the first rollout
+    trainer._sync_weights_rdma(rollout)  # after the first update, still at step 0
+    assert trainer.global_step == 0
+    assert rollout.versions == trainer._actor_wg.versions == [1, 2]
+    assert trainer._rollout_weight_version == 2
+    assert trainer._pending_rollout_weight_version is None
+
+
 def test_trainer_side_fp8_is_rejected_not_ignored():
     """ATOM's receive path is BF16-only. Silently dropping the flag would leave
     the trainer quantising and ATOM expecting BF16 -- garbage output, no error.

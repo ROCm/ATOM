@@ -21,9 +21,12 @@ class _Group:
         self.calls.append((method, kwargs))
 
 
-def _trainer(group: _Group | None, draft_enabled: bool) -> SimpleNamespace:
+def _trainer(
+    group: _Group | None, draft_enabled: bool, exports_files: bool = True
+) -> SimpleNamespace:
     return SimpleNamespace(
         _actor_wg=group,
+        _actor_exports_files=exports_files,
         config=SimpleNamespace(
             policy=SimpleNamespace(draft=SimpleNamespace(enabled=draft_enabled))
         ),
@@ -59,6 +62,16 @@ def test_final_export_skips_draft_for_plain_rl(monkeypatch, tmp_path):
     group = _Group()
     RLTrainer._export_final_weights(_trainer(group, False), 10)
     assert [c[0] for c in group.calls] == ["export_state_dict_safetensors"]
+
+
+def test_final_export_skips_an_actor_that_exports_no_files(monkeypatch, tmp_path):
+    """One that does not declare weight_sync:shared_folder has no
+    export_state_dict_safetensors."""
+    monkeypatch.setenv("ATOMRL_FINAL_EXPORT_DIR", str(tmp_path))
+    group = _Group()
+    RLTrainer._export_final_weights(_trainer(group, False, exports_files=False), 10)
+    assert group.calls == []
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_both_train_loops_export_before_the_end_callbacks():
