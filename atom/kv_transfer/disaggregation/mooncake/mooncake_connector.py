@@ -530,6 +530,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # (`_answer`); from then on D may reserve pages for them.
         self._answered: set[ReqId] = set()
         self._pending_early_answers: dict[ReqId, Sequence] = {}
+        # A chunked source's blocks as its workers know them, until its first forward:
+        # a tier load that fails meanwhile may change them (`_send_changed_table`).
+        self._source_tables: dict[ReqId, tuple[Sequence, list[int]]] = {}
         self._early_answer = (
             EarlyAnswerSender(early_answer_address(self.base_handshake_port))
             if early_handoff
@@ -742,6 +745,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             assert (
                 seq.id not in self._answered
             ), "A committed early answer must be dispatched, not rolled back"
+        self._drop_source_table(seq)
         _, previous_save, already_claimed, previous_waiting, was_ready = undo
         if previous_save is None:
             self._reqs_need_save.pop(seq.id, None)
@@ -872,7 +876,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # Producer side: queue block_ids for the write listener to look up
         if params.get("do_remote_decode") and params.get("chunked_transfer"):
             assert self.is_producer, "Only the producer side handles do_remote_decode"
-            self._reqs_need_save[seq.id] = (seq, list(seq.block_table), slot_index)
+            table = list(seq.block_table)
+            self._source_tables[seq.id] = (seq, table)
+            self._reqs_need_save[seq.id] = (seq, table, slot_index)
             logger.debug(
                 "Queued req %s for KV save (%d blocks, slot=%d)",
                 seq.id,
@@ -886,6 +892,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             aborted = produced_no_handoff(seq)
             self._pop_waiting(seq.id)
             self._chunked_ready.discard(seq.id)
+            self._drop_source_table(seq)
             self._forget_early_source(seq.id)
             if params.get("pd_early_handoff"):
                 self._answered.discard(seq.id)
@@ -1120,17 +1127,37 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         no request to D and start no admission or lookup timeout.
         """
         pending = self._pending_early_answers
-        if not pending:
+        if not pending and not self._source_tables:
             return
         for seq, count in zip(scheduled_seqs.values(), num_scheduled_tokens):
-            if (
-                pending.get(seq.id) is seq
-                and count > 0
-                and seq.status != SequenceStatus.ABORTED
-            ):
+            if count <= 0 or seq.status == SequenceStatus.ABORTED:
+                continue
+            self._send_changed_table(seq)
+            if pending.get(seq.id) is seq:
                 self._answer(seq)
-                if not pending:
-                    break
+            if not pending and not self._source_tables:
+                break
+
+    def _drop_source_table(self, seq: Sequence) -> None:
+        """Forget the blocks `seq` named, not another sequence's under its ID."""
+        if self._source_tables.get(seq.id, (None, None))[0] is seq:
+            del self._source_tables[seq.id]
+
+    def _send_changed_table(self, seq: Sequence) -> None:
+        """At a chunked source's first forward: name its blocks to the workers anew where
+        they are no longer those of its allocation. A tier load that fails, or is refused
+        once the blocks are there, moves it to other blocks:
+        `BlockManager.disown_claimed_prefix` swaps the shared prefix for private blocks and
+        recomputes it, `retreat_joint_to_hbm` swaps the load's private blocks for the
+        shared HBM prefix and resumes after it. No reader has started: a worker lets none
+        begin before the request's first forward."""
+        owner, told = self._source_tables.get(seq.id, (None, None))
+        if owner is not seq:  # the id came round: not this sequence's snapshot
+            return
+        del self._source_tables[seq.id]
+        table = list(seq.block_table)
+        if self._prompt_block_ids(seq, told) != self._prompt_block_ids(seq, table):
+            self._reqs_need_save[seq.id] = (seq, table, seq.state_slot)
 
     # ---------------------------------------------- allocation before D's report
     #
@@ -2862,7 +2889,10 @@ class MooncakeConnector(KVConnectorBase):
                             # save without a handoff or cancellation: the
                             # scheduler took a fresh claim), or the finished
                             # request keeps its blocks and state slot forever.
-                            # A repeat is dropped by the quorum's tombstones.
+                            # The save sent again at the first forward
+                            # (`_send_changed_table`) counts as one here, though
+                            # no new claim was taken for it. A repeat is dropped
+                            # by the quorum's tombstones.
                             allocation = (
                                 meta.prefill_handoff is None
                                 and not meta.prefill_aborted
@@ -2902,6 +2932,19 @@ class MooncakeConnector(KVConnectorBase):
                             )
                             self._chunked_prefills[meta.transfer_id] = state
                             self._chunked_local_ids[req_id] = meta.transfer_id
+                        elif (
+                            state.req_id == req_id
+                            and meta.prefill_handoff is None
+                            and not meta.prefill_aborted
+                        ):
+                            # The same source in other blocks (`_send_changed_table`),
+                            # or allocated anew after a failed tier load. A rejected
+                            # ID reuse is not the owner and replaces no blocks.
+                            state.replace_blocks(
+                                meta.local_block_ids,
+                                slot_index=meta.local_slot_index,
+                                swa_block_ids=meta.local_swa_block_ids,
+                            )
                         if meta.prefill_aborted:
                             state.cancel()
                         elif meta.prefill_handoff is not None:

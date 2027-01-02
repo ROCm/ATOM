@@ -577,6 +577,58 @@ def test_real_scheduler_commit_dispatch_cannot_take_back_early_source(
     assert not connector._chunked_waiting and not connector._pending_early_answers
 
 
+def test_blocks_changed_before_the_first_forward_are_named_again(
+    monkeypatch, seq_factory
+):
+    """A tier load that fails moves the prompt into other blocks."""
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    seq = seq_factory(_prompt(1), kv_transfer_params=p_params("moved"))
+    seq.block_table = new_block_table([0])
+    p.update_state_after_alloc(seq)
+    assert p.build_connector_meta().reqs_to_save[seq.id].local_block_ids == [0]
+    seq.block_table = new_block_table([3])
+    p.note_scheduled_tokens({seq.id: seq}, [1])
+    assert p.build_connector_meta().reqs_to_save[seq.id].local_block_ids == [3]
+
+
+def test_every_moved_source_in_a_batch_is_named_again(monkeypatch, seq_factory):
+    """With early handoff off, so no early answer keeps the batch being read."""
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=False)
+    p.enable_chunked_transfer = True
+    seqs = [
+        seq_factory(_prompt(1), kv_transfer_params=p_params(name, early=False))
+        for name in ("kept", "moved", "moved-too")
+    ]
+    for block, seq in enumerate(seqs):
+        seq.block_table = new_block_table([block])
+        p.update_state_after_alloc(seq)
+    assert set(p.build_connector_meta().reqs_to_save) == {seq.id for seq in seqs}
+    for block, seq in enumerate(seqs[1:], start=3):
+        seq.block_table = new_block_table([block])
+    p.note_scheduled_tokens({seq.id: seq for seq in seqs}, [1] * len(seqs))
+    again = p.build_connector_meta().reqs_to_save
+    assert {i: save.local_block_ids for i, save in again.items()} == {
+        seqs[1].id: [3],
+        seqs[2].id: [4],
+    }
+
+
+def test_unchanged_blocks_are_not_named_again(monkeypatch, seq_factory):
+    from atom.model_engine.sequence import new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    seq = seq_factory(_prompt(1), kv_transfer_params=p_params("same"))
+    seq.block_table = new_block_table([0])
+    p.update_state_after_alloc(seq)
+    assert seq.id in p.build_connector_meta().reqs_to_save
+    p.note_scheduled_tokens({seq.id: seq}, [1])
+    assert seq.id not in p.build_connector_meta().reqs_to_save
+
+
 @pytest.mark.parametrize("cleanup", ["answer", "cancel", "forget", "abort"])
 def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cleanup):
     from atom.model_engine.sequence import SequenceStatus, new_block_table
@@ -599,6 +651,9 @@ def test_pending_notice_tracks_real_source_lifetime(monkeypatch, seq_factory, cl
         seq.leave_reason = "aborted"
         p.request_finished(seq)
     assert not p._pending_early_answers
+    # Only forgetting the early source keeps the blocks noted for the first
+    # forward; every other way out drops them.
+    assert (seq.id in p._source_tables) is (cleanup == "forget")
 
 
 def test_pending_notice_does_not_answer_reused_id_without_its_allocation(
@@ -619,8 +674,39 @@ def test_pending_notice_does_not_answer_reused_id_without_its_allocation(
     p.update_state_after_alloc(replacement)
     p.note_scheduled_tokens({old.id: old}, [1])
     assert not p._early_answer.sent
+    save = p.build_connector_meta().reqs_to_save[replacement.id]
+    assert (save.transfer_id, save.local_block_ids) == ("new", [1])
+    replacement.block_table = new_block_table([2])
     p.note_scheduled_tokens({replacement.id: replacement}, [1])
     assert p._early_answer.sent == ["new"] and not p._pending_early_answers
+    # The stale callback left the replacement's snapshot: its change is named.
+    assert p.build_connector_meta().reqs_to_save[replacement.id].local_block_ids == [2]
+
+
+@pytest.mark.parametrize("leaves", ["finishes", "is_taken_back"])
+def test_a_leaving_sequence_keeps_the_blocks_another_named_under_its_id(
+    monkeypatch, seq_factory, leaves
+):
+    from atom.model_engine.sequence import SequenceStatus, new_block_table
+
+    p = make_scheduler_connector(monkeypatch, True, early=True)
+    old = seq_factory(_prompt(1), kv_transfer_params=p_params("old"))
+    replacement = seq_factory(_prompt(1), kv_transfer_params=p_params("new"))
+    replacement.id = old.id
+    old.block_table = new_block_table([0])
+    p.update_state_after_alloc(old)
+    replacement.block_table = new_block_table([1])
+    p.update_state_after_alloc(replacement)
+    if leaves == "finishes":
+        old.status = SequenceStatus.ABORTED
+        old.leave_reason = "aborted"
+        p.request_finished(old)
+    else:
+        p.cancel_preadmission(old)
+    p.build_connector_meta()
+    replacement.block_table = new_block_table([2])
+    p.note_scheduled_tokens({replacement.id: replacement}, [1])
+    assert p.build_connector_meta().reqs_to_save[replacement.id].local_block_ids == [2]
 
 
 def test_later_prefill_steps_do_not_iterate_the_batch(monkeypatch, seq_factory):
@@ -898,6 +984,105 @@ def test_p_prefills_before_d_arrives_and_d_receives_every_page(
         assert bytes(src[s - base_src : s - base_src + size]) == bytes(
             destinations[0][t - base_dst : t - base_dst + size]
         )
+
+
+def test_after_a_failed_tier_load_d_gets_the_blocks_p_computed_into(
+    monkeypatch, seq_factory
+):
+    """`multi`, Mooncake P/D beside a state tier. P names its blocks to its worker
+    while they stand on an HBM prefix and the request waits for that prefix's state.
+    The load fails, the scheduler disowns the prefix and computes the prompt into
+    other blocks. D receives those and finishes its decode."""
+    from test_multi_connector import FakeSchedSub
+    from test_state_checkpoint import PAGED_COPY_RUNTIME, boundary_hash, ckpt_config
+
+    from atom.kv_transfer.disaggregation.multi import multi_connector as multi
+    from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+    from atom.model_engine.sequence import SequenceStatus
+    from atom.model_engine.state_offload import StateOffloadIndex
+
+    tier = FakeSchedSub(is_offload=True, offload_methods=True)  # carries no bytes
+    tier.admission_ready = lambda seq: True
+    tier.process_pd_completions = lambda output: output
+    tier.take_state_load_survived = set
+    tier.take_state_touch_verdicts = dict
+    tier.save_abandon_timeout_s = float
+    mooncake = make_scheduler_connector(monkeypatch, True, early=True)
+    monkeypatch.setattr(
+        multi, "_build_subconnectors", lambda config, role: [mooncake, tier]
+    )
+    # 12 blocks: what the fake workers' 48-byte buffers hold.
+    p = Scheduler(ckpt_config(num_kvcache_blocks=12), state_runtime=PAGED_COPY_RUNTIME)
+    p.kv_connector = multi.MultiConnectorScheduler(SimpleNamespace())
+    p.kv_connector.bind_block_manager(p.block_manager)  # as `Scheduler` does
+
+    # An earlier request still holds this prefix's KV; its state is in the tier only.
+    bm = p.block_manager
+    first = seq_factory(list(range(10)), has_per_req_cache=True)
+    assert bm.allocate(first, bm.can_allocate(first))
+    bm.hash_blocks(first, bm.checkpoint_limit(first))
+    prefix = boundary_hash(bm, first)
+    bm.take_state_maintenance_ops()
+    bm.complete_previous_state_batch()
+    bm.paged_state_checkpoints.unindex(prefix)
+    bm.state_offload = StateOffloadIndex()
+    bm.state_offload.note_stored(prefix)
+    bm.paged_state_checkpoints.attach_offload(bm.state_offload)
+
+    d = _d_scheduler(monkeypatch)
+    ps, ds = _pair(seq_factory, TRANSFER, list(range(10)))
+    ps.has_per_req_cache = True
+    pw, _, src, destinations = idle_producer()
+    dw = decode_worker(destinations[0])
+    _wire(pw, dw)
+    p.extend([ps])
+
+    batch, seqs = p.schedule()
+    assert not seqs and ps.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert tier.state_loads == [(ps.id, prefix, ps.state_slot)]
+    pw.start_load_kv(batch.connector_meta_output.metas[0])  # as `MultiConnector`
+    named = list(ps.block_table)
+    assert named[:2] == list(first.block_table[:2])  # on the HBM prefix
+    assert pw._chunked_prefills[TRANSFER].block_ids == tuple(named)
+    assert not mooncake._early_answer.sent
+
+    p._update_from_kv_xfer_finished(KVConnectorOutput(failed_loading={ps.id}))
+    for end in (8, 10):  # the forward is cut at the state checkpoint
+        batch, seqs = p.schedule()
+        assert list(seqs) == [ps.id] and batch.context_lens.tolist() == [end]
+        pw.start_load_kv(batch.connector_meta_output.metas[0])
+        publish(pw._chunked_prefills[TRANSFER], end)
+        p.postprocess(
+            list(seqs.values()),
+            ScheduledBatchOutput([ps.id], [(42,)], None, None, None),
+            batch=batch,
+        )
+        pw.start_load_kv(p.kv_connector.build_connector_meta().metas[0])
+    computed = list(ps.block_table)
+    # Disowned in place: the claimed prefix moved, the private tail stayed.
+    assert not set(computed[:2]) & set(first.block_table) and computed[2] == named[2]
+
+    assert mooncake._early_answer.sent == [TRANSFER]  # only now does D hear of it
+    d.extend([ds])
+    batch, seqs = d.schedule()
+    assert not seqs
+    pages = list(ds.block_table)
+    dw.start_load_kv(batch.connector_meta_output)
+    post_write_requests(dw, monkeypatch)  # D's write request: P's worker sends
+    p._update_from_kv_xfer_finished(pw.get_finished())
+    assert not ps.block_table  # P's source is released
+    d._update_from_kv_xfer_finished(dw.get_finished())
+    batch, seqs = d.schedule()
+    assert list(seqs) == [ds.id]
+    finished = d.postprocess(
+        list(seqs.values()),
+        ScheduledBatchOutput([ds.id], [(43,)], None, None, None),
+        batch=batch,
+    )
+    assert finished == [ds] and list(ds.token_ids[-2:]) == [42, 43]
+    for block, page in zip(computed, pages, strict=True):
+        got = bytes(destinations[0][4 * page : 4 * page + 4])
+        assert got == bytes(src[4 * block : 4 * block + 4])
 
 
 def _relay(p, d, pairs, reverse=False, log=None):

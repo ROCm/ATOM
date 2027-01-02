@@ -3,9 +3,10 @@
 
 """CPU-side publication and lifetime of a Mooncake chunked prefill.
 
-The block table is allocated once. Publications describe completed forwards,
-not the scheduler's (possibly already advanced) live sequence. Each consumer
-has its own cursor into this table. No network or GPU dependency lives here.
+The block table is fixed once a reader has claimed it and may be replaced
+before that. Publications describe completed forwards, not the scheduler's
+(possibly already advanced) live sequence. Each consumer has its own cursor
+into this table. No network or GPU dependency lives here.
 """
 
 from __future__ import annotations
@@ -58,7 +59,8 @@ class PrefillHandoff:
 class ChunkedPrefill:
     """Track chunk publication and source lifetime for one prefill on a P worker.
 
-    The full block table stays fixed; each consumer advances its own cursor.
+    The full block table is fixed once a reader has claimed it and may be replaced
+    before that (`replace_blocks`); each consumer advances its own cursor.
     A condition variable coordinates chunk/handoff waits and reader exit.
     Callers handle GPU synchronization and RDMA.
     """
@@ -100,6 +102,24 @@ class ChunkedPrefill:
     def readers(self):
         """Claimed send tasks still active or queued (read under ``cv``)."""
         return len(self.claims) - self.completed_readers
+
+    def replace_blocks(self, block_ids, *, slot_index=-1, swa_block_ids=()):
+        """Take the blocks the prompt is computed into where they are others than those
+        of its first allocation: a failed or refused tier load moves the prompt into
+        other blocks (see `MooncakeConnectorScheduler._send_changed_table`). That is
+        before a first forward, so before a first reader; a send that did start may have
+        read blocks that are no longer the request's, and is cancelled."""
+        if len(block_ids) != len(self.block_ids):
+            raise ValueError("chunked prefill block table does not cover the prompt")
+        with self.cv:
+            if self.claims:
+                self.cancelled = True
+            else:
+                self.block_ids = tuple(block_ids)
+                self.slot_index = slot_index
+                self.swa_block_ids = list(swa_block_ids)
+                self.num_ready_blocks, self.event = 0, None
+            self.cv.notify_all()
 
     def publish(self, end_tokens, event):
         """Publish a forward boundary and event; only the final block may be partial."""
