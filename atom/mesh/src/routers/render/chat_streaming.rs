@@ -283,6 +283,41 @@ async fn run_chat_stream(
                 meta,
                 ..
             } => {
+                // Text the parsers held for a possible partial marker precedes
+                // the stop decoder's held text.
+                if let Some(parser) = &tool_parser {
+                    let held = parser.lock().await.take_held_text();
+                    if !held.is_empty() {
+                        let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                            .created(created)
+                            .add_choice_content(INDEX, "assistant", held)
+                            .maybe_system_fingerprint(system_fingerprint.clone())
+                            .build();
+                        format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                        send_bytes(tx, &sse_buffer, "held tool parser text")?;
+                    }
+                }
+                // The reasoning parser's held text is the reply's tail: it
+                // follows the tool parser's.
+                let held = take_held_reasoning(&reasoning_parser).await;
+                if !held.reasoning_text.is_empty() {
+                    let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                        .created(created)
+                        .add_choice_reasoning(INDEX, held.reasoning_text)
+                        .maybe_system_fingerprint(system_fingerprint.clone())
+                        .build();
+                    format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                    send_bytes(tx, &sse_buffer, "held reasoning")?;
+                }
+                if !held.normal_text.is_empty() {
+                    let chunk = ChatCompletionStreamResponse::builder(request_id, model)
+                        .created(created)
+                        .add_choice_content(INDEX, "assistant", held.normal_text)
+                        .maybe_system_fingerprint(system_fingerprint.clone())
+                        .build();
+                    format_sse_chunk_into(&mut sse_buffer, &chunk, null_usage);
+                    send_bytes(tx, &sse_buffer, "held reasoning parser text")?;
+                }
                 if let SequenceDecoderOutput::Text(text) = stop_decoder.flush() {
                     if !text.is_empty() {
                         let chunk = ChatCompletionStreamResponse::builder(request_id, model)
@@ -486,6 +521,28 @@ async fn process_reasoning_stream(
             (delta.to_string(), None, false)
         }
     }
+}
+
+/// Takes the text `parser` holds for a possible partial marker.
+/// shortcut: the `reasoning-parser` trait has no flush, so a NUL, which no marker
+/// continues with, decides the held text and is cut off; use a flush if it gains one.
+async fn take_held_reasoning(
+    parser: &Option<Arc<tokio::sync::Mutex<Box<dyn ReasoningParser>>>>,
+) -> ParserResult {
+    let Some(parser) = parser else {
+        return ParserResult::default();
+    };
+    let mut held = parser
+        .lock()
+        .await
+        .parse_reasoning_streaming_incremental("\0")
+        .unwrap_or_default();
+    for text in [&mut held.reasoning_text, &mut held.normal_text] {
+        if text.ends_with('\0') {
+            text.pop();
+        }
+    }
+    held
 }
 
 #[allow(clippy::too_many_arguments)]

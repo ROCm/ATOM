@@ -915,3 +915,57 @@ fn v41_mapping_precedes_v4_family() {
         );
     }
 }
+
+/// A reply that ends in a possible partial tool-call start token: the parser
+/// holds that tail back while streaming, and hands it back at end of stream.
+#[tokio::test]
+async fn held_partial_start_token_is_returned_at_end_of_stream() {
+    let registry = ParserFactory::new();
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("minimax", &["The list is [1, 2", "]"], "The list is [1, 2]"),
+        ("minimax", &["a ]<]mini"], "a ]<]mini"),
+        ("qwen_coder", &["x ", "<"], "x <"),
+        ("qwen", &["x <tool"], "x <tool"),
+        ("dsml", &["x <"], "x <"),
+        ("kimi_k3", &["x <|open"], "x <|open"),
+    ];
+    for &(name, chunks, want) in cases {
+        let mut parser = registry.registry().create_parser(name).unwrap();
+        let mut streamed = String::new();
+        for chunk in chunks {
+            streamed.push_str(
+                &parser
+                    .parse_incremental(chunk, &[])
+                    .await
+                    .unwrap()
+                    .normal_text,
+            );
+        }
+        assert_ne!(streamed, want, "{name}: the tail is held while streaming");
+        streamed.push_str(&parser.take_held_text());
+        assert_eq!(streamed, want, "{name}");
+        assert_eq!(parser.take_held_text(), "", "{name}: flushed once");
+    }
+}
+
+/// Inside a tool call the buffer is tool markup, not text: nothing to flush.
+#[tokio::test]
+async fn nothing_is_flushed_from_inside_a_tool_call() {
+    let registry = ParserFactory::new();
+    let tools = schema_tool("f", serde_json::json!({"a": {"type": "string"}}));
+    let cases: &[(&str, &str)] = &[
+        (
+            "minimax",
+            "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"f\">",
+        ),
+        ("qwen_coder", "<tool_call>\n<function=f>\n<parameter=a>"),
+        ("qwen", "<tool_call>\n{\"name\": \"f\", \"argu"),
+        ("dsml", "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"f\">"),
+        ("kimi_k3", "<|open|>tools<|sep|><|open|>call tool=\"f\""),
+    ];
+    for &(name, text) in cases {
+        let mut parser = registry.registry().create_parser(name).unwrap();
+        parser.parse_incremental(text, &tools).await.unwrap();
+        assert_eq!(parser.take_held_text(), "", "{name}");
+    }
+}

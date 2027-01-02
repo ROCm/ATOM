@@ -473,6 +473,14 @@ impl ToolParser for MiniMaxParser {
         self.in_tool_call = false;
         self.function_name_sent = false;
     }
+
+    fn take_held_text(&mut self) -> String {
+        // Outside a tool call the buffer only holds a possible partial start token.
+        if self.in_tool_call {
+            return String::new();
+        }
+        std::mem::take(&mut self.buffer)
+    }
 }
 
 #[cfg(test)]

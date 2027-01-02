@@ -522,6 +522,14 @@ mod coder {
             helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
         }
 
+        fn take_held_text(&mut self) -> String {
+            // Outside a tool call the buffer only holds a possible partial start token.
+            if self.in_tool_call {
+                return String::new();
+            }
+            std::mem::take(&mut self.buffer)
+        }
+
         fn reset(&mut self) {
             helpers::reset_parser_state(
                 &mut self.buffer,
@@ -863,6 +871,18 @@ mod json {
 
         fn get_unstreamed_tool_args(&self) -> Option<Vec<crate::tool_parser::types::ToolCallItem>> {
             helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
+        }
+
+        fn take_held_text(&mut self) -> String {
+            // A possible partial `</tool_call>` after a call, then a possible
+            // partial `<tool_call>` outside one.
+            let mut held = std::mem::take(&mut self.normal_text_buffer);
+            let in_tool_call = self.has_tool_markers(&self.buffer)
+                || (self.current_tool_id > 0 && self.buffer.starts_with(self.tool_call_separator));
+            if !in_tool_call {
+                held.push_str(&std::mem::take(&mut self.buffer));
+            }
+            held
         }
 
         fn reset(&mut self) {
