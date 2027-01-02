@@ -114,7 +114,7 @@ def apply_absolute(cap_gib: float, device=None) -> float:
     import torch
 
     _, total = torch.cuda.mem_get_info(device)
-    if torch.cuda.memory_reserved(device) > cap_gib * GIB:
+    if torch.cuda.memory_reserved(device) >= cap_gib * GIB:
         torch.cuda.empty_cache()  # the cap stops growth, it takes nothing back
     held = torch.cuda.memory_reserved(device)
     if not held < cap_gib * GIB <= total:

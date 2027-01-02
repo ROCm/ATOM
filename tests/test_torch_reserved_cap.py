@@ -176,8 +176,9 @@ def test_an_absolute_cap_does_not_ask_what_is_free(monkeypatch, free_gib):
         lambda fraction, device=None: seen.append(fraction),
     )
     assert torch_reserved_cap.apply_absolute(280.0) == 280 / 288 and len(held) == 1
+    assert torch_reserved_cap.apply_absolute(275.0) == 275 / 288 and len(held) == 2
     assert torch_reserved_cap.apply_absolute(270.0) == 270 / 288 and len(held) == 2
-    assert seen == [280 / 288, 270 / 288]
+    assert seen == [280 / 288, 275 / 288, 270 / 288]
     for refused in (300.0, 189.0):  # above the device, below what torch has to keep
         with pytest.raises(ValueError, match="ATOM_TORCH_CAP_GIB"):
             torch_reserved_cap.apply_absolute(refused)
