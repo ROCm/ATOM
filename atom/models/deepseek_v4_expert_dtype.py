@@ -30,8 +30,8 @@ def probe_v4_routed_expert_dtype(model_path) -> str | None:
 
     `model_path` is a directory or a hub id; the tensor's shard comes from
     `safetensors_weight_map` (the shard index, else the shard headers) and its
-    dtype from that shard's header. ``None`` when the checkpoint cannot be read
-    or has no routed expert.
+    dtype from that shard's header. ``None`` when there is no checkpoint, it is
+    malformed or it has no routed expert; an I/O error reading it is raised.
     """
     from atom.model_loader.weight_utils import (
         local_model_dir,
@@ -54,9 +54,11 @@ def probe_v4_routed_expert_dtype(model_path) -> str | None:
             return None
         _, header = safetensors_header(os.path.join(model_dir, wmap[probe]))
         tag = str(header[probe]["dtype"]).upper()
-    # No checkpoint or an unreadable file (`OSError`); a corrupt index or shard
-    # header (`ValueError`); an index or header without the expected entries.
-    except (OSError, ValueError, KeyError, TypeError):
+    # No checkpoint, or no such shard (`FileNotFoundError`); a corrupt index or
+    # shard header (`ValueError`); an index or header without the expected
+    # entries. A checkpoint that is there and fails to read (an I/O error on a
+    # network mount) is not "unknown": that `OSError` is the caller's.
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
         return None
     if tag in _FP4_PACKED_TAGS:
         return "fp4"

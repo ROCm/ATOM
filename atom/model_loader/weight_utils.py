@@ -137,15 +137,35 @@ def safetensors_header(path: str | Path) -> tuple[int, dict[str, Any]]:
     raise ValueError(f"{path}: safetensors header is not a JSON object")
 
 
+def safetensors_file_names(directory: str | Path) -> list[str]:
+    """The names of the shards in `directory`, in directory order: its
+    ``*.safetensors`` entries, less the hidden ones (a copy made on macOS
+    leaves an AppleDouble ``._<shard>`` beside each shard, which is no
+    safetensors file). Raises `OSError` where the directory cannot be listed.
+
+    Not a glob: `glob.glob` and `Path.glob` both answer a listing that failed
+    (an I/O error on a network mount) with no entry, `glob.glob` also with
+    the entries it read before the failure, and a checkpoint that lists no
+    shard is one with nothing to load. `glob.glob` also takes a ``[``, ``?``
+    or ``*`` in the directory's own name for a pattern."""
+    with os.scandir(directory) as entries:
+        return [
+            entry.name
+            for entry in entries
+            if entry.name.endswith(".safetensors") and not entry.name.startswith(".")
+        ]
+
+
 class SafetensorsShards:
     """The safetensors shards of the local checkpoint in `directory`, and which
     tensor each one holds.
 
-    The readers built on this class (`safetensors_weight_map`,
+    The readers built on this class (the generic loader's
+    `weight_iterator._weight_files`, `safetensors_weight_map`,
     `unquantized_layer_keys` and the V4.1 `CheckpointReader`) take their choice
-    between the shard index and the shards themselves from it; the generic
-    loader decides that separately (`filter_duplicate_safetensors_files`,
-    `loading_core.verify_shard_files_present`). `index` is the ``weight_map`` of
+    between the shard index and the shards themselves from it;
+    `loading_core.verify_shard_files_present` checks that the shards an index
+    names are on disk. `index` is the ``weight_map`` of
     `model.safetensors.index.json`,
     or None when the checkpoint has none (a hub cache populated by a download
     that skipped it). The shards are the ones the index names, else every
@@ -164,7 +184,13 @@ class SafetensorsShards:
     def shards(self) -> tuple[str, ...]:
         if self.index is not None:
             return tuple(sorted(set(self.index.values())))
-        return tuple(sorted(p.name for p in self.directory.glob("*.safetensors")))
+        try:
+            return tuple(sorted(safetensors_file_names(self.directory)))
+        except (FileNotFoundError, NotADirectoryError):
+            # No directory there (a hub id nobody resolved) is no shard, which
+            # `weight_map` says. One that is there and cannot be listed is
+            # not that: its error is the caller's.
+            return ()
 
     @functools.cached_property
     def headers(self) -> dict[str, dict[str, Any]]:
@@ -345,27 +371,6 @@ def set_weight_attrs(
         # we sync the param tensor after its weight loader is called.
         # TODO(woosuk): Remove this hack once we have a better solution.
         setattr(weight, key, value)
-
-
-def filter_duplicate_safetensors_files(
-    hf_weights_files: list[str], hf_folder: str, index_file: str
-) -> list[str]:
-    # model.safetensors.index.json is a mapping from keys in the
-    # torch state_dict to safetensors file holding that weight.
-    index_file_name = os.path.join(hf_folder, index_file)
-    if not os.path.isfile(index_file_name):
-        return hf_weights_files
-
-    # Iterate through the weight_map (weight_name: safetensors files)
-    # to identify weights that we should use.
-    with open(index_file_name) as f:
-        weight_map = json.load(f)["weight_map"]
-    weight_files_in_index = set()
-    for weight_name in weight_map:
-        weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
-    return hf_weights_files
 
 
 def zeroed_like(param: nn.Parameter, device) -> torch.Tensor:

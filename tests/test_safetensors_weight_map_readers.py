@@ -90,6 +90,15 @@ def test_an_unresolved_hub_id_has_no_checkpoint(hub):
         safetensors_weight_map("org/never-downloaded")
 
 
+def test_a_file_is_no_checkpoint(hub, tmp_path):
+    """A path that names a file has no shard to list, as a path that names
+    nothing has none."""
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    with pytest.raises(FileNotFoundError, match="has neither"):
+        safetensors_weight_map(config)
+
+
 def test_shards_holding_no_tensor_say_so(tmp_path):
     """Shards are there, but each holds only ``__metadata__``: the error says
     that, not that there is no shard."""
