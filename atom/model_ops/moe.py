@@ -12,7 +12,12 @@ from functools import cache, lru_cache
 import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
-from aiter.fused_moe import fused_moe
+from aiter.fused_moe import (
+    fused_moe,
+    fused_moe_prepare_stage2,
+    fused_moe_run_stage2,
+    supports_stage2_overrides,
+)
 from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
@@ -2403,6 +2408,83 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         topk_physical = eplb_map_and_record_fused(layer, topk_ids, gathered)
         return layer.to_dispatch_space(topk_weights, topk_physical)
 
+    def apply_route_rows(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        x_fp4: torch.Tensor,
+        x_fp4_scale: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        scheduled_tokens_gpu: torch.Tensor | None,
+        routes: torch.Tensor,
+    ) -> bool:
+        """`apply`'s aiter ``fused_moe`` path into ``routes`` [M, top_k, H], for a
+        caller that sums the routes itself. Where aiter's stage 2 for these
+        routes takes ``per_slot`` (``supports_stage2_overrides``), it writes each
+        route's weighted bf16 row: True. Summed in slot order they give the bytes
+        of a "reduce" GEMM2's output (aiter's moe_reduction order). Otherwise the
+        summed output fills the first M*H elements: False. Rows past
+        ``scheduled_tokens_gpu`` are not written.
+        ``x_fp4`` / ``x_fp4_scale``: ``x`` in aiter's per-1x32 MXFP4, used where
+        aiter's activations for this layer and M are MXFP4 (`activation_dtype`);
+        an interleaved gate / up takes FP8 on gfx950 and gets ``x``."""
+        m, h = x.shape
+        prequant = self.activation_dtype(layer, m) == dtypes.fp4x2
+        args, kwargs = self._fused_moe_args(
+            layer,
+            x_fp4 if prequant else x,
+            topk_weights,
+            topk_ids,
+            layer.activation,
+            layer.apply_router_weight_on_input,
+            scheduled_tokens_gpu,
+            self.fused_moe_extra_args(layer, layer.activation),
+            x_fp4_scale if prequant else None,
+        )
+        inputs = fused_moe_prepare_stage2(*args, **kwargs)
+        if supports_stage2_overrides(inputs):
+            fused_moe_run_stage2(inputs, out=routes, per_slot=True)
+            return True
+        fused_moe_run_stage2(inputs, out=routes.view(-1)[: m * h].view(m, h))
+        return False
+
+    def _fused_moe_args(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: ActivationType,
+        apply_router_weight_on_input: bool,
+        scheduled_tokens_gpu: torch.Tensor | None,
+        moe_extra_args: dict,
+        x_scale: torch.Tensor | None,
+    ) -> tuple[tuple, dict]:
+        """aiter ``fused_moe``'s arguments for this layer, which its two-stage
+        API (`apply_route_rows`) takes too: (positional, keyword)."""
+        kwargs = dict(moe_extra_args)
+        a1_scale = getattr(layer, "w13_input_scale", None)
+        if x_scale is not None:
+            # MX rows as they arrived: fused_moe skips its own quant and
+            # writes the output in the model dtype, not x's.
+            a1_scale = x_scale
+            kwargs["dtype"] = self.moe.in_dtype
+        kwargs.update(
+            expert_mask=layer.expert_mask,
+            activation=activation,
+            quant_type=self.quant_type,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            a1_scale=a1_scale,
+            a2_scale=getattr(layer, "w2_input_scale", None),
+            doweight_stage1=apply_router_weight_on_input,
+            bias1=layer.w13_bias,
+            bias2=layer.w2_bias,
+            num_local_tokens=scheduled_tokens_gpu,
+        )
+        return (x, layer.w13_weight, layer.w2_weight, topk_weights, topk_ids), kwargs
+
     @mark_trace
     def apply(
         self,
@@ -2733,32 +2815,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 "flydsl fused_moe cannot serve as a fallback because the FlyDSL "
                 "scale layout is skipped under use_triton_ep."
             )
-            if x_scale is not None:
-                # MXFP8 rows as they arrived: fused_moe skips its own quant and
-                # writes the output in the model dtype, not x's.
-                a1_scale = x_scale
-                moe_extra_args["dtype"] = self.moe.in_dtype
             if out is not None:
                 moe_extra_args["output"] = out
-            return fused_moe(
+            args, kwargs = self._fused_moe_args(
+                layer,
                 x,
-                layer.w13_weight,
-                layer.w2_weight,
                 topk_weights,
                 topk_ids,
-                expert_mask=layer.expert_mask,
-                activation=activation,
-                quant_type=self.quant_type,
-                w1_scale=layer.w13_weight_scale,
-                w2_scale=layer.w2_weight_scale,
-                a1_scale=a1_scale,
-                a2_scale=a2_scale,
-                doweight_stage1=apply_router_weight_on_input,
-                bias1=layer.w13_bias,
-                bias2=layer.w2_bias,
-                num_local_tokens=scheduled_tokens_gpu,
-                **moe_extra_args,
+                activation,
+                apply_router_weight_on_input,
+                scheduled_tokens_gpu,
+                moe_extra_args,
+                x_scale,
             )
+            return fused_moe(*args, **kwargs)
         # Only the mori v2 modular kernel takes a shared output
         # (FusedMoE.combine_accepts_shared); the other kernels are not passed one.
         shared_kwargs = (
@@ -6321,6 +6391,43 @@ class FusedMoE(torch.nn.Module):
         parallel = self.moe_parallel_config
         return bool(
             self.reduce_results or parallel.pcp_merge or parallel.dp_logical_ratio > 1
+        )
+
+    def forward_route_rows(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        x_fp4: torch.Tensor,
+        x_fp4_scale: torch.Tensor,
+        routes: torch.Tensor,
+    ) -> bool:
+        """`forward_impl`'s routing (`_route`), then
+        `Mxfp4MoEMethod.apply_route_rows`, which says what lands in ``routes``.
+        For MXFP4 experts that are the rank's whole MoE: no TP, DP, EP or PCP,
+        so nothing to gather, combine or reduce (a PCP merge or a DP-logical
+        split implies TP > 1 or EP)."""
+        if self.tp_size > 1 or self.dp_size > 1 or self.use_ep:
+            raise NotImplementedError(
+                "forward_route_rows runs one rank's whole MoE: no TP, DP, EP or PCP"
+            )
+        # `forward_impl`'s `_route` (no gather here, so it may place), so a
+        # change to routing reaches this path too.
+        topk_weights, topk_ids, placed = self._route(
+            hidden_states, self._routing_logits(hidden_states, router_logits), True
+        )
+        if not placed:
+            topk_weights, topk_ids = self.quant_method.place_experts(
+                self, topk_weights, topk_ids
+            )
+        return self.quant_method.apply_route_rows(
+            self,
+            hidden_states,
+            x_fp4,
+            x_fp4_scale,
+            topk_weights,
+            topk_ids,
+            pass_scheduled_tokens_gpu(topk_ids.shape[0]),
+            routes,
         )
 
     def combine_accepts_shared(self, rows: int) -> bool:

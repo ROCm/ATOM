@@ -8,22 +8,28 @@ Triton / Gluon build) against the generic path it replaces, byte for byte.
 Where it runs and the ops' fake shapes are in
 tests/test_minimax_m3_tp1_prefill.py."""
 
+import collections
 from types import SimpleNamespace
 
 import pytest
 import torch
-from aiter import dtypes
+from aiter import ActivationType, QuantType, dtypes
+from aiter.fused_moe import fused_moe, get_padded_M
 from aiter.ops.quant import per_1x32_f4_quant
 from aiter.ops.shuffle import (
+    moe_shuffle_scale,
+    moe_shuffle_weight,
     shuffle_mxfp8_bpreshuffle_scale,
     shuffle_scale,
     shuffle_weight,
 )
+from test_minimax_m3_tp1_prefill import moe_stand_in
 
 from atom.model_ops.blockscale import native_quant_linear, quantize_fp8
 from atom.model_ops.layernorm import GemmaRMSNorm
 from atom.model_ops.minimax_m3 import tp1_prefill as T
 from atom.model_ops.minimax_m3 import tp1_triton as K
+from atom.model_ops.moe import Mxfp4MoEMethod
 from atom.model_ops.swiglu_oai import swiglu_oai_split
 from atom.models.minimax_m3 import model
 
@@ -55,8 +61,11 @@ def _fake_ops(monkeypatch, seen):
     rec("linear_bf16", lambda x, w, ws: x.new_full((x.shape[0], w.shape[0]), 1.0))
     rec("linear_q", lambda xq, xs, w, ws: xq.new_full((xq.shape[0], w.shape[0]), 1.0))
     rec("norm_mxfp8", lambda x, s, res, w, eps: (res + 1, res, res))
-    rec("norm_moe_input", lambda x, res, w, eps: (x, res + 2, x, x))
-    rec("moe_ffn", lambda x, q8, s8, logits, name: (x + 3, x + 4))
+    rec(
+        "norm_moe_input",
+        lambda x, res, w, eps: (x, res + 2, x + 6, x + 7, x + 8, x + 9),
+    )
+    rec("moe_ffn", lambda x, q8, s8, q4, s4, logits, name: (x + 3, x + 4))
     rec("mlp", lambda q8, s8, name: q8 + 5)
     rec("materialize", lambda r, s: r * 2 + s)
 
@@ -103,6 +112,9 @@ def test_a_moe_layer_hands_on_its_pair_or_folds_it(monkeypatch, defer):
         "norm_moe_input",
         "moe_ffn",
     ] + ([] if defer else ["materialize"])
+    # moe_ffn gets (bf16, MXFP8 q / s, MXFP4 q / s, logits) in their places
+    *args, _ = seen[4][1]
+    assert [float(a[0, 0]) for a in args] == [1, 7, 8, 9, 10, 1]
     # o_proj gives 1s, the MoE (1 + 3, 1 + 4): the pair, or 4 * 2 + 5 folded
     if defer:
         assert [float(t[0, 0]) for t in out] == [4.0, 5.0]
@@ -135,6 +147,12 @@ def dev():
     return "cuda"
 
 
+@pytest.fixture
+def summed_routes(monkeypatch):
+    """Every bucket's MoE recorded as handing on the summed routed rows."""
+    monkeypatch.setattr(T, "_ROUTE_MODE", collections.defaultdict(bool))
+
+
 def _acts(m, h, seed, dev, scale=1.0):
     g = torch.Generator(device=dev).manual_seed(seed)
     x = torch.randn(m, h, device=dev, generator=g) * scale
@@ -158,7 +176,7 @@ def _generic_norm(h, residual):
 
 @gfx950
 @pytest.mark.parametrize("m", _MS)
-def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, m):
+def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, summed_routes, m):
     h = 6144
     x, s, res = (_acts(m, h, seed, dev) for seed in (0, 1, 2))
     for shared in (None, s):
@@ -168,11 +186,18 @@ def test_norms_equal_add_rmsnorm_then_quantize_fp8(dev, m):
         got = T.norm_mxfp8(x, shared, res, norm.weight, norm.variance_epsilon)
         assert _bytes_equal(got[0], res_out)
         assert _bytes_equal(got[1], q) and _bytes_equal(got[2], qs)
-    got = T.norm_moe_input(x, res, norm.weight, norm.variance_epsilon)
+    normed, res_out, q8, s8, q4, s4 = T.norm_moe_input(
+        x, res, norm.weight, norm.variance_epsilon
+    )
     norm_ref, res_ref = norm(x, res)
     q, qs = quantize_fp8(norm_ref)
-    for a, b in zip(got, (norm_ref, res_ref, q, qs)):
-        assert _bytes_equal(a, b)
+    assert _bytes_equal(normed, norm_ref) and _bytes_equal(res_out, res_ref)
+    assert _bytes_equal(q8, q) and _bytes_equal(s8, qs)
+    if T.route_bucket(m):  # the routed experts' MXFP4 input, as aiter quantizes it
+        q4_ref, s4_ref = per_1x32_f4_quant(
+            norm_ref, quant_dtype=dtypes.fp4x2, shuffle=False
+        )
+        assert _bytes_equal(q4, q4_ref) and _bytes_equal(s4, s4_ref)
     assert _bytes_equal(T.materialize(x, s), x * 2 + s)
 
 
@@ -348,8 +373,78 @@ def test_mlp_equals_the_generic_mlp(dev, inter, m):
     assert _bytes_equal(T.mlp_forward(mlp, q8, s8.view(torch.uint8)), want)
 
 
+@pytest.fixture(scope="module")
+def moe_layer():
+    """A MoE layer's MXFP4 experts (128 x 6144 x 3072) as Mxfp4MoEMethod holds
+    them on gfx950, and the method."""
+    e, h, inter, dev = 128, 6144, 3072, "cuda"
+    g = torch.Generator(device=dev).manual_seed(0)
+
+    def experts(rows, cols, gate_up):
+        q = torch.empty(e, rows, cols // 2, dtype=torch.uint8, device=dev)
+        s = torch.empty(e, rows, cols // 32, dtype=torch.uint8, device=dev)
+        for i in range(e):
+            w = torch.randn(rows, cols, generator=g, device=dev) * 0.02
+            qi, si = per_1x32_f4_quant(
+                w.to(torch.bfloat16), quant_dtype=dtypes.fp4x2, shuffle=False
+            )
+            q[i], s[i] = qi.view(torch.uint8), si.view(torch.uint8)
+        w = moe_shuffle_weight(q.view(dtypes.fp4x2), experts_cnt=e, gate_up=gate_up)
+        return w, moe_shuffle_scale(s.view(-1, s.shape[-1]), e, gate_up=gate_up)
+
+    (w13, s13), (w2, s2) = experts(2 * inter, h, True), experts(h, inter, False)
+    return moe_stand_in(
+        Mxfp4MoEMethod,
+        QuantType.per_1x32,
+        w13_weight=w13,
+        w2_weight=w2,
+        w13_weight_scale=s13,
+        w2_weight_scale=s2,
+        activation=ActivationType.Swiglu,
+    )
+
+
 @gfx950
-def test_the_ops_compile_to_the_eager_bytes(dev):
+@pytest.mark.parametrize(
+    "m, n", [(3072, 2500), (8192, 8192), (16384, 16384), (20000, 20000)]
+)
+def test_moe_route_rows_fold_to_the_generic_moe_output(
+    dev, moe_layer, m, n, monkeypatch
+):
+    """One row per route bucket (the reduce GEMM2; its 128x128 tile in the 32768
+    one), on the post norm's MXFP4 input:
+    the route rows folded with a shared output give the generic MoE's
+    ``routed * 2 + shared`` over the first ``n`` (scheduled) rows. A padded graph
+    (3072 rows, 2500 scheduled, ids -1 after them) leaves the rows past the
+    scheduled count unwritten: they keep the caller's NaN, not compared."""
+    monkeypatch.setattr(T, "_ROUTE_MODE", {})
+    layer, method = moe_layer
+    x, shared = _acts(m, 6144, 0, dev, 0.25), _acts(m, 6144, 9, dev)
+    g = torch.Generator(device=dev).manual_seed(0)
+    ids = torch.rand(m, 128, generator=g, device=dev).topk(4).indices.int()
+    weights = torch.rand(m, 4, generator=g, device=dev).softmax(-1)
+    ids[n:] = -1
+    ntok = torch.tensor([n], dtype=torch.int32, device=dev)
+    extra = method.fused_moe_extra_args(layer, layer.activation)
+    args, kwargs = method._fused_moe_args(
+        layer, x, weights, ids, layer.activation, False, ntok, extra, None
+    )
+    want = fused_moe(*args, **kwargs)  # `Mxfp4MoEMethod.apply`'s aiter call
+    # aiter takes MXFP4 activations here, so it gets the post norm's copy
+    assert method.activation_dtype(layer, m) == dtypes.fp4x2
+    q4, s4 = per_1x32_f4_quant(x, quant_dtype=dtypes.fp4x2, shuffle=False)
+    routes = torch.full((m, 4, 6144), float("nan"), dtype=torch.bfloat16, device=dev)
+    used = Mxfp4MoEMethod.apply_route_rows(
+        method, layer, x, q4, s4.view(torch.float8_e8m0fnu), weights, ids, ntok, routes
+    )
+    assert used, f"no route rows at m={m}: aiter has no reduce row for this bucket"
+    assert not torch.isnan(routes[:n].float()).any()
+    T._ROUTE_MODE[get_padded_M(m)] = True
+    assert _bytes_equal(T.materialize(routes, shared)[:n], (want * 2 + shared)[:n])
+
+
+@gfx950
+def test_the_ops_compile_to_the_eager_bytes(dev, summed_routes):
     """The fake impls under torch.compile (dynamic rows): the traced chain gives
     the eager bytes."""
     h = 6144
@@ -359,7 +454,7 @@ def test_the_ops_compile_to_the_eager_bytes(dev):
     def chain(x, shared, res):
         res, xq, xs = T.norm_mxfp8(x, shared, res, norm.weight, 1e-6)
         y = T.linear_q(xq, xs, w, ws)[:, :h]
-        normed, res, q8, s8 = T.norm_moe_input(y, res, norm.weight, 1e-6)
+        normed, res, q8, s8, _, _ = T.norm_moe_input(y, res, norm.weight, 1e-6)
         return T.materialize(normed, res), q8, s8
 
     compiled = torch.compile(chain, dynamic=True, fullgraph=True)

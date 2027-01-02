@@ -61,7 +61,7 @@ from atom.model_ops.module_dispatch_ops import (
     tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
-from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
+from atom.model_ops.moe import FusedMoE, MegaMxfp4MoEMethod, Mxfp4MoEMethod
 from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_fusable,
     swiglu_oai_mxfp8_supported,
@@ -1249,10 +1249,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 ffn.fuse_shared_experts
                 or ffn.shared_experts is None
                 or ffn.routed_scaling_factor != 2.0
-                or ffn.experts.top_k != 4
+                or ffn.experts.top_k != tp1_prefill.TOP_K
                 or not isinstance(ffn.experts.quant_method, Mxfp4MoEMethod)
             ):
                 return
+            method = ffn.experts.quant_method
+            # aiter's per-slot stage 2 (`forward_route_rows`) is only in the plain
+            # aiter expert path; other layers run `FusedMoE.forward` at every M.
+            ffn.tp1_route_rows = not (
+                isinstance(method, MegaMxfp4MoEMethod)
+                or method.use_triton
+                or method.fp8_activations
+                or ffn.experts.apply_router_weight_on_input
+            )
             mlp = ffn.shared_experts
         else:
             ffn = mlp = self.mlp
@@ -1275,9 +1284,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         capture_aux: bool,
     ) -> tuple:
-        """`forward` on tp1_prefill's fused ops, same bits. ``hidden_states`` may
-        be the previous MoE layer's (routed, shared) pair; this layer returns its
-        own pair when ``tp1_defer``."""
+        """`forward` on tp1_prefill's fused ops, same bits (except the MoE route
+        rows under AITER_FLYDSL_STAGE2_FP8=1 or AITER_MXFP4_INTERMEDIATE=1, see
+        tp1_prefill). ``hidden_states`` may be the previous MoE layer's (routed,
+        shared) pair; this layer returns its own pair when ``tp1_defer``."""
         attn = self.self_attn
         qkv_proj, o_proj = attn.qkv_proj, attn.o_proj
         norm = self.input_layernorm
@@ -1305,11 +1315,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         norm = self.post_attention_layernorm
         if self.is_moe_layer:
             moe = self.block_sparse_moe
-            normed, residual, q8, s8 = tp1_prefill.norm_moe_input(
+            normed, residual, q8, s8, q4, s4 = tp1_prefill.norm_moe_input(
                 attn_out, residual, norm.weight, norm.variance_epsilon
             )
             out = tp1_prefill.moe_ffn(
-                normed, q8, s8, moe.gate(normed), self.tp1_ffn_name
+                normed, q8, s8, q4, s4, moe.gate(normed), self.tp1_ffn_name
             )
             if not self.tp1_defer:
                 out = tp1_prefill.materialize(*out)
