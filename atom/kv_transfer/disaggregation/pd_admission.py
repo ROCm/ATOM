@@ -6,6 +6,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakSet
+
+import numpy as np
 
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import pcp_group_size_of
@@ -54,6 +57,154 @@ class ReceivePlan:
     num_blocks: int
 
 
+class DecodeGrowthReserve:
+    """Free KV a P/D receive must leave for the rows its rank holds for decode,
+    and for itself, to grow by: `tokens` each, at most what a row may still
+    generate, at least what a first decode takes. Without it their first decodes
+    preempt one another, and a preempted receive drops the KV it received and
+    prefills again on this rank. Admission asks it pass by pass (`begin_pass`)."""
+
+    @classmethod
+    def for_connector(
+        cls, connector, block_manager, pd_admission, *, first_decode_tokens
+    ):
+        """The reserve of a rank whose connector receives P/D KV, by the hook
+        that tells a receive (`set_pd_admission_hooks`), else None. Whether
+        `pd_admission` is on or could be does not matter: only its option
+        raises the reserve."""
+        if connector is None or connector.runs_no_prefill is None:
+            return None
+        return cls(
+            block_manager,
+            tokens=(
+                first_decode_tokens
+                if pd_admission is None
+                else pd_admission.reserve_tokens
+            ),
+            first_decode_tokens=first_decode_tokens,
+            pd_admission=pd_admission,
+        )
+
+    def __init__(
+        self,
+        block_manager,
+        *,
+        tokens: int,
+        first_decode_tokens: int,
+        pd_admission: PdAdmissionController | None = None,
+    ):
+        self._block_manager = block_manager
+        self._pd_admission = pd_admission
+        self.tokens = tokens
+        self.first_decode_tokens = first_decode_tokens
+        # The receives admitted and, as `held_need` last saw them, still
+        # waiting for their KV.
+        self._receives: WeakSet = WeakSet()
+        # Receives deferred without `pd_admission`, which counts its own.
+        self.deferred = 0
+        self._counted: WeakSet = WeakSet()
+
+    def begin_pass(self, running, *, is_walk: bool = False) -> DecodeGrowthPass:
+        """The reserve over one pass of admission. `running`: the rank's
+        running rows. `is_walk`: the pass admits nothing."""
+        return DecodeGrowthPass(self, running, is_walk=is_walk)
+
+    def _grown_len(self, seq) -> int:
+        """The length `seq` is kept room to reach."""
+        # A landed receive's hand-off appends the tokens its first decode
+        # verifies. Until that decode runs it is sized from its prompt, as
+        # while it was parked, so landing does not move what it needs.
+        length = seq.num_prompt_tokens if seq.is_first_decode else len(seq)
+        left = seq.max_tokens - (length - seq.num_prompt_tokens)
+        return length + max(min(self.tokens, left), self.first_decode_tokens)
+
+    def need(self, seq, num_blocks: int) -> int:
+        """Blocks `seq`, holding `num_blocks`, may still take to grow."""
+        # It can hold more: a draft lookahead already allocated.
+        grown = self._block_manager.num_pool_blocks(self._grown_len(seq))
+        return max(grown - num_blocks, 0)
+
+    def need_once_admitted(self, seq, *, with_lookahead: bool) -> int:
+        """`need` of a request not allocated yet, past the blocks of its prompt
+        and, `with_lookahead`, of the draft lookahead after it."""
+        block_manager = self._block_manager
+        length = len(seq) + (block_manager.draft_lookahead if with_lookahead else 0)
+        return self.need(seq, block_manager.num_pool_blocks(length))
+
+    def held_need(self, running) -> int:
+        """`need` summed over the rows this rank holds for decode, `running` and
+        the receives in flight, in one pool pass. A cancelled receive only
+        drains."""
+        from atom.model_engine.sequence import SequenceStatus
+
+        receiving = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        receives = [s for s in self._receives if s.status == receiving]
+        self._receives = WeakSet(receives)
+        rows = [*running, *receives]
+        grown = np.fromiter(map(self._grown_len, rows), np.int64, len(rows))
+        held = np.fromiter((len(s.block_table) for s in rows), np.int64, len(rows))
+        need = self._block_manager.num_pool_blocks_many(grown) - held
+        return int(np.maximum(need, 0).sum())
+
+    def leaves_room(self, seq, probe, held_need: int) -> bool:
+        """Whether receive `seq` can take its blocks (`probe`, its fit) and leave
+        itself and the held rows (`held_need`) room to grow."""
+        # `probe` charged the draft lookahead too, which a receive takes only at
+        # its first decode: part of its growth, not on top of it.
+        own = self.need_once_admitted(seq, with_lookahead=True)
+        return self._block_manager.has_room_past(probe, own + held_need)
+
+    def note_receive(self, seq) -> None:
+        """Receive `seq` is admitted: a held row until it runs."""
+        self._receives.add(seq)
+
+    def note_deferral(self, seq, probe) -> None:
+        """Count a deferred receive, once: it waits until it is admitted, and a
+        preempted one comes back as a local prefill."""
+        if self._pd_admission is not None:
+            # With the limits of its own it is over.
+            self._pd_admission.check(seq, probe, leaves_decode_room=False)
+        elif seq not in self._counted:
+            self._counted.add(seq)
+            self.deferred += 1
+
+
+class DecodeGrowthPass:
+    """`DecodeGrowthReserve` over one pass of admission, Phase 2's or a walk's.
+    Asked about every request before it is admitted, it knows the rows a later
+    receive of the pass must leave room for without being told."""
+
+    def __init__(self, reserve: DecodeGrowthReserve, running, *, is_walk: bool):
+        self._reserve = reserve
+        self._running = running
+        self._is_walk = is_walk
+        # Blocks the held rows may still take, those admitted in this pass
+        # among them. Summed at its first request: most passes have none.
+        self._held_need: int | None = None
+
+    def admits(self, seq, probe, *, needs_remote_load: bool, is_idle: bool) -> bool:
+        """Whether `seq` may be admitted, whose fit is `probe`; if so it is a
+        held row from here on. Only a receive can be refused, and not on an
+        idle rank, where waiting would free nothing."""
+        reserve = self._reserve
+        if self._held_need is None:
+            self._held_need = reserve.held_need(self._running)
+        if (
+            needs_remote_load
+            and not is_idle
+            and not reserve.leaves_room(seq, probe, self._held_need)
+        ):
+            if not self._is_walk:
+                reserve.note_deferral(seq, probe)
+            return False
+        self._held_need += reserve.need_once_admitted(
+            seq, with_lookahead=not needs_remote_load
+        )
+        if needs_remote_load and not self._is_walk:
+            reserve.note_receive(seq)
+        return True
+
+
 class PdAdmissionController:
     """Credits never free KV or decide whether a remote writer is safe."""
 
@@ -95,16 +246,18 @@ class PdAdmissionController:
         byte_limit = _positive_int(
             "max_pending_kv_bytes", options.get("max_pending_kv_bytes")
         )
-        # Each limit is opt-in; the 0.15 byte budget applies only when none is set.
+        # The byte budget is opt-in: 0.15 only when no limit is set. The decode
+        # reserve is always kept; its option only raises it.
         fraction = _fraction(
             "max_pending_kv_fraction",
             options.get("max_pending_kv_fraction", None if limits else 0.15),
         )
         reserve_tokens = _positive_int(
-            "num_reserved_decode_tokens", options.get("num_reserved_decode_tokens")
+            "num_reserved_decode_tokens",
+            options.get("num_reserved_decode_tokens", first_decode_tokens),
         )
         # Less admits a receive whose first decode then preempts.
-        if reserve_tokens is not None and reserve_tokens < first_decode_tokens:
+        if reserve_tokens < first_decode_tokens:
             raise ValueError(
                 "pd_admission.num_reserved_decode_tokens must be at least the "
                 f"{first_decode_tokens} tokens a P/D receive's first decode takes"
@@ -119,7 +272,6 @@ class PdAdmissionController:
             connector,
             block_manager,
             reserve_tokens=reserve_tokens,
-            first_decode_tokens=first_decode_tokens,
         )
 
     def __init__(
@@ -130,7 +282,6 @@ class PdAdmissionController:
         block_manager,
         *,
         reserve_tokens=None,
-        first_decode_tokens=0,
     ):
         self.max_bytes = max_bytes
         self.block_bytes = block_bytes
@@ -138,10 +289,8 @@ class PdAdmissionController:
         # allocator's destination table; neither is the scheduler's to know.
         self._connector = connector
         self._block_manager = block_manager
-        # Decode tokens kept free for each admitted request to grow by, and
-        # the fewest any request is given: what a first decode takes.
+        # The scheduler's `DecodeGrowthReserve.tokens`.
         self.reserve_tokens = reserve_tokens
-        self.first_decode_tokens = first_decode_tokens
         self.pending: dict[str, PendingReceive] = {}
         self._block_refs: dict[int, int] = {}
         # Requests deferred, once per admission wait and limit, for the metrics
@@ -174,13 +323,16 @@ class PdAdmissionController:
                 states["receiving"] += 1
         return states
 
-    def check(self, seq, probe, *, running) -> tuple[bool, ReceivePlan | None]:
+    def check(
+        self, seq, probe, *, leaves_decode_room: bool = True
+    ) -> tuple[bool, ReceivePlan | None]:
         """Whether `seq` may allocate now, and the range a later `commit` charges.
 
         Takes no credit and publishes no receive; it only records a deferral.
         A caller that does not reach `commit` (allocation or detach declined)
         just drops the result. The plan is `None` when this is not a PD
-        receive. `running` is the scheduler's running requests on this D rank.
+        receive. `leaves_decode_room`: False where the decode reserve already
+        refused `seq`, to count it here (`DecodeGrowthReserve.note_deferral`).
         """
         num_blocks = self._block_manager.num_pool_blocks(len(seq))
         offset = self._connector.pd_receive_block_offset(
@@ -201,21 +353,8 @@ class PdAdmissionController:
             receive_blocks = num_blocks - offset
             if self.pending_bytes + receive_blocks * self.block_bytes > self.max_bytes:
                 hit.append("bytes")
-        # The reserve is growth room for every admitted request, including
-        # those past their first batch and so no longer pending. Only an idle D
-        # admits below it, so a request that alone exceeds it is not starved.
-        if (self.pending or running) and self.reserve_tokens is not None:
-            # What this request takes off the free list now: the prompt's share
-            # of the allocator's demand, where a hit on a cached-but-free block
-            # counts and one on a block another request holds does not. A P/D
-            # receive takes the demand's draft lookahead only at its first
-            # decode, which the reserve below covers.
-            demand = probe.num_new_blocks - self._block_manager.draft_lookahead_blocks(
-                len(seq)
-            )
-            reserve = self._growth_reserve(seq, num_blocks, running)
-            if self._block_manager.kv.num_free - demand < reserve:
-                hit.append("free_kv")
+        if not leaves_decode_room:
+            hit.append("free_kv")
         if not hit:
             return True, plan
         # One deferral per admission wait and limit, however many passes it
@@ -229,34 +368,6 @@ class PdAdmissionController:
                 reasons.add(reason)
                 self.deferred[reason] += 1
         return False, plan
-
-    def _growth_reserve(self, seq, num_blocks, running) -> int:
-        """Blocks `seq` and every admitted request need to grow by the reserve.
-
-        An admitted request is pending or running, counted once: a ready one
-        can already be RUNNING. A cancelled receive drains without decoding. A
-        request parked for an offload tier or replay load is neither: it holds
-        its blocks but counts only once it runs.
-        """
-        growing = {s.id: s for s in running}
-        for entry in self.pending.values():
-            if not entry.cancelled:
-                growing.setdefault(entry.sequence.id, entry.sequence)
-        # `seq` will hold just its prompt's `num_blocks`; `check` left its
-        # draft lookahead to this reserve.
-        reserve = self._growth_blocks(seq, num_blocks)
-        for admitted in growing.values():
-            reserve += self._growth_blocks(admitted, len(admitted.block_table))
-        return reserve
-
-    def _growth_blocks(self, seq, held: int) -> int:
-        # Past the blocks `seq` holds, which can lead its length by a draft
-        # lookahead already allocated or trail it by the block this step's
-        # decode has yet to take. No more than it may still generate, but no
-        # less than a first decode takes whatever is left.
-        left = max(0, seq.max_tokens - seq.num_completion_tokens)
-        tokens = max(min(self.reserve_tokens, left), self.first_decode_tokens)
-        return max(0, self._block_manager.num_pool_blocks(len(seq) + tokens) - held)
 
     def commit(self, seq, plan: ReceivePlan) -> None:
         """Charge the range `check` approved, before the receive is published.

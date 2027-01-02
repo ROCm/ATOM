@@ -104,14 +104,8 @@ def _token_ids(event: BlockStored) -> list[int]:
     return list(event.token_ids)
 
 
-def _dcp_bm_with_events(monkeypatch) -> BlockManager:
-    bm = _bm_with_events(decode_context_parallel_size=2)
-    monkeypatch.setattr(
-        bm,
-        "num_pool_blocks",
-        lambda seq_len: (seq_len + bm.hash_block_size - 1) // bm.hash_block_size,
-    )
-    return bm
+def _dcp_bm_with_events() -> BlockManager:
+    return _bm_with_events(decode_context_parallel_size=2)
 
 
 # ── schema / msgspec round-trip ───────────────────────────────────────────
@@ -743,7 +737,7 @@ class TestDCPBlockStoredGranularity:
         assert len(_token_ids(event)) == expected_hashes * event.block_size
 
     def test_hash_blocks_reports_hash_block_size(self, seq_factory, monkeypatch):
-        bm = _dcp_bm_with_events(monkeypatch)
+        bm = _dcp_bm_with_events()
         seq = seq_factory(list(range(16)))
         bm.allocate(seq)
 
@@ -756,7 +750,7 @@ class TestDCPBlockStoredGranularity:
     def test_publish_loaded_prefix_reports_hash_block_size(
         self, seq_factory, monkeypatch
     ):
-        bm = _dcp_bm_with_events(monkeypatch)
+        bm = _dcp_bm_with_events()
         seq = seq_factory(list(range(8)))
         bm.allocate(seq)
 
@@ -772,7 +766,7 @@ class TestDCPBlockStoredGranularity:
         # Block-table entry 0 was hashed locally (8 tokens at hbs=8); the
         # offload load fills entry 1. Its event must start at token 8, in
         # hash-block units, and chain off the locally hashed block.
-        bm = _dcp_bm_with_events(monkeypatch)
+        bm = _dcp_bm_with_events()
         seq = seq_factory(list(range(16)))
         bm.allocate(seq)
         bm.hash_blocks(seq, 8)
@@ -787,7 +781,7 @@ class TestDCPBlockStoredGranularity:
         assert _token_ids(event) == list(range(8, 16))
 
     def test_record_remote_store_reports_hash_block_size(self, monkeypatch):
-        bm = _dcp_bm_with_events(monkeypatch)
+        bm = _dcp_bm_with_events()
 
         bm.record_remote_store(
             block_hashes=[42, 43],

@@ -26,8 +26,8 @@ still apply. See [the implementation and CPU verification notes](../docs/pd_chun
 Mooncake and MoRIIO reserve D's destination KV blocks before the transfer, so a
 backlog of pending receives can hold most of D's KV pool while few requests decode.
 The opt-in `pd_admission` policy defers a new receive while the receive targets
-already pending would exceed a per-rank byte budget, and can keep room free for
-the admitted requests to keep decoding. Set it in the consumer's
+already pending would exceed a per-rank byte budget, and can raise the decode
+reserve described below. Set it in the consumer's
 top-level `--kv-transfer-config`; with `multi`, put it next to `connectors` and
 list the P/D consumer first:
 
@@ -35,15 +35,15 @@ list the P/D consumer first:
 "pd_admission": {"enabled": true, "max_pending_kv_fraction": 0.15}
 ```
 
-Each limit applies only when set; with none set, the byte budget defaults to
-`max_pending_kv_fraction: 0.15`. Omit a limit to turn it off; `null` is
-rejected.
+The byte budget is opt-in: with no option but `enabled` set it defaults to
+`max_pending_kv_fraction: 0.15`, and setting any option
+(`num_reserved_decode_tokens` included) drops that default. `null` is rejected.
 
 | Option | Meaning |
 | --- | --- |
 | `max_pending_kv_fraction` | Fraction of each D rank's paged KV pool, converted to bytes at startup. |
 | `max_pending_kv_bytes` | Bytes per D rank, instead of a fraction. |
-| `num_reserved_decode_tokens` | Decode tokens kept free for each admitted request to grow by, for example `512`. A new receive is deferred if, after it takes its blocks, the free pool could not grow every receiving, ready and running request and itself by that many tokens, each capped by what it may still generate but never below what a P/D receive's first decode takes. Reusable cached blocks count as free, and a local prefix hit on a block another request holds takes nothing. That first decode appends the first token and `num_speculative_tokens` verify slots, then needs room for one decode step past them: `2 × (num_speculative_tokens + 1)` tokens with speculative decoding, 2 without. Startup rejects a smaller value. |
+| `num_reserved_decode_tokens` | Decode tokens kept free for each admitted request to grow by, for example `512`. A new receive is deferred if, after it takes its blocks, the free pool could not grow every receiving, ready and running request and itself by that many tokens, each capped by what it may still generate but never below what a P/D receive's first decode takes. Reusable cached blocks count as free, and a local prefix hit on a block another request holds takes nothing. That first decode appends the first token and `num_speculative_tokens` verify slots, then needs room for one decode step past them: `2 × (num_speculative_tokens + 1)` tokens with speculative decoding, 2 without. Startup rejects a smaller value; unset, the reserve is that first decode. |
 
 The byte budget charges the blocks the transfer writes: a local prefix hit is
 charged only on a full transfer (offset 0). With MoRIIO that is every receive
@@ -58,9 +58,18 @@ forward, so it holds while any request runs on D; only an idle D admits below
 it. Falling below it defers admission only and never preempts. Both limits
 apply to P/D receives only: a request parked for a tier or replay KV
 load through an offload connector is not checked, and holds its blocks outside
-the reserve until its load lands and it runs. D must have PP=1, DCP=1, PCP=1,
-SP=1 and a single paged KV pool. Metrics are listed under `atom:pd_admission_*`
-in the [metrics guide](../docs/metrics_guide.md#scheduler).
+both. The two never meet: a D that receives KV cannot have an offload tier.
+`pd_admission` needs PP=1, DCP=1, PCP=1, SP=1 and a single paged KV pool on D.
+Metrics are listed under `atom:pd_admission_*` in the
+[metrics guide](../docs/metrics_guide.md#scheduler).
+
+The decode reserve does not depend on `pd_admission`: every D that receives KV,
+over Mooncake or MoRIIO, keeps it. A receive waits unless, after it takes its
+blocks, every request D holds and the receive itself can still take their first
+decode step. A P/D request preempted for room frees the KV it received and is
+prefilled again locally on D; with prefix caching on, prompt blocks still cached
+are reused, so only the evicted part is recomputed. Local prefills on D (such as
+that one) are not held to the reserve.
 
 ## Producer state transfer slots
 

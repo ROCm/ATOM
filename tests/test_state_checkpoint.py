@@ -21,6 +21,7 @@ from conftest import MockConfig
 from test_state_offload_index import STALE
 
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+from atom.kv_transfer.disaggregation.pd_admission import DecodeGrowthReserve
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.block_manager import (
     AdmissionProbe,
@@ -3339,6 +3340,34 @@ class TestDemandDrivenCheckpoints:
         assert second.num_wanted_hit_blocks > hit, "and to want a further one"
         assert second.checkpoint_demand_pos == 0, "spent an image already spoken for"
         assert bm.checkpoint_funnel()["demands_declined_no_room"] == 1
+
+    @pytest.mark.parametrize("at_its_hit", [True, False])
+    def test_the_decode_reserve_counts_images_as_the_fit_check_does(self, at_its_hit):
+        """An image's units count as available, except those of one at the end of
+        the request's own prefix hit. The decode reserve must not count what the
+        fit check before it does not."""
+        bm = make_block_manager(demand_config(), state_runtime=BIG_IMAGE_RUNTIME)
+        run_prompt_on_the_ladder(bm, stateful_seq(PROMPT))
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        store = bm.paged_state_checkpoints.store
+        for cid in list(store._lru)[:-1]:
+            store._evict(cid)
+        assert len(store.records) == 1, "rested on one image"
+
+        prompt = CONTINUATION if at_its_hit else [t + 1000 for t in CONTINUATION]
+        second = stateful_seq(prompt)
+        reserve = DecodeGrowthReserve(bm, tokens=1, first_decode_tokens=1)
+        probe = AdmissionProbe()
+        bm.can_allocate(second, record=False, probe=probe)
+        assert (probe.num_cached_blocks > 0) is at_its_hit
+        need = probe.num_new_blocks + reserve.need(
+            second, bm.num_pool_blocks(len(second))
+        )
+        # One unit short of the request and its reserve: only that image's
+        # units could make up the difference.
+        bm.kv.reserve_units(bm.kv.num_free - (need - 1), ("live-kv", 0))
+        assert reserve.leaves_room(second, probe, 0) is not at_its_hit
 
     def test_a_demand_recorded_while_there_was_room_is_withdrawn_when_it_goes(self):
         """The gate is the store's question, so it has to be asked afresh.

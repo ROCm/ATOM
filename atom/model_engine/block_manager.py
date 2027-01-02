@@ -17,6 +17,7 @@ from weakref import WeakKeyDictionary
 import numpy as np
 
 from atom.config import Config, DCPConfig
+from atom.distributed.dcp_layout import get_dcp_local_seq_lens
 from atom.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
@@ -994,6 +995,16 @@ class BlockManager:
             count, protected_hash=protected_checkpoint_hash
         )
 
+    def has_room_past(self, probe: AdmissionProbe, count: int) -> bool:
+        """Whether `count` units stay available once `probe`'s request, and what
+        a walk took ahead of it, have theirs. As in `probe`'s own fit, an image
+        at the end of its hit does not count as available."""
+        hit = probe.num_cached_blocks
+        return self._has_page_units(
+            probe.num_new_blocks + self._num_walk_blocks + count,
+            probe.block_hashes[hit - 1] if hit > 0 else None,
+        )
+
     def _ensure_page_units(self, count: int) -> bool:
         if self.paged_state_checkpoints is None:
             if self.swa_checkpoints is not None:
@@ -1011,17 +1022,23 @@ class BlockManager:
         pool (`can_allocate`/`allocate`) or to reject a prompt as too large for
         it (`Scheduler._unschedulable_reason`).
         """
-        if self.dcp_world_size <= 1:
-            return (seq_len + self.block_size - 1) // self.block_size
-        from atom.distributed.dcp_layout import get_dcp_local_seq_lens
+        if self.dcp_world_size > 1:
+            seq_len = int(self._dcp_local_lens(np.array([seq_len]))[0])
+        return (seq_len + self.block_size - 1) // self.block_size
 
-        local_len = get_dcp_local_seq_lens(
-            np.array([seq_len]),
+    def num_pool_blocks_many(self, seq_lens: np.ndarray) -> np.ndarray:
+        """`num_pool_blocks` of each length in `seq_lens`, in one numpy pass."""
+        if self.dcp_world_size > 1:
+            seq_lens = self._dcp_local_lens(seq_lens)
+        return (seq_lens + self.block_size - 1) // self.block_size
+
+    def _dcp_local_lens(self, seq_lens: np.ndarray) -> np.ndarray:
+        return get_dcp_local_seq_lens(
+            seq_lens,
             self.dcp_world_size,
             self.dcp_rank,
             self.cp_kv_cache_interleave_size,
-        )[0]
-        return int((local_len + self.block_size - 1) // self.block_size)
+        )
 
     def draft_lookahead_blocks(self, seq_len: int) -> int:
         """Blocks past `num_pool_blocks(seq_len)` that `draft_lookahead` adds.

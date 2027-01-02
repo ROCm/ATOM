@@ -37,7 +37,11 @@ import numpy as np
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
-from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
+from atom.kv_transfer.disaggregation.pd_admission import (
+    DecodeGrowthPass,
+    DecodeGrowthReserve,
+    PdAdmissionController,
+)
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.kv_transfer.offload import _l1_stats
 from atom.metrics.scheduler import SchedulerMetrics
@@ -187,6 +191,9 @@ class AdmissionPass:
     # The walk's: whether tier lookups can detach on this server at all
     # (`Scheduler._lookup_detach_on`), read once per walk
     is_lookup_detach_on: bool = False
+    # Asked about each request that fits, before it is admitted; it counts the
+    # ones it lets in. None: what fits is admitted
+    reserve: DecodeGrowthPass | None = None
 
     @property
     def is_walk(self) -> bool:
@@ -1130,6 +1137,7 @@ class Scheduler:
     # whatever `ATOM_SCHED_RETAIN_WAITING_PREFIX` says.
     uses_waiting_retention = True
     pd_admission: PdAdmissionController | None = None
+    decode_reserve: DecodeGrowthReserve | None = None
     # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
     # once in `__init__`.
     prefill_order: ArrivalOrder = ARRIVAL_ORDER
@@ -1451,11 +1459,18 @@ class Scheduler:
         # `mtp_k` verify slots its handoff appends, then the reach past them
         # that `append_blocks_needed` sizes before the step runs, as decode does below.
         decode_reach = max(1 + self.mtp_k, self.draft_lookahead)
+        first_decode_tokens = 1 + self.mtp_k + decode_reach
         self.pd_admission = PdAdmissionController.from_config(
             config,
             self.kv_connector,
             self.block_manager,
-            first_decode_tokens=1 + self.mtp_k + decode_reach,
+            first_decode_tokens=first_decode_tokens,
+        )
+        self.decode_reserve = DecodeGrowthReserve.for_connector(
+            self.kv_connector,
+            self.block_manager,
+            self.pd_admission,
+            first_decode_tokens=first_decode_tokens,
         )
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
@@ -1849,7 +1864,7 @@ class Scheduler:
         arrival, or by the walk's gate check) can notice an expired
         admission. It does not foresee what Phase 2 learns only by admitting:
         a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
-        `pd_admission`'s check, an allocation that fails, a tier load (only
+        `pd_admission`'s byte budget, an allocation that fails, a tier load (only
         the connector's match can tell; such a request counts as a local
         prefill), an eviction (an earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
@@ -1880,6 +1895,8 @@ class Scheduler:
                     prefix_bypass_left=self._prefix_bypass_limit(),
                     stop_when_uncertain=stop_when_uncertain,
                     is_lookup_detach_on=self._lookup_detach_on(),
+                    reserve=self.decode_reserve
+                    and self.decode_reserve.begin_pass(self.running, is_walk=True),
                 )
                 admitted = admission.admitted
                 now = time.monotonic()
@@ -1983,7 +2000,8 @@ class Scheduler:
         (`admission_ready` can expire a chunked admission, which Phase 2 then
         rejects) and `shared_prefix_pending` (it starts the copy, as main's
         prefix walk does). Charges the lookup bypass bound
-        (`_spends_bypass`) and records an uncertain answer on `admission`."""
+        (`_spends_bypass`), records an uncertain answer on `admission`, and has
+        its `reserve` count a request it answers to admit."""
         charged_at_head = admission.has_bypass_charge and self._spends_bypass(seq)
         if charged_at_head:
             if admission.prefix_bypass_left == 0:
@@ -2182,6 +2200,13 @@ class Scheduler:
             return AdmissionDecision(AdmissionAction.BLOCKED, is_out_of_budget=True)
         if self._waits_below_resume(seq, start, chunk, resume):
             return AdmissionDecision(AdmissionAction.BLOCKED)
+        if admission.reserve is not None and not admission.reserve.admits(
+            seq,
+            hbm_probe,
+            needs_remote_load=bool(needs_remote_load),
+            is_idle=not (admission.num_running or admission.num_parked_remote_kv),
+        ):
+            return AdmissionDecision(AdmissionAction.STOP)
         return AdmissionDecision(
             AdmissionAction.ADMIT,
             start=start,
@@ -3800,6 +3825,8 @@ class Scheduler:
             prefix_bypass_left=self._prefix_bypass_limit(),
             skipped_waiting_requests=skipped_waiting_requests,
             is_no_prefill_only=no_prefill_only,
+            reserve=self.decode_reserve
+            and self.decode_reserve.begin_pass(self.running),
         )
 
         def park(seq: Sequence) -> None:
@@ -3901,9 +3928,7 @@ class Scheduler:
             # request deferred here must leave nothing committed.
             pd_plan = None
             if self.pd_admission is not None and needs_remote_load:
-                admitted, pd_plan = self.pd_admission.check(
-                    seq, hbm_probe, running=self.running
-                )
+                admitted, pd_plan = self.pd_admission.check(seq, hbm_probe)
                 if not admitted:
                     self.waiting.appendleft(seq)
                     break
@@ -7805,6 +7830,7 @@ class PrefillScheduler:
     can_recompute_prompts = False
     # P/D admission is decode-side policy; this prefill side has none.
     pd_admission: PdAdmissionController | None = None
+    decode_reserve: DecodeGrowthReserve | None = None
 
     def __init__(self, config: Config, disagg_cu_shm_name: str = ""):
         self.max_num_seqs = config.max_num_seqs
