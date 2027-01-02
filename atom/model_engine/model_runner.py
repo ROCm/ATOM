@@ -4759,7 +4759,8 @@ class ModelRunner:
 
     def set_pp_async_out(self) -> bool:
         """The last stage's engine loop runs: defer sampled ids from now on. Not with
-        a drafter that proposes, which reports its drafts with them."""
+        a drafter that proposes, which reports its drafts with them, and with one that
+        only writes its context only under ATOM_PP_LAST_STAGE_AHEAD."""
         self._pp_last_async_out = not hasattr(self, "drafter") or (
             self.drafter.context_kv_only and envs.ATOM_PP_LAST_STAGE_AHEAD
         )
