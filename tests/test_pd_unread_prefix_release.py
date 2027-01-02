@@ -297,60 +297,27 @@ def test_a_mooncake_scheduler_answers_from_its_send_claim(claimed):
     assert MooncakeConnectorScheduler.only_send_holds(connector, seq) is claimed
 
 
-def _pp_head(sched, relayed=(), pushed=()):
-    """A PP head over `sched`, one poll a list: what stage 0's runner relays
-    and what its send process pushes to the head's kv_status socket."""
+def test_an_unread_prefix_after_its_release_frees_nothing_twice():
+    """Stage 0's relay delivers a release, then a late unread prefix: the PP
+    head hands both to the scheduler, which frees each block once."""
+    sched = _scheduler()
+    pool = sched.block_manager.kv
+    start = pool.num_free
+    seq = _finished(sched)
+    table = list(seq.block_table)
+    relayed = [
+        KVConnectorOutput(finished_sending={seq.id}),
+        KVConnectorOutput(unread_prefix={seq.id: 2}),
+    ]
     head = object.__new__(PPEngineCoreProc)
     head.kv_transfer_enabled = True
     head.pp_size = 4
     head._pp_kv_aggregator = None
     head.scheduler = sched
-    relayed, pushed = list(relayed), list(pushed)
     head.runner_mgr = SimpleNamespace(
         call_func_with_aggregation=lambda name: relayed.pop(0) if relayed else None
     )
-    head.pp_transport = SimpleNamespace(
-        recv_kv_status=lambda timeout_ms: pushed.pop(0) if pushed else []
-    )
-    return head
-
-
-def test_the_pp_head_frees_on_the_send_process_s_pushes():
-    sched = _scheduler()
-    pool = sched.block_manager.kv
-    start = pool.num_free
-    seq = _finished(sched)
-    held = pool.num_free
-    head = _pp_head(
-        sched,
-        pushed=[
-            [(0, KVConnectorOutput(unread_prefix={seq.id: 2}))],
-            [(0, KVConnectorOutput(finished_sending={seq.id}))],
-        ],
-    )
-
-    head._poll_kv_transfer_progress()
-    assert pool.num_free == held + 2 and seq.id in sched.deferred_free_blocks
-
-    head._poll_kv_transfer_progress()
-    assert pool.num_free == start and pool.num_used == 0
-    assert seq.id not in sched.deferred_free_blocks
-
-
-@pytest.mark.parametrize("late", ["pushed", "relayed"])
-def test_an_unread_prefix_after_its_release_frees_nothing_twice(late):
-    sched = _scheduler()
-    pool = sched.block_manager.kv
-    start = pool.num_free
-    seq = _finished(sched)
-    table = list(seq.block_table)
-    unread = KVConnectorOutput(unread_prefix={seq.id: 2})
-    head = _pp_head(
-        sched,
-        relayed=[KVConnectorOutput(), unread] if late == "relayed" else [],
-        pushed=[[(0, KVConnectorOutput(finished_sending={seq.id}))]]
-        + ([[(0, unread)]] if late == "pushed" else []),
-    )
+    head.pp_transport = SimpleNamespace(recv_kv_status=lambda timeout_ms: [])
 
     head._poll_kv_transfer_progress()
     assert pool.num_free == start and pool.num_used == 0
@@ -358,27 +325,6 @@ def test_an_unread_prefix_after_its_release_frees_nothing_twice(late):
     head._poll_kv_transfer_progress()
     assert pool.num_free == start and pool.num_used == 0
     assert _refs(pool, table) == [0] * len(table)
-
-
-def test_a_release_both_pushed_and_relayed_frees_each_block_once():
-    sched = _scheduler()
-    pool = sched.block_manager.kv
-    start = pool.num_free
-    seq = _finished(sched)
-    table = list(seq.block_table)
-    release = KVConnectorOutput(finished_sending={seq.id})
-    head = _pp_head(
-        sched,
-        relayed=[release, KVConnectorOutput(finished_sending={seq.id})],
-        pushed=[[(0, release)], [(0, release)]],
-    )
-
-    head._poll_kv_transfer_progress()
-    head._poll_kv_transfer_progress()
-
-    assert pool.num_free == start and pool.num_used == 0
-    assert _refs(pool, table) == [0] * len(table)
-    assert not sched.kv_connector.sending
 
 
 def test_a_stage_0_report_frees_the_prefix_through_the_aggregator(monkeypatch):

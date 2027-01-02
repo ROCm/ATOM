@@ -41,7 +41,6 @@ from test_mha_landing import (  # noqa: F401 - host_gather, host_streams: autous
 from wait_helpers import WAIT_S, wait_until
 
 from atom.config import KVCacheTensor
-from atom.distributed.pp_transport import PPStageTransport
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.mooncake import send_process as sp
 from atom.kv_transfer.disaggregation.staging_config import staging_reserve_bytes
@@ -87,9 +86,7 @@ def minimax_config(
         tensor_parallel_size=1,
         decode_context_parallel_size=1,
         pipeline_parallel_size=pp_size,
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_rank=pp_rank, pp_kv_status_addr=""
-        ),
+        parallel_config=SimpleNamespace(pipeline_parallel_rank=pp_rank),
         kv_cache_block_size=block_size,
         dcp_config=SimpleNamespace(interleave_size=1),
         kv_transfer_config={
@@ -654,120 +651,6 @@ def test_the_send_process_reports_stage_0s_unread_prefix_once_every_rank_asked(
     with c._completion_lock:
         c._mark_done_sending("req-a")
     assert done == ["req-a"] and unread == [("req-a", 2)]
-
-
-@pytest.fixture
-def pp_head(tmp_path):
-    """The PP head's transport and its kv_status address."""
-    ctx = zmq.Context()
-    kv = f"ipc://{tmp_path}/kv"
-    meta = [f"ipc://{tmp_path}/meta{i}" for i in range(2)]
-    transport = PPStageTransport(
-        0, 2, meta, f"ipc://{tmp_path}/tok", kv_status_addr=kv, ctx=ctx
-    )
-    yield transport, kv
-    transport.close()
-    ctx.term()
-
-
-@pytest.mark.parametrize("head", ["listens", "full", "none"])
-def test_stage_0s_releases_go_to_the_pp_head_and_a_refused_one_to_the_stage(
-    spawnable, monkeypatch, pp_head, head
-):
-    """The real `child_main` pushes each unread prefix and release, in order, to
-    the PP head's kv_status socket; one the head's pipe refuses, or any without
-    a head, reaches the stage instead. A fault still stops the stage."""
-    child = children.releasing_to_a_full_head if head == "full" else children.releasing
-    monkeypatch.setattr(sp, "child_main", child)
-    transport, kv = pp_head
-    state = {"_cuda_device": 0, "pp_rank": 0}
-    addr = "" if head == "none" else kv
-    link = sp.StageLink(
-        sp.SendProcessSpec(state, b"", [], "pd-send-pp0", kv_status_addr=addr)
-    )
-    try:
-        link.saved({"xfer-a": 3, "xfer-b": 0})
-        pushed, done, unread = [], set(), {}
-
-        def took():
-            pushed.extend(transport.recv_kv_status(timeout_ms=10))
-            released, prefixes = link.poll_releases_and_unread()
-            done.update(released)
-            unread.update(prefixes)
-            return len(pushed) == 4 or len(done) == 2
-
-        wait_until(took, "the reports")
-        if head == "listens":
-            assert [(r, o.unread_prefix, o.finished_sending) for r, o in pushed] == [
-                (0, {"xfer-a": 3}, set()),
-                (0, {}, {"xfer-a"}),
-                (0, {"xfer-b": 0}, set()),
-                (0, {}, {"xfer-b"}),
-            ]
-            assert (done, unread) == (set(), {})
-        else:
-            assert pushed == []
-            assert (done, unread) == ({"xfer-a", "xfer-b"}, {"xfer-a": 3, "xfer-b": 0})
-        link.saved({})  # ends the listener
-        with pytest.raises(RuntimeError, match="pd-send-pp0 failed: write listener"):
-            wait_until(
-                lambda: link.poll_releases_and_unread() and False, "the child's fault"
-            )
-    finally:
-        link.proc.kill()
-
-
-def test_a_pushing_send_process_that_dies_still_stops_the_stage(
-    spawnable, monkeypatch, pp_head
-):
-    """Nothing comes over the stage's pipe while the child pushes; its exit is
-    still seen at the stage's next poll."""
-    monkeypatch.setattr(sp, "child_main", children.releasing)
-    transport, kv = pp_head
-    state = {"_cuda_device": 0, "pp_rank": 0}
-    link = sp.StageLink(
-        sp.SendProcessSpec(state, b"", [], "pd-send-pp0", kv_status_addr=kv)
-    )
-    try:
-        link.saved({"xfer-a": 3})
-        pushed = []
-
-        def took_both():
-            pushed.extend(transport.recv_kv_status(timeout_ms=10))
-            return len(pushed) == 2
-
-        wait_until(took_both, "both pushes")
-        assert link.poll_releases_and_unread() == (set(), {})
-        link.proc.kill()
-        link.proc.join(10)
-        with pytest.raises(RuntimeError, match=r"pd-send-pp0 exited \(-9\)"):
-            link.poll_releases_and_unread()
-    finally:
-        link.proc.kill()
-
-
-@pytest.mark.parametrize(
-    ("pp_rank", "tp", "pcp", "addr", "pushes"),
-    [
-        (0, 1, 1, "ipc://kv", True),
-        (3, 1, 1, "ipc://kv", False),
-        (0, 2, 1, "ipc://kv", False),
-        (0, 1, 2, "ipc://kv", False),
-        (0, 1, 1, "", False),
-    ],
-    ids=["stage-0", "stage-3", "tp2", "pcp2", "no-pp-head"],
-)
-def test_only_a_one_rank_stage_0_pushes_to_the_pp_head(pp_rank, tp, pcp, addr, pushes):
-    """Only stage 0 hears releases, and a stage of several ranks reports through
-    the head's poll, which takes every rank's answer first."""
-    config = SimpleNamespace(
-        tensor_parallel_size=tp,
-        prefill_context_parallel_size=pcp,
-        parallel_config=SimpleNamespace(
-            pipeline_parallel_rank=pp_rank, pp_kv_status_addr=addr
-        ),
-    )
-    assert sp.head_push_addr(config) == ("ipc://kv" if pushes else "")
 
 
 # ---- T4: the pool's views across the process boundary ----

@@ -431,8 +431,7 @@ class PPEngineCoreProc(EngineCore):
 
         For non-offload fields (finished_sending, finished_recving, etc.) the
         head's own TP-aggregated output goes directly to the scheduler — those
-        are handled by mooncake's own PP-aware side-channel — and so do the
-        releases and unread prefixes stage 0's send process pushes.
+        are handled by mooncake's own PP-aware side-channel.
 
         For offload fields (finished_loading, failed_loading, finished_saving)
         the head's output is fed into :class:`PPKVAggregator` together with
@@ -461,23 +460,17 @@ class PPEngineCoreProc(EngineCore):
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
         if kvoutput is None:
             kvoutput = KVConnectorOutput()
-        pp_messages = self.pp_transport.recv_kv_status(timeout_ms=0)
 
         # Mooncake's send already has PP-wide completion semantics. Report it
         # independently of saves: the scheduler owns the joint release barrier,
         # including suffix saves that have not been dispatched yet.
         non_offload = KVConnectorOutput(
-            finished_sending=set(kvoutput.finished_sending),
+            finished_sending=kvoutput.finished_sending,
             finished_recving=kvoutput.finished_recving,
             failed_recving=kvoutput.failed_recving,
             received_handoffs=kvoutput.received_handoffs,
-            unread_prefix=dict(kvoutput.unread_prefix),
+            unread_prefix=kvoutput.unread_prefix,
         )
-        for pp_rank, stage_output in pp_messages:
-            # Stage 0's send process pushes these as they happen (send_process.py).
-            if pp_rank == 0:
-                non_offload.finished_sending |= stage_output.finished_sending
-                non_offload.unread_prefix.update(stage_output.unread_prefix)
         if not non_offload.is_empty():
             self.scheduler._update_from_kv_xfer_finished(non_offload)
 
@@ -493,6 +486,7 @@ class PPEngineCoreProc(EngineCore):
             # does not early-return and strand them.
             or kvoutput.connector_completions
         )
+        pp_messages = self.pp_transport.recv_kv_status(timeout_ms=0)
 
         if not has_offload and not pp_messages:
             return
