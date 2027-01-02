@@ -2,9 +2,11 @@
 //! worker of one rank) is followed from its registration to its removal, at the endpoint
 //! the worker reports for the rank: at `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it
 //! too), or, an ATOM gRPC worker, in its GetServerInfo. The rank reads meanwhile the store
-//! it reports offloading to. A worker of several ranks that is registered as one worker
-//! (its pool is left out of `--dp-aware-pools`, or the router is not DP-aware) has none of
-//! them followed: one worker follows one rank.
+//! it reports offloading to. A worker reads every store declared to the router that names
+//! it from its registration on, whether its KV events are followed or not. A
+//! worker of several ranks that is registered as one worker (its pool is left out of
+//! `--dp-aware-pools`, or the router is not DP-aware) has none of them followed: one worker
+//! follows one rank.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -19,6 +21,7 @@ use crate::{
         ConnectionMode, Worker,
     },
     kv_events::{source, KvEventSource},
+    kv_storage::StorageSources,
     routers::grpc::engine::atom::{pair::atom_client, server_info_within},
 };
 
@@ -53,6 +56,13 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers".to_string()))?;
         for worker in workers {
             monitor.register(worker.url());
+            // Registered again under another model, a worker reads no store of the model
+            // it served before, whatever the steps below come to. It reads the declared
+            // stores that name it from here on, whatever they come to as well.
+            if let Some(storage) = &app_context.kv_storage {
+                storage.leave_other_models(worker.url(), worker.model_id());
+                join_declared(storage, worker);
+            }
         }
         let Some(first) = workers.first() else {
             return Ok(StepResult::Skip);
@@ -74,9 +84,11 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             }
         })?;
         // The answer is all the ranks read now: a store it leaves out is no longer theirs.
+        // A declared store is theirs by its patterns.
         if let Some(storage) = &app_context.kv_storage {
             for worker in workers {
                 storage.remove(worker.url());
+                join_declared(storage, worker);
             }
         }
         if sources.is_empty() {
@@ -116,10 +128,12 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
                 Some((&rank, source)) => {
                     let pool = worker.worker_type().as_str();
                     monitor.attach(worker.url(), worker.model_id(), pool, rank, source.clone());
-                    if let (Some(storage), Some(offload)) =
-                        (&app_context.kv_storage, &source.offload)
-                    {
-                        storage.add(worker.url(), worker.model_id(), offload);
+                    if let Some(storage) = &app_context.kv_storage {
+                        if let Some(offload) = &source.offload {
+                            storage.add(worker.url(), worker.model_id(), offload);
+                            // The report made it a reader of no store but the one it names.
+                            join_declared(storage, worker);
+                        }
                     }
                 }
                 None => warn!(
@@ -131,6 +145,13 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         }
         Ok(StepResult::Success)
     }
+}
+
+/// Makes `worker` a reader of the declared stores of its model that name it. A pattern
+/// names a rank by its own URL only for a DP-aware worker: another is registered as one.
+fn join_declared(storage: &StorageSources, worker: &Arc<dyn Worker>) {
+    let rank = worker.dp_rank().filter(|_| worker.is_dp_aware());
+    storage.join_rank(worker.url(), rank, worker.model_id());
 }
 
 /// Every rank's source as `worker`'s instance reports them: at `/kv_event_sources` over

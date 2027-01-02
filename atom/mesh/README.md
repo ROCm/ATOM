@@ -438,7 +438,7 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 | `POST` | `/flush_cache` | Flush cache across HTTP workers |
 | `GET` | `/get_loads` | Sample current worker loads |
 | `GET` | `/kv_events/sources` | With `--kv-events`: each followed worker rank's KV event stream and what it carried. A worker not followed, as with the engine's KV events off (`ATOM_KV_EVENTS_ENABLE`) or sources that cannot be read, has no row, as if not registered; the log says why |
-| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port`: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0 |
+| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to and each store declared with `--kv-storage-source`, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port` or at the declared admin URL: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0 |
 
 ## Load balancing
 
@@ -509,6 +509,43 @@ one of a LoRA adapter, names none. `/kv_events/sources` shows it as
 Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
 server that names no kinds. A rank that starts over, after a restart, a lost connection
 or lost batches, names it anew.
+
+A store the engines share is not followed by events. ATOM reports its Mooncake Store
+at `/kv_event_sources`. A vLLM engine does not report the store of its Mooncake Store
+connector, so the router is told of it with `--kv-storage-source`, once per store:
+
+```bash
+atomesh launch --backend vllm --kv-events --kv-storage-source \
+  '{"id": "p-store", "model": "<served model name>",
+    "backend": {"mooncake_admin": ["http://<master host>:<master --metrics_port>"]},
+    "key_rule": {"vllm_block": {"key_prefix": "<model dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>",
+                                "hash_algo": "sha256", "seed": "<PYTHONHASHSEED>",
+                                "hash_block_size": <h>, "block_size": <b>}},
+    "readers": ["http://<prefill host>:*"]}' ...
+```
+
+The key rule is the engines': `key_prefix` is a key of the connector up to its last `@`
+(`[<cache_prefix>@]<model dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>`, `<model dir>`
+the last component of the model's path and `<n>` the stored group's number among those
+the connector stores), `hash_algo` is `--prefix-caching-hash-algo` (`sha256`, vLLM's
+default, or `sha256_cbor`), `seed` the engines' `PYTHONHASHSEED` (leave it out where they
+set none), `block_size` the stored group's block size and `hash_block_size` the engine's
+hash block size: the same for a model with one KV cache group that sets no
+`prefix_match_unit`; with several groups, the size vLLM resolves from them. DeepSeek-V4.1
+with vLLM's defaults caches the prefix of one group, the fifth of its six: blocks and
+hash blocks of 128 tokens, and `group:0` in its keys. `num_lookahead_tokens`, 0 by
+default, is vLLM's `num_hash_lookahead_tokens`, where the revision has one. `readers`
+lists the workers that read the store, by URL, `*` standing for any run of characters; a
+rank of a DP-aware worker is named by
+the worker's URL or by its own, `<url>@<rank>`. A worker of `model` that they name reads
+the store from its registration on, whether its KV events are followed or not; one they
+name that is registered under another model does not. An admin URL carries no
+space, user, password, query or fragment, and `key_prefix` no comma: the admin service
+is asked for `keys=k1,k2`, without credentials, and a source that has one of them is
+refused at startup.
+`/kv_storage/sources` shows a declared store, the workers that read it and what its
+admin services answer. The router does not look a prompt up in a declared store: it
+counts for nothing in routing.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
