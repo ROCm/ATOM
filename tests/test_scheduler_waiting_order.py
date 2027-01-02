@@ -519,13 +519,14 @@ def test_a_prefill_server_runs_the_sort_without_the_reserve():
 
 
 def test_refuses_an_age_the_connector_would_not_wait_for():
-    leaf = {"kv_connector": "mooncake", "chunked_admission_timeout_s": 20}
-    kv = {
-        "kv_connector": "multi",
-        "connectors": [{"kv_connector": "multi", "connectors": [leaf]}],
-    }
+    leaf = {"kv_connector": "mooncake"}
+    other = {**leaf, "enable_chunked_transfer": True}  # waits the default, 300 s
+    kv = {"kv_connector": "multi", "connectors": [other, leaf]}
+    _choose(299, 0, kv_transfer_config=kv)
+    with pytest.raises(ValueError, match="below chunked_admission_timeout_s .300."):
+        _choose(300, 0, kv_transfer_config=kv)
+    leaf["chunked_admission_timeout_s"] = 20
     _choose(20, 0, kv_transfer_config=kv)  # no deadline without chunked transfer
     leaf["enable_chunked_transfer"] = True
-    _choose(19, 0, kv_transfer_config=kv)
     with pytest.raises(ValueError, match="below chunked_admission_timeout_s .20."):
         _choose(20, 0, kv_transfer_config=kv)

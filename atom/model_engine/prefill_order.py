@@ -544,25 +544,19 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # has been written or run for it.
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
-        from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-        from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            chunked_admission_timeouts,
+            pd_roles,
+        )
 
+        timeout_s = min(chunked_admission_timeouts(config), default=math.inf)
+        if age_s >= timeout_s:
+            raise ValueError(
+                f"ATOM_SCHED_SHORTEST_FIRST_AGE_S ({age_s:g}) must be below "
+                f"chunked_admission_timeout_s ({timeout_s:g}): the connector "
+                "would abort a long prompt before the sort lets it pass"
+            )
         roles = pd_roles(config)
-        for name, leaf in KVConnectorFactory.leaf_connectors(config) or ():
-            connector = leaf.kv_transfer_config
-            timeout_s = float(connector.get("chunked_admission_timeout_s", 300))
-            # Not for early handoff alone: its requests wait without a deadline.
-            if (
-                name == "mooncake"
-                and roles.producer
-                and connector.get("enable_chunked_transfer")
-                and age_s >= timeout_s
-            ):
-                raise ValueError(
-                    f"ATOM_SCHED_SHORTEST_FIRST_AGE_S ({age_s:g}) must be below "
-                    f"chunked_admission_timeout_s ({timeout_s:g}): the connector "
-                    "would abort a long prompt before the sort lets it pass"
-                )
         if config.parallel_config.data_parallel_size > 1:
             # The sort runs before the delayer reads the queue, so it would
             # change what a rank reports to the group.
