@@ -8,7 +8,7 @@ use prost_types::value::Kind;
 use crate::{
     app_context::AppContext,
     core::prepare_pool::PrepareHandle,
-    routers::ingress::{DpRankBody, IngressRouting},
+    routers::ingress::{DpRankBody, IngressRouting, RoutingTokens},
 };
 
 use super::{core, error::ProcessingError, pb};
@@ -28,7 +28,7 @@ pub(super) struct RequestEnvelope {
 
 pub(super) struct RoutingInput {
     pub metadata: InferenceMetadata,
-    pub tokens: Option<Vec<u32>>,
+    pub tokens: Option<RoutingTokens>,
     pub state_reference: bool,
     pub dp_rank_body: Option<DpRankBody>,
 }
