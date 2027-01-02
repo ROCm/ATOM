@@ -2189,10 +2189,7 @@ class BlockManager:
         caller retries the request a pass later.
         """
         if self.enable_prefix_caching:
-            decision = self._joint_kv_boundary(
-                seq, probe.num_cached_blocks, probe.block_hashes
-            )
-            decision = self._fit_joint(decision, probe)
+            decision = self._admission_joint(seq, probe)
             if (
                 defer_unverified
                 and self.state_offload is not None
@@ -2205,6 +2202,28 @@ class BlockManager:
                 return False
             self._commit_joint_boundary(seq, decision)
         return True
+
+    def _admission_joint(
+        self, seq: Sequence, probe: AdmissionProbe
+    ) -> JointBoundaryDecision:
+        """The joint boundary an admission at `probe` takes. Commits nothing."""
+        return self._fit_joint(
+            self._joint_kv_boundary(seq, probe.num_cached_blocks, probe.block_hashes),
+            probe,
+        )
+
+    def loads_from_state_offload(self, seq: Sequence, probe: AdmissionProbe) -> bool:
+        """Whether an admission of `seq` at `probe` would load from the state
+        offload: up to a joint boundary, or a state HBM does not hold. Commits
+        nothing."""
+        decision = self._admission_joint(seq, probe)
+        return (
+            decision.skip_reason is None
+            or self._resume_hash_off_hbm(
+                seq, probe.num_cached_blocks, probe.block_hashes, decision
+            )
+            != -1
+        )
 
     def _resume_hash_off_hbm(
         self,
@@ -2889,8 +2908,8 @@ class BlockManager:
 
     def cancel_state_load(self, seq: Sequence) -> bool:
         """Withdraw a load requested this pass, before anything was issued.
-        Only legal before `take_state_loads` handed it over; afterwards the
-        bytes are on their way and the slot must be held. The boundary is
+        Only legal before `take_state_loads` or `take_state_loads_of` handed it
+        over; afterwards the bytes are on their way and the slot must be held. The boundary is
         disowned exactly as `allocate` would have -- including privatising the
         claimed prefix (finding #2) so the recompute cannot tear a shared
         decode.
@@ -3132,6 +3151,13 @@ class BlockManager:
             return []
         out, self._state_loads = self._state_loads, []
         return out
+
+    def take_state_loads_of(self, req_ids: set) -> list[tuple]:
+        """`take_state_loads` for the requests `req_ids` alone, whose KV legs
+        leave in the metadata being built."""
+        taken = [entry for entry in self._state_loads if entry[0] in req_ids]
+        self._state_loads = [e for e in self._state_loads if e[0] not in req_ids]
+        return taken
 
     def _chain_parent_hash(self, seq: Sequence, start: int) -> int | None:
         """Return the chained hash of block ``start - 1``, or ``None`` on a gap.

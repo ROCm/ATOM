@@ -17,10 +17,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
+    BLOCK,
     CHUNK,
+    MASTER,
     _config,
+    _seq,
     aiter_arch,
     cluster,
+    scheduler_clock,
 )
 from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
     LAYOUT_ID,
@@ -28,16 +32,20 @@ from test_mooncake_store_state_tier import (  # noqa: F401  # fixtures
     _store_kvc,
     k3_worker,
 )
+from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.page_region import page_region
 from atom.kv_transfer.disaggregation.types import KVTransferRegion, KVTransferTensors
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload import muse_swa
 from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
 from atom.kv_transfer.offload.hybrid.dsv4.codec import DSV4PageSlotCodec
 from atom.kv_transfer.offload.kv_store.layouts import (
     DENSE_CODEC_ID,
     MUSE_STATE_CODEC_ID,
 )
+from atom.kv_transfer.offload.kv_store.scheduler import prompt_chunk_hashes
+from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mooncake_store import keys
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_tier
 from atom.kv_transfer.offload.mooncake_store.config import (
@@ -306,3 +314,259 @@ def test_an_image_another_process_stored_is_found_only_whole():
     # Every holder has hash 11's part, but rank 3 never stored 22's: 22 is no hit.
     assert probe.present(hashes, [1] * 4 + [1, 1, 1, 0]) == [11]
     assert probe.present(hashes, [0] * 8) == []
+
+
+def _bind(scheduler):
+    spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=())
+    scheduler.bind_block_manager(
+        SimpleNamespace(
+            swa=object(),
+            swa_checkpoints=None,
+            paged_state_checkpoints=SimpleNamespace(store=SimpleNamespace(spec=spec)),
+            state_offload=state_offload.StateOffloadIndex(),
+            hash_block_size=BLOCK,
+        )
+    )
+
+
+def test_the_bound_lookup_asks_for_the_last_known_tail_and_none_being_saved(
+    cluster, monkeypatch
+):
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        tails = [scheduler._digest(hashes, CHUNK * n) for n in range(1, 6)]
+        scheduler._swa_tails.update({tails[0]: 0.0, tails[1]: 0.0})
+        scheduler._swa_inflight.add(tails[3])
+        backend = scheduler._lookup_client.backend
+        asked, _ = backend.window_probe.keys(hashes, 5)
+        assert asked == [tails[1], tails[2], tails[4]]
+        # Only the tails it did not know count as found.
+        monkeypatch.setattr(backend, "take_found_windows", lambda _sid: asked)
+        scheduler._adopt_found_tails(seq)
+        assert scheduler.swa_stats["tail_found"] == 2
+        assert set(scheduler._swa_tails) == {*tails} - {tails[3]}
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("ends", ["before", "during", "after"])
+def test_what_a_lookup_leased_is_forgotten_with_a_request_never_matched(
+    cluster, monkeypatch, ends
+):
+    """Aborted in the queue: while its arrival lookup waits for a renewal to give
+    the Store client back, during the lookup, or after its answer."""
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        client = scheduler._lookup_client
+        tail = client.backend.window_probe.tail(scheduler._digest(hashes, CHUNK))
+        held = [*tail, *keys.chunk_keys(scheduler._namespace, 0, 2, hashes, 0, 5)]
+        held += keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 0, 5)
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(held, b""))
+        lookup = client.backend.lookup
+
+        def answer(seq, lookup_id):
+            hit = lookup(seq, lookup_id)
+            assert client.backend.leased_beside(lookup_id)
+            if ends == "during":
+                scheduler.request_finished(seq)
+            return hit
+
+        monkeypatch.setattr(client.backend, "lookup", answer)
+        with client.backend_slot.take(renewal=True):
+            assert client.submit(seq, "1")
+            query = client.pending["1"]
+            wait_until(query.running, "the lookup waits for the client")
+            if ends == "before":
+                scheduler.request_finished(seq)
+        assert query.result(WAIT_S) == 40
+        if ends == "after":
+            scheduler.request_finished(seq)
+        assert not client.backend._leased_beside
+        assert client.query_started("1") is None
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("second_finds_it", [False, True])
+def test_a_later_lookup_replaces_what_an_earlier_one_leased(
+    cluster, monkeypatch, second_finds_it
+):
+    """A preempted request is looked up again under its id."""
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        backend = scheduler._lookup_client.backend
+        digest = scheduler._digest(hashes, CHUNK)
+        tail = backend.window_probe.tail(digest)
+        held = keys.chunk_keys(scheduler._namespace, 0, 2, hashes, 0, 5)
+        held += keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 0, 5)
+        objects = cluster.objects.setdefault(MASTER, {})
+        objects.update(dict.fromkeys([*held, *tail], b""))
+        backend.lookup(seq, "1")
+        assert backend.leased_beside("1") == {digest}
+        if not second_finds_it:
+            del objects[tail[0]]
+        backend.lookup(seq, "1")
+        assert backend.leased_beside("1") == ({digest} if second_finds_it else set())
+    finally:
+        scheduler.close()
+
+
+def test_a_load_that_reads_no_tail_renews_none(cluster, monkeypatch):
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        digest = scheduler._digest(prompt_chunk_hashes(seq, CHUNK), 2 * CHUNK)
+        load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=2 * CHUNK)
+        assert scheduler._keys_beside_chunks(seq, load) == []
+        scheduler._swa_tails[digest] = 0.0
+        tail = scheduler._lookup_client.backend.window_probe.tail(digest)
+        assert scheduler._keys_beside_chunks(seq, load) == list(tail) != []
+        nothing = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=0)
+        assert scheduler._keys_beside_chunks(seq, nothing) == []
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("async_renew", [False, True])
+@pytest.mark.parametrize("resumes_at_the_last", [True, False])
+def test_a_fresh_hit_is_renewed_when_its_lookup_did_not_lease_its_tail(
+    cluster, monkeypatch, scheduler_clock, resumes_at_the_last, async_renew
+):
+    """The lookup asks for the last of the tails the engine knows. A hit that ends
+    before it resumes at an older one, so the load renews what it reads as an older
+    hit does: once, also when the hit gets old while an asynchronous renewal runs."""
+    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", str(int(async_renew)))
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: True)
+    monkeypatch.delenv("ATOM_STORE_COEVICT_ORPHANS", raising=False)
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = muse_swa.MuseSwaScheduler(
+        _muse(ring=False, tp=2, kv_transfer_config=kvc)
+    )
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        backend = scheduler._lookup_client.backend
+        tails = {n: scheduler._digest(hashes, CHUNK * n) for n in (2, 4)}
+        scheduler._swa_tails.update({tails[2]: 0.0, tails[4]: 0.0})
+        held = keys.chunk_keys(scheduler._namespace, 0, 2, hashes, 0, 5)
+        held += keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 0, 5)
+        if not resumes_at_the_last:  # one rank lost the fourth chunk
+            held.remove(keys.chunk_keys(scheduler._namespace, 1, 2, hashes, 3, 4)[0])
+        for tail in tails.values():
+            held += backend.window_probe.tail(tail)
+        cluster.objects.setdefault(MASTER, {}).update(dict.fromkeys(held, b""))
+        scheduler._lookup_starting("1")
+        hit = backend.lookup(seq, "1")
+        assert hit == (5 if resumes_at_the_last else 3) * CHUNK
+        scheduler._lookup_results["1"] = (seq, hit)
+        boundary = scheduler._swa_hit_cap(seq, hit)
+        assert boundary == (4 if resumes_at_the_last else 2) * CHUNK
+        store = cluster.stores[-1]
+        before = len(store.calls)
+
+        load = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=boundary)
+        if async_renew:  # never waits on this thread
+            monkeypatch.setattr(scheduler._lookup_client, "_renew_now", None)
+            with scheduler._lookup_client.backend_slot.take():
+                goes_out = scheduler._ensure_lookup_pin(seq, "1", load) is True
+                assert goes_out == resumes_at_the_last
+            if not goes_out:
+                scheduler_clock.now += 2.0
+        wait_until(
+            lambda: scheduler._ensure_lookup_pin(seq, "1", load) is True, "the renewal"
+        )
+
+        asked = [c[1] for c in store.calls[before:] if c[0] == "exists"]
+        want = [keys.STORE_TAINT_KEY]
+        for rank in range(2):
+            want += keys.chunk_keys(scheduler._namespace, rank, 2, hashes, 0, 2)
+        want += backend.window_probe.tail(tails[2])
+        assert asked == ([] if resumes_at_the_last else [want])
+        # What the lookup leased is remembered for its request only.
+        assert backend.leased_beside("1") == {tails[4]}
+        scheduler._clear_pending_load("1")
+        assert not backend._leased_beside
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize(
+    "scheduler_class, async_renew, hybrid",
+    [
+        (muse_swa.MuseSwaScheduler, False, True),
+        (muse_swa.MuseSwaScheduler, True, True),
+        (muse_swa.MuseSwaStateScheduler, False, True),
+        (muse_swa.MuseSwaScheduler, False, False),
+    ],
+)
+def test_a_loads_renewal_asks_for_its_window_tail_too(
+    cluster, monkeypatch, scheduler_class, async_renew, hybrid
+):
+    """Every rank's first object of the tail at the load's boundary, in the RPC that
+    renews the chunks, and the ring's image where the load has one. Without the
+    hybrid layout there is no tail."""
+    monkeypatch.setattr(muse_swa, "swa_hybrid_enabled", lambda _config: hybrid)
+    monkeypatch.setenv("ATOM_STORE_ASYNC_RENEW", str(int(async_renew)))
+    ring = scheduler_class is muse_swa.MuseSwaStateScheduler
+    kvc = _config().kv_transfer_config  # 8-token chunks
+    scheduler = scheduler_class(_muse(ring=ring, tp=2, kv_transfer_config=kvc))
+    try:
+        _bind(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=123 if ring else -1)
+        hashes = prompt_chunk_hashes(seq, CHUNK)
+        namespace = scheduler._namespace
+        want = [
+            key
+            for rank in range(2)
+            for key in keys.chunk_keys(namespace, rank, 2, hashes, 1, 4)
+        ]
+        digest = hashes[3 * keys.DIGEST_BYTES : 4 * keys.DIGEST_BYTES]
+        if hybrid:
+            scheduler._swa_tails[digest] = 0.0
+            want += [
+                muse_swa.tail_keys(namespace, rank, 2, digest, 1)[0]
+                for rank in range(2)
+            ]
+        if ring:
+            want += [
+                store_tier.state_key_prefixes(namespace, rank, 2, LAYOUT_ID)[0]
+                + f"/{123:016x}"
+                for rank in range(2)
+            ]
+        # Chunks 1-3: the boundary is token 32.
+        load = LoadSpec(hbm_cached_tokens=CHUNK, lmcache_cached_tokens=4 * CHUNK)
+
+        wait_until(lambda: scheduler._ensure_lookup_pin(seq, "1", load), "the renewal")
+
+        asked = [c[1] for st in cluster.stores for c in st.calls if c[0] == "exists"]
+        assert [rpc for rpc in asked if rpc[1:]] == [[keys.STORE_TAINT_KEY, *want]]
+    finally:
+        scheduler.close()

@@ -336,26 +336,6 @@ class OffloadExecutor(ThreadPoolExecutor):
         return job
 
 
-class LoadExecutor(OffloadExecutor):
-    """The load pool: every job rings the KV progress doorbell when it ends
-    (where the worker's engine serves one, `progress_doorbell.connect`; an
-    `OffloadExecutor` otherwise).
-
-    A load job records its terminal result (`_done_load` / `_failed_load`)
-    before it returns, so the ring follows the record; `get_finished` rearms
-    the doorbell before it drains them.
-    """
-
-    def submit(self, fn, /, *args, **kwargs):
-        future = super().submit(fn, *args, **kwargs)
-        future.add_done_callback(_ring_kv_progress)
-        return future
-
-
-def _ring_kv_progress(_future) -> None:
-    progress_doorbell.ring()
-
-
 class OffloadWorkerMixin:
     """Executor plumbing + completion reporting shared by offload workers.
 
@@ -421,11 +401,8 @@ class OffloadWorkerMixin:
         )
         # The engine decided whether rings are consumed (`progress_doorbell.serve`):
         # its channel's address, or None.
-        if progress_doorbell.connect(config.kv_progress_doorbell_addr):
-            load_pool = LoadExecutor
-        else:
-            load_pool = OffloadExecutor
-        self._load_executor = load_pool(
+        progress_doorbell.connect(config.kv_progress_doorbell_addr)
+        self._load_executor = OffloadExecutor(
             max_workers=n_load,
             thread_name_prefix=f"{thread_name_prefix}-load",
             initializer=one_omp_thread,
@@ -618,6 +595,7 @@ class OffloadWorkerMixin:
                 with self._lock:
                     self._failed_load.add(self._load_completion_id(req))
                     self._record_load_error_blocks(req)
+                progress_doorbell.ring()
             else:
                 # Layouts with a richer success/failure protocol override this
                 # hook.  Legacy layouts still report a terminal save so a

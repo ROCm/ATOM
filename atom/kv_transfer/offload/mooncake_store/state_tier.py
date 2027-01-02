@@ -124,7 +124,11 @@ class StoreImageProbe:
         # runs on the lookup thread.
         chain = chained_block_hashes(seq.token_ids, hbs, 0, last, seq.cache_seed)
         hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
-        return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
+        return hashes, [key for h in hashes for key in self.image_keys(h)]
+
+    def image_keys(self, h: int) -> list[str]:
+        """Every holder's key of the image at prefix hash ``h``."""
+        return [_image_key(p, h) for p in self._prefixes]
 
     def present(self, hashes: list[int], codes: list) -> list[int]:
         """The hashes every holder's key is present for."""
@@ -681,13 +685,23 @@ class MooncakeStoreStateConnector(
         )
 
 
+class _StateEarlyLoad:
+    """`supports_early_load` off ATOM_STORE_STATE_EARLY_LOAD, readable on the class
+    too: `KVConnectorFactory.loads_early` decides before a connector is built."""
+
+    def __get__(self, _scheduler, _cls) -> bool:
+        return envs.ATOM_STORE_STATE_EARLY_LOAD
+
+
 class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadScheduler):
     """The state tier over the Store's chunked KV scheduling."""
 
     # `multi` routes the state face to the sub that says it hosts the tier.
     has_state_tier = True
-    # Neither has run under a joint KV-and-state load.
-    supports_early_load = False
+    # An early joint load's legs leave in one metadata, as admission's do
+    # (`_take_state_loads_of_kv_legs`); the workers' joint park holds the request.
+    supports_early_load = _StateEarlyLoad()
+    # Has not run under a joint KV-and-state load.
     _supports_early_block_release = False
     # A parked renewal would hold the KV leg while the state leg lands.
     supports_async_renew = False
@@ -763,6 +777,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
 
     def build_connector_meta(self):
         meta = super().build_connector_meta()
+        if meta.state_loads:
+            self._renew_lone_images(meta)
         policy = self._superseded
         if policy is not None:
             meta.state_removes = policy.take_removes()
@@ -832,6 +848,28 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         self._lookup_client.backend.image_probe = probe
         if self._superseded is not None:
             probe.skip = self._superseded.retired
+
+    def _keys_beside_chunks(self, seq, spec, leased=()) -> list[str]:
+        """The joint load's image: only its lookup's or last touch's lease kept it
+        from eviction while the request waited for blocks, as with the chunks."""
+        keys = super()._keys_beside_chunks(seq, spec, leased)
+        h = seq.offload_joint.load_hash
+        if h != -1 and h not in leased:
+            keys += self._lookup_client.backend.image_probe.image_keys(h)
+        return keys
+
+    def _renew_lone_images(self, meta) -> None:
+        """Renew the images of the state loads in `meta` that have no KV leg, whose
+        renewal would ask for them: HBM still holds the KV."""
+        kv_legs = self._kv_legs(meta)
+        keys = [
+            key
+            for req_id, h, _slot in meta.state_loads
+            if req_id not in kv_legs
+            for key in self._lookup_client.backend.image_probe.image_keys(h)
+        ]
+        if keys:
+            self._lookup_client.renew_images(keys)
 
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)

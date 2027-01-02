@@ -24,12 +24,11 @@ from test_offload_load_fence import (
 )
 from wait_helpers import WAIT_S
 
-from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     StateStoreOperationId,
 )
-from atom.kv_transfer.offload._offload_common import LoadExecutor, OffloadExecutor
+from atom.kv_transfer.offload._offload_common import OffloadExecutor
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     STATE_INDEX_CHANNEL,
@@ -40,32 +39,18 @@ from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.plugin.vllm.kv_transfer.kda_state import KdaLoad, KdaStateTier, KdaStore
 
 
-@pytest.fixture
-def rings():
-    """One entry per ring of the doorbell."""
-    seen = []
-    progress_doorbell.install(lambda: seen.append(1), coalesce=False)
-    yield seen
-    progress_doorbell.install(None)
-
-
-@pytest.mark.parametrize("pool_class", [OffloadExecutor, LoadExecutor])
-def test_a_job_whose_submit_raised_never_runs(pool_class, rings, refuse_next_thread):
+def test_a_job_whose_submit_raised_never_runs(refuse_next_thread):
     ran = []
-    with pool_class(max_workers=1) as pool:
+    with OffloadExecutor(max_workers=1) as pool:
         refuse_next_thread()
         with pytest.raises(RuntimeError, match="can't start new thread"):
             pool.submit(ran.append, "refused")
         assert pool._work_queue.qsize() == 1  # what makes the rule necessary
         pool.submit(ran.append, "next").result(timeout=WAIT_S)
     assert ran == ["next"]
-    assert len(rings) == (pool_class is LoadExecutor)
 
 
-@pytest.mark.parametrize("pool_class", [OffloadExecutor, LoadExecutor])
-def test_a_job_a_thread_had_taken_is_not_reported_refused(
-    pool_class, rings, refuse_once_taken
-):
+def test_a_job_a_thread_had_taken_is_not_reported_refused(refuse_once_taken):
     started, go_on = threading.Event(), threading.Event()
 
     def job():
@@ -73,14 +58,12 @@ def test_a_job_a_thread_had_taken_is_not_reported_refused(
         assert go_on.wait(WAIT_S)
         return 7
 
-    with pool_class(max_workers=2) as pool:
+    with OffloadExecutor(max_workers=2) as pool:
         refuse_once_taken(pool, started)
         future = pool.submit(job)
         assert not future.done()
         go_on.set()
         assert future.result(timeout=WAIT_S) == 7
-    # The job that kept the first thread busy rings too.
-    assert len(rings) == 2 * (pool_class is LoadExecutor)
 
 
 def test_the_future_holds_what_the_job_raised():

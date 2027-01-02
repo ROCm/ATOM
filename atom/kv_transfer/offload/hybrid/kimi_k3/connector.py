@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import time
 
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     StateStoreOperationId,
@@ -384,7 +385,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # Drive the loop off the state loads, not `metadata.requests`. The two
         # sets have independent sources: `state_loads` arrives via
         # `BlockManager.take_state_loads()` -> `Scheduler._publish_state_loads`,
-        # while `metadata.requests` is populated by the base KV scheduler. A
+        # or with its KV leg (`take_state_loads_of`), while `metadata.requests`
+        # is populated by the base KV scheduler. A
         # state-only load -- KV resident, recurrent state not; the
         # `_park_for_remote_load` path reached exactly when `needs_remote_load`
         # came back False -- has no `LMCacheReqMeta` this step, so it is absent
@@ -435,7 +437,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             # does not load (e.g. `kv_role: kv_consumer`) leaves the park unarmed
             # -- `_arm_joint_loads` returned early on the same predicate -- yet
             # still submits/fails these loads here. For a state-only load with no
-            # tier, `_fail_state_loads` -> `settle_state(req_id, False)` finds no
+            # tier, `_fail_state_load` -> `settle_state(req_id, False)` finds no
             # armed park (`need is None`) and emits nothing, so the request sits
             # in WAITING_FOR_REMOTE_KVS with nothing to wake it (the orphan
             # reclaimer frees the slot but never wakes a live parked request).
@@ -449,7 +451,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 "kimi_k3 offload: %d state load(s) with no tier; failing them.",
                 len(loads),
             )
-            self._fail_state_loads(loads)
+            for req_id, _h, _group in loads:
+                self._fail_state_load(req_id)
             return
         deadline = self._state_transfer_deadline(metadata)
         producer_event = self.producer_fence.record()
@@ -468,7 +471,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                     "kimi_k3 offload: submit_load failed for %s; failing it.",
                     req_id,
                 )
-                self._joint_park.settle_state(req_id, False)
+                self._fail_state_load(req_id)
 
     def _start_state_stores(self, metadata) -> None:
         """Hand this step's ready checkpoints to the tier's executor.
@@ -520,9 +523,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 )
                 self._store_failed_no_tier.add(op)
 
-    def _fail_state_loads(self, loads) -> None:
-        for req_id, _h, _group in loads:
-            self._joint_park.settle_state(req_id, False)
+    def _fail_state_load(self, req_id: str) -> None:
+        """End a state load no job runs for, and ring for it as a job would."""
+        self._joint_park.settle_state(req_id, False)
+        progress_doorbell.ring()
 
     # -- completions -------------------------------------------------------
     def get_finished(self):
@@ -553,7 +557,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         self._emit_touch_verdicts(out)
         if self._state_tier is None:
             # `_arm_joint_loads` armed these even with no tier and
-            # `_fail_state_loads` failed their state leg; drain the park here,
+            # `_fail_state_load` failed their state leg; drain the park here,
             # before the return, with empty tier reports. A joint load then owes
             # only the KV leg -- its arriving KV completion settles the pair into
             # `failed_loading` (recompute) and releases the entry, instead of
@@ -790,6 +794,7 @@ class KimiK3StateScheduling(StateOffloadFace):
     def build_connector_meta(self) -> LMCacheOffloadMetadata:
         self._refresh_save_stall()
         meta = super().build_connector_meta()
+        self._take_state_loads_of_kv_legs(meta)
         # Drained, not copied: a second submission would write the same entry
         # into a group the first transfer is already filling.
         meta.state_loads = self._pending_state_loads
@@ -802,6 +807,24 @@ class KimiK3StateScheduling(StateOffloadFace):
         meta.state_touches = self._pending_state_touches
         self._pending_state_touches = []
         return meta
+
+    def _take_state_loads_of_kv_legs(self, meta) -> None:
+        """Queue the state load of every joint load whose KV leg `meta` carries.
+
+        The scheduler publishes a pass's state loads right before it builds, but
+        a drain (`dispatch_new=False`) builds without publishing. The workers
+        park a joint load only for legs of one metadata (`_arm_joint_loads`): a
+        KV leg sent alone would resume the request, and its state load, sent
+        later, would write a slot that is already running.
+        """
+        kv_legs = self._kv_legs(meta)
+        if kv_legs:
+            self.enqueue_state_loads(self._block_manager.take_state_loads_of(kv_legs))
+
+    @staticmethod
+    def _kv_legs(meta) -> set:
+        """The ids of the requests whose KV load `meta` carries."""
+        return {req.req_id for req in meta.requests if req.load_spec is not None}
 
     def _may_emit_save(self) -> bool:
         """Nothing new goes out while the backend is stalled, and never more

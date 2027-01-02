@@ -5,7 +5,7 @@
 """Offload load wait (`atom/kv_transfer/offload/load_wait.py`).
 
 The early tier load runs ahead of `schedule()` and its loads are shipped at
-once; after a KV progress doorbell (a worker's load job ended) one completion
+once; after a KV progress doorbell (a load ended on a worker) one completion
 answer requested after the ring is fetched before `schedule()`
 (`ATOM_OFFLOAD_LOAD_EVENT_WAIT`, on). With `ATOM_OFFLOAD_LOAD_WAIT_HOLD` (on by
 default) the step is also held for the loads it started while holding pays:
@@ -37,7 +37,7 @@ from test_scheduler_early_load import _free, _make
 
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.offload import load_wait
-from atom.kv_transfer.offload._offload_common import LoadExecutor, OffloadWorkerMixin
+from atom.kv_transfer.offload._offload_common import OffloadWorkerMixin
 from atom.model_engine.sequence import SequenceStatus
 
 WAITING_LOAD = SequenceStatus.WAITING_FOR_REMOTE_KVS
@@ -158,7 +158,7 @@ class _Mgr:
     """Runner-manager double.
 
     A shipped load lands `delay` simulated seconds later (None: only with a
-    forward) and rings the doorbell, as `LoadExecutor` does (the marker's
+    forward) and rings the doorbell, as a worker does (the marker's
     arrival rings the engine's doorbell, which sets its KV progress event). A
     completion answer is a snapshot taken when it is requested, as a worker
     answers the query when it reaches it, and arrives at once (setting the
@@ -584,10 +584,10 @@ def test_load_wait_hook_follows_its_envs(monkeypatch):
     ],
     ids=["store", "multi-store", "dense", "pd", "none"],
 )
-def test_one_decision_for_the_hook_the_channel_and_the_load_pool(
+def test_one_decision_for_the_hook_the_channel_and_the_rings(
     monkeypatch, kv_transfer_config, has_doorbell
 ):
-    """The engine's hook, its channel and its workers' load pools all follow
+    """The engine's hook, its channel and its workers' rings all follow
     `progress_doorbell.enabled`, read from the config before anything is built:
     a doorbell nobody consumes is never served, connected or rung."""
     from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
@@ -1025,13 +1025,20 @@ def test_a_failed_send_does_not_silence_the_doorbell():
     assert progress_doorbell.rings() == seen + 1
 
 
-def test_load_executor_rings_after_the_job_recorded_its_result():
-    record, seen = [], []
-    progress_doorbell.install(lambda: seen.append(list(record)))
-    pool = LoadExecutor(max_workers=1)
-    pool.submit(record.append, "done")
-    pool.shutdown(wait=True)
-    assert seen == [["done"]]
+def test_a_load_that_raises_rings_once_it_is_recorded():
+    worker = OffloadWorkerMixin()
+    worker._init_worker_common(
+        SimpleNamespace(kv_transfer_config=STORE, kv_progress_doorbell_addr=None)
+    )
+    answers = []
+    progress_doorbell.install(lambda: answers.append(worker.get_finished()))
+
+    def fail(_req):
+        raise RuntimeError("the copy failed")
+
+    worker._load_executor.submit(worker._guard, "load", fail, SimpleNamespace(req_id=7))
+    worker.close()
+    assert [answer.failed_loading for answer in answers] == [{7}]
 
 
 def _doorbell_config(monkeypatch, *, event_wait=True, kv_transfer_config=STORE):
@@ -1179,7 +1186,6 @@ def test_an_offload_worker_rings_exactly_where_its_engine_serves_a_doorbell(
     )
     try:
         assert progress_doorbell.installed() is (addr is not None)
-        assert isinstance(worker._load_executor, LoadExecutor) is (addr is not None)
     finally:
         worker._load_executor.shutdown()
         worker._save_executor.shutdown()

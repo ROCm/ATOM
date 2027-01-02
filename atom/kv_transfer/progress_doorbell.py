@@ -177,8 +177,8 @@ def connect(addr: str | None) -> bool:
     engine serves one (an engine that runs no step hooks, a frontend's own
     engine): no doorbell.
 
-    Rung from several threads (the load pool's, or the main thread through a
-    done callback), the push takes one send at a time; the worker's `exit`
+    Rung from every thread that records a load's end (the load pools', the
+    slot reaper's), the push takes one send at a time; the worker's `exit`
     never rings, so no signal handler waits on that lock."""
     global _connected
     if addr is None:

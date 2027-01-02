@@ -2092,6 +2092,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the hit, and remove the rank objects past a hit some rank truncated.
     # Needs the batch_probe_key and batch_remove bindings.
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
+    # Opt-in (default off). Mooncake Store state tier only: a waiting request's
+    # joint KV-and-state load starts on any tick, as a KV-only load does.
+    "ATOM_STORE_STATE_EARLY_LOAD": lambda: _flag_env("ATOM_STORE_STATE_EARLY_LOAD"),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
@@ -2115,7 +2118,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Default on (0 turns it off). Offload load wait, the doorbell part
     # (`atom/kv_transfer/offload/load_wait.py`): each step of the
     # single-engine and DP loops runs the early tier load ahead of schedule()
-    # and ships its loads, workers ring a doorbell when a load job ends, and
+    # and ships its loads, workers ring a doorbell when a load has ended, and
     # after a ring the engine fetches one completion answer before schedule()
     # so a landed load is admitted one forward earlier. Installed only when
     # the KV connector's offload tier loads early (`supports_early_load`:

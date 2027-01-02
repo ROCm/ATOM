@@ -5912,6 +5912,15 @@ class Scheduler:
                 # Phase 2 waits for the same producer's checkpoint.
                 state.skip(seq.id, "inflight_prefix")
                 continue
+            if bm.state_offload is not None and not bm.loads_from_state_offload(
+                seq, hbm_probe
+            ):
+                # Nothing to load: HBM holds the state it resumes from, or no
+                # tier has one past the HBM hit. Decided before `allocate`: a
+                # take-back would leave the restore of that state counted.
+                state.skip(seq.id, "no_joint_load")
+                state.settled.add(seq.id)
+                continue
             # KV pressure. Counted only for a request that would load: one that
             # would not load never reached here.
             need = bm.num_pool_blocks(len(seq))

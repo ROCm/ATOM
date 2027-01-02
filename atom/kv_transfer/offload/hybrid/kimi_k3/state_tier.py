@@ -16,6 +16,7 @@ from collections import OrderedDict
 from time import monotonic
 from typing import Any
 
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.offload._offload_common import (
     OffloadExecutor,
     SaveLifecycle,
@@ -348,6 +349,9 @@ class StateOffloadTier:
                 self._done.add(req_id)
             else:
                 self._failed.add(req_id)
+        # A joint load is over when its last leg lands, so an engine that holds
+        # its step for it wakes for this one too.
+        progress_doorbell.ring()
 
 
 # Expired parks whose late reports `_JointPark` still recognises.
