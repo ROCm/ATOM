@@ -626,15 +626,25 @@ def test_a_context_only_producer_leaves_dp_draft_lockstep(context_kv_only):
     assert runner._dp_draft_lockstep_active() is not context_kv_only
 
 
-@pytest.mark.parametrize("deferred, ahead", [(False, 0), (True, 0), (False, 1)])
-@pytest.mark.parametrize("producer", [False, True])
+@pytest.mark.parametrize(
+    "deferred, ahead, needs",
+    [
+        (False, 0, None),
+        (True, 0, None),
+        (False, 1, None),
+        (False, 1, "logprobs"),
+        (False, 1, "constraints"),
+    ],
+)
+@pytest.mark.parametrize("producer", [False, True, None])
 def test_a_producer_skips_propose_on_either_output_path(
-    monkeypatch, deferred, ahead, producer
+    monkeypatch, deferred, ahead, needs, producer
 ):
     """Either output path skips propose on a producer, keeps the step's
     bookkeeping, and still commits the target's tentative step (V4.1). So does the
     last stage of a pipeline, which with ATOM_PP_LAST_STAGE_AHEAD (`ahead`) leaves a
-    producer's ids to be read after the next launch."""
+    producer's ids to be read after the next launch. Without a drafter (None) it
+    always does; logprobs and constraints need them at once."""
     monkeypatch.setenv("ATOM_PP_LAST_STAGE_AHEAD", str(ahead))
     forward_mode = types.SimpleNamespace(running_tokens=2)
     monkeypatch.setattr(
@@ -656,9 +666,10 @@ def test_a_producer_skips_propose_on_either_output_path(
     runner._served = None
     runner._settle_outputs = None
     runner.forward_done_event = types.SimpleNamespace(record=lambda stream=None: None)
-    runner.drafter = types.SimpleNamespace(
-        context_kv_only=producer, prepare_inputs=torch.arange
-    )
+    if producer is not None:
+        runner.drafter = types.SimpleNamespace(
+            context_kv_only=producer, prepare_inputs=torch.arange
+        )
     proposed, sent, commits = [], [], []
     runner.attn_metadata_builder = types.SimpleNamespace(
         commit_speculative_state=lambda md, rows: commits.append((md, rows.tolist()))
@@ -678,12 +689,16 @@ def test_a_producer_skips_propose_on_either_output_path(
     )
     runner._pp_pending_out, unread = [], []
     runner.set_pp_async_out()
-    if ahead and producer:
+    waits = needs is None and (producer is None or bool(ahead and producer))
+    if waits:
         runner.tokenID_processor.prepare_sampled_ids = lambda *_, **__: pytest.fail(
             "the host read the ids"
         )
 
-    batch = _batch(2)
+    batch = _batch(2, [needs == "logprobs"] * 2)
+    if needs == "constraints":
+        step = types.SimpleNamespace(commit=lambda *_: None)
+        monkeypatch.setattr(mod.TokenConstraints, "apply", lambda *_: step)
     out = runner.postprocess(
         batch,
         _sampling(batch),
@@ -691,15 +706,16 @@ def test_a_producer_skips_propose_on_either_output_path(
         None,
     )
 
-    assert len(unread) == (ahead and producer)
-    assert len(proposed) == (0 if producer else 1)
-    if unread:
-        assert out == mod.PP_OUTPUT_PENDING and commits == [("step", [0, 1])]
+    assert len(unread) == waits
+    assert len(proposed) == (producer is False)
+    if waits:
+        assert out == mod.PP_OUTPUT_PENDING
+        assert commits == ([("step", [0, 1])] if producer else [])
         return
-    assert out.draft_token_ids is (None if producer else drafts)
+    assert out.draft_token_ids is (drafts if producer is False else None)
     # Propose commits for the others; it is faked here.
     assert commits == ([("step", [0, 1])] if producer else [])
-    if deferred:
+    if deferred and producer is not None:
         assert len(sent) == 1
         assert out.num_rejected.tolist() == [1, 2]
         assert runner.tokenID_processor.prev_token_ids.shape == (2,)
