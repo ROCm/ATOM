@@ -354,9 +354,7 @@ class LLMEngine:
         with self.core_mgr.offline_backpressure_batch():
             self.add_request(prompts, sampling_params, request_ids=request_ids)
         outputs = {}
-        while not self.is_finished() and (
-            self.core_mgr.is_alive() or self.core_mgr.is_rest()
-        ):
+        while not self.is_finished():  # `step` raises once an engine is dead
             seqs = self.step()
             outs = self.io_processor.postprocess(seqs)
             outputs.update(outs)
@@ -379,9 +377,7 @@ class LLMEngine:
                 multimodal_data_list=multimodal_data_list,
             )
         outputs = {}
-        while not self.is_finished() and (
-            self.core_mgr.is_alive() or self.core_mgr.is_rest()
-        ):
+        while not self.is_finished():  # `step` raises once an engine is dead
             seqs = self.step()
             outs = self.io_processor.postprocess(seqs)
             outputs.update(outs)

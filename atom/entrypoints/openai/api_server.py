@@ -67,7 +67,7 @@ from atom.model_engine.llm_engine import load_tokenizer
 from atom.model_engine.muse_admission_policy import STREAM_INTERVAL, is_muse_spark
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
-from atom.model_engine.request import RequestOutput, server_abort
+from atom.model_engine.request import EngineDeadError, RequestOutput, server_abort
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
@@ -1148,6 +1148,13 @@ def _abort_submitted(seqs) -> None:
 
 
 async def _submit_engine_requests(seqs):
+    try:
+        await _submit_to_engine(seqs)
+    except EngineDeadError as exc:
+        raise ServerAborted(str(exc)) from exc
+
+
+async def _submit_to_engine(seqs):
     if not any(is_structured(seq) for seq in seqs):
         try:
             engine.core_mgr.add_request(seqs)
@@ -1368,6 +1375,7 @@ def _prefill_succeeded(finish_reason: str | None) -> bool:
     reason = finish_reason or ""
     return bool(reason) and not (
         reason == "aborted"
+        or server_abort(reason) is not None
         or reason.startswith("unschedulable")
         or reason.endswith("_error")
     )
@@ -1391,6 +1399,7 @@ async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) ->
                 if _prefill_succeeded(reason):
                     token_queue.put_nowait(item)  # line 2's
                     return
+                raise_for_server_abort(reason)
                 raise RuntimeError(
                     "P/D early handoff: prefill ended before it was scheduled "
                     f"({reason})"
@@ -2807,6 +2816,8 @@ async def _configure_structured_output(
             custom_stops=custom_stops,
             all_tools=all_tools,
         )
+    except EngineDeadError as exc:
+        raise ServerAborted(str(exc)) from exc
     except ValueError as exc:
         if schema is not None:
             raise
@@ -4953,8 +4964,8 @@ async def recapture(raw_request: Request):
     engines serve eagerly and a later call tries again, unless ``restart_required``. 409:
     no graph was dropped (an engine cannot, a rank is not ready, a restart is required
     already, or another recapture is running: one drain at a time). 504: the drain missed
-    its deadline. The blocking work runs in a thread: /health and /metrics never wait for
-    it.
+    its deadline. 503: an engine process has stopped. The blocking work runs in a thread:
+    /health and /metrics never wait for it.
     """
     if not envs.ATOM_ENABLE_RECAPTURE:
         raise HTTPException(status_code=404, detail="ATOM_ENABLE_RECAPTURE is off")
@@ -4986,6 +4997,8 @@ async def recapture(raw_request: Request):
         )
     except TimeoutError as e:
         raise HTTPException(status_code=504, detail=f"recapture: {e}")
+    except EngineDeadError as e:
+        raise HTTPException(status_code=503, detail=f"recapture: {e}")
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=f"recapture: {e}")
     if not report["recaptured"]:

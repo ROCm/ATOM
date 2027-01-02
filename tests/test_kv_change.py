@@ -455,6 +455,9 @@ def _manager(engine_count):
     mgr._drain_lock = threading.Lock()
     mgr._group_command_lock = threading.Lock()
     mgr._engine_failed = threading.Event()
+    mgr._callbacks_lock = threading.Lock()
+    mgr._closed = mgr.keep_finished_outputs = False
+    mgr._seq_id_to_callback, mgr._flush_stream_batch_fn = {}, None
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
@@ -1155,9 +1158,10 @@ def test_partial_pipeline_wake_send_stops_the_engine(monkeypatch, error):
         call = mgr.broadcast_utility_command_sync
         call("release_memory", tags=["kv_cache"])
         send = mgr._send_control
-        stopped = []
+        stopped, ended = [], []
         reached = []
         failure = error("stage unreachable")
+        mgr._register_callbacks([SimpleNamespace(id=7, stream_callback=ended.append)])
 
         def fail_after_head(rank, payload, copy=False):
             _, args = pickle.loads(payload)
@@ -1172,6 +1176,7 @@ def test_partial_pipeline_wake_send_stops_the_engine(monkeypatch, error):
         with pytest.raises(error) as caught:
             call("resume_memory", tags=["kv_cache"])
         assert caught.value is failure and stopped == [True] and reached == [0]
+        assert [output.request_id for output in ended] == [7]
         assert head._is_engine_held() and stage._is_engine_held()
         with pytest.raises(RuntimeError, match="restart the engine"):
             call("resume_memory", tags=["kv_cache"])
@@ -1274,11 +1279,13 @@ def test_an_interrupt_while_dispatching_outside_a_pipeline_wake_propagates(monke
     assert caught.value is failure
 
 
-def test_wake_reports_a_failed_worker_without_waiting_for_a_reply():
+def test_a_command_reports_a_failed_worker_without_waiting_for_a_reply():
     mgr = _manager(1)
     mgr._send_control = lambda *_args, **_kwargs: mgr._engine_failed.set()
-    with pytest.raises(RuntimeError, match="worker stopped during memory wake"):
-        mgr.broadcast_utility_command_sync("resume_memory", timeout=5)
+    with pytest.raises(RuntimeError, match="stopped during 'is_sleeping'"):
+        mgr.broadcast_utility_command_sync("is_sleeping", timeout=5)
+    with pytest.raises(RuntimeError, match="^an engine process stopped"):  # not sent
+        mgr.broadcast_utility_command_sync("is_sleeping", timeout=5)
 
 
 def test_a_command_the_pp_head_refuses_reaches_no_later_stage():

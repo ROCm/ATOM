@@ -49,6 +49,11 @@ import zmq
 
 from atom.model_engine.engine_core_mgr import _add_frame
 from atom.model_engine.prefix_hash import attach_shipped_chains
+from atom.model_engine.request import (
+    SERVER_ABORT_REASON,
+    EngineDeadError,
+    RequestOutput,
+)
 from atom.model_engine.sequence import Sequence
 from atom.structured_output import is_structured
 from atom.utils import get_open_zmq_ipc_path, make_zmq_socket
@@ -296,6 +301,8 @@ class FrontendHub:
                         seq.stream_callback = callback
                     try:
                         self.core_mgr.add_request(seqs)
+                    except EngineDeadError as exc:
+                        self._reject(worker_index, seqs, f"{SERVER_ABORT_REASON}{exc}")
                     except Exception:
                         # The worker's client is waiting on these ids: end them.
                         logger.exception("Frontend hub: request rejected")
@@ -323,9 +330,7 @@ class FrontendHub:
                 # One bad request must not take every worker's traffic with it.
                 logger.exception("Frontend hub: failed to handle a %r message", kind)
 
-    def _reject(self, worker_index: int, seqs) -> None:
-        from atom.model_engine.request import RequestOutput
-
+    def _reject(self, worker_index: int, seqs, reason: str = "abort") -> None:
         # CoreManager registers callbacks before it validates the batch.
         registered = getattr(self.core_mgr, "_seq_id_to_callback", {})
         outputs = []
@@ -338,7 +343,7 @@ class FrontendHub:
                         request_id=seq.id,
                         output_tokens=[],
                         finished=True,
-                        finish_reason="abort",
+                        finish_reason=reason,
                     ),
                 )
             )

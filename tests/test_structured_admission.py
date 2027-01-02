@@ -152,7 +152,7 @@ def test_failed_preparation_is_never_cached(kind):
     if kind == "one_rank_failed":
         rpc.return_value = [
             NS(ok=True, value=value),
-            NS(ok=False, error="invalid grammar"),
+            NS(ok=False, error="invalid grammar", engine_stopped=False),
         ]
     elif kind == "empty":
         rpc.return_value = []
@@ -190,7 +190,7 @@ def test_unstructured_request_never_uses_worker_rpc(monkeypatch):
 def test_worker_failure_is_value_error_before_schema_is_attached(monkeypatch):
     from atom.entrypoints.openai import api_server
 
-    rpc = Mock(return_value=[NS(ok=False, error="invalid schema on worker")])
+    rpc = Mock(return_value=[NS(ok=False, error="bad schema", engine_stopped=False)])
     preflight = frontend(rpc)
     preflight.engine.prepare_structured_request = (
         lambda params, *args: preflight.submit(
@@ -634,6 +634,7 @@ def test_cancellation_cleanup_follows_terminal_sequence(fields, pending):
     seq = NS(id=19, leave_reason="aborted", **fields)
     callback = Mock()
     mgr._seq_id_to_callback = {19: callback}
+    mgr._engine_failed = NS(is_set=lambda: False)
     mgr._release_load = Mock()
     mgr._bp_take_pending = Mock(return_value=seq if pending else None)
     mgr.broadcast_utility_command = Mock()

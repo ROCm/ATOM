@@ -554,6 +554,7 @@ def test_the_chain_rides_beside_the_seqs(monkeypatch, manager):
     )
     mgr.label, mgr.pp_size, mgr.local_engine_count = "test", 1, 1
     mgr._seq_id_to_callback, frames = {}, []
+    mgr._callbacks_lock, mgr._engine_failed = threading.Lock(), threading.Event()
     mgr._send_request = lambda rank, payload: frames.append((rank, payload))
     mgr.add_request(seqs)
     assert all(s.prompt_hash_chain is None for s in seqs)

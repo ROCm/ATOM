@@ -18,7 +18,7 @@ import pytest
 from wait_helpers import WAIT_S, wait_until
 
 from atom.entrypoints.openai import frontend_workers as fw
-from atom.model_engine.request import RequestOutput
+from atom.model_engine.request import EngineDeadError, RequestOutput
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="ipc:// sockets and SO_REUSEPORT"
@@ -49,7 +49,7 @@ class _FakeCoreManager:
 
     def add_request(self, seqs):
         if self.reject:
-            raise ValueError("bad data_parallel_rank")
+            raise self.reject
         self.added.extend(s.id for s in seqs)
         for seq in seqs:
             seq.stream_callback(RequestOutput(seq.id, [7], False))
@@ -103,17 +103,19 @@ def test_abort_is_forwarded_and_drops_the_local_callback(hub_and_worker):
     assert 42 not in worker._seq_id_to_callback
 
 
-def test_a_rejected_request_still_ends(hub_and_worker):
+@pytest.mark.parametrize("dead", [False, True])
+def test_a_rejected_request_still_ends(hub_and_worker, dead):
     # core_mgr.add_request raising (e.g. an invalid DP-rank hint) must not
     # leave the HTTP request waiting forever.
     core, _hub, worker = hub_and_worker
-    core.reject = True
+    core.reject = EngineDeadError("died") if dead else ValueError("bad rank")
     got = []
     seq = _Seq(fw.worker_seq_id_base(1) + 9)
     seq.stream_callback = got.append
     worker.add_request([seq])
     wait_until(lambda: len(got) == 1, "the rejected request's final output")
-    assert got[0].finished and got[0].finish_reason == "abort"
+    reason = "server_abort: died" if dead else "abort"  # the first is a 503
+    assert got[0].finished and got[0].finish_reason == reason
 
 
 def test_sequence_id_ranges_do_not_overlap():

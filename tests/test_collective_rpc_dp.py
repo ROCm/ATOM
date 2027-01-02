@@ -40,6 +40,7 @@ def _mgr(engine_count=2, tp=1, cls=CoreManager):
     mgr.label = "test-mgr"
     mgr.control_sockets = [_Socket() for _ in range(engine_count)]
     mgr._rpc_router = RpcResponseRouter()
+    mgr._engine_failed = threading.Event()
     mgr._drain_lock = threading.Lock()
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
@@ -353,7 +354,7 @@ def test_a_silent_dp_engine_yields_a_placeholder_not_a_short_list():
     assert len(results) == 2
     assert results[0].ok and results[0].value == "ok"
     assert not results[1].ok
-    assert "DP rank 1" in results[1].error
+    assert "DP rank 1" in results[1].error and not results[1].engine_stopped
 
 
 def test_a_silent_dp_engine_fails_every_one_of_its_tp_ranks():

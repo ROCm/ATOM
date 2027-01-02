@@ -918,7 +918,7 @@ class AsyncIOProcManager:
         procs: list,
     ) -> RpcResult:
         """Wait for one rank's reply, or synthesise the reason there is none."""
-        unanswered = False
+        unanswered = engine_stopped = False
         while True:
             remaining = deadline - time.monotonic()
             try:
@@ -938,6 +938,7 @@ class AsyncIOProcManager:
                         f"TP rank {rank} died before answering {func_name!r} "
                         f"(exitcode={dead[rank]})"
                     )
+                    engine_stopped = True
                 elif not self.still_running:
                     # Teardown stops every rank and their reply threads with
                     # them, so no answer can come any more.
@@ -946,8 +947,10 @@ class AsyncIOProcManager:
                         f"TP rank {rank} was shut down before answering "
                         f"{func_name!r}{cause}"
                     )
+                    engine_stopped = True
                 elif rank < len(procs) and not _alive(procs[rank]):
                     error = f"TP rank {rank} died before answering {func_name!r}"
+                    engine_stopped = True
                 elif remaining <= 0:
                     error = f"timed out waiting for {func_name!r} on TP rank {rank}"
                 else:
@@ -988,7 +991,11 @@ class AsyncIOProcManager:
                 else:
                     return reply
             return RpcResult(
-                payload.request_id, rank, error=error, unanswered=unanswered
+                payload.request_id,
+                rank,
+                error=error,
+                unanswered=unanswered,
+                engine_stopped=engine_stopped,
             )
 
     def _break_barrier_for_dead_ranks(self, procs: list) -> None:

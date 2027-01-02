@@ -119,6 +119,7 @@ def test_core_manager_captures_context_after_executor_preprocess(spans):
         manager = SimpleNamespace(
             pp_size=1,
             _routable_engine_count=1,
+            _register_callbacks=lambda seqs: None,
             label="test",
             _seq_id_to_callback={},
             _send_request=lambda rank, payload: frames.append(payload),
@@ -150,6 +151,7 @@ def test_same_node_pd_marks_http_and_skips_both_engine_carriers(
             tracing.bind_sequences([seq])
         manager = SimpleNamespace(
             label="test-pd",
+            _register_callbacks=lambda seqs: None,
             _seq_id_to_callback={},
             _send_request=lambda rank, payload: frames.append(payload),
         )

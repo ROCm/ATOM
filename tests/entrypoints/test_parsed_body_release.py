@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
+from wait_helpers import until
 
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.protocol import (
@@ -81,6 +82,7 @@ def _core_mgr() -> CoreManager:
     mgr._rank_tokens = [0] * RANKS
     mgr._seq_load = {}
     mgr._seq_id_to_callback = {}
+    mgr._callbacks_lock, mgr._engine_failed = Lock(), threading.Event()
     mgr._prefix_router = None
     mgr._lb_lock = Lock()
     mgr._backlog = BacklogLedger(RANKS)
@@ -298,6 +300,29 @@ def test_an_in_flight_request_holds_no_token_sized_list(
 
     assert asyncio.run(run()) == []
     assert prompts == [array.array] * IN_FLIGHT
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_an_engine_death_ends_what_is_in_flight_and_refuses_the_rest(server, stream):
+    mgr, sent = server.core_mgr, [[], [], []]
+    mgr._closed = mgr.keep_finished_outputs = mgr._stop_all_on_rank_death = False
+    mgr._flush_stream_batch_fn = api_server.flush_stream_batch
+    mgr._shutdown_engine_core_rank = lambda rank: None
+    body = json.dumps({"model": "m", "prompt": "x", "stream": stream}).encode()
+    sockets = mgr.input_sockets + mgr.control_sockets
+
+    async def run():
+        posts = [_open_stream("/v1/completions", body, sent[i], i) for i in range(3)]
+        ended = asyncio.gather(*posts[:2])
+        await until(lambda: len(mgr._seq_id_to_callback) == 2, "two requests")
+        await asyncio.to_thread(mgr._on_engine_rank_dead, 1)
+        frames = sum(sock.frames for sock in sockets)
+        await asyncio.wait_for(asyncio.gather(ended, posts[2]), 10)
+        assert sum(sock.frames for sock in sockets) == frames  # nor an abort
+
+    asyncio.run(run())
+    assert [s[0]["status"] for s in sent] == [200 if stream else 503] * 2 + [503]
+    assert all("engine process stopped" in str(messages) for messages in sent)
 
 
 ROUTES = [

@@ -16,6 +16,14 @@ def server_abort(finish_reason) -> str | None:
     return None
 
 
+class EngineDeadError(RuntimeError):
+    """An engine process stopped: nothing waiting on it will be answered, and
+    nothing new is taken."""
+
+    def __init__(self, why: str = "an engine process stopped; restart the engine"):
+        super().__init__(why)
+
+
 @dataclass
 class RequestOutput:
     """Output structure passed to stream callback."""

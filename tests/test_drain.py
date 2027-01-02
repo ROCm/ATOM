@@ -586,6 +586,7 @@ def _wired(engine_count=3):
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr.control_sockets = [0] * engine_count
+    mgr._engine_failed = threading.Event()
     mgr._rpc_router = RpcResponseRouter()
     mgr._drain_lock, mgr.pp_size, mgr._pd = threading.Lock(), 1, False
     mgr._weight_sync_dispatch_token = object()

@@ -14,6 +14,7 @@ from functools import lru_cache
 from threading import Lock
 
 from atom import structured_output
+from atom.model_engine.request import EngineDeadError
 
 logger = logging.getLogger("atom")
 
@@ -657,10 +658,13 @@ class WorkerGrammarPreflight:
                     args=args,
                     timeout=max(0.1, deadline - time.monotonic()),
                 )
-                if not replies or any(not reply.ok for reply in replies):
+                failed = [reply for reply in replies if not reply.ok]
+                if any(reply.engine_stopped for reply in failed):
+                    raise EngineDeadError  # not the schema's fault
+                if failed or not replies:
                     raise ValueError(
                         "Worker JSON Schema preparation failed: "
-                        + str([reply.error for reply in replies if not reply.ok])
+                        + str([reply.error for reply in failed])
                     )
                 if all(reply.value.get("ready", True) for reply in replies):
                     expected = {

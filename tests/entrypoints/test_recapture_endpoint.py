@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from atom.entrypoints.openai import api_server
+from atom.model_engine.request import EngineDeadError
 
 REPORT = {
     "recaptured": True,
@@ -122,11 +123,13 @@ def test_a_refusal_is_a_409_with_its_reason(server):
     assert "restart required" in reply.json()["detail"]
 
 
-def test_a_missed_deadline_is_a_504(server):
+def test_a_missed_deadline_is_a_504_and_a_dead_engine_a_503(server):
     client, fake = server
     fake.outcome = TimeoutError("did not finish")
 
     assert client.post("/recapture").status_code == 504
+    fake.outcome = EngineDeadError()
+    assert client.post("/recapture").status_code == 503
 
 
 def test_an_engine_that_is_not_ok_is_a_500_that_carries_the_report(server):

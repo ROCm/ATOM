@@ -1861,14 +1861,15 @@ def test_p_answers_when_scheduled_and_ends_the_body_when_the_prefill_ends(
     assert calls.aborted == []
 
 
-def test_p_failure_after_the_early_answer_reaches_the_router(monkeypatch, api):
+@pytest.mark.parametrize("reason", ["aborted", "server_abort: x"])
+def test_p_failure_after_the_early_answer_reaches_the_router(monkeypatch, api, reason):
     monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
     _, calls = _engine(api, monkeypatch)
 
     async def go():
         (out,) = [o async for o in _generate(api, dict(ROUTER_ASKS))]
         response = api._nonstream_response({"x": 1}, out)
-        _finished(calls, reason="aborted")
+        _finished(calls, reason=reason)
         lines = await _body_lines(response)
         assert json.loads(lines[1])[api.EARLY_HANDOFF_DONE_KEY]["ok"] is False
 
@@ -1929,7 +1930,7 @@ def test_no_answer_while_the_request_waits_in_ps_queue(monkeypatch, api):
     assert calls.aborted == []
 
 
-@pytest.mark.parametrize("reason", ["aborted", "unschedulable: too long"])
+@pytest.mark.parametrize("reason", ["aborted", "unschedulable: x", "server_abort: x"])
 def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason):
     """Ended before P scheduled it (aborted, rejected): it was never
     prefilled, so the router gets an error, not line 1."""
@@ -1941,7 +1942,8 @@ def test_a_request_ending_unscheduled_fails(monkeypatch, api, reason):
         first = asyncio.ensure_future(gen.__anext__())
         await until(lambda: calls.listener.waiting, "the request waiting in P's queue")
         _finished(calls, reason=reason)
-        with pytest.raises(RuntimeError, match="before it was scheduled"):
+        error = api.ServerAborted if "server" in reason else RuntimeError
+        with pytest.raises(error, match="before it was scheduled|aborted: x"):
             await first
 
     asyncio.run(go())
@@ -2064,6 +2066,7 @@ def _core_mgr(monkeypatch, *, pp_size=1, engines=1):
     mgr.label = "t"
     mgr.pp_size = pp_size
     mgr._seq_id_to_callback = {}
+    mgr._callbacks_lock, mgr._engine_failed = ecm.Lock(), ecm.Event()
     sent = []
     mgr._send_request = lambda rank, frame: sent.append(rank)
     monkeypatch.setattr(ecm, "_add_frame", lambda seqs: b"")
