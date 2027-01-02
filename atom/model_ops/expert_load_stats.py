@@ -9,8 +9,13 @@ a profiled target needs the step counter and the optional snapshot callback.
 """
 
 from functools import partial
+from weakref import WeakSet
 
 import torch
+
+# The MoE layers whose experts an extension's launch runs
+# (`eplb.own_expert_launch`): it counts the rows they take.
+OWN_LAUNCH_LAYERS: WeakSet[torch.nn.Module] = WeakSet()
 
 
 class ExpertLoadStats:

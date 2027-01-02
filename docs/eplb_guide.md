@@ -23,8 +23,8 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 | Key | Default | Meaning |
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
-| `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
-| `slot_order` | `"none"` | The order of each GPU's slots on top of `naive` or `biased`, MegaMoE only: `none` (the policy's) or `remote_first` (below). Refused with `swap` and on other MoE backends. |
+| `placement_policy` | `"naive"` | `naive`, `biased`, `swap` or `node_swap` (below). |
+| `slot_order` | `"none"` | The order of each GPU's slots on top of `naive` or `biased`, MegaMoE only: `none` (the policy's) or `remote_first` (below). Refused with `swap`, `node_swap` and on other MoE backends. |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
@@ -85,17 +85,19 @@ installed.
   has run that many real tokens or forwards, then drop the window and start,
   keeping start-up and the load ramp out of the placement. It needs DP
   attention with TP=1 per DP rank and EP over the same ranks, and an
-  all-to-all MoE backend (MoRI or `--all2all-backend rccl`); start-up refuses
-  other layouts. It turns DeepSeek-V4.1 mono decode off (its MoE records no
-  load); `include_draft_layers` turns it off as well, with or without decode
-  load (the mono draft MoE routes to the draft's experts in load order).
-  `ATOM_EPLB_DECODER_LAYERS=1` makes V4.1 with decoder bounded replay
+  all-to-all MoE backend (MoRI or `--all2all-backend rccl`) or layers whose
+  experts [an extension's launch runs](#layers-an-extensions-launch-runs);
+  start-up refuses other layouts. It turns DeepSeek-V4.1 mono decode off (its
+  MoE records no load); `include_draft_layers` turns it off as well, with or
+  without decode load (the mono draft MoE routes to the draft's experts in load
+  order). `ATOM_EPLB_DECODER_LAYERS=1` makes V4.1 with decoder bounded replay
   place its decoder layers too. `swap` still plans only after new prefill
   load, so it does not plan on a decode-only instance. See
   [environment variables](environment_variables.md#eplb).
 - A rebalance computes the new placement on every rank alike from all-reduced
-  counts, then migrates the moved experts' weights in place (fixed addresses,
-  so captured graphs read the new placement) layer by layer between forwards.
+  counts (`node_swap`: each layer on one rank, for all ranks), then migrates
+  the moved experts' weights in place (fixed addresses, so captured graphs read
+  the new placement) layer by layer between forwards.
 
 ## Placement policies
 
@@ -104,8 +106,38 @@ installed.
 | `naive` | Re-places every expert from the window's load (greedy replication plus balanced packing, the DeepSeek reference algorithm). With `num_redundant_experts=0` it permutes the experts. | Any EP layout. |
 | `biased` | Like `naive`, but replicates the K hottest experts onto every GPU (K = `num_redundant_experts / GPUs`), trading memory for their cross-GPU traffic. With `num_redundant_experts=0`, K is 0 and it behaves as `naive`. | `num_redundant_experts > 0` to differ from `naive`. |
 | `swap` | Makes at most 16 cross-rank expert swaps a layer from the live placement, then re-sorts a moved layer's ranks cold first. It plans on the load since the start (every pure-prefill pass and one pure-decode pass a rank in 8, never decayed), plans only after new prefill load, and freezes the placement for good at the first plan in which no swap gains. It places every EP MoE layer (not a model's `eplb_layer_end`) and does not read `load_window_size` or `rebalance_min_balancedness`. | `num_redundant_experts=0`, `dp_size == ep_size`, the EP group on one host (not checked). |
+| `node_swap` | Makes `swap`'s greedy swaps, at most 16 a node and layer, between ranks of the same node only. An expert weighs its rows in a forward, averaged over the load window, and the M-tiles they are expected to fill. A layer that would gain next to nothing stays as it is. The policy never stops by itself; a rebalance that moves no layer is not counted. | `num_redundant_experts=0`, `dp_size == ep_size`, `ATOM_EPLB_DECODE_STATS=1`. The EP group may span nodes of the same size (`--data-parallel-size-local`), two GPUs or more each. |
 
 Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
+
+### Layers an extension's launch runs
+
+An [extension](extensions.md) can run a layer's experts by one launch of its
+own, which every EP rank joins with its own rows, in place of ATOM's dispatch,
+experts and combine. EPLB places such a layer with `node_swap` alone (start-up
+refuses the other policies) and needs no all-to-all backend for it. The extension
+
+- calls `atom.model_ops.eplb.own_expert_launch(layer)` before the EPLB runtime
+  starts;
+- takes the routes of `quant_method.select_experts` (`place_experts` would map
+  and count them). A padding row's routes are -1: the launch neither runs nor
+  counts them. Where the layout routes the fused shared experts too
+  (`layer.expert_layout.shared_is_routed`) they are not among these routes: the
+  launch adds them to every row that is no padding, at their logical ids, which
+  follow the routed experts', with the weight `layer.shared_expert_weight`, and
+  counts them;
+- reads the tables of `eplb_route_tables(layer, device)`. The launch puts an
+  expert on the slot in its row of `l2p`; with `n` slots a rank, rank `r` holds
+  `r * n` to `(r + 1) * n - 1`. While `record_on` is 1 it adds 1 to the slot's
+  `load` for each route, once over the group. The tables keep their addresses and
+  change only between forwards, so a captured launch follows them;
+- reads in place the weights EPLB moves: the layer's own, or those that
+  `quant_method.get_eplb_weight_views` returns;
+- answers `quant_method.decode_m_tile` with the rows of an expert that share one
+  read of its weights. Without an answer `node_swap` balances rows only.
+
+In a step the launch does not take, ATOM's path runs the experts and counts the
+routes once over the group too.
 
 ### Slot order within a GPU
 
@@ -129,9 +161,9 @@ That a GPU's slot order is worth choosing was first proposed in ROCm/ATOM#4770.
 - It wraps `naive` and `biased`: which GPU holds an expert and its replica
   counts stay the policy's (a kept layer keeps its live replica map). The load
   is the plan's own. Only the layers EPLB places are ordered. `swap` keeps its
-  own order (a moved layer's ranks cold first) and refuses the key. A draft
-  placement (`include_draft_layers`) has no replicas, and `naive` already
-  writes it in this order.
+  own order (a moved layer's ranks cold first) and `node_swap` the slots it
+  finds; both refuse the key. A draft placement (`include_draft_layers`) has no
+  replicas, and `naive` already writes it in this order.
 - Only a MoE method whose kernel reads the order takes the key (MegaMoE,
   `reads_slot_order`); EPLB refuses it at startup on any other.
 - Without replicas the order is `naive`'s own, so there it changes nothing.
@@ -169,6 +201,7 @@ at either.
 | Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200,"load_window_size":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
 | Prefill instance of a P/D pair | `naive`, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`); with MegaMoE and redundant experts `"slot_order":"remote_first"` (measured: P 4 x DEP2, `naive` with 32 redundant experts learned once, A8W4) | Balances on early traffic, then keeps that placement and pays no further migrations. The slot order made that P +1.6% prefill throughput, TTFT P50 -1.8% (see [Slot order within a GPU](#slot-order-within-a-gpu)). |
 | Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. |
+| Decode instance whose EP group spans nodes | `node_swap`, `{"placement_policy":"node_swap","rebalance_interval":512,"load_window_size":128,"rebalance_layers_per_chunk":1}`, and `ATOM_EPLB_DECODE_STATS=1` | Follows the decode load with few moves, none across nodes, one layer between two forwards, and no memory for replicas. Not measured. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
 | Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | Without decode statistics the clock only counts prefill steps; a large interval is never reached. |
 

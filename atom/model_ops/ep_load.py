@@ -23,7 +23,7 @@ from atom.model_ops.ep_load_format import (
     forward_label,
     record_dtype,
 )
-from atom.model_ops.expert_load_stats import ExpertLoadStats
+from atom.model_ops.expert_load_stats import OWN_LAUNCH_LAYERS, ExpertLoadStats
 from atom.model_ops.fused_moe.expert_layout import SharedExpertMode
 from atom.models.utils import extract_layer_index
 
@@ -285,6 +285,8 @@ class EPLoadDump:
                 or layout.physical_per_rank * first.ep_size != layout.num_physical
             ):
                 raise EPLoadUnsupported(f"inconsistent EP layout at layer {index}")
+            if experts in OWN_LAUNCH_LAYERS:
+                raise EPLoadUnsupported(f"an extension's launch runs layer {index}")
             local = dp_size > 1 and not experts.gathers_dp_rows
             if local and not parallel.use_all2all_kernels:
                 raise EPLoadUnsupported(f"unknown dispatch at layer {index}")

@@ -73,6 +73,11 @@ class PlacementPolicy(ABC):
     # Rebalance only when the live placement's balancedness is below the
     # manager's threshold; a policy that is not gated rebalances on schedule.
     gated: bool = True
+    # Place layers whose experts an extension's launch runs
+    # (`eplb.own_expert_launch`). A rank then counts what its slots took from
+    # every rank's rows, also in a pass without a request of its own, and a step
+    # left to ATOM may run on gathered rows, which two replicas would add twice.
+    places_own_launches: bool = False
 
     def check_deployment(
         self,
@@ -100,6 +105,5 @@ class PlacementPolicy(ABC):
 
     @abstractmethod
     def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
-        """The next placement from the group's loads, or None when there is
-        nothing to plan on (the rebalance is skipped and not counted). Every
-        rank derives the same one from the same reduced loads."""
+        """The next placement from the group's loads, or None to skip the
+        rebalance, which is then not counted. The same one on every rank."""

@@ -542,6 +542,7 @@ class KimiSparseMoeBlock(nn.Module):
             e_score_correction_bias=self.gate.e_score_correction_bias,
             activation=ActivationType.Situv2,
             config=config,
+            layer_id=_extract_layer_idx(prefix),
             prefix=f"{prefix}.experts",
             # inter=3072/TP8=384 is a 128-multiple; pad to 128 (not the 256
             # default) to avoid padding the MXFP4 MoE intermediate up to 512.

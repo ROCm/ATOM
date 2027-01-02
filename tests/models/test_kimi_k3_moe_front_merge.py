@@ -32,6 +32,7 @@ class _Kernel(nn.Module):
         super().__init__()
         self.fn = lambda x: x
         self.takes_views = True
+        self.given = kwargs
 
     def forward(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
@@ -145,6 +146,11 @@ def make_block(modules, monkeypatch):
         )
 
     return make
+
+
+def test_the_experts_know_their_layer(make_block):
+    """EPLB finds and places a layer's experts by this id."""
+    assert make_block().moe.experts.given["layer_id"] == 1
 
 
 def _run(block, tokens=5, method="split_moe_forward", dtype=torch.bfloat16):

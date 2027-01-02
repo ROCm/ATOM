@@ -68,6 +68,9 @@ model construction in every serving mode:
     `Attention` class in vLLM plugin mode is responsible for wrapping its custom
     `forward` with vLLM's breakable-CUDA-graph eager break when active.
 
+An extension that runs a MoE layer's experts by a launch of its own lets EPLB place them:
+see [the EPLB guide](eplb_guide.md#layers-an-extensions-launch-runs).
+
 An extension is controlled from outside ATOM over HTTP, not through a route it adds to
 the server, and must be installed on every node that runs a rank.
 
