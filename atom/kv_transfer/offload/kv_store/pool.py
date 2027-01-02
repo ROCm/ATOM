@@ -396,7 +396,7 @@ class TransferSlotPool:
 
         The lowest run of ``n`` consecutive slots, so a window is one buffer:
         ``contiguous_view`` when slots are unpadded, or ``strided_view`` (the
-        run including inter-slot padding) for a codec that restores padded
+        run including inter-slot padding) for a codec that copies padded GPU
         slots in place. Only a region that quarantine or other windows have
         broken up hands out scattered slots, and those go through the staging
         copy instead.

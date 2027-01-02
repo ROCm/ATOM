@@ -682,6 +682,7 @@ class DSV4PageSlotCodec:
         )
 
     supports_strided_restore = True
+    supports_strided_save = False
 
     def _copy_prepared_block_id_group(
         self,

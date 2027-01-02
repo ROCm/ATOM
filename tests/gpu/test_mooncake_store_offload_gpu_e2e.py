@@ -113,6 +113,7 @@ def _config():
         # exists" and would keep that run's bytes.
         model=f"mooncake-store-e2e-{uuid.uuid4().hex}",
         kv_cache_dtype="fp8",
+        kv_progress_doorbell_addr=None,
         speculative_config=None,
     )
 

@@ -943,6 +943,7 @@ class FakeStridedCodec:
 
     has_fused_chunk_major_staging = True
     supports_strided_restore = True
+    supports_strided_save = False
 
     def __init__(self) -> None:
         self.device = torch.device("cpu")

@@ -5311,6 +5311,7 @@ class FakeInPlaceCodec:
 
     has_fused_chunk_major_staging = True
     supports_strided_restore = False
+    supports_strided_save = False
 
     def __init__(self) -> None:
         self.device = torch.device("cpu")
@@ -5398,6 +5399,43 @@ class FakeStridedCodec(FakeInPlaceCodec):
                 start = chunk * chunk_stride_bytes + item * self.block_bytes
                 self.kv[block] = data[start : start + self.block_bytes]
         self.calls.append(("strided", items_per_chunk, chunk_stride_bytes))
+
+
+class FakePaddedCodec(FakeStridedCodec):
+    """The dense codec: it fills padded slots in place as well."""
+
+    supports_strided_save = True
+
+    def gpu_to_chunk_major_strided_buffer_prepared(self, buf, owner, index, **how):
+        self.calls.append(("padded", how["chunk_stride_bytes"]))
+
+
+def test_a_save_fills_padded_slots_in_place_if_the_codec_can(
+    cluster, make_in_place_worker
+):
+    """A chunk of 3072 bytes in a slot of 4096."""
+    chunk_bytes = 2 * FakeStridedCodec.block_bytes
+    worker, gpu, codec, _ = make_in_place_worker(
+        chunk_bytes=chunk_bytes, codec=FakePaddedCodec()
+    )
+    worker._chunk_bytes = chunk_bytes
+    worker._do_save_req(_save_req(46, 40), producer_event="fence")
+    assert gpu.calls == []
+    assert [c for c in codec.calls if c[0] == "padded"] == [("padded", 4096)] * 3
+
+
+def test_the_dense_codec_takes_padded_slots_in_place(cluster, make_in_place_worker):
+    """The real class's flags, beside a codec that restores but cannot fill."""
+    worker, _, _, _ = make_in_place_worker(
+        chunk_bytes=2 * FakeStridedCodec.block_bytes, codec=FakeStridedCodec()
+    )
+    slots = worker._pool.acquire("save", 2)
+    assert worker._slot_run(worker._pool, slots, save=True) == (None, None)
+    worker._codec = DenseKVByteCodec(_kv_caches(), num_blocks=8)
+    for save in (True, False):
+        run, stride = worker._slot_run(worker._pool, slots, save=save)
+        assert run is not None and stride == 4096, save
+    worker._pool.release(slots)
 
 
 def test_in_place_load_restores_padded_slots_without_staging(

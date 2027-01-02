@@ -216,8 +216,11 @@ class DenseKVByteCodec:
     def has_fused_chunk_major_staging(self) -> bool:
         return self._fused_kv_staging is not None
 
-    # A Store slot run is restored through the contiguous view only.
-    supports_strided_restore = False
+    # Store slots are whole pages. Chunks that are not (an FP4 index adds 256
+    # bytes of scales a block and layer) leave padding between the slots of a
+    # run; the kernels skip it, so such a run is filled and drained in place too.
+    supports_strided_restore = True
+    supports_strided_save = True
 
     # -- helpers ----------------------------------------------------------
     def _device_ctx(self):
@@ -421,20 +424,7 @@ class DenseKVByteCodec:
         *,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
-        index, block_id_groups = self._validate_prepared_owner(
-            owner, group_index, stream
-        )
-        self._validate_device_buf(
-            device_buf, sum(len(block_ids) for block_ids in block_id_groups)
-        )
-        with self._device_ctx():
-            stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullctx()
-            with stream_ctx:
-                self._fused_kv_staging.fused_pack_chunk_major_prepared(
-                    owner._triton_metadata,
-                    index,
-                    device_buf,
-                )
+        self._copy_prepared(device_buf, owner, group_index, stream, pack=True)
 
     def chunk_major_device_buffer_to_gpu_prepared(
         self,
@@ -444,19 +434,88 @@ class DenseKVByteCodec:
         *,
         stream: torch.cuda.Stream | None = None,
     ) -> None:
+        self._copy_prepared(device_buf, owner, group_index, stream, pack=False)
+
+    def gpu_to_chunk_major_strided_buffer_prepared(
+        self,
+        device_buf: torch.Tensor,
+        owner: _PreparedDenseBlockIdGroups,
+        group_index: int,
+        *,
+        items_per_chunk: int,
+        chunk_stride_bytes: int,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Fill a run of Store slots, chunk c at ``c * chunk_stride_bytes``; the
+        padding between them is not written."""
+        self._copy_prepared(
+            device_buf,
+            owner,
+            group_index,
+            stream,
+            pack=True,
+            strided=(items_per_chunk, chunk_stride_bytes),
+        )
+
+    def chunk_major_strided_buffer_to_gpu_prepared(
+        self,
+        device_buf: torch.Tensor,
+        owner: _PreparedDenseBlockIdGroups,
+        group_index: int,
+        *,
+        items_per_chunk: int,
+        chunk_stride_bytes: int,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Drain a run of Store slots; the padding between them is not read."""
+        self._copy_prepared(
+            device_buf,
+            owner,
+            group_index,
+            stream,
+            pack=False,
+            strided=(items_per_chunk, chunk_stride_bytes),
+        )
+
+    def _copy_prepared(
+        self,
+        device_buf: torch.Tensor,
+        owner: _PreparedDenseBlockIdGroups,
+        group_index: int,
+        stream: torch.cuda.Stream | None,
+        *,
+        pack: bool,
+        strided: tuple[int, int] | None = None,
+    ) -> None:
         index, block_id_groups = self._validate_prepared_owner(
             owner, group_index, stream
         )
         self._validate_device_buf(
             device_buf, sum(len(block_ids) for block_ids in block_id_groups)
         )
+        # The bytes between one chunk's end and the next one's start.
+        chunk_pad_bytes = 0
+        if strided is not None:
+            items_per_chunk, chunk_stride_bytes = strided
+            if any(len(chunk) != items_per_chunk for chunk in block_id_groups):
+                raise ValueError("DenseKVByteCodec: invalid strided chunk geometry")
+            chunk_pad_bytes = (
+                chunk_stride_bytes - items_per_chunk * self.bytes_per_block
+            )
+        staging = self._fused_kv_staging
+        copy = (
+            staging.fused_pack_chunk_major_prepared
+            if pack
+            else staging.fused_unpack_chunk_major_prepared
+        )
         with self._device_ctx():
             stream_ctx = torch.cuda.stream(stream) if stream is not None else _nullctx()
             with stream_ctx:
-                self._fused_kv_staging.fused_unpack_chunk_major_prepared(
+                copy(
                     owner._triton_metadata,
                     index,
                     device_buf,
+                    chunk_pad_bytes=chunk_pad_bytes,
                 )
 
     def _host_segment_meta(self):
