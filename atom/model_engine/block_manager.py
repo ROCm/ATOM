@@ -4675,6 +4675,12 @@ class BlockManager:
 
         return keep
 
+    def free_leading_blocks(self, seq: Sequence, num_blocks: int) -> None:
+        """Free `seq`'s first ``num_blocks`` blocks and drop them from its table,
+        so `deallocate` frees only the rest; they stay hashed."""
+        self.kv.free_many(reversed(seq.block_table[:num_blocks]))
+        del seq.block_table[:num_blocks]
+
     def deallocate(self, seq: Sequence):
         if self.swa is not None:
             table = seq.block_table

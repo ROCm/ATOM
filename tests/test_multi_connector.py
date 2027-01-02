@@ -319,6 +319,46 @@ class _InheritingPDSched(KVConnectorSchedulerBase):
 _InheritingPDSched.__abstractmethods__ = frozenset()
 
 
+class _DeferringSub(_InheritingPDSched):
+    """A sub deferring what `holds` names; `send` answers `only_send_holds`."""
+
+    def __init__(self, send=False):
+        super().__init__((0, False))
+        self.holds, self.send = set(), send
+
+    def should_defer_free(self, seq):
+        return seq.id in self.holds
+
+    def only_send_holds(self, seq):
+        return self.send and self.should_defer_free(seq)
+
+
+@pytest.mark.parametrize(
+    ("send", "save", "other", "expected"),
+    [
+        (True, False, False, True),
+        (False, True, False, False),
+        (True, True, False, False),
+        (False, False, False, False),
+        (True, False, True, False),
+    ],
+    ids=["send-only", "save-only", "both", "neither", "send-and-other"],
+)
+def test_only_send_holds_needs_the_send_to_be_the_one_holder(
+    send, save, other, expected
+):
+    seq = SimpleNamespace(id=21)
+    pd = _DeferringSub(send=True)
+    offload = _DeferringSub()
+    # Defers but keeps the base answer: a holder that is not a send.
+    plain = _InheritingPDSched((0, False))
+    plain.should_defer_free = lambda s: other
+    for sub, holds in ((pd, send), (offload, save)):
+        if holds:
+            sub.holds.add(seq.id)
+    assert _sched([pd, offload, plain]).only_send_holds(seq) is expected
+
+
 def test_base_cancel_undispatched_load_defaults_to_false():
     assert KVConnectorSchedulerBase.cancels_undispatched_loads is False
     pd = _InheritingPDSched((32, True))

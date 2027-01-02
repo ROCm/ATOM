@@ -131,12 +131,12 @@ class _AtomMetricsCollector:
             ),
             (
                 "atom:requests_deferred_free",
-                "Finished or aborted requests held whole until every connector releases them: a P/D decode pull, a whole-request offload save, or a load still writing into their blocks. Early-release offload leases are excluded.",
+                "Finished or aborted requests held whole until every connector releases them: a P/D decode pull, a whole-request offload save, or a load still writing into their blocks. Early-release offload leases are excluded, and so are the leading blocks a P/D source returned early (`ATOM_PD_FREE_UNREAD_PREFIX`).",
                 snapshot.get("requests_deferred_free", 0),
             ),
             (
                 "atom:kv_cache_blocks_deferred_free",
-                "Physical KV blocks of finished or aborted requests held whole until every connector releases them: a P/D decode pull, a whole-request offload save, or a load still writing into their blocks. Early-release offload leases are excluded. Shared prefix blocks are counted once.",
+                "Physical KV blocks of finished or aborted requests held whole until every connector releases them: a P/D decode pull, a whole-request offload save, or a load still writing into their blocks. Early-release offload leases are excluded, and so are the leading blocks a P/D source returned early (`ATOM_PD_FREE_UNREAD_PREFIX`). Shared prefix blocks are counted once.",
                 snapshot.get("kv_blocks_deferred_free", 0),
             ),
             (

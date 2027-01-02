@@ -616,6 +616,21 @@ def _one_row_staging_consumer(monkeypatch, send):
     """A real consumer with one staging row whose producer runs `send`."""
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
+    conn = _real_consumer(monkeypatch)
+    conn._has_slot_regions = True
+    conn._staging_pool_size = 1
+    conn._staging_slots = mc.SlotPool(1)
+    conn._staging_base_addr = 0
+    conn._staging_slot_bytes = 64
+    conn._send_on_socket = lambda addr, parts, repeat=1: send(conn, addr)
+    conn._verify_producer = lambda addr: None
+    return conn
+
+
+def _real_consumer(monkeypatch):
+    """A consumer as its real `__init__` builds it, with the NIC and ZMQ stubbed."""
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
     monkeypatch.setenv("ATOM_HOST_IP", "10.19.0.140")
     monkeypatch.delenv("ATOM_MOONCAKE_IB_DEVICE", raising=False)
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
@@ -654,13 +669,6 @@ def _one_row_staging_consumer(monkeypatch, send):
         )
     )
     conn._notification_port = 42000
-    conn._has_slot_regions = True
-    conn._staging_pool_size = 1
-    conn._staging_slots = mc.SlotPool(1)
-    conn._staging_base_addr = 0
-    conn._staging_slot_bytes = 64
-    conn._send_on_socket = lambda addr, parts, repeat=1: send(conn, addr)
-    conn._verify_producer = lambda addr: None
     return conn
 
 
@@ -1584,6 +1592,8 @@ def _make_connector(**overrides):
     conn._chunked_admissions = {}
     conn._chunked_local_ids = {}
     conn._received_handoffs = {}
+    conn._unread_prefix = {}
+    conn._unread_prefix_ranks = {}
     conn._pending_recv_stages = {}
     conn._pending_recv_failed = set()
     conn._pending_recv_started_writes = set()
@@ -3782,3 +3792,266 @@ def test_a_tp1_producer_slot_is_the_head_split_regions_k_times_wider():
     # A producer that predates the field publishes no TP: read as equal.
     assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).tp_size is None
     assert mc.producer_slot_bps(mine, segments, replicated, 4, None) == mine
+
+
+# ---------------------------------------------------------------------------
+# ATOM_PD_FREE_UNREAD_PREFIX: stage 0 reports the source prefix no decode reads
+# ---------------------------------------------------------------------------
+
+
+def _unread_stage(mc, *, pp_rank=0, switch=True, hold=True):
+    """A TP1 producer stage of four on its real write listener; its send
+    workers and chunked dispatch never run. With ``hold`` it holds transfer
+    7 of request "r7", as the save of a finished prefill leaves it."""
+    conn = object.__new__(mc.MooncakeConnector)
+    conn.is_producer, conn.is_consumer = True, False
+    conn._init_transfer_state()
+    conn.tp_rank, conn.tp_size, conn.pp_rank, conn.pp_size = 0, 1, pp_rank, 4
+    conn._side_channel_port = 1
+    conn._free_unread_prefix = switch
+    conn._send_executor = SimpleNamespace(submit=lambda fn, data: None)
+    conn._dispatch_ready_chunked_requests = lambda: None
+    conn._send_to_stage = lambda stage, parts, keep=False: None
+    if hold:
+        conn._await_release({7: "r7"})
+    return conn
+
+
+def _listen(monkeypatch, mc, conn, messages):
+    """Run ``conn``'s write listener over ``(type, payload)`` messages."""
+    from contextlib import nullcontext
+
+    class _Stop(Exception):
+        pass
+
+    class _Socket:
+        def poll(self, timeout):
+            if not messages:
+                raise _Stop
+            return mc.zmq.POLLIN
+
+        def recv_multipart(self):
+            return [b"decode", *messages.pop(0)]
+
+    monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *_a, **_k: nullcontext(_Socket()))
+    with pytest.raises(_Stop):
+        conn._write_listener()
+
+
+def _unread_write(mc, rank, computed, *, skip=1, tp=2, **extra):
+    request = {
+        "request_id": f"decode-{rank}",
+        "transfer_id": 7,
+        "consumer_host": "d",
+        "consumer_rpc_port": 1,
+        "consumer_tp_size": tp,
+        "consumer_tp_rank": rank,
+        "num_computed_blocks": computed,
+        "src_block_skip_factor": skip,
+        **extra,
+    }
+    return (mc.MSG_WRITE_REQUEST, mc.msgpack.dumps(request))
+
+
+def _release(mc, tp=2):
+    payload = mc.msgpack.dumps({"transfer_id": 7, "consumer_tp_size": tp})
+    return (mc.MSG_RELEASE, payload)
+
+
+def test_stage_0_reports_the_fewest_skipped_blocks_once_every_rank_asked(
+    monkeypatch,
+):
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    conn = _unread_stage(mc)
+    # Rank 0 twice: counted once, at the fewer blocks it skips.
+    _listen(
+        monkeypatch,
+        mc,
+        conn,
+        [_unread_write(mc, 0, 3, skip=2), _unread_write(mc, 0, 2, skip=2)],
+    )
+    assert conn.get_finished().unread_prefix == {}
+
+    _listen(monkeypatch, mc, conn, [_unread_write(mc, 1, 5, skip=2)])
+    assert conn.get_finished().unread_prefix == {"r7": 4}
+    assert conn.get_finished().unread_prefix == {}  # reported once
+    # A rank asking again after the report reports nothing more.
+    _listen(monkeypatch, mc, conn, [_unread_write(mc, 1, 0, skip=2)])
+    assert conn.get_finished().unread_prefix == {}
+
+    _listen(monkeypatch, mc, conn, [_release(mc), _release(mc)])
+    out = conn.get_finished()
+    assert out.finished_sending == {"r7"} and out.unread_prefix == {}
+    assert conn._unread_prefix_ranks == {}
+
+
+def test_a_rank_that_never_asked_keeps_the_prefix_and_release_drops_it(
+    monkeypatch,
+):
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    conn = _unread_stage(mc)
+    _listen(monkeypatch, mc, conn, [_unread_write(mc, 0, 3)])
+    assert conn.get_finished().unread_prefix == {}
+    assert conn._unread_prefix_ranks == {7: {0: 3}}
+
+    _listen(monkeypatch, mc, conn, [_release(mc), _release(mc)])
+
+    out = conn.get_finished()
+    assert out.finished_sending == {"r7"} and out.unread_prefix == {}
+    assert conn._unread_prefix_ranks == {}
+
+
+@pytest.mark.parametrize(
+    ("pp_rank", "switch", "chunked"),
+    [(1, True, False), (0, True, True), (0, False, False)],
+    ids=["stage-1", "chunked", "switch-off"],
+)
+def test_no_unread_prefix_is_reported_off_stage_0_chunked_or_switched_off(
+    monkeypatch, pp_rank, switch, chunked
+):
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    conn = _unread_stage(mc, pp_rank=pp_rank, switch=switch)
+    extra = {"chunked_transfer": True} if chunked else {}
+    _listen(
+        monkeypatch,
+        mc,
+        conn,
+        [_unread_write(mc, rank, 3, **extra) for rank in (0, 1)],
+    )
+    assert conn.get_finished().unread_prefix == {}
+    assert conn._unread_prefix_ranks == {}
+
+
+class _Landing:
+    """A decode landing pool: one partition per stage, nothing written."""
+
+    def advertise(self, addr, num_stages):
+        return {"epoch": 1, "base": 0, "slot_bytes": 64, "slots": [0]}
+
+    def begin(self, req_id, nonce, dst_block_ids, stage_addrs):
+        pass
+
+
+@pytest.mark.parametrize("landing", [False, True], ids=["staged", "landing"])
+def test_every_stage_reads_only_past_the_prefix_stage_0_reports(monkeypatch, landing):
+    """The consumer's own write requests: each stage's source is the producer's
+    prompt pages past ``off * skip``, the prefix stage 0 then reports."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    remote = list(range(20, 32))  # the producer's prompt pages
+    skip, offsets, stages = 2, {0: 2, 1: 1}, 3
+    posted = []
+    for rank, off in offsets.items():
+        conn = _real_consumer(monkeypatch)
+        conn.tp_rank, conn.tp_size = rank, len(offsets)
+        if landing:
+            conn._landing = _Landing()
+        conn._enqueue_write_requests = lambda reqs, fence=None: posted.extend(reqs)
+        meta = ConnectorMetadata._build_req_meta(
+            req_id="d7",
+            local_block_ids=list(range(100, 100 + len(remote) // skip)),
+            kv_transfer_params={
+                "remote_block_ids": remote,
+                "remote_host": "10.0.0.1",
+                "remote_handshake_port": 6301,
+                "remote_pp_size": stages,
+                "tp_size": 1,
+                "transfer_id": 7,
+                "num_computed_blocks": off,
+                "src_block_skip_factor": skip,
+            },
+        )
+        conn.start_load_kv(
+            SimpleNamespace(
+                request_id_to_transfer_id={"d7": 7}, reqs_to_recv={"d7": meta}
+            )
+        )
+
+    assert len(posted) == stages * len(offsets)
+    for _, (_, payload) in posted:
+        body = mc.msgpack.loads(payload)
+        off = offsets[body["consumer_tp_rank"]]
+        assert body["src_block_ids"] == remote[off * skip :]
+        assert ("mla_landing" in body) == landing
+
+    producer = _unread_stage(mc)
+    to_stage_0 = [
+        (kind, payload)
+        for addr, (kind, payload) in posted
+        if addr == "tcp://10.0.0.1:6301"
+    ]
+    _listen(monkeypatch, mc, producer, to_stage_0)
+    blocks = min(off * skip for off in offsets.values())
+    assert producer.get_finished().unread_prefix == {"r7": blocks}
+
+
+@pytest.mark.parametrize("when", ["before-save", "after-free"])
+def test_a_source_stage_0_does_not_hold_reports_no_prefix(monkeypatch, when):
+    """Before the save no request owns it yet; after the free its
+    finished_sending went out, and a report must never follow that."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    conn = _unread_stage(mc, hold=when == "after-free")
+    if when == "after-free":
+        _listen(monkeypatch, mc, conn, [_release(mc), _release(mc)])
+        assert conn.get_finished().finished_sending == {"r7"}
+    _listen(monkeypatch, mc, conn, [_unread_write(mc, r, 3) for r in (0, 1)])
+    out = conn.get_finished()
+    assert out.unread_prefix == {} and out.finished_sending == set()
+    assert conn._unread_prefix_ranks == {}
+
+
+def test_a_prefix_every_rank_reads_from_the_start_is_not_reported(monkeypatch):
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    conn = _unread_stage(mc)
+    _listen(monkeypatch, mc, conn, [_unread_write(mc, 0, 3), _unread_write(mc, 1, 0)])
+    assert conn.get_finished().unread_prefix == {}
+
+
+@pytest.mark.parametrize(
+    ("pp", "tp", "chunked"),
+    [(1, 1, False), (4, 2, False), (4, 1, True)],
+    ids=["pp1", "p-tp2", "chunked"],
+)
+def test_the_unread_prefix_switch_refuses_a_producer_it_cannot_serve(
+    monkeypatch, pp, tp, chunked
+):
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setenv("ATOM_PD_FREE_UNREAD_PREFIX", "1")
+    # Early handoff is on by default and runs chunked transfer.
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
+
+    def config(role="kv_producer", pp=pp, tp=tp, chunked=chunked):
+        return SimpleNamespace(
+            pipeline_parallel_size=pp,
+            tensor_parallel_size=tp,
+            kv_transfer_config={
+                "kv_connector": "mooncake",
+                "kv_role": role,
+                "enable_chunked_transfer": chunked,
+            },
+        )
+
+    with pytest.raises(RuntimeError, match="ATOM_PD_FREE_UNREAD_PREFIX"):
+        mc.free_unread_prefix_enabled(config())
+    assert mc.free_unread_prefix_enabled(config(pp=4, tp=1, chunked=False))
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "1")
+    with pytest.raises(RuntimeError, match="ATOM_PD_FREE_UNREAD_PREFIX"):
+        mc.free_unread_prefix_enabled(config(pp=4, tp=1, chunked=False))
+    monkeypatch.setenv("ATOM_PD_EARLY_HANDOFF", "0")
+    # A decode never reports; the switch set there too is no refusal.
+    assert not mc.free_unread_prefix_enabled(config(role="kv_consumer"))
+    monkeypatch.setenv("ATOM_PD_FREE_UNREAD_PREFIX", "0")
+    assert not mc.free_unread_prefix_enabled(config())

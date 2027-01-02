@@ -139,6 +139,8 @@ class KVOutputAggregator:
             raise ValueError("terminal_tombstone_limit must be positive")
         self._world_size = world_size
         self._received_handoffs: dict[ReqId, dict[int, object]] = {}
+        # Each worker's unread source prefix; the smallest once all reported.
+        self._unread_prefix: dict[ReqId, dict[int, int]] = {}
         self._sending = _TPCompletionGroup[ReqId](
             world_size,
             terminal_tombstone_limit,
@@ -186,6 +188,9 @@ class KVOutputAggregator:
         for worker_idx, output in enumerate(worker_outputs):
             for req_id, handoff in output.received_handoffs.items():
                 self._received_handoffs.setdefault(req_id, {})[worker_idx] = handoff
+            if output.unread_prefix:
+                for req_id, num_blocks in output.unread_prefix.items():
+                    self._unread_prefix.setdefault(req_id, {})[worker_idx] = num_blocks
             self._sending.report_many(
                 worker_idx,
                 output.finished_sending,
@@ -228,6 +233,17 @@ class KVOutputAggregator:
         done_saving, _ = self._saving.drain()
         done_loading, failed_loading = self._loading.drain()
         done_connector_keys, failed_connector_keys = self._connector_completions.drain()
+        unread_prefix = {}
+        if self._unread_prefix:
+            unread_prefix = {
+                req_id: min(self._unread_prefix.pop(req_id).values())
+                for req_id, workers in list(self._unread_prefix.items())
+                if len(workers) == self._world_size
+            }
+            # A retired send drops a report some worker never made; no worker
+            # reports after its own send completes (`KVConnectorOutput`).
+            for req_id in done_sending:
+                self._unread_prefix.pop(req_id, None)
         connector_completions = {
             ConnectorCompletion(
                 channel=key[0],
@@ -263,11 +279,13 @@ class KVOutputAggregator:
             finished_loading=done_loading,
             failed_loading=failed_loading,
             connector_completions=connector_completions,
+            unread_prefix=unread_prefix,
         )
 
     def reset(self) -> None:
         """Clear all internal tracking state."""
         self._received_handoffs.clear()
+        self._unread_prefix.clear()
         self._sending.reset()
         self._receiving.reset()
         self._saving.reset()

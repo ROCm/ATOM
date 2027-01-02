@@ -7,6 +7,7 @@ import os
 import time
 
 BOUND, DONE, FATAL, STOP = "bound", "done", "fatal", "stop"
+UNREAD = "unread"
 MARKER = "PD_SEND_TEST_MARKER"
 
 
@@ -30,6 +31,17 @@ def bound_then_done(spec, from_stage, to_stage):
     to_stage.send((DONE, ["xfer-a"]))
     while from_stage.recv()[0] != STOP:
         pass
+
+
+def bound_then_unread_done_then_fatal(spec, from_stage, to_stage):
+    """An unread prefix and a release, then a fault once the stage hands over
+    anything."""
+    to_stage.send((BOUND, "engine"))
+    to_stage.send((UNREAD, [("xfer-a", 3)]))
+    to_stage.send((DONE, ["xfer-a"]))
+    from_stage.recv()
+    to_stage.send((FATAL, "write listener exited: OSError('gone')"))
+    time.sleep(600)
 
 
 def echo(spec, from_stage, to_stage):

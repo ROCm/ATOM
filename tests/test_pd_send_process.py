@@ -597,6 +597,62 @@ def test_the_stage_reports_a_done_once_and_stops_its_send_process(
     assert stage._send_process.proc.exitcode == 0
 
 
+def test_the_stage_takes_unread_prefixes_beside_releases_and_still_dies_on_fatal(
+    spawnable, monkeypatch
+):
+    stage = send_stage()
+    stage._send_process = link_to(
+        children.bound_then_unread_done_then_fatal, monkeypatch
+    )
+    try:
+        done, unread = set(), {}
+
+        def reported():
+            out = stage.get_finished()
+            done.update(out.finished_sending)
+            unread.update(out.unread_prefix)
+            return done and unread
+
+        wait_until(reported, "the stage's done and unread reports")
+        assert (done, unread) == ({"xfer-a"}, {"xfer-a": 3})
+        stage._send_process.saved({})  # anything the stage hands over
+        with pytest.raises(RuntimeError, match="pd-send-pp0 failed: write listener"):
+            wait_until(lambda: stage.get_finished() and False, "the stage's error")
+    finally:
+        stage._send_process.proc.kill()
+
+
+def test_the_send_process_reports_stage_0s_unread_prefix_once_every_rank_asked(
+    monkeypatch,
+):
+    h = Harness(LAST, 1)
+    state = created_state(h, monkeypatch)
+    state.update(_free_unread_prefix=True, pp_rank=0)
+    done, unread = [], []
+    c = sp._connector_class().create(
+        state,
+        dict(enumerate(h.src_views)),
+        done.append,
+        unread=lambda *u: unread.append(u),
+    )
+    c._await_release({"xfer-a": "req-a"})  # the save of its finished prefill
+    for rank, computed in ((0, 2), (1, 1)):
+        c._note_unread_prefix(
+            {
+                "request_id": f"d{rank}",
+                "transfer_id": "xfer-a",
+                "consumer_tp_size": 2,
+                "consumer_tp_rank": rank,
+                "num_computed_blocks": computed,
+                "src_block_skip_factor": 2,
+            }
+        )
+        assert unread == ([] if rank == 0 else [("req-a", 2)])
+    with c._completion_lock:
+        c._mark_done_sending("req-a")
+    assert done == ["req-a"] and unread == [("req-a", 2)]
+
+
 # ---- T4: the pool's views across the process boundary ----
 
 
@@ -729,7 +785,7 @@ def test_the_child_hands_the_stage_slot_regions_to_its_connector(pool, monkeypat
 
     class Connector:
         @classmethod
-        def create(cls, state, views, done, slots=(), num_slots=0):
+        def create(cls, state, views, done, slots=(), num_slots=0, unread=None):
             created.append((sorted(views), slots, num_slots))
             return cls()
 

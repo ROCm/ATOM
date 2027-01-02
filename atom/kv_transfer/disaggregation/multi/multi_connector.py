@@ -50,7 +50,8 @@ Completion reporting and source-block retention
 Send and save completions are reported immediately so each transfer can make
 progress independently. The scheduler retains source blocks through the
 sub-connectors' ``should_defer_free`` predicates until pending sends, active
-saves, and computed KV awaiting save dispatch have all finished.
+saves, and computed KV awaiting save dispatch have all finished, except the
+leading blocks no decode rank reads, which a finished source may return earlier.
 """
 
 from __future__ import annotations
@@ -411,6 +412,7 @@ class MultiConnector(KVConnectorBase):
         save_now: list = []
         completions: set = set()
         received_handoffs = {}
+        unread_prefix = {}
         for c in self._connectors:
             o = _normalize_finished(c.get_finished())
             recv |= o.finished_recving
@@ -421,6 +423,7 @@ class MultiConnector(KVConnectorBase):
             save_now.extend(o.finished_saving)
             completions |= o.connector_completions
             received_handoffs.update(o.received_handoffs)
+            unread_prefix.update(o.unread_prefix)
 
         return KVConnectorOutput(
             finished_sending=set(send_now),
@@ -431,6 +434,7 @@ class MultiConnector(KVConnectorBase):
             failed_loading=load_failed,
             connector_completions=completions,
             received_handoffs=received_handoffs,
+            unread_prefix=unread_prefix,
         )
 
     def get_finished_recv_blocks(self) -> list[int]:
@@ -959,6 +963,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             hasattr(c, "should_defer_free") and c.should_defer_free(seq)
             for c in self._connectors
         )
+
+    def only_send_holds(self, seq: Any) -> bool:
+        """True only when the one sub still holding `seq` says its send alone does."""
+        holders = [c for c in self._connectors if c.should_defer_free(seq)]
+        return len(holders) == 1 and holders[0].only_send_holds(seq)
 
     def protected_block_ids(self, seq: Any):
         """Union exact protections only when every deferring sub can narrow."""

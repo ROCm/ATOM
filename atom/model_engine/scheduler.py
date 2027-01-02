@@ -3162,6 +3162,25 @@ class Scheduler:
         # keyed on these blocks once nothing can read them again.
         self._connector_source_blocks_released(seq)
 
+    def _release_unread_prefix(self, req_id, num_blocks: int) -> None:
+        """Free the first ``num_blocks`` source blocks of a finished request no
+        decode reads, while only its P/D send holds it (a pending save reads
+        them all). The report comes once per request (`KVConnectorOutput`)."""
+        seq = self._deferred_sequence(req_id)
+        if (
+            seq is None
+            or not 0 < num_blocks < len(seq.block_table)
+            # An aborted or unfinished prefill may still have a chunk in flight,
+            # whose hashes are filed by block position when it lands.
+            or produced_no_handoff(seq)
+            or not self.kv_connector.only_send_holds(seq)
+        ):
+            return
+        # A stall-escaped save reads as no save leg; drop it, as `preempt` does,
+        # so it cannot later read blocks this hands back.
+        self._connector_release_stalled_save(seq)
+        self.block_manager.free_leading_blocks(seq, num_blocks)
+
     def _save_abandon_timeout_s(self) -> float:
         """Seconds a deferred save may sit before reclamation, or 0 to disable.
 
@@ -7635,6 +7654,9 @@ class Scheduler:
                 continue
             self.failed_recving_kv_req_ids.append(req_id)
 
+        # Before the send releases below, which free only what this leaves.
+        for req_id, num_blocks in kv_connector_output.unread_prefix.items():
+            self._release_unread_prefix(req_id, num_blocks)
         finished_saving = kv_connector_output.finished_saving or ()
         for req_id in kv_connector_output.finished_sending or ():
             assert (

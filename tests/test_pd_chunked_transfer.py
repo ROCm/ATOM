@@ -106,6 +106,7 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c.done_recving = set()
     c.failed_recving = set()
     c._received_handoffs = {}
+    c._unread_prefix = {}
     c._rail_pool = None
     c.transfer_engine = MemoryEngine()
     c._notify_transfer_result = MagicMock()
@@ -349,6 +350,7 @@ def consumer(expected=2):
     c.done_recving = set()
     c.failed_recving = set()
     c._received_handoffs = {}
+    c._unread_prefix = {}
     c._scatter_slot = None
     return c
 

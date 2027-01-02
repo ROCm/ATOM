@@ -290,7 +290,7 @@ ORs its subs, so each owner vetoes the free on its own:
 
 | State of a finished producer request | Release decision |
 |---|---|
-| Saves complete, send still pending | retain — the send still claims it |
+| Saves complete, send still pending | retain — the send still claims it, except the leading blocks an `unread_prefix` report names |
 | Send complete, save still in flight | retain — offload still claims it |
 | Send complete, suffix save not dispatched | retain — offload still claims it |
 | Nobody claims it | free |
@@ -332,7 +332,11 @@ computed in 64-token steps saves `[0,64)` and `[64,128)` during prefill, then
 
 `_reconcile_stalled_deferred_saves` abandons a save whose report never arrives,
 then re-asks `should_defer_free`: if the send still claims the source, the
-blocks stay put and `finished_sending` remains their only releaser. The abandon
+blocks stay put and `finished_sending` remains their releaser (except the
+leading blocks no decode reads, which a producer's `unread_prefix` report may
+return first if it arrives once the request has finished and only the send
+holds them; a report that arrives earlier, while a save is pending, or for an
+aborted source is dropped and not retried). The abandon
 happens once (`seq._save_abandoned`); the release attempt repeats every
 interval, so a late report still collects the blocks.
 
