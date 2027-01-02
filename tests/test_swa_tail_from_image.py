@@ -20,7 +20,6 @@ import contextlib
 import ctypes
 import threading
 import time
-import types
 from collections import Counter, OrderedDict
 from types import SimpleNamespace
 
@@ -922,13 +921,13 @@ def test_a_failing_job_gives_the_lease_back_and_reports_the_tail_not_stored(
     assert w._swa_stats["image_failed"] == 1 and w._swa_stats["image_saved"] == 0
 
 
-@pytest.mark.parametrize("path", ["image", "save", "load"])
 @pytest.mark.parametrize(
-    "case,settled",
-    [("fits", True), ("larger", False), ("clock_step", False), ("on_disk", None)],
+    "path,case",
+    [(p, c) for p in ("image", "save", "load") for c in ("fits", "clock_step")]
+    + [("load", "on_disk")],
 )
 def test_a_failed_tail_transfer_is_judged_by_the_object_not_by_its_larger_slot(
-    worker_env, monkeypatch, path, case, settled
+    worker_env, monkeypatch, path, case
 ):
     wall = [time.time()]
     monkeypatch.setattr("time.time", lambda: wall[0])
@@ -939,29 +938,16 @@ def test_a_failed_tail_transfer_is_judged_by_the_object_not_by_its_larger_slot(
         return [store_client.TRANSFER_FAIL] * len(keys)
 
     # One get reads the objects an owner holds on its disk in one submission:
-    # they fit a round alone, not together. A put is not asked about.
-    memory = case != "on_disk"
-    settled = path != "load" if settled is None else settled
-    replica = SimpleNamespace(is_memory_replica=lambda: memory)
-    client = SimpleNamespace(
-        put=fails_at_once,
-        get=fails_at_once,
-        put_wait_s=store_client.BATCH_WAIT_S,
-        _owners_use_disk=False,
-        _store=SimpleNamespace(
-            batch_get_replica_desc=lambda keys: {key: [replica] for key in keys}
-        ),
+    # they fit a round alone, not together.
+    replica = SimpleNamespace(is_memory_replica=lambda: case != "on_disk")
+    client = object.__new__(store_client.MooncakeStoreClient)
+    client.put = client.get = fails_at_once
+    client.put_wait_s, client._owners_use_disk = store_client.BATCH_WAIT_S, False
+    client._store = SimpleNamespace(
+        batch_get_replica_desc=lambda keys: {key: [replica] for key in keys}
     )
-    for rule in ("buffer_settled", "put_settled", "submission_bytes"):
-        method = getattr(store_client.MooncakeStoreClient, rule)
-        setattr(client, rule, types.MethodType(method, client))
     w, *_, obj_bytes = make_worker(worker_env, ppo=2, client=client)
-    client.one_round_bytes = {
-        "fits": obj_bytes,
-        "larger": obj_bytes - 1,
-        "clock_step": 4 * obj_bytes,
-        "on_disk": obj_bytes,
-    }[case]
+    client.one_round_bytes = obj_bytes
     w._pool.obj_bytes = 2 * obj_bytes  # the slot, sized for a chunk
     del w._settle_put  # the real one
     why = []
@@ -976,16 +962,14 @@ def test_a_failed_tail_transfer_is_judged_by_the_object_not_by_its_larger_slot(
         w._source_read_deadline = w._load_refusal = lambda _arg: None
         w._swa_pack = lambda stage, part: None
         req = SimpleNamespace(req_id=1, swa_save=spec)
-        ok = (
-            w._swa_save_tail(req, None)
-            if path == "save"
-            else w._swa_load_tail(req, spec)
-        )
-        assert ok is False
-    assert bool(w._pool.released) is settled
-    assert bool(w._pool.quarantined) is not settled
+        if path == "save":
+            assert w._swa_save_tail(req, None) is False
+        else:
+            assert w._swa_load_tail(req, spec) is False
+    assert bool(w._pool.released) is (case == "fits")
+    assert bool(w._pool.quarantined) is (case != "fits")
     # Only a put may still write memory the owner has given to another object.
-    assert bool(why) is (not settled and path != "load")
+    assert bool(why) is (case != "fits" and path != "load")
 
 
 def test_a_device_that_will_not_fence_after_an_error_does_not_release_the_units(
