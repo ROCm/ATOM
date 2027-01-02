@@ -41,6 +41,8 @@ def _gemma_rmsnorm_kernel(
     Each program handles multiple rows in a persistent-thread loop.
     Assumes n_cols <= BLOCK_SIZE (single-tile per row).
     """
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    epsilon = tl.cast(epsilon, tl.float32)
     row_start = tl.program_id(0)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < n_cols

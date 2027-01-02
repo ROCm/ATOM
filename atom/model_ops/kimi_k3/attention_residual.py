@@ -127,6 +127,9 @@ if _HAS_TRITON:
         # same way, so an MoE layer can hand over its routed and shared expert
         # outputs unsummed and skip an entire [T, H] elementwise kernel.
         # Bank strides can place live rows or blocks past 2**31 elements.
+        # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+        eps = tl.cast(eps, tl.float32)
+        out_eps = tl.cast(out_eps, tl.float32)
         t = tl.program_id(0).to(tl.int64)
         o_d = tl.arange(0, BD)
         m_d = o_d < H

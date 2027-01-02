@@ -33,6 +33,8 @@ def l2norm_fwd_kernel1(
     BD: tl.constexpr,
     eps,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     i_t = tl.program_id(0)
     x += i_t * D
     y += i_t * D
@@ -67,6 +69,8 @@ def l2norm_fwd_kernel(
     BT: tl.constexpr,
     BD: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     i_t = tl.program_id(0)
     _p_x_0 = (i_t * BT) + tl.arange(0, BT)
     _p_x_1 = (0) + tl.arange(0, BD)
@@ -88,6 +92,8 @@ def l2norm_fwd_kernel(
 
 @triton.jit
 def l2norm_fwd_kernel2(X, Y, eps, M, N: tl.constexpr, MBLOCK: tl.constexpr):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     xoffset = tl.program_id(0) * MBLOCK
     row_idx = xoffset + tl.arange(0, MBLOCK)[:, None]
     xmask = row_idx < M
