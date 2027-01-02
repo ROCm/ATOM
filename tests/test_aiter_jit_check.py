@@ -53,7 +53,8 @@ def test_stale_modules(tmp_path, caplog):
     # includes: one resolving nowhere, one of a header in another folder (not dated)
     cu = '#include "op.cuh"\n#include "nowhere.h"\n#include "../inc/x.h"\n'
     files = {"op/op.cu": cu, "op/op.cuh": "#include <sub/deep.cuh>\n", "inc/x.h": "x"}
-    files |= {"op/sub/deep.cuh": '#include "lds.cuh"\n', "op/sub/lds.cuh": "b"}
+    files |= {"op/sub/deep.cuh": '#include "lds.cuh"\n', "op/top.cuh": "b"}
+    files["op/sub/lds.cuh"] = '#include "top.cuh"\n'  # found in op/, not op/sub/
     root, jit = _checkout(tmp_path, files)
     src, outside = root / "op" / "op.cu", tmp_path / "outside.cu"
     outside.write_text("x")  # a source outside the checkout is not dated
@@ -68,8 +69,8 @@ def test_stale_modules(tmp_path, caplog):
     (root / "inc" / "x.h").write_text("y")
     _commit(root, when=T + 1500)
     assert _stale(jit, root, srcs) == ([("module_old", T)], 2, 3)
-    # a change to a header it includes (through one in a subfolder, from its folder)
-    (root / "op/sub/lds.cuh").write_text("c")
+    # a change to a header it includes through two in a subfolder counts
+    (root / "op/top.cuh").write_text("c")
     _commit(root, when=T + 2000)
     both = [("module_new", T + 2000), ("module_old", T + 2000)]
     assert _stale(jit, root, srcs)[0] == both
@@ -268,6 +269,6 @@ def test_only_the_first_device_on_each_machine_warns(tmp_path, monkeypatch, capl
     (d, dm), (i, im), (w, wm) = [(r.levelno, r.getMessage()) for r in caplog.records]
     assert (d, dm) == (logging.DEBUG, "AITER JIT check: no sources for module_bad")
     assert i == logging.INFO and "2 of 5 modules checked" in im
-    assert "headers outside the listed files' folders not compared" in im
+    assert "folders, or only on the build's include path, not compared" in im
     assert w == logging.WARNING
     assert f"Delete {jit}/module_old.so and {jit}/build/module_old to rebuild" in wm

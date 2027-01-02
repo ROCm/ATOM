@@ -2197,7 +2197,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the diffusion server or the encoder-only server). At start, the first device's
     # process of each server on a machine warns about every AITER JIT module
     # (module_*.so in AITER_JIT_DIR) older than its sources (the files its build lists
-    # and the headers they include from their directories) in the AITER git checkout
+    # and the headers they include from their folders and the folders under them, not
+    # from the build's include folders alone) in the AITER git checkout
     # (their last commit, or mtime where uncommitted or older; a module with an undated
     # source or a generator is checked only when a dated source shows it stale): AITER
     # reuses a built module whatever its sources, so such a module may run old code

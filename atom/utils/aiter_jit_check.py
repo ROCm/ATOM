@@ -10,7 +10,8 @@ the old code, with no error: an OPUS logits module built before it learned an
 output argument silently never wrote that output. A module is reported when it is
 older than its sources (the files its build lists, and the headers they include from
 those files' directories and the folders under them; a header elsewhere, such as
-csrc/include, is not compared):
+csrc/include, or one found only through the build's include folders, such as
+<op>/include/, is not compared):
 than the last commit that touched them in the AITER git checkout, or, for a source
 with uncommitted changes, than that file's mtime alone. A commit dates a source, not
 its arrival: a module built before a pull brought in a commit made earlier than the
@@ -239,7 +240,8 @@ def check_aiter_jit(config, rank):
     logger.info(
         "AITER JIT check of %s: %d of %d modules checked (%d not: unknown, undated or "
         "generated sources, no git checkout or the %.0f s budget), %d older than their "
-        "sources (headers outside the listed files' folders not compared), %.1f s",
+        "sources (headers outside the listed files' folders, or only on the build's "
+        "include path, not compared), %.1f s",
         jit_dir,
         checked,
         total,
