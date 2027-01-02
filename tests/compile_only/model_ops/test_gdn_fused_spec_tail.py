@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""tests/gpu/model_ops/test_gdn_fused_spec_tail.py's check under Triton's
-interpreter, in a child process: the flag must precede the triton import."""
+"""The gpu test's check, interpreted in a child: TRITON_INTERPRET precedes triton."""
 
 import os
 import subprocess
@@ -22,7 +21,6 @@ def test_the_spec_tail_under_the_interpreter():
         "check(True, 'cpu'); check(False, 'cpu')"
     )
     env = {**os.environ, "TRITON_INTERPRET": "1", "HIP_VISIBLE_DEVICES": ""}
-    # The child's stderr goes to pytest's captured output.
     subprocess.run(
         [sys.executable, "-c", code], check=True, env=env, cwd=ROOT, timeout=600
     )

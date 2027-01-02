@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The one-launch GDN spec decode tail against each step's inputs: masks, query
-start loc, accepted-count padding and record cursors all computed directly in
-the test. The compile-only twin runs it interpreted."""
+"""The one-launch GDN spec decode tail against masks, query start loc, accepted
+counts and record cursors computed here; the compile-only twin interprets it."""
 
 from types import SimpleNamespace
 
@@ -55,18 +54,14 @@ def check_spec_tail(replay, device):
         md.num_cached_tokens = None
         b._attach_gdn_decode_metadata(batch, md, prepare_block_tables=False)
         accepted = torch.from_numpy(np.r_[bonus + 1, np.ones(MAX_BS - n, np.int32)])
-        want_cursors = cursors.copy()
-        if replay:
-            # -1 (prefill) gives 0; else restart past the flush edge, then add accepts.
-            for slot, count in zip(slots[:n], accepted[:n].tolist()):
-                if slot >= 0:
-                    cursor = int(cursors[slot])
-                    want_cursors[slot] = (
-                        0
-                        if cursor < 0
-                        else (0 if cursor + 2 * WIDTH > CACHE_LEN else cursor) + count
-                    )
-        want_pos = torch.tensor(want_cursors, device=device)
+        want_pos = cursors.copy()
+        if replay:  # -1 (prefill) gives 0; else restart past the flush edge, + accepts
+            held = slots[:n] >= 0
+            cursor = cursors[slots[:n][held]]
+            base = np.where(cursor + 2 * WIDTH > CACHE_LEN, 0, cursor)
+            count = accepted[:n].numpy()[held]
+            want_pos[slots[:n][held]] = np.where(cursor < 0, 0, base + count)
+        want_pos = torch.tensor(want_pos, device=device)
         loc = torch.from_numpy(cu[np.minimum(np.arange(MAX_BS + 1), n)])
         g = md.gdn_metadata
         for got, view, want, k in (
