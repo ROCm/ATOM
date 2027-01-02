@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.config import Config
+from atom.plugin.config import PluginConfig
 
 
 def _hash(**overrides):
@@ -17,6 +18,8 @@ def _hash(**overrides):
         "compilation_config": None,
         "parallel_config": None,
         "tensor_parallel_size": 4,
+        "pipeline_parallel_size": 1,
+        "plugin_config": None,
         "prefill_context_parallel_size": 1,
         "sequence_parallel_size": 1,
         "dcp_config": None,
@@ -24,7 +27,7 @@ def _hash(**overrides):
         "enable_mixed_prefill_decode": False,
         "index_cache_dtype": None,
         "index_cache_layout": None,
-        "hf_config": SimpleNamespace(),
+        "hf_config": SimpleNamespace(num_hidden_layers=8),
         "max_model_len": 4096,
         "max_num_seqs": 256,
         "max_num_batched_tokens": 16384,
@@ -193,3 +196,34 @@ def test_a_factor_alone_changes_the_hash(no_extension_state):
     base = _hash()
     no_extension_state._factors["ext"] = "recipe-a"
     assert _hash() != base
+
+
+TEXT = SimpleNamespace(num_hidden_layers=8, num_attention_heads=1)
+PLUGIN = {
+    "parallel_config": SimpleNamespace(pipeline_parallel_size=2, compute_hash=str),
+    "plugin_config": PluginConfig(is_vllm=True),
+    "hf_config": SimpleNamespace(text_config=TEXT),
+}
+DRAFT = {**PLUGIN, "plugin_config": PluginConfig(vllm_standalone_draft=True)}
+
+
+@pytest.mark.parametrize(
+    ("pp_a", "pp_b", "split", "same", "kw"),
+    [
+        (2, 4, None, False, {}),
+        (4, 4, "2,3,1,2", False, {}),  # only middle stages move
+        (2, 2, "4, 4", True, {}),  # the default, written out
+        (1, 1, "5,3", False, PLUGIN),  # vLLM plugin: own PP 1, vLLM's PP 2
+        (1, 1, "30,31", True, DRAFT),  # a draft is not split; 30,31 cannot fit it
+    ],
+)
+def test_hash_follows_the_pp_stage_spans(monkeypatch, pp_a, pp_b, split, same, kw):
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    a = _hash(pipeline_parallel_size=pp_a, **kw)
+    if split:
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", split)
+    assert (_hash(pipeline_parallel_size=pp_b, **kw) == a) == same
+
+
+def test_pp1_adds_no_pp_layers_factor(monkeypatch):
+    assert "'pp_layers'" not in _hashed_factors(monkeypatch)

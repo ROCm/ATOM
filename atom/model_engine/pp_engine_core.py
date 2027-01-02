@@ -389,7 +389,8 @@ class PPEngineCoreProc(EngineCore):
         ``dispatch_new`` gates publishing new state loads/stores exactly as in
         the base: a request parked only on its state load would otherwise wait
         for some unrelated batch to be scheduled, and the shutdown drain must
-        not hand out work that keeps it from converging.
+        not hand out work that keeps it from converging. A KV leg the build
+        sends takes its state load along either way.
         """
         if not self.kv_transfer_enabled:
             return
