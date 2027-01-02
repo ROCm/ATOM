@@ -259,7 +259,7 @@ class _Request:
     stages: dict[int, _StageTransfer]
     # None once a scatter has waited on it.
     compute_event: torch.cuda.Event | None
-    # When its write requests went out (time.monotonic()).
+    # When it was registered (time.monotonic()).
     started_at: float
     pending: int = 0
     failed: bool = False
@@ -794,8 +794,9 @@ class LandingReceiver:
                 waited,
                 running,
                 (
-                    f"; stage(s) {unacked} never acknowledged it, so it waits for "
-                    "them without a deadline and its pages stay held"
+                    f"; stage(s) {unacked} have not acknowledged it (this decode may "
+                    "not have asked them yet, under ATOM_PD_RECV_STAGE_LIMIT), so it "
+                    "waits for them without a deadline and its pages stay held"
                     if unacked
                     else ""
                 ),
