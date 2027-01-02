@@ -70,7 +70,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
     # leave reason); decided once in `__init__`, off for stand-ins without it.
     _supports_defer_decode_save = True
     _hold_decode_saves = False
-    # ATOM's own scheduler keeps a request without an answer in its queue.
+    # ATOM's own scheduler can do without an answer, so the client never waits.
     _queues_unanswered = True
 
     def __init__(
@@ -109,11 +109,8 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             # thread stops them all, for as long as the server is silent. Its
             # request waits in the queue instead, up to the lookup's timeout,
             # and runs without the tier if no answer came.
-            never_wait = (
-                self._queues_unanswered
-                and dp_lockstep(config)
-                and envs.OFFLOAD_ASYNC_LOOKUP_DEPTH > 0
-            )
+            in_queue = envs.OFFLOAD_ASYNC_LOOKUP_DEPTH > 0 and dp_lockstep(config)
+            never_wait = in_queue and self._queues_unanswered
             lookup_client = _MPLookupClient(
                 adapter,
                 config=config,
@@ -124,8 +121,8 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
                 driver_window=driver_window,
                 read_ttl_s=read_ttl_s,
             )
-            if never_wait and lookup_client.supports_async():
-                self.sends_lookup_at_admission = True
+            if in_queue and lookup_client.supports_async():
+                self.sends_lookup_at_admission = never_wait
                 self._min_lookup_defer_s = timeout
             self._mp_adapter = adapter
             self._scheduler_deadline_s = (

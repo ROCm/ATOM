@@ -142,6 +142,8 @@ class OffloadConfigShim:
     else on ATOM's Config is untouched by that path.
     """
 
+    enable_dwdp = False  # a vLLM engine's DP ranks step together
+
     def __init__(self, vllm_config: Any) -> None:
         self._vllm_config = vllm_config
         cache_config = getattr(vllm_config, "cache_config", None)

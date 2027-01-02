@@ -37,6 +37,7 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus, SequenceType
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+from atom.plugin.vllm.kv_transfer.offload_config import OffloadConfigShim
 from atom.plugin.vllm.kv_transfer.plugin_schedulers import PluginMPScheduler
 from atom.sampling_params import SamplingParams
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
@@ -902,14 +903,16 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
 
 
 @pytest.mark.parametrize(
-    "ranks, host, place, end",
-    [(1, "", 0, 1002.0), (2, "dwdp", 0, 1002.0), (2, "vllm", 0, 1002.0)]
-    + [(2, "", 0, 1030.0), (2, "", 1, 1030.0)],
+    "ranks, host, place, end, waits",
+    [(1, "", 0, 1002.0, 1), (2, "dwdp", 0, 1002.0, 1), (2, "vllm", 0, 1030.0, 1)]
+    + [(2, "", 0, 1030.0, 0), (2, "", 1, 1030.0, 0)],
 )
-def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, place, end):
+def test_a_silent_server_does_not_stop_a_dp_group(
+    monkeypatch, ranks, host, place, end, waits
+):
     """One DP rank that waits for its answer on this thread stops them all: there the
     request waits in the queue, to the lookup's timeout, and then just runs, also past
-    the prefetch's depth. DWDP engines step alone; vLLM fails a dropped load."""
+    the prefetch's depth. DWDP engines step alone. vLLM can ask in the end."""
     now, slept = [1000.0], []
     monkeypatch.setattr("time.monotonic", lambda: now[0] + sum(slept))
     monkeypatch.setattr("time.sleep", slept.append)
@@ -918,7 +921,7 @@ def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, plac
         own, flag = mp_scheduler.LMCacheMPConnectorScheduler, "_queues_unanswered"
         monkeypatch.setattr(own, flag, getattr(PluginMPScheduler, flag))
     parallel = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
-    dwdp = host == "dwdp"
+    dwdp = host == "dwdp" or (host == "vllm" and OffloadConfigShim.enable_dwdp)
     adapter = _AsyncAdapter(_Client(2, lookup_done=False))
     engine, connector, _ = engine_scheduler(
         monkeypatch, adapter=adapter, parallel_config=parallel, enable_dwdp=dwdp
@@ -931,7 +934,7 @@ def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, plac
         assert connector.lookup_would_defer(seqs[place])
     now[0] = end + 0.1
     _, scheduled = engine.schedule()
-    assert seqs[place].id in scheduled and bool(slept) == (end == 1002.0)
+    assert seqs[place].id in scheduled and bool(slept) == waits
     assert str(seqs[place].id) not in connector._lookup_defer_since  # waits anew
     if not slept:  # nor is one asked here, which the adapter would wait for
         assert connector._lookup_client.lookup([9] * 24, "not sent") is None
@@ -941,12 +944,13 @@ def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, host, plac
 def test_without_room_a_lookup_keeps_its_place(monkeypatch, ranks, blocks, runs):
     ranks = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
     adapter = _AsyncAdapter(_Client(2, lookup_done=False))
-    engine, *_ = engine_scheduler(
+    engine, connector, _ = engine_scheduler(
         monkeypatch, adapter=adapter, parallel_config=ranks, num_kvcache_blocks=blocks
     )
     engine.extend([Sequence([i] * n, 4) for i, n in enumerate((7, 7, 24, 7))])
-    _, scheduled = engine.schedule()  # the third is looked up: does the last overtake?
-    assert len(scheduled) == runs
+    connector.prefetch_lookups(engine.waiting)  # the third: does the last overtake it?
+    walk = engine._admission_walk(64, 0, stop_when_uncertain=False)
+    assert len(walk.admitted) == len(engine.schedule()[1]) == runs
 
 
 @pytest.mark.parametrize("sends, depth", [(False, "16"), (True, "0")])

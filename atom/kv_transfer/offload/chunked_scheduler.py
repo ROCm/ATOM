@@ -263,7 +263,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def prefetch_lookups(self, seqs) -> None:
         """Send lookups for waiting requests before they reach admission.
 
-        Called once per scheduling pass with the head of the waiting queue.
+        Called once per scheduling pass with the head of the waiting queue, and by
+        admission for a request past it (`sends_lookup_at_admission`).
         The answer is consumed by the ordinary `_fresh_tier_lookup` when the
         request is admitted, so only the round trip moves off the admission
         path; the hit, its pin and the memo are exactly what a synchronous
