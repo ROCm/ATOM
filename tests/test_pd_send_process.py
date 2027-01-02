@@ -1080,6 +1080,37 @@ def test_registration_hands_the_pool_to_the_send_process_and_registers_nothing(
     stage.transfer_engine.register_memory.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("switch", "pp_rank", "tp", "addr"),
+    [("0", 0, 1, ""), ("1", 0, 1, "ipc://kv"), ("1", 1, 1, ""), ("1", 0, 2, "")],
+    ids=["off", "stage-0", "stage-1", "tp2"],
+)
+def test_only_a_one_rank_stage_0_pushes_and_only_when_switched_on(
+    monkeypatch, switch, pp_rank, tp, addr
+):
+    monkeypatch.setenv("ATOM_PD_SEND_PUSH_TO_PP_HEAD", switch)
+    pc = SimpleNamespace(pipeline_parallel_rank=pp_rank, pp_kv_status_addr="ipc://kv")
+    config = SimpleNamespace(tensor_parallel_size=tp, parallel_config=pc)
+    assert sp.head_push_addr(config) == addr
+
+
+@pytest.mark.parametrize("head", ["takes", "refuses", None])
+def test_done_goes_to_the_pp_head_and_a_refused_one_to_the_stage(head):
+    to_stage, pushed = [], []
+
+    def try_send(output):
+        pushed.append(output.finished_sending)
+        return head == "takes"
+
+    pusher = head and SimpleNamespace(try_send=try_send)
+    report = sp._reporter(SimpleNamespace(send=to_stage.append), pusher)
+    report(sp.DONE, ["a"])
+    report(sp.FATAL, "gone")
+    relayed = [] if head == "takes" else [(sp.DONE, ["a"])]
+    assert to_stage == relayed + [(sp.FATAL, "gone")]
+    assert pushed == ([{"a"}] if head else [])
+
+
 # ---- T6: a send process as start, create and serve build it ----
 
 FIRST = STAGES[1]  # stage 0 of PP4, which the decode ranks release to

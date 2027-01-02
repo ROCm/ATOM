@@ -459,16 +459,21 @@ class PPEngineCoreProc(EngineCore):
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
         if kvoutput is None:
             kvoutput = KVConnectorOutput()
+        pp_messages = self.pp_transport.recv_kv_status(timeout_ms=0)
 
         # Mooncake's send already has PP-wide completion semantics. Report it
         # independently of saves: the scheduler owns the joint release barrier,
         # including suffix saves that have not been dispatched yet.
         non_offload = KVConnectorOutput(
-            finished_sending=kvoutput.finished_sending,
+            finished_sending=set(kvoutput.finished_sending),
             finished_recving=kvoutput.finished_recving,
             failed_recving=kvoutput.failed_recving,
             received_handoffs=kvoutput.received_handoffs,
         )
+        for pp_rank, stage_output in pp_messages:
+            # Releases stage 0's send process pushes (ATOM_PD_SEND_PUSH_TO_PP_HEAD).
+            if pp_rank == 0:
+                non_offload.finished_sending |= stage_output.finished_sending
         if not non_offload.is_empty():
             self.scheduler._update_from_kv_xfer_finished(non_offload)
 
@@ -484,7 +489,6 @@ class PPEngineCoreProc(EngineCore):
             # does not early-return and strand them.
             or kvoutput.connector_completions
         )
-        pp_messages = self.pp_transport.recv_kv_status(timeout_ms=0)
 
         if not has_offload and not pp_messages:
             return
