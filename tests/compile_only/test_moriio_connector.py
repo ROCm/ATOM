@@ -73,6 +73,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
             request_id="req",
             remote_host="host",
             remote_handshake_port=1,
+            remote_tp_size=1,
         )
 
     def test_too_few_remote_blocks_is_rejected_before_anything_is_read(self):

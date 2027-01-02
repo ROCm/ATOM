@@ -1029,7 +1029,7 @@ class MoRIIOConnector(KVConnectorBase):
         src_slot = int(getattr(meta, "remote_slot_index", -1))
         dst_slot = int(getattr(meta, "local_slot_index", -1))
         raw_remote_tp = int(meta.tp_size or 0)
-        remote_tp_size = raw_remote_tp or self.tp_size
+        remote_tp_size = self._producer_tp(meta)
         if self._rejects_write_request(req_id, src_slot, dst_slot, raw_remote_tp):
             self._fail_before_transfer(req_id, meta)
             return
@@ -1402,8 +1402,8 @@ class MoRIIOConnector(KVConnectorBase):
         request_id: str,
         remote_host: str,
         remote_handshake_port: int,
+        remote_tp_size: int,
         remote_dp_rank: int = 0,
-        remote_tp_size: int = 0,
     ) -> None:
         """Issue RDMA reads for all layers of a single request.
 
