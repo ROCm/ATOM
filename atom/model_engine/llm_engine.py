@@ -26,6 +26,7 @@ from atom.multimodal.registry import get_mrope_input_positions
 from atom.sampling_params import RequiredChannel, SamplingParams, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
+    TOOL_CALL_GRAMMAR_SCHEMA,
     WorkerGrammarPreflight,
     require_available,
     validate_execution_options,
@@ -190,6 +191,7 @@ class LLMEngine:
             kv_transfer=kv_transfer,
             multimodal=multimodal,
             relaxed_mtp=envs.ATOM_ENABLE_RELAXED_MTP,
+            tool_calls=params.json_schema == TOOL_CALL_GRAMMAR_SCHEMA,
         )
         preflight = self._structured_preflight
         key = (

@@ -242,6 +242,7 @@ class KimiK3Parser(ToolCallParser):
         required: bool,
         starts_in_reasoning: bool,
         answer: str | None = None,
+        may_be_empty: bool = False,
     ) -> str | None:
         """Hold every call in the tools section to its tool's schema, and the
         response to ``answer`` (`kimi_k3_grammar.py`)."""
@@ -250,6 +251,7 @@ class KimiK3Parser(ToolCallParser):
             required=required,
             starts_in_reasoning=starts_in_reasoning,
             answer=answer,
+            may_be_empty=may_be_empty,
         )
 
     @classmethod

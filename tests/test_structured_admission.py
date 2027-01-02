@@ -359,6 +359,26 @@ def test_engine_boundary_rejects_a_grammar_with_a_required_channel(fields):
     processor.structured_admission.assert_not_called()
 
 
+def test_engine_boundary_admits_a_decode_legs_tool_call_grammar_only():
+    from atom.model_engine.llm_engine import LLMEngine
+    from atom.sampling_params import SamplingParams
+    from atom.structured_output.validation import TOOL_CALL_GRAMMAR_SCHEMA
+
+    engine = LLMEngine.__new__(LLMEngine)
+    engine.config = NS(
+        kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+    )
+    engine._structured_preflight = Mock()
+    leg = {"do_remote_prefill": True, "do_remote_decode": False, "first_token_id": 7}
+    grammar = SamplingParams(
+        json_schema=TOOL_CALL_GRAMMAR_SCHEMA, structured_tool_format="{}"
+    )
+    engine.prepare_structured_request(grammar, leg)
+    engine._structured_preflight.submit.assert_called_once()
+    with pytest.raises(ValueError, match="P/D"):
+        engine.prepare_structured_request(SamplingParams(json_schema="{}"), leg)
+
+
 def test_speculative_schema_logprobs_refused_instead_of_wrong_distribution():
     from atom.sampling_params import SamplingParams
     from atom.structured_output.validation import validate_execution_options

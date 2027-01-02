@@ -564,10 +564,15 @@ def validate_execution_options(
     relaxed_mtp=False,
     synthetic=False,
     custom_stops=False,
+    tool_calls=False,
 ):
     """Refuses a grammar the deployment or request cannot run. `custom_stops`: the
-    request has stops of its own that `params` does not carry (given as ids)."""
-    from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+    request has stops of its own that `params` does not carry (given as ids).
+    `tool_calls`: the grammar is the one `configure_tool_call_grammar` sets."""
+    from atom.kv_transfer.disaggregation.pd_producer import (
+        disaggregated_kv_role,
+        pd_roles,
+    )
 
     if getattr(config, "pipeline_parallel_size", 1) > 1:
         raise ValueError("Structured output does not support pipeline parallelism")
@@ -575,12 +580,23 @@ def validate_execution_options(
         raise ValueError("Structured output cannot use relaxed MTP verification")
     # A KV offload tier (LMCache CPU) is not P/D: the request still decodes on
     # this engine, so its grammar state is never handed to another one.
-    if (
-        kv_transfer
-        or multimodal
-        or getattr(config, "enable_rapidserve", False)
-        or disaggregated_kv_role(config) is not None
-    ):
+    role = disaggregated_kv_role(config)
+    p_d = bool(kv_transfer) or role is not None
+    roles = pd_roles(config)
+    if p_d and tool_calls and roles.consumer and not roles.producer:
+        # Tool calls are held where they are written, on the decode server.
+        # Prefill, which refuses the grammar here, samples the first token
+        # without it, and the matcher takes that token as committed output
+        # (`StructuredRequest.capture`): a decode leg's grammar leaves a
+        # message's opening to the model, an end token included. A response
+        # schema may rule the token out, so it stays refused.
+        p_d = bool((kv_transfer or {}).get("do_remote_decode"))
+    if p_d and tool_calls:
+        raise ValueError(
+            "under P/D only a decode server holds tool calls; a prefill leg "
+            "samples its one token without the grammar"
+        )
+    if p_d or multimodal or getattr(config, "enable_rapidserve", False):
         raise ValueError("Structured output currently requires text without P/D")
     spec = getattr(config, "speculative_config", None)
     if synthetic or getattr(spec, "synthetic_acceptance_rates", None):
@@ -705,12 +721,19 @@ TOOL_CALL_GRAMMAR_SCHEMA = '{"x-atom": "tool-call-grammar"}'
 
 
 def tool_call_grammar_format(
-    parser_cls, tools, tool_choice, starts_in_reasoning, answer=None
+    parser_cls,
+    tools,
+    tool_choice,
+    starts_in_reasoning,
+    answer=None,
+    *,
+    may_be_empty=False,
 ):
     """The tool-call grammar the parser declares for this request, or None.
 
     With ``answer`` (a Lark expression), the grammar of the whole reply with
     the answer held to it, whether or not the request lets the model call.
+    ``may_be_empty`` also admits an end token as the first token.
     """
     tools = tools if tool_choice != "none" else None
     if parser_cls is None or not (tools or answer):
@@ -758,6 +781,7 @@ def tool_call_grammar_format(
             required=required,
             starts_in_reasoning=starts_in_reasoning,
             answer=answer,
+            may_be_empty=may_be_empty,
         )
     except RecursionError as exc:  # the walks recurse per level of the schema
         raise UnsupportedSchema(
@@ -857,6 +881,8 @@ async def configure_tool_call_grammar(
             tools,
             tool_choice,
             channel.starts_open,
+            # A decode leg's first token is its prefill's, and may end the message.
+            may_be_empty=bool((kv_transfer or {}).get("do_remote_prefill")),
         )
     except ValueError as exc:  # this request's schemas or tool_choice
         logger.debug("Tool calls left unconstrained: %s", exc)
@@ -874,6 +900,7 @@ async def configure_tool_call_grammar(
             relaxed_mtp=relaxed_mtp,
             synthetic=synthetic,
             custom_stops=custom_stops,
+            tool_calls=True,
         )
     except ValueError as exc:
         _left_unconstrained(str(exc))

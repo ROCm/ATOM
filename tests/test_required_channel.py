@@ -35,6 +35,7 @@ from atom.model_engine.scheduler import (
 )
 from atom.model_engine.sequence import SequenceType
 from atom.sampling_params import UNCONSTRAINED, RequiredChannel, SamplingParams
+from atom.structured_output import StructuredRequest
 
 # Kimi-K3's ids for its control tokens and the words between them, as its
 # tokenizer encodes them (checked against /share_nfs/models/moonshotai/Kimi-K3).
@@ -623,3 +624,28 @@ def test_pd_first_token_counts_once(seq_factory):
     sched.postprocess(list(sched.running), _output(seq, [20]), batch=batch)
     assert seq.required_channel_state == 2  # counted twice it would be 3
     assert ch.advance(0, [10, 10, 20]) == 3
+
+
+@pytest.mark.parametrize("drafts", [0, 3])
+def test_pd_first_token_is_the_grammars_first_committed_token(seq_factory, drafts):
+    """A P/D consumer's matcher starts with the producer's T0, once, and never
+    with the padding of the first verify window."""
+    from atom.structured_output.validation import TOOL_CALL_GRAMMAR_SCHEMA
+
+    sched = Scheduler(MockConfig())
+    sched.mtp_k = drafts
+    seq = seq_factory(
+        [3, 4, 5, 6],
+        sampling_params=SamplingParams(
+            max_tokens=8,
+            json_schema=TOOL_CALL_GRAMMAR_SCHEMA,
+            structured_tool_format="{}",
+        ),
+        kv_transfer_params={"first_token_id": 10},
+    )
+    seq.num_cached_tokens = seq.num_prompt_tokens
+    sched._schedule_first_decode_after_remote_kv(seq)
+    first = StructuredRequest.capture(seq)
+    assert (first.start, first.tokens) == (0, (10,)) and first.schema is not None
+    again = StructuredRequest.capture(seq)
+    assert (again.start, again.tokens, again.schema) == (1, (), None)
