@@ -17,6 +17,12 @@ docker pull rocm/atom-dev:latest
 ```
 All the operations below will be executed inside the container.
 
+On gfx1250, Muse Spark uses AITER's FlyDSL residual gate and expert combine,
+its grouped attention output gate and its split-logit router top-k when the
+installed AITER provides them (ROCm/aiter#9212, #9214 and #9215). The server
+log reports `AITER Muse fusions ENABLED` or `DISABLED` with the reason. Set
+`ATOM_MUSE_FLYDSL=0` to run the unfused paths.
+
 ## Launching server
 
 ### TP4

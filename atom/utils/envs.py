@@ -707,6 +707,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_DSV41_MHC_BACKEND", "auto"
     ).lower(),
     # --- Kernel Fusion Toggles ---
+    # Muse Spark on gfx1250: AITER's FlyDSL residual gate + RMSNorm and expert
+    # combine, grouped attention output gate and split-logit router top-k, used
+    # when the installed AITER provides them. Set to 0 for the unfused paths.
+    "ATOM_MUSE_FLYDSL": lambda: os.getenv("ATOM_MUSE_FLYDSL", "1") == "1",
+    # With ATOM_MUSE_FLYDSL, gate the Muse attention output in two launches
+    # (AITER rms_norm, then fused_sigmoid_mul) instead of the grouped one.
+    "ATOM_MUSE_ATTN_GATE_TWO_LAUNCH": lambda: (
+        os.getenv("ATOM_MUSE_ATTN_GATE_TWO_LAUNCH", "0") == "1"
+    ),
     # fused_compress_attn: switch between Triton (default historical) and a
     # flydsl drop-in for V4-Pro Compressor (Main BF16 + Indexer FP8) paths.
     # "auto" picks flydsl when shape matches the supported configs (D ∈

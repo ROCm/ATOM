@@ -25,6 +25,7 @@ out below:
 * Logits are an fp32 lm_head times ``output_multiplier``, then a tanh softcap.
 """
 
+import inspect
 import logging
 from typing import ClassVar
 
@@ -80,6 +81,7 @@ from atom.models.muse_spark.slots import (
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
+from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
 
@@ -165,6 +167,80 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
             "-dcp 1."
         )
     return None
+
+
+def muse_flydsl_decision(atom_config: Config) -> tuple[bool, str]:
+    """(enabled, reason) for the gfx1250 AITER fusions: the FlyDSL residual gate
+    + RMSNorm and expert combine (ROCm/aiter#9212), the grouped attention output
+    gate (#9214) and the split-logit router top-k (#9215). gfx950 runs the fused
+    kernels of ``k1_ops`` instead. The caller logs the reason once on rank 0."""
+    if not envs.ATOM_MUSE_FLYDSL:
+        return False, "ATOM_MUSE_FLYDSL=0"
+    gfx = get_gfx_runtime()
+    if gfx != "gfx1250":
+        return False, f"chip is {gfx}, the AITER fusions are wired for gfx1250"
+    hidden = atom_config.hf_config.hidden_size
+    if atom_config.torch_dtype != torch.bfloat16 or hidden != 8192:
+        return False, f"dtype {atom_config.torch_dtype} and hidden {hidden}"
+    try:
+        from aiter.ops.flydsl.muse_post_expert_combine import (  # noqa: F401
+            flydsl_muse_post_expert_combine,
+        )
+        from aiter.ops.flydsl.muse_residual_gate import MUSE_RESIDUAL_GATE_ARCHS
+        from aiter.ops.topk import MUSE_SPLIT_TOPK_ARCHS
+        from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
+    except Exception as exc:  # report, do not swallow
+        logger.debug("Muse AITER fusions unavailable", exc_info=True)
+        return False, f"AITER lacks the Muse operators: {type(exc).__name__}: {exc}"
+    grouped = {"rms_group_size", "round_sigmoid"}.issubset(
+        inspect.signature(fused_sigmoid_mul).parameters
+    )
+    if not (
+        grouped and gfx in MUSE_RESIDUAL_GATE_ARCHS and gfx in MUSE_SPLIT_TOPK_ARCHS
+    ):
+        return False, "AITER's Muse operators do not cover gfx1250"
+    return True, "gfx1250, AITER Muse operators present"
+
+
+def _use_muse_flydsl(atom_config: Config) -> bool:
+    return muse_flydsl_decision(atom_config)[0]
+
+
+def _muse_attention_output_gate_impl(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    head_dim: int,
+    eps: float,
+    unit_weight: torch.Tensor | None,
+) -> torch.Tensor:
+    from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
+
+    if unit_weight is not None and x.shape[0] != 0:
+        from aiter import rms_norm
+
+        norm = rms_norm(x.view(-1, head_dim), unit_weight, eps).view_as(x)
+        return fused_sigmoid_mul(norm, gate, round_sigmoid=True)
+
+    return fused_sigmoid_mul(
+        x,
+        gate,
+        torch.empty_like(x, memory_format=torch.contiguous_format),
+        rms_group_size=head_dim,
+        rms_eps=eps,
+        round_sigmoid=True,
+    )
+
+
+# Per-head weightless RMSNorm of the attention output times sigmoid(gate), the
+# gate rounded to BF16 first: _out_prep in one launch.
+_muse_attention_output_gate = direct_register_custom_op(
+    "muse_attention_output_gate",
+    _muse_attention_output_gate_impl,
+    [],
+    lambda x, gate, head_dim, eps, unit_weight: torch.empty_like(
+        x, memory_format=torch.contiguous_format
+    ),
+)
 
 
 # ── modules ────────────────────────────────────────────────────────────────
@@ -256,9 +332,13 @@ class MuseRouter(nn.Module):
             low = (self.weight - high.float()).to(torch.bfloat16)
             self.split_weight = torch.cat((high, low), dim=0)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_split: bool = False) -> torch.Tensor:
+        """The fp32 router logits; ``return_split`` keeps the split GEMM's
+        ``[tokens, 2 * experts]`` high and residual halves unsummed."""
         if self.split_weight is not None and x.dtype == torch.bfloat16:
             parts = tgemm.mm(x, self.split_weight, otype=torch.float32)
+            if return_split:
+                return parts
             high, low = parts.chunk(2, dim=-1)
             return high + low
         return F.linear(x.float(), self.weight)
@@ -280,6 +360,9 @@ def _out_prep(o, gate, eps, head_dim, dtype):
 
 
 class MuseSparkAttention(nn.Module):
+    # Set in __init__ (muse_flydsl_decision); a double built without it stays unfused.
+    use_muse_flydsl = False
+
     def __init__(self, atom_config: Config, layer_num: int, prefix: str):
         super().__init__()
         config = atom_config.hf_config
@@ -296,6 +379,7 @@ class MuseSparkAttention(nn.Module):
         self.register_buffer("qkvg_fp8", None, persistent=False)
         self.register_buffer("qkvg_channels", None, persistent=False)
         self.register_buffer("qkvg_fp8_shuffled", None, persistent=False)
+        self.register_buffer("output_gate_unit_weight", None, persistent=False)
         self.qkv_proj = QKVParallelLinear(
             hidden_size=config.hidden_size,
             head_size=self.head_dim,
@@ -339,17 +423,22 @@ class MuseSparkAttention(nn.Module):
             else None
         )
         sliding = config.layer_types[layer_num] == "sliding_attention"
-        self.use_fused_rope_cache = (
+        self.use_muse_flydsl = _use_muse_flydsl(atom_config)
+        has_rope_tables = (
             self.rotary_emb is not None
             and hasattr(self.rotary_emb, "cos_cache")
             and hasattr(self.rotary_emb, "sin_cache")
             and self.rotary_emb.cos_cache.dtype == torch.bfloat16
+        )
+        # The fused writer also serves the NoPE layers (identity rotation) and
+        # the unified-attention pool: 5-D SHUFFLE at the scheduler's block.
+        self.use_fused_rope_cache = (
+            (has_rope_tables or (self.use_muse_flydsl and self.rotary_emb is None))
             and get_gfx_runtime() == "gfx1250"
             and self.head_dim == 64
             and atom_config.kv_cache_dtype == "bf16"
             and atom_config.torch_dtype == torch.bfloat16
             and atom_config.sequence_parallel_size == 1
-            and not envs.ATOM_USE_UNIFIED_ATTN
             and not is_plugin_mode()
         )
         attention_kwargs = {}
@@ -372,6 +461,8 @@ class MuseSparkAttention(nn.Module):
                 "rotary_emb": self.rotary_emb,
                 "muse_q_scale": self.qk_scale,
                 "muse_norm_eps": self.norm_eps,
+                "muse_reuse_v": self.use_muse_flydsl,
+                "muse_max_model_len": atom_config.max_model_len,
             }
         self.attn = Attention(
             self.num_heads,
@@ -387,6 +478,14 @@ class MuseSparkAttention(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         qkv, gate = self.qkv_proj, self.gate_proj
+        if (
+            envs.ATOM_MUSE_ATTN_GATE_TWO_LAUNCH
+            and self.use_muse_flydsl
+            and self.head_dim == 64
+        ):
+            self.output_gate_unit_weight = torch.ones(
+                self.head_dim, dtype=torch.bfloat16, device=gate.weight.device
+            )
         if (
             get_gfx_runtime() == "gfx950"
             and qkv.weight.dtype == gate.weight.dtype == torch.bfloat16
@@ -530,10 +629,28 @@ class MuseSparkAttention(nn.Module):
                 return o
             # Per-head weightless RMSNorm of the attention output times sigmoid(gate)
             return torch.ops.muse_k1.attn_out_gate(o, gate, self.norm_eps)
+        if (
+            self.use_muse_flydsl
+            and self.head_dim == 64
+            and o.is_cuda
+            and o.dtype == gate.dtype == dtype == torch.bfloat16
+            and o.ndim == gate.ndim == 2
+            and o.shape == gate.shape
+            and o.stride(1) == gate.stride(1) == 1
+            and o.stride(0) >= o.shape[1]
+            and gate.stride(0) >= gate.shape[1]
+            and (self.output_gate_unit_weight is None or o.is_contiguous())
+        ):
+            return _muse_attention_output_gate(
+                o, gate, self.head_dim, self.norm_eps, self.output_gate_unit_weight
+            )
         return fuse(_out_prep)(o, gate, self.norm_eps, self.head_dim, dtype)
 
 
 class MuseSparkMoE(nn.Module):
+    # Set in __init__ (muse_flydsl_decision); a double built without it stays unfused.
+    use_muse_flydsl = False
+
     def __init__(self, atom_config: Config, prefix: str):
         super().__init__()
         config = atom_config.hf_config
@@ -558,6 +675,18 @@ class MuseSparkMoE(nn.Module):
         self.expert_dim = config.moe_hidden_size
         self.post_norm_eps = config.post_norm_eps
         self.k1 = False  # set by MuseSparkTextModel when the fused kernels apply
+        # gfx1250: AITER's expert combine, split-logit top-k and pre-expert RMSNorm.
+        self.use_muse_flydsl = (
+            _use_muse_flydsl(atom_config)
+            and self.expert_dim == 4096
+            and self.top_k == 8
+        )
+        if self.use_muse_flydsl:
+            from aiter.ops.flydsl.muse_post_expert_combine import (
+                flydsl_muse_post_expert_combine,
+            )
+
+            self._flydsl_combine = flydsl_muse_post_expert_combine
 
         self.gate = MuseRouter(config.hidden_size, config.num_local_experts)
         self.pre_expert_proj = ReplicatedLinear(
@@ -646,6 +775,22 @@ class MuseSparkMoE(nn.Module):
         )
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.use_muse_flydsl
+            and self.use_aiter_routing
+            and self.gate.split_weight is not None
+            and x.dtype == torch.bfloat16
+        ):
+            from aiter.ops.topk import biased_grouped_topk_split
+
+            # The routing kernel sums the split GEMM's high and residual halves.
+            return biased_grouped_topk_split(
+                self.gate(x, return_split=True),
+                self.gate.e_score_correction_bias,
+                self.top_k,
+                self.multiplier,
+                self.route_scale,
+            )
         if self.use_k2_route and self.gate.g1_w2 is not None:
             # Split-K partial router GEMM + route with the reduction folded in (rows > 256, i.e. prefill, take the original path inside the op).
             return g1_router.muse_g1_route(
@@ -730,7 +875,22 @@ class MuseSparkMoE(nn.Module):
                     self.top_k,
                 )
             else:
-                h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
+                h = self.pre_expert_proj(x)
+                if (
+                    self.use_muse_flydsl
+                    and h.is_cuda
+                    and h.shape[0] != 0
+                    and h.dtype == x.dtype == torch.bfloat16
+                ):
+                    from aiter import rms_norm
+
+                    h = rms_norm(
+                        h,
+                        self.pre_expert_norm.effective_weight,
+                        self.pre_expert_norm.eps,
+                    )
+                else:
+                    h = self.pre_expert_norm(h).to(x.dtype)
         if self.use_native_slots:
             ex = self.experts
             args = (
@@ -765,12 +925,25 @@ class MuseSparkMoE(nn.Module):
                 y, scores, self.post_expert_norm.effective_weight, self.post_norm_eps
             )
         else:
-            out = post_expert_combine(
-                y.view(tokens, self.top_k, self.expert_dim),
-                scores,
-                self.post_expert_norm.effective_weight,
-                self.post_norm_eps,
-            )
+            slots = y.view(tokens, self.top_k, self.expert_dim)
+            if (
+                self.use_muse_flydsl
+                and slots.dtype == torch.bfloat16
+                and slots.is_contiguous()
+            ):
+                out = self._flydsl_combine(
+                    slots,
+                    scores.float().contiguous(),
+                    self.post_expert_norm.effective_weight,
+                    self.post_norm_eps,
+                )
+            else:
+                out = post_expert_combine(
+                    slots,
+                    scores,
+                    self.post_expert_norm.effective_weight,
+                    self.post_norm_eps,
+                )
         if self.experts.tp_size == 1 and self.experts.ep_size > 1:
             out = tensor_model_parallel_all_reduce(out)
         return self.post_expert_proj(out)
@@ -800,6 +973,12 @@ class MuseSparkDecoderLayer(nn.Module):
         self.post_feedforward_residual_gate = MuseResidualGate(
             config.hidden_size, temperature
         )
+        if _use_muse_flydsl(atom_config):
+            from aiter.ops.flydsl.muse_residual_gate import (
+                flydsl_muse_residual_gate_rmsnorm,
+            )
+
+            self._flydsl_gate = flydsl_muse_residual_gate_rmsnorm
 
     def forward(self, positions: torch.Tensor, stream: torch.Tensor) -> torch.Tensor:
         attn_in = self.input_layernorm(stream).to(torch.bfloat16)
@@ -834,9 +1013,54 @@ class MuseSparkDecoderLayer(nn.Module):
         )
         return self.mlp(ffn_in), stream
 
+    def forward_flydsl(
+        self,
+        positions: torch.Tensor,
+        stream: torch.Tensor,
+        attn_in: torch.Tensor,
+        next_norm: MuseRMSNorm | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Fused layer body (gfx1250, AITER FlyDSL). ``attn_in`` is this layer's
+        already-normalized input (bf16). Returns ``(stream, next_in)``: the stream
+        after the layer and ``next_norm`` of it, or None after the last layer."""
+        attn_out = self.self_attn(positions, attn_in)
+        gate = self.post_attention_residual_gate
+        norm = self.pre_feedforward_layernorm
+        # post_attn_norm + residual gate + pre_feedforward_layernorm.
+        stream, ffn_in = self._flydsl_gate(
+            stream,
+            attn_out,
+            gate.alpha,
+            gate.beta,
+            norm.effective_weight,
+            post_eps=self.post_attn_eps,
+            pre_eps=norm.eps,
+        )
+        ffn_out = self.mlp(ffn_in)
+        post = self.post_feedforward_layernorm
+        gate = self.post_feedforward_residual_gate
+        if next_norm is None:
+            # The final norm consumes a BF16-rounded residual stream.
+            branch = post(ffn_out).to(ffn_out.dtype)
+            return gate(stream, branch), None
+        # post_feedforward_layernorm + residual gate + the next layer's input norm.
+        return self._flydsl_gate(
+            stream,
+            ffn_out,
+            gate.alpha,
+            gate.beta,
+            next_norm.effective_weight,
+            post_weight=post.effective_weight,
+            post_eps=post.eps,
+            pre_eps=next_norm.eps,
+        )
+
 
 @support_torch_compile
 class MuseSparkTextModel(nn.Module):
+    # Set in __init__ (muse_flydsl_decision); a double built without it stays unfused.
+    use_muse_flydsl = False
+
     def __init__(self, *, atom_config: Config, prefix: str = ""):
         super().__init__()
         config = atom_config.hf_config
@@ -872,11 +1096,19 @@ class MuseSparkTextModel(nn.Module):
             config.num_attention_heads // tp,
             max(1, config.num_key_value_heads // tp),
         )
+        # The AITER fusions of muse_flydsl_decision (gfx1250); the layers decide
+        # theirs from the same switch.
+        self.use_muse_flydsl, flydsl_reason = muse_flydsl_decision(atom_config)
         if get_tensor_model_parallel_rank() == 0:
             logger.info(
                 "fused elementwise/norm kernels %s: %s",
                 "ENABLED" if self.k1 else "DISABLED",
                 k1_reason,
+            )
+            logger.info(
+                "AITER Muse fusions %s: %s",
+                "ENABLED" if self.use_muse_flydsl else "DISABLED",
+                flydsl_reason,
             )
         if self.k1:
             for layer in self.layers[self.start_layer : self.end_layer]:
@@ -899,6 +1131,19 @@ class MuseSparkTextModel(nn.Module):
                 sum(1 for layer in own if getattr(layer.mlp, "use_k2_route", False)),
                 len(own),
             )
+            if self.use_muse_flydsl:
+                logger.info(
+                    "AITER Muse fusions: %d decoder layers, %d MoE layers, "
+                    "%d fused QKV cache writes (%d NoPE)",
+                    len(own),
+                    sum(layer.mlp.use_muse_flydsl for layer in own),
+                    sum(layer.self_attn.use_fused_rope_cache for layer in own),
+                    sum(
+                        layer.self_attn.use_fused_rope_cache
+                        and layer.self_attn.rotary_emb is None
+                        for layer in own
+                    ),
+                )
             from atom.models.muse_spark.flydsl_attn import (
                 log_attention_backend,
                 log_attention_routes,
@@ -962,6 +1207,17 @@ class MuseSparkTextModel(nn.Module):
                     nxt.eps,
                 )
             return attn_in
+        if self.use_muse_flydsl and self.end_layer > self.start_layer:
+            layers = list(self.layers[self.start_layer : self.end_layer])
+            attn_in = layers[0].input_layernorm(stream).to(torch.bfloat16)
+            for i, layer in enumerate(layers):
+                nxt = layers[i + 1].input_layernorm if i + 1 < len(layers) else None
+                stream, attn_in = layer.forward_flydsl(positions, stream, attn_in, nxt)
+                if aux:
+                    buf = aux.get(self.start_layer + i)
+                    if buf is not None:
+                        buf[: stream.shape[0]].copy_(stream)
+            return self.norm(stream.to(torch.bfloat16)).to(torch.bfloat16)
         for i, layer in enumerate(self.layers[self.start_layer : self.end_layer]):
             stream = layer(positions, stream)
             if aux:
