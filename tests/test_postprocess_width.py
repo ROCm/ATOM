@@ -678,6 +678,10 @@ def test_a_producer_skips_propose_on_either_output_path(
     )
     runner._pp_pending_out, unread = [], []
     runner.set_pp_async_out()
+    if ahead and producer:
+        runner.tokenID_processor.prepare_sampled_ids = lambda *_, **__: pytest.fail(
+            "the host read the ids"
+        )
 
     batch = _batch(2)
     out = runner.postprocess(

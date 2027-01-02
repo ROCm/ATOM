@@ -4662,16 +4662,7 @@ class ModelRunner:
         self.forward_done_event.record(
             None if self._served is None else self._served.output_stream
         )
-        if (
-            self._pp_last_async_out
-            and not need_logprobs
-            and constraints is None
-            and (
-                not hasattr(self, "drafter")
-                # One that proposes reports its drafts with the ids.
-                or (self.drafter.context_kv_only and envs.ATOM_PP_LAST_STAGE_AHEAD)
-            )
-        ):
+        if self._pp_last_async_out and not need_logprobs and constraints is None:
             if hasattr(self, "drafter"):
                 self._commit_target_step(batch, anchors)
             return self._defer_pp_last_output(batch, sampled_tokens)
@@ -4767,8 +4758,11 @@ class ModelRunner:
         return PP_OUTPUT_PENDING
 
     def set_pp_async_out(self) -> bool:
-        """The last stage's engine loop runs: defer sampled ids from now on."""
-        self._pp_last_async_out = True
+        """The last stage's engine loop runs: defer sampled ids from now on. Not with
+        a drafter that proposes, which reports its drafts with them."""
+        self._pp_last_async_out = not hasattr(self, "drafter") or (
+            self.drafter.context_kv_only and envs.ATOM_PP_LAST_STAGE_AHEAD
+        )
         return True
 
     def pp_collect_output(self) -> ScheduledBatchOutput:
