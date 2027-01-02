@@ -12,6 +12,7 @@ import math
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
 from atom.models.muse_spark.math_ops import (
     muse_logits,
@@ -20,6 +21,26 @@ from atom.models.muse_spark.math_ops import (
     post_expert_combine,
     residual_gate_coeffs,
 )
+
+
+@pytest.mark.parametrize(
+    "arch, setting, expected",
+    [
+        ("gfx1250", None, torch.bfloat16),
+        ("gfx1250", "0", torch.float32),
+        ("gfx1250", "1", torch.bfloat16),
+        ("gfx950", "1", torch.float32),
+    ],
+)
+def test_muse_logits_dtype(monkeypatch, arch, setting, expected):
+    with atom_without_aiter() as load:
+        model = load("atom.models.muse_spark.model")
+        monkeypatch.setattr(model, "get_gfx_runtime", lambda: arch)
+        if setting is None:
+            monkeypatch.delenv("ATOM_MUSE_BF16_LOGITS", raising=False)
+        else:
+            monkeypatch.setenv("ATOM_MUSE_BF16_LOGITS", setting)
+        assert model.muse_logits_dtype() == expected
 
 
 def test_route_selects_with_bias_but_weights_without_it():

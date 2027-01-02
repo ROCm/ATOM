@@ -574,6 +574,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_USE_TRITON_MXFP4_BMM", "0") == "1"
     ),
     "ATOM_USE_TRITON_MLA": lambda: os.getenv("ATOM_USE_TRITON_MLA", "0") == "1",
+    # Muse Spark's target head and final logits on gfx1250.
+    "ATOM_MUSE_BF16_LOGITS": lambda: _flag_env("ATOM_MUSE_BF16_LOGITS", "1"),
     # Keep MLA K/V absorb weights in BF16 instead of quantizing them to FP8.
     "ATOM_MLA_ABSORB_BF16": lambda: os.getenv("ATOM_MLA_ABSORB_BF16", "0") == "1",
     # Opt in to direct K-up output when aiter's capability query supports it.

@@ -170,6 +170,19 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
 # ── modules ────────────────────────────────────────────────────────────────
 
 
+def muse_logits_dtype() -> torch.dtype:
+    """The dtype Muse's target logits leave ``compute_logits`` in.
+
+    bf16 by default on gfx1250: the lm_head writes bf16 and the output scale
+    and tanh softcap, computed in fp32, are stored in bf16, the dtype the
+    lossless speculative verify takes (as tokenspeed serves Muse).
+    ``ATOM_MUSE_BF16_LOGITS=0`` keeps fp32 logits, which only the non-lossless
+    paths take. Other GPUs keep fp32."""
+    if get_gfx_runtime() == "gfx1250" and envs.ATOM_MUSE_BF16_LOGITS:
+        return torch.bfloat16
+    return torch.float32
+
+
 class MuseRMSNorm(nn.Module):
     """Zero-centred RMSNorm: effective weight ``bf16(w + gain_center)``.
 
@@ -972,13 +985,17 @@ class MuseSparkTextModel(nn.Module):
 
 
 class MuseSparkLMHead(ParallelLMHead):
-    """fp32 logits (the reference accumulates and softcaps in fp32), laid out
-    as `ParallelLMHead.forward`'s: ``(num_tokens, 1, vocab_size)``."""
+    """Muse's head projection (fp32 accumulate, written in `muse_logits_dtype`),
+    laid out as `ParallelLMHead.forward`'s: ``(num_tokens, 1, vocab_size)``."""
 
     # this forward never takes the DP-sharded head: no bound, no calibration
     dp_sharded_dispatch = False
     # compute_logits applies output_multiplier and tanh softcap over lm_head
     logits_are_head = False
+    # set from `muse_logits_dtype()` by the model that owns the head
+    logits_dtype: torch.dtype = torch.float32
+    # gfx1250: the head runs on AITER's tuned BF16 GEMM (set by the owning model)
+    logits_by_tgemm: bool = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         forward_context = get_forward_context()
@@ -986,7 +1003,12 @@ class MuseSparkLMHead(ParallelLMHead):
         if context.is_prefill and not context.is_draft:
             last_indices = forward_context.attn_metadata.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()
-        logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+        if self.logits_by_tgemm:
+            # AITER's tuned BF16 GEMM (fp32 accumulate either way); a shape
+            # without a tuned row uses AITER's default GEMM.
+            logits = tgemm.mm(x, self.weight, otype=self.logits_dtype)
+        else:
+            logits = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
         if self.tp_size > 1:
             logits = tensor_model_parallel_all_gather(
                 logits, use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER
@@ -1032,6 +1054,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
             self.config.hidden_size,
             prefix=maybe_prefix(prefix, "lm_head"),
         )
+        self.logits_dtype = muse_logits_dtype()
+        self.lm_head.logits_dtype = self.logits_dtype
+        self.lm_head.logits_by_tgemm = get_gfx_runtime() == "gfx1250"
+        logger.info("Muse target logits in %s", self.logits_dtype)
         # Bind the untied lm_head onto the text model so a standalone draft
         # (MuseSparkDFlash2) can share it after the drafter unwraps to it.
         self.model.language_model.lm_head = self.lm_head
@@ -1059,11 +1085,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
         return language_model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # The scale and softcap run in fp32 whatever the head wrote.
         return muse_logits(
             self.lm_head(hidden_states),
             self.config.output_multiplier,
             self.config.final_logit_softcapping,
-        )
+        ).to(self.logits_dtype)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return FusedMoE.make_expert_params_mapping(
