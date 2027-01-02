@@ -2094,8 +2094,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
     # Opt-in (default off). Mooncake Store state tier only: a lookup asks the
     # state images apart from the KV chunks, only at boundaries within the KV
-    # hit, and leases only the deepest image every holder has (one pool:
-    # batch_probe_key "LastHitOnly"), so no lookup keeps shallower images alive.
+    # hit, and leases the deepest image every holder has, not the shallower
+    # ones (one pool: batch_probe_key "LastHitOnly"; several pools: a failed
+    # try's other parts keep their lease).
     "ATOM_STORE_IMAGE_PROBE_LASTHIT": lambda: _flag_env(
         "ATOM_STORE_IMAGE_PROBE_LASTHIT"
     ),

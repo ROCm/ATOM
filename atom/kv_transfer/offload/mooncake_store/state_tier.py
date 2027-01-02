@@ -102,16 +102,18 @@ class StoreImageProbe:
         hash_block_size: int,
         chunk_tokens: int,
     ) -> None:
-        self.holders = list(holders)
         self._prefixes = [
-            state_key_prefixes(namespace, rank, world, layout_id)[0]
-            for rank in self.holders
+            state_key_prefixes(namespace, rank, world, layout_id)[0] for rank in holders
         ]
         self._hash_block_size = int(hash_block_size)
         self._blocks_per_chunk = int(chunk_tokens) // self._hash_block_size
         # Retired images (`SupersededImages.retired`): never asked, so a
         # lookup neither renews their lease nor finds them again.
         self.skip: Mapping[int, None] = {}
+
+    @property
+    def num_holders(self) -> int:
+        return len(self._prefixes)
 
     def keys(self, seq, hit_tokens: int | None = None) -> tuple[list[int], list[str]]:
         """The candidate boundaries' prefix hashes, shallowest first, and
@@ -121,7 +123,7 @@ class StoreImageProbe:
         # to the chunk grid a joint load resumes on.
         last = min(seq.num_prompt_tokens // hbs, -(-seq.num_tokens // hbs) - 1)
         if hit_tokens is not None:
-            last = min(last, int(hit_tokens) // hbs)
+            last = min(last, hit_tokens // hbs)
         last -= last % step
         if last < step:
             return [], []

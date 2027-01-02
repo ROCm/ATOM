@@ -77,7 +77,7 @@ BATCH_WAIT_S = 60.0
 READ_LEASE_S = 10.0
 
 # Most keys one `batch_is_exist` call carries.
-_LOOKUP_BATCH_KEYS = 8192
+LOOKUP_BATCH_KEYS = 8192
 # Why a batch must not name a key twice.
 _DUPLICATE_KEYS = "a duplicate collapses onto one buffer while both report success"
 
@@ -259,13 +259,13 @@ class MooncakeStoreClient:
     def exists(self, keys: list[str]) -> list[int]:
         """Per key: 1 present, 0 absent, negative on error; order kept.
 
-        Split into calls of at most ``_LOOKUP_BATCH_KEYS`` keys. Every key found
+        Split into calls of at most ``LOOKUP_BATCH_KEYS`` keys. Every key found
         gets a read lease on the master (10 s by default), which keeps it from
         being evicted before a get that follows promptly.
         """
         results: list[int] = []
-        for start in range(0, len(keys), _LOOKUP_BATCH_KEYS):
-            batch = keys[start : start + _LOOKUP_BATCH_KEYS]
+        for start in range(0, len(keys), LOOKUP_BATCH_KEYS):
+            batch = keys[start : start + LOOKUP_BATCH_KEYS]
             codes = list(self._store.batch_is_exist(batch))
             require_answer_per_key("Mooncake Store", "batch_is_exist", codes, batch)
             results.extend(int(code) for code in codes)
@@ -288,7 +288,7 @@ class MooncakeStoreClient:
         the caller bounds the keys.
         """
         results: list[int] = []
-        step = _LOOKUP_BATCH_KEYS if policy == "none" else max(len(keys), 1)
+        step = LOOKUP_BATCH_KEYS if policy == "none" else len(keys)
         for start in range(0, len(keys), step):
             batch = keys[start : start + step]
             codes = list(self._store.batch_probe_key(batch, policy, candidate_size))

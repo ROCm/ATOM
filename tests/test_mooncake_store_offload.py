@@ -1212,7 +1212,7 @@ def test_client_setup_and_registration_failures_name_the_cause(cluster):
 
 
 def test_client_lookups_are_batched_in_order(cluster, monkeypatch):
-    monkeypatch.setattr(store_client, "_LOOKUP_BATCH_KEYS", 3)
+    monkeypatch.setattr(store_client, "LOOKUP_BATCH_KEYS", 3)
     client = _client()
     store = cluster.stores[0]
     store.objects.update({"k1": b"x", "k4": b"x"})
@@ -1770,7 +1770,7 @@ def test_lookup_answers_nothing_on_any_store_error(cluster):
 
 
 def test_lookup_splits_large_prompts_into_batches(cluster, monkeypatch):
-    monkeypatch.setattr(store_client, "_LOOKUP_BATCH_KEYS", 4)
+    monkeypatch.setattr(store_client, "LOOKUP_BATCH_KEYS", 4)
     scheduler = MooncakeStoreOffloadScheduler(_config(pp=2))
     hashes = _hashes(40)
     for rank in range(2):
