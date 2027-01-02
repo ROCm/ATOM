@@ -45,14 +45,19 @@ class Owner:
 
 @pytest.fixture
 def recorder(monkeypatch):
+    yield recording_without_a_gpu(monkeypatch, region_graph)
+    LIVE.clear()
+
+
+def recording_without_a_gpu(monkeypatch, region_graph):
+    """A `_Recorder` of the module ``region_graph``, recording on this thread."""
     monkeypatch.setattr(region_graph._Recorder, "begin", lambda self: None)
     monkeypatch.setattr(region_graph._Recorder, "end", lambda self: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
     recording = region_graph._Recorder(pool=None)
     monkeypatch.setattr(region_graph._local, "recorder", recording, raising=False)
-    yield recording
-    LIVE.clear()
+    return recording
 
 
 def _record(owner, region):

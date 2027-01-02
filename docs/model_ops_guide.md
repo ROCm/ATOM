@@ -125,7 +125,7 @@ The top-level `Attention` class in `base_attention.py` is a dispatcher. It:
 1. Selects the backend via `get_attn_backend()` from `atom/utils/selector.py`.
 2. Instantiates the backend's implementation class (`impl_cls`).
 3. Registers itself in `compilation_config.static_forward_context` under `layer_name`.
-4. On `forward()`, calls `torch.ops.aiter.unified_attention_with_output_base`, which is a custom op decorated with `@mark_spliting_op` — this prevents `torch.compile` from tracing into attention internals, enabling full-graph capture.
+4. On `forward()`, calls `torch.ops.aiter.unified_attention_with_output_base`, which is a custom op decorated with `@mark_spliting_op` — this prevents `torch.compile` from tracing into attention internals, enabling full-graph capture. For an impl with `writes_output` (MiniMax-M3's sparse attention) it allocates the output itself and calls `unified_attention_into_output`, which writes there: the next segment of a token graph reads that address, so a replay copies nothing.
 
 Backend selection logic (in `selector.py`):
 

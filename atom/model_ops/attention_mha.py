@@ -54,8 +54,10 @@ class PagedAttentionImpl(nn.Module):
     """
 
     kv_layout = None  # the pool layout of its pages (a `KvLayout`); None = SHUFFLE
-    # Whether forward_impl takes ``quantized_output`` / ``output_scale`` and writes
-    # its output there as OCP FP8 plus per-token FP32 descales.
+    # Whether forward_impl writes its output into its caller's ``output`` (it returns a
+    # new tensor to one that gives none), and whether it can write OCP FP8 there, with
+    # per-token FP32 descales into ``output_scale``.
+    writes_output = False
     supports_output_quant = False
 
     @staticmethod
@@ -217,7 +219,7 @@ class PagedAttentionImpl(nn.Module):
         position: torch.Tensor = None,
         q_scale: torch.Tensor = None,
         qkv: torch.Tensor = None,
-        quantized_output: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
     ):
 
@@ -225,12 +227,10 @@ class PagedAttentionImpl(nn.Module):
 
         # dummy run will skip attention in cuda graph capture phase
         if fwd_ctx.context.is_dummy_run:
-            if quantized_output is not None:
-                quantized_output.zero_()
+            if output_scale is not None:
+                output.zero_()
                 output_scale.fill_(1.0)
-                return quantized_output
-            o = torch.empty_like(q)
-            return o
+            return torch.empty_like(q) if output is None else output
 
         o: torch.Tensor
         q = q.view(-1, self.num_heads, self.head_dim)
@@ -243,14 +243,14 @@ class PagedAttentionImpl(nn.Module):
         )
 
         attn_impl = self.dispatch_backend(fwd_ctx, q, k, v)
-        if quantized_output is None:
+        if output is None:
             o = attn_impl(q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx)
         else:
-            # The FP8 output (`unified_attention_fp8`): only an impl with
-            # `supports_output_quant` gets one, and hands it to its backends.
+            # The caller's output (`unified_attention_into_output`): only an impl with
+            # `writes_output` gets one, and hands it to its backends.
             args = (q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx)
-            out = quantized_output.view(-1, self.num_heads, self.head_dim)
-            o = attn_impl(*args, quantized_output=out, output_scale=output_scale)
+            out = output.view(-1, self.num_heads, self.head_dim)
+            o = attn_impl(*args, output=out, output_scale=output_scale)
 
         o = o.view(-1, self.num_heads * self.head_dim)
 
@@ -1256,9 +1256,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     """MiniMax-M3 sparse attention as a first-class ``PagedAttentionImpl``.
 
     Plugged into the standard ``Attention`` layer via ``impl_cls=`` so it reuses
-    the generic per-layer custom op (``unified_attention_with_output_base``, or
-    ``unified_attention_fp8`` when ``supports_output_quant`` turns on the FP8
-    output) for its torch.compile boundary, and the standard
+    the generic per-layer custom op (``unified_attention_into_output``; under
+    Ulysses SP and in SGLang one that returns a tensor) for its torch.compile
+    boundary, and the standard
     ``AiterAttentionMetadataBuilder`` for KV-cache allocation/binding. Only two
     framework hooks are overridden:
 
@@ -1277,6 +1277,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     """
 
     is_indexed_sparse_attention = True
+    writes_output = True
     # MiniMax-M3: the model's ``_attn_qout`` turns this on for a layer whose
     # o_proj takes the attention's MXFP8 codes (``attn_qout.oproj_input``); each NVFP4
     # decode call then parks ``(codes, scales, rows)`` in ``oproj_input_result``.
@@ -1723,8 +1724,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     ):
         """Return the MiniMax-M3 sparse backend callable matching the parent
         contract ``fn(q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx)``,
-        plus the optional ``quantized_output=`` / ``output_scale=`` keywords
-        ``forward_impl`` adds only when the layer takes the FP8 output.
+        plus the optional ``output=`` / ``output_scale=`` keywords
+        ``forward_impl`` adds only for a caller that has the output.
 
         Prefill and decode both: select per-(token/request) top-k index blocks
         (fusing the page-16 sparse block-table emit), then run the selected
@@ -1854,7 +1855,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         k_scale,
         v_scale,
         fwd_ctx: ForwardContext,
-        quantized_output=None,
+        output=None,
         output_scale=None,
     ):
         from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk
@@ -1922,7 +1923,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else:
             topk_idx, sparse_bt, sparse_ctx = cached_topk
         fp4_kv = self.kv_cache_dtype == "fp4"
-        if quantized_output is not None:
+        if output_scale is not None:
             # the FP8 output (`supports_output_quant`: an FP8 KV); the BF16
             # tensor only gives it the layout, and aiter writes its pad rows
             from atom.model_ops.minimax_m3.sparse_attn import sparse_pa_fp8_per_row
@@ -1937,15 +1938,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 torch.empty_like(q[:rows]),
                 k_scale,
                 v_scale,
-                quantized_output,
+                output,
                 output_scale,
                 plan_step_owner=prefill_md if self.local_blocks >= 1 else None,
                 plan_cache_owner=prefill_md,
             )
-            output = quantized_output
         else:
             # one output, its rows past the metadata's zero, written in place (as decode)
-            output = torch.empty_like(q, dtype=v.dtype if fp4_kv else None)
+            if output is None:
+                output = torch.empty_like(q, dtype=v.dtype if fp4_kv else None)
             if rows < q.shape[0]:
                 output[rows:].zero_()
             if self.kv_cache_dtype == "nvfp4":
@@ -2172,7 +2173,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         k_scale,
         v_scale,
         fwd_ctx: ForwardContext,
-        quantized_output=None,
+        output=None,
         output_scale=None,
     ):
         from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk_decode
@@ -2274,7 +2275,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         else:
             topk_idx, sparse_bt, sparse_ctx = cached_topk
         fp4_kv = self.kv_cache_dtype == "fp4"
-        if quantized_output is not None:
+        if output_scale is not None:
             # the FP8 output (`supports_output_quant`: an FP8 KV); the BF16
             # tensor only gives it the layout, and aiter writes its pad rows
             from atom.model_ops.minimax_m3.sparse_attn import sparse_pa_fp8_per_row
@@ -2289,15 +2290,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 torch.empty_like(q[:rows]),
                 k_scale,
                 v_scale,
-                quantized_output,
+                output,
                 output_scale,
                 plan_step_owner=decode_md if self.local_blocks >= 1 else None,
             )
-            output = quantized_output
         else:
             # one output, its pad rows (past the metadata's) zero, written in place; the
             # MXFP4 KV's q is e4m3, so its output takes the value dtype instead
-            output = torch.empty_like(q, dtype=v.dtype if fp4_kv else None)
+            if output is None:
+                output = torch.empty_like(q, dtype=v.dtype if fp4_kv else None)
             if rows < q.shape[0]:
                 output[rows:].zero_()
             if self.kv_cache_dtype == "nvfp4":

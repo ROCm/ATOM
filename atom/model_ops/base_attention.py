@@ -11,7 +11,6 @@ from abc import ABC, abstractmethod
 import torch
 import triton
 import triton.language as tl
-from aiter import dtypes
 from aiter.ops.triton.gluon.pa_decode_gluon import (
     pa_decode_gluon_supports_arch,
 )
@@ -29,7 +28,7 @@ from atom.utils.region_graph import (
 from atom.utils.selector import Family, get_attn_backend
 
 from .attention_mla import MLAAttention, MLAModules, _mla_output_width
-from .sp_attention import attention_fp8_fake, gather_heads, ulysses_attention
+from .sp_attention import gather_heads, ulysses_attention
 
 logger = logging.getLogger("atom")
 
@@ -1283,34 +1282,38 @@ _attention_region = eager_region()(_attention)
 _attention_live_region = eager_region()(_attention_live_rows)
 
 
-@mark_spliting_op(is_custom=True, gen_fake=attention_fp8_fake, mutates_args=["scale"])
+@mark_spliting_op(
+    is_custom=True,
+    gen_fake=lambda *_args: None,
+    mutates_args=["output", "scale"],
+)
 @eager_region()
-def unified_attention_fp8(
+def unified_attention_into_output(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     positions: torch.Tensor,
     layer_name: str,
     qkv: torch.Tensor | None,
-    scale: torch.Tensor,
-) -> torch.Tensor:
-    """`unified_attention_with_output_base` for a layer whose impl writes its
-    output as OCP FP8 plus per-token descales (`supports_output_quant`): the
-    output, and its descales into ``scale``."""
+    output: torch.Tensor,
+    scale: torch.Tensor | None,
+) -> None:
+    """`unified_attention_with_output_base` for a layer whose impl writes into its
+    caller's ``output`` (`writes_output`): a token graph's next segment reads it
+    there, so a replay has nothing to copy. With ``scale`` the output is OCP FP8
+    and ``scale`` takes its per-token descales (`supports_output_quant`)."""
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
-    output = torch.empty(q.shape, device=q.device, dtype=dtypes.fp8)
     self.impl.forward_impl(
         q=q,
         k=k,
         v=v,
         position=positions,
         qkv=qkv,
-        quantized_output=output,
+        output=output,
         output_scale=scale,
     )
-    return output
 
 
 def linear_attention_with_output_base_fake(
