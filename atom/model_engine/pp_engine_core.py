@@ -72,7 +72,7 @@ class PPEngineCoreProc(EngineCore):
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
-        # Read here, so that a bad value stops the start.
+        # Read here, so that a bad value fails before the stage starts.
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
         self.pp_inflight_tokens = envs.ATOM_PP_INFLIGHT_TOKENS
         self.pp_inflight_batch_tokens = envs.ATOM_PP_INFLIGHT_BATCH_TOKENS
