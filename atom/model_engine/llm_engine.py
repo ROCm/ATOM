@@ -13,6 +13,7 @@ from typing import Any
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
 from atom.config import Config
+from atom.model_engine.dp_routing.share_cache import warn_unused_lockstep
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.per_request_state import holds_per_request_state
 from atom.model_engine.prefix_block_hashes import TokenPrefixChains
@@ -100,6 +101,7 @@ def prepare_config(model, tokenizer=None, **kwargs):
             "now, disable one of them (use -tp N -pcp M without "
             "DP-attention, or -dp N --enable-dp-attention without -pcp)."
         )
+    warn_unused_lockstep(config)
     return config, tokenizer
 
 

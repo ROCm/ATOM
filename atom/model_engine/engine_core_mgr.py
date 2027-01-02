@@ -59,8 +59,8 @@ from atom.model_engine.dp_routing.route import (
     Route,
 )
 from atom.model_engine.dp_routing.share_cache import (
-    LOCKSTEP_TIERS,
     ShareCacheRouter,
+    lockstep_applies,
 )
 from atom.model_engine.dp_routing.topology import (
     prefix_spread_enabled,
@@ -1389,14 +1389,7 @@ class CoreManager:
                 f"rank shares and loads from ({', '.join(shared)}, kv_role "
                 f"offload or kv_both); the KV connectors are {names!r}"
             )
-        if (
-            getattr(config, "dp_share_cache_lockstep", False)
-            and disaggregated_kv_role(config) is None
-            and tier.loading_tiers & LOCKSTEP_TIERS
-        ):
-            # Opt-in: the lockstep costs were fitted on an aggregated engine
-            # (it runs both halves of a request) loading a Mooncake Store. An
-            # offload tier alone is not P/D.
+        if lockstep_applies(config, tier):
             return ShareCacheRouter(tier)
         return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
 

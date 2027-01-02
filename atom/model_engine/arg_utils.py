@@ -554,8 +554,8 @@ class EngineArgs:
             "(prompt minus the prefix any rank already put in the tier): the "
             "least reported prefill backlog plus that work plus "
             "ATOM_DP_LB_REQ_EQUIV per in-flight request "
-            "(--dp-share-cache-lockstep switches a Mooncake Store deployment "
-            "to the lockstep rule). Needs "
+            "(--dp-share-cache-lockstep switches a Mooncake Store or UMBP "
+            "server deployment to the lockstep rule). Needs "
             "--enable_prefix_caching and "
             "ATOM_FRONTEND_PREFIX_HASH=1, excludes ATOM_DP_SESSION_AFFINITY. "
             "'prefix_spread': keep a request on the rank holding its prompt's "
@@ -569,8 +569,9 @@ class EngineArgs:
             "--dp-share-cache-lockstep",
             action="store_true",
             help="With --dp-load-balance share_cache, when the ranks load from "
-            "a Mooncake Store (kv_role offload or kv_both, alone or inside "
-            "multi) on an aggregated (non-P/D) engine, pick the rank where the "
+            "a Mooncake Store or a UMBP server (umbp_pool with share_ratio 0), "
+            "with kv_role offload or kv_both, alone or inside "
+            "multi, on an aggregated (non-P/D) engine, pick the rank where the "
             "request adds the least lockstep step time instead of the backlog "
             "rule: the rise of the busiest rank's reported prefill backlog by "
             "its work, the rise of the widest rank's in-flight requests, and "

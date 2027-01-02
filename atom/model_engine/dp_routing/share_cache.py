@@ -5,18 +5,57 @@
 
 from __future__ import annotations
 
+import logging
 import math
-from typing import ClassVar
+from typing import Any, ClassVar
 
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
+from atom.kv_transfer.offload.tier import OffloadTierProfile
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
+from atom.model_engine.dp_routing.topology import routes_between_ranks
 
-# Offload tiers the `LockstepCostPlacement` constants were fitted on
-# (DeepSeek-V4.1-Flash DEP8 with a shared Mooncake Store), matched against
+logger = logging.getLogger("atom")
+
+# Offload tiers `LockstepCostPlacement` applies to: the shared Mooncake Store its
+# constants were fitted on (DeepSeek-V4.1-Flash DEP8), and a UMBP server, which
+# moves the same KV pages. Matched against
 # `OffloadTierProfile.loading_tiers`. The rule is opt-in
 # (`--dp-share-cache-lockstep`); other tiers (`lmcache_mp`, a pool the ranks
-# share such as `umbp_pool`, ...) have their own load bandwidth and HBM-hit
-# behaviour and always keep `SharedWorkPlacement`.
-LOCKSTEP_TIERS = frozenset({"mooncake_store"})
+# share such as `umbp_pool` with `share_ratio` above 0, ...) have their own load
+# bandwidth and HBM-hit behaviour and always keep `SharedWorkPlacement`. Only the
+# Store lowers an unaligned HBM hit to a chunk boundary (`lowers_hbm_hit_to_chunk`);
+# `OffloadTierProfile` applies that to the prefill and load tokens the rule scores.
+LOCKSTEP_TIERS = frozenset({"mooncake_store", "umbp_offload"})
+
+
+def lockstep_applies(config: Any, tier: OffloadTierProfile) -> bool:
+    """Whether `share_cache` places by `LockstepCostPlacement` over `tier`.
+
+    Opt-in: the costs were fitted on an aggregated engine (it runs both halves of
+    a request) loading a Mooncake Store; a UMBP server uses them too. An offload
+    tier alone is not P/D."""
+    return (
+        config.dp_share_cache_lockstep
+        and disaggregated_kv_role(config) is None
+        and not tier.loading_tiers.isdisjoint(LOCKSTEP_TIERS)
+    )
+
+
+def warn_unused_lockstep(config: Any) -> None:
+    """Warn when `--dp-share-cache-lockstep` is set and has no effect. Reads the
+    final DP topology, which `Config` validation does not have yet."""
+    if config.dp_share_cache_lockstep and not (
+        config.dp_load_balance == "share_cache"
+        and routes_between_ranks(config)
+        and lockstep_applies(config, KVConnectorFactory.offload_tier(config))
+    ):
+        logger.warning(
+            "--dp-share-cache-lockstep has no effect: it needs "
+            "--dp-load-balance share_cache over several DP ranks of an "
+            "aggregated engine loading a Mooncake Store or a UMBP server "
+            "(umbp_pool with share_ratio 0)"
+        )
 
 
 def _smooth_max_rises(values, adds, temp: float) -> list[float]:
@@ -100,9 +139,10 @@ class LockstepCostPlacement:
     tier load time per token. Only their ratios matter, and choices change
     little when any of them is scaled by 4x either way. They describe that
     model only: `LOAD_MS_PER_TOKEN` is its KV bytes per token over the
-    Mooncake Store's load bandwidth, and other models are unvalidated. The
-    rule is opt-in (`--dp-share-cache-lockstep`) and applies only to the tiers
-    in `LOCKSTEP_TIERS`. Ties go to the prefix owner, then round-robin.
+    Mooncake Store's load bandwidth, used for a UMBP server as well, and other
+    models are unvalidated. The rule is opt-in (`--dp-share-cache-lockstep`)
+    and applies only to the tiers in `LOCKSTEP_TIERS`. Ties go to the prefix
+    owner, then round-robin.
     """
 
     # Group step ms per prefill token of the busiest rank.
@@ -115,8 +155,9 @@ class LockstepCostPlacement:
     LANE_TEMP = 2.0
     TOKEN_TEMP = 4096.0
     # Tier load ms per token: KV bytes per token / tier load bandwidth, for
-    # DeepSeek-V4.1-Flash KV pages read from a Mooncake Store. Another model's
-    # load cost differs by its KV-size ratio.
+    # DeepSeek-V4.1-Flash KV pages read from a Mooncake Store. A UMBP server took
+    # about 16% longer per loaded token (one DEP8 run each); not refitted. Another
+    # model's load cost differs by its KV-size ratio.
     LOAD_MS_PER_TOKEN = 1490 / 1.25e9 * 1e3
     # Capped head-of-line guard for deep prefill queues: inactive up to
     # `QUEUE_GUARD_TOKENS` (four 16k prefill chunks), then ramps gently and caps
