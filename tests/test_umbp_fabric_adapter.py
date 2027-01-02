@@ -165,20 +165,42 @@ def test_default_settings_keep_the_ipc_pool_name():
     assert pool_id_for(config, settings, rank=1) == "atom:dp2:tp1"
 
 
-def test_old_extension_is_rejected_for_fabric_without_changing_ipc(monkeypatch):
-    module = SimpleNamespace(NATIVE_L1_FABRIC_VERSION=1, L1Client=Mock())
-    helpers = Mock(side_effect=AssertionError("unexpected native helper import"))
+def test_extension_mori_refuses_is_rejected_for_fabric_without_changing_ipc(
+    monkeypatch,
+):
+    module = SimpleNamespace(L1Client=Mock())
+    refuse = Mock(side_effect=RuntimeError("needs the matching mori_umbp_l1"))
+    helpers = Mock(return_value=(Mock(), refuse))
     monkeypatch.setattr(umbp_pool, "_load_client_module", lambda: module)
     monkeypatch.setattr(umbp_pool, "_load_native_l1_helpers", helpers)
-    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=2"):
+    with pytest.raises(RuntimeError, match="matching mori_umbp_l1"):
         umbp_pool._connect(UmbpPoolSettings(ADDRESS, transport="fabric"))
+    refuse.assert_called_once_with(module)
     module.L1Client.assert_not_called()
-    helpers.assert_not_called()
+    helpers.reset_mock()
     assert umbp_pool._connect(UmbpPoolSettings(ADDRESS)) == (
         module,
         module.L1Client.return_value,
     )
     helpers.assert_not_called()
+
+
+@pytest.mark.parametrize("version", [2, 3, 4, None])
+def test_fabric_takes_whatever_extension_mori_accepts(monkeypatch, version):
+    # The number is MORI's own: an extension that added to the interface
+    # (2 -> 3 for multipart pools) serves a caller written for the old one.
+    module = SimpleNamespace(L1Client=Mock())
+    if version is not None:
+        module.NATIVE_L1_FABRIC_VERSION = version
+    accept = Mock(side_effect=lambda m: m)
+    monkeypatch.setattr(umbp_pool, "_load_client_module", lambda: module)
+    monkeypatch.setattr(umbp_pool, "_load_native_l1_helpers", lambda: (Mock(), accept))
+    assert umbp_pool._connect(UmbpPoolSettings(ADDRESS, transport="fabric")) == (
+        module,
+        module.L1Client.return_value,
+    )
+    accept.assert_called_once_with(module)
+    module.L1Client.assert_called_once_with(ADDRESS)
 
 
 @pytest.mark.parametrize(

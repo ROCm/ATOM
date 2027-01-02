@@ -11,12 +11,13 @@ reports completed owner writes, and prevents slot reuse on unknown completion.
 ## Requirements
 
 Install the matching MORI Python package and native extension from
-[MORI #1074](https://github.com/ROCm/mori/pull/1074) before enabling FABRIC.
-The base IPC connector alone is insufficient. The deployment needs:
+[MORI #1074](https://github.com/ROCm/mori/pull/1074) or later before enabling
+FABRIC. The base IPC connector alone is insufficient. The deployment needs:
 
-- `mori.umbp_l1.NativeL1Memory` and `mori_umbp_l1` with
-  `NATIVE_L1_FABRIC_VERSION=2`, FABRIC export, and the `commit(timeout_ms=...)`
-  interface;
+- `mori.umbp_l1.NativeL1Memory` and a `mori_umbp_l1` extension that
+  `mori.umbp_l1.require_native_l1_support()` accepts (the two ship together;
+  ATOM pins no MORI version of its own), with FABRIC export and the
+  `commit(timeout_ms=...)` interface;
 - MORI's FABRIC allocator library and a PyTorch version supporting
   `torch.cuda.MemPool` and `torch.cuda.use_mem_pool`;
 - FABRIC-capable GPUs in the same supported fabric domain;
