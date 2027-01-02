@@ -742,6 +742,8 @@ def test_the_child_hands_the_stage_slot_regions_to_its_connector(pool, monkeypat
     monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: None)
     monkeypatch.setattr(atom.utils, "set_process_title", lambda label: None)
     monkeypatch.setattr(sp.logger, "addFilter", lambda f: None)
+    monkeypatch.setattr(sp.sys, "setswitchinterval", lambda s: None)  # pytest's own
+    monkeypatch.delenv("ATOM_PD_SEND_CHILD_ENV", raising=False)
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(sp, "_connector_class", lambda: Connector)
     monkeypatch.setattr(sp.os, "_exit", exit_)
@@ -793,8 +795,17 @@ def test_serve_registers_staging_only_and_warms_each_cut_before_listening(
         c._publish_listener_state()
 
     monkeypatch.setattr(mc.MooncakeConnector, "_write_listener", listen)
+    sent = []
+    monkeypatch.setattr(
+        mc.MooncakeConnector,
+        "_send_on_socket",
+        lambda c, *message: sent.append((threading.current_thread().name, message)),
+    )
     c = sp._connector_class().create(state, dict(enumerate(h.src_views)), print)
     c.serve()
+    c._send_on_socket("tcp://decode:1", [b"write-done"], 3)
+    wait_until(lambda: sent, "the notifier's send")
+    assert sent == [("pd-send-notifier", ("tcp://decode:1", [b"write-done"], 3))]
     assert steps[0] == "engine" and steps[-2:] == ["event", "listen"]
     (_, ptrs, sizes), warm = steps[1], steps[2:-2]
     low = c._kv_staging.data_ptr()
@@ -1118,7 +1129,7 @@ def test_a_created_send_process_sends_and_releases_over_its_listener(monkeypatch
 
     to_stages = []
 
-    def notify(addr, parts, repeat=1):
+    def notify(addr, parts, repeat=1, on_drop=None):
         if parts[0] == mc.MSG_WRITE_DONE:
             write_dones.append(msgpack.loads(parts[-1]))
         elif parts[0] == mc.MSG_RETIRE_SOURCE:

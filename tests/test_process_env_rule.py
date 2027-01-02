@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from atom.process_env import scoped_env
+from atom.process_env import scoped_env, setup_pd_send_process
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "atom"
@@ -237,3 +237,18 @@ def test_scoped_env_restores_a_value_changed_inside(names):
     with scoped_env(ATOM_TEST_SCOPED_SET="inside"):
         os.environ[set_name] = "changed inside"
     assert os.environ[set_name] == "before"
+
+
+def test_pd_send_process_env_sets_each_key_value(names):
+    set_name, unset_name = names
+    applied = setup_pd_send_process(f"{set_name}=1, {unset_name}=a=b")
+    assert applied == {set_name: "1", unset_name: "a=b"}
+    assert (os.environ[set_name], os.environ[unset_name]) == ("1", "a=b")
+
+
+@pytest.mark.parametrize("bad", ["ATOM_TEST_SCOPED_SET", "=1", "ionic_1;ionic_1=x"])
+def test_pd_send_process_env_refuses_all_of_it_on_a_bad_token(names, bad):
+    set_name, unset_name = names
+    with pytest.raises(ValueError, match="is not KEY=VALUE"):
+        setup_pd_send_process(f"{unset_name}=1,{bad}")
+    assert os.environ[set_name] == "before" and unset_name not in os.environ
