@@ -228,7 +228,7 @@ def test_generated_tokens_are_not_stored(lazy):
 def test_what_is_remembered_of_the_store_is_bounded(lazy, monkeypatch):
     scheduler = lazy[1]
     monkeypatch.setattr(lazy_save, "_STORED_CAP", 2)
-    monkeypatch.setattr(offload.scheduler_mod, "_FOUND_IMAGES_CAP", 2)
+    monkeypatch.setattr(offload.scheduler_mod, "_LOOKUP_RECORDS_CAP", 2)
     (first, _), request = _released(lazy), _demotion(lazy)
     _report(lazy, request)
     kept = [request.chunk_hashes[i : i + 16] for i in (16, 32)]

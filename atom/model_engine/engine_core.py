@@ -589,9 +589,9 @@ class EngineCore:
     def _report_held_kv_work(self) -> None:
         """Let transfers already in flight report back while no forward runs.
 
-        Starts no new transfer, except that with ``ATOM_STORE_ASYNC_RENEW`` the
-        metadata build may dispatch the GET of a load parked on its lease
-        renewal. Runs nothing while weights or the KV pool may be released.
+        Publishes no new state load or store; the metadata build still sends the
+        saves and loads already due (`_dispatch_idle_offload_work`). Runs
+        nothing while weights or the KV pool may be released.
         """
         if self._is_rl_weights_offloaded or self._is_rl_kv_offloaded:
             return
@@ -990,10 +990,8 @@ class EngineCore:
     def _advance_idle_kv_transfer(self, dispatch_new: bool = True) -> None:
         # No forward batch will run this tick, but offload load/save work may
         # still need to be dispatched or reported back to the scheduler.
-        # `dispatch_new=False` on the shutdown drain: report in-flight work
-        # back, but start no new transfers (see `_dispatch_idle_offload_work`);
-        # with `ATOM_STORE_ASYNC_RENEW` the metadata build may still dispatch
-        # the GET of a load parked on its lease renewal.
+        # `dispatch_new=False` on a drain: report in-flight work back, but
+        # publish no new state work (see `_dispatch_idle_offload_work`).
         now = time.monotonic()
         if now < self._next_idle_kv_drain:
             return
@@ -1021,8 +1019,8 @@ class EngineCore:
         A fresh store dispatched here spills bytes nothing will read back, and --
         worse -- keeps `has_pending_kv_work()` True, so this very loop could
         manufacture its own work and never converge before the deadline. The
-        one exception: with `ATOM_STORE_ASYNC_RENEW` the metadata build may
-        dispatch the GET of a load already parked on its lease renewal.
+        metadata build still sends the saves and loads already due
+        (`_dispatch_idle_offload_work`).
         """
         if not self.kv_transfer_enabled:
             return
@@ -1116,9 +1114,10 @@ class EngineCore:
         # read back, and -- worse -- each fresh store keeps `has_pending_kv_work`
         # True, so the drain loop that waits on it manufactures its own exit
         # condition and never converges. Still build/process the meta so
-        # already-dispatched transfers finish and report (with
-        # `ATOM_STORE_ASYNC_RENEW` that build may dispatch the GET of a load
-        # parked on its lease renewal).
+        # already-dispatched transfers finish and report. The build also sends
+        # what is due already: KV saves, and the KV loads of admitted requests
+        # (with `ATOM_STORE_ASYNC_RENEW` those parked on their lease renewal
+        # too), each with its state load (`BlockManager.take_state_loads_of`).
         if dispatch_new:
             publish_idle_state_work(self.scheduler)
             meta = connector.build_connector_meta()

@@ -74,7 +74,8 @@ class _ChunkPresenceLookup(_StoreLookup):
         if lookup_id is not None:
             by_chunk = zip(*self._rank_answers(merged, chunks))
             found = bytes(all(code == 1 for code in codes) for codes in by_chunk)
-            self._keep_found(self._found_chunks, lookup_id, found)
+            with self._found_lock:
+                self._keep_record(self._found_chunks, lookup_id, found)
         return super()._hit_chunks(merged, chunks, lookup_id)
 
     def found_chunks(self, lookup_id: str) -> bytes | None:
