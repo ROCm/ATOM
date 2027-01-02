@@ -444,7 +444,10 @@ def gather_context_rows(
     cuts = [slice(int(run[0]), int(run[-1]) + 1) for run in runs]
     if len(cuts) == 1:
         return [t[cuts[0]] for t in taps], *(x[cuts[0]] for x in others)
-    joined = taps[0].new_empty(len(rows), sum(t.shape[-1] for t in taps))
+    # At least as long as the step, and filled from the front: at the length of `rows`
+    # alone the block would leave the allocator a segment more at every new high.
+    length, width = max(len(rows), len(taps[0])), sum(t.shape[-1] for t in taps)
+    joined = taps[0].new_empty(length, width)[: len(rows)]
     for cut, part in zip(cuts, joined.split([len(run) for run in runs]), strict=True):
         torch.cat([t[cut] for t in taps], dim=-1, out=part)
     return [joined], *(torch.cat([x[cut] for cut in cuts]) for x in others)

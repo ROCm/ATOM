@@ -581,6 +581,8 @@ def test_a_steps_ring_slots_match_a_scatter_max_of_each_requests_end():
             taps = [token_rows[:, None], -token_rows[:, None]]
             taps, positions = gather_context_rows(cut, taps, token_rows)
             assert torch.equal(torch.cat(taps, 1), torch.stack((kept, -kept), 1))
+            step = token_rows.nbytes * taps[0].shape[1]  # whatever part is kept
+            assert taps[0].untyped_storage().nbytes() == step
             assert torch.equal(positions, kept)
     with pytest.raises(RuntimeError, match="no step staged"):
         builder.take_kept_rows()
