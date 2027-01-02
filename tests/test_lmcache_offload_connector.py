@@ -114,6 +114,7 @@ from atom.kv_transfer.offload.metadata import (
 )
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.early_load import EarlyLoadState
+from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import OffloadJointRecord, SequenceStatus
 from atom.sampling_params import SamplingParams
@@ -162,6 +163,7 @@ class _OffloadMixinStub(OffloadSchedulerMixin):
 
     is_producer = False
     is_offload = True
+    _handoff_loads = frozenset()
 
     def save_finished(self, req_id) -> None: ...
     def abandon_save(self, req_id) -> None: ...
@@ -3861,6 +3863,7 @@ def test_aborted_parked_load_defers_owned_resources_until_terminal(
         has_per_req_cache=True,
         state_slot=3,
         _counted_as_inflight_load=True,
+        handoff=None,
     )
 
     class _Connector(_OffloadMixinStub):
@@ -3932,6 +3935,7 @@ def test_aborted_parked_load_consumes_already_queued_terminal(queued_field):
         has_per_req_cache=True,
         state_slot=4,
         _counted_as_inflight_load=True,
+        handoff=None,
     )
 
     class _Connector(_OffloadMixinStub):
@@ -4001,6 +4005,7 @@ def test_abort_cleans_load_whose_terminal_was_already_consumed(
         has_per_req_cache=True,
         state_slot=5,
         _counted_as_inflight_load=True,
+        handoff=None,
         num_cached_tokens=4,
         num_tokens=8,
         offload_loaded_tokens=4,
@@ -4646,6 +4651,115 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     assert seq.offload_loaded_tokens == 16
     assert str(seq.id) not in sched._handoff_loads
     assert lookup.cleared == []
+
+
+@pytest.mark.parametrize(
+    "outcome, reused, hbm_hit, tier_hit",
+    [
+        ("loads", 32, 12, 16),
+        ("fails", 16, 12, 0),
+        ("refused", 16, 12, 0),
+        ("aborted", 16, 12, 0),
+        ("late", 32, 12, 8),
+        ("no slot", 40, 12, 0),
+        ("ends", 40, 12, 0),
+        ("preempted", None, 16, 16),
+        ("preempted late", None, 24, 0),
+    ],
+)
+def test_an_unaligned_handoff_is_accounted_once(
+    seq_factory, outcome, reused, hbm_hit, tier_hit
+):
+    """The request is scheduled twice, but counted and reported to the DP router
+    once, with its HBM hit and what it loaded, not with the tokens it computed in
+    between. Without a restore slot, that is when its prefill ended."""
+    from atom.kv_transfer.offload import connector as shell
+
+    engine = Scheduler(
+        MockConfig(
+            enable_prefix_caching=True,
+            num_kvcache_blocks=64,
+            max_num_batched_tokens=8 if "slot" in outcome or "late" in outcome else 256,
+        )
+    )
+    engine.kv_connector = shell.LMCacheOffloadConnectorScheduler.__new__(
+        shell.LMCacheOffloadConnectorScheduler
+    )
+    tier = engine.kv_connector._impl = _scheduler()
+    tier.chunk_size = tier.resume_alignment = tier._min_load_tokens = 8
+    tier._do_save = False
+
+    def step(seq):
+        batch, _ = engine.schedule()
+        output = ScheduledBatchOutput([seq.id], [(5,)], None, None, None)
+        engine.postprocess(list(engine.running), output, batch=batch)
+
+    # Leaves 12 tokens in the pool, off the chunk grid; the tier holds 32.
+    first = seq_factory(list(range(12)), sampling_params=SamplingParams(max_tokens=1))
+    engine.add(first)
+    while engine.waiting or engine.running:
+        step(first)
+    engine.engine_stats = stats = EngineStats(enable_prefix_caching=True)
+    tier._lookup_client = _LookupClient(hit=32)
+    # "ends": it finishes in the step that ends its prefill.
+    params = SamplingParams(max_tokens=1 if outcome == "ends" else 3)
+    seq = seq_factory(list(range(40)), sampling_params=params)
+    seq.dp_est_cached_tokens = 32
+    engine.add(seq)
+    replay_start = engine.block_manager.replay_start
+    # A forward may start below its hit.
+    engine.block_manager.replay_start = lambda _, start, hit: start - 4
+    step(seq)  # prefills up to 16
+    engine.block_manager.replay_start = replay_start
+    assert engine.dp_reuse_reports == []
+
+    def load(result="finished_loading"):
+        batch, _ = engine.schedule()  # parks
+        (load,) = batch.connector_meta_output.requests
+        engine._update_from_kv_xfer_finished(
+            KVConnectorOutput(**{result: {load.load_operation}})
+        )
+        step(seq)
+
+    # As with a state whose last checkpoint is below the KV in the pool.
+    seq.num_wanted_hit_blocks = seq.num_compressed_hit_blocks = 7
+    if outcome == "loads":
+        load()
+    elif outcome == "fails":
+        load("failed_loading")
+    elif outcome == "preempted":  # its next admission parks at once
+        assert engine.preempt(engine.running.pop())
+        load()
+    elif outcome == "refused":
+        tier._min_load_tokens = 40
+        step(seq)
+    elif outcome == "aborted":
+        engine.schedule()  # parks
+        assert engine.abort_request(seq.id)
+    else:
+        park = tier.should_park_partial_prefill_for_load
+        tier.should_park_partial_prefill_for_load = lambda _: False
+        step(seq)  # prefills past the boundary
+        if "late" in outcome:
+            assert engine.dp_reuse_reports == []
+            tier.should_park_partial_prefill_for_load = park
+        if outcome == "late":  # a slot frees
+            load()
+        elif outcome == "preempted late":
+            assert engine.preempt(engine.running.pop())
+            load("failed_loading")
+    while engine.running:
+        step(seq)
+        # Or the load of a next admission would be taken for this one.
+        assert not (stats.total_requests and engine._handoff_load_pending(seq))
+    assert (stats.total_requests, stats.total_full_tokens) == (1, 40)
+    assert seq.prefix_cache_hit_tokens == hbm_hit + tier_hit
+    assert (stats.total_cached_tokens, stats.total_offload_tokens) == (
+        hbm_hit,
+        tier_hit,
+    )
+    # A preempted request gave up its routing credit.
+    assert engine.dp_reuse_reports == ([(seq.id, reused)] if reused else [])
 
 
 def test_unaligned_handoff_skips_if_boundary_remainder_is_too_small():

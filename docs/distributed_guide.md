@@ -270,7 +270,9 @@ Both rules share the request cost and rank backlog below:
 - **Rank backlog**: each DP engine core reports `(requests ingested, prefill
   tokens left)` when it changed, at most every 10 ms
   (`EngineCoreRequestType.PREFILL_BACKLOG`). The reuse reports above go on
-  their own (`DP_REUSE`), queued ahead of the request's first output.
+  their own (`DP_REUSE`), queued ahead of the request's first output, except
+  that of a request whose tier load never started at its chunk boundary: it can
+  come later, and is ignored once the request has ended.
   A started request counts `prompt - num_cached_tokens`, so HBM hits and
   finished chunks shrink it as they happen. A tier load is credited at its
   planned boundary as soon as the request parks, while the load is still in

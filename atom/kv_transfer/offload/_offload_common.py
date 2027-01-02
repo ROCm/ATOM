@@ -1191,6 +1191,10 @@ class OffloadSchedulerMixin(ABC):
         """
         return max(int(hbm), int(lmc))
 
+    def partial_prefill_load_pending(self, seq) -> bool:
+        """Whether `seq` is still to park for a load at a chunk boundary."""
+        return str(seq.id) in self._handoff_loads
+
     def should_park_partial_prefill_for_load(self, seq) -> bool:
         if not self._do_load:
             return False

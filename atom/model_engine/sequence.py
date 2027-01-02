@@ -201,6 +201,16 @@ def leaves_media_on_prefill(kv_transfer_params: dict | None) -> bool:
 
 
 @dataclass
+class Handoff:
+    """A request that prefills from its HBM hit to a chunk boundary, to park there
+    for a tier load: the hit, its length then, and where the load starts."""
+
+    hbm_hit: int
+    num_tokens: int
+    load_start: int = 0
+
+
+@dataclass
 class OffloadJointRecord:
     """The KV-transfer offload/joint-load protocol state for one sequence.
 
@@ -511,6 +521,7 @@ class Sequence:
         # cannot forget a field; see `OffloadJointRecord`.
         self.offload_joint = OffloadJointRecord()
         self.offload_loaded = False
+        self.handoff: Handoff | None = None  # until its reuse is recorded
         self.offload_load_failed = False
         # Counted in the scheduler's parked remote-load seats while its load
         # is in flight.

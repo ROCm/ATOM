@@ -38,6 +38,7 @@ class _Connector(OffloadSchedulerMixin, KVConnectorSchedulerBase):
 
     is_producer = False
     is_offload = True
+    _handoff_loads = frozenset()
     chunk_size = 4
     supports_early_load = True
     lowers_hbm_hit_to_chunk = False

@@ -124,7 +124,9 @@ def flush_dp_reuse(scheduler, output_queue) -> None:
     """Queue the scheduler's `share_cache` reuse reports (`Scheduler.
     dp_reuse_reports`) for the CoreManager. Called before a step's outputs are
     queued: a request's report then reaches the router before its first or
-    last output, which complete or release its placement."""
+    last output, which complete or release its placement. The report of a
+    hand-off that got no load can come later; the router ignores it once the
+    request has ended."""
     reports = scheduler.dp_reuse_reports
     if reports:
         scheduler.dp_reuse_reports = []
