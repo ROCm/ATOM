@@ -603,12 +603,14 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
 
 
 @gfx950
-def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
+@pytest.mark.parametrize("lazy", ["0", "1"])
+def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch, lazy):
     """The real builder under DCP with TBO: its constructor sizes the DCP
     prefill's staging buffers, the step's and each micro-batch's ``ub{i}_``
     copy, and two prefills through `prepare_prefill` fill them in place --
     every set's gather index, staging slots and staged block tables out of
-    that set's own buffer, none regrown, none bound to a publication group."""
+    that set's own buffer, none regrown, none bound to a publication group.
+    `lazy`: the step's own gather is left to its first layer."""
     from atom.distributed.dcp_layout import dcp_padded_local_lens
     from atom.model_ops.attentions import aiter_mla
     from atom.model_ops.indexer.workspace import dcp_gather_index
@@ -621,6 +623,7 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
     )
 
     monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL", "q")
+    monkeypatch.setenv("ATOM_DCP_LAZY_INDEX_GATHER", lazy)
     monkeypatch.setattr(aiter_mla, "get_mla_metadata_v1", lambda *a, **kw: None)
     world = 2
     runner, builder = make_runner(
@@ -665,6 +668,9 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
         slices = cut_prefill_ubatches(bs, counts, tokens)
         md, _ = builder.prepare_prefill(batch, bs, tokens, ubatch_slices=slices)
         finish(runner)
+        assert (md.dcp_indexer_gather_unbuilt is not None) == (lazy == "1")
+        if lazy == "1":
+            md.dcp_indexer_gather_unbuilt(md)
         torch.cuda.synchronize()
         sets = [("", md, bs)] + [
             (f"ub{i}_", ub_md, ub.request_slice.stop - ub.request_slice.start)
