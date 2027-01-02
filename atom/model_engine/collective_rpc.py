@@ -53,6 +53,8 @@ COLLECTIVE_RPC_METHODS = frozenset(
         # Read-only checksums of the loaded state (POST /debug/state_checksum);
         # no collectives, refused unless ATOM_DIAG_DIR is set.
         "state_checksum",
+        # Arm/status only. Reset runs inside the engine-managed write fence.
+        "initial_weight_check",
     }
 )
 

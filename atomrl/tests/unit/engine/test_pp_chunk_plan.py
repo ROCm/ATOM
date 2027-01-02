@@ -283,7 +283,14 @@ def test_packed_export_delivery(monkeypatch, budget_mb, large):
     engine._stage_named_params = iter
     worker = object.__new__(AtomActorWorker)
     worker._engine = engine
-    worker._broadcast_weights_rdma = lambda params, *args: list(params)
+
+    def capture_export(params, *args, codec, acknowledged_version, direct_sparse):
+        assert codec == "full"
+        assert acknowledged_version is None
+        assert not direct_sparse
+        return list(params)
+
+    worker._broadcast_weights_rdma = capture_export
     worker.rank = rank
     assert worker.send_weights_rdma(version=1, bucket_size_mb=1) == {"writer": False}
     assert len(wire) == (2 if large or budget_mb == 0 else 1)

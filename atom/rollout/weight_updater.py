@@ -17,6 +17,7 @@ from atom.model_loader.weight_names import (
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
 from atom.rollout.checkpoint_sync import CheckpointFormatSync
+from atom.rollout.expert_batch import ExpertBatch, batches
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
     REQUANTIZED_EXPERT_BUFFERS,
@@ -24,6 +25,7 @@ from atom.rollout.reload_policy import (
     requantises_in_place,
     requantizes_synced_experts,
 )
+from atom.rollout.sparse_loader import BucketWrite, DirectWeights, SparseWrite
 from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord
 
@@ -1462,6 +1464,19 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"{self.label}: cannot change weight format during a sync"
             )
 
+    def initial_weight_check(self, action: str) -> dict:
+        from atom.rollout.initial_check import InitialCheck
+
+        check = getattr(self, "_initial_check", None)
+        if action == "arm":
+            if check is not None or self._sync is not None:
+                raise RuntimeError("initial check requires a fresh idle runner")
+            check = InitialCheck(self._params_a_full_sync_rewrites())
+            self._initial_check = check
+        elif action != "status" or check is None:
+            raise ValueError("initial check must be armed first")
+        return {"rank": self.rank_name, "worker": check.worker, "state": check.state}
+
     def _open_sync(self) -> WeightSyncRecord:
         """The record of the sync this update belongs to, opened by its first.
 
@@ -1498,6 +1513,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 raise WeightReloadRefused(
                     f"{self.label}: weights cannot be reloaded: {refusal}"
                 )
+            self._resident_epoch = getattr(self, "_resident_epoch", 0) + 1
             self._sync = WeightSyncRecord()
             self._active_sync_scope = self._weight_update_scope
         return self._sync
@@ -1523,6 +1539,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         parameter for at all.
         """
         param_to_module = self._get_param_to_module_mapping()
+        direct = isinstance(named_tensors, DirectWeights)
         named_tensors = list(named_tensors)
         if self._weight_update_scope == "draft":
             with _refused_if_it_raises(self.label):
@@ -1558,12 +1575,30 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     )
                 sync.take(name)
 
+        check = getattr(self, "_initial_check", None)
+        if check is not None and check.state == "armed":
+            check.reset(self._params_a_full_sync_rewrites(), self._await_readers_of)
+
         updated = 0
         skipped = 0
         ignored_scales = 0
         unwritten: list[str] = []
 
+        if direct and prepare is None and self._weight_update_scope != "draft":
+            named_tensors = batches(self, named_tensors, param_to_module)
         for name, tensor in named_tensors:
+            if isinstance(tensor, ExpertBatch):
+                tensor.apply(self)
+                updated += tensor.count
+                continue
+            if isinstance(tensor, BucketWrite):
+                tensor.apply(self, param_to_module)
+                updated += len(tensor.parts)
+                continue
+            if isinstance(tensor, SparseWrite):
+                tensor.apply(self, param_to_module)
+                updated += 1
+                continue
             if prepare is not None:
                 tensor = prepare(tensor)
             if name not in param_to_module:
@@ -1724,6 +1759,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 f"{self.label}: fused FP8 parameter(s) got only some of their "
                 f"shards in this sync, so none was written: {unwritten[:20]}"
             )
+        check = getattr(self, "_initial_check", None)
+        if check is not None and check.state != "passed":
+            check.verify(self._params_a_full_sync_rewrites())
         if require_full or self._weight_update_scope == "draft":
             missing = sync.missing(self._params_a_full_sync_rewrites())
             if missing:
@@ -1994,6 +2032,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         if self._checkpoint_table is None:
             self._checkpoint_table = tensor_table(local_model_dir(self.config.model))
         model = self._sync_target_model()
+        self._resident_epoch = getattr(self, "_resident_epoch", 0) + 1
         self._checkpoint_sync = CheckpointFormatSync(
             model,
             self.config.hf_config,

@@ -37,6 +37,22 @@ with stubbed_aiter():
     from atom.rollout.weight_updater import WeightUpdaterMixin
 
 
+@pytest.mark.parametrize("completed", [True, False])
+def test_gpu_short_wait_preserves_timeout_and_errors(monkeypatch, completed):
+    def wait(*, timeout):
+        assert timeout == timedelta(microseconds=1400)
+        raise RuntimeError("communicator error")
+
+    work = SimpleNamespace(is_completed=lambda: completed, wait=wait)
+    monkeypatch.setattr(receiver.dist, "broadcast", lambda *a, **kw: work)
+    clock = iter([0, 0.0006, 0.0006])
+    monkeypatch.setattr(receiver, "time", SimpleNamespace(monotonic=clock.__next__))
+    with pytest.raises(RuntimeError, match="communicator error"):
+        receiver._receive(
+            SimpleNamespace(is_cuda=True), None, timedelta(milliseconds=2)
+        )
+
+
 def test_only_the_group_lifecycle_is_on_the_public_rpc_path():
     """The stream writes weights, so it is the engine's command, inside the
     weight sync that owns the fence; joining and leaving the group are not."""
