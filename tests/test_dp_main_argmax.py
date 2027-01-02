@@ -497,8 +497,8 @@ def test_calibration_bound_agrees_across_dp_ranks():
 
 
 def test_calibration_stops_one_point_past_the_first_loss():
-    """Past the first loss the bound is fixed; one more point is timed for
-    the log, then the ladder stops."""
+    """A loss that repeats fixes the bound; one more point is timed for the
+    log, then the ladder stops."""
     ladder = [1, 2, 4, 8, 12, 16]
     timed = []
 
@@ -507,8 +507,128 @@ def test_calibration_stops_one_point_past_the_first_loss():
         return [10.0 * tokens, 45.0]
 
     bound, table = eh.calibrate_dp_head_bound(ladder, time_point, lambda v: v)
-    assert bound == 4 and timed == [1, 2, 4, 8, 12]
+    # 8 loses, and again each time after the next two counts ran.
+    assert bound == 4 and timed == [1, 2, 4, 8] + [12, 16, 8] * 3 + [12]
     assert table[-1] == (12, 120.0, 45.0)
+
+
+def _calibrate_on_ranks(ladder, cost, slow=lambda call, rank: 1.0, ranks=8):
+    """`calibrate_dp_head_bound` on ``ranks`` ranks: rank r's call number c takes
+    ``cost(tokens)``, its sharded time times ``slow(c, r)``. Every rank must time
+    the same points in the same order: each one is a collective, and so is the
+    reduction. -> ``(bound, table, losses, timed)``."""
+    results = []
+    for rank in range(ranks):
+        timed, reduced, losses = [], [], []
+
+        def times(call, of_rank, timed=timed):
+            sharded, replicated = cost(timed[call])
+            return [sharded * slow(call, of_rank) + of_rank, replicated + of_rank]
+
+        def time_point(tokens, rank=rank, timed=timed, times=times):
+            timed.append(tokens)
+            return times(len(timed) - 1, rank)
+
+        def dp_max(values, rank=rank, timed=timed, reduced=reduced, times=times):
+            call = len(timed) - 1
+            assert values == times(call, rank)  # reduces the timing just made
+            reduced.append(call)
+            return [max(times(call, r)[i] for r in range(ranks)) for i in (0, 1)]
+
+        bound, table = eh.calibrate_dp_head_bound(ladder, time_point, dp_max, losses)
+        results.append((bound, table, losses, timed, reduced))
+    assert all(r == results[0] for r in results)
+    return results[0][:4]
+
+
+def _usual_cost(tokens):
+    """Made-up us: sharded grows with the tokens and wins through 48 of them,
+    replicated is flat."""
+    return 100.0 + 2.0 * tokens, 200.0
+
+
+@pytest.mark.parametrize("slow_rank", [None, 3])
+@pytest.mark.parametrize("first, count", [(0, 1), (0, 2), (0, 4), (4, 1), (5, 3)])
+def test_a_slow_spell_does_not_end_the_calibration(first, count, slow_rank):
+    """The sharded head at 3 times its time for ``count`` timings from number
+    ``first`` on, on all ranks or on one: the bound is the usual one, on every
+    rank, and the slow timings are there for the log."""
+
+    def slow(call, rank):
+        hit = first <= call < first + count and slow_rank in (None, rank)
+        return 3.0 if hit else 1.0
+
+    ladder = eh.dp_lm_head_ladder(256)
+    usual, usual_table, usual_losses, _ = _calibrate_on_ranks(ladder, _usual_cost)
+    bound, table, losses, _ = _calibrate_on_ranks(ladder, _usual_cost, slow)
+    assert usual == bound == 48 and table == usual_table
+    assert {m for m, *_ in usual_losses} == {56}  # the real loss alone
+    assert losses[0][0] == ladder[first] and losses[0][1] >= 3.0 * 102
+    assert losses[-len(usual_losses) :] == usual_losses
+
+
+@pytest.mark.parametrize("ladder_max", [1, 2, 96, 256])
+def test_a_real_loss_at_the_first_count_never_shards(ladder_max):
+    """Where sharding loses everywhere the bound stays 0, after a few points,
+    also on a ladder with no other count to run in between."""
+    ladder = eh.dp_lm_head_ladder(ladder_max)
+    bound, table, losses, timed = _calibrate_on_ranks(ladder, lambda m: (200.0, 150.0))
+    assert bound == 0 and [row[0] for row in table] == ladder[:2]
+    assert losses == [(1, 207.0, 157.0)] * eh.DP_LM_HEAD_LOSS_RETIMES
+    assert len(timed) <= 11
+
+
+def test_a_repeat_won_by_chance_does_not_save_a_count():
+    """The two paths' best times are compared, not the last timing of each and
+    not the sharded best against the last replicated one: the second timing
+    alone would win, and so would 160 against the third's 170."""
+    timings = iter([(200.0, 150.0), (160.0, 165.0)] + [(200.0, 170.0)] * 2)
+
+    def time_point(tokens):
+        return next(timings) if tokens == 1 else (200.0, 170.0)
+
+    losses = []
+    bound, table = eh.calibrate_dp_head_bound([1, 2, 4], time_point, tuple, losses)
+    assert bound == 0 and table[0] == (1, 160.0, 150.0)
+    assert losses == [(1, 200.0, 150.0), (1, 160.0, 165.0), (1, 200.0, 170.0)]
+
+
+def test_a_real_loss_at_the_last_count():
+    """No count follows the ladder's last one: the ones before it run between."""
+    ladder = [1, 2, 4, 8]
+
+    def cost(tokens):
+        return 100.0 if tokens < 8 else 200.0, 150.0
+
+    bound, table, _, timed = _calibrate_on_ranks(ladder, cost)
+    assert bound == 4 and len(table) == 4
+    assert timed == ladder + [2, 4, 8] * eh.DP_LM_HEAD_LOSS_RETIMES
+
+
+@pytest.mark.parametrize("ladder", [[1, 2, 4, 8], [1, 2], [1]])
+def test_the_time_of_a_repeat_counts_all_it_ran(monkeypatch, ladder):
+    """A repeat's seconds hold the counts run before it, its own timing and the
+    reduction; the first timing of a count is not in them."""
+    clock = [0.0]
+    fake = types.SimpleNamespace(perf_counter=lambda: clock[0])
+    monkeypatch.setattr(eh, "time", fake)
+
+    def time_point(tokens):
+        clock[0] += tokens
+        return 200.0, 150.0
+
+    def dp_max(values):
+        clock[0] += 0.5
+        return values
+
+    repeat_s = []
+    eh.calibrate_dp_head_bound(ladder, time_point, dp_max, repeat_s=repeat_s)
+    one = sum(ladder[1:3]) + 1 + 0.5
+    assert repeat_s == [one] * eh.DP_LM_HEAD_LOSS_RETIMES
+    # Nothing lost, nothing repeated.
+    won = []
+    eh.calibrate_dp_head_bound(ladder, lambda m: (1.0, 2.0), dp_max, repeat_s=won)
+    assert won == []
 
 
 def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
@@ -565,9 +685,14 @@ def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
     assert not head.dp_head_calibrate
     # Stops one point past the first loss (12).
     assert [row[0] for row in table] == [1, 4, 8, 12, 16]
-    # One MAX reduction of (sharded, replicated) per timed point.
+    # One MAX reduction of (sharded, replicated) per timed point, 12's repeats
+    # included; the losses it repeated are kept for the log.
     maxes = [t for t, op in reduced if op is not None]
-    assert len(maxes) == len(table) and all(t.shape == (2, 1) for t in maxes)
+    retimes = eh.DP_LM_HEAD_LOSS_RETIMES
+    assert len(maxes) == len(table) + retimes
+    assert all(t.shape == (2, 1) for t in maxes)
+    assert head.dp_head_losses == [(12, 120.0, 100.0)] * retimes
+    assert len(head.dp_head_repeat_s) == retimes
     assert ("sharded", "all2all", 12, 12) in calls and ("replicated", 12) in calls
     # The untimed warm pass covers the whole ladder, both paths, before timing.
     warm = calls[: 2 * 2 * len(ladder)]
@@ -757,13 +882,20 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
     monkeypatch.setattr(mr.torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(mr.torch.cuda, "reset_peak_memory_stats", lambda: None)
 
+    clock = threading.local()  # each rank's own: 1 ms for each path timed
+    now = types.SimpleNamespace(perf_counter=lambda: getattr(clock, "ms", 0) / 1000)
+    monkeypatch.setattr(eh, "time", now)
+
     def fake_time(fn, x, align, warmup, iters, rounds):
         align()  # the real per-round DP alignment, a collective
+        clock.ms = getattr(clock, "ms", 0) + 1
         if fn.__name__ == "replicated":
             return [100.0]
         return [_SHARDED_US[dp.group().rank_in_group] * x.shape[0]]
 
     monkeypatch.setattr(eh, "_time_us", fake_time)
+    logged = []
+    monkeypatch.setattr(mr.logger, "info", lambda msg, *args: logged.append(msg))
 
     class _BypassHead(eh.ParallelLMHead):
         dp_sharded_dispatch = False  # e.g. MuseSparkLMHead
@@ -833,6 +965,19 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
     ladder = eh.dp_lm_head_ladder(ladder_max)
     assert ladder[-1] == ladder_max
     bound = 16 if env_bound is None else env_bound
+    # Rank 0 alone logs it, with the timings that led to the repeats: 24 loses.
+    lines = [m for m in logged if m.startswith("DP lm_head all2all calibration")]
+    assert len(lines) == (env_bound is None)
+    if lines:
+        assert "; bound 16 (" in lines[0]
+        repeats = ", ".join(["24: 144/100"] * eh.DP_LM_HEAD_LOSS_RETIMES)
+        # Two paths for 24 and for each of the up to two counts after it.
+        after = len(ladder[ladder.index(24) + 1 :][:2])
+        repeat_ms = eh.DP_LM_HEAD_LOSS_RETIMES * 2 * (after + 1)
+        assert lines[0].endswith(
+            f" ms, {repeat_ms} ms of it in repeats); "
+            f"timings that led to a repeat: {repeats}"
+        )
     for events, head_bound, bypass_bound in results:
         assert head_bound == bound and bypass_bound is None
         forwards = [e for e in events if e[0] == "forward"]

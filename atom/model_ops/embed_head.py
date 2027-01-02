@@ -2,6 +2,8 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+import time
+
 import torch
 import triton
 import triton.language as tl
@@ -264,6 +266,13 @@ DP_LM_HEAD_CALIBRATION_LADDER = (
 )
 
 
+# How many times the calibration times a count again before it believes that the
+# sharded head loses there. The first loss ends the ladder and the bound holds
+# until the server restarts, so a count that was only slow by chance must not
+# decide it.
+DP_LM_HEAD_LOSS_RETIMES = 3
+
+
 def dp_lm_head_ladder(max_tokens: int) -> list[int]:
     """The calibration's token counts for a rank whose largest decode is
     ``max_tokens``: the ladder below it, then ``max_tokens`` itself when it is
@@ -290,7 +299,13 @@ def pick_dp_head_bound(table) -> int:
     return bound
 
 
-def calibrate_dp_head_bound(ladder, time_point, dp_max) -> tuple[int, list]:
+def calibrate_dp_head_bound(
+    ladder,
+    time_point,
+    dp_max,
+    losses: list | None = None,
+    repeat_s: list | None = None,
+) -> tuple[int, list]:
     """Measure the sharded head against the replicated GEMM along ``ladder``
     and pick the bound -> ``(bound, table)``.
 
@@ -305,15 +320,38 @@ def calibrate_dp_head_bound(ladder, time_point, dp_max) -> tuple[int, list]:
     ladder stops one point past
     the first loss (the bound is fixed by then; that point shows the trend in
     the log), and that stop also reads only reduced timings, so every rank
-    runs the same points."""
+    runs the same points.
+
+    A losing point is timed again, up to `DP_LM_HEAD_LOSS_RETIMES` times, each
+    time after up to two other counts ran (the next ones, or at the ladder's
+    end the ones before it). Each path keeps its best time and the two bests
+    are compared, so one slow spell does not end the ladder, and one repeat
+    won by chance does not save a count: it still loses if the replicated best
+    is as low. Whether to repeat also reads only reduced timings. ``losses``
+    receives the timing that led to each repeat, ``repeat_s`` the seconds each
+    repeat took with the counts that ran before it, both for the log."""
     table = []
     lost = False
-    for tokens in ladder:
-        sharded_us, replicated_us = dp_max(time_point(tokens))
-        table.append((tokens, sharded_us, replicated_us))
+    for i, tokens in enumerate(ladder):
+        timing = best = tuple(dp_max(time_point(tokens)))
+        if not lost:  # the point past the loss shows the trend only
+            between = ladder[i + 1 : i + 3] or ladder[max(i - 2, 0) : i]
+            for _ in range(DP_LM_HEAD_LOSS_RETIMES):
+                if best[0] < best[1]:
+                    break
+                if losses is not None:
+                    losses.append((tokens, *timing))
+                start = time.perf_counter()
+                for other in between:
+                    time_point(other)
+                timing = tuple(dp_max(time_point(tokens)))
+                best = tuple(map(min, best, timing))
+                if repeat_s is not None:
+                    repeat_s.append(time.perf_counter() - start)
+        table.append((tokens, *best))
         if lost:
             break
-        lost = not sharded_us < replicated_us
+        lost = not best[0] < best[1]
     return pick_dp_head_bound(table), table
 
 
@@ -383,6 +421,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         # measures it at warmup (`dp_head_calibrate`); a set value overrides.
         self.dp_head_max_tokens: int | None = None
         self.dp_head_calibrate = False
+        # the timings that led to a repeat: (tokens, sharded_us, replicated_us)
+        self.dp_head_losses: list = []
+        # the seconds each of those repeats took
+        self.dp_head_repeat_s: list = []
         if (
             self.dp_shards_vocab
             and self.dp_sharded_dispatch
@@ -470,7 +512,10 @@ class ParallelLMHead(VocabParallelEmbedding):
                 for _ in range(warmup):
                     fn(x_max[:tokens])
         align()
-        bound, table = calibrate_dp_head_bound(ladder, time_point, dp_max)
+        self.dp_head_losses, self.dp_head_repeat_s = [], []
+        bound, table = calibrate_dp_head_bound(
+            ladder, time_point, dp_max, self.dp_head_losses, self.dp_head_repeat_s
+        )
         self.dp_head_max_tokens = bound
         self.dp_head_calibrate = False
         return bound, table
