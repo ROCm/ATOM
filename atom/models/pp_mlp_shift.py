@@ -10,7 +10,8 @@ border runs on the stage behind it.
 
 The attention half stays where `get_pp_indices` puts it. KV, index and recurrent state,
 their transfer, the offload tier's keys and the head's bookkeeping follow the attention
-layers, so none of them knows of the switch.
+layers, so none of them knows of the switch. Only the number of KV blocks can change: a
+stage's weights come out of the memory it has for them.
 
 The hand-over between stages stays as well. A stage hands on the residual stream, and
 between a layer's attention and its MLP that is the prefix with the attention's output
