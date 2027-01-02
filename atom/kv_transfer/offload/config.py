@@ -509,6 +509,7 @@ def build_lmcache_config(
     # Every shard needs the lookup's pins and LRU touches. Rank-0-only lookup
     # can advertise a prefix already evicted on another rank. LMCache uses
     # [] for all workers and takes the minimum hit length across responses.
+    # A list that the user sets is kept.
     if getattr(cfg, "lookup_server_worker_ids", None) is None:
         cfg.lookup_server_worker_ids = []
     apply_extra_overrides(cfg, kv_transfer_config)
@@ -542,9 +543,6 @@ def build_lmcache_config(
     # cufile GDS has no NVMe-GDS hardware here and hangs on init; force off.
     if getattr(cfg, "use_gds", False):
         cfg.use_gds = False
-    # Legacy rank-0 lookup avoids cold-rank false negatives. Under capacity
-    # pressure it cannot guarantee residency or pins on other shards; callers
-    # may explicitly request all ranks, whose minimum is the loadable prefix.
     validate_lmcache_storage_config(cfg)
     return cfg
 
