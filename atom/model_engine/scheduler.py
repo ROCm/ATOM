@@ -5807,8 +5807,8 @@ class Scheduler:
             return False
         # Never block the scheduler thread -- and every DP rank with it -- on a
         # synchronous lookup: only an answered async lookup qualifies. A scan
-        # advances the lookup but starts no defer window (that is Phase 2's,
-        # `lookup_pending`).
+        # advances the lookup but starts no defer window (that is Phase 2's, or
+        # `ShortestFirstOrder`'s, `lookup_pending`).
         if self.kv_connector.lookup_would_defer(
             seq
         ) or not self.kv_connector.lookup_ready(seq):

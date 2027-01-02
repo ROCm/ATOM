@@ -5661,8 +5661,10 @@ class TestResumeHash:
         probe = AdmissionProbe()
         probe.num_cached_blocks = bm.can_allocate(second, record=False, probe=probe)
         assert probe.num_cached_blocks > 0
+        assert bm.awaits_state_verdict(second)  # a prefill order asks beforehand
         assert not bm.record_allocation(second, probe, defer_unverified=True)
         offload.apply_touch_verdict(h, True)
+        assert not bm.awaits_state_verdict(second)
         assert bm.record_allocation(second, probe, defer_unverified=True)
         assert bm.allocate(second, probe.num_cached_blocks)
         assert set(asked) == {h} and attached == [h]

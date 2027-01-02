@@ -141,12 +141,13 @@ With `ATOM_PREFILL_SHORTEST_FIRST_CREDIT` the order is `ShortestFirstOrder`, for
 server with a Mooncake Store tier, a P/D producer among them. It orders the waiting
 requests and the prompts in progress together, by the prefill each has left less a
 credit for its wait, and gives out seats, state slots, blocks and tier loads by the
-same key. It reads the tier's answers for the head of `waiting` before anybody takes
-tokens. With the Store that holds nothing up: an answer pins no chunk, and a lookup
-never blocks the scheduler thread. Early loads are outside it: they start in queue
-order. It keeps no blocks back for a request that finds too few, so smaller ones can
-pass that one without a bound while the pool is full. Startup refuses it beside the
-switches of another order, and without the `mooncake_store` connector.
+same key. A step orders the first 256 requests of `waiting` and reads the tier's
+answers for them before anybody takes tokens; those held at the P/D admission gate go
+behind the rest. With the Store that holds nothing up: an answer pins no chunk, and a
+lookup never blocks the scheduler thread. Early loads are outside it: they start in
+queue order. It keeps no blocks back for a request that finds too few, so smaller ones
+can pass that one without a bound while the pool is full. Startup refuses it beside
+the switches of another order, and without the `mooncake_store` connector.
 
 `ShortFirstOrder`'s order is:
 

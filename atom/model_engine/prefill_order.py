@@ -563,6 +563,8 @@ class _Room:
         images = self._images if self._others else 0
         if need < 0 or not self._blocks.admission_fits(images + self._pages + need):
             return False
+        if load and self._blocks.awaits_state_verdict(seq):
+            return False  # admission would put it off: the next one gets its place
         self._others = True
         self._pages += need
         self._slots -= seq.has_per_req_cache

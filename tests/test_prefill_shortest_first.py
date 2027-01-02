@@ -427,6 +427,21 @@ def test_a_free_state_slot_starts_one_load_and_ends_nothing(
     assert _loading(loads) == loads[:free]
 
 
+def test_a_load_that_admission_would_put_off_takes_no_place(monkeypatch, seq_factory):
+    """Its state image is not confirmed yet: the last state slot goes to the next one."""
+    sched = _sched(monkeypatch, pool_entries={STATE_SLOT_CLASS: 1})
+    blocks = sched.block_manager
+    (load,) = _loads(sched, seq_factory, [10_000], **HYBRID)
+    cold = _add(sched, seq_factory, 20_000, 2000, **HYBRID)
+    record = blocks.record_allocation
+    monkeypatch.setattr(blocks, "awaits_state_verdict", lambda seq: seq is load)
+    monkeypatch.setattr(
+        blocks, "record_allocation", lambda s, *a, **k: s is not load and record(s, *a)
+    )
+    assert _step(sched) == [(cold, 256)]
+    assert load.status == SequenceStatus.WAITING
+
+
 def test_the_room_kept_for_decodes_is_not_given_out(monkeypatch, seq_factory):
     """Each of two loads fits beside it, both do not."""
     sched = _sched(monkeypatch, num_kvcache_blocks=600)

@@ -2138,6 +2138,18 @@ class BlockManager:
         none = self._no_joint("")
         return self._resume_hash_off_hbm(seq, num_cached_blocks, hashes, none) != -1
 
+    def awaits_state_verdict(self, seq: Sequence) -> bool:
+        """Whether admission would put `seq` off until the tier confirms the state image
+        it would load (`record_allocation` with `defer_unverified`). Commits nothing, but
+        asks the tier as admission does."""
+        if self.state_offload is None:
+            return False
+        probe = AdmissionProbe(block_hashes=self._memoised_walk_of()(seq).hashes)
+        probe.num_cached_blocks = self.can_allocate_memoized(seq, probe)
+        at = seq, probe.num_cached_blocks, probe.block_hashes
+        joint = self._fit_joint(self._joint_kv_boundary(*at), probe)
+        return self.state_offload.hold_admission(self._resume_hash_off_hbm(*at, joint))
+
     def free_state_groups(self) -> int:
         """Requests whose per-request state the pool still has slots for."""
         return self.state.num_free() // self.state_slots_per_req
