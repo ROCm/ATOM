@@ -893,6 +893,36 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
     assert scheduled == ({seqs[2].id: seqs[2]} if runs else {})
 
 
+@pytest.mark.parametrize(
+    "ranks, place, waits_to", [(1, 0, 1002.0), (2, 0, 1030.0), (2, 1, 1030.0)]
+)
+def test_a_silent_server_does_not_stop_a_dp_group(monkeypatch, ranks, place, waits_to):
+    """One DP rank that waits for its answer on this thread stops them all: there the
+    request waits in the queue, to the lookup's timeout, and then just runs. So does
+    one past the prefetch's depth."""
+    now, slept = [1000.0], []
+    monkeypatch.setattr("time.monotonic", lambda: now[0] + sum(slept))
+    monkeypatch.setattr("time.sleep", slept.append)
+    monkeypatch.setenv("OFFLOAD_ASYNC_LOOKUP_DEPTH", "1")
+    parallel = SimpleNamespace(data_parallel_size=ranks, data_parallel_rank=0)
+    adapter = _AsyncAdapter(_Client(2, lookup_done=False))
+    engine, connector, _ = engine_scheduler(
+        monkeypatch, adapter=adapter, parallel_config=parallel
+    )
+    seqs = [Sequence([i] * 24, 4, has_per_req_cache=True) for i in range(place + 1)]
+    engine.extend(seqs)
+    sid = str(seqs[place].id)
+    for now[0] in (1000.0, waits_to):
+        engine.schedule()
+        assert seqs[place].status == SequenceStatus.WAITING and not slept
+    now[0] = waits_to + 0.1
+    _, scheduled = engine.schedule()
+    assert seqs[place].id in scheduled and bool(slept) == (ranks == 1)
+    assert sid not in connector._lookup_defer_since  # preempted, it waits anew
+    if ranks > 1:  # nor is one asked here, which the adapter would wait for
+        assert connector._lookup_client.lookup([9] * 24, "not sent") is None
+
+
 def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatch):
     """A hand-off reserves its load after admission, so `lookup_pending` never
     weighed it: three of them must not dispatch past the two restore slots."""

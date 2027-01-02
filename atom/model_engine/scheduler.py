@@ -2051,7 +2051,7 @@ class Scheduler:
             # so a request held back by the budget or the pool keeps its
             # prefetched lookup for the next pass.
             hbm_probe, probed_tier_kv, lookup_detachable = self._admission_probe(seq)
-            if not lookup_detachable and conn is not None and conn.lookup_pending(seq):
+            if not lookup_detachable and self._awaits_tier_lookup(seq):
                 return AdmissionDecision(AdmissionAction.PARK)
         skip_match = offload_resume or lookup_detachable
         if not admission.is_walk:
@@ -2643,6 +2643,18 @@ class Scheduler:
                 self.block_manager.can_allocate_memoized(seq),
             )
         )
+
+    def _awaits_tier_lookup(self, seq: Sequence) -> bool:
+        """Whether Phase 2 passes over `seq` for its tier lookup. Where asking at
+        admission would stop the DP group, one past the prefetch's depth is sent
+        here and passed over like the others."""
+        conn = self.kv_connector
+        if conn is None or conn.lookup_pending(seq):
+            return conn is not None
+        if not self._connector_flag("sends_lookup_at_admission"):
+            return False
+        conn.prefetch_lookups((seq,))
+        return conn.lookup_pending(seq)
 
     def _kv_usage(self) -> float:
         """Fraction of KV-cache blocks currently in use ∈ [0, 1].

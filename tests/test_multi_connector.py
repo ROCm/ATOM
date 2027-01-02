@@ -365,6 +365,13 @@ def test_requests_any_sub_aborted_in_place_are_reported():
     assert _sched([pd, offload]).take_aborted_waiting() == ["a", "b", "c"]
 
 
+def test_the_tier_says_whether_admission_sends_lookups():
+    offload = FakeSchedSub(is_offload=True)
+    assert _sched([offload]).sends_lookup_at_admission is False
+    offload.sends_lookup_at_admission = True
+    assert _sched([offload]).sends_lookup_at_admission is True
+
+
 def test_state_is_supplied_when_any_sub_supplies_it():
     seq = SimpleNamespace(id=19)
     pd, offload = _InheritingPDSched((0, False)), _InheritingPDSched((0, False))

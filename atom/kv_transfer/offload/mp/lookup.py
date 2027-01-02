@@ -116,6 +116,7 @@ class _MPLookupClient(LookupClient):
         lock: Any = None,
         driver_window: int | None = None,
         read_ttl_s: float = _DEFAULT_READ_TTL_S,
+        never_wait: bool = False,
     ) -> None:
         if timeout <= 0 or poll_interval <= 0:
             raise ValueError("LMCache MP lookup timeout and poll interval must be > 0")
@@ -160,6 +161,8 @@ class _MPLookupClient(LookupClient):
         # without them falls back to the synchronous lookup.
         missing = [name for name in _ASYNC_ADAPTER_ATTRS if not hasattr(adapter, name)]
         self._async_supported = not missing
+        # `lookup` gives None for an answer that is not here, without asking.
+        self._never_wait = never_wait and self._async_supported
         if missing:
             logger.warning(
                 "LMCache MP adapter %s lacks %s; tier lookups stay synchronous",
@@ -637,7 +640,7 @@ class _MPLookupClient(LookupClient):
             self._offered.pop(lookup_id, None)
             in_flight = lookup_id in self._async
         if in_flight:
-            deadline = time.monotonic() + self._timeout
+            deadline = time.monotonic() + (0 if self._never_wait else self._timeout)
             while True:
                 with self._lock:
                     if lookup_id not in self._async:
@@ -665,6 +668,8 @@ class _MPLookupClient(LookupClient):
             self._async_tokens.pop(lookup_id, None)
             self._answered_at.pop(lookup_id, None)
             async_hit = self._async_hits.pop(lookup_id, None)
+            if async_hit is None and self._never_wait:
+                return None
             state = _LookupState(token_ids=token_ids)
             self._lookups[lookup_id] = state
             if async_hit is not None:

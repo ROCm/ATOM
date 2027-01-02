@@ -102,9 +102,22 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
             read_ttl_s = float(
                 extra.get("lmcache.mp.read_ttl_seconds", _DEFAULT_READ_TTL_S)
             )
+            # DP ranks step together: one that waits for the server on this
+            # thread stops them all, for as long as the server is silent. Its
+            # request waits in the queue instead, up to the lookup's timeout,
+            # and runs without the tier if no answer came.
+            parallel = getattr(config, "parallel_config", None)
+            never_wait = (
+                getattr(parallel, "data_parallel_size", 1) > 1
+                and envs.OFFLOAD_ASYNC_LOOKUP_DEPTH > 0
+            )
+            self.sends_lookup_at_admission = never_wait
+            if never_wait:
+                self._min_lookup_defer_s = timeout
             lookup_client = _MPLookupClient(
                 adapter,
                 config=config,
+                never_wait=never_wait,
                 timeout=timeout,
                 poll_interval=poll_interval,
                 lock=lock,
@@ -197,7 +210,8 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
 
         Off once what a read-only tier holds is back in HBM (a replayed warmup).
         An answer already held still loads, and a load planned before the
-        switch re-takes its pin with one synchronous lookup when dispatched.
+        switch re-takes its pin with one synchronous lookup when dispatched, or
+        is dropped where this thread never asks (`sends_lookup_at_admission`).
         A lookup no request has consumed, answered or not, is released, so
         that request prefills its prompt.
         Refused while this scheduler saves: without a lookup its saves would

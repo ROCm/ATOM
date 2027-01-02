@@ -240,6 +240,10 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
     def lookup_would_defer(self, seq) -> bool:
         return self._impl.lookup_would_defer(seq)
 
+    @property
+    def sends_lookup_at_admission(self) -> bool:
+        return getattr(self._impl, "sends_lookup_at_admission", False)
+
     def cancel_preadmission(self, seq) -> None:
         self._impl.cancel_preadmission(seq)
 

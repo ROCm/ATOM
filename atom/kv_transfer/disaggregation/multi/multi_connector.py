@@ -493,6 +493,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         tier = self._prefetch_tier()
         return tier is not None and tier.supports_early_load
 
+    @property
+    def sends_lookup_at_admission(self):
+        return getattr(self._prefetch_tier(), "sends_lookup_at_admission", False)
+
     def lookup_ready(self, seq):
         tier = self._prefetch_tier()
         return tier is not None and tier.lookup_ready(seq)
