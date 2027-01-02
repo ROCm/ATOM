@@ -30,7 +30,7 @@ instead, stored in the request's KDA state slot beside the recurrent state:
   rows overwrite it before any read;
 * the ring is a PAGE checkpoint plane like the KDA state, so a prefix hit --
   from HBM or restored by LMCache -- brings back the window with the state,
-  and relocation moves it with the slot.
+  and relocation and a Mooncake P/D transfer move it with the slot.
 
 What has to hold for a read to be exact, and why it does:
 

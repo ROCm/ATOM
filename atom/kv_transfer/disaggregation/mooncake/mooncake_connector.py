@@ -5066,6 +5066,19 @@ class MooncakeConnector(KVConnectorBase):
                 f"Slot region map out of range for req {req_id}: {slot_cmap} "
                 f"onto {len(consumer_slot_addrs)} consumer regions"
             )
+        filled = max(slot_cmap, default=-1) + 1
+        if (
+            filled < len(consumer_slot_addrs)
+            and self.pp_rank == self.pp_size - 1
+            # A last stage without state cannot tell what the ones before it fill.
+            and (slot_cmap or self.pp_size == 1)
+        ):
+            # A draft's window ring, say. The decode would go on from what its
+            # slot's last request left there.
+            raise RuntimeError(
+                f"req {req_id}: no prefill stage fills this decode's slot regions "
+                f"from {filled} on; both must run the same model and drafter"
+            )
         # A consumer at k times this TP holds the q-th k-th of every head
         # shard this rank holds, which is only this rank's when q's group is.
         # A backend that publishes no segments keeps whole-unit writes.

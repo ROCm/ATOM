@@ -8,7 +8,11 @@ import numpy as np
 import torch
 from aiter.dist.parallel_state import get_tp_group
 
-from atom.kv_transfer.disaggregation.types import INDEX_CACHE_ROLE
+from atom.kv_transfer.disaggregation.types import (
+    DRAFT_RING_ROLE,
+    INDEX_CACHE_ROLE,
+    KVTransferRegion,
+)
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.state_runtime import StateTransfer, midstep_rerun_rows
 from atom.model_ops.attention_mla import MLAAttention
@@ -68,7 +72,8 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
 
     def __init__(self, model_runner):
         ring = dspark_window_ring(model_runner.config)
-        if ring is not None:
+        # Under PP the drafter, which writes the ring, is on the last stage alone.
+        if ring is not None and hasattr(model_runner, "drafter"):
             self.window_ring = ring
             self.ring_planner = WindowRingPlanner(ring)
         super().__init__(model_runner=model_runner)
@@ -103,14 +108,20 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     # ---- the released DSpark draft's window ring (`dspark_window_ring`) ------
 
     def _check_window_ring(self) -> None:
-        """Refuse a deployment where the ring would not follow the request.
+        """Refuse a deployment where the ring would not follow the request, on
+        every PP stage alike.
 
         It lives in the committed state slot and travels as a PAGE checkpoint
         plane, so it needs the PAGE path, one slot per request (a rollback
-        slot set would leave it behind), and neither PP nor PCP, which no ring
-        path covers. P/D moves `state_slot_regions`, which do not include it.
+        slot set would leave it behind) and no PCP, which no ring path covers.
+        Mooncake P/D moves it with the slot (`state_slot_regions`); MoRIIO
+        would leave it behind. PP serves it on a P/D producer only, whose last
+        stage writes the ring from the relayed taps and never drafts.
         """
         from atom.kv_transfer.disaggregation.factory import resolve_pd_backend
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            mooncake_pd_producer_configured,
+        )
 
         runner = self.model_runner
         cfg = runner.config
@@ -119,19 +130,50 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             problems.append("no PAGE checkpoints (RapidServe)")
         if self.slots_per_req() != 1:
             problems.append(f"{self.slots_per_req()} state slots per request")
-        if cfg.pipeline_parallel_size != 1:
+        if cfg.pipeline_parallel_size != 1 and not mooncake_pd_producer_configured(cfg):
             problems.append(f"PP {cfg.pipeline_parallel_size}")
         if cfg.prefill_context_parallel_size != 1:
             problems.append(f"PCP {cfg.prefill_context_parallel_size}")
-        if resolve_pd_backend(cfg.kv_transfer_config) is not None:
-            problems.append("P/D disaggregation")
+        backend = resolve_pd_backend(cfg.kv_transfer_config)
+        if backend not in (None, "mooncake"):
+            problems.append(f"P/D over {backend}")
         if problems:
             raise ValueError(
                 "the released Kimi-K3.1 DSpark draft keeps its window in the "
                 "Kimi-K3 KDA state slot, which needs PAGE checkpoints, ReplaySSM "
-                "(one slot per request), PP=1, PCP=1 and no P/D; this "
-                "deployment has " + ", ".join(problems)
+                "(one slot per request), PCP=1, PP=1 except on a Mooncake P/D "
+                "prefill, and no P/D transport but Mooncake; this deployment "
+                "has " + ", ".join(problems)
             )
+
+    def _global_num_draft_layers(self) -> int:
+        """The ring's draft has no MLA row on any PP stage; the base sees that
+        only where the drafter is, and would shift an earlier stage's index
+        regions past rows no peer has."""
+        if dspark_window_ring(self.model_runner.config) is not None:
+            return 0
+        return super()._global_num_draft_layers()
+
+    def state_slot_regions(self):
+        """The KDA pools' regions, then the ring's, plane by plane: the draft's
+        window ends where the state does, so a decode needs both."""
+        regions, num_slots = super().state_slot_regions()
+        if self.ring_planner is not None:
+            runner = self.model_runner
+            planes = self.ring_planner.planes(
+                runner.dspark_ring_kv, runner.dspark_ring_tag
+            )
+            for plane, (unit, _) in zip(planes, self.window_ring.plane_shapes()):
+                regions += [
+                    KVTransferRegion(
+                        base_addr=layer.data_ptr(),
+                        total_bytes=num_slots * unit,
+                        unit_bytes=unit,
+                        semantic_role=DRAFT_RING_ROLE,
+                    )
+                    for layer in plane
+                ]
+        return regions, num_slots
 
     def _stage_ring_slots(self, batch, seqlens_q, rows, running_bs, group) -> None:
         """The ring's half of `_stage_draft_ctx_slots` (`WindowRingPlanner.stage`):
@@ -310,12 +352,19 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             )
 
         tensors.slot_regions, tensors.num_slots = self.state_slot_regions()
-        tensors.slot_region_tp_segments = self._kda_slot_tp_segments(
-            len(tensors.slot_regions)
-        )
-        tensors.slot_region_tp_replicated = [False] * len(tensors.slot_regions)
-        if self.replayssm and tensors.slot_regions:
+        num_ring = sum(r.semantic_role == DRAFT_RING_ROLE for r in tensors.slot_regions)
+        num_kda = len(tensors.slot_regions) - num_ring
+        tensors.slot_region_tp_segments = self._kda_slot_tp_segments(num_kda)
+        tensors.slot_region_tp_replicated = [False] * num_kda
+        if self.replayssm and num_kda:
             tensors.slot_region_tp_replicated[-1] = True
+        if num_ring:
+            # A K or V unit is one row of this rank's KV heads a position; the
+            # tags, last, are positions, the same on every TP rank.
+            ring = self.window_ring
+            rows = (ring.kv_plane_bytes // ring.ring_tokens,) * ring.ring_tokens
+            tensors.slot_region_tp_segments += [rows] * (num_ring - 1) + [None]
+            tensors.slot_region_tp_replicated += [False] * (num_ring - 1) + [True]
         # Only a decode at a larger TP reads the split, but the layout is the
         # model's and fixed by now: refuse here, on every deployment, rather
         # than on the first mixed-TP transfer.
@@ -343,9 +392,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
                 tensors.block_region_consumer_indices,
                 len(tensors.block_regions),
                 sum(r.semantic_role == INDEX_CACHE_ROLE for r in tensors.block_regions),
-                len(tensors.slot_regions),
+                num_kda,
             )
             tensors.block_region_consumer_indices = block
+            # The ring follows the cursor, the last KDA region, in the peer's list.
+            slots += [slots[-1] + 1 + i for i in range(num_ring)]
             tensors.slot_region_consumer_indices = slots
         return tensors
 

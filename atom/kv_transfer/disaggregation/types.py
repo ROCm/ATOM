@@ -224,6 +224,9 @@ INDEX_CACHE_ROLE = "dsa.index_cache"
 # by DeepseekV4AttentionMetadataBuilder._indexer_page_pools; a transport only
 # needs the prefix to tell the layout apart from the single-region FP8 one.
 INDEX_CACHE_FP4_PREFIX = "dsv4.csa_indexer.fp4_"
+# The K, V and tag planes of a draft's window ring among the per-request slot
+# regions (`dspark_window_ring`).
+DRAFT_RING_ROLE = "draft.window_ring"
 # Producer gather callbacks need one staging slot per concurrent send worker.
 # Mooncake and attention-pool allocation share this fallback so their defaults
 # cannot drift independently.

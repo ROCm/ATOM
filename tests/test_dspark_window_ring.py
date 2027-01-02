@@ -683,6 +683,29 @@ def test_kv_page_view_pages_a_layers_k_and_v_planes():
         assert k.eq(2 * layer).all() and v.eq(2 * layer + 1).all()
 
 
+def test_a_host_tier_does_not_cut_the_ring_into_blocks(monkeypatch):
+    """The ring's cache tensors are rows of state slots: the tier moves them in
+    the checkpoint image, and its codec for paged KV skips them."""
+    from atom.config import KVCacheTensor
+    from atom.kv_transfer.offload.dense.kv_byte_codec import DenseKVByteCodec
+    from atom.spec_decode import draft_kv
+
+    monkeypatch.setattr(draft_kv, "_ring_tag_writer", lambda: lambda *args: None)
+    ring = _ring()
+    runner = types.SimpleNamespace(
+        config=types.SimpleNamespace(max_model_len=64),
+        **_ring_mod().WindowRingPlanner(ring).allocate(3, "cpu"),
+    )
+    layer = torch.nn.Module()
+    layer.base_attention, layer.use_mla, layer.layer_num = None, False, 93
+    builder = draft_kv.DraftRingKvBuilder(runner, ring)
+    builder._pool_rows = {draft_kv.DRAFT_KV_ROWS: {layer: 0}}
+    paged = KVCacheTensor(0, k_cache=torch.zeros(7, 4))
+    caches = {"layer_0": paged, "layer_93": builder.build_kv_cache_tensor(layer)}
+    codec = DenseKVByteCodec(caches, num_blocks=7, permit_per_request_state=True)
+    assert codec.bytes_per_block == 16
+
+
 def test_a_row_always_reads_its_own_page():
     """With the ring missing every key up to the anchor's own (avail past the
     anchor's page start), each block row still starts its table at its own
