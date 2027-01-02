@@ -2,7 +2,7 @@
 
 Dynamic Chunked Pipeline Parallel (Dynamic CPP) reduces Time to First Token (TTFT) for long prompts on pipeline-parallel prefill workers. It changes the prefill chunk size as the cached prefix grows so that consecutive pipeline microbatches take similar time, reducing pipeline fill, drain, and stage-misalignment bubbles.
 
-Dynamic CPP is intended for latency-bound, low-concurrency long-context prefill. In a Prefill-Decode (PD) disaggregated deployment, enable it only on the prefill worker; ATOM turns it off with a warning on a decode instance (`kv_role: kv_consumer`) and under RapidServe, neither of which runs the prefills it would size.
+Dynamic CPP is intended for latency-bound, low-concurrency long-context prefill. In a Prefill-Decode (PD) disaggregated deployment, enable it only on the prefill worker; ATOM turns it off with a warning on a decode instance (`kv_role: kv_consumer`) and under RapidServe, neither of which runs the prefills it would size. Startup refuses it together with `ATOM_PP_ADAPTIVE_BUDGET`, which sizes the passes from the queue.
 
 ## How it works
 
@@ -45,7 +45,7 @@ python3 -m atom.entrypoints.openai_server \
   --dynamic-chunking-min-chunk-size 4096
 ```
 
-`--enable_chunked_prefill` is enabled by default. Dynamic CPP additionally requires `--pipeline-parallel-size > 1`.
+`--enable_chunked_prefill` is enabled by default. Dynamic CPP additionally requires `--pipeline-parallel-size > 1` and `ATOM_PP_ADAPTIVE_BUDGET` unset.
 
 The main controls are:
 
