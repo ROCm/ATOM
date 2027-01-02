@@ -15,6 +15,7 @@ the wiring runs there too; nothing here touches a GPU.
 import sys
 import types
 from typing import NamedTuple
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -199,6 +200,61 @@ def test_the_logprob_gather_reads_the_cut_logits(monkeypatch):
     torch.testing.assert_close(
         values.flatten(), torch.full((scheduled_bs,), -__import__("math").log(8))
     )
+
+
+@pytest.mark.parametrize("layout", ["dense", "subset", "sharded", "verify", "padded"])
+def test_prepare_sample_reuses_only_dense_ordinary_logits(layout):
+    """Check the runner's plan and the rows it ultimately sends to the scorer."""
+    from atom.model_engine import token_logprobs
+
+    runner = _runner({})
+    runner.verify_head = None
+    batch = _batch(2, [layout != "subset", True])
+    batch.top_ks = np.full(2, -1, np.int32)
+    batch.top_ps = np.ones(2, np.float32)
+    batch.total_seqs_num_prefill = 0
+    batch.total_seqs_num_decode = 2
+    width = 2 if layout == "verify" else 1
+    if width == 2:
+        runner.tokenID_processor.is_pd_producer = False
+        runner.drafter = types.SimpleNamespace(
+            lossless=None, mtp_k=1, stage_sampling=lambda *_: None
+        )
+        runner.attn_metadata_builder = types.SimpleNamespace(
+            decode_spans=lambda _: (None, np.array([2, 2]), np.array([0, 2, 4]))
+        )
+
+    def buffer(n, dtype):
+        return mod.CpuGpuBuffer(n, dtype=dtype, device="cpu", pin_memory=False)
+
+    runner.forward_vars = {
+        "temperatures": buffer(2, torch.float32),
+        "logprob_request_indices": buffer(2 * (1 + 2 * width), torch.int64),
+    }
+    counts = {}
+    runner.prepare_sample(batch, types.SimpleNamespace(set_counts=counts.update), 2)
+    for name, buf in runner.forward_vars.items():
+        buf.copy_to_gpu(counts[name])
+    assert batch.logprob_rows.identity == (layout not in ("subset", "verify"))
+
+    # Squaring makes a row swap visible even after log_softmax.
+    raw = torch.arange(16 * width, dtype=torch.float32).view(-1, 8).square() / 16
+    logits = all2all_logits(raw, 2 if layout == "sharded" else 1)
+    if layout == "padded":
+        # A dense plan alone cannot guarantee the input has no extra rows.
+        logits = torch.cat((logits, torch.zeros_like(logits[:1])))
+    ids = torch.zeros(2, width, dtype=torch.int32)
+    with patch.object(
+        token_logprobs, "_score_rows", wraps=token_logprobs._score_rows
+    ) as score:
+        values, _, _ = mod.gather_token_logprobs(
+            logits, ids, batch, rows=batch.logprob_rows
+        )
+    score.assert_called_once()
+    score_rows = score.call_args.args[1]
+    assert (score_rows is None) == (layout == "dense")
+    expected = raw.double().log_softmax(-1)[:, 0].view(2, width)[batch.return_logprobs]
+    torch.testing.assert_close(values[..., 0].double(), expected, atol=2e-6, rtol=1e-6)
 
 
 @pytest.mark.parametrize("rank", [0, 1])

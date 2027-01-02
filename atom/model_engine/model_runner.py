@@ -3641,6 +3641,9 @@ class ModelRunner:
                 batch.logprob_request_indices,
                 buffer.gpu[n : n + m],
                 buffer.gpu[n + m : logprob_count].view(n, width),
+                # The scheduler enumerates requests in order. A non-verify
+                # step with every request enabled needs no row gather.
+                identity=spans is None and n == bs,
             )
 
         # Read back by `postprocess` through the token-constraint boundary.

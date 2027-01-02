@@ -89,9 +89,14 @@ adjustment. All three arrays share one staged buffer and the existing sampling
 H2D publication; disabled batches omit it. Postprocess uses these device views
 without launching row-mapping kernels or reading GPU metadata back to the CPU.
 The staging slot's existing completion event protects buffer reuse.
+On a non-verify step where every request wants logprobs, the runner sets
+`LogprobRows.identity` so the scorer can reuse contiguous logits with the expected
+row count. Subsets, verify batches and strided DP all2all layouts still use
+`logits[rows]`. When constraints require a snapshot, capture still copies the
+requested rows before masking.
 
-The implementation avoids explicitly retaining a full log-softmax matrix, but
-the native selected-logit gather/conversion still allocates vocabulary-sized workspace.
+The scorer avoids retaining a full log-softmax matrix. Converting BF16 logits to
+FP32 still needs vocabulary-sized workspace even when the gather is skipped.
 Padded positions within requesting sequences are safely masked at delivery;
 avoiding their computation is a later optimization opportunity.
 

@@ -465,7 +465,10 @@ def test_aligned_rope_cache_leaves_the_triton_branch(monkeypatch):
     assert seen == {"triton": False}
 
 
-def test_aligned_score_rows_matches_training_log_softmax():
+@pytest.mark.parametrize("identity", [False, True])
+@pytest.mark.parametrize("k", [0, 3])
+@pytest.mark.parametrize("shards", [1, 2])
+def test_aligned_score_rows_matches_training_log_softmax(identity, k, shards):
     """Rollout logprobs use the trainer's float32 ``log_softmax`` gather bit for bit."""
     token_logprobs = pytest.importorskip("atom.model_engine.token_logprobs")
     module = types.SimpleNamespace(_score_rows=token_logprobs._score_rows)
@@ -474,18 +477,19 @@ def test_aligned_score_rows_matches_training_log_softmax():
     assert module._score_rows._atomrl_log_softmax
 
     torch.manual_seed(0)
-    logits = (torch.randn(6, 997) * 8).to(torch.bfloat16)
-    logits[:, 990:] = float("-inf")
-    rows = torch.tensor([0, 2, 3, 5])
+    flat = (torch.randn(4 if identity else 6, 998) * 8).to(torch.bfloat16)
+    flat[:, 990:] = float("-inf")
+    logits = flat.view(len(flat), shards, -1)
+    rows = None if identity else torch.tensor([0, 2, 3, 5])
     ids = torch.tensor([4, 0, 989, 17])
 
-    values, candidates, ranks = module._score_rows(logits, rows, ids, 3)
-    expected = torch.log_softmax(logits[rows].float(), dim=-1)
+    values, candidates, ranks = module._score_rows(logits, rows, ids, k)
+    expected = torch.log_softmax((flat if identity else flat[rows]).float(), dim=-1)
     assert torch.equal(values[:, 0], expected.gather(-1, ids[:, None]).squeeze(-1))
     assert torch.equal(values[:, 1:], expected.gather(-1, candidates.long()))
 
     ref_values, ref_candidates, ref_ranks = token_logprobs._score_rows(
-        logits, rows, ids, 3
+        logits, rows, ids, k
     )
     assert torch.equal(candidates, ref_candidates)
     assert torch.equal(ranks, ref_ranks)
