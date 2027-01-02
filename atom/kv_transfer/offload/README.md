@@ -564,7 +564,8 @@ reverse).
   With `ATOM_STORE_COEVICT_ORPHANS=1` (opt-in, default off) the lookup asks
   every chunk key with the lease-free `batch_probe_key` instead, computes the
   hit the same way, and then leases only every rank's chunks `[0, hit)` (and
-  the state images) with `batch_is_exist`; a key no pool answered in either
+  the state images, unless `ATOM_STORE_IMAGE_PROBE_LASTHIT` asks them apart
+  after the hit) with `batch_is_exist`; a key no pool answered in either
   pass leaves the lookup `None`. When some rank truncated the hit and every
   pool answered, the objects of chunks past the hit -- which no prompt can
   load -- are removed (non-force, on a background worker) once that hole was

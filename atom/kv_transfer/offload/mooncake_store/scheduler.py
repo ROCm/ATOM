@@ -114,6 +114,9 @@ class _PoolLookups:
         self.tainted = False
 
 
+# ATOM_STORE_IMAGE_PROBE_LASTHIT over several pools: images a lookup tries to
+# lease whole, deepest first.
+_IMAGE_LEASE_TRIES = 2
 # Requests a lookup's records are kept for at most: the images and tails it found
 # until admission takes them, and what it leased until the request ends.
 _LOOKUP_RECORDS_CAP = 4096
@@ -168,8 +171,9 @@ class _StoreLookup(StoreLookupBase):
                 pool.executor = DaemonExecutor(f"mooncake-store-lookup-{index}")
         # Per pool master: when its next warning may be logged.
         self._warnings = LookupWarnings("Mooncake Store offload")
-        # A state tier's images, asked in the same RPC as the chunks
-        # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
+        # A state tier's images (`state_tier.StoreImageProbe`), asked in the
+        # same RPC as the chunks, or apart after the hit with
+        # ATOM_STORE_IMAGE_PROBE_LASTHIT; found ones kept by lookup id.
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         # An engine with the SWA tails of Muse Spark's hybrid layout asks for
@@ -185,6 +189,11 @@ class _StoreLookup(StoreLookupBase):
         self._coevict_lock = threading.Lock()
         self._coevict_executor: DaemonExecutor | None = None
         self._coevict_refused = False
+        # ATOM_STORE_IMAGE_PROBE_LASTHIT (`_lease_deepest_image`).
+        self._image_lasthit = bool(envs.ATOM_STORE_IMAGE_PROBE_LASTHIT)
+        self.image_probes = 0
+        self.image_keys_leased = 0
+        self.image_fallbacks = 0
         # Hole key -> (first, last) time.monotonic() it was seen truncating a hit.
         self._holes: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._next_coevict_warning_at = 0.0
@@ -198,6 +207,12 @@ class _StoreLookup(StoreLookupBase):
                 "lease only the hit's chunks and remove the rank objects past a "
                 "hit another rank truncated (hole seen >= %.0fs, not forced)",
                 _COEVICT_HOLE_GRACE_S,
+            )
+        if self._image_lasthit:
+            logger.info(
+                "Mooncake Store offload: ATOM_STORE_IMAGE_PROBE_LASTHIT on: state "
+                "images are asked after the KV hit, and the deepest one within "
+                "it is leased, not the shallower ones"
             )
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
@@ -218,10 +233,14 @@ class _StoreLookup(StoreLookupBase):
             return 0
         keys = self._rank_keys(hashes, 0, chunks)
         probe = self.image_probe
-        images, image_keys = probe.keys(seq) if probe is not None else ([], [])
+        # ATOM_STORE_IMAGE_PROBE_LASTHIT: the images are asked apart, past the hit.
+        apart = probe is not None and self._image_lasthit
+        images, image_keys = (
+            probe.keys(seq) if probe is not None and not apart else ([], [])
+        )
         if self._coevict:
             return self._lookup_coevict(
-                hashes, chunks, keys, images, image_keys, lookup_id, started
+                seq, hashes, chunks, keys, images, image_keys, lookup_id, started
             )
         window_probe = self.window_probe
         windows, window_keys = (
@@ -240,7 +259,6 @@ class _StoreLookup(StoreLookupBase):
         if decided is None:
             return None
         hit_chunks, held = decided
-        self._count_lookup(sum(present - hit_chunks for present in held))
         hit = hit_chunks * self._chunk_tokens
         if debug:
             logger.debug(
@@ -254,13 +272,23 @@ class _StoreLookup(StoreLookupBase):
         if lookup_id is not None:
             self._keep_found(
                 lookup_id,
-                None if probe is None else probe.present(images, image_codes),
+                (
+                    None
+                    if probe is None
+                    else (
+                        self._lease_deepest_image(seq, hit)
+                        if apart
+                        else probe.present(images, image_codes)
+                    )
+                ),
                 (
                     None
                     if window_probe is None
                     else window_probe.present(windows, window_codes)
                 ),
             )
+        # After the image lease: a stats line this logs counts it.
+        self._count_lookup(sum(present - hit_chunks for present in held))
         return hit
 
     def _hit_chunks(
@@ -310,6 +338,7 @@ class _StoreLookup(StoreLookupBase):
     # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
     def _lookup_coevict(
         self,
+        seq: Any,
         hashes: bytes,
         chunks: int,
         keys: list[str],
@@ -325,7 +354,8 @@ class _StoreLookup(StoreLookupBase):
            and no lease mode, which leaves the keys' lease deadlines -- the
            master's eviction order -- as they were. The hit is computed from
            that answer exactly as `lookup` does. Then only every rank's chunks
-           ``[0, hit)`` (and the state images, and the SWA tails at the chunk
+           ``[0, hit)`` (and the state images unless
+           ``ATOM_STORE_IMAGE_PROBE_LASTHIT`` asks them apart, and the SWA tails at the chunk
            boundaries up to the hit) are asked with the leasing
            ``batch_is_exist``, which grants the read lease the load relies
            on; a chunk lost between the two calls shortens the hit, never
@@ -371,7 +401,9 @@ class _StoreLookup(StoreLookupBase):
             return None
         probe_hit, held = decided
         # Lease what the load reads: every rank's chunks [0, hit), the state
-        # images, and the SWA tails at the chunk boundaries up to the hit.
+        # images (asked apart, after the hit, with
+        # ATOM_STORE_IMAGE_PROBE_LASTHIT), and the SWA tails at the chunk
+        # boundaries up to the hit.
         hit_chunks = probe_hit
         window_probe = self.window_probe
         windows, window_keys = (
@@ -394,6 +426,15 @@ class _StoreLookup(StoreLookupBase):
             leased[len(chunk_keys) : image_end],
             leased[image_end:],
         )
+        probe = self.image_probe
+        found_images = None
+        if probe is not None and lookup_id is not None:
+            found_images = (
+                self._lease_deepest_image(seq, hit_chunks * self._chunk_tokens)
+                if self._image_lasthit
+                else probe.present(images, image_codes)
+            )
+        # After the image lease: a stats line this logs counts it.
         self._count_lookup(sum(present - probe_hit for present in held))
         # Every configured pool answered every key: a pool not asked, or one
         # that erred on a key, may hold what the merge calls absent.
@@ -421,11 +462,10 @@ class _StoreLookup(StoreLookupBase):
                 probe_hit * self._chunk_tokens,
                 (time.perf_counter() - started) * 1000,
             )
-        probe = self.image_probe
         if lookup_id is not None:
             self._keep_found(
                 lookup_id,
-                None if probe is None else probe.present(images, image_codes),
+                found_images,
                 (
                     None
                     if window_probe is None
@@ -551,9 +591,112 @@ class _StoreLookup(StoreLookupBase):
             message,
         )
 
+    # -- ATOM_STORE_IMAGE_PROBE_LASTHIT ------------------------------------
+    def _lease_deepest_image(self, seq: Any, hit_tokens: int) -> list[int]:
+        """The deepest image every holder has a part of at the boundaries
+        within the KV hit, leased; [] when none is.
+
+        A group is one boundary's keys of every holder, the groups shallowest
+        first, so the master's ``LastHitOnly`` -- it leases the last group it
+        holds whole, no other key -- leases the image a joint load resumes
+        from (`BlockManager._joint_kv_boundary` takes the deepest rung within
+        the hit), and a deeper image some holder lacks is skipped. With
+        several pools a holder's part may be in any, and none may hold a
+        group whole: they are probed without a lease (`_ask_each`), and the
+        deepest image's parts leased after with ``exists``; a part gone by
+        then drops it, and the next image below is tried, a bounded number of
+        times (`_IMAGE_LEASE_TRIES`), else none is reported. A failed try's
+        other parts keep their lease. Only the leased image is reported: the
+        state index marks a reported image verified, and admission may resume
+        from a lower one (a capped hit), which must then not be unleased.
+        """
+        probe = self.image_probe
+        num_holders = probe.num_holders
+        images, image_keys = probe.keys(seq, hit_tokens)
+        # One call a pool: the deepest images that fit in one batch.
+        keep = store_client.LOOKUP_BATCH_KEYS // num_holders
+        images, image_keys = images[-keep:], image_keys[-keep * num_holders :]
+        pools = self._pools_to_ask()
+        if not images or not pools:
+            return []
+        self.image_probes += 1
+        lasthit = len(pools) == 1
+        if lasthit:
+            merged = self._probe_lasthit(pools[0], image_keys, num_holders)
+        else:
+            merged = self._ask_each(image_keys, method="probe")[0]
+        if merged is None:
+            return []
+        found = probe.present(images, merged)
+        if found and lasthit:
+            self.image_keys_leased += num_holders
+        elif found:
+            for _ in range(min(len(found), _IMAGE_LEASE_TRIES)):
+                at = images.index(found[-1]) * num_holders
+                leased = self._ask(image_keys[at : at + num_holders]) or []
+                self.image_keys_leased += leased.count(1)
+                if leased.count(1) == num_holders:
+                    break
+                found.pop()  # a part left meanwhile: the next image below
+            else:
+                found = []  # none leased whole: a recompute, never a partial load
+        # A deeper image than the one reported had a part: a holder lacks it.
+        last_present_key = max(
+            (at for at, code in enumerate(merged) if code == 1), default=-1
+        )
+        if last_present_key >= 0 and (
+            not found or images.index(found[-1]) < last_present_key // num_holders
+        ):
+            self.image_fallbacks += 1
+        return found[-1:]
+
+    def _probe_lasthit(
+        self, pool: _PoolLookups, image_keys: list[str], num_holders: int
+    ) -> list[int | None] | None:
+        """One pool's ``LastHitOnly`` probe of ``image_keys``, paused on a
+        failure as `_exists_on` pauses it. Not through `_exists_on`: its taint
+        key would shift the groups; the KV ask of this lookup asked it."""
+        asked_at = time.monotonic()
+        try:
+            codes = pool.client.probe(image_keys, "LastHitOnly", num_holders)
+        except (RuntimeError, ValueError, OSError) as exc:
+            self._warn(
+                pool,
+                "the Store pool at %s failed a state image probe; it is not "
+                "asked for %.0fs",
+                pool.pool.master,
+                pause_lookups(pool, LOOKUP_BACKOFF_S, asked_at),
+                exc_info=exc,
+            )
+            return None
+        if errors := [code for code in codes if code < 0]:
+            self._warn(
+                pool,
+                "the Store pool at %s got %d error(s) probing %d state image "
+                "keys, first %s; it is not asked for %.0fs",
+                pool.pool.master,
+                len(errors),
+                len(codes),
+                store_client.describe(errors[0]),
+                pause_lookups(pool, LOOKUP_BACKOFF_S, asked_at),
+            )
+        return self._merge([codes])
+
     def _count_lookup(self, stranded: int) -> None:
         logged_at = self._next_stats_at
         super()._count_lookup(stranded)
+        if (
+            self._image_lasthit
+            and self.image_probe is not None
+            and self._next_stats_at != logged_at
+        ):
+            logger.info(
+                "[OFFLOAD-LOOKUP-STATS] image_probes=%d image_keys_leased=%d "
+                "image_fallbacks=%d",
+                self.image_probes,
+                self.image_keys_leased,
+                self.image_fallbacks,
+            )
         if self._coevict and self._next_stats_at != logged_at:
             with self._coevict_lock:
                 counts = (
