@@ -670,6 +670,8 @@ class _MPLookupClient(LookupClient):
             self._answered_at.pop(lookup_id, None)
             async_hit = self._async_hits.pop(lookup_id, None)
             if async_hit is None and self._never_wait:
+                # It may have failed, and is sent again only without this entry.
+                self._try_cleanup_lookup_result(lookup_id)
                 return None
             state = _LookupState(token_ids=token_ids)
             self._lookups[lookup_id] = state

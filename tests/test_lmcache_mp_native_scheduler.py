@@ -937,7 +937,10 @@ def test_a_silent_server_does_not_stop_a_dp_group(
     assert seqs[place].id in scheduled and bool(slept) == waits
     assert str(seqs[place].id) not in connector._lookup_defer_since  # waits anew
     if not slept:  # nor is one asked here, which the adapter would wait for
-        assert connector._lookup_client.lookup([9] * 24, "not sent") is None
+        client = connector._lookup_client
+        adapter._pending_lookups = {mp_lookup._mp_session_id(client._config, "failed")}
+        assert client.lookup([9] * 24, "failed") is None
+        assert client.submit([9] * 24, "failed")  # by the next pass
 
 
 @pytest.mark.parametrize("ranks, blocks, runs", [(2, 8, 2), (2, 40, 3), (1, 8, 3)])

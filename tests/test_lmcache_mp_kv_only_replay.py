@@ -242,12 +242,14 @@ def test_with_images_the_server_hit_carries_one(monkeypatch):
 
 
 @pytest.mark.parametrize("replay", [REPLAY, 0], ids=["page_only", "images"])
-@pytest.mark.parametrize("fails", [False, True])
-def test_a_dp_rank_keeps_a_hit_past_its_memo(monkeypatch, replay, fails):
+@pytest.mark.parametrize("fails, vllm", [(0, 0), (1, 0), (0, 1)])
+def test_a_dp_rank_keeps_a_hit_past_its_memo(monkeypatch, replay, fails, vllm):
     """A request held for KV blocks is looked up afresh, without asking on this
     thread, once its answer, or a failed lookup's, has no replay left."""
     monkeypatch.setenv("OFFLOAD_LOOKUP_MEMO_STEPS", "2")
     monkeypatch.setenv("OFFLOAD_LOOKUP_RETRY_STEPS", "2")
+    own = NativeStateLMCacheMPConnectorScheduler
+    monkeypatch.setattr(own, "_queues_unanswered", not vllm)
     scheduler, _, adapter, _ = _scheduler(monkeypatch, chunks=3, replay=replay, n=2)
     monkeypatch.setattr(adapter, "maybe_submit_lookup_request", None)
     seq = _seq()
