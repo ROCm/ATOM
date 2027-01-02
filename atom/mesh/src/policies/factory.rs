@@ -16,15 +16,16 @@ pub struct PolicyFactory;
 impl PolicyFactory {
     /// Create a policy from configuration. A `dp_sticky` gets its own session
     /// table, using `affinity` and reporting `scope`, so pools do not share
-    /// bindings. In the prefill scope `dp_sticky` places new sessions by
-    /// prefill load and asks for the routing text to size prompts that come
-    /// without tokens.
+    /// bindings; any other policy gets one only when `affinity` lists `scope`'s
+    /// pool. In the prefill scope `dp_sticky` places new sessions by prefill
+    /// load and asks for the routing text to size prompts that come without
+    /// tokens.
     pub(crate) fn create_from_config(
         config: &PolicyConfig,
         affinity: &SessionSettings,
         scope: SessionAffinityScope,
     ) -> Arc<dyn LoadBalancingPolicy> {
-        match config {
+        let bare: Arc<dyn LoadBalancingPolicy> = match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
             PolicyConfig::DpSticky {
@@ -52,9 +53,9 @@ impl PolicyFactory {
                     }
                     _ => None,
                 };
-                Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
+                return Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
                     affinity, scope, migration,
-                ))
+                ));
             }
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
@@ -101,40 +102,63 @@ impl PolicyFactory {
                 *request_token_equivalent,
                 *order,
             )),
+        };
+        Self::wrap(affinity, bare, scope)
+    }
+
+    /// The session table around `bare` when `affinity` lists `scope`'s pool.
+    fn wrap(
+        affinity: &SessionSettings,
+        bare: Arc<dyn LoadBalancingPolicy>,
+        scope: SessionAffinityScope,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        if !scope.pool().is_some_and(|pool| affinity.wraps(pool)) {
+            return bare;
         }
+        Arc::new(SessionAffinityPolicy::around_scoped(
+            affinity.clone(),
+            bare,
+            scope,
+        ))
     }
 
     /// Create a policy by name (for dynamic loading), a `dp_sticky` with its
     /// own `affinity` table in the regular scope and `migration`: the main
     /// policy's `dp_sticky` migration, None when the main policy is not
-    /// `dp_sticky` or has no migrate gap.
+    /// `dp_sticky` or has no migrate gap. Any other policy gets the table
+    /// [`Self::create_from_config`] adds in the regular pool.
     pub(crate) fn create_by_name(
         name: &str,
         affinity: &SessionSettings,
         migration: Option<DpStickyMigration>,
     ) -> Option<Arc<dyn LoadBalancingPolicy>> {
-        match name.to_lowercase().as_str() {
-            "random" => Some(Arc::new(RandomPolicy::new())),
-            "round_robin" | "roundrobin" => Some(Arc::new(RoundRobinPolicy::new())),
-            "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
-                affinity.clone(),
-                SessionAffinityScope::Regular,
-                migration,
-            ))),
-            "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
-            "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
-            "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
-            "agentic" => Some(Arc::new(AgenticPolicy::default())),
+        let name = name.to_lowercase();
+        let bare: Arc<dyn LoadBalancingPolicy> = match name.as_str() {
+            "random" => Arc::new(RandomPolicy::new()),
+            "round_robin" | "roundrobin" => Arc::new(RoundRobinPolicy::new()),
+            "dp_sticky" | "dpsticky" => {
+                return Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
+                    affinity.clone(),
+                    SessionAffinityScope::Regular,
+                    migration,
+                )))
+            }
+            "power_of_two" | "poweroftwo" => Arc::new(PowerOfTwoPolicy::new()),
+            "cache_aware" | "cacheaware" => Arc::new(CacheAwarePolicy::new()),
+            "prefix_hash" | "prefixhash" => Arc::new(PrefixHashPolicy::with_defaults()),
+            "agentic" => Arc::new(AgenticPolicy::default()),
             // No least_load: it places PD decode only (`config::policy_pools`), and the
             // worker-label path refuses it before reaching here.
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(Self::wrap(affinity, bare, SessionAffinityScope::Regular))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{SessionAffinityConfig, SessionAffinityPool};
 
     fn create(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
         PolicyFactory::create_from_config(
@@ -422,6 +446,28 @@ mod tests {
             let (_, decision) = dp_sticky.select_with_decision(&workers, &info).await;
             assert_eq!(decision.branch, branch, "{header}");
         }
+    }
+
+    #[test]
+    fn other_policies_get_the_table_only_in_listed_pools() {
+        let prefill_only = SessionAffinityConfig {
+            pools: vec![SessionAffinityPool::Prefill],
+            ..SessionAffinityConfig::default()
+        }
+        .settings();
+        for scope in [
+            SessionAffinityScope::Regular,
+            SessionAffinityScope::Prefill,
+            SessionAffinityScope::Decode,
+            SessionAffinityScope::Encode,
+        ] {
+            let policy =
+                PolicyFactory::create_from_config(&PolicyConfig::Random, &prefill_only, scope);
+            let wrapped = policy.as_any().downcast_ref::<SessionAffinityPolicy>();
+            assert_eq!(wrapped.is_some(), scope == SessionAffinityScope::Prefill);
+        }
+        let named = PolicyFactory::create_by_name("random", &prefill_only, None).unwrap();
+        assert!(named.as_any().downcast_ref::<RandomPolicy>().is_some());
     }
 
     #[test]

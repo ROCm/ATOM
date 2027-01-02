@@ -116,6 +116,30 @@ pub const DEFAULT_SESSION_ID_HEADERS: [&str; 4] = [
 /// such as a per-request value, would otherwise grow the table for a whole TTL.
 pub const DEFAULT_SESSION_AFFINITY_MAX_ENTRIES: usize = 1_000_000;
 
+/// A pool whose policy, other than `dp_sticky`, gets the session table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAffinityPool {
+    Regular,
+    Prefill,
+    Decode,
+}
+
+impl std::str::FromStr for SessionAffinityPool {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "regular" => Ok(Self::Regular),
+            "prefill" => Ok(Self::Prefill),
+            "decode" => Ok(Self::Decode),
+            other => Err(format!(
+                "unknown pool {other}; expected regular, prefill or decode"
+            )),
+        }
+    }
+}
+
 /// `independent` gives each session its own binding. `group` binds requests
 /// that carry a parent session id under one shared key; the parent session
 /// itself keeps its own binding.
@@ -155,6 +179,15 @@ pub struct SessionSettings {
     pub keys: Option<SessionKeys>,
     pub ttl_secs: u64,
     pub max_entries: usize,
+    /// Pools whose policy, other than `dp_sticky`, also gets the session table.
+    pub pools: Vec<SessionAffinityPool>,
+}
+
+impl SessionSettings {
+    /// Whether a policy other than `dp_sticky` in `pool` gets the session table.
+    pub fn wraps(&self, pool: SessionAffinityPool) -> bool {
+        self.keys.is_some() && self.pools.contains(&pool)
+    }
 }
 
 impl Default for SessionSettings {
@@ -167,11 +200,15 @@ impl Default for SessionSettings {
 #[serde(default)]
 pub struct SessionAffinityConfig {
     /// Headers checked in order for a session key. An empty list turns session
-    /// affinity off, parent groups included.
+    /// affinity off, parent groups and the table around other policies
+    /// included.
     pub session_id_headers: Vec<String>,
     pub ttl_secs: u64,
     pub max_entries: usize,
     pub parent_mode: SessionParentMode,
+    /// Pools whose policy, other than `dp_sticky`, also gets the session table.
+    /// Empty by default, so those policies route as without session affinity.
+    pub pools: Vec<SessionAffinityPool>,
 }
 
 impl Default for SessionAffinityConfig {
@@ -181,6 +218,7 @@ impl Default for SessionAffinityConfig {
             ttl_secs: DEFAULT_SESSION_AFFINITY_TTL_SECS,
             max_entries: DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,
             parent_mode: SessionParentMode::Independent,
+            pools: Vec::new(),
         }
     }
 }
@@ -196,6 +234,7 @@ impl SessionAffinityConfig {
             }),
             ttl_secs: self.ttl_secs,
             max_entries: self.max_entries,
+            pools: self.pools.clone(),
         }
     }
 
@@ -303,7 +342,8 @@ pub struct RouterConfig {
     pub atom_pd_concurrent: bool,
 
     pub policy: PolicyConfig,
-    /// Session table settings for `dp_sticky`. Prefill and decode each get a table.
+    /// Session table settings for `dp_sticky`, and for other policies in the
+    /// pools `pools` lists. Each pool gets its own table.
     #[serde(default)]
     pub session_affinity: SessionAffinityConfig,
     pub host: String,
@@ -1041,6 +1081,28 @@ impl RouterConfig {
         })
     }
 
+    /// Pools `--session-affinity-pools` lists that this routing mode does not
+    /// start, to tell the operator at start-up, like
+    /// [`Self::dp_aware_pools_warning`].
+    pub fn session_affinity_warnings(&self) -> Vec<String> {
+        let started: &[SessionAffinityPool] = match &self.mode {
+            RoutingMode::Regular { .. } => &[SessionAffinityPool::Regular],
+            RoutingMode::PrefillDecode { .. } => {
+                &[SessionAffinityPool::Prefill, SessionAffinityPool::Decode]
+            }
+        };
+        (self.session_affinity.pools.iter())
+            .filter(|pool| !started.contains(pool))
+            .map(|pool| {
+                format!(
+                    "--session-affinity-pools lists {}, which this routing mode does not \
+                     start: it is ignored",
+                    format!("{pool:?}").to_lowercase()
+                )
+            })
+            .collect()
+    }
+
     /// Preparation settings, with the legacy ext-proc options filling unset
     /// values when the external-processing transport is enabled.
     fn effective_prepare_pool(&self) -> PreparePoolConfig {
@@ -1297,6 +1359,37 @@ mod tests {
                 "{worker_type}"
             );
         }
+    }
+
+    #[test]
+    fn a_listed_pool_the_mode_does_not_start_is_a_warning() {
+        use SessionAffinityPool::{Decode, Prefill, Regular};
+        let pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://p:8000".to_string(), None)],
+            decode_urls: vec!["http://d:8000".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let regular = RoutingMode::Regular {
+            worker_urls: vec!["http://w:8000".to_string()],
+        };
+        let warnings = |mode: &RoutingMode, pools: &[SessionAffinityPool]| {
+            RouterConfig {
+                mode: mode.clone(),
+                session_affinity: SessionAffinityConfig {
+                    pools: pools.to_vec(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .session_affinity_warnings()
+        };
+        assert!(warnings(&pd, &[Prefill, Decode]).is_empty());
+        let unstarted = warnings(&regular, &[Prefill, Decode]).join("\n");
+        assert!(unstarted.contains("lists prefill, which"), "{unstarted}");
+        assert!(unstarted.contains("lists decode, which"), "{unstarted}");
+        assert_eq!(warnings(&pd, &[Regular]).len(), 1);
     }
 
     #[test]

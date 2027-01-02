@@ -562,6 +562,32 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         let _ = self.kv_tiers.set(tiers.clone());
     }
 
+    fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
+        CacheAwarePolicy::init_workers(self, workers);
+    }
+
+    fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_by_url(worker_url);
+    }
+
+    /// A pinned turn grows the session's prefix on its worker; the tree and the
+    /// KV event index learn it as they would from its own placement.
+    fn on_session_hit(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        index: usize,
+    ) {
+        self.routed(info, workers[index].as_ref());
+        let Some(text) = info.request_text else {
+            return;
+        };
+        let model_id = tree_key_for_worker(workers[index].as_ref());
+        if let Some(tree) = self.trees.get(&model_id).map(|entry| entry.value().clone()) {
+            tree.insert(text, workers[index].url());
+        }
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

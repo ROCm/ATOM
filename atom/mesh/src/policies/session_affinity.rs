@@ -46,7 +46,7 @@ use super::{
     KvTiers, LoadBalancingPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
 };
 use crate::{
-    config::{SessionKeys, SessionParentMode, SessionSettings},
+    config::{SessionAffinityPool, SessionKeys, SessionParentMode, SessionSettings},
     core::Worker,
     observability::metrics::{
         metrics_labels::{
@@ -83,6 +83,16 @@ impl SessionAffinityScope {
             Self::Prefill => WORKER_PREFILL,
             Self::Decode => WORKER_DECODE,
             Self::Encode => WORKER_ENCODE,
+        }
+    }
+
+    /// The pool `--session-affinity-pools` names for this scope; encode has none.
+    pub(crate) fn pool(self) -> Option<SessionAffinityPool> {
+        match self {
+            Self::Regular => Some(SessionAffinityPool::Regular),
+            Self::Prefill => Some(SessionAffinityPool::Prefill),
+            Self::Decode => Some(SessionAffinityPool::Decode),
+            Self::Encode => None,
         }
     }
 }
@@ -678,6 +688,33 @@ impl std::fmt::Debug for SessionAffinityPolicy {
 }
 
 impl SessionAffinityPolicy {
+    /// The session table around another routing policy, reporting its name and
+    /// branches. In the prefill scope, and around `agentic` (whose placements
+    /// carry a prefill charge) in any scope, a hit is charged its prompt's
+    /// growth, as `dp_sticky`'s is. A session is never rebalanced.
+    pub(crate) fn around_scoped(
+        settings: SessionSettings,
+        inner: Arc<dyn LoadBalancingPolicy>,
+        scope: SessionAffinityScope,
+    ) -> Self {
+        // With no move rule the load signal only decides the charge.
+        let load = if scope == SessionAffinityScope::Prefill || inner.name() == "agentic" {
+            LoadSignal::PrefillTokens {
+                request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            }
+        } else {
+            LoadSignal::Requests
+        };
+        let profile = SessionProfile {
+            name: inner.name(),
+            result_as_branch: false,
+            inherit_parent: false,
+            load,
+            moves: None,
+        };
+        Self::new(settings, inner, scope, profile)
+    }
+
     /// With session affinity off (`settings.keys` is `None`) the table keys on
     /// [`SessionKeys::legacy`].
     pub(crate) fn new(
@@ -750,6 +787,19 @@ impl SessionAffinityPolicy {
         let mean = usable.iter().sum::<usize>() as f64 / usable.len() as f64;
         let slack = (0.1 * mean).max(1.0);
         (counts[index] as f64 <= fewest as f64 + slack).then_some(index)
+    }
+
+    /// A hit on the bound worker `workers[index]`, which the inner policy
+    /// learns of (`on_session_hit`).
+    fn pinned(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        index: usize,
+        charge: Option<usize>,
+    ) -> (Option<usize>, RouteDecision) {
+        self.inner.on_session_hit(workers, info, index);
+        self.hit(index, charge)
     }
 
     /// A hit on `workers[index]`; in a prefill pool the decision carries
@@ -921,7 +971,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         // The workers the session failed on since its last hit, which a hit
         // forgets: a move measures against, and moves away from, them.
         let avoided = match self.table.lookup(&key, workers, now, prompt, stays) {
-            Lookup::Hit { index, charge } => return self.hit(index, charge),
+            Lookup::Hit { index, charge } => return self.pinned(workers, info, index, charge),
             Lookup::Leave { avoid, .. } | Lookup::Miss { avoid, .. } => avoid,
         };
 
@@ -959,7 +1009,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                 }
                 placed
             }
-            Lookup::Hit { index, charge } => self.hit(index, charge),
+            Lookup::Hit { index, charge } => self.pinned(workers, info, index, charge),
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
                     if let Some(index) = self.parent_index(info.headers, workers, now) {
@@ -1049,6 +1099,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     fn reset(&self) {
         self.inner.reset();
+    }
+
+    fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
+        self.inner.init_workers(workers);
+    }
+
+    fn remove_worker(&self, worker_url: &str) {
+        self.inner.remove_worker(worker_url);
     }
 
     fn set_kv_tiers(&self, tiers: &KvTiers) {
@@ -1413,6 +1471,152 @@ mod tests {
         );
     }
 
+    fn around(inner: Arc<dyn LoadBalancingPolicy>) -> SessionAffinityPolicy {
+        SessionAffinityPolicy::around_scoped(
+            SessionAffinityConfig::default().settings(),
+            inner,
+            SessionAffinityScope::Regular,
+        )
+    }
+
+    /// The wrapped policy's branch on placement, a hit on the bound worker, a
+    /// rebind off an unhealthy one, and a retry away from a failed one.
+    #[tokio::test]
+    async fn a_wrapped_policy_places_and_the_table_pins() {
+        let policy = around(Arc::new(crate::policies::RandomPolicy::new()));
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+
+        workers[1].set_healthy(false);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(0), "random")
+        );
+        policy.on_dispatch("regular", Some(&headers), &workers[0]);
+        workers[1].set_healthy(true);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(0), AFFINITY_HIT)
+        );
+        workers[0].set_healthy(false);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(1), "random")
+        );
+        policy.on_dispatch("regular", Some(&headers), &workers[1]);
+        workers[0].set_healthy(true);
+        policy.on_dispatch_failed(Some(&headers), &workers[1]);
+        assert_eq!(route(&policy, &workers, &headers).await.0, Some(0));
+    }
+
+    /// A hit of a wrapped `agentic` is charged the prompt's growth since the
+    /// session's last turn, as `dp_sticky`'s is; the placement keeps agentic's
+    /// own charge.
+    #[tokio::test]
+    async fn a_wrapped_agentic_hit_is_charged_its_prompt_growth() {
+        let policy = around(Arc::new(crate::policies::AgenticPolicy::default()));
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let prompt: Vec<u32> = (0..60_000).collect();
+        for (tokens, branch, charge) in [
+            (&prompt[..59_000], "unmatched", 59_000),
+            (&prompt[..], AFFINITY_HIT, 1_000),
+        ] {
+            let info = SelectWorkerInfo {
+                headers: Some(&headers),
+                tokens: Some(tokens),
+                ..Default::default()
+            };
+            let (_, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(
+                (decision.branch, decision.prefill_tokens),
+                (branch, Some(charge))
+            );
+        }
+    }
+
+    /// Places on worker 0 once `open` is notified; counts the hits it hears of.
+    #[derive(Debug, Default)]
+    struct Gated {
+        open: tokio::sync::Notify,
+        hits: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LoadBalancingPolicy for Gated {
+        async fn select_with_decision(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, RouteDecision) {
+            self.open.notified().await;
+            (Some(0), RouteDecision::branch("inner"))
+        }
+
+        fn on_session_hit(&self, _: &[Arc<dyn Worker>], _: &SelectWorkerInfo<'_>, _: usize) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The inner policy hears of a hit that missed before the lock while the
+    /// session's first turn was being placed.
+    #[tokio::test]
+    async fn a_hit_under_the_lock_reaches_the_inner_policy() {
+        let inner = Arc::new(Gated::default());
+        let policy = around(inner.clone());
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let open = async {
+            tokio::task::yield_now().await;
+            inner.open.notify_one();
+        };
+        let (first, second, ()) = tokio::join!(
+            route(&policy, &workers, &headers),
+            route(&policy, &workers, &headers),
+            open,
+        );
+        assert_eq!(
+            (first, second),
+            ((Some(0), "inner"), (Some(0), AFFINITY_HIT))
+        );
+        assert_eq!(inner.hits.load(Ordering::Relaxed), 1);
+    }
+
+    /// A hit teaches a wrapped `cache_aware`'s tree: a request without a
+    /// session key then matches the pinned prompt on the pinned worker.
+    #[tokio::test]
+    async fn a_hit_teaches_a_wrapped_cache_aware_tree() {
+        let cache_aware = Arc::new(crate::policies::CacheAwarePolicy::new());
+        let workers = workers();
+        cache_aware.init_workers(&workers);
+        let policy = around(cache_aware.clone());
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let turn = |text: &'static str| SelectWorkerInfo {
+            request_text: Some(text),
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        let bound = policy.select_worker(&workers, &turn("a")).await;
+        assert_eq!(
+            policy.select_worker(&workers, &turn("abcdefghij")).await,
+            bound
+        );
+        let probe = SelectWorkerInfo {
+            request_text: Some("abcdefghij"),
+            ..Default::default()
+        };
+        let (owner, decision) = cache_aware.select_with_decision(&workers, &probe).await;
+        assert_eq!((owner, decision.branch), (bound, "affinity"));
+    }
+
     /// Records each trait call the session layer forwards to it.
     #[derive(Debug, Default)]
     struct Recording {
@@ -1485,6 +1689,14 @@ mod tests {
 
         fn reset(&self) {
             self.record("reset");
+        }
+
+        fn init_workers(&self, _workers: &[Arc<dyn Worker>]) {
+            self.record("init_workers");
+        }
+
+        fn remove_worker(&self, _worker_url: &str) {
+            self.record("remove_worker");
         }
 
         fn set_kv_tiers(&self, _tiers: &KvTiers) {
@@ -1587,6 +1799,8 @@ mod tests {
         policy.wants_tokens();
         policy.update_loads(&SampledLoads::default());
         policy.reset();
+        policy.init_workers(&workers);
+        policy.remove_worker(worker.url());
         let index = Arc::new(crate::kv_events::KvEventMonitor::start().unwrap());
         policy.set_kv_tiers(&KvTiers::new(index, None, Default::default()));
 
@@ -1602,6 +1816,8 @@ mod tests {
                 "wants_tokens",
                 "update_loads",
                 "reset",
+                "init_workers",
+                "remove_worker",
                 "set_kv_tiers",
             ]
         );

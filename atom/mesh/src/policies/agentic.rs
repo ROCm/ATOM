@@ -206,6 +206,21 @@ impl AgenticPolicy {
         }
     }
 
+    /// Teaches the KV event index and `tree` that `worker` now holds this
+    /// request's prompt.
+    fn learn(&self, info: &SelectWorkerInfo<'_>, worker: &dyn Worker, tree: Option<&Tree>) {
+        let tokens = info
+            .tokens
+            .filter(|tokens| !tokens.is_empty() && !info.carries_media);
+        if let (Some(tokens), Some(provider)) = (tokens, self.kv_events.get()) {
+            provider.on_routed(tokens, worker);
+        }
+        if let (Some(text), Some(tree)) = (info.request_text.filter(|text| !text.is_empty()), tree)
+        {
+            tree.insert(text, worker.url());
+        }
+    }
+
     fn tree(&self, worker: &dyn Worker) -> Arc<Tree> {
         let key = normalize_model_key(worker.model_id());
         if let Some(tree) = self.trees.get(key) {
@@ -314,12 +329,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
             return (None, RouteDecision::branch(NO_HEALTHY_WORKERS));
         };
         let selected = workers[selection.worker_index].as_ref();
-        if let (Some(tokens), Some(provider)) = (matchable, provider) {
-            provider.on_routed(tokens, selected);
-        }
-        if let (Some(text), Some(tree)) = (text, &tree) {
-            tree.insert(text, selected.url());
-        }
+        self.learn(info, selected, tree.as_deref());
         selected.increment_processed();
 
         let longest = candidates
@@ -361,6 +371,22 @@ impl LoadBalancingPolicy for AgenticPolicy {
 
     fn wants_tokens(&self) -> bool {
         true
+    }
+
+    fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_by_url(worker_url);
+    }
+
+    /// A pinned turn grows the session's prefix on its worker; the index and
+    /// the tree learn it as they would from its own placement.
+    fn on_session_hit(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        index: usize,
+    ) {
+        let worker = workers[index].as_ref();
+        self.learn(info, worker, Some(&self.tree(worker)));
     }
 
     /// Credits cache hits from the KV event index from now on: of the tiers the policy
@@ -601,6 +627,27 @@ mod tests {
         workers[1].set_healthy(false);
         let none = (None, NO_HEALTHY_WORKERS, None, None);
         assert_eq!(decide(&policy, &workers, &info).await, none);
+    }
+
+    /// A pinned turn teaches the index and the tree as its own pick would: the
+    /// next request without a session is credited the pinned worker's prefix.
+    #[tokio::test]
+    async fn a_pinned_turn_teaches_the_index_and_the_tree() {
+        let workers = workers();
+        let index = index(vec![]);
+        let policy = agentic(0, Some(&index));
+        let tokens: Vec<u32> = (0..10).collect();
+        let text = "x".repeat(400);
+        let pinned = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            request_text: Some(&text),
+            ..Default::default()
+        };
+        policy.on_session_hit(&workers, &pinned, 1);
+        assert_eq!(*index.routed.lock().unwrap(), [(10, B.to_string())]);
+        // Without the pinned turn both workers would tie with nothing cached.
+        let credited = (Some(1), "text_hit", Some(1.0), Some(0));
+        assert_eq!(decide(&policy, &workers, &pinned).await, credited);
     }
 
     #[tokio::test]
