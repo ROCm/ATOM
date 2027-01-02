@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import (
+    Any,
     Protocol,
     TypeVar,
 )
@@ -17,6 +18,7 @@ from transformers import PretrainedConfig
 from typing_extensions import overload
 
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+from atom.utils import get_hf_text_config
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -109,6 +111,32 @@ def get_pp_indices(
     end_layer = start_layer + partitions[pp_rank]
 
     return (start_layer, end_layer)
+
+
+def pp_world_size(config: Any) -> int:
+    """``config``'s PP size. A vLLM plugin ``Config`` keeps its own at 1 and
+    vLLM's on ``parallel_config`` (`_generate_atom_config_from_vllm_config`)."""
+    # ATOM's own ParallelConfig has no PP field; vLLM's has.
+    return max(
+        config.pipeline_parallel_size,
+        getattr(config.parallel_config, "pipeline_parallel_size", 1),
+    )
+
+
+def pp_stage_layer_spans(config: Any) -> list[tuple[int, int]]:
+    """Each PP stage's ``[start, end)`` slice of the target model's layers.
+
+    Follows ``get_pp_indices``, so ``VLLM_PP_LAYER_PARTITION`` applies. The
+    layer count is the text config's: a plugin multimodal ``hf_config`` has none.
+    """
+    num_hidden_layers = int(get_hf_text_config(config.hf_config).num_hidden_layers)
+    pp_size = pp_world_size(config)
+    if pp_size <= 1:
+        return [(0, num_hidden_layers)]
+    return [
+        tuple(get_pp_indices(num_hidden_layers, pp_rank, pp_size))
+        for pp_rank in range(pp_size)
+    ]
 
 
 def make_layers(

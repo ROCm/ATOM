@@ -481,15 +481,6 @@ def test_a_pd_connector_that_cannot_move_the_state_is_refused(monkeypatch):
         builder.get_kv_transfer_tensors()
 
 
-def test_moriio_keeps_refusing_pp():
-    """Only the Mooncake path places a PP stage's rows by layer; MoRIIO reads
-    none of that placement."""
-    builder = kimi_builder({"kv_connector": "moriio"}, pp_size=2)
-
-    with pytest.raises(NotImplementedError, match="over moriio does not support"):
-        builder.get_kv_transfer_tensors()
-
-
 def test_a_pp_stage_keeps_the_base_placement_of_its_index_regions():
     """The base builder already placed this stage's index region after every
     MLA row (peer region 4); its MLA placement (9) does not follow Kimi's

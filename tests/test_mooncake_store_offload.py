@@ -2345,15 +2345,16 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
     )
     try:
         seq = _seq(70, num_tokens)
-        backend.renew(seq, start, end)
+        backend.renew(seq, start, end, "beside")
         sync_asked, asked[:] = asked[:], []
-        backend.renew_keys(backend.renew_key_snapshot(seq, start, end))
+        backend.renew_keys(backend.renew_key_snapshot(seq, start, end, "beside"))
         assert asked == sync_asked
         # Both renew paths ask with the leasing `exists`.
         assert all(method == "exists" for method, _ in sync_asked + asked)
         chunk = backend._chunk_tokens
-        if start // chunk < min(end // chunk, num_tokens // chunk):
-            assert sync_asked  # the comparison is not vacuous
+        ((_, keys),) = sync_asked
+        has_chunks = start // chunk < min(end // chunk, num_tokens // chunk)
+        assert keys[-1] == "beside" and (len(keys) > 1) == has_chunks
     finally:
         scheduler.close()
 
