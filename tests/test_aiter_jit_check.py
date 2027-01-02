@@ -2,8 +2,6 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""atom.utils.aiter_jit_check on temporary git checkouts and a stand-in AITER."""
-
 import json
 import logging
 import os
@@ -11,6 +9,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace as ns
+from unittest.mock import Mock
 
 from atom.utils import aiter_jit_check
 from atom.utils.aiter_jit_check import check_aiter_jit, stale_modules
@@ -45,8 +44,7 @@ def _built(jit, name, t):
     os.utime(jit / f"{name}.so", (t, t))
 
 
-def _stale(jit, root, srcs, **kw):
-    """([(name, newest)], checked, total); `srcs` a dict or a callable."""
+def _stale(jit, root, srcs, **kw):  # ([(name, newest)], checked, total)
     stale, *n = stale_modules(str(jit), str(root), getattr(srcs, "get", srcs), **kw)
     return [(m, int(c)) for m, _, c in stale], *n
 
@@ -54,8 +52,9 @@ def _stale(jit, root, srcs, **kw):
 def test_stale_modules(tmp_path, caplog):
     # includes: one resolving nowhere, one of a header in another folder (not dated)
     cu = '#include "op.cuh"\n#include "nowhere.h"\n#include "../inc/x.h"\n'
-    files = {"op/op.cu": cu, "op/op.cuh": "#include <deep.cuh>\n", "inc/x.h": "x"}
-    root, jit = _checkout(tmp_path, files | {"op/deep.cuh": "b"})
+    files = {"op/op.cu": cu, "op/op.cuh": "#include <sub/deep.cuh>\n", "inc/x.h": "x"}
+    files |= {"op/sub/deep.cuh": '#include "lds.cuh"\n', "op/sub/lds.cuh": "b"}
+    root, jit = _checkout(tmp_path, files)
     src, outside = root / "op" / "op.cu", tmp_path / "outside.cu"
     outside.write_text("x")  # a source outside the checkout is not dated
     for n, t in (("module_old", T - 1000), ("module_new", T + 1000), ("module_u", 1)):
@@ -69,8 +68,8 @@ def test_stale_modules(tmp_path, caplog):
     (root / "inc" / "x.h").write_text("y")
     _commit(root, when=T + 1500)
     assert _stale(jit, root, srcs) == ([("module_old", T)], 2, 3)
-    # a change to a header it includes (here through another header) counts
-    (root / "op" / "deep.cuh").write_text("c")
+    # a change to a header it includes (through one in a subfolder, from its folder)
+    (root / "op/sub/lds.cuh").write_text("c")
     _commit(root, when=T + 2000)
     both = [("module_new", T + 2000), ("module_old", T + 2000)]
     assert _stale(jit, root, srcs)[0] == both
@@ -95,11 +94,17 @@ def test_stale_modules(tmp_path, caplog):
 
 
 def test_a_directory_source_is_dated_by_the_files_under_it(tmp_path):
-    root, jit = _checkout(tmp_path, {"op/a.cu": "a"})
+    root, jit = _checkout(tmp_path, {"op/a.cu": "a", "op/m.cu": "m"})
     op, new = root / "op", root / "new"
     _built(jit, "module_op", T + 1000)
     srcs = {"module_op": [str(op)]}
     assert _stale(jit, root, srcs) == ([], 1, 1)
+    # a committed move out of it, to a path another module lists: by the move
+    _built(jit, "module_m", T + 1000)
+    _git(root, "mv", "op/m.cu", "m.cu")
+    _commit(root, when=T + 1500)
+    moved = srcs | {"module_m": [str(root / "m.cu")]}
+    assert _stale(jit, root, moved)[0] == [(m, T + 1500) for m in sorted(moved)]
     # a commit to a file under the directory
     (op / "b.cu").write_text("b")
     _commit(root, when=T + 2000)
@@ -125,7 +130,7 @@ def test_a_directory_source_is_dated_by_the_files_under_it(tmp_path):
     _built(jit, "module_op", T + 4000)
     assert _stale(jit, root, {"module_op": [str(new)]})[0] == [("module_op", T + 5000)]
     # AITER untracked inside another repository (an installed package): not checked
-    assert _stale(jit, new, {"module_op": [str(new / "a.cu")]}) == ([], 0, 1)
+    assert _stale(jit, new, {"module_op": [str(new / "a.cu")]}) == ([], 0, 2)
 
 
 def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
@@ -148,6 +153,15 @@ def test_a_source_committed_after_the_build_is_dated_by_its_mtime(tmp_path):
     os.utime(src, (T + 3500,) * 2)
     _built(jit, "module_op", T + 4000)
     assert _stale(jit, root, {"module_op": [str(src)]}) == ([], 1, 1)
+    # a merge that changes it against both parents, after the build: by the merge
+    _git(root, "checkout", "-qb", "side")
+    _commit(root, when=T + 6000)
+    _git(root, "checkout", "-q", "-")
+    _built(jit, "module_op", T + 6500)
+    _git(root, "merge", "-q", "--no-commit", "-s", "ours", "side")
+    src.write_text("merged")
+    _commit(root, when=T + 7000)
+    assert _stale(jit, root, {"module_op": [str(src)]})[0] == [("module_op", T + 7000)]
 
 
 def test_a_shallow_clone_dates_a_file_from_its_oldest_commit_by_mtime(tmp_path):
@@ -160,7 +174,8 @@ def test_a_shallow_clone_dates_a_file_from_its_oldest_commit_by_mtime(tmp_path):
     srcs = {f"module_{f[0]}": [str(root / f)] for f in ("a.cu", "b", "c.cu")}
     for name in srcs:
         _built(jit, name, T + 1000)
-    assert _stale(jit, root, srcs) == ([], 0, 3)  # mtimes newer than the builds
+    os.utime(root / "b/b.cu", (T,) * 2)  # dated, but b/x.cu has none: b/ not checked
+    assert _stale(jit, root, srcs) == ([], 0, 3)  # the others: mtimes after the builds
     # an mtime older than the build dates it; edited: its mtime; deleted: no date
     os.utime(root / "a.cu", (T,) * 2)
     (root / "b/b.cu").write_text("BB")
@@ -168,8 +183,7 @@ def test_a_shallow_clone_dates_a_file_from_its_oldest_commit_by_mtime(tmp_path):
     (root / "c.cu").unlink()
     assert _stale(jit, root, srcs) == ([("module_b", T + 4000)], 2, 3)
     _commit(root, when=T + 3000)  # a later commit is dated
-    later = [("module_b", T + 3000), ("module_c", T + 3000)]
-    assert _stale(jit, root, srcs) == (later, 3, 3)
+    assert _stale(jit, root, srcs) == ([(f"module_{f}", T + 3000) for f in "bc"], 3, 3)
 
 
 def test_a_module_with_a_source_git_cannot_date_is_not_checked(tmp_path):
@@ -205,25 +219,19 @@ def test_a_failed_or_late_git_call_checks_nothing(tmp_path, monkeypatch):
         assert _stale(jit, root, srcs) == ([], 0, 1)
     monkeypatch.undo()
     # a git call that outlasts what is left of the budget is cut off there
-    timeouts = []
-
-    def run(cmd, timeout=None, **kw):
-        timeouts.append(timeout)
-        raise subprocess.TimeoutExpired(cmd, timeout)
-
+    run = Mock(side_effect=subprocess.TimeoutExpired("git", 5))
     monkeypatch.setattr(aiter_jit_check.subprocess, "run", run)
     assert _stale(jit, root, srcs, budget=5) == ([], 0, 1)
-    assert len(timeouts) == 1 and 0 < timeouts[0] <= 5
+    assert run.call_count == 1 and 0 < run.call_args.kwargs["timeout"] <= 5
     # a budget the listing spent: no git call at all (the one above only)
     slow = lambda n: time.sleep(0.05) or srcs.get(n)
-    assert _stale(jit, root, slow, budget=0.01) == ([], 0, 1) and len(timeouts) == 1
+    assert _stale(jit, root, slow, budget=0.01) == ([], 0, 1) and run.call_count == 1
 
 
 def test_a_config_without_pipeline_or_local_rank_fields_skips_quietly(caplog):
     caplog.set_level(logging.DEBUG, logger="atom")
-    no_local_rank = ns(pipeline_parallel_size=1, parallel_config=ns())
-    no_local_rank.parallel_config.pipeline_parallel_rank = 0
-    for config in (ns(parallel_config=ns(data_parallel_rank_local=0)), no_local_rank):
+    no_rank = ns(pipeline_parallel_size=1, parallel_config=ns(pipeline_parallel_rank=0))
+    for config in (ns(parallel_config=ns(data_parallel_rank_local=0)), no_rank):
         assert check_aiter_jit(config, 0) == []
     got = [(r.levelno, r.getMessage(), r.exc_info[0]) for r in caplog.records]
     assert got == [(logging.DEBUG, "AITER JIT check skipped", AttributeError)] * 2

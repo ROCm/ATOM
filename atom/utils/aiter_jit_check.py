@@ -9,7 +9,8 @@ at the sources, so a cache built before an AITER C++ / HIP change keeps running
 the old code, with no error: an OPUS logits module built before it learned an
 output argument silently never wrote that output. A module is reported when it is
 older than its sources (the files its build lists, and the headers they include from
-those files' directories; a header elsewhere, such as csrc/include, is not compared):
+those files' directories and the folders under them; a header elsewhere, such as
+csrc/include, is not compared):
 than the last commit that touched them in the AITER git checkout, or, for a source
 with uncommitted changes, than that file's mtime alone. A commit dates a source, not
 its arrival: a module built before a pull brought in a commit made earlier than the
@@ -66,17 +67,20 @@ def _git(root, args, deadline):
 def _sources(srcs):
     """The paths in `srcs`, on disk or not (git dates a deleted file by its last commit,
     and has no date for one in an absent submodule), and the files they `#include`
-    (and those include, and so on) found in the directory of a listed file."""
+    (and those include, and so on), looked up in the including file's directory and
+    a listed file's, and kept where they lie under a listed file's directory."""
     paths = set(map(os.path.realpath, srcs))
     dirs = {os.path.dirname(p) for p in paths if os.path.isfile(p)}
     todo = [p for p in paths if os.path.isfile(p)]
     while todo:
-        with open(todo.pop(), errors="ignore") as f:
+        path = todo.pop()
+        with open(path, errors="ignore") as f:
             names = _INCLUDE.findall(f.read())
-        for d in dirs:
+        for d in dirs | {os.path.dirname(path)}:
             for n in names:
                 h = os.path.realpath(os.path.join(d, n))
-                if h not in paths and os.path.dirname(h) in dirs and os.path.isfile(h):
+                under = any(h.startswith(x + os.sep) for x in dirs)
+                if h not in paths and under and os.path.isfile(h):
                     paths.add(h)
                     todo.append(h)
     return paths
@@ -122,9 +126,13 @@ def stale_modules(jit_dir, root, srcs_of, generated=(), budget=BUDGET_S):
         )
         if not every:
             return [], 0, len(sos)
-        # newest commit time of each path (a file, or a directory: any file under it)
+        # newest commit time of each path (a file, or a directory: any file under it);
+        # a merge names the files it changed against every parent, a move both paths
         log = _git(
-            root, ["log", "--format=%x00%ct %P", "--name-only", "--", *every], deadline
+            root,
+            ["log", "-c", "--no-renames", "--format=%x00%ct %P", "--name-only", "--"]
+            + every,
+            deadline,
         )
         status = _git(
             root,
