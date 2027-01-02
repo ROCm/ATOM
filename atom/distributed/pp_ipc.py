@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import math
 import pickle
 
 import torch
@@ -20,7 +21,6 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-_KEYS = ("hidden_states", "residual")
 _HIP_MEMCPY_DEVICE_TO_DEVICE = 3
 _HIP_DEVICE_MALLOC_DEFAULT = 0x0
 SLOTS = 3
@@ -34,9 +34,9 @@ _sends: list = []
 
 def pp_ipc_enabled(config) -> bool:
     """ATOM_PP_IPC: a MiniMax-M3 P/D prefill producer at PP4 with one rank a
-    stage on gfx950 takes the IPC boundary; every other server keeps NCCL.
-    PP4 is the only measured size (the ring and the doubled in-flight cap)."""
-    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size != 4:
+    stage on gfx950 takes the IPC boundary, with ATOM_PP_IPC_K3 a Kimi-K3 one at
+    PP4 or PP8 too; every other server keeps NCCL."""
+    if not envs.ATOM_PP_IPC or config.pipeline_parallel_size not in (4, 8):
         return False
     sizes = (
         config.tensor_parallel_size,
@@ -50,9 +50,15 @@ def pp_ipc_enabled(config) -> bool:
     from atom.config import _is_minimax_m3_config
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 
-    if not _is_minimax_m3_config(config.hf_config):
-        return False
-    if not pd_producer_configured(config):
+    if _is_minimax_m3_config(config.hf_config):
+        # The only measured size (the ring and the doubled in-flight cap).
+        served = config.pipeline_parallel_size == 4
+    else:
+        # Kimi-K3 alone has attention residuals, whose blocks its stages hand on.
+        served = envs.ATOM_PP_IPC_K3 and getattr(
+            config.hf_config, "attn_res_block_size", None
+        )
+    if not served or not pd_producer_configured(config):
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
@@ -186,7 +192,10 @@ class PPIpcReceiver(_End):
     counters: ready[k] and aux_ready[k] (slot k's blocks landed); the sender's:
     consumed[k] (every copy out of slot k is done)."""
 
-    def __init__(self, max_tokens: int, hidden: int, dtype: torch.dtype, aux_cols: int):
+    def __init__(
+        self, max_tokens: int, row_shapes: dict, dtype: torch.dtype, aux_cols: int
+    ):
+        """``row_shapes``: by key, the shape of one row of each tensor to receive."""
         from aiter.dist.parallel_state import get_pp_group
 
         from atom.mono.runtime.hip_ipc import (
@@ -200,11 +209,14 @@ class PPIpcReceiver(_End):
         self.src = pp.ranks[(pp.rank_in_group - 1) % pp.world_size]
         self.group = pp.cpu_group
         self.device = torch.device("cuda", torch.cuda.current_device())
-        self.hidden, self.dtype, self.aux_cols = hidden, dtype, aux_cols
+        self.row_shapes, self.dtype, self.aux_cols = row_shapes, dtype, aux_cols
         self.esize = torch.empty(0, dtype=dtype).element_size()
-        self.key_bytes = max_tokens * hidden * self.esize
+        self.key_bytes = {
+            key: max_tokens * math.prod(shape) * self.esize
+            for key, shape in row_shapes.items()
+        }
         self.aux_bytes = max_tokens * aux_cols * self.esize
-        self.slot_bytes = len(_KEYS) * self.key_bytes + self.aux_bytes
+        self.slot_bytes = sum(self.key_bytes.values()) + self.aux_bytes
         nbytes = SLOTS * self.slot_bytes
         # Never freed (the ring lives as long as the stage).
         ptr = HipRuntime().allocate_uncached(nbytes, _HIP_DEVICE_MALLOC_DEFAULT)
@@ -229,24 +241,24 @@ class PPIpcReceiver(_End):
             f" (aux {aux_cols} columns)"
         )
 
-    def _view(self, k: int, offset: int, rows: int, cols: int) -> torch.Tensor:
+    def _view(self, k: int, offset: int, *shape: int) -> torch.Tensor:
         start = k * self.slot_bytes + offset
-        view = self.buf[start : start + rows * cols * self.esize]
-        return view.view(self.dtype).view(rows, cols)
+        view = self.buf[start : start + math.prod(shape) * self.esize]
+        return view.view(self.dtype).view(shape)
 
     def recv(self) -> tuple[IntermediateTensors, torch.Tensor | None]:
-        """This forward's hidden_states/residual, copied out of the ring after
-        their transfer, and the aux block's tensor, which `finish_aux` fills."""
+        """This forward's input, copied out of the ring after its transfer, and
+        the aux block's tensor, which `finish_aux` fills."""
         meta = _recv_obj(self.src, self.group)
         if "counters" in meta:
             self.counters.open(meta["counters"])
         k, seq, rows = meta["slot"], meta["seq"], meta["rows"]
         self.counters.wait(k, seq, torch.cuda.current_stream())
         # Local copies: the model faulted reading the ring slots directly.
-        tensors = {
-            key: self._view(k, j * self.key_bytes, rows, self.hidden).clone()
-            for j, key in enumerate(_KEYS)
-        }
+        tensors, offset = {}, 0
+        for key, shape in self.row_shapes.items():
+            tensors[key] = self._view(k, offset, rows, *shape).clone()
+            offset += self.key_bytes[key]
         aux = None
         if meta["aux_cols"]:
             aux = torch.empty(rows, self.aux_cols, dtype=self.dtype, device=self.device)
@@ -264,7 +276,8 @@ class PPIpcReceiver(_End):
         self._aux = None
         stream = torch.cuda.current_stream()
         self.counters.wait(SLOTS + k, seq, stream)
-        aux.copy_(self._view(k, len(_KEYS) * self.key_bytes, rows, self.aux_cols))
+        offset = self.slot_bytes - self.aux_bytes
+        aux.copy_(self._view(k, offset, rows, self.aux_cols))
         self._release(k, seq)
 
     def _release(self, k: int, seq: int) -> None:
@@ -314,7 +327,7 @@ class PPIpcSender(_End):
         t.record_stream(self.stream)
 
     def send(self, it: IntermediateTensors, aux: torch.Tensor | None) -> None:
-        """Copy hidden_states/residual (and the relayed aux block) into the
+        """Copy the forward's outputs (and the relayed aux block) into the
         next stage's ring. No clone: PP runs eager (`_pp_ipc_sender` asserts
         it), so they are this forward's fresh allocations, kept alive for the
         copy by `record_stream`, and no graph output buffer can overwrite them."""
@@ -322,14 +335,15 @@ class PPIpcSender(_End):
         if seq > 1:
             self.counters.wait(k, seq - 1, self.stream)
         self.stream.wait_stream(torch.cuda.current_stream())
-        slot = self.remote + k * self.slot_bytes
-        for j, key in enumerate(_KEYS):
-            self._copy(slot + j * self.key_bytes, it.tensors[key], self.key_bytes)
+        dst = self.remote + k * self.slot_bytes
+        for key, limit in self.key_bytes.items():
+            self._copy(dst, it.tensors[key], limit)
+            dst += limit
         self.counters.write(k, seq, self.stream)
         aux_cols = 0
         if aux is not None:
             aux_cols = aux.shape[1]
-            self._copy(slot + len(_KEYS) * self.key_bytes, aux, self.aux_bytes)
+            self._copy(dst, aux, self.aux_bytes)
             self.counters.write(SLOTS + k, seq, self.stream)
         meta = {
             "slot": k,

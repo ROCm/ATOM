@@ -6,6 +6,8 @@ layer copies its prefix into a slot. Every layer's output matches the loop that
 grew the candidates by `torch.cat`, bit for bit."""
 
 import ast
+import ctypes
+import sys
 from collections.abc import Mapping
 from contextlib import nullcontext
 from pathlib import Path
@@ -30,6 +32,7 @@ def modules():
             ops=load("atom.model_ops.kimi_k3"),
             AttnRes=load("atom.model_ops.attention_residual").AttnRes,
             kimi=load("atom.models.kimi_k3.model"),
+            ModelRunner=load("atom.model_engine.model_runner").ModelRunner,
         )
 
 
@@ -348,12 +351,68 @@ def _vllm_forward_class(modules):
     return namespace["KimiLinearModelVllm"]
 
 
-@pytest.mark.parametrize("ends", [(LAYERS,), (12, LAYERS), (7, 19, LAYERS)])
+def _over_ipc(monkeypatch, modules, model, sent):
+    """`sent` and a drafter's relayed block through both ends of the IPC boundary to the
+    stage that runs `model`, on host memory: a stream does what it is given at once."""
+    from atom.distributed import pp_ipc
+    from atom.mono.runtime import hip_ipc
+
+    ring, mail = torch.zeros(1 << 16, dtype=torch.uint8), []
+    stream = SimpleNamespace(cuda_stream=0, wait_stream=lambda other: None)
+    group = SimpleNamespace(rank_in_group=1, world_size=2, ranks=[0, 1], cpu_group=None)
+
+    def copy(dst, src, nbytes, *_):
+        ctypes.memmove(dst, src, nbytes.value)
+        return 0
+
+    hip = SimpleNamespace(hipMemcpyAsync=copy)
+    hip.hipStreamWaitValue64 = hip.hipStreamWriteValue64 = lambda *_: 0
+    config = SimpleNamespace(max_num_batched_tokens=8, torch_dtype=torch.bfloat16)
+    relay = SimpleNamespace(incoming_ids=(0,), spec=SimpleNamespace(hidden_size=HIDDEN))
+    runner = SimpleNamespace(_pp_ipc_rx=None, pp_aux_relay=relay, config=config)
+    runner.model, runner.device = model, "cpu"
+    with monkeypatch.context() as patch:
+        for owner, name, value in (
+            (sys.modules["aiter.dist.parallel_state"], "get_pp_group", lambda: group),
+            (hip_ipc.HipRuntime, "allocate_uncached", lambda *_: ring.data_ptr()),
+            (hip_ipc, "get_allocation_base", int),
+            (hip_ipc, "get_ipc_handle", int),
+            (hip_ipc, "open_ipc_handle", int),
+            (pp_ipc, "_hip", lambda: hip),
+            (pp_ipc, "_send_obj", lambda obj, *_, **kwargs: mail.append(obj)),
+            (pp_ipc, "_recv_obj", lambda *_: mail.pop()),
+            (torch, "as_tensor", lambda *_, device: ring),
+            (torch.cuda, "current_device", int),
+            (torch.cuda, "current_stream", lambda: stream),
+            (torch.cuda, "Stream", lambda *_, priority: stream),
+            (torch.Tensor, "record_stream", lambda *_: None),
+        ):
+            patch.setattr(owner, name, value)
+        receiver = modules.ModelRunner._pp_ipc_receiver(runner)
+        receiver.device = "cpu"
+        relayed = sent["hidden_states"] + 1
+        pp_ipc.PPIpcSender().send(sent, relayed)
+        received, aux = receiver.recv()
+        receiver.finish_aux()
+        assert torch.equal(aux, relayed)
+        return received
+
+
+@pytest.mark.parametrize(
+    "ends, over_ipc",
+    [
+        ((LAYERS,), False),
+        ((12, LAYERS), False),
+        ((12, LAYERS), True),
+        ((7, 19, LAYERS), False),
+        ((7, 19, LAYERS), True),
+    ],
+)
 @pytest.mark.parametrize("inputs_embeds", [False, True])
 @pytest.mark.parametrize("plugin_aux", [False, True])
 @torch.inference_mode()
 def test_model_forward_allocates_and_transports_written_prefix(
-    monkeypatch, modules, ends, inputs_embeds, plugin_aux
+    monkeypatch, modules, ends, inputs_embeds, plugin_aux, over_ipc
 ):
     monkeypatch.setattr(modules.ops, "apply_attn_res", _torch_attn_res)
     layers, config = _layers(monkeypatch, modules.kimi)
@@ -373,6 +432,8 @@ def test_model_forward_allocates_and_transports_written_prefix(
             model.set_aux_hidden_state_layers(aux_ids)
         if start == 0:
             model.embed_tokens.weight[:TOKENS].copy_(x)
+        if over_ipc and incoming is not None:
+            incoming = _over_ipc(monkeypatch, modules, model, incoming)
         prior = None if incoming is None else incoming["block_residual"].clone()
         allocations = []
         allocate = model.block_bank

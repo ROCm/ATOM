@@ -4294,9 +4294,12 @@ class ModelRunner:
             aux_cols = 0
             if relay is not None and relay.incoming_ids:
                 aux_cols = len(relay.incoming_ids) * relay.spec.hidden_size
+            row = self.model.make_empty_intermediate_tensors(
+                1, self.config.torch_dtype, self.device
+            )
             self._pp_ipc_rx = PPIpcReceiver(
                 self.config.max_num_batched_tokens,
-                self.hf_text_config.hidden_size,
+                {key: tensor.shape[1:] for key, tensor in row.items()},
                 self.config.torch_dtype,
                 aux_cols,
             )
