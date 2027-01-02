@@ -25,6 +25,10 @@
 //! held, which the table takes to be the longest prompt the session has sent
 //! to that worker; a rule with [`MoveRule::prefix_tokens`] weighs that cost,
 //! so a session with more to lose stays through a larger difference in load.
+//!
+//! `hard` always returns the bound worker. `soft` does too, unless the
+//! composition's profile lets the inner policy move a session
+//! ([`SessionProfile::moves_sessions`], `cache_aware`'s).
 
 use std::{
     borrow::Cow,
@@ -46,7 +50,9 @@ use super::{
     KvTiers, LoadBalancingPolicy, RouteDecision, SampledLoads, SelectWorkerInfo,
 };
 use crate::{
-    config::{SessionKeys, SessionParentMode, SessionSettings},
+    config::{
+        SessionAffinityMode, SessionAffinityPool, SessionKeys, SessionParentMode, SessionSettings,
+    },
     core::Worker,
     observability::metrics::{
         metrics_labels::{
@@ -83,6 +89,16 @@ impl SessionAffinityScope {
             Self::Prefill => WORKER_PREFILL,
             Self::Decode => WORKER_DECODE,
             Self::Encode => WORKER_ENCODE,
+        }
+    }
+
+    /// The pool `--session-affinity-pools` names for this scope; encode has none.
+    pub(crate) fn pool(self) -> Option<SessionAffinityPool> {
+        match self {
+            Self::Regular => Some(SessionAffinityPool::Regular),
+            Self::Prefill => Some(SessionAffinityPool::Prefill),
+            Self::Decode => Some(SessionAffinityPool::Decode),
+            Self::Encode => None,
         }
     }
 }
@@ -161,8 +177,13 @@ impl StickyAssignment {
 enum Lookup {
     /// The bound worker, at this index, serves the request. `charge` is the
     /// part of the request's prompt the worker's cache is not taken to hold,
-    /// when prompts are sized.
-    Hit { index: usize, charge: Option<usize> },
+    /// when prompts are sized. `avoid`: the workers the session failed on since
+    /// its last hit, which this hit forgets and a soft move places away from.
+    Hit {
+        index: usize,
+        charge: Option<usize>,
+        avoid: Vec<WorkerIdentity>,
+    },
     /// The bound worker, at this index, is usable, but the move rule sends the
     /// session to another one, away from the workers in `avoid` while another
     /// one is healthy.
@@ -277,9 +298,13 @@ impl SessionTable {
                 avoid: std::mem::take(&mut assignment.avoid),
             };
         }
-        assignment.avoid.clear();
+        let avoid = std::mem::take(&mut assignment.avoid);
         let charge = prompt.map(|prompt| assignment.charge_hit(prompt));
-        Lookup::Hit { index, charge }
+        Lookup::Hit {
+            index,
+            charge,
+            avoid,
+        }
     }
 
     /// The usable worker index `key` is bound to, without touching the
@@ -555,7 +580,8 @@ impl Drop for SessionTable {
 /// it reports, whether a placement reports the session result (`new`,
 /// `rebind`, `expired`) instead of the inner policy's branch, whether a new
 /// session may inherit its parent session's worker (`inherit`), the load its
-/// pool's workers are compared by, and when an established session moves.
+/// pool's workers are compared by, when an established session moves, and
+/// whether soft mode lets the inner policy move a session off its bound worker.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SessionProfile {
     pub name: &'static str,
@@ -571,6 +597,8 @@ pub(crate) struct SessionProfile {
     pub load: LoadSignal,
     /// When an established session leaves its worker; `None`: never.
     pub moves: Option<MoveRule>,
+    /// Soft mode lets the inner policy move a session off its bound worker.
+    pub moves_sessions: bool,
 }
 
 impl SessionProfile {
@@ -654,6 +682,7 @@ pub struct SessionAffinityPolicy {
     /// dropping thread.
     _sweeper: PeriodicTask,
     keys: SessionKeys,
+    mode: SessionAffinityMode,
     profile: SessionProfile,
     table: Arc<SessionTable>,
     /// Places a session without a usable binding, and every request without a
@@ -678,6 +707,36 @@ impl std::fmt::Debug for SessionAffinityPolicy {
 }
 
 impl SessionAffinityPolicy {
+    /// The session table around another routing policy, reporting its name and
+    /// branches. Soft mode moves a session only when `moves_sessions`. In the
+    /// prefill scope, and around `agentic` (whose placements carry a prefill
+    /// charge) in any scope, a hit is charged its prompt's growth, as
+    /// `dp_sticky`'s is. A session is never rebalanced.
+    pub(crate) fn around_scoped(
+        settings: SessionSettings,
+        inner: Arc<dyn LoadBalancingPolicy>,
+        scope: SessionAffinityScope,
+        moves_sessions: bool,
+    ) -> Self {
+        // With no move rule the load signal only decides the charge.
+        let load = if scope == SessionAffinityScope::Prefill || inner.name() == "agentic" {
+            LoadSignal::PrefillTokens {
+                request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            }
+        } else {
+            LoadSignal::Requests
+        };
+        let profile = SessionProfile {
+            name: inner.name(),
+            result_as_branch: false,
+            inherit_parent: false,
+            load,
+            moves: None,
+            moves_sessions,
+        };
+        Self::new(settings, inner, scope, profile)
+    }
+
     /// With session affinity off (`settings.keys` is `None`) the table keys on
     /// [`SessionKeys::legacy`].
     pub(crate) fn new(
@@ -686,6 +745,13 @@ impl SessionAffinityPolicy {
         scope: SessionAffinityScope,
         profile: SessionProfile,
     ) -> Self {
+        if settings.mode == SessionAffinityMode::Soft && !profile.moves_sessions {
+            tracing::warn!(
+                policy = profile.name,
+                scope = scope.as_str(),
+                "session-affinity mode is soft, but this policy keeps the bound worker; only cache_aware moves sessions"
+            );
+        }
         let ttl = Duration::from_secs(settings.ttl_secs);
         let table = Arc::new(SessionTable::new(ttl, scope));
         let interval = SWEEP_INTERVAL.min(ttl).as_secs().max(1);
@@ -700,6 +766,7 @@ impl SessionAffinityPolicy {
             _sweeper: sweeper,
             table,
             keys: settings.keys.unwrap_or_else(SessionKeys::legacy),
+            mode: settings.mode,
             profile,
             inner,
             assign_lock: tokio::sync::Mutex::new(()),
@@ -852,6 +919,88 @@ impl SessionAffinityPolicy {
         };
         (Some(selected), decision)
     }
+
+    /// A session found on its bound worker `workers[index]`, without the lock,
+    /// charged `charge` as a hit: soft mode lets the inner policy move it, away
+    /// from the workers in `avoid`.
+    #[allow(clippy::too_many_arguments)]
+    async fn pinned(
+        &self,
+        key: &str,
+        index: usize,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        now: Instant,
+        charge: Option<usize>,
+        prompt: Option<usize>,
+        avoid: &[WorkerIdentity],
+    ) -> (Option<usize>, RouteDecision) {
+        if self.allows_soft_move() {
+            return self
+                .commit_soft_move(key, index, workers, info, now, charge, prompt, avoid)
+                .await;
+        }
+        self.hit(index, charge)
+    }
+
+    fn allows_soft_move(&self) -> bool {
+        self.mode == SessionAffinityMode::Soft && self.profile.moves_sessions
+    }
+
+    /// Soft mode: the inner policy sees the bound worker `bound` as
+    /// `preferred_worker` and may pick another, which rebinds the session. It
+    /// is offered the bound worker and the workers outside `avoid` while one of
+    /// them is healthy, as a placement is.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_soft_move(
+        &self,
+        key: &str,
+        bound: usize,
+        workers: &[Arc<dyn Worker>],
+        info: &SelectWorkerInfo<'_>,
+        now: Instant,
+        charge: Option<usize>,
+        prompt: Option<usize>,
+        avoid: &[WorkerIdentity],
+    ) -> (Option<usize>, RouteDecision) {
+        let keep = excluding(workers, avoid).map(|mut keep| {
+            if let Err(at) = keep.binary_search(&bound) {
+                keep.insert(at, bound);
+            }
+            keep
+        });
+        let others: Option<Vec<_>> = keep
+            .as_ref()
+            .map(|keep| keep.iter().map(|&index| workers[index].clone()).collect());
+        let delegated = SelectWorkerInfo {
+            preferred_worker: keep
+                .as_ref()
+                .map_or(Some(bound), |keep| keep.binary_search(&bound).ok()),
+            ..info.clone()
+        };
+        let candidates = others.as_deref().unwrap_or(workers);
+        let (chosen, decision) = self
+            .inner
+            .select_with_decision(candidates, &delegated)
+            .await;
+        let chosen = chosen.map(|index| keep.as_ref().map_or(index, |keep| keep[index]));
+        let Some(chosen) = chosen else {
+            return (None, decision);
+        };
+        if chosen == bound {
+            return self.hit(bound, charge);
+        }
+        let _assign_guard = self.assign_lock.lock().await;
+        self.table.bind(
+            key,
+            WorkerIdentity::from_worker(&workers[chosen]),
+            now,
+            AFFINITY_REBIND,
+            false,
+            prompt,
+        );
+        (Some(chosen), decision)
+    }
 }
 
 /// The least load among the workers a move may pick: the usable workers
@@ -900,7 +1049,8 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
     /// result (`new`, `rebind`, `expired`, `rebalance`) when the profile asks
     /// for it, as `dp_sticky`'s does. A rebalance whose pick is the bound
     /// worker reports `hit`. A request without a session key is the inner
-    /// policy's alone.
+    /// policy's alone. In soft mode a session the inner policy moves reports
+    /// its decision.
     async fn select_with_decision(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -921,11 +1071,19 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         // The workers the session failed on since its last hit, which a hit
         // forgets: a move measures against, and moves away from, them.
         let avoided = match self.table.lookup(&key, workers, now, prompt, stays) {
-            Lookup::Hit { index, charge } => return self.hit(index, charge),
+            Lookup::Hit {
+                index,
+                charge,
+                avoid,
+            } => {
+                return self
+                    .pinned(&key, index, workers, info, now, charge, prompt, &avoid)
+                    .await
+            }
             Lookup::Leave { avoid, .. } | Lookup::Miss { avoid, .. } => avoid,
         };
 
-        let _assign_guard = self.assign_lock.lock().await;
+        let assign_guard = self.assign_lock.lock().await;
         let stays = |bound: &Bound<'_>| {
             self.stays(
                 workers,
@@ -959,7 +1117,16 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
                 }
                 placed
             }
-            Lookup::Hit { index, charge } => self.hit(index, charge),
+            Lookup::Hit {
+                index,
+                charge,
+                avoid,
+            } => {
+                // A soft move takes the lock itself.
+                drop(assign_guard);
+                self.pinned(&key, index, workers, info, now, charge, prompt, &avoid)
+                    .await
+            }
             Lookup::Miss { result, avoid } => {
                 if result == AFFINITY_NEW && self.profile.inherit_parent {
                     if let Some(index) = self.parent_index(info.headers, workers, now) {
@@ -1049,6 +1216,14 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     fn reset(&self) {
         self.inner.reset();
+    }
+
+    fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
+        self.inner.init_workers(workers);
+    }
+
+    fn remove_worker(&self, worker_url: &str) {
+        self.inner.remove_worker(worker_url);
     }
 
     fn set_kv_tiers(&self, tiers: &KvTiers) {
@@ -1413,6 +1588,181 @@ mod tests {
         );
     }
 
+    fn around(inner: Arc<dyn LoadBalancingPolicy>) -> SessionAffinityPolicy {
+        SessionAffinityPolicy::around_scoped(
+            SessionAffinityConfig::default().settings(),
+            inner,
+            SessionAffinityScope::Regular,
+            false,
+        )
+    }
+
+    /// The table around `inner` in `mode`, letting soft mode move a session as
+    /// `cache_aware` does.
+    fn moving(
+        mode: SessionAffinityMode,
+        inner: Arc<dyn LoadBalancingPolicy>,
+    ) -> SessionAffinityPolicy {
+        let config = SessionAffinityConfig {
+            mode,
+            ..SessionAffinityConfig::default()
+        };
+        SessionAffinityPolicy::around_scoped(
+            config.settings(),
+            inner,
+            SessionAffinityScope::Regular,
+            true,
+        )
+    }
+
+    /// Moves a session off its preferred worker whenever another is offered.
+    #[derive(Debug)]
+    struct MoveOffPreferred;
+
+    #[async_trait]
+    impl LoadBalancingPolicy for MoveOffPreferred {
+        async fn select_with_decision(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            info: &SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, RouteDecision) {
+            let selected = match info.preferred_worker {
+                Some(preferred) if workers.len() > 1 => usize::from(preferred == 0),
+                Some(preferred) => preferred,
+                None => 0,
+            };
+            (Some(selected), RouteDecision::branch("move_off_preferred"))
+        }
+
+        fn name(&self) -> &'static str {
+            "move_off_preferred"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Hard mode keeps the binding; soft mode commits the inner policy's move,
+    /// and a request left behind on the old worker that fails releases nothing.
+    #[tokio::test]
+    async fn soft_mode_commits_the_inner_move_and_hard_mode_keeps_the_binding() {
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let hard = moving(SessionAffinityMode::Hard, Arc::new(MoveOffPreferred));
+        assert_eq!(route(&hard, &workers, &headers).await.0, Some(0));
+        assert_eq!(
+            route(&hard, &workers, &headers).await,
+            (Some(0), AFFINITY_HIT)
+        );
+
+        let soft = moving(SessionAffinityMode::Soft, Arc::new(MoveOffPreferred));
+        assert_eq!(route(&soft, &workers, &headers).await.0, Some(0));
+        assert_eq!(route(&soft, &workers, &headers).await.0, Some(1));
+        soft.on_dispatch("regular", Some(&headers), &workers[1]);
+        soft.on_dispatch("regular", Some(&headers), &workers[0]);
+        soft.on_dispatch_failed(Some(&headers), &workers[0]);
+        // Committed and kept: worker 1 is now the preferred worker.
+        assert_eq!(route(&soft, &workers, &headers).await.0, Some(0));
+    }
+
+    /// Soft mode lets `cache_aware` keep a balanced session and move one whose
+    /// worker is over both thresholds, away from the workers it failed on.
+    #[tokio::test]
+    async fn soft_mode_lets_cache_aware_move_an_overloaded_session() {
+        let cache_aware = Arc::new(crate::policies::CacheAwarePolicy::with_config(
+            crate::policies::CacheAwareConfig {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 2,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            },
+        ));
+        let workers: Vec<Arc<dyn Worker>> = (0..3)
+            .map(|rank| {
+                Arc::new(BasicWorkerBuilder::new(format!("http://w-{rank}:8000")).build())
+                    as Arc<dyn Worker>
+            })
+            .collect();
+        cache_aware.init_workers(&workers);
+        let policy = moving(SessionAffinityMode::Soft, cache_aware);
+        let headers = header_map(&[("x-session-id", "s")]);
+        let load = |worker: &Arc<dyn Worker>, n| (0..n).for_each(|_| worker.increment_load());
+        load(&workers[1], 5);
+        load(&workers[2], 10);
+        assert_eq!(route(&policy, &workers, &headers).await.0, Some(0));
+        // On the least-loaded worker: kept.
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(0), AFFINITY_HIT)
+        );
+        policy.on_dispatch_failed(Some(&headers), &workers[0]);
+        assert_eq!(route(&policy, &workers, &headers).await.0, Some(1));
+        // Worker 1 over both thresholds: moved to worker 2, not back to worker 0.
+        load(&workers[1], 20);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(2), "imbalanced")
+        );
+    }
+
+    /// The wrapped policy's branch on placement, a hit on the bound worker, a
+    /// rebind off an unhealthy one, and a retry away from a failed one.
+    #[tokio::test]
+    async fn a_wrapped_policy_places_and_the_table_pins() {
+        let policy = around(Arc::new(crate::policies::RandomPolicy::new()));
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+
+        workers[1].set_healthy(false);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(0), "random")
+        );
+        policy.on_dispatch("regular", Some(&headers), &workers[0]);
+        workers[1].set_healthy(true);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(0), AFFINITY_HIT)
+        );
+        workers[0].set_healthy(false);
+        assert_eq!(
+            route(&policy, &workers, &headers).await,
+            (Some(1), "random")
+        );
+        policy.on_dispatch("regular", Some(&headers), &workers[1]);
+        workers[0].set_healthy(true);
+        policy.on_dispatch_failed(Some(&headers), &workers[1]);
+        assert_eq!(route(&policy, &workers, &headers).await.0, Some(0));
+    }
+
+    /// A hit of a wrapped `agentic` is charged the prompt's growth since the
+    /// session's last turn, as `dp_sticky`'s is; the placement keeps agentic's
+    /// own charge.
+    #[tokio::test]
+    async fn a_wrapped_agentic_hit_is_charged_its_prompt_growth() {
+        let policy = around(Arc::new(crate::policies::AgenticPolicy::default()));
+        let workers = workers();
+        let headers = header_map(&[("x-session-id", "session-1")]);
+        let prompt: Vec<u32> = (0..60_000).collect();
+        for (tokens, branch, charge) in [
+            (&prompt[..59_000], "unmatched", 59_000),
+            (&prompt[..], AFFINITY_HIT, 1_000),
+        ] {
+            let info = SelectWorkerInfo {
+                headers: Some(&headers),
+                tokens: Some(tokens),
+                ..Default::default()
+            };
+            let (_, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(
+                (decision.branch, decision.prefill_tokens),
+                (branch, Some(charge))
+            );
+        }
+    }
+
     /// Records each trait call the session layer forwards to it.
     #[derive(Debug, Default)]
     struct Recording {
@@ -1487,6 +1837,14 @@ mod tests {
             self.record("reset");
         }
 
+        fn init_workers(&self, _workers: &[Arc<dyn Worker>]) {
+            self.record("init_workers");
+        }
+
+        fn remove_worker(&self, _worker_url: &str) {
+            self.record("remove_worker");
+        }
+
         fn set_kv_tiers(&self, _tiers: &KvTiers) {
             self.record("set_kv_tiers");
         }
@@ -1530,6 +1888,7 @@ mod tests {
                     inherit_parent,
                     load: LoadSignal::Requests,
                     moves: None,
+                    moves_sessions: false,
                 },
             );
             let parent = request("parent", None);
@@ -1566,6 +1925,7 @@ mod tests {
                 inherit_parent: false,
                 load: LoadSignal::Requests,
                 moves: None,
+                moves_sessions: false,
             },
         );
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w:8000").build());
@@ -1587,6 +1947,8 @@ mod tests {
         policy.wants_tokens();
         policy.update_loads(&SampledLoads::default());
         policy.reset();
+        policy.init_workers(&workers);
+        policy.remove_worker(worker.url());
         let index = Arc::new(crate::kv_events::KvEventMonitor::start().unwrap());
         policy.set_kv_tiers(&KvTiers::new(index, None, Default::default()));
 
@@ -1602,6 +1964,8 @@ mod tests {
                 "wants_tokens",
                 "update_loads",
                 "reset",
+                "init_workers",
+                "remove_worker",
                 "set_kv_tiers",
             ]
         );

@@ -363,6 +363,10 @@ impl LoadBalancingPolicy for AgenticPolicy {
         true
     }
 
+    fn remove_worker(&self, worker_url: &str) {
+        self.remove_worker_by_url(worker_url);
+    }
+
     /// Credits cache hits from the KV event index from now on: of the tiers the policy
     /// keeps the index alone.
     fn set_kv_tiers(&self, tiers: &KvTiers) {

@@ -503,6 +503,9 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     if let Some(warning) = config.router_config.dp_aware_pools_warning() {
         warn!("{warning}");
     }
+    for warning in config.router_config.session_affinity_warnings() {
+        warn!("{warning}");
+    }
 
     let http_address = std::net::SocketAddr::new(config.host.parse()?, config.port);
     let mut listeners = vec![("HTTP", http_address)];
