@@ -210,16 +210,27 @@ def test_every_serving_frontend_applies_the_gc_policy():
     )
     assert frontends, "no engine frontend found; this test has stopped checking"
     missing = [
-        p.relative_to(root).as_posix()
+        f"{p.relative_to(root).as_posix()}: {call}"
         for p in frontends
-        # The call, not the import: an unused import passes for the name.
-        if "freeze_gc_heap(" not in p.read_text()
+        # The calls, not the import: an unused import passes for the name.
+        for call in ("setup_process_gc(", "freeze_gc_heap(")
+        if call not in p.read_text()
     ]
     assert not missing, (
         f"these build an engine and serve, but never apply the GC policy: "
-        f"{missing}. Add tune_gc/maybe_attach_gc_debug_callback/freeze_gc_heap "
+        f"{missing}. Add setup_process_gc/freeze_gc_heap "
         f"once startup is done, as atom/entrypoints/openai/api_server.py does."
     )
+
+
+def test_the_gc_policy_does_not_import_prometheus_client():
+    """The client picks its storage when it is imported, and the SGLang plugin imports
+    this module before SGLang sets PROMETHEUS_MULTIPROC_DIR."""
+    import subprocess
+    import sys
+
+    code = "import sys, atom.utils.gc_utils; print('prometheus_client' in sys.modules)"
+    assert "False" in subprocess.check_output([sys.executable, "-c", code], text=True)
 
 
 def test_a_process_has_exactly_one_name():

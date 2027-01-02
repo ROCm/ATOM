@@ -556,6 +556,7 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
     assert conn.engine_id == f"{host_ip}:16578"
     assert conn.request_address == f"{host_ip}:8000"
     assert conn.ib_devices == (expected_device.split(",") if expected_device else [])
+    assert hasattr(conn, "_send_phase_metrics") == (role == "kv_producer")
 
     if role == "kv_consumer":
         # This test exercises the wire payload without registering GPU memory.
@@ -1626,6 +1627,7 @@ def _make_transfer_connector(prefill_data, captured):
         or True
     )
     conn._send_write_done = lambda *_args, **_kwargs: None
+    conn._send_phase_metrics = MagicMock()
     return conn
 
 
@@ -1647,6 +1649,7 @@ def _stateful_write_request(**overrides):
         "notify_port": 42001,
         "consumer_tp_size": 1,
         "write_nonce": 1,
+        "_received_at": 0.0,
         "has_slot_regions": True,
         "src_slot_index": 7,
         "src_swa_block_ids": [7],
@@ -3597,6 +3600,7 @@ def _matched_rail_producer():
     conn.transfer_engine.batch_transfer_sync_write.return_value = 0
     conn.transfer_engine.get_first_buffer_address.return_value = 1
     conn._rail_pool = None
+    conn._send_phase_metrics = MagicMock()
     return conn
 
 
@@ -3609,6 +3613,7 @@ def _matched_rail_request(name, device):
         "consumer_ib_device": device,
         "consumer_dp_rank": 6,
         "dst_block_ids": [2],
+        "_received_at": 0.0,
     }
 
 

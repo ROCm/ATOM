@@ -722,6 +722,7 @@ def test_unreadable_landing_fields_do_not_stop_the_write_listener(monkeypatch):
         "mla_landing": [1],  # not a partition
     }
     credit = {"consumer": "d0", "epoch": 1, "slots": [0]}
+    before = time.monotonic()
     _listen(
         monkeypatch,
         mc,
@@ -737,6 +738,7 @@ def test_unreadable_landing_fields_do_not_stop_the_write_listener(monkeypatch):
     # before its transfer deadline.
     [sent] = submitted
     assert sent.pop("_deadline") > time.monotonic()
+    assert before <= sent.pop("_received_at") <= time.monotonic()
     assert sent == request
     assert conn._landing_credits.acquire("d0", 1, 0) == 0
 

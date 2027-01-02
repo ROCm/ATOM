@@ -22,8 +22,11 @@ def _config(tp=1, pcp=1, pp=1, dp=1, rapidserve=False):
         tp_world_size=tp,
         pcp_group_size=pcp,
         pipeline_parallel_size=pp,
-        parallel_config=SimpleNamespace(data_parallel_size=dp),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp, data_parallel_rank=0, pipeline_parallel_rank=0
+        ),
         enable_rapidserve=rapidserve,
+        disagg_is_decode=False,
     )
 
 
@@ -105,8 +108,7 @@ def test_worker_start_caps_its_threads(monkeypatch):
     for name in (
         "worker_process_name",
         "set_process_title",
-        "tune_gc",
-        "maybe_attach_gc_debug_callback",
+        "setup_process_gc",
         "local_device_index",
         "numa_bind_to_node",
     ):

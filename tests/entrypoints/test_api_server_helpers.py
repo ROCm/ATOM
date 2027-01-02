@@ -24,6 +24,7 @@ import textwrap
 import threading
 import types
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from import_guard import skip_if_dependency_missing
@@ -1039,8 +1040,8 @@ class TestLifespanOwnsTheBackgroundTasks:
     @staticmethod
     def _run(monkeypatch, interval="3600"):
         started = []
-        for name in ("tune_gc", "maybe_attach_gc_debug_callback", "freeze_gc_heap"):
-            monkeypatch.setattr(api_server, name, lambda *a, **k: 0)
+        for name in ("setup_process_gc", "freeze_gc_heap"):
+            monkeypatch.setattr(api_server, name, MagicMock(return_value=0))
         monkeypatch.setattr(api_server, "arm_reclaim_watch", lambda: None)
         monkeypatch.setattr(api_server, "engine", None)
         # Long enough that neither step runs: this is about the tasks existing
@@ -1056,6 +1057,14 @@ class TestLifespanOwnsTheBackgroundTasks:
 
         _run_bounded(drive())
         return started
+
+    @pytest.mark.parametrize("stats, frontend", [(None, "hub"), ((None, 1), "worker1")])
+    def test_each_front_end_has_its_gc_series(self, monkeypatch, stats, frontend):
+        monkeypatch.setattr(api_server, "_frontend_stats", stats)
+        self._run(monkeypatch)
+        api_server.setup_process_gc.assert_called_once_with(
+            "api_server", "api_server", frontend=frontend
+        )
 
     def test_both_jobs_get_a_task_of_their_own(self, monkeypatch):
         """Two cadences and two failure meanings, so two tasks. Riding one loop
@@ -1193,8 +1202,7 @@ def test_tracing_initializes_off_event_loop_before_lifespan_yields(monkeypatch):
         events.append("initialize")
 
     for name in (
-        "tune_gc",
-        "maybe_attach_gc_debug_callback",
+        "setup_process_gc",
         "freeze_gc_heap",
         "arm_reclaim_watch",
     ):
@@ -1218,8 +1226,7 @@ def test_shutdown_stops_grpc_before_closing_the_engine(monkeypatch):
     """A gRPC call still running when the engine closes waits forever."""
     events = []
     for name in (
-        "tune_gc",
-        "maybe_attach_gc_debug_callback",
+        "setup_process_gc",
         "freeze_gc_heap",
         "arm_reclaim_watch",
         "initialize_tracing",

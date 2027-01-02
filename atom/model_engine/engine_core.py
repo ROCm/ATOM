@@ -52,6 +52,7 @@ from atom.utils import (
     envs,
     init_exit_handler,
     make_zmq_socket,
+    rank_labels,
     set_process_title,
     torch_reserved_cap,
 )
@@ -60,8 +61,7 @@ from atom.utils.distributed.utils import (
 )
 from atom.utils.gc_utils import (
     freeze_gc_heap,
-    maybe_attach_gc_debug_callback,
-    tune_gc,
+    setup_process_gc,
     unfreeze_gc_heap,
 )
 
@@ -421,7 +421,7 @@ class EngineCore:
             logger.warning(f"{self._process_name}: worker heap freeze skipped: {e}")
 
     @staticmethod
-    def _setup_engine_process(name: str):
+    def _setup_engine_process(name: str, config: Config):
         """Identity, orphan reaping and GC policy, for every `run_engine`.
 
         The disaggregated overrides do not call the base one, and each omission
@@ -433,8 +433,7 @@ class EngineCore:
         EngineCore._process_name = name
         set_process_title(name)
         enable_orphan_reaping()  # orphans pin VRAM + IPC handles; see its docs
-        tune_gc()
-        maybe_attach_gc_debug_callback(name)
+        setup_process_gc(name, "engine_core", **rank_labels(config))
 
     def _init_utility_handler(self, runner_capabilities):
         self.utility_handler = EngineUtilityHandler(
@@ -555,7 +554,7 @@ class EngineCore:
 
     @staticmethod
     def run_engine(config: Config, input_address: str, output_address: str):
-        EngineCore._setup_engine_process(engine_process_name(config))
+        EngineCore._setup_engine_process(engine_process_name(config), config)
 
         engine: EngineCore = None
         try:
@@ -1943,7 +1942,7 @@ class PrefillEngineCore(EngineCore):
 
     @staticmethod
     def run_engine(config: Config, input_address: str, output_address: str):
-        EngineCore._setup_engine_process("PrefillEngineCore")
+        EngineCore._setup_engine_process("PrefillEngineCore", config)
         engine = None
         try:
             engine = PrefillEngineCore(config, input_address, output_address)
@@ -2212,7 +2211,7 @@ class DecodeEngineCore(EngineCore):
 
     @staticmethod
     def run_engine(config: Config, input_address: str, output_address: str):
-        EngineCore._setup_engine_process("DecodeEngineCore")
+        EngineCore._setup_engine_process("DecodeEngineCore", config)
         engine = None
         try:
             engine = DecodeEngineCore(config, input_address, output_address)

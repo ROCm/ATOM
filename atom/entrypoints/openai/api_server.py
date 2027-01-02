@@ -99,9 +99,8 @@ from atom.utils.gc_utils import (
     arm_reclaim_watch,
     freeze_gc_heap,
     gc_census,
-    maybe_attach_gc_debug_callback,
     reclaim_watch,
-    tune_gc,
+    setup_process_gc,
 )
 
 from .api_compatibility import api_compatibility_for
@@ -2492,8 +2491,9 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(initialize_tracing)
     metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
     logger.info("Server started successfully and ready to accept requests")
-    tune_gc()
-    maybe_attach_gc_debug_callback("api_server")
+    # Each front-end worker (--api-server-count > 1) is a process of its own.
+    frontend = "hub" if _frontend_stats is None else f"worker{_frontend_stats[1]}"
+    setup_process_gc("api_server", "api_server", frontend=frontend)
     # A front-end worker holds no engine metrics: the hub answers /metrics.
     refresh_metrics = _frontend_hub_uds is None
     if refresh_metrics:

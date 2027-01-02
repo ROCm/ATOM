@@ -113,6 +113,8 @@ from atom.kv_transfer.disaggregation.types import (
     produced_no_handoff,
 )
 from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
+from atom.metrics.background import background_observer
+from atom.metrics.pd_transfer import PDSendMetrics, SendTimer
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
@@ -1684,6 +1686,7 @@ class MooncakeConnector(KVConnectorBase):
         )
         if self.is_producer:
             self._send_executor = self._make_send_executor()
+            self._bind_send_phase_metrics()
         else:
             # Consumer: write requests queue here and one daemon worker posts
             # them, in issue order, once the GPU work queued ahead of each
@@ -1889,6 +1892,14 @@ class MooncakeConnector(KVConnectorBase):
             self.protocol,
             ib_device,
             self.rpc_port,
+        )
+
+    def _bind_send_phase_metrics(self) -> None:
+        self._send_phase_metrics = PDSendMetrics(
+            background_observer(),
+            dp_rank=self.dp_rank,
+            pp_rank=self.pp_rank,
+            tp_rank=self.tp_rank,
         )
 
     def _init_send_thread(self) -> None:
@@ -3547,8 +3558,10 @@ class MooncakeConnector(KVConnectorBase):
                     elif msg_type == MSG_WRITE_REQUEST:
                         request_data = msgpack.loads(parts[2])
                         if not request_data.get("chunked_transfer"):
+                            received_at = time.monotonic()
+                            request_data["_received_at"] = received_at
                             request_data["_deadline"] = (
-                                time.monotonic() + PD_TRANSFER_DEADLINE_S
+                                received_at + PD_TRANSFER_DEADLINE_S
                             )
                             if request_data.get("write_ack"):
                                 self._ack_write_request(request_data)
@@ -3686,6 +3699,7 @@ class MooncakeConnector(KVConnectorBase):
         later PP stage, for its answer to stage 0), from before it looks the
         source up until it exits, on any outcome.
         """
+        timer = SendTimer(request_data["_received_at"])
         transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
         if not self._begin_send(transfer_id):
             logger.warning(
@@ -3705,15 +3719,19 @@ class MooncakeConnector(KVConnectorBase):
                     "refused failed",
                     request_data.get("request_id"),
                 )
+            self._send_phase_metrics.record(timer, ok=False)
             return
         try:
-            self._serve_transfer(request_data, transfer_id)
+            self._serve_transfer(request_data, transfer_id, timer)
         finally:
             self._end_send(transfer_id)
 
-    def _serve_transfer(self, request_data: dict, transfer_id: TransferId) -> None:
+    def _serve_transfer(
+        self, request_data: dict, transfer_id: TransferId, timer: SendTimer
+    ) -> None:
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
+        notified = False
         try:
             req_id = request_data["request_id"]
             consumer_host = request_data["consumer_host"]
@@ -3861,6 +3879,7 @@ class MooncakeConnector(KVConnectorBase):
                         target,
                     )
 
+            timer.mark()  # write is the whole transfer, its planning included
             if has_slot_data:
                 transfer_ok = self._execute_block_slot_transfer(
                     request_data,
@@ -3882,6 +3901,7 @@ class MooncakeConnector(KVConnectorBase):
                     kv_cache_ready_event,
                     engine=engine,
                 )
+            timer.mark()
 
             if not transfer_ok:
                 logger.error(
@@ -3907,6 +3927,8 @@ class MooncakeConnector(KVConnectorBase):
 
             # Notify consumer — all data (blocks + slot state) is written.
             self._notify_transfer_result(request_data, success=True)
+            notified = True
+            timer.mark()
 
             if all_done:
                 if self.pp_size > 1:
@@ -3948,6 +3970,7 @@ class MooncakeConnector(KVConnectorBase):
                 )
         finally:
             self._send_transfer.posted = True
+            self._send_phase_metrics.record(timer, ok=notified)
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict

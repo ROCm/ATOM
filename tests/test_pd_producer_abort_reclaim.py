@@ -92,6 +92,7 @@ def _worker(monkeypatch):
     worker._init_transfer_state()
     worker.pp_size = 1
     worker._send_transfer = SimpleNamespace(posted=False)
+    worker._send_phase_metrics = SimpleNamespace(record=lambda timer, ok: None)
     worker.notified = []
     monkeypatch.setattr(worker, "_dispatch_ready_chunked_requests", lambda: None)
     monkeypatch.setattr(
@@ -104,7 +105,7 @@ def _worker(monkeypatch):
 
 def _record_into(served):
     """A `_serve_transfer` stand-in that only records the request."""
-    return lambda request_data, transfer_id: served.append(request_data)
+    return lambda request_data, transfer_id, timer: served.append(request_data)
 
 
 class _Clock:
@@ -230,6 +231,7 @@ class _Rig:
             "transfer_id": seq.id,
             "notify_host": "d",
             "notify_port": 1,
+            "_received_at": 0.0,
         }
 
 
@@ -317,7 +319,7 @@ def test_d_gone_mid_pull_frees_after_the_failed_write(rig, monkeypatch):
     seq = rig.finish_prefill()
     data = rig.write_request(seq)
 
-    def failed_write(request_data, transfer_id):
+    def failed_write(request_data, transfer_id, timer):
         # While the write runs no clock may free its source.
         rig.advance(1e9)
         rig.worker._expire_unpulled_sends()
@@ -352,7 +354,7 @@ def test_a_write_exit_restarts_only_its_own_idle_clock(monkeypatch):
     monkeypatch.setattr(
         rig.worker,
         "_serve_transfer",
-        lambda data, transfer_id: rig.worker._notify_transfer_result(
+        lambda data, transfer_id, timer: rig.worker._notify_transfer_result(
             data, success=False
         ),
         raising=False,
@@ -377,10 +379,10 @@ def test_an_abort_waits_for_every_overlapping_write(rig, monkeypatch):
     seq = rig.finish_prefill()
     data = rig.write_request(seq)
 
-    def second_write(request_data, transfer_id):
+    def second_write(request_data, transfer_id, timer):
         pass
 
-    def first_write(request_data, transfer_id):
+    def first_write(request_data, transfer_id, timer):
         monkeypatch.setattr(rig.worker, "_serve_transfer", second_write)
         rig.worker._execute_transfer(data)
         assert rig.sched.abort_request(seq.id) is True
@@ -404,7 +406,7 @@ def test_an_abort_around_a_write_that_succeeds_leaves_no_mark(rig, monkeypatch, 
         assert rig.sched.abort_request(seq.id) is True
         rig.dispatch()
 
-    def write(request_data, transfer_id):
+    def write(request_data, transfer_id, timer):
         if abort == "during the write":
             abort_now()
             assert rig.worker._unpulled.abort_requested == {seq.id}
@@ -492,7 +494,7 @@ def test_a_partly_served_fan_out_drops_its_count_when_retired(rig, monkeypatch):
     count map does not keep an entry for every such request."""
     seq = rig.finish_prefill()
 
-    def first_of_two_reads(request_data, transfer_id):
+    def first_of_two_reads(request_data, transfer_id, timer):
         # `_serve_transfer`'s fan-out count after the first of two readers.
         with rig.worker._transfer_refcount_lock:
             rig.worker._transfer_refcount[request_data["transfer_id"]] = 1
@@ -734,7 +736,7 @@ def _served_by(pp, monkeypatch, seq):
         monkeypatch.setattr(
             stage,
             "_serve_transfer",
-            lambda request_data, transfer_id, rank=rank: served.append(rank),
+            lambda request_data, transfer_id, timer, rank=rank: served.append(rank),
             raising=False,
         )
         stage._execute_transfer(pp.write_request(seq))
@@ -772,7 +774,7 @@ def test_pp_a_stage_still_writing_holds_the_source_until_its_write_exits(
 ):
     seq = pp.finish_prefill()
 
-    def stage1_write(request_data, transfer_id):
+    def stage1_write(request_data, transfer_id, timer):
         pp.advance(TIMEOUT_S)
         pp.poll()
         pp.assert_held(seq)  # stage 1 still reads these pages
@@ -1061,7 +1063,7 @@ def test_pp_a_later_stage_drops_a_partly_served_fan_out_count(pp, monkeypatch, h
     lets the source go, its count entry goes too."""
     seq = pp.finish_prefill()
 
-    def first_of_two_reads(request_data, transfer_id):
+    def first_of_two_reads(request_data, transfer_id, timer):
         with pp.stage1._transfer_refcount_lock:
             pp.stage1._transfer_refcount[request_data["transfer_id"]] = 1
 
@@ -1169,7 +1171,7 @@ def test_pp_a_release_after_an_abort_during_a_write_forgets_the_abort(pp, monkey
     source; decode's release then frees it, and the abort goes with it."""
     seq = pp.finish_prefill()
 
-    def write(request_data, transfer_id):
+    def write(request_data, transfer_id, timer):
         assert pp.sched.abort_request(seq.id) is True
         pp.dispatch()
         assert pp.tid(seq) in pp.worker._unpulled.abort_requested
