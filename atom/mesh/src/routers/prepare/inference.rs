@@ -362,6 +362,13 @@ impl ParsedInference {
                 let mut request: ChatCompletionRequest =
                     serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
                 request.normalize();
+                // `top_k: 0` disables top-k for vLLM, Hugging Face and ATOM, as
+                // `-1` and an unset field do. The protocol validator admits
+                // only `-1` or `>= 1`, so the routing view reads 0 as unset;
+                // the forwarded body keeps the value the client sent.
+                if request.top_k == Some(0) {
+                    request.top_k = None;
+                }
                 request.validate().map_err(|e| e.to_string())?;
                 Ok(Self::Chat(request))
             }
@@ -787,6 +794,26 @@ mod tests {
             serde_json::to_value(digested).unwrap(),
             serde_json::to_value(chat(expected).messages).unwrap()
         );
+    }
+
+    /// `top_k: 0` is accepted and read as disabled; the other values keep
+    /// the protocol's rule (`-1` or `>= 1`).
+    #[test]
+    fn chat_top_k_zero_is_read_as_disabled() {
+        let top_k = |value: i32| {
+            let body = format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"top_k":{value}}}"#
+            );
+            match ParsedInference::parse("/v1/chat/completions", body.as_bytes()) {
+                Ok(ParsedInference::Chat(request)) => Ok(request.top_k),
+                Ok(_) => unreachable!("a chat body parses as a chat"),
+                Err(error) => Err(error),
+            }
+        };
+        assert_eq!(top_k(0), Ok(None));
+        assert_eq!(top_k(-1), Ok(Some(-1)));
+        assert_eq!(top_k(40), Ok(Some(40)));
+        assert!(top_k(-2).is_err());
     }
 
     #[test]
