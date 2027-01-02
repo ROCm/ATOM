@@ -844,7 +844,7 @@ class MiniMaxM3Attention(nn.Module):
         )
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=-1)
         return self.attn(q, k, v, positions=positions, qkv=qkv)
 
     def forward(
@@ -1131,7 +1131,8 @@ class MiniMaxM3SparseAttention(nn.Module):
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
         """The attention on the packed qkv projection, before o_proj."""
-        q, k, v, _, _ = qkv.split(
+        q, k, v, _, _ = torch.split(
+            qkv,
             [
                 self.q_size,
                 self.kv_size,

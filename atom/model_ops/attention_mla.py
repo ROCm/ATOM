@@ -2040,7 +2040,9 @@ class MLAAttention(nn.Module):
         else:
             n_heads_out = self.qrep_num_heads if self.qrep_enabled else self.num_heads
             q = self.q_proj(x, x_scale).view(-1, n_heads_out, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        q_nope, q_pe = torch.split(
+            q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+        )
         if not k_up_proj:
             return q_nope, q_pe
 
@@ -2085,10 +2087,10 @@ class MLAAttention(nn.Module):
     def fused_kv_bmm(
         self, x, x_scale, k_nope, k_rope, positions, kv_cache, attn_metadata
     ):
-        q_nope, q_pe = (
-            self.q_proj(x, x_scale)
-            .view(-1, self.num_heads, self.qk_head_dim)
-            .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        q_nope, q_pe = torch.split(
+            self.q_proj(x, x_scale).view(-1, self.num_heads, self.qk_head_dim),
+            [self.qk_nope_head_dim, self.qk_rope_head_dim],
+            dim=-1,
         )
 
         q_nope = q_nope.transpose(0, 1)
@@ -2408,8 +2410,8 @@ class MLAAttention(nn.Module):
         kv_nope_new = self.kv_b_proj(kv_c_normed_new).view(
             -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
         )
-        k_nope_new, v_new = kv_nope_new.split(
-            [self.qk_nope_head_dim, self.v_head_dim], dim=-1
+        k_nope_new, v_new = torch.split(
+            kv_nope_new, [self.qk_nope_head_dim, self.v_head_dim], dim=-1
         )
         k_new, quant_k_rope = self._prepare_prefill_k(k_nope_new, k_rope_new)
         prefill_q, k_new = self._drop_rope_pad(prefill_q, k_new)
@@ -2776,8 +2778,8 @@ class MLAAttention(nn.Module):
                 kv_nope = self.kv_b_proj(kv_c_normed).view(
                     -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
                 )
-                k_nope, v = kv_nope.split(
-                    [self.qk_nope_head_dim, self.v_head_dim], dim=-1
+                k_nope, v = torch.split(
+                    kv_nope, [self.qk_nope_head_dim, self.v_head_dim], dim=-1
                 )
 
                 k, quant_k_rope = self._prepare_prefill_k(k_nope, k_rope)
@@ -2785,7 +2787,9 @@ class MLAAttention(nn.Module):
             kv_nope = self.kv_b_proj(kv_c_normed).view(
                 -1, self.num_heads, self.qk_nope_head_dim + self.v_head_dim
             )
-            k_nope, v = kv_nope.split([self.qk_nope_head_dim, self.v_head_dim], dim=-1)
+            k_nope, v = torch.split(
+                kv_nope, [self.qk_nope_head_dim, self.v_head_dim], dim=-1
+            )
 
             k, quant_k_rope = self._prepare_prefill_k(k_nope, k_rope)
 
@@ -3631,7 +3635,9 @@ class MLAAttention(nn.Module):
             )
             return
 
-        kv_c, k_pe = kv_lora.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        kv_c, k_pe = torch.split(
+            kv_lora, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+        )
         kv_c = kv_a_layernorm(kv_c)
         # RoPE the positional lane only -- there is no query on the context
         # path. The rope kernel is 2-component (rotates query AND key, in place

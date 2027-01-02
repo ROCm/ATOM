@@ -462,11 +462,15 @@ class MuseSparkAttention(nn.Module):
             qkvg_rows_gemm,
         )
 
+        # torch.split, not projected.split: warmup compiles under the
+        # default-device TorchFunctionMode, where Dynamo records the method as
+        # torch.Tensor.split. The AOTAutograd cache rejects that, so no compiled
+        # artifact (and no --mark-trace layer label) is saved.
         if isinstance(x, Fp8Rows):
             # row-sharded prefill: the layer input arrived as E4M3 rows + scales (sp_prefill), the projection is the verify step's fp8 one
             projected = qkvg_rows_gemm(x, self.qkvg_fp8, self.qkvg_channels)
-            qkv, gate = projected.split(
-                [self.q_size + 2 * self.kv_size, self.q_size], -1
+            qkv, gate = torch.split(
+                projected, [self.q_size + 2 * self.kv_size, self.q_size], -1
             )
         elif self.qkvg_fp8 is not None and self.qkvg_weight is not None:
             # The FP8 (33..128 decode / verify rows) or BF16 choice is made inside the op body, per captured graph size.
@@ -479,13 +483,13 @@ class MuseSparkAttention(nn.Module):
                 self.qkvg_channels,
                 self.qkvg_fp8_shuffled,
             )
-            qkv, gate = projected.split(
-                [self.q_size + 2 * self.kv_size, self.q_size], -1
+            qkv, gate = torch.split(
+                projected, [self.q_size + 2 * self.kv_size, self.q_size], -1
             )
         elif self.qkvg_weight is not None:
             projected = tgemm.mm(x, self.qkvg_weight, otype=x.dtype)
-            qkv, gate = projected.split(
-                [self.q_size + 2 * self.kv_size, self.q_size], -1
+            qkv, gate = torch.split(
+                projected, [self.q_size + 2 * self.kv_size, self.q_size], -1
             )
         else:
             qkv = self.qkv_proj(x)
