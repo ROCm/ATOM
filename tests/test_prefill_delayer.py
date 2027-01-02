@@ -13,6 +13,7 @@ from unittest import mock
 
 import pytest
 from aiter_stub import stubbed_aiter
+from conftest import atom_config_double
 
 from atom.model_engine.prefill_delayer import (
     _FIXED_SLOTS,
@@ -1018,6 +1019,94 @@ class TestStatsDistinct:
         assert call(d, pending_tokens=12000) is True
         assert d._stat_fire_stall == 1
         assert d._stat_fire_fill == 1
+
+
+class TestIntervalEndsEarly:
+    """The interval (12 passes here) ends early while fewer than min_bs requests
+    decode, once min_steps passes ran since the prefill."""
+
+    @staticmethod
+    def make(min_bs, min_steps, **kw):
+        d = make_delayer(
+            prefill_decode_interval=12,
+            prefill_decode_interval_min_bs=min_bs,
+            prefill_decode_interval_min_steps=min_steps,
+            **kw,
+        )
+        skip_first(d)
+        return d
+
+    @staticmethod
+    def held(d, decoding):
+        """Passes a full chunk waits after a prefill-only forward, with
+        `decoding(n)` requests decoding on pass n."""
+        d.notify_prefill_executed()
+        for n in range(100):
+            # What the scheduler asks first: it probes the queue on the pass that
+            # may admit, and only on that one.
+            protected = d.protects_decode(decoding(n))
+            allowed = call(
+                d, pending_tokens=MAX_BATCHED, running_decode_batch=decoding(n)
+            )
+            assert protected is not allowed
+            if allowed:
+                return n
+
+    @pytest.mark.parametrize(
+        "min_bs, min_steps, decoding, held",
+        [
+            (0, 3, lambda n: 1, 12),  # off
+            (8, 3, lambda n: 8, 12),
+            (8, 3, lambda n: 7, 3),
+            (8, 3, lambda n: 10 if n < 5 else 4, 5),  # shrinks on the way
+            (8, 0, lambda n: 7, 0),
+            (8, 1, lambda n: 7, 1),
+            (8, 30, lambda n: 7, 12),
+        ],
+    )
+    def test_passes_held_beside_a_decode_batch(self, min_bs, min_steps, decoding, held):
+        d = self.make(min_bs, min_steps)
+        # Each prefill counts its passes anew.
+        assert [self.held(d, decoding) for _ in range(2)] == [held, held]
+
+    @pytest.mark.parametrize("peer_decodes, held", [(3, 2), (4, 12)])
+    def test_a_dp_group_ends_it_on_one_pass(self, peer_decodes, held):
+        """The batch is the group's, and so is the prefill the passes count from:
+        only the peer runs one here."""
+        d = self.make(8, 2, dp_size=2)
+        peer = {0: 1, 1: MAX_BATCHED, 2: peer_decodes}
+        for _ in range(2):
+            decisions = [
+                call(
+                    d,
+                    pending_tokens=MAX_BATCHED,
+                    running_decode_batch=4,
+                    reduce=_add_rank(peer if n else {**peer, 7: 1, PREFILL_ONLY: 1}),
+                )
+                for n in range(held + 1)
+            ]
+            assert decisions == [False] * held + [True]
+
+    def test_engine_core_passes_the_envs(self, monkeypatch):
+        monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+        monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "12")
+        built = []
+        engine = SimpleNamespace(
+            scheduler=SimpleNamespace(
+                cost_balance=False, set_prefill_delayer=built.append
+            )
+        )
+
+        def held():
+            EngineCore._init_prefill_delayer(engine, atom_config_double())
+            skip_first(built[-1])
+            return self.held(built[-1], lambda n: 7)
+
+        assert held() == 12
+        monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL_MIN_BS", "8")
+        assert held() == 0
+        monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS", "3")
+        assert held() == 3
 
 
 @pytest.mark.parametrize("exchange_costs", [False, True])

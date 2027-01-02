@@ -14,7 +14,7 @@ forward carrying 500 of a 16384-token budget wastes ~97% of that forward.
 
 The delayer has two related jobs: **hold back prefill admission until the
 accumulated prefill is worth a forward, then release** — Nagle's algorithm for
-prefill — and optionally protect a fixed number of decode passes after every
+prefill — and optionally protect up to a set number of decode passes after every
 prefill-only forward. While it holds, decode keeps running. Coalescing hold episodes are
 bounded; the decode interval, backlog, and execution add to observed TTFT.
 
@@ -82,6 +82,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   if G_running_dec == 0:                          re-arm the initial ramp
   elif n_full < dp_size or any_kv_high:           end the initial ramp
   if the initial ramp is on and n_full == dp_size: FIRE  # every rank full
+  # -- the interval ends early on the pass that finds G_running_dec < min_bs,
+  #    once min_steps passes ran since the prefill --
   if post-prefill decode interval is active and decode exists:
       stall = 0 if the group's work changed;      HOLD
   if n_prefillable == 0:                          FIRE   # nothing to do (vacuous)
@@ -505,6 +507,8 @@ class PrefillDelayer:
         "_clock",
         "_cost_gate",
         "_cost_slots",
+        "_decode_interval_min_bs",
+        "_decode_interval_min_steps",
         "_decode_interval_remaining",
         "_decode_tick_us",
         "_fired_cost",
@@ -514,6 +518,7 @@ class PrefillDelayer:
         "_hold_ticks",
         "_last_arrival_s",
         "_last_call_s",
+        "_passes_since_prefill",
         "_prefill_executed_since_last_decision",
         "_prefill_only_since_last_decision",
         "_prefill_ps_per_cost",
@@ -575,6 +580,8 @@ class PrefillDelayer:
         prefill_decode_interval: int = 0,
         prefill_decode_interval_when_queued: int = 0,
         prefill_ramp: bool = False,
+        prefill_decode_interval_min_bs: int = 0,
+        prefill_decode_interval_min_steps: int = 0,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
         clock=time.perf_counter,
@@ -654,6 +661,11 @@ class PrefillDelayer:
         self.prefill_ramp = bool(prefill_ramp) and (
             prefill_decode_interval > 0 or admit_policy == "adaptive"
         )
+        # A long interval protects a large decode batch; beside a small one it mostly
+        # keeps new requests waiting. So while fewer than min_bs requests decode it
+        # ends early, once min_steps passes ran since the prefill (min_bs 0: never).
+        self._decode_interval_min_bs = prefill_decode_interval_min_bs
+        self._decode_interval_min_steps = prefill_decode_interval_min_steps
 
         # `_FIXED_SLOTS`-slot SUM-reduce buffer (gloo-safe). Encoding:
         #   slot 0 = prefillable        (SUM → n_prefillable)
@@ -765,6 +777,8 @@ class PrefillDelayer:
         # (mirrors SGL PR #19836's skip_first).
         self._first = True
         self._decode_interval_remaining = 0
+        # scheduler passes from the last prefill-only forward to the next decision
+        self._passes_since_prefill = 0
         self._ramp_done = False
         self._prefill_executed_since_last_decision = False
         self._prefill_only_since_last_decision = False
@@ -803,6 +817,8 @@ class PrefillDelayer:
             f"prefill_decode_interval={prefill_decode_interval} "
             f"prefill_decode_interval_when_queued={self.prefill_decode_interval_when_queued} "
             f"cost_gate={self._cost_gate} "
+            f"prefill_decode_interval_min_bs={prefill_decode_interval_min_bs} "
+            f"prefill_decode_interval_min_steps={prefill_decode_interval_min_steps} "
             f"admit_policy={admit_policy!r}"
         )
 
@@ -859,7 +875,8 @@ class PrefillDelayer:
 
     def protects_decode(self, running_decode_batch: int) -> bool:
         """Whether the local decision can skip the prefillable probe during
-        protection (an active initial ramp still probes its own fill)."""
+        protection (an active initial ramp still probes its own fill). Not on the
+        pass that ends the interval early: the bounds decide that one from the probe."""
         return (
             self.is_local
             and not self._first
@@ -871,6 +888,21 @@ class PrefillDelayer:
                     and self.prefill_decode_interval > 0
                 )
             )
+            and not self._ends_interval_early(
+                running_decode_batch, self._prefill_only_since_last_decision
+            )
+        )
+
+    def _ends_interval_early(
+        self, running_decode_batch: int, prefill_only_ran: bool
+    ) -> bool:
+        """Whether the decode interval ends early on this decision: fewer than min_bs
+        requests decode, and min_steps passes ran since the prefill that armed it
+        (`prefill_only_ran`: the last pass was that prefill)."""
+        passes = 0 if prefill_only_ran else self._passes_since_prefill
+        return (
+            running_decode_batch < self._decode_interval_min_bs
+            and passes >= self._decode_interval_min_steps
         )
 
     def should_allow_prefill(
@@ -1159,6 +1191,14 @@ class PrefillDelayer:
                 if queued
                 else self.prefill_decode_interval
             )
+
+        # Few requests decode: the interval is over, and the bounds below decide
+        # as after a whole one. Reduced values only, so every rank ends it alike.
+        if self._ends_interval_early(g_running_dec, prefill_only_n > 0):
+            self._decode_interval_remaining = 0
+        self._passes_since_prefill = (
+            1 if prefill_only_n > 0 else self._passes_since_prefill + 1
+        )
 
         # First call fires unconditionally (one-time warmup seed).
         if self._first:

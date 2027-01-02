@@ -1904,6 +1904,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # While fewer than MIN_BS requests decode, that interval ends early, once
+    # MIN_STEPS passes ran since the prefill. MIN_BS 0 (default) keeps it whole.
+    "ATOM_PREFILL_DECODE_INTERVAL_MIN_BS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_MIN_BS", 0
+    ),
+    "ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS": lambda: _nonnegative_int_env(
+        "ATOM_PREFILL_DECODE_INTERVAL_MIN_STEPS", 0
+    ),
     # Shortest-first admission: order the head of `waiting` by the prefill
     # tokens each request would compute; requests that own blocks, preemption
     # victims and requests waiting at least this many seconds keep their order
