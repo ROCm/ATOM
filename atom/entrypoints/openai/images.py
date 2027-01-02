@@ -390,7 +390,13 @@ def _decode(
             image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
         # Alpha scales premultiplied, as a processor compositing it after its
         # own resize reads it (Kimi-K3, over a chessboard).
-        image.thumbnail((fit, fit))
+        longest = max(image.size)
+        if min(image.size) * fit < longest:
+            # Less than a pixel is left of the short side, which Pillow 13.1's
+            # `thumbnail` rounds to 0.
+            image = image.resize([fit if n == longest else 1 for n in image.size])
+        else:
+            image.thumbnail((fit, fit))
         # A color key left (RGB, 16-bit) no longer marks the pixels it did.
         image.info.pop("transparency", None)
     return image
