@@ -429,7 +429,7 @@ class AsyncIOProcManager:
 
     # The TP ranks on other nodes (tp_multinode.RemoteRanks), if any.
     remote_ranks = None
-    # Its end of the workers' side channel, told of every reply.
+    # Its end of the workers' side channel, told of every reply a `call_func` waits for.
     side_channel = NoSideChannel()
     # Called on the calling thread by a `call_func` that waits for a forward,
     # each time `wake` is called meanwhile.

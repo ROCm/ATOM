@@ -6,8 +6,8 @@ engine sends its workers beside the RPC stream, for loads it starts while they
 are inside a forward.
 
 `AsyncIOProc` and `AsyncIOProcManager` each hold their end as `side_channel`; the
-worker's is told of every RPC, the engine's of every reply. Where there is no
-channel, both hold a `NoSideChannel`.
+worker's is told of every RPC, the engine's of every reply a `call_func` waits for.
+Where there is no channel, both hold a `NoSideChannel`.
 """
 
 import pickle
@@ -20,7 +20,8 @@ import zmq
 from atom.model_engine.block_table_codec import FORWARD_RPC
 from atom.utils import make_zmq_socket
 
-# The RPCs that run a forward.
+# The RPCs a side load can run beside (not `prefill_forward`: its engine runs no step
+# hooks).
 FORWARD_RPCS = frozenset({FORWARD_RPC, "dummy_execution"})
 _NOTHING = nullcontext()
 
