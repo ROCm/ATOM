@@ -173,7 +173,11 @@ multiplies the query group into both limits (`base_attention.py`):
 | `pa_fwd_asm` | `qlen x q_heads/kv_heads <= 16` | `get_heuristic_kernel` silently re-runs with `mtp=1` |
 
 `_dispatch_decode` is the single place that answers this; the runners do not
-re-decide. Unified carries one descale for the whole tensor, so a per-token
+re-decide. One exception needs the cache, which `_dispatch_decode` does not
+see: `paged_attention_asm` sends a one-query decode on a K or V cache of 4 GiB
+or more to `paged_attention_triton`, because `pa_fwd_asm`'s bf16 one-query
+kernel reads KV past 4 GiB of a cache as zeros (fp8 caches too, except on
+gfx950, where its fp8 kernel was measured correct). Unified carries one descale for the whole tensor, so a per-token
 quantized layer routed there raises rather than returning wrong numbers.
 
 ### Multi-head latent attention (`attention_mla.py`)
