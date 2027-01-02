@@ -160,23 +160,25 @@ def test_an_eager_server_gives_its_cache_back_before_the_cap(monkeypatch):
 @pytest.mark.parametrize("free_gib", [34, 1646])
 def test_an_absolute_cap_does_not_ask_what_is_free(monkeypatch, free_gib):
     """Beside a large host pool a 288 GiB device can report 1,646 GiB free, and the
-    headroom's cap would end above the absolute one."""
+    headroom's cap would end above the absolute one. What torch holds past the cap
+    goes back first; it refuses a cap below what has to stay."""
     import torch
 
-    seen = []
+    seen, held = [], [275 * GIB]
     monkeypatch.setattr(
         torch.cuda, "mem_get_info", lambda device=None: (free_gib * GIB, 288 * GIB)
     )
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 190 * GIB)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 185 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: held[-1])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: held.append(190 * GIB))
     monkeypatch.setattr(
         torch.cuda,
         "set_per_process_memory_fraction",
         lambda fraction, device=None: seen.append(fraction),
     )
-    assert torch_reserved_cap.apply_absolute(270.0) == 270 / 288
-    assert seen == [270 / 288]
-    for refused in (300.0, 27.0):  # above the device, below what is live
+    assert torch_reserved_cap.apply_absolute(280.0) == 280 / 288 and len(held) == 1
+    assert torch_reserved_cap.apply_absolute(270.0) == 270 / 288 and len(held) == 2
+    assert seen == [280 / 288, 270 / 288]
+    for refused in (300.0, 189.0):  # above the device, below what torch has to keep
         with pytest.raises(ValueError, match="ATOM_TORCH_CAP_GIB"):
             torch_reserved_cap.apply_absolute(refused)
 

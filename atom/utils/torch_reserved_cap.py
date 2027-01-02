@@ -114,11 +114,13 @@ def apply_absolute(cap_gib: float, device=None) -> float:
     import torch
 
     _, total = torch.cuda.mem_get_info(device)
-    live = torch.cuda.memory_allocated(device)
-    if not live < cap_gib * GIB <= total:
+    if torch.cuda.memory_reserved(device) > cap_gib * GIB:
+        torch.cuda.empty_cache()  # the cap stops growth, it takes nothing back
+    held = torch.cuda.memory_reserved(device)
+    if not held < cap_gib * GIB <= total:
         raise ValueError(
-            f"ATOM_TORCH_CAP_GIB={cap_gib:g}: torch holds {live / GIB:.2f} GiB live and "
-            f"the device has {total / GIB:.2f} GiB"
+            f"ATOM_TORCH_CAP_GIB={cap_gib:g} is not between the {held / GIB:.2f} GiB "
+            f"that torch has to keep and the device's {total / GIB:.2f} GiB"
         )
     fraction = cap_gib * GIB / total
     torch.cuda.set_per_process_memory_fraction(fraction, device)
@@ -128,7 +130,7 @@ def apply_absolute(cap_gib: float, device=None) -> float:
         cap_gib,
         fraction,
         total / GIB,
-        torch.cuda.memory_reserved(device) / GIB,
+        held / GIB,
     )
     return fraction
 
