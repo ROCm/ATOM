@@ -22,12 +22,15 @@ from typing import Any
 import numpy as np
 import torch
 
+from atom.distributed.pp_transport import PPKVStatusPusher
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     mooncake_producer_connectors,
     producer_chunked_transfer,
 )
 from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.model_engine.capabilities import pcp_group_size_of
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -74,6 +77,17 @@ def send_process_enabled(config) -> bool:
     return True
 
 
+def head_push_addr(config) -> str:
+    """Where stage 0's send process pushes DONE: with ATOM_PD_SEND_PUSH_TO_PP_HEAD,
+    the PP head's kv_status socket when stage 0 is one rank, else "" (the stage's
+    pipe; the head's poll of a multi-rank stage takes every rank's answer)."""
+    pc = config.parallel_config
+    if not envs.ATOM_PD_SEND_PUSH_TO_PP_HEAD or pc.pipeline_parallel_rank != 0:
+        return ""
+    one_rank = config.tensor_parallel_size * pcp_group_size_of(config) == 1
+    return pc.pp_kv_status_addr if one_rank else ""
+
+
 @dataclass
 class SendProcessSpec:
     state: dict[str, Any]
@@ -85,6 +99,8 @@ class SendProcessSpec:
     # allocation's base, total bytes, bytes a slot)
     slots: list[tuple[bytes, int, int, int]] = field(default_factory=list)
     num_slots: int = 0
+    # The PP head's kv_status socket, where DONE goes ("": to the stage).
+    kv_status_addr: str = ""
 
 
 def _ipc_handle(base: int, handles: dict[int, bytes]) -> bytes:
@@ -160,6 +176,7 @@ def start(
             f"pd-send-pp{stage.pp_rank}",
             export_slot_regions(slot_regions, handles),
             num_slots,
+            stage._pd_push_addr,
         )
     )
 
@@ -283,6 +300,11 @@ def stage_class():
         engine, send workers or NIC registration of its own."""
 
         _send_process: StageLink | None = None
+        _pd_push_addr: str = ""  # `head_push_addr`
+
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self._pd_push_addr = head_push_addr(config)
 
         @classmethod
         def kv_budget_reserve_bytes(cls, config) -> int:
@@ -579,11 +601,10 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     enable_orphan_reaping()  # first: a dead stage takes this process with it
     set_process_title(spec.label)
     logger.addFilter(_LogPrefix(f"[pd-send pp{spec.state['pp_rank']}]"))
-    lock = threading.Lock()
-
-    def report(kind: str, payload) -> None:
-        with lock:
-            to_stage.send((kind, payload))
+    head = None
+    if spec.kv_status_addr:
+        head = PPKVStatusPusher(spec.state["pp_rank"], spec.kv_status_addr)
+    report = _reporter(to_stage, head)
 
     started = time.monotonic()
     try:
@@ -614,6 +635,21 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     threading.Thread(target=watch_listener, name="pd-send-watch", daemon=True).start()
     _follow_stage(connector, from_stage)
     os._exit(0)
+
+
+def _reporter(to_stage, head):
+    """``report(kind, payload)``: DONE to the PP head if there is one, the rest and
+    a DONE the head's pipe refuses to the stage, so none is lost."""
+    lock = threading.Lock()
+
+    def report(kind: str, payload) -> None:
+        with lock:
+            pushed = kind == DONE and head is not None
+            done = KVConnectorOutput(finished_sending=set(payload)) if pushed else None
+            if not pushed or not head.try_send(done):
+                to_stage.send((kind, payload))
+
+    return report
 
 
 def _follow_stage(connector, from_stage) -> None:

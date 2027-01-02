@@ -1217,8 +1217,9 @@ class ParallelConfig:
     request needs no synchronization. Populated by launch_engine_core."""
     pp_kv_status_addr: str = ""
     """ZMQ endpoint where the head receives KV offload status: downstream stages'
-    polls and, where stages push, every stage's load terminals. Senders PUSH;
-    the head PULLs."""
+    polls, where stages push, every stage's load terminals, and with
+    ATOM_PD_SEND_PUSH_TO_PP_HEAD a one-rank stage 0's P/D send process's
+    releases (DONE). Senders PUSH; the head PULLs."""
     data_parallel_master_port: int = 29500
     """Port of the data parallel master."""
 

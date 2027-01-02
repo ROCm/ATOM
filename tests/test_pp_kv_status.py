@@ -79,6 +79,15 @@ def _head(pp_size, local_outputs, downstream_messages=()):
     return proc
 
 
+def test_only_stage_0s_pushed_releases_reach_the_scheduler():
+    """Stage 0's send process pushes releases; a later stage's stay out."""
+    done = [(0, KVConnectorOutput(finished_sending={"a"}))]
+    done.append((3, KVConnectorOutput(finished_sending={"b"})))
+    proc = _head(pp_size=4, local_outputs=[None], downstream_messages=[done])
+    proc._poll_kv_transfer_progress()
+    assert proc.scheduler.released_sending() == {"a"}
+
+
 def test_send_is_reported_while_save_waits_for_every_pp_stage():
     proc = _head(
         pp_size=3,
