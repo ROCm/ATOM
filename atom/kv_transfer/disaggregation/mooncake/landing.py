@@ -50,8 +50,7 @@ Protocol, per decode rank (every rank has its own pool and connector):
    the write window the ack named has stopped writing (its transfer deadline
    started before the ack), so once every silent stage is past its window
    the request fails anyway. A stage that never acknowledged may still get
-   the request, so it keeps the request open, unless this rank never asked it
-   (``ATOM_PD_RECV_STAGE_LIMIT``). READY slots that arrive after
+   the request, so it keeps the request open. READY slots that arrive after
    the request failed or their stage ended are dropped, so they never reach
    the KV cache. Each slot goes back
    once: after its scatter, with its READY if that is dropped, or with the
@@ -720,18 +719,14 @@ class LandingReceiver:
 
     # -- sweep (main thread) ----------------------------------------------------
 
-    def sweep(
-        self, drop_unasked: Callable[[str, int], bool] = lambda _, n: not n
-    ) -> None:
+    def sweep(self) -> None:
         """Fail requests whose silent stages overran their windows; log stats.
 
         A failed request is otherwise never reported early: only a stage's
         write-done proves its writes into the request's KV pages have ended,
         and an acknowledged stage's write window proves the same once it
-        ended. A stage that did neither may still write, unless it was never asked:
-        ``drop_unasked(req_id, n)`` says so of all ``n`` such stages of a request,
-        and that they never will be. A request waiting on a stage longer than
-        ``_STALL_LOG_S`` is logged once. Tombstones are dropped oldest first.
+        ended. A request waiting on a stage longer than ``_STALL_LOG_S`` is
+        logged once. Tombstones are dropped oldest first.
         """
         now = time.monotonic()
         stalled: list[tuple[str, float, list[int], list[int]]] = []
@@ -756,19 +751,15 @@ class LandingReceiver:
                         )
                     continue
                 silent = {pp: s for pp, s in request.stages.items() if not s.done}
-                acked = []
-                if all(
-                    s.window_end is None or s.window_end < now for s in silent.values()
+                if silent and all(
+                    s.window_end is not None and s.window_end < now
+                    for s in silent.values()
                 ):
-                    acked = [pp for pp, s in silent.items() if s.window_end is not None]
-                if acked and drop_unasked(req_id, len(silent) - len(acked)):
                     request.expired, request.expired_at = True, now
                     # Its silent stages acknowledged, so they may be writing.
                     request.started_writes = True
-                    for stage in silent.values():
-                        stage.done = stage.window_end is None  # never asked
                     self._fail_locked(request)
-                    expired.append((req_id, acked))
+                    expired.append((req_id, list(silent)))
                     outcome = self._settle_locked(req_id, request)
                     if outcome is not None:
                         outcomes.append((req_id, outcome))
@@ -803,10 +794,9 @@ class LandingReceiver:
                 waited,
                 running,
                 (
-                    f"; stage(s) {unacked} have not acknowledged it (the producer may "
-                    "not have read it, or this decode has not asked them yet, under "
-                    "ATOM_PD_RECV_STAGE_LIMIT), so it waits for them without a "
-                    "deadline and its pages stay held"
+                    f"; stage(s) {unacked} have not acknowledged it (this decode may "
+                    "not have asked them yet, under ATOM_PD_RECV_STAGE_LIMIT), so it "
+                    "waits for them without a deadline and its pages stay held"
                     if unacked
                     else ""
                 ),

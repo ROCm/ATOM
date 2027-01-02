@@ -32,9 +32,7 @@ def _consumer(mc, record_write_done):
         _listener_bound=threading.Event(),
         _listener_error=None,
         _record_write_done=record_write_done,
-        turns_ended=[],
     )
-    conn._end_stage_turn = lambda *turn: conn.turns_ended.append(turn)
     conn._publish_listener_state = MethodType(
         mc.MooncakeConnector._publish_listener_state, conn
     )
@@ -75,15 +73,15 @@ def test_published_port_is_held_and_reaches_the_listener():
 
         producer = ctx.socket(zmq.DEALER)
         producer.connect(f"tcp://127.0.0.1:{port}")
-        done = {"request_id": "req-0", "write_nonce": 7, "pp_rank": 3}
-        producer.send_multipart([mc.MSG_WRITE_DONE, msgpack.dumps(done)])
+        producer.send_multipart(
+            [mc.MSG_WRITE_DONE, msgpack.dumps({"request_id": "req-0"})]
+        )
         thread.join(timeout=10)
     finally:
         ctx.destroy(linger=0)
 
     assert not thread.is_alive()
     assert received == ["req-0"]
-    assert conn.turns_ended == [("req-0", 7, 3)]
 
 
 def test_registration_fails_loudly_when_the_listener_cannot_bind(monkeypatch):
