@@ -583,11 +583,8 @@ def test_a_moved_session_is_credited_through_the_store_tier(
             kv_events_config=KVEventsConfig(),
             kv_transfer_config=kvc,
             offload_min_load_tokens=512,
-            parallel_config=SimpleNamespace(
-                is_multinode_dp=False, data_parallel_size=1
-            ),
+            parallel_config=SimpleNamespace(is_multinode_dp=False),
             enable_dwdp=False,
-            pipeline_parallel_size=1,
         ),
         label="test",
         local_engine_count=0,
@@ -643,9 +640,7 @@ def test_a_store_margin_of_zero_moves_sessions_too(monkeypatch, margin, moves):
             kv_events_config=KVEventsConfig(),
             kv_transfer_config=kvc,
             offload_min_load_tokens=512,
-            parallel_config=SimpleNamespace(data_parallel_size=1),
             enable_dwdp=False,
-            pipeline_parallel_size=1,
         ),
         label="test",
         local_engine_count=2,
@@ -704,11 +699,8 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
             kv_events_config=KVEventsConfig(),
             kv_transfer_config=kvc,
             offload_min_load_tokens=512,
-            parallel_config=SimpleNamespace(
-                is_multinode_dp=False, data_parallel_size=1
-            ),
+            parallel_config=SimpleNamespace(is_multinode_dp=False),
             enable_dwdp=False,
-            pipeline_parallel_size=1,
         ),
         label="test",
         local_engine_count=0,

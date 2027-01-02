@@ -74,7 +74,6 @@ def clock(monkeypatch):
 def _core_manager(children):
     mgr = object.__new__(CoreManager)
     mgr._closed = False
-    mgr._reaper = None
     mgr.label = "test"
     mgr.input_sockets = []
     mgr.control_sockets = []
