@@ -261,6 +261,7 @@ def test_no_profiler_dir_leaves_even_a_partial_eplb_placement_alone(monkeypatch)
         ("hooked", "already bound"),
         ("merge", "inconsistent EP"),
         ("unknown_dispatch", "unknown dispatch"),
+        ("own_launch", "extension's launch"),
         ("nodes", "multi-node DP"),
         ("unknown_replay", "decoder replay"),
     ],
@@ -303,6 +304,10 @@ def test_a_late_refusal_leaves_all_layers_unbound(
         last.moe_parallel_config.pcp_merge = True
     elif condition == "unknown_dispatch":
         last.moe_parallel_config.use_all2all_kernels = False
+    elif condition == "own_launch":
+        from atom.model_ops import eplb
+
+        eplb.own_expert_launch(last)
     elif condition == "nodes":
         runner.config.parallel_config.data_parallel_size_local = 1
     elif condition == "unknown_replay":

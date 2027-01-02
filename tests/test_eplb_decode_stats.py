@@ -296,6 +296,7 @@ class _PastTheCheck(Exception):
 class _MoELayer(SimpleNamespace):
     """An EP MoE layer judged by FusedMoE's own gather-path predicate."""
 
+    __hash__ = object.__hash__  # by identity, as an nn.Module hashes
     gathers_dp_rows = moe.FusedMoE.gathers_dp_rows
 
     @property

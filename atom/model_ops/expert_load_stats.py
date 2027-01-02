@@ -12,6 +12,10 @@ from functools import partial
 
 import torch
 
+# The MoE layers whose experts an extension's launch runs
+# (`eplb.own_expert_launch`): it counts the rows they take.
+OWN_LAUNCH_LAYERS: set[torch.nn.Module] = set()
+
 
 class ExpertLoadStats:
     def __init__(self, num_layers, num_physical, device, *, eplb_recording=False):

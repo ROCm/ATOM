@@ -21,6 +21,7 @@ from atom.model_ops.eplb_comm import (
     create_eplb_communicator,
     create_eplb_groups,
 )
+from atom.model_ops.eplb_node_swap import NodeSwapPolicy
 from atom.model_ops.eplb_policy import (
     PlacementPlan,
     PlacementPolicy,
@@ -29,7 +30,11 @@ from atom.model_ops.eplb_policy import (
 )
 from atom.model_ops.eplb_slot_order import SlotOrderPolicy
 from atom.model_ops.eplb_swap import SwapPolicy
-from atom.model_ops.expert_load_stats import ExpertLoadStats, count_physical_load
+from atom.model_ops.expert_load_stats import (
+    OWN_LAUNCH_LAYERS,
+    ExpertLoadStats,
+    count_physical_load,
+)
 from atom.utils import envs
 
 try:
@@ -438,13 +443,13 @@ def make_placement_policy(
     """The `PlacementPolicy` named by `EPLBConfig.placement_policy`, its
     slots within a GPU in `EPLBConfig.slot_order` (``"none"``: the policy's
     own order, the policy itself). `EPLBConfig` refuses an order with
-    `swap`, which keeps its own."""
+    `swap` and `node_swap`, which keep their own."""
     if slot_order not in ("none", "remote_first"):
         raise ValueError(f"unknown eplb slot_order {slot_order!r}")
-    if name == "swap":
+    if name in ("swap", "node_swap"):
         if slot_order != "none":
-            raise ValueError("eplb slot_order needs 'naive' or 'biased', not 'swap'")
-        return SwapPolicy()
+            raise ValueError(f"eplb slot_order needs 'naive' or 'biased', not {name!r}")
+        return SwapPolicy() if name == "swap" else NodeSwapPolicy()
     policy = RebalancePolicy(resolve_placement_policy(name))
     if slot_order == "remote_first":
         return SlotOrderPolicy(policy)
@@ -1547,6 +1552,11 @@ class ExpertLoadMonitor:
         # (`initialize_for_metadata`); None: the target's live one.
         self._meta: ExpertLocationMetadata | None = None
 
+    @property
+    def num_passes(self) -> int:
+        """The passes whose load the window holds."""
+        return self._filled
+
     def set_load_group(self, group: Any, *, cpu_group: Any | None = None) -> None:
         self._load_group = group
         self._load_cpu_group = cpu_group
@@ -2315,7 +2325,9 @@ class EPLBManager:
         kernel), each rank records the whole group's load instead of its own
         rows. Decode statistics are built and tested for the all-to-all
         backends only, so that path is refused at start-up; the prefill
-        schedule is unaffected.
+        schedule is unaffected. Exempt is a layer whose experts an extension's
+        launch runs, which counts a route once over the group
+        (`own_expert_launch`).
 
         Simulated DP (``dp_logical_size`` above the real DP size, under
         ``--fake-eplb``) on more than one real DP rank takes the gather path
@@ -2324,7 +2336,9 @@ class EPLBManager:
         if not self.decode_stats:
             return
         gathering = sorted(
-            layer_id for layer_id, layer in layers.items() if layer.gathers_dp_rows
+            layer_id
+            for layer_id, layer in layers.items()
+            if layer.gathers_dp_rows and layer not in OWN_LAUNCH_LAYERS
         )
         simulated = [
             layer_id
@@ -2392,6 +2406,15 @@ class EPLBManager:
         """Build ``p``'s runtime state over ``layers`` (fail-loud): one MoE
         layout across them, each with a MoE method that places experts; its
         live placement starts where a checkpoint load leaves the experts."""
+        launched = sorted(
+            i for i, layer in layers.items() if layer in OWN_LAUNCH_LAYERS
+        )
+        if launched and not p.policy.places_own_launches:
+            raise RuntimeError(
+                f"EPLB cannot place the {p.label or 'target '}MoE layers {launched}: "
+                "an extension's launch runs their experts (`own_expert_launch`), "
+                "and only the target's placement_policy 'node_swap' places such layers"
+            )
         first_layer = layers[min(layers)]
         num_physical = int(getattr(first_layer, "global_num_experts", 0))
         num_redundant = int(getattr(first_layer, "num_redundant_experts", 0))
@@ -4100,6 +4123,16 @@ def eplb_route_tables(layer: Any, device: torch.device) -> EplbRouteTables | Non
     return _route_tables(placement, layer.layer_id, device)
 
 
+def own_expert_launch(layer: Any) -> None:
+    """For an extension, before the EPLB runtime starts: a launch of its own
+    runs ``layer``'s experts, every EP rank joining it with its own rows. The
+    launch puts the logical routes on slots and adds each of them to the
+    ``load`` of its slot, once over the group (`eplb_route_tables`); decode
+    statistics then need no all-to-all backend for the layer. Only the
+    "node_swap" policy places it."""
+    OWN_LAUNCH_LAYERS.add(layer)
+
+
 def _route_tables(
     placement: ExpertPlacement, layer_id: int, device: torch.device
 ) -> EplbRouteTables:
@@ -4152,6 +4185,11 @@ def _eplb_route(
     if placement is None and num_shared == 0:
         return topk_weights, topk_ids
     owned = placement is not None
+    # Every rank holds the gathered rows: beside a launch that counts a row once
+    # over the group, one rank records them.
+    record = owned and not (
+        gathered and layer in OWN_LAUNCH_LAYERS and placement.meta.ep_rank
+    )
 
     if not _EPLB_HAS_TRITON:
         if num_shared:
@@ -4160,6 +4198,7 @@ def _eplb_route(
             )
         if owned:
             topk_ids = eplb_map_logical_to_physical(layer, topk_ids, gathered)
+        if record:
             record_eplb_expert_load(layer, topk_ids)
         return topk_weights, topk_ids
 
@@ -4187,7 +4226,7 @@ def _eplb_route(
         )
         num_logical, id_delta = tables.num_logical, tables.id_delta
         num_physical, num_replicas = tables.num_physical, tables.num_replicas
-    record = load_buf is not None
+    record = record and load_buf is not None
 
     def grid(meta_kw):
         return (triton.cdiv(numel, meta_kw["BLOCK"]),)

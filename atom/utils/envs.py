@@ -1696,7 +1696,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instance never prefills, so without this it never rebalances. Needs the
     # DP group to be the EPLB migration group (DP attention + EP; refused at
     # EPLB init otherwise) and an all-to-all MoE backend (MoRI or RCCL; the DP
-    # gather path is refused at start-up). Not supported under simulated DP
+    # gather path is refused at start-up, but for layers whose experts an
+    # extension's launch runs). Not supported under simulated DP
     # (dp_logical_size above the real DP size), which takes the gather path
     # whatever the backend when there is more than one real DP rank.
     # 0 (default) = prefill-only statistics.

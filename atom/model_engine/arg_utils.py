@@ -1110,17 +1110,20 @@ class EngineArgs:
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
                 'while migrating expert weights (communicator="rccl" only).\n'
-                '  - "placement_policy": "naive"|"biased"|"swap", how to '
-                "place experts: 'naive' (spread the redundant budget), "
+                '  - "placement_policy": "naive"|"biased"|"swap"|"node_swap", '
+                "how to place experts: 'naive' (spread the redundant budget), "
                 "'biased' (fully replicate top-K hottest experts to all "
-                "GPUs) or 'swap' (no redundant experts, one node, "
+                "GPUs), 'swap' (no redundant experts, one node, "
                 "dp_size == ep_size; swaps experts across ranks on prefill and "
                 "decode load since the start, frozen for good once none "
-                "gains).\n"
+                "gains) or 'node_swap' (no redundant experts, one node or "
+                "several of the same size, dp_size == ep_size, "
+                "ATOM_EPLB_DECODE_STATS=1; swaps experts inside each node on "
+                "the load window).\n"
                 '  - "slot_order": "none"|"remote_first" (default "none"), '
                 "the order of each GPU's slots on top of 'naive' or 'biased', "
-                "MegaMoE only; refused with 'swap' and on other MoE "
-                "backends: "
+                "MegaMoE only; refused with 'swap', 'node_swap' and on other "
+                "MoE backends: "
                 "'remote_first' puts them by load, an expert with a replica "
                 "on most GPUs counted for less, for MegaMoE's large-input "
                 "kernel (useful with redundant experts).\n"

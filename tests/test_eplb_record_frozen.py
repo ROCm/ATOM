@@ -193,6 +193,22 @@ def test_route_launch_gates_its_record_on_the_placements_flag(monkeypatch, num_s
     assert kwargs["RECORD"]
 
 
+def test_one_rank_records_rows_gathered_beside_an_own_launch(monkeypatch):
+    layer, kernel = _Layer(layer_id=0), _RouteKernel()
+    placement = _placement(_monitor())
+    placement.meta.ep_rank = 1  # not the one
+    monkeypatch.setattr(eplb, "_PLACED_LAYERS", {layer: placement})
+    monkeypatch.setattr(eplb, "_EPLB_HAS_TRITON", True)
+    monkeypatch.setattr(eplb, "_eplb_route_kernel", kernel, raising=False)
+    ids = torch.zeros(3, 1, dtype=torch.int32)
+    eplb.eplb_map_and_record_fused(layer, ids, gathered=True)
+    eplb.own_expert_launch(layer)
+    eplb.eplb_map_and_record_fused(layer, ids)
+    eplb.eplb_map_and_record_fused(layer, ids, gathered=True)
+    records = [kwargs["RECORD"] for _, kwargs in kernel.launches]
+    assert records == [True, True, False]
+
+
 def _manager(monitor):
     mgr = eplb.EPLBManager(
         enabled=True,

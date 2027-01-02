@@ -319,10 +319,11 @@ def test_a_plan_without_a_gain_stops_rebalancing(monkeypatch):
     assert mgr.monitor._pass_observer is None and mgr.policy.placement is None
 
 
-def test_the_swap_policy_admits_no_redundant_experts():
-    assert EPLBConfig.from_dict({"placement_policy": "swap"}).placement_policy == "swap"
+@pytest.mark.parametrize("policy", ["swap", "node_swap"])
+def test_the_swap_policies_admit_no_redundant_experts(policy):
+    assert EPLBConfig.from_dict({"placement_policy": policy}).placement_policy == policy
     with pytest.raises(AssertionError):
-        EPLBConfig.from_dict({"placement_policy": "swap", "num_redundant_experts": 8})
+        EPLBConfig.from_dict({"placement_policy": policy, "num_redundant_experts": 8})
 
 
 def _group_window(ranks, rows_of_rank, passes):

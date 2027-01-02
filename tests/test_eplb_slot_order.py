@@ -445,11 +445,12 @@ def test_a_partly_committed_plan_leaves_the_rest_their_committed_row():
     assert _plans("remote_first", loads, commit) == _plans("none", loads, commit)
 
 
-def test_slot_order_is_refused_where_nothing_reads_it():
+@pytest.mark.parametrize("policy", ["swap", "node_swap"])
+def test_slot_order_is_refused_where_nothing_reads_it(policy):
     with pytest.raises(AssertionError, match="slot_order"):
         EPLBConfig.from_dict(
             {
-                "placement_policy": "swap",
+                "placement_policy": policy,
                 "num_redundant_experts": 0,
                 "slot_order": "remote_first",
             }
@@ -457,4 +458,4 @@ def test_slot_order_is_refused_where_nothing_reads_it():
     with pytest.raises(ValueError, match="slot_order"):
         eplb.make_placement_policy("naive", "middle")
     with pytest.raises(ValueError, match="slot_order"):
-        eplb.make_placement_policy("swap", "remote_first")
+        eplb.make_placement_policy(policy, "remote_first")
