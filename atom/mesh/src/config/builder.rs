@@ -195,6 +195,16 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn pd_decode_after_prefill(mut self, enable: bool) -> Self {
+        self.config.pd_decode_after_prefill = enable;
+        self
+    }
+
+    pub fn pd_decode_dp_ranks(mut self, ranks: usize) -> Self {
+        self.config.pd_decode_dp_ranks = ranks;
+        self
+    }
+
     pub fn host<S: Into<String>>(mut self, host: S) -> Self {
         self.config.host = host.into();
         self
