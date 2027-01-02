@@ -86,7 +86,9 @@ def _run_mtp(model, attn_metadata, **inputs) -> torch.Tensor:
     hidden_states = model(**inputs)
     if getattr(attn_metadata, "v4_decode_graph_replay", False):
         padding = attn_metadata.batch_id_per_q_token < 0
-        hidden_states.masked_fill_(padding.view(-1, 1, 1), 0)
+        # An idle DP rank's eager draft still finds the last graph's metadata.
+        if len(padding) == len(hidden_states):
+            hidden_states.masked_fill_(padding.view(-1, 1, 1), 0)
     return hidden_states
 
 

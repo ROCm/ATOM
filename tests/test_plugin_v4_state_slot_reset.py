@@ -7,6 +7,7 @@ Each bridge's own pool, binding and geometry; SGLang, vLLM and AITER are stand-i
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -197,9 +198,18 @@ def test_graph_padding_has_no_kv(bridges, sglang_bound, kind, live_bs, monkeypat
     assert kind == "decode" or not md.kv_indices_extend[md.kv_indptr_extend[-1] :].any()
     for p in md.compress_plans.values():
         assert set(p.write_plan_gpu[: p.num_write, 1].tolist()) == set(range(live_bs))
-    if kind == "decode":  # what the draft leaves for it is not NaN
-        drafted = nextn._run_mtp(lambda: torch.full((8, 1, 1), torch.nan), md)
-        assert torch.equal(drafted.flatten() == 0, ~live)
+    if kind == "decode":  # the draft zeroes it, and passes an idle DP rank's one row
+        fake, forward = MagicMock(), nextn.DeepseekV4ForCausalLMNextN.forward
+        monkeypatch.setattr(nextn, "plugin_runtime_scope", fake)
+        monkeypatch.setattr(nextn, "SGLangPluginRuntime", fake)
+        monkeypatch.setattr(nextn, "SGLangForwardBatchMetadata", fake)
+        monkeypatch.setattr(bridges.sglang, "bind_deepseek_v4_proxy_cache_views", fake)
+        monkeypatch.setattr(utils.forward_context, "get_forward_context", lambda: fake)
+        fake.attn_metadata, fake.pp_group.is_last_rank = md, False
+        fake.spec_info.hidden_states = torch.ones(1, 1, 1)
+        for zero in (~live, torch.tensor([False])):
+            fake.model.return_value = torch.full((len(zero), 1, 1), torch.nan)
+            assert torch.equal(forward(fake, None, None, fake).flatten() == 0, zero)
 
 
 @pytest.fixture(params=[None, 0, 4], ids=["no-draft", "dense-draft", "csa-draft"])
