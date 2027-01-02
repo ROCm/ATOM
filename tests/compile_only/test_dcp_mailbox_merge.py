@@ -156,16 +156,19 @@ def test_a_failed_mapping_falls_back_once(monkeypatch):
 @pytest.mark.parametrize(
     "ranks, heads, dim, widest, sized",
     [
-        (4, 16, 256, 1024, 128),  # GLM-5.2 DCP4, 256 seqs x MTP3: 2^21 caps it
+        (4, 16, 256, 1024, 160),  # GLM-5.2 DCP4, 256 seqs x MTP3: 160 caps it
         (4, 16, 256, 16, 16),
+        (8, 8, 256, 160, 160),  # GLM-5.3 DCP8, 40 seqs x MTP3: past 2^21 (128)
+        (8, 8, 256, 1024, 160),
         (8, 12, 128, 80, 80),  # Kimi-K3 DCP8, 80 seqs: under the cap (170)
-        (8, 12, 128, 2048, 170),
+        (8, 12, 128, 2048, 170),  # 2^21 already allows more than 160
+        (8, 16, 256, 1024, 64),  # 2^15 a token: 2^21 alone caps it
     ],
 )
 def test_the_workspace_is_sized_for_merges_the_mailbox_can_take(
     monkeypatch, ranks, heads, dim, widest, sized
 ):
-    """Merges over _MAILBOX_MAX_ELEMS take a2a, so the peer buffer stops there
+    """Merges past _mailbox_token_cap take a2a, so the peer buffer stops there
     instead of growing with max_num_seqs."""
     built = []
 
