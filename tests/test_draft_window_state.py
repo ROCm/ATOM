@@ -19,7 +19,7 @@ from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
 from atom.model_ops.attentions.token_layout.decode import decode_positions
 from atom.model_ops.attentions.token_layout.prefill import prefill_positions
 from atom.spec_decode import draft_window as dw
-from atom.spec_decode.draft_kv import DRAFT_KV_ROWS
+from atom.spec_decode.draft_kv import DRAFT_KV_ROWS, gather_context_rows
 from atom.spec_decode.draft_window import DraftWindow
 from atom.spec_decode.draft_window_state import (
     DRAFT_STATE_GROUP,
@@ -547,7 +547,8 @@ def _random_step(rng, var, max_bs, max_tokens):
 
 def test_a_steps_ring_slots_match_a_scatter_max_of_each_requests_end():
     """`stage_step` reads a request's end off its last row (`cu_seqlens_q`):
-    the same slots as a scatter-max over every row, on random steps."""
+    the same slots as a scatter-max over every row, on random steps. A step longer
+    than a ring leaves the context write the rows with a slot, once."""
     max_bs, max_tokens = 8, 2048
     runner = _runner(max_bs=max_bs, tokens=max_tokens)
     builder = _builder(runner)
@@ -569,6 +570,22 @@ def test_a_steps_ring_slots_match_a_scatter_max_of_each_requests_end():
         )
         assert (var["draft_ring_slots"].np[:tokens] == expected).all()
         assert (var["draft_ring_starts"].np[:bs, 0] == WINDOW.ring_starts(slots)).all()
+        token_rows = torch.arange(int(var["cu_seqlens_q"].np[bs]))
+        kept = token_rows[torch.from_numpy(expected[: len(token_rows)]) >= 0]
+        cut = builder.take_kept_rows()
+        if len(token_rows) <= WINDOW.ring_tokens or len(kept) == len(token_rows):
+            assert cut is None
+            continue
+        assert cut.tolist() == kept.tolist()
+        if len(kept):
+            taps = [token_rows[:, None], -token_rows[:, None]]
+            taps, positions = gather_context_rows(cut, taps, token_rows)
+            assert torch.equal(torch.cat(taps, 1), torch.stack((kept, -kept), 1))
+            step = token_rows.nbytes * taps[0].shape[1]  # whatever part is kept
+            assert taps[0].untyped_storage().nbytes() == step
+            assert torch.equal(positions, kept)
+    with pytest.raises(RuntimeError, match="no step staged"):
+        builder.take_kept_rows()
 
 
 def _segments_by_address(regions, unit_ids, units, image):

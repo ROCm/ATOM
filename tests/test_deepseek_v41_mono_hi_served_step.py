@@ -8,6 +8,7 @@ the runner gathered from the TP-broadcast ids. CPU, the proposer's own code.
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
@@ -81,20 +82,29 @@ def test_a_draft_window_kept_as_state_writes_the_context_at_its_ring_slots(
     monkeypatch, proposer_module
 ):
     """Each row's ring slot (`draft_ring_slots`), not the target's slot, which
-    would address the ring pool with the target's page ids."""
+    would address the ring pool with the target's page ids; of the rows a ring keeps
+    (`take_kept_rows`), but for a PCP rank's stripes, which the model gathers."""
     slots = []
     _context(monkeypatch, proposer_module, RoundService.NONE, torch.arange(6))
     p = _proposer(proposer_module, [])
-    p.model.write_context_kv = lambda taps, positions, slot_mapping: slots.append(
-        slot_mapping
+    p.model.write_context_kv = lambda taps, positions, slot_mapping, **kw: slots.append(
+        slot_mapping.tolist()
     )
     ring = SimpleNamespace(gpu=torch.arange(100, 108))
-    p.runner = SimpleNamespace(forward_vars={"draft_ring_slots": ring})
+    kept = iter([None, np.arange(2, 6), np.arange(2, 6), np.arange(0)])
+    p.runner = SimpleNamespace(
+        forward_vars={"draft_ring_slots": ring},
+        draft_kv_builder=SimpleNamespace(take_kept_rows=lambda: next(kept)),
+    )
     # What `_build_draft_model` binds for a `DraftWindowStateBuilder`.
     p._write_context = p._write_window_state_context
-    p.compute_draft_kv(torch.arange(6), torch.zeros(6, 4), None)
-    [written] = slots
-    assert written.tolist() == list(range(100, 106))
+    for _ in range(2):  # every row, then the ones kept
+        p.compute_draft_kv(torch.arange(6), torch.zeros(6, 4), None)
+    step = SimpleNamespace(context=SimpleNamespace(scheduled_bs=1))
+    for kw in ({"pcp_num_tokens": 6}, {}):
+        p._write_context([torch.zeros(6, 4)], torch.arange(6), kw, step, 6)
+    every = list(range(100, 106))
+    assert slots == [every, every[2:], every]
 
 
 @pytest.mark.parametrize(

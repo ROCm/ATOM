@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache, partial
 
@@ -432,6 +433,26 @@ def _ring_tag_writer():
     return write_ring_tags
 
 
+def gather_context_rows(
+    rows: np.ndarray, taps: Sequence[torch.Tensor], *others: torch.Tensor
+) -> tuple:
+    """``rows`` of the target's ``taps`` and of each of ``others``, for a context
+    write that computes no other row. They come in runs, one a request or checkpoint
+    image. A single run is a view of each tap, left for the model to join; several
+    are joined here. Either way the rows are copied once."""
+    runs = np.split(rows, np.flatnonzero(np.diff(rows) != 1) + 1)
+    cuts = [slice(int(run[0]), int(run[-1]) + 1) for run in runs]
+    if len(cuts) == 1:
+        return [t[cuts[0]] for t in taps], *(x[cuts[0]] for x in others)
+    # At least as long as the step, and filled from the front: at the length of `rows`
+    # alone the block would leave the allocator a segment more at every new high.
+    length, width = max(len(rows), len(taps[0])), sum(t.shape[-1] for t in taps)
+    joined = taps[0].new_empty(length, width)[: len(rows)]
+    for cut, part in zip(cuts, joined.split([len(run) for run in runs]), strict=True):
+        torch.cat([t[cut] for t in taps], dim=-1, out=part)
+    return [joined], *(torch.cat([x[cut] for cut in cuts]) for x in others)
+
+
 class DraftRingKvBuilder(DraftKvBuilder):
     """A sliding-window draft whose KV lives in the window ring
     (`dspark_window_ring`), which the target's builder allocates in its state
@@ -545,10 +566,8 @@ class DraftRingKvBuilder(DraftKvBuilder):
             if not len(idx):
                 return
             dev = positions.device
-            idx_d = torch.from_numpy(idx).pin_memory().to(dev, non_blocking=True)
             slots = torch.from_numpy(host_slots).pin_memory().to(dev, non_blocking=True)
-            taps = [t.index_select(0, idx_d) for t in taps]
-            positions = positions.index_select(0, idx_d)
+            taps, positions = gather_context_rows(idx, taps, positions)
         with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
             model.write_context_kv(taps, positions, slots)
             _ring_tag_writer()(runner.dspark_ring_tag_store, slots, positions)

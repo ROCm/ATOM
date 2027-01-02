@@ -71,6 +71,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._copy_plan_cache = None
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
+        self._staged_rows = None  # `(kept_rows of the staged step,)` until taken
         if self.has_pool:
             # The geometry P and D must agree on (slot size, layout id), one
             # line per draft-holding rank, to compare the two servers' logs.
@@ -449,6 +450,7 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         )
         ring_slots.np[scheduled:running_tokens] = -1
         group.set_count(ring_slots, running_tokens)
+        self._staged_rows = (self.window.kept_rows(ring_slots.np[:scheduled]),)
         group.publish()
         # Column j of a row holding a ring: start + j % ring_blocks; all 0 without
         # one. On the stream the starts went up on, ahead of the draft reading it.
@@ -456,6 +458,14 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         table = var["draft_block_tables"][:running_bs]
         torch.mul(rows[:, 1:], self._ring_columns, out=table)
         table.add_(rows[:, :1])
+
+    def take_kept_rows(self) -> np.ndarray | None:
+        """The rows the staged step's context write computes (`DraftWindow.kept_rows`),
+        once, as `WindowRingPlanner.take` hands out its plan."""
+        if self._staged_rows is None:
+            raise RuntimeError("draft window ring: no step staged for this write")
+        (rows,), self._staged_rows = self._staged_rows, None
+        return rows
 
 
 def _unit_regions(regions) -> tuple[np.ndarray, np.ndarray]:
