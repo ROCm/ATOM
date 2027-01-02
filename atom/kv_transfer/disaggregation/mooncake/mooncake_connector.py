@@ -2414,18 +2414,16 @@ class MooncakeConnector(KVConnectorBase):
         self._dispatch_ready_chunked_requests()
 
     def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
-        """Record when this prefill batch's KV writes have landed: staging
-        reads wait on it, and with ATOM_PD_SLOT_WRITE_READY so does the read
-        of a request's slot and `swa_block_regions` rows, staging or not."""
+        """Record when this prefill batch's GPU work has landed: staging reads
+        wait on it, and so does the read of a request's slot and
+        `swa_block_regions` rows, which a speculative-decoding producer's
+        draft propose may still be writing after the host's token sync."""
         if (
             not self.is_producer
             or (
                 self._index_staging_pool_size == 0
                 and self._kv_staging is None
-                and not (
-                    envs.ATOM_PD_SLOT_WRITE_READY
-                    and (self._has_slot_regions or self._swa_block_regions)
-                )
+                and not (self._has_slot_regions or self._swa_block_regions)
             )
             or not req_ids
         ):
@@ -4173,11 +4171,7 @@ class MooncakeConnector(KVConnectorBase):
                     [],
                     prefill_data,
                     req_id,
-                    kv_cache_ready_event=(
-                        self._get_kv_cache_ready_event(state.req_id)
-                        if envs.ATOM_PD_SLOT_WRITE_READY
-                        else None
-                    ),
+                    kv_cache_ready_event=self._get_kv_cache_ready_event(state.req_id),
                     engine=engine,
                 ):
                     raise RuntimeError("final state RDMA write failed")
@@ -5312,12 +5306,7 @@ class MooncakeConnector(KVConnectorBase):
             for sb, db in zip(src_swa_block_ids, dst_swa_block_ids)
             if sb >= 0 and db >= 0
         ]
-        if (
-            live
-            and self._swa_block_regions
-            and kv_cache_ready_event is not None
-            and envs.ATOM_PD_SLOT_WRITE_READY
-        ):
+        if self._swa_block_regions and kv_cache_ready_event is not None:
             # The pages go ahead; these rows are read once their last write landed.
             if not batch.flush():
                 logger.error("[PRODUCER] block transfer failed for req %s", req_id)
@@ -5391,7 +5380,7 @@ class MooncakeConnector(KVConnectorBase):
                 dst_slot,
             )
             return True
-        if kv_cache_ready_event is not None and envs.ATOM_PD_SLOT_WRITE_READY:
+        if kv_cache_ready_event is not None:
             # The pages went ahead; the slot is read once its last write landed.
             kv_cache_ready_event.synchronize()
 

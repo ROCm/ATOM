@@ -2844,7 +2844,7 @@ def test_a_pp_stage_stages_rows_only_where_it_may(_no_cuda_stream, dcp, ready, s
             [1, 2] if dcp > 1 else [0, 1, 2, 3],
             {"slot_index": 5},
             "req-1",
-            kv_cache_ready_event=object() if ready else None,
+            kv_cache_ready_event=_LANDED if ready else None,
         )
         return connector
 
@@ -2949,7 +2949,7 @@ def _kimi_transfer(mc, connector, request):
         list(_K_DST_BLOCKS),
         {"slot_index": 5},
         "req-1",
-        kv_cache_ready_event=object(),
+        kv_cache_ready_event=_LANDED,
     )
 
 
@@ -3139,7 +3139,7 @@ def test_slot_transfer_gathers_index_pages_onto_the_dcp_plan(_no_cuda_stream):
     )
     index_src = 1 << 20
     connector, request, writes = _sparse_pp_stage(mc, index_src)
-    ready = object()
+    ready = SimpleNamespace(synchronize=lambda: None)
     # The write's deadline bounds the staged gather too.
     request["_deadline"] = deadline = time.monotonic() + 3600
 
@@ -3350,17 +3350,13 @@ def test_mooncake_records_one_ready_event_for_a_prefill_batch(monkeypatch):
 
 
 @pytest.mark.parametrize("regions", ["slot", "swa"])
-@pytest.mark.parametrize("enabled", [False, True])
 def test_a_stage_with_slot_regions_records_its_ready_event_without_staging(
-    monkeypatch, enabled, regions
+    monkeypatch, regions
 ):
-    """Under ATOM_PD_SLOT_WRITE_READY its slot (or `swa_block_regions`) write
-    waits on that event, so it is recorded with no staging too; off, nothing
-    would wait on one."""
+    """Its slot (or `swa_block_regions`) read waits on that event."""
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
-    monkeypatch.setenv("ATOM_PD_SLOT_WRITE_READY", str(int(enabled)))
     connector, _ = _ready_event_producer(mc, monkeypatch)
     connector._index_staging_pool_size = 0
     connector._kv_staging = None
@@ -3373,64 +3369,21 @@ def test_a_stage_with_slot_regions_records_its_ready_event_without_staging(
     else:
         connector._swa_block_regions = [object()]
     connector.record_kv_cache_ready([12])
-    assert list(connector._kv_cache_ready_events) == ([12] if enabled else [])
+    assert list(connector._kv_cache_ready_events) == [12]
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_a_slot_write_waits_for_its_ready_event_while_its_pages_go_ahead(
-    monkeypatch, enabled
+@pytest.mark.parametrize("case", ["slot", "swa", "no-event", "flush-fails"])
+def test_slot_reads_wait_for_the_ready_event_after_the_pages_went_out(
+    monkeypatch, case
 ):
-    """Under ATOM_PD_SLOT_WRITE_READY a step's late write of the slot lands
-    before the slot is read; the pages do not wait for it."""
-    mc = pytest.importorskip(
-        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
-    )
-    monkeypatch.setenv("ATOM_PD_SLOT_WRITE_READY", str(int(enabled)))
-    nic = _ByteNic()
-    labels, done = [], []
-    connector = _pp_stage_connector(mc, nic)
-    connector._rdma_write = lambda *a, **kw: labels.append(a[5]) or nic.write(*a, **kw)
-    landed = threading.Event()
-
-    def send():
-        done.append(
-            mc.MooncakeConnector._execute_block_slot_transfer(
-                connector,
-                _dcp_tp_request(),
-                "consumer:1234",
-                [0, 1, 2, 3],
-                [1, 2],
-                {"slot_index": 5},
-                "req-1",
-                kv_cache_ready_event=SimpleNamespace(synchronize=landed.wait),
-            )
-        )
-
-    sender = threading.Thread(target=send, daemon=True)
-    sender.start()
-    if enabled:
-        deadline = time.monotonic() + 5
-        while not labels:
-            assert time.monotonic() < deadline, "the pages were never written"
-            time.sleep(0.01)
-        time.sleep(0.1)
-        assert set(labels) == {"block"} and not done  # the slot waits
-        landed.set()
-    sender.join(5)
-    assert labels[-1] == "slot" and done == [True]
-
-
-@pytest.mark.parametrize("swa", [False, True])
-def test_slot_reads_wait_for_the_ready_event_after_the_pages_went_out(monkeypatch, swa):
-    """Under ATOM_PD_SLOT_WRITE_READY the pages go first; the
-    `swa_block_regions` rows, the staged `_gather_slot` and the direct slot
-    regions are all read only after the ready event."""
+    """The pages go first; the `swa_block_regions` rows, the staged
+    `_gather_slot` and the direct slot regions are read only after the ready
+    event. No event, no wait; a failed pre-wait flush fails the transfer."""
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
     from atom.kv_transfer.disaggregation.types import KVTransferRegion
 
-    monkeypatch.setenv("ATOM_PD_SLOT_WRITE_READY", "1")
     monkeypatch.setattr(
         mc.torch.cuda,
         "current_stream",
@@ -3442,7 +3395,7 @@ def test_slot_reads_wait_for_the_ready_event_after_the_pages_went_out(monkeypatc
     swa_dst = [KVTransferRegion(7000 + 32 * i, 32, 8) for i in range(6)]
     request = _dcp_tp_request()
     prefill = {"slot_index": 5}
-    if swa:
+    if case != "slot":
         connector._swa_block_regions = [KVTransferRegion(7500, 64, 8)] * 2
         request["consumer_swa_block_regions"] = [vars(r) for r in swa_dst]
         request["dst_swa_block_ids"] = [1]
@@ -3455,10 +3408,11 @@ def test_slot_reads_wait_for_the_ready_event_after_the_pages_went_out(monkeypatc
     def write(*a, **kw):
         rows = {r.unit_addr(1) for r in swa_dst}
         log.append("swa" if rows & set(a[2]) else a[5])
-        return nic.write(*a, **kw)
+        return case != "flush-fails" and nic.write(*a, **kw)
 
     connector._rdma_write = write
-    assert mc.MooncakeConnector._execute_block_slot_transfer(
+    event = SimpleNamespace(synchronize=lambda: log.append("wait"))
+    ok = mc.MooncakeConnector._execute_block_slot_transfer(
         connector,
         request,
         "consumer:1234",
@@ -3466,10 +3420,22 @@ def test_slot_reads_wait_for_the_ready_event_after_the_pages_went_out(monkeypatc
         [1, 2],
         prefill,
         "req-1",
-        kv_cache_ready_event=SimpleNamespace(synchronize=lambda: log.append("wait")),
+        kv_cache_ready_event=None if case == "no-event" else event,
     )
-    expected = ["block", "wait"] + (["swa", "wait"] if swa else []) + ["gather", "slot"]
-    assert log == expected
+    assert ok is (case != "flush-fails")
+    assert (
+        log
+        == {
+            "slot": ["block", "wait", "gather", "slot"],
+            "swa": ["block", "wait", "swa", "wait", "gather", "slot"],
+            "no-event": ["swa", "gather", "slot"],  # pages and rows in one batch
+            "flush-fails": ["block"],
+        }[case]
+    )
+
+
+# A ready event whose work already landed: the slot read waits on it.
+_LANDED = SimpleNamespace(synchronize=lambda: None)
 
 
 def _ready_event_producer(mc, monkeypatch):

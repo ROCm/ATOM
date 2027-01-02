@@ -166,8 +166,8 @@ class LMCacheOffloadConnector(KVConnectorBase):
         """Pass the prefill-ready event on to an impl that wants one.
 
         Guarded rather than a plain forward because no offload impl needs it
-        now: the event orders the Mooncake producer's staging reads and, with
-        ATOM_PD_SLOT_WRITE_READY on, its reads of each request's state slot.
+        now: a disaggregation producer orders its reads of the prefill's
+        writes on it.
         """
         callback = getattr(self._impl, "record_kv_cache_ready", None)
         if callable(callback):
