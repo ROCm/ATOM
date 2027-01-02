@@ -373,8 +373,10 @@ class ShortestFirstAdmission(ArrivalOrder):
         blocks longer), preemption victims (`Scheduler.preempt` put them back
         at the head after KV pressure freed their blocks: requests admitted
         ahead would take the KV they need) with the requests that have waited
-        at least the age cap or carry no arrival stamp (so no request
-        starves), the rest by the prefill tokens they would compute -- the
+        at least the age cap or carry no arrival stamp (so the sort starves no
+        request: startup refuses a cap Mooncake's `chunked_admission_timeout_s`
+        would end first; what admission holds back is passed as in arrival
+        order), the rest by the prefill tokens they would compute -- the
         prompt from where Phase 2 starts past the memoised HBM prefix probe,
         as the reserve counts it, or the whole prompt when the probe refuses
         --, then requests parked for a remote/tier load, behind as Phase 2
@@ -542,25 +544,32 @@ def choose_prefill_order(sched: Scheduler, config: Config) -> ArrivalOrder:
         # has been written or run for it.
         refusal = "--enable-mixed-prefill-decode"
     elif rows == 0:
-        # Refused where it has not been run: it was measured only with DP=1
-        # and an offload connector (whose tier resumes and parked remote-KV
-        # requests the sort and the reserve handle).
-        from atom.kv_transfer.disaggregation.factory import (
-            PD_TRANSFER_BACKENDS,
-            KVConnectorFactory,
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            chunked_admission_timeouts,
+            pd_roles,
         )
 
+        timeout_s = min(chunked_admission_timeouts(config), default=math.inf)
+        if age_s >= timeout_s:
+            raise ValueError(
+                f"ATOM_SCHED_SHORTEST_FIRST_AGE_S ({age_s:g}) must be below "
+                f"chunked_admission_timeout_s ({timeout_s:g}): the connector "
+                "would abort a long prompt before the sort lets it pass"
+            )
+        roles = pd_roles(config)
         if config.parallel_config.data_parallel_size > 1:
             # The sort runs before the delayer reads the queue, so it would
             # change what a rank reports to the group.
             refusal = "data parallelism (DP > 1)"
-        # The factory's own walk (any role, `multi` at any depth); a config it
-        # cannot walk (None) is the factory's error, raised building it.
-        elif any(
-            name in PD_TRANSFER_BACKENDS
-            for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
-        ):
-            refusal = "prefill/decode disaggregation (a P/D transfer connector)"
+        elif roles.consumer:
+            # Its queue holds receives, which compute nothing here: the sort
+            # would rank them as local prefills.
+            refusal = "a P/D decode instance (kv_role kv_consumer or kv_both)"
+        elif roles.producer and reserve_tokens > 0:
+            # Its count does not know the requests the connector's admission
+            # gate holds. The sort alone runs.
+            switches = ["ATOM_SCHED_PARTIAL_RESERVE_TOKENS"]
+            refusal = "a P/D prefill server"
         else:
             return ShortestFirstAdmission(age_s, reserve_tokens)
     else:

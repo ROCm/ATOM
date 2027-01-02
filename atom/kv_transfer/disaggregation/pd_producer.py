@@ -18,6 +18,8 @@ from atom.utils import envs
 
 # Only Mooncake consumes staging callbacks / pool slots (DSA index and MLA).
 _MOONCAKE_CONNECTORS = frozenset({"mooncake"})
+# How long a request of Mooncake's chunked transfer waits for the decode.
+CHUNKED_ADMISSION_TIMEOUT_S = 300
 # KV staging: one slot of this size per send worker, the pool capped in bytes
 # so a large ``num_worker_threads`` makes workers share slots.
 STAGING_SLOT_BYTES = 8 << 20
@@ -148,6 +150,17 @@ def mooncake_pd_producer_configured(config) -> bool:
 def mooncake_producer_connectors(config) -> tuple[dict, ...]:
     """Configured ``kv_producer`` entries of the Mooncake connector."""
     return _producer_connectors(config, _MOONCAKE_CONNECTORS)
+
+
+def chunked_admission_timeouts(config) -> list[float]:
+    """The ``chunked_admission_timeout_s`` of each Mooncake producer with
+    ``enable_chunked_transfer``: the connector aborts a request that has waited
+    that long. Early handoff alone sets no deadline."""
+    return [
+        float(c.get("chunked_admission_timeout_s", CHUNKED_ADMISSION_TIMEOUT_S))
+        for c in mooncake_producer_connectors(config)
+        if c.get("enable_chunked_transfer", False)
+    ]
 
 
 def producer_chunked_transfer(connector: dict) -> bool:

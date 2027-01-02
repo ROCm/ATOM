@@ -65,6 +65,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
 from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.kv_transfer.disaggregation.pd_producer import (
+    CHUNKED_ADMISSION_TIMEOUT_S,
     STAGING_SLOT_BYTES,
     producer_chunked_transfer,
     send_worker_count,
@@ -537,7 +538,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         )
         self._chunked_receiving: dict[ReqId, Sequence] = {}
         self._chunked_admission_timeout_s = float(
-            kv_transfer_config.get("chunked_admission_timeout_s", 300)
+            kv_transfer_config.get(
+                "chunked_admission_timeout_s", CHUNKED_ADMISSION_TIMEOUT_S
+            )
         )
         if not math.isfinite(self._chunked_admission_timeout_s) or (
             self._chunked_admission_timeout_s <= 0

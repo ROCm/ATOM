@@ -499,88 +499,34 @@ def test_runs_with_an_offload_connector(age_s, reserve):
             {"parallel_config": types.SimpleNamespace(data_parallel_size=2)},
             "DP > 1",
         ),
-        (
-            {"kv_transfer_config": {"kv_connector": "mooncake"}},
-            "prefill/decode disaggregation",
-        ),
-        (
-            {"kv_transfer_config": {"kv_connector": "moriio"}},
-            "prefill/decode disaggregation",
-        ),
-        (  # no name: the default backend, moriio
-            {"kv_transfer_config": {"kv_role": "kv_producer"}},
-            "prefill/decode disaggregation",
-        ),
         (  # kv_both: Mooncake builds a consumer for any role but kv_producer
             {"kv_transfer_config": {"kv_connector": "mooncake", "kv_role": "kv_both"}},
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "Multi",
-                    "connectors": [
-                        {"kv_connector": " MoRIIO ", "kv_role": "kv_both"},
-                        {"kv_connector": "lmcache_mp", "kv_role": "offload"},
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "Multi",
-                    "connectors": [
-                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
-                        {"kv_connector": "lmcache_offload", "kv_role": "offload"},
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "moriio",
-                    "kv_role": "kv_consumer",
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "multi",
-                    "connectors": [
-                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
-                        {"kv_connector": "lmcache_offload", "kv_role": "offload"},
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
-        ),
-        (  # a nested `Multi`: the factory builds it, so it is walked as deep
-            {
-                "kv_transfer_config": {
-                    "kv_connector": "multi",
-                    "connectors": [
-                        {
-                            "kv_connector": "Multi",
-                            "connectors": [
-                                {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
-                            ],
-                        }
-                    ],
-                }
-            },
-            "prefill/decode disaggregation",
+            "a P/D decode instance",
         ),
     ],
 )
-def test_refuses_what_was_not_measured(age_s, reserve, setting, what):
-    """DP (the sort runs before the delayer reads the queue) and P/D
-    disaggregation (classified by connector name) were never run with the
-    order."""
+def test_refuses_dp_and_a_decode_instance(age_s, reserve, setting, what):
     with pytest.raises(ValueError, match=what):
         _choose(age_s, reserve, **setting)
+
+
+def test_a_prefill_server_runs_the_sort_without_the_reserve():
+    kv = {"kv_connector": "mooncake"}  # the default role, kv_producer
+    order = _choose(60, 0, kv_transfer_config=kv)
+    assert isinstance(order, ShortestFirstAdmission)
+    with pytest.raises(ValueError, match="^ATOM_SCHED_PARTIAL_RESERVE_TOKENS does"):
+        _choose(60, 200, kv_transfer_config=kv)
+
+
+def test_refuses_an_age_the_connector_would_not_wait_for():
+    leaf = {"kv_connector": "mooncake"}
+    other = {**leaf, "enable_chunked_transfer": True}  # waits the default, 300 s
+    kv = {"kv_connector": "multi", "connectors": [other, leaf]}
+    _choose(299, 0, kv_transfer_config=kv)
+    with pytest.raises(ValueError, match="below chunked_admission_timeout_s .300."):
+        _choose(300, 0, kv_transfer_config=kv)
+    leaf["chunked_admission_timeout_s"] = 20
+    _choose(20, 0, kv_transfer_config=kv)  # no deadline without chunked transfer
+    leaf["enable_chunked_transfer"] = True
+    with pytest.raises(ValueError, match="below chunked_admission_timeout_s .20."):
+        _choose(20, 0, kv_transfer_config=kv)
