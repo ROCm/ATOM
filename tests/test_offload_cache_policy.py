@@ -8,7 +8,12 @@ import pytest
 
 pytest.importorskip("lmcache")
 
-from atom.kv_transfer.offload.cache_policy import SLRUCachePolicy, register_slru_policy
+from atom.kv_transfer.offload.cache_policy import (
+    ParkingLRUCachePolicy,
+    ParkingSLRUCachePolicy,
+    SLRUCachePolicy,
+    register_slru_policy,
+)
 
 
 def test_reused_cpu_prefix_survives_scan():
@@ -66,7 +71,12 @@ def test_cpu_policy_is_available_through_lmcache_registry():
     )
 
     register_slru_policy()
-    assert isinstance(get_cache_policy("ATOM_SLRU"), SLRUCachePolicy)
+    for name, policy in (
+        ("ATOM_SLRU", SLRUCachePolicy),
+        ("ATOM_SLRU_PARK", ParkingSLRUCachePolicy),
+        ("ATOM_LRU_PARK", ParkingLRUCachePolicy),
+    ):
+        assert type(get_cache_policy(name)) is policy
 
 
 @pytest.mark.parametrize("rank_zero_only", [False, True])

@@ -535,10 +535,11 @@ def build_lmcache_config(
                 f"offsets; set LMCACHE_{option.upper()}=false and remove any "
                 f"conflicting lmcache.{option} override."
             )
-    if str(getattr(cfg, "cache_policy", "")).strip().upper() == "ATOM_SLRU":
+    policy = str(getattr(cfg, "cache_policy", "")).strip().upper()
+    if policy in ("ATOM_SLRU", "ATOM_SLRU_PARK", "ATOM_LRU_PARK"):
         from atom.kv_transfer.offload.cache_policy import register_slru_policy
 
-        cfg.cache_policy = "ATOM_SLRU"
+        cfg.cache_policy = policy
         register_slru_policy()
     # cufile GDS has no NVMe-GDS hardware here and hangs on init; force off.
     if getattr(cfg, "use_gds", False):
