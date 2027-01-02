@@ -532,7 +532,9 @@ class ContextCap:
     def __init__(self, tokens: int = 0) -> None:
         self.tokens = tokens
         # The id of the waiting request that admission last stopped at. No early load
-        # starts behind it: once done it would go first, and take its room again.
+        # starts behind it: once done it can go first, and take its room again. It does
+        # where this one is short of a seat or of KV or still loads itself, and under
+        # ATOM_SCHED_SHORTEST_FIRST_AGE_S.
         self.held: int | None = None
 
     def fits(

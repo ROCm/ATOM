@@ -224,6 +224,9 @@ def load_wait_tradeoff(scheduler, loading: list) -> tuple[int, int]:
     forward no longer has to carry the loaded prefill, which hands them that
     capacity back; to first order the two cancel, so they are not counted.
 
+    The step limit (`ContextCap`) is not asked: a load whose request it leaves out
+    counts as a gain.
+
     Pure: no allocation, no collective, no state change. Best effort like the
     delayer's fill signal; a wrong count costs at most the bounded wait or one
     step of latency, never correctness.
