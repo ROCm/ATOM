@@ -597,13 +597,15 @@ class _ScatterEmulator:
                 target[row * pitch : row * pitch + row_bytes] = block
 
 
-def test_the_real_packed_transport_carries_the_plans(monkeypatch):
+@pytest.mark.parametrize("in_place", [False, True])
+def test_the_real_packed_transport_carries_the_plans(monkeypatch, in_place):
     """The real `PublicationGroup` and `PackedCopy` (Triton stubbed, both
     scatter kernels emulated from the uploaded arena) under scheduler churn
     with the real changed-row rule: `set_row_plan`, `plan_rows`,
     `_submit_planned` with its header and row map, and the plain `submit`
     restored after each planned publish. The destination equals the host
-    after every publish."""
+    after every publish. With `ATOM_UPLOAD_IN_PLACE` both kernels get the
+    host's arena, and nothing is copied."""
     from aiter_stub import atom_under_stubs
 
     from atom.utils import block_tables
@@ -612,6 +614,9 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch):
         packed_h2d = load("atom.utils.packed_h2d")
     monkeypatch.setattr(packed_h2d, "torch", _CpuTorch())
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
+    monkeypatch.setenv("ATOM_UPLOAD_IN_PLACE", str(int(in_place)))
+    waits = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: waits.append(1))
     columns, capacity = 96, 48
     table = CpuGpuBuffer(
         capacity, columns, dtype=torch.int32, device="cpu", pin_memory=False
@@ -630,6 +635,9 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch):
     packed, why = packed_h2d.PackedCopy.create(group.members, _PackedDevice())
     assert packed is not None, why
     assert packed.row_kernel is not None  # compiled when the group is created
+    assert (packed.device is packed.host) == in_place
+    # That compile launch reads the header, which the first publish rewrites.
+    assert len(waits) == in_place
     scatter.packed = packed
     group._backend, group.transport = packed, "packed"
     state = block_table_state(table)
@@ -667,6 +675,7 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch):
             table.gpu[:count].numpy(), table.np[:count], err_msg=str(step)
         )
     assert scatter.calls["planned"] and scatter.calls["plain"]
+    assert bool(packed.prefixes or packed.planned_prefixes) != in_place  # copies
 
 
 def test_a_pending_plan_is_withdrawn_when_the_tracking_stops():

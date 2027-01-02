@@ -6,8 +6,15 @@
 import pytest
 import torch
 
+from atom.utils import envs
 from atom.utils.h2d import PublicationError, PublicationOwner
 from tests.test_h2d_publication import _publish, buffer, setup
+
+
+@pytest.fixture(autouse=True, params=["0", "1"], ids=["copied", "in_place"])
+def _upload(request, monkeypatch):
+    """Every test with the arena copied to the device, and read where it is."""
+    monkeypatch.setenv("ATOM_UPLOAD_IN_PLACE", request.param)
 
 
 def test_mixed_bytes_padding_dynamic_counts_and_graph_replay():
@@ -74,6 +81,7 @@ def test_mixed_bytes_padding_dynamic_counts_and_graph_replay():
 def test_packed_arena_reuse_and_atomic_validation():
     owner, a, b, _, _, group = setup("cuda", shape=(1031,))
     assert group.use_packed() == "packed"
+    assert group._backend.device.is_cuda != envs.ATOM_UPLOAD_IN_PLACE
     owner.begin()
     _publish(group, (1031, 1031))
     owner.finish()

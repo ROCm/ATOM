@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""Pack metadata into one pinned arena, upload once, scatter to stable addresses."""
+"""Pack metadata into one pinned arena, upload once, scatter to stable addresses.
+Under ATOM_UPLOAD_IN_PLACE the scatter reads the arena where it is, not an upload."""
 
 import numpy as np
 import torch
 import triton
 import triton.language as tl
 
+from atom.utils import envs
 from atom.utils.h2d import gather_rows
 
 _WORDS = 1024
@@ -136,7 +138,14 @@ class PackedCopy:
         result.host = torch.empty(
             capacity, dtype=torch.uint8, device="cpu", pin_memory=True
         )
-        result.device = torch.empty(capacity, dtype=torch.uint8, device=device)
+        # In place the GPU reads the host's arena until the scatter ends, not only until
+        # a copy of it has: the owner's completion has to cover the scatter.
+        result.in_place = envs.ATOM_UPLOAD_IN_PLACE
+        result.device = (
+            result.host
+            if result.in_place
+            else torch.empty(capacity, dtype=torch.uint8, device=device)
+        )
         result.header = result.host[: result.header_bytes].view(torch.int64).numpy()
         result.payload = memoryview(result.host.numpy())
         # Byte views avoid typed copies canonicalizing bool or casting BF16.
@@ -203,6 +212,8 @@ class PackedCopy:
                 WORDS=_WORDS,
                 num_warps=8,
             )
+            if result.in_place:  # the first publish rewrites what this launch reads
+                torch.cuda.synchronize()
         return result, None
 
     def submit(self, counts):
@@ -223,14 +234,15 @@ class PackedCopy:
                 self.payload[offset : offset + length] = self.sources[i][:length]
                 offset += -(-length // 16) * 16
                 largest = max(largest, length)
-        prefix = self.prefixes.get(offset)
-        if prefix is None:
-            prefix = self.host[:offset], self.device[:offset]
-            if len(self.prefixes) == 4:
-                del self.prefixes[next(iter(self.prefixes))]
-            self.prefixes[offset] = prefix
-        # Header and payload share this single asynchronous H2D.
-        prefix[1].copy_(prefix[0], non_blocking=True)
+        if not self.in_place:
+            prefix = self.prefixes.get(offset)
+            if prefix is None:
+                prefix = self.host[:offset], self.device[:offset]
+                if len(self.prefixes) == 4:
+                    del self.prefixes[next(iter(self.prefixes))]
+                self.prefixes[offset] = prefix
+            # Header and payload share this single asynchronous H2D.
+            prefix[1].copy_(prefix[0], non_blocking=True)
         grid = (len(self.members), -(-largest // _PROGRAM_BYTES), 1)
         if self.kernel is None:
             self.kernel = self.launch[grid](
@@ -300,15 +312,18 @@ class PackedCopy:
                 self.payload[offset : offset + length] = self.sources[i][:length]
                 offset += _pad16(length)
                 largest = max(largest, length)
-        # Plan sizes vary step to step: round the DMA up to a few cached sizes.
-        offset = min(-(-offset // _PLANNED_DMA_STEP) * _PLANNED_DMA_STEP, self.capacity)
-        prefix = self.planned_prefixes.get(offset)
-        if prefix is None:
-            prefix = self.host[:offset], self.device[:offset]
-            if len(self.planned_prefixes) == _PLANNED_PREFIX_CACHE:
-                del self.planned_prefixes[next(iter(self.planned_prefixes))]
-            self.planned_prefixes[offset] = prefix
-        prefix[1].copy_(prefix[0], non_blocking=True)
+        if not self.in_place:
+            # Plan sizes vary step to step: round the DMA up to a few cached sizes.
+            offset = min(
+                -(-offset // _PLANNED_DMA_STEP) * _PLANNED_DMA_STEP, self.capacity
+            )
+            prefix = self.planned_prefixes.get(offset)
+            if prefix is None:
+                prefix = self.host[:offset], self.device[:offset]
+                if len(self.planned_prefixes) == _PLANNED_PREFIX_CACHE:
+                    del self.planned_prefixes[next(iter(self.planned_prefixes))]
+                self.planned_prefixes[offset] = prefix
+            prefix[1].copy_(prefix[0], non_blocking=True)
         grid = (len(self.members), -(-largest // _PROGRAM_BYTES), 1)
         if self.row_kernel is None:
             self.row_kernel = self.row_launch[grid](

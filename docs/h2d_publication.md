@@ -81,6 +81,9 @@ A deliberate second publication supplies a reason and acquires its source
 before rewriting it. Enqueue failures invalidate the owner and retain storage.
 
 The packed arena contains int64 offset/count pairs and byte payloads in one DMA.
+With `ATOM_UPLOAD_IN_PLACE=1` there is no DMA: the scatter reads the host's arena in
+place, so it stays borrowed until the scatter ends. The completion event is recorded
+behind the scatter either way.
 A producer may also hand a packed group a row plan for a two-dimensional `rows`
 member (`set_row_plan(buffer, RowPlan(rows, row_bytes))`, after `set_count`).
 That one publish then takes a separate path (`PackedCopy._submit_planned`):
