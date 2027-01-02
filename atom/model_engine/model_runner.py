@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from functools import partial, wraps
+from functools import cached_property, partial, wraps
 from typing import Any, ClassVar, NamedTuple
 
 import numpy as np
@@ -95,6 +95,7 @@ from atom.model_engine.output_transfer import (
     attach_host_mirror,
     host_mirror,
 )
+from atom.model_engine.output_words import OutputWords, output_words
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
@@ -1094,6 +1095,12 @@ class ModelRunner:
     def enforce_eager(self, value: bool) -> None:
         self._enforce_eager = value
         self.graphs_off = value
+
+    @cached_property
+    def _mirror_outputs(self) -> OutputWords | None:
+        """Gives outputs host mirrors by a launch behind them (True where it did), which
+        their queues then read in place of a copy; None: they are copied."""
+        return output_words(self.tokenID_processor)
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -4657,11 +4664,19 @@ class ModelRunner:
                 # One bit-preserving broadcast for scores, candidate IDs and ranks.
                 sampled_logprobs = get_tp_group().broadcast(sampled_logprobs, src=0)
 
-        # An overridden step's outputs are ready on its output stream, before
-        # the work it queued after them on this one.
-        self.forward_done_event.record(
-            None if self._served is None else self._served.output_stream
+        # Only copies wait for the event, and it holds up the next launch on its stream.
+        mirrored = (
+            self._mirror_outputs is not None
+            and self._served is None
+            and sampled_logprobs is None
+            and self._mirror_outputs(spec_counts, sampled_tokens)
         )
+        if not mirrored:
+            # An overridden step's outputs are ready on its output stream, before
+            # the work it queued after them on this one.
+            self.forward_done_event.record(
+                None if self._served is None else self._served.output_stream
+            )
         if (
             self._pp_last_async_out
             and not need_logprobs
@@ -5291,6 +5306,8 @@ class ModelRunner:
             # rows get full-width drafts until their first decode proposal.
             first = batch.total_seqs_num_prefill if batch.is_mixed else 0
             verify_scheduler.record_ell(batch.req_ids[first : batch.total_seqs_num])
+        if self._mirror_outputs is not None:
+            self._mirror_outputs(draft_token)
         return self.tokenID_processor.prepare_draft_ids(batch, draft_token)
 
     def start_capture_profiler(self):

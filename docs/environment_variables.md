@@ -609,6 +609,7 @@ that ever changes, so a fusion left inert by an unrecognised layout says so.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
+| **ATOM_OUTPUTS_BY_WORDS** | bool | 0 (false) | Deferred output with a drafter: one small launch stores a step's sampled ids and its accepted and rejected counts into coherent host memory, and another its drafts, each on the stream that made them (`atom/model_engine/output_words.py`); the host reads them once every word is there. Otherwise they are copied on another stream behind an event on theirs, and that event holds up the next launch there. Same values. A step with logprobs keeps the event and the copies for its ids and counts; one that a model ran whole (`StepOverrideModel`) is left as it is. No effect where output is not deferred, as under pipeline parallelism. Not measured on its own. Read once, at the first step. |
 | **ATOM_ENABLE_RELAXED_MTP** | bool | 0 (false) | Accept a draft token when it lands in the target's top 10 within 0.6 of the top logit, instead of requiring the argmax. Intended for quantized MTP heads, whose drafts are right about the region and wrong about the exact winner often enough that strict acceptance throws away usable tokens. Read once at `rejection_sampler` import, so it must be set before the server starts. |
 
 ## Structured output

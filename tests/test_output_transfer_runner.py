@@ -3,9 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Runner wiring only; storage and protocol tests do not require this import."""
 
+import ctypes
 import itertools
+import pickle
 import sys
 import weakref
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -108,6 +111,7 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         ),
         drafter=SimpleNamespace(lossless=None),
         forward_done_event=mock.Mock(),
+        _mirror_outputs=None,
         _served=None,
         _settle_outputs=None,
         structured_output=None,
@@ -1032,3 +1036,147 @@ def test_prepare_sampled_ids_reuses_token_and_logprob_slots_and_handles_undeferr
         batch([9], lp=True), dev_ids, mock.Mock(), dev_lp
     )
     assert u_ids == {9: (7,)} and u_lp == {9: [(-0.5, 1)]}
+
+
+class LateGpu:
+    """A stream that runs nothing before the host waits, and HIP's host memory."""
+
+    def __init__(self):
+        self.queue, self.launches, self.memory, self.error = [], 0, [], 0
+
+    def run(self, *_, **__):
+        while self.queue:
+            self.queue.pop(0)()
+
+    def hipHostMalloc(self, at, nbytes, flags):
+        assert flags.value == 0x40000000  # hipHostMallocCoherent
+        self.memory.append((ctypes.c_char * nbytes.value)())
+        at._obj.value = ctypes.addressof(self.memory[-1])
+        return self.error
+
+    def __getitem__(self, _grid):  # the kernel that stores the words
+        return self.launch
+
+    def launch(self, first, second, address, *layout, **_):
+        host = address["on the device"]  # HIP may map it at another than the host's
+
+        def store():
+            words = torch.cat((first.reshape(-1), second.reshape(-1)))[: layout[-1]]
+            ctypes.memmove(host, words.numpy().tobytes(), 4 * len(words))
+
+        self.queue.append(store)
+        self.launches += 1
+
+
+@pytest.fixture
+def late_gpu(monkeypatch, cpu_processor):
+    gpu, words = LateGpu(), sys.modules[runner_module.OutputWords.__module__]
+    clock = SimpleNamespace(sleep=gpu.run, monotonic=itertools.count().__next__)
+    monkeypatch.setenv("ATOM_OUTPUTS_BY_WORDS", "1")
+    monkeypatch.setattr(words, "time", clock)
+    monkeypatch.setattr(words, "_store_words_kernel", gpu)
+    monkeypatch.setattr(words, "hip_runtime", lambda: gpu)
+    monkeypatch.setattr(words, "device_address", lambda host: {"on the device": host})
+    monkeypatch.setattr(runner_module, "get_tp_group", lambda: mock.Mock(world_size=1))
+    monkeypatch.setattr(runner_module, "get_forward_context", mock.MagicMock())
+    cpu_processor.is_deferred_out = cpu_processor.use_spec = True
+    cpu_processor.input_ids = SimpleNamespace(gpu=torch.zeros(2))
+    return gpu
+
+
+def _verify_steps(processor, gpu, steps, dtype, any_logprobs=False, served=None):
+    """Verify the requests of each of ``steps``, all in the same buffers: the runner, and
+    what each step hands out."""
+    processor.async_copy_stream = mock.Mock(wait_stream=gpu.run)
+    processor.clean()
+    ids, status = torch.zeros(4, 3, dtype=dtype), torch.zeros(3, 4).int()
+    drafts = torch.zeros(4, 3).int()
+
+    def propose(**_):
+        gpu.queue.append(partial(drafts[:n, 1:].copy_, values[:, :2] + 5000))
+        return drafts[:n, 1:]
+
+    runner = object.__new__(runner_module.ModelRunner)
+    runner.tokenID_processor, runner._served = processor, served
+    if served:
+        served.verify_outputs = lambda n: (ids[:n], status[:, :n])
+    runner.forward_done_event = mock.Mock(wait=gpu.run)
+    runner.verify_head = mock.Mock(ids_agree=True)
+    runner.structured_output, runner.attn_metadata_builder = None, mock.Mock()
+    runner.drafter = mock.Mock(spec=runner_module.Drafter, propose=propose)
+    runner.drafter.verify_scheduler = runner.drafter.context_kv_only = None
+    outs = []
+    for step, req_ids in enumerate(steps):
+        counts = processor.recv_spec_status()  # as `prepare_model` takes them
+        processor.prev_rejected_num, processor.prev_bonus_num = counts
+        n, requests = len(req_ids), torch.tensor(req_ids).long().view(-1, 1)
+        bonus = (requests + step) % 3
+        values = requests * 10 + step * 100 + torch.arange(3)
+        values[torch.arange(3) > bonus] = -1
+        gpu.queue.append(partial(ids[:n].copy_, values))
+        counts = torch.cat((bonus.T, 2 - bonus.T))
+        gpu.queue.append(partial(status[:2, :n].copy_, counts))
+        batch = mock.Mock(spec=[], req_ids=req_ids, total_seqs_num=n, num_spec_step=2)
+        batch.is_mixed = batch.structured_requests = batch.required_channel = None
+        batch.next_token_ids = batch.logprob_rows = batch.return_logprobs = None
+        batch.any_logprobs = any_logprobs
+        sampling = runner_module._step_sampling(batch, None, None, None, True, False)
+        verify = None if served else mock.Mock(token_ids=ids, spec_status=status)
+        outs.append(runner.postprocess(batch, sampling, (verify, None), ids))
+    return runner, outs
+
+
+def test_outputs_by_words_are_the_copied_ones(monkeypatch, cpu_processor, late_gpu):
+    steps = [[7, 8], [8, 7], [8], [8, 9, 5, 6], [9, 8], [9]]
+    runner, outs = _verify_steps(cpu_processor, late_gpu, steps, torch.int32)
+    cpu_processor._wait_for_pending_copies()
+    assert late_gpu.launches == 2 * len(steps)  # a verify's ids and counts in one
+    assert not runner.forward_done_event.mock_calls
+    assert not cpu_processor.async_copy_stream.mock_calls
+    # no room was lost, and few were needed
+    assert len(late_gpu.memory) == len(runner._mirror_outputs.free) < 5
+    monkeypatch.delenv("ATOM_OUTPUTS_BY_WORDS")
+    runner, copied = _verify_steps(cpu_processor, late_gpu, steps, torch.int32)
+    assert runner.forward_done_event.record.call_count == len(steps)
+    assert list(map(pickle.dumps, outs)) == list(map(pickle.dumps, copied))
+    assert outs[3].token_ids == [(280, 281)] and outs[3].num_rejected == [1]
+
+
+@pytest.mark.parametrize(
+    "why", ["undeferred", "no drafter", "no requests", "served", "logprobs", "int64"]
+)
+def test_outputs_that_are_copied_wait_for_the_event(
+    monkeypatch, cpu_processor, late_gpu, why
+):
+    for name in ("gather_token_logprobs", "pack_token_logprobs"):
+        monkeypatch.setattr(runner_module, name, lambda *a, **k: torch.zeros(2, 1))
+    cpu_processor.is_deferred_out = why != "undeferred"
+    cpu_processor.use_spec = why != "no drafter"
+    stream = "its own" if why == "served" else None
+    runner, _ = _verify_steps(
+        cpu_processor,
+        late_gpu,
+        [[] if why == "no requests" else [7, 8]],
+        torch.int64 if why == "int64" else torch.int32,
+        any_logprobs=why == "logprobs",
+        served=stream and SimpleNamespace(output_stream=stream),
+    )
+    runner.forward_done_event.record.assert_called_once_with(stream)
+    # the last three leave the drafts to a launch
+    assert late_gpu.launches == (why in ("served", "logprobs", "int64"))
+
+
+def test_rows_that_fit_are_mirrored_and_lost_words_raise(monkeypatch, late_gpu):
+    stream = mock.Mock(query=mock.Mock(side_effect=[False, True]))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    mirror, rows = runner_module.OutputWords(6), torch.zeros(3, 2).int()
+    assert not mirror(rows.t()) and not mirror(rows, rows[:1]) and not late_gpu.launches
+    column = rows.view(1, 6)[:, :3].t()  # single drafts: any stride will do
+    assert mirror(column)
+    late_gpu.queue.clear()
+    with pytest.raises(RuntimeError, match="without storing"):
+        runner_module.host_mirror(column)[1].synchronize()
+    assert stream.query.call_count == 2
+    mirror.free, late_gpu.error = [], 2  # out of memory
+    with pytest.raises(RuntimeError, match="hipHostMalloc"):
+        mirror(column)
