@@ -26,6 +26,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from aiter_stub import atom_without_aiter
 
+from atom.model_ops.lora import LoRAConfig
 from atom.models.deepseek_v41.mono import hi_gate
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils import envs
@@ -700,6 +701,7 @@ def _v41_atom_config(**overrides):
         "enable_tbo": False,
         "enable_tbo_decode": False,
         "eplb_enable": False,
+        "lora_config": None,
         "compilation_config": SimpleNamespace(level=0, cudagraph_mode=mode),
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
@@ -752,6 +754,13 @@ def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypa
         monkeypatch.setattr(v41, "_takes_weight_updates", lambda c: True)
         config = _v41_atom_config(sleep_keeps_memory_resident=True, enforce_eager=False)
         assert v41.config_refusal(config) is None
+        # the kernels read no adapter
+        config = _v41_atom_config(
+            sleep_keeps_memory_resident=True,
+            enforce_eager=False,
+            lora_config=LoRAConfig(rank=16, alpha=32),
+        )
+        assert v41.config_refusal(config) == "LoRA adapters"
         # a runner whose sleep would move what mono binds keeps mono off
         assert "sleep_keeps_memory_resident" in v41.config_refusal(_v41_atom_config())
         # the shared refusal itself stands for a model that does not audit

@@ -253,6 +253,20 @@ def test_a_worker_advertises_only_the_memory_sleep_can_free():
         assert ("kv_release" in report["features"]) is not refused
 
 
+def test_a_worker_synced_in_part_withholds_the_weight_release_and_fp8_updates():
+    """Asked before a joint sleep preempts anything. Its sync still runs, and
+    refuses every weight of its base, the FP8 ones a sync would requantize too."""
+    from atom.model_ops.lora import AdapterSync
+
+    runner = _Runner(fp8=True)
+    assert "fp8_weight_update" in runner.get_worker_capabilities()["features"]
+    runner.model.partial_sync = AdapterSync()
+    report = runner.get_worker_capabilities()
+    assert {"weight_reload", "kv_release"} <= set(report["features"])
+    assert "LoRA adapters" in report["unavailable"]["weight_release"]
+    assert "fp8_weight_update" not in report["features"]
+
+
 def test_the_report_is_plain_data():
     """It crosses the worker boundary, so it must not require both sides to
     share a class definition."""

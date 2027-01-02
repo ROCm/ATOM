@@ -18,7 +18,12 @@ import torch
 from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 from torch import nn
 
-from atom.config import Config, local_device_index, set_current_atom_config
+from atom.config import (
+    Config,
+    local_device_index,
+    model_options,
+    set_current_atom_config,
+)
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.distributed.simulated_tp import apply_simulated_tp, reject_simulated_tp
 from atom.distributed.ulysses_sp import check_aiter_sp_api, sp_is_enabled
@@ -152,9 +157,14 @@ def build_model(config: Config, model_class: type, device: torch.device) -> nn.M
     """Construct the model on ``device``, without its weights."""
     torch.set_default_device(device)
     try:
-        return model_class(config)
+        model = model_class(config)
     finally:
         torch.set_default_device(None)
+    for option in model_options(config):
+        refusal = option.refusal(model)
+        if refusal is not None:
+            raise ValueError(refusal)
+    return model
 
 
 def load_weights(model: nn.Module, config: Config, units=None) -> set[str]:

@@ -59,6 +59,19 @@ def kv_release_refusal(runner) -> str | None:
     return runner.attn_metadata_builder.kv_release_refusal
 
 
+def weight_release_refusal(runner) -> str | None:
+    """Why *runner* must refuse a weight release before it touches storage. A
+    sleep that keeps the weights resident releases none."""
+    partial = getattr(runner.model, "partial_sync", None)
+    if partial is None or sleep_keeps_memory_resident(runner):
+        return None
+    return (
+        f"it would free what a weight sync rewrites, this model's {partial.writes} "
+        f"alone, and leave the base in place. Keep the weights resident "
+        f"(Config.sleep_keeps_memory_resident, with CUDA graphs)"
+    )
+
+
 def release_cudagraphs(runner) -> None:
     """Drop every captured graph *runner* holds, and mark them for recapture.
 
@@ -233,6 +246,11 @@ class MemoryManagerMixin:
             reason = kv_release_refusal(self)
             if reason is not None:
                 raise RuntimeError(f"cannot release KV memory: {reason}")
+
+        if "weights" in tags:
+            reason = weight_release_refusal(self)
+            if reason is not None:
+                raise RuntimeError(f"cannot release the weights: {reason}")
 
         # Synchronize ALL GPU streams before releasing memory to prevent
         # use-after-free: the tokenIDProcessor.async_copy_stream may have

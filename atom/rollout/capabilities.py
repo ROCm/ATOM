@@ -24,7 +24,11 @@ from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_METHODS,
     WeightReloadRefused,
 )
-from atom.rollout.memory_manager import kv_release_refusal, sleep_keeps_memory_resident
+from atom.rollout.memory_manager import (
+    kv_release_refusal,
+    sleep_keeps_memory_resident,
+    weight_release_refusal,
+)
 
 logger = logging.getLogger("atom")
 
@@ -88,7 +92,10 @@ class CapabilityProviderMixin:
         # sleep that discards weights needs a way to rewrite them on wake.
         if not sleep_keeps_memory_resident(self):
             report(KV_RELEASE_FEATURE, kv_release_refusal(self))
-            report(WEIGHT_RELEASE_FEATURE, reload_refusal)
+            report(
+                WEIGHT_RELEASE_FEATURE,
+                reload_refusal or weight_release_refusal(self),
+            )
 
         config = getattr(self, "config", None)
         parallel = getattr(config, "parallel_config", None)
@@ -127,8 +134,11 @@ class CapabilityProviderMixin:
         Asked of the weights, through the updater's own test
         (``_requantized_on_sync``, which the refusal before a sync and the
         expert writes read too), not of whether that test exists: every
-        RLHFModelRunner inherits it, quantised or not.
+        RLHFModelRunner inherits it, quantised or not. A model a sync writes
+        in part (``partial_sync``) takes no base weight, FP8 or not.
         """
+        if getattr(getattr(self, "model", None), "partial_sync", None) is not None:
+            return False
         requantized = getattr(self, "_requantized_on_sync", None)
         modules = getattr(getattr(self, "model", None), "modules", None)
         if not callable(requantized) or not callable(modules):

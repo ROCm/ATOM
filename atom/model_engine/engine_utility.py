@@ -124,7 +124,8 @@ def is_checkpoint_format_update(cmd: str, args: dict) -> bool:
 
 def weight_sync_feature(cmd: str, args: dict) -> str:
     """The capability the runners need to take the update *cmd*: an RDMA
-    stream, a checkpoint-format IPC bucket, or else a full-precision reload."""
+    stream, a checkpoint-format IPC bucket, or else a full-precision reload
+    (of its adapters alone, for a model with LoRA adapters)."""
     if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
         return RDMA_WEIGHT_RECEIVE_FEATURE
     if is_checkpoint_format_update(cmd, args):
@@ -395,8 +396,8 @@ class EngineUtilityHandler:
         The fence goes up with a sync's first update and comes down at its
         FINISH. After a sync failed or was abandoned the weights are not whole
         (``engine._rl_weights_inconsistent``), and then the runners refuse to
-        complete a sync that leaves any parameter as it was, so only one that
-        rewrites them all takes the fence down.
+        complete a sync that leaves any parameter the model takes in one as it
+        was, so only one that rewrites them all takes the fence down.
         """
         if not engine._has_pending_utility:
             return
