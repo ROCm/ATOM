@@ -8,12 +8,16 @@
 //! context is built (`policies::KvTiers`), and `effective_cached` is the one score of the
 //! two. Another tier is a field of each, and its term in the score.
 //!
-//! Two policies read the tiers, and not alike:
-//! - `cache_aware` routes by the weighted score, `effective_cached`: the device tokens,
-//!   the tokens the engine will copy in from its share group at `--kv-share-weight`, and
-//!   the tokens it will load from its store at `--kv-storage-weight`.
-//! - `agentic` reads the device component alone (`TieredHit::device`, from the index):
-//!   neither weight changes where it places a request.
+//! Two policies read the tiers by the weighted score, `effective_cached`, and not alike:
+//! - `cache_aware` holds the score's share of the prompt against `cache_threshold`: the
+//!   device tokens, the tokens the engine will copy in from its share group at
+//!   `--kv-share-weight`, and the tokens it will load from its store at
+//!   `--kv-storage-weight`.
+//! - `agentic` credits a worker the score in its cost, to the nearest token, with its
+//!   share group counting for nothing: `--kv-share-weight` does not change where it
+//!   places a request. It charges the worker it selects what that one computes by the
+//!   router's count: the prompt less the tokens of the tiers it counts
+//!   (`TieredHit::cached`).
 
 /// What the router knows of a prompt's leading tokens at one worker, by the tier its
 /// engine will take them from. Each tier holds the tokens past those of the tiers before
@@ -28,7 +32,9 @@ pub(crate) struct TieredHit {
     /// pools of its share group: the blocks the other pools hold in a row past its own,
     /// and the blocks of its own that follow them.
     pub shared: u32,
-    /// The tokens its engine will load from the store it reads. A store that counts for
+    /// The tokens its engine will load from the store it reads, by the router's one rule
+    /// over the chunks the store holds: an engine that resumes only at a boundary of its
+    /// own (a sliding-window tail, a per-request state) loads less. A store that counts for
     /// nothing is not asked, and this is `Some(0)` whatever it holds; None when the store
     /// was asked and did not answer.
     pub stored: Option<u32>,
