@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use super::{
     session_affinity::SessionAffinityScope, AgenticConfig, AgenticCost, AgenticPolicy,
-    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, DpStickyMigration, LeastLoadPolicy,
-    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
-    RoundRobinPolicy, SessionAffinityPolicy,
+    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, DpStickyMigration, KvAwarePolicy,
+    LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy,
+    RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
 };
 use crate::config::{PolicyConfig, SessionSettings};
 
@@ -94,6 +94,7 @@ impl PolicyFactory {
                 eviction_interval_secs: *eviction_interval_secs,
                 max_tree_size: *max_tree_size,
             })),
+            PolicyConfig::KvAware(cost) => Arc::new(KvAwarePolicy::new(*cost)),
             PolicyConfig::LeastLoad {
                 request_token_equivalent,
                 order,
@@ -125,6 +126,7 @@ impl PolicyFactory {
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
             "agentic" => Some(Arc::new(AgenticPolicy::default())),
+            "kv_aware" | "kvaware" => Some(Arc::new(KvAwarePolicy::default())),
             // No least_load: it places PD decode only (`config::policy_pools`), and the
             // worker-label path refuses it before reaching here.
             _ => None,
@@ -327,6 +329,7 @@ mod tests {
                     max_tree_size: 500,
                 },
             ),
+            ("kv_aware", PolicyConfig::KvAware(Default::default())),
             (
                 "least_load",
                 PolicyConfig::LeastLoad {
@@ -367,6 +370,7 @@ mod tests {
             ("prefixhash", "prefix_hash"),
             ("agentic", "agentic"),
             ("Agentic", "agentic"),
+            ("kv_aware", "kv_aware"),
         ];
 
         for (input, expected_name) in cases {

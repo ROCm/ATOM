@@ -732,6 +732,13 @@ pub enum PolicyConfig {
         max_tree_size: usize,
     },
 
+    /// Lowest cost of Dynamo's default KV router, in tokens: the prefill queued on the
+    /// worker plus the prompt, less a credit for the tokens its engine holds by the KV
+    /// tiers (`--kv-events`, which it needs; `--kv-share-weight`, `--kv-storage-weight`),
+    /// plus a charge per in-flight request. Prefill and regular pools only.
+    #[serde(rename = "kv_aware")]
+    KvAware(crate::policies::KvAwareCost),
+
     /// Lowest outstanding decode load at `url@rank`. By `order`: the prompt tokens
     /// charged to its decode plus one request-equivalent per in-flight request, or
     /// in-flight requests first and those tokens among equal counts.
@@ -808,6 +815,7 @@ impl PolicyConfig {
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
             PolicyConfig::Agentic { .. } => "agentic",
+            PolicyConfig::KvAware(_) => "kv_aware",
             PolicyConfig::LeastLoad { .. } => "least_load",
         }
     }
@@ -823,8 +831,9 @@ impl PolicyConfig {
 /// path both read it.
 pub fn policy_pools(name: &str) -> (&'static [&'static str], &'static str) {
     match name {
-        // Decode has no prefill charge, so agentic would pin long sessions to it.
-        "agentic" => (&["regular", "prefill", "encode"], "places prefill only"),
+        // Decode has no prefill charge, so agentic would pin long sessions to it, and
+        // kv_aware would place it by in-flight requests alone.
+        "agentic" | "kv_aware" => (&["regular", "prefill", "encode"], "places prefill only"),
         // Its cost is the PD decode charge, which no other pool carries.
         "least_load" => (&["decode"], "places PD decode only"),
         _ => (&["regular", "prefill", "decode", "encode"], ""),

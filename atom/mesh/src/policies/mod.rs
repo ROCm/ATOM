@@ -13,6 +13,7 @@ mod agentic;
 mod cache_aware;
 mod dp_sticky;
 mod factory;
+mod kv_aware;
 mod least_load;
 mod power_of_two;
 mod prefix_hash;
@@ -27,6 +28,7 @@ pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
 pub use dp_sticky::{DpStickyConfig, DpStickyMigration};
 pub use factory::PolicyFactory;
+pub use kv_aware::{KvAwareCost, KvAwarePolicy};
 pub use least_load::LeastLoadPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
@@ -61,7 +63,8 @@ pub struct RouteDecision {
     /// cached tokens its response reports. `cache_aware`'s tree branches set it only
     /// when the selected worker is the best candidate, its KV event branch unless the
     /// store the worker loads from does not answer; `agentic` sets it when it knows the
-    /// selected worker's hit; other policies leave it None.
+    /// selected worker's hit, and `kv_aware` unless that store does not answer; other
+    /// policies leave it None.
     pub estimated_hit_ratio: Option<f64>,
     /// Prompt tokens the selected worker still has to prefill, for policies that
     /// estimate its cache reuse. `None` charges the whole prompt.
@@ -194,8 +197,8 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// The registry calls this when the router's context is built, for a policy it takes
     /// after that, and again each time it gives a policy it already holds to a new model.
     /// So it can be called more than once on the same policy, always with the router's one
-    /// set of tiers, and the first call stands: `cache_aware` and `agentic` keep what
-    /// they took from it and ignore the later ones.
+    /// set of tiers, and the first call stands: `cache_aware`, `agentic` and `kv_aware`
+    /// keep what they took from it and ignore the later ones.
     fn set_kv_tiers(&self, _tiers: &KvTiers) {
         // Default: no-op for policies that do not place by the KV tiers
     }

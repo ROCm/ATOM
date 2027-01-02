@@ -10,6 +10,7 @@ use crate::{
     },
     core::ConnectionMode,
     observability::metrics::PrometheusConfig,
+    policies::KvAwareCost,
     server::{ServerConfig, ServerTlsConfig},
 };
 
@@ -232,7 +233,7 @@ pub struct CliArgs {
     #[arg(
         long,
         default_value = "cache_aware",
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "kv_aware", "least_load"],
         help_heading = "Routing Policy"
     )]
     pub policy: String,
@@ -269,6 +270,29 @@ pub struct CliArgs {
     /// charge per in-flight request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
     #[arg(long, default_value_t = crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
+
+    /// kv_aware: what a token the worker's device cache holds (`--kv-events`) takes off
+    /// the prefill the worker is costed
+    #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
+    pub kv_aware_overlap_credit: f64,
+
+    /// kv_aware: how fast that credit fades on a worker with more prefill queued than
+    /// the least loaded candidate; 0 never fades it
+    #[arg(long, default_value_t = 0.0, help_heading = "Routing Policy")]
+    pub kv_aware_overlap_credit_decay: f64,
+
+    /// kv_aware: what a token left to prefill costs
+    #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
+    pub kv_aware_prefill_load_scale: f64,
+
+    /// kv_aware: tokens charged per in-flight request
+    #[arg(long, default_value_t = 0.0, help_heading = "Routing Policy")]
+    pub kv_aware_request_tokens: f64,
+
+    /// kv_aware: 0 places on the lowest cost; above 0, on a softmax sample of the costs
+    /// over their range, the flatter the higher it is
+    #[arg(long, default_value_t = 0.0, help_heading = "Routing Policy")]
+    pub kv_aware_temperature: f64,
 
     /// dp_sticky in a prefill pool: move an established session that was not placed on
     /// its parent's worker, at its next request, to the least-loaded worker when its
@@ -409,7 +433,7 @@ pub struct CliArgs {
     /// Specific policy for prefill nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "kv_aware", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub prefill_policy: Option<String>,
@@ -417,7 +441,7 @@ pub struct CliArgs {
     /// Specific policy for decode nodes in PD mode
     #[arg(
         long,
-        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "least_load"],
+        value_parser = ["random", "round_robin", "dp_sticky", "cache_aware", "power_of_two", "prefix_hash", "agentic", "kv_aware", "least_load"],
         help_heading = "PD Disaggregation"
     )]
     pub decode_policy: Option<String>,
@@ -733,6 +757,13 @@ impl CliArgs {
                 eviction_interval_secs: self.eviction_interval,
                 max_tree_size: self.max_tree_size,
             },
+            "kv_aware" => PolicyConfig::KvAware(KvAwareCost {
+                overlap_credit: self.kv_aware_overlap_credit,
+                overlap_credit_decay: self.kv_aware_overlap_credit_decay,
+                prefill_load_scale: self.kv_aware_prefill_load_scale,
+                request_tokens: self.kv_aware_request_tokens,
+                temperature: self.kv_aware_temperature,
+            }),
             "least_load" => PolicyConfig::LeastLoad {
                 request_token_equivalent: self.agentic_request_token_equivalent,
                 order: self.least_load_order,
@@ -1552,6 +1583,21 @@ mod tests {
     }
 
     #[test]
+    fn cli_gives_kv_aware_its_weights() {
+        let flags = "atomesh --pd-disaggregation --prefill-policy kv_aware --kv-events \
+                     --kv-aware-overlap-credit-decay 0.5 --kv-aware-temperature 0.2";
+        let cli = Cli::try_parse_from(flags.split_whitespace());
+        let args = cli.expect("kv_aware is a prefill policy").router_args;
+        let expected = KvAwareCost {
+            overlap_credit_decay: 0.5,
+            temperature: 0.2,
+            ..KvAwareCost::default()
+        };
+        let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
+        assert!(matches!(parsed, PolicyConfig::KvAware(cost) if cost == expected));
+    }
+
+    #[test]
     fn cli_gives_least_load_its_order() {
         let flags = "atomesh --pd-disaggregation --decode-policy least_load";
         let args = Cli::try_parse_from(flags.split_whitespace())
@@ -1604,6 +1650,11 @@ impl Default for CliArgs {
             prefix_token_count: 256,
             prefix_hash_load_factor: 1.25,
             agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            kv_aware_overlap_credit: 1.0,
+            kv_aware_overlap_credit_decay: 0.0,
+            kv_aware_prefill_load_scale: 1.0,
+            kv_aware_request_tokens: 0.0,
+            kv_aware_temperature: 0.0,
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
             least_load_order: LeastLoadOrder::Tokens,
