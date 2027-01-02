@@ -437,6 +437,18 @@ impl MeshMetrics {
         gauge!(names::MANUAL_POLICY_CACHE_ENTRIES).set(count as f64);
     }
 
+    /// Record one session-affinity decision.
+    /// `result` is hit, new, rebind, expired, inherit or rebalance.
+    /// `scope` is the pool, so the PD tables stay separate.
+    pub fn record_session_affinity(result: &'static str, scope: &'static str) {
+        counter!(
+            names::SESSION_AFFINITY_TOTAL,
+            "result" => result,
+            "scope" => scope
+        )
+        .increment(1);
+    }
+
     /// Add a session table's change in bindings to its scope's total.
     pub fn add_session_affinity_entries(scope: &'static str, delta: f64) {
         gauge!(names::SESSION_AFFINITY_ENTRIES, "scope" => scope).increment(delta);
