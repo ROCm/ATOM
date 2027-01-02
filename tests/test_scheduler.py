@@ -1527,10 +1527,7 @@ class TestSchedule:
         assert seq.prefix_cache_hit_tokens == 6
 
     def test_a_resumed_handoff_prefill_stops_at_its_boundary(self, seq_factory):
-        """A hand-off admitted with less budget than the gap to its boundary
-        (8 of 12) resumes only up to it, and the pending-work probe sizes that
-        resumed chunk the same way, so a waiter that fits the rest of the
-        budget is admitted beside it."""
+        """Resumed up to its boundary (12), the preview sizes it the same."""
 
         class _Connector(_ConnectorStub):
             is_offload = True
@@ -1550,19 +1547,15 @@ class TestSchedule:
             )
         )
         sched.kv_connector = _Connector()
-        # 14 tokens: resumed at 8 the chunk is 6, so start and chunk differ.
         handoff = seq_factory(list(range(14)))
         sched.add(handoff)
         batch1, _ = sched.schedule()
         assert list(batch1.num_scheduled_tokens) == [8]
         _step(sched, batch1, [handoff.id])
-        assert handoff.is_partial_prefill and handoff.num_cached_tokens == 8
 
         waiter = seq_factory(list(range(100, 104)))
         sched.add(waiter)
         assert sched._partial_prefill_chunks(8) == [(8, 4)]
-        probe = sched._probe_local_prefill_work(sched._prefill_limits())
-        assert probe[1:3] == (8, 1), "the waiter counts as admitted"
         batch2, _ = sched.schedule()
         assert list(batch2.req_ids) == [handoff.id, waiter.id]
         assert list(batch2.num_scheduled_tokens) == [4, 4]

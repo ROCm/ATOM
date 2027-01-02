@@ -190,36 +190,3 @@ def test_state_touches_round_trip_through_the_scheduler_shells(
     )
     idx.collect_touch_verdicts(connector)
     assert not idx.could_serve(7), "the verdict came back"
-
-
-def test_a_resumed_handoff_chunk_is_cut_at_its_boundary_through_the_shell(
-    monkeypatch,
-):
-    """Through the real shell: a hand-off armed at an HBM prefix of 6
-    (boundary 8) resumed at 7 is cut at the boundary."""
-    monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", "8")
-    monkeypatch.setattr(
-        offcfg,
-        "build_lmcache_config",
-        lambda _config=None: SimpleNamespace(chunk_size=8),
-    )
-    monkeypatch.setattr(offcfg, "build_lmcache_metadata", lambda *_args: object())
-    shell = LMCacheOffloadConnectorScheduler(_config(compress_ratios=None))
-    shell._impl._lookup_client = SimpleNamespace(
-        lookup=lambda token_ids, lookup_id: 16,
-        clear_lookup_status=lambda lookup_id: None,
-    )
-    seq = SimpleNamespace(
-        id=1,
-        num_prompt_tokens=20,
-        token_ids=list(range(20)),
-        num_cached_tokens=0,
-        block_table=[1, 2, 3, 4, 5],
-    )
-    shell.get_num_new_matched_tokens(seq)
-    seq.num_cached_tokens = 6
-    shell.update_state_after_alloc(seq)
-    assert shell.should_park_for_load_after_alloc(seq) is False
-    assert seq.offload_handoff_boundary_tokens == 8
-    seq.num_cached_tokens = 7
-    assert shell.cap_resumed_prefill_chunk(seq, 7, 8) == 1

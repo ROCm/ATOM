@@ -895,11 +895,7 @@ def test_engine_gates_a_prefetched_answer_while_every_restore_slot_is_taken(
 
 def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatch):
     """A hand-off reserves its load after admission, so `lookup_pending` never
-    weighed it: three of them must not dispatch past the two restore slots.
-
-    A resumed hand-off chunk is cut at its boundary (8), but not once the
-    prefill reached it: the third hand-off, still armed for want of a slot,
-    keeps prefilling rather than getting a 0-token chunk."""
+    weighed it: three of them must not dispatch past the two restore slots."""
     scheduler, _, _ = make_scheduler(monkeypatch)
     seqs = [sequence(1 + i, computed=0, token_offset=100 * i) for i in range(3)]
     for seq in seqs:
@@ -922,6 +918,7 @@ def test_unaligned_hbm_handoffs_do_not_reserve_past_the_restore_slots(monkeypatc
     assert scheduler._handoff_loads == {"3"}
     assert scheduler.should_park_partial_prefill_for_load(seqs[2]) is False
     assert scheduler.cap_resumed_prefill_chunk(seqs[2], 8, 8) == 8
+    assert scheduler.cap_resumed_prefill_chunk(seqs[2], 4, 8) == 8
 
     assert scheduler.load_finished(first.load_operation)
     assert scheduler.should_park_partial_prefill_for_load(seqs[2]) is True

@@ -1240,9 +1240,7 @@ class OffloadSchedulerMixin(ABC):
         if load_spec is None:
             self._handoff_loads.discard(sid)
             return False
-        boundary = int(getattr(seq, "offload_handoff_boundary_tokens", 0) or 0)
-        hbm = int(getattr(seq, "num_cached_tokens", 0))
-        if boundary > 0 and hbm < boundary:
+        if self._handoff_chunk_limit(seq, seq.num_cached_tokens) is not None:
             return False
 
         should_load, reason, hbm, lmc, need, chunk = self._decide_load_after_alloc(
