@@ -12,7 +12,7 @@ Two interfaces, one per process that touches the pool:
                 and when the device has finished writing them.
 
 ATOM's own implementation (`block_pool.BlockPool` over a tensor this process
-allocates) is the default. A KV connector can provide both instead
+allocates) is the default. A KV connector can provide either or both instead
 (`KVConnectorBase.kv_pool_memory`, `KVConnectorSchedulerBase.make_block_pool`),
 e.g. `umbp_pool`, which hands the pool to MORI-UMBP so engine ranks share it
 (`atom/kv_transfer/pool`). `BlockManager` and `ModelRunner` only ever see the
@@ -173,6 +173,10 @@ class KVBlockPool(ABC):
         """`free` each of `block_ids`, in order."""
         for block_id in block_ids:
             self.free(block_id)
+
+    def free_leased(self, block_ids: Iterable[int]) -> None:
+        """Drop the share an offload save's lease held of each of `block_ids`."""
+        self.free_many(block_ids)
 
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod

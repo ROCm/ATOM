@@ -187,6 +187,12 @@ class StoreLookupBase(LookupClient):
             keys += [prefix + digest for digest in digests]
         return keys
 
+    def _rank_answers(self, answers: list[Any], chunks: int) -> list[list[Any]]:
+        """``answers``, per key of `_rank_keys` over ``chunks`` chunks, by rank."""
+        return [
+            answers[rank * chunks : (rank + 1) * chunks] for rank in range(self._world)
+        ]
+
     def _rank_prefixes(
         self, answers: list[Any], chunks: int
     ) -> tuple[list[int], list[int]]:
@@ -198,8 +204,7 @@ class StoreLookupBase(LookupClient):
         present (``bound``); they are equal when every key was answered.
         """
         held, bound = [], []
-        for rank in range(self._world):
-            shard = answers[rank * chunks : (rank + 1) * chunks]
+        for shard in self._rank_answers(answers, chunks):
             held.append(next((i for i, code in enumerate(shard) if code != 1), chunks))
             bound.append(next((i for i, code in enumerate(shard) if code == 0), chunks))
         return held, bound
@@ -345,6 +350,11 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         """
         if not super()._retry_or_retire_failed_save(operation):
             return False
+        self._pause_saves()
+        return True
+
+    def _pause_saves(self) -> None:
+        """No save for a while after one failed, longer after each in a row."""
         self._failed_saves_in_a_row += 1
         pause = min(
             _SAVE_RETRY_MAX_S,
@@ -353,7 +363,6 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         self._saves_paused_until = max(
             self._saves_paused_until, time.monotonic() + pause
         )
-        return True
 
     def _build_save_request(
         self,
@@ -371,7 +380,7 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
         the workers' source read deadline where the reclaim clock starts, on
         the same CLOCK_MONOTONIC (the reclaim stamps the save just after).
         """
-        hashes = prompt_chunk_hashes(seq, self.chunk_size)
+        hashes = self._save_chunk_hashes(seq)
         return LMCacheReqMeta(
             req_id=seq.id,
             token_ids=[],
@@ -383,6 +392,10 @@ class KVStoreOffloadScheduler(ChunkedOffloadSchedulerBase):
             dispatched_at=time.monotonic(),
             dispatch_clock=monotonic_clock_id(),
         )
+
+    def _save_chunk_hashes(self, seq: Any) -> bytes:
+        """Digests of the chunks the saves of ``seq`` store, from its first."""
+        return prompt_chunk_hashes(seq, self.chunk_size)
 
     def _build_load_request(
         self,

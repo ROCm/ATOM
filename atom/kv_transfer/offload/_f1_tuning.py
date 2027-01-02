@@ -16,7 +16,8 @@ cannot append a page (`blocked_by_pinned_save`).
 # that would push the total over it is held back (its watermark does not
 # advance, so it is emitted later or taken over by the late save of the
 # finished request). A single save larger than the whole budget is still
-# emitted, but only while nothing else is pinned.
+# emitted, but only while nothing else is pinned. Lazy saves have bounds of their own
+# instead (`mooncake_store.lazy_save`).
 SAVE_PIN_FRACTION = 0.20
 # A budget below this many blocks (16k tokens of 64) is meaningless: smaller
 # than one prefill chunk's save. It also keeps toy pools out of the rule.

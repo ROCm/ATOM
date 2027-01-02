@@ -135,6 +135,7 @@ Four rules carry the module:
 | `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks, worker metrics ports with prefill context parallelism or past 65535), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
 | `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over pinned host lanes for TCP or HBM lanes for RDMA), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/lazy_save.py` | `LazyMooncakeStoreScheduler` (`ATOM_STORE_LAZY_SAVE`): stores the chunks HBM is about to evict instead of each request's prompt, and starts a hit where HBM's ends. |
 | `mooncake_store/superseded_images.py` | `SupersededImages`: which state images the engine retires from the Store because a newer one of the same conversation is in it. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
@@ -583,6 +584,19 @@ reverse).
   fails, the request recomputes and saves the chunks into its own pool, once
   per prefix, never with another layout's bytes. Asking each rank's own pool
   needs the workers' NIC placement in the scheduler (a follow-up).
+- With `ATOM_STORE_LAZY_SAVE=1` (opt-in, default off) no request saves its own
+  prompt: the chunks closest to eviction are pinned, stored by an ordinary save
+  of the workers, and given back where they were. HBM evicts a prompt tail first,
+  so a hit is the run of chunks the Store holds from where HBM's ends. A failed
+  save pauses them all for 1 s, doubling to 30 s. The blocks of a lazy save go back
+  together, once all of it is stored or no rank reads it any more, not chunk by
+  chunk as those of a request's late save: that is one walk of the free blocks
+  instead of one per chunk. A lazy save is reclaimed, and counted by `[KV-OCC]`, as
+  any other; `[OFFLOAD-LAZY]` says what became of the chunks. An engine that
+  stops, pauses, sleeps or changes its KV starts none: the rest of HBM is not
+  stored. More may start while `POST /recapture` drains; it writes to KV blocks only
+  once they have ended. Refused with pipeline parallelism; the other limits and
+  refusals are in `docs/environment_variables.md`.
 - `batch_is_exist` gives each present key a 10 s read lease (master default),
   and only the lease keeps it from eviction; ATOM itself removes objects only
   with the two opt-ins: orphan chunks (`ATOM_STORE_COEVICT_ORPHANS`, above)
@@ -778,7 +792,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `mooncake_store.session_migrate_margin` | unset | With DP session affinity, lets a session move off its owner once the owner holds `max(1, margin × mean)` requests above the per-rank mean and another rank is as far below it; the new rank may then reuse the session's saved chunks from the Store, as much of the history its new prompt still starts with (by prompt hash chain), past the new rank's own cached prefix, as clears the load floor (`OFFLOAD_MIN_LOAD_TOKENS`) in whole chunks and, for a model whose per-request state resumes only at a checkpoint or replays below the hit, up to where the load can restore that state; routing charges it the rest as prefill. Unset keeps sessions pinned. Needs one shared pool (refused with `pools` on distinct masters) and a role that both saves and loads (`offload` / `kv_both`; otherwise ignored, with a warning). With DP across nodes, every rank must reach that same Store: each node checks only its own config. Must be >= 0. |
 | `mooncake_store.worker_metrics_port_base` | unset | Every worker serves its Mooncake client's own metrics over HTTP (`/metrics`), on port `base + dp_rank * W + rank`, where `W` is the workers of one DP replica (pipeline stages × TP) and `rank` the worker's place among them. Servers that share a host need ranges that do not overlap: Mooncake goes on without the endpoint when its port is taken, and says so only in its own log. The lookup clients serve none. The endpoint has no authentication, and Mooncake has to be new enough to offer it (v0.3.14 is). Refused with prefill context parallelism, whose workers share a Store rank. |
-| `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
+| `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way; six in all with `ATOM_STORE_LAZY_SAVE`). |
 
 `OFFLOAD_COPY_WORKERS`, `OFFLOAD_LOAD_WORKERS`, `OFFLOAD_MIN_LOAD_TOKENS`,
 `OFFLOAD_PROFILE` and the `OFFLOAD_GPU_STAGING_*` knobs apply as for the dense
@@ -1884,7 +1898,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_COPY_WORKERS` | 1 | SAVE daemon threads. |
 | `OFFLOAD_LOAD_WORKERS` | 1 | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
 | `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`, × `pipeline_parallel_size` on Kimi-K3's connector | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
-| `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. |
+| `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. Not used with `ATOM_STORE_LAZY_SAVE`, which sends a failed chunk again until HBM evicts it. |
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
 | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |
@@ -1894,6 +1908,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
+| `ATOM_STORE_LAZY_SAVE` | 0 | Mooncake Store only, for models whose Store objects are KV chunks alone: store a prompt's chunks when HBM is about to evict them instead of when they are computed (`mooncake_store/lazy_save.py`), `ATOM_STORE_LAZY_SAVE_HORIZON` blocks ahead (0: 3/16 of the pool). |
 | `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once the Store is known to have a newer image of its prompt: a store or load of it landed in the last 5 s, or every worker found it when asked. A request that ran longer asks for the newest of its images when it is released, without a read lease (`batch_probe_key`), so that the Store's eviction order stays as it was; unanswered, or with that image gone, the old one stays. The Store may still evict the newer image between the answer and the next turn, which then resumes from an older one or recomputes. A next turn whose prompt no longer contains the newer image's prefix, because the client dropped or rewrote earlier turns, could have used only the old image, and recomputes. Shared prefixes stay. The removal goes out once, about 11 s after the image is retired, past the 10 s read lease its last reader may hold (`--default_kv_lease_ttl=10000`; under a longer one it is refused). With more than one DP rank on the namespace it needs `ATOM_DP_SESSION_AFFINITY=1` and is off, with a warning, without it. Affinity keeps a conversation on one rank only if its requests carry `X-Dynamo-Session-ID`, `X-Session-ID` or `X-Correlation-ID` (`dp_session_id` over gRPC); others are balanced as usual and may move between ranks. An image another rank still wants may go; its load then fails and the request recomputes, and never reads wrong bytes. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. Needs the `batch_probe_key` and `batch_remove` bindings. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 

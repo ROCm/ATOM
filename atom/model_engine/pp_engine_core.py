@@ -399,12 +399,15 @@ class PPEngineCoreProc(EngineCore):
             return
         if dispatch_new:
             publish_idle_state_work(self.scheduler)
+            meta = connector.build_connector_meta()
+        else:
+            meta = connector.build_drain_meta()
         self._dispatch_connector_only_batch(
             ScheduledBatch(
                 seqs={},
                 num_scheduled_tokens=[],
                 total_tokens_num=0,
-                connector_meta_output=connector.build_connector_meta(),
+                connector_meta_output=meta,
             )
         )
 

@@ -17,7 +17,7 @@ from collections import OrderedDict
 import pytest
 
 from atom.model_engine import block_pool
-from atom.model_engine.block_pool import BlockPool, ReleaseOrder
+from atom.model_engine.block_pool import BlockPool, PinningBlockPool, ReleaseOrder
 
 
 def toks(*ids: int) -> array.array:
@@ -579,6 +579,50 @@ class OrderedDictPool(BlockPool):
             self._cached[block_id] = released
 
 
+class PinnedOrderedDictPool(OrderedDictPool):
+    """The reference for `PinningBlockPool`: giving a block back sorts its half."""
+
+    stamp_release = True
+
+    def pin(self, block_ids):
+        for block_id in block_ids:
+            self._take_share(block_id)
+
+    def free(self, block_id):
+        self.blocks[block_id].given_back = block_pool.monotonic()
+        super().free(block_id)
+
+    def free_leased(self, block_ids):
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+            block.ref_count -= 1
+            if not block.ref_count:
+                self._used.remove(block_id)
+                self._free.add(block_id)
+                half = self._protected if block_id in self._reused else self._cached
+                half[block_id] = block.given_back
+                for b in sorted(half, key=half.get):
+                    half.move_to_end(b)
+        kept = len(self._cached)
+        self._trim_protected()
+        self.demoted = list(self._cached)[kept:]
+
+
+def assert_put_back_in_time(was, order, demoted):
+    """`order`, (id, release time) of a cached half that was `was`: what came back
+    sits between an older and a newer block, the others as they did, and what SLRU
+    `demoted` since is last. Its earlier ones sit out of time order, so a sorted
+    half is no reference."""
+    end = len(order) - len(demoted)
+    assert [b for b, _ in order[end:]] == demoted
+    back = {b for b, _ in order[:end]} - set(was)
+    assert [b for b, _ in order[:end] if b not in back] == was
+    for i, (b, released) in enumerate(order[:end]):
+        if b in back:
+            assert i == 0 or order[i - 1][1] <= released
+            assert i + 1 == end or released <= order[i + 1][1]
+
+
 def snapshot(pool: BlockPool):
     return (
         list(pool._cached.items()),
@@ -599,12 +643,13 @@ class TestPoolMatchesTheOrderedDictPool:
     `OrderedDict` pool it had before: every hand-out, eviction and release
     time has to come out the same."""
 
-    @pytest.mark.parametrize("stamp_from", [0, 1500, None])
+    @pytest.mark.parametrize("stamp_from", [0, 1500, None, "pins"])
     @pytest.mark.parametrize("policy", ["lru", "slru"])
     @pytest.mark.parametrize("seed", range(6))
     def test_random_interleaved_churn(self, monkeypatch, policy, seed, stamp_from):
         # Stamping is switched on part-way through as a checkpoint store
-        # attaching would, from the start, or never.
+        # attaching would, from the start, or never; "pins": from the start, with
+        # blocks pinned and given back all along.
         clock = [0.0]
         monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
         num_blocks = 24
@@ -615,10 +660,15 @@ class TestPoolMatchesTheOrderedDictPool:
                 cache_policy=policy,
                 protected_ratio=0.25,
             )
-            for cls in (BlockPool, OrderedDictPool)
+            for cls in (
+                (PinningBlockPool, PinnedOrderedDictPool)
+                if stamp_from == "pins"
+                else (BlockPool, OrderedDictPool)
+            )
         ]
         rng = random.Random(seed)
         held: list[int] = []
+        pins: list[list[int]] = []
         next_hash = 1
         for step in range(3000):
             clock[0] = float(step + 1)
@@ -627,7 +677,12 @@ class TestPoolMatchesTheOrderedDictPool:
                     p.stamp_release = True
             op = rng.random()
             new, ref = pools
-            if op < 0.30 and new.num_free:
+            if op < 0.15 and stamp_from == "pins" and (run := new.take_fresh(3)):
+                for block_id in run[0]:  # plain LRU hands them out at once
+                    assert ref.pop() == block_id
+                    ref.allocate(block_id)
+                held.extend(run[0])
+            elif op < 0.30 and new.num_free:
                 outs = [p.pop() for p in pools]
                 assert outs[0] == outs[1]
                 block_id = outs[0]
@@ -665,7 +720,7 @@ class TestPoolMatchesTheOrderedDictPool:
                         for block_id in hits:
                             p.claim(block_id)
                 held.extend(hits)
-            elif op < 0.86:
+            elif op < 0.86 and not pins:  # a pinned block cannot be renamed
                 outs = [p.retire_top() for p in pools]
                 assert outs[0] == outs[1]
                 if outs[0] is not None and outs[0].moved_to >= 0:
@@ -677,6 +732,21 @@ class TestPoolMatchesTheOrderedDictPool:
             elif op < 0.93:
                 for p in pools:
                     p.clear_index()
+            elif op < 0.97 and stamp_from == "pins" and len(pins) < 3:
+                full = [b.block_id for b in new.blocks if b.hash != -1]
+                ids = rng.sample(full, min(len(full), 4))
+                pins.append(ids)
+                for p in pools:
+                    p.pin(ids)
+            elif pins:
+                ids, was = pins.pop(rng.randrange(len(pins))), list(new._cached)
+                for p in pools:
+                    p.free_leased(ids)
+                if policy == "slru":
+                    order = list(new._cached.items())
+                    assert_put_back_in_time(was, order, ref.demoted)
+                    assert {b for b, _ in order} == set(ref._cached)
+                    ref._cached = OrderedDict(order)
             assert snapshot(new) == snapshot(ref), f"step {step}"
             # `_take_named` and `_unindex` look in `_protected` only for these.
             assert set(new._protected) <= new._reused

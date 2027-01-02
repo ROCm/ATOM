@@ -651,6 +651,8 @@ class BlockManager:
         # (`align_anchor_to_tier_chunk`, `ATOM_SCHED_ANCHOR_TIER_CHUNK`).
         self._anchor_chunk_tokens = 0
         self.state_offload: StateOffloadIndex | None = None
+        # Told of each sequence whose blocks are about to be freed (`lazy_save`).
+        self.on_release: Callable[[Sequence], None] | None = None
         # (req_id, hash, target_group) admitted this pass and not yet handed to
         # the connector. Kept here rather than in the index because the slot
         # is this object's fact.
@@ -2069,6 +2071,11 @@ class BlockManager:
         `probe`: filled with the fit, as `can_allocate`'s.
         """
         return self._evaluate(seq, self._memoised_walk_of(), False, None, probe)
+
+    def prefix_hit_blocks(self, seq: Sequence) -> int:
+        """Leading blocks of `seq` HBM holds, before any state gate; never all of
+        them, since a hit leaves at least one to compute."""
+        return len(self._memoised_walk_of()(seq).ids)
 
     @property
     def fetches_shared_prefix(self) -> bool:
@@ -4568,7 +4575,8 @@ class BlockManager:
         return block_ids, available_end, tuple(claimed)
 
     def free_leased_blocks(self, block_ids) -> None:
-        """Return block IDs a `deallocate_partial` lease held back, to the pool.
+        """Return to the pool the blocks an offload save's lease held: kept back by
+        `deallocate_partial`, or taken when the save was dispatched.
 
         Called once the offload connector reports the exact save generation
         that read `block_ids` as source-safe (`take_source_safe_releases`) or
@@ -4578,7 +4586,7 @@ class BlockManager:
         one lease -- calling this twice for the same ID double-frees the block,
         same as calling `BlockPool.free` twice would.
         """
-        self.kv.free_many(block_ids)
+        self.kv.free_leased(block_ids)
 
     def _swa_gated_hit(
         self,
@@ -4702,6 +4710,8 @@ class BlockManager:
                         logger.exception(
                             "[SWA-HYBRID] the tail hook failed for %s", seq.id
                         )
+        if self.on_release is not None:
+            self.on_release(seq)
         self.kv.free_many(reversed(seq.block_table))
         seq.num_cached_tokens = 0
         # The block table is gone, so nothing of this seq is hashed any more.

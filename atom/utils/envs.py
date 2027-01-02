@@ -2092,6 +2092,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the hit, and remove the rank objects past a hit some rank truncated.
     # Needs the batch_probe_key and batch_remove bindings.
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
+    # Opt-in. Mooncake Store only: store KV as HBM is about to evict it (`lazy_save`).
+    "ATOM_STORE_LAZY_SAVE": lambda: _flag_env("ATOM_STORE_LAZY_SAVE"),
+    "ATOM_STORE_LAZY_SAVE_HORIZON": lambda: _nonnegative_int_env(
+        "ATOM_STORE_LAZY_SAVE_HORIZON", 0
+    ),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
@@ -2149,8 +2154,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "OFFLOAD_MIN_SAVE_TOKENS": lambda: max(
         0, _int_env_or_default("OFFLOAD_MIN_SAVE_TOKENS", 8192)
     ),
-    # Scheduler steps a memoised tier-lookup answer is replayed, and steps a
-    # failed lookup suppresses the next attempt.
+    # Scheduler steps a memoised tier-lookup answer is replayed (with
+    # ATOM_STORE_LAZY_SAVE it lasts as long as its lease), and steps a failed
+    # lookup suppresses the next attempt.
     "OFFLOAD_LOOKUP_MEMO_STEPS": lambda: _nonnegative_int_env(
         "OFFLOAD_LOOKUP_MEMO_STEPS", 32
     ),

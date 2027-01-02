@@ -132,10 +132,10 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         # current request's deferred blocks.
         self._save_inflight: dict[str, SaveCompletionId] = {}
         # Early block-release bookkeeping. Operation maps retain the exact
-        # token-index -> block-id relationship frozen at save emission; the
-        # per-request lease set exists only after request teardown transfers a
-        # refcount share from the request to the save. Source-safe and
-        # store-terminal are separate connector completions.
+        # token-index -> block-id relationship frozen at save emission; an owner's
+        # lease set exists only once its saves hold a refcount share of their own:
+        # from request teardown on, or from dispatch for a late or lazy save.
+        # Source-safe and store-terminal are separate connector completions.
         self._early_release = bool(self._supports_early_block_release)
         self._save_operation_blocks: dict[SaveOperationId, dict[int, int]] = {}
         self._save_operation_safe: dict[SaveOperationId, set[int]] = {}
@@ -793,11 +793,11 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     def pinned_save_blocks(self) -> int:
         """Distinct KV blocks an unfinished save still keeps out of the pool.
 
-        The union of the refcount leases (taken at request teardown, or by a
-        late save re-acquiring a finished request's prefix) and the source
-        blocks of every in-flight operation not yet known source-safe. A block several
-        saves read counts once. Owners that still run are included: their
-        blocks become leases the moment they finish.
+        The union of the refcount leases (taken at request teardown, by a late
+        save re-acquiring a finished request's prefix, or by a lazy save of
+        released chunks) and the source blocks of every in-flight operation not
+        yet known source-safe. A block several saves read counts once. Owners that
+        still run are included: their blocks become leases the moment they finish.
         """
         pinned: set[int] = set()
         for leased in self._save_lease_blocks.values():
@@ -1184,8 +1184,6 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                 aligned,
                 saved,
             )
-            save_operation = SaveOperationId(seq.id, self._save_nonce)
-            self._save_nonce += 1
             late_acquired = frozenset()
             if getattr(seq, "_offload_released", False) and (
                 self._reacquires_late_source()
@@ -1204,44 +1202,25 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
                     getattr(seq, "_offload_finished_block_ids", seq.block_table)
                 )
             try:
-                request = self._build_save_request(
-                    seq, saved, aligned, save_operation, block_ids, is_last_prefill
+                save_operation = self._dispatch_save(
+                    meta, seq, saved, aligned, block_ids, late_acquired, is_last_prefill
                 )
             except Exception:
                 if late_acquired:
                     self._block_manager.free_leased_blocks(late_acquired)
                 raise
-            if request is None:
+            if save_operation is None:
                 if late_acquired:
                     self._block_manager.free_leased_blocks(late_acquired)
                 continue
-            self._track_save_statistics(save_operation, aligned - saved)
-            meta.add_request(request)
             entry[1] = aligned
             self._save_previous_frontier[save_operation] = saved
-            self._save_previous_owner[save_operation] = seq
-            self._save_inflight[sid] = save_operation
             self._note_save_dispatch(sid, seq, aligned)
             # Every dispatch, a retry too: the workers count a save's source
             # read deadline from its own dispatch, so the reclaim may not
             # start earlier. What bounds retries is `_save_retries_expired`.
             self._refresh_save_reclaim_clock(seq)
             self._save_rr_last = sid
-            if getattr(self, "_early_release", False):
-                # Freeze the exact token-index -> block-id mapping before a
-                # finished request clears its block table. The lease itself is
-                # activated only by `activate_block_leases` at teardown.
-                source_block_size = getattr(self, "virtual_block_size", self.block_size)
-                start_block = saved // source_block_size
-                end_block = -(-aligned // source_block_size)  # ceil div
-                self._save_operation_blocks[save_operation] = {
-                    index: block_ids[index]
-                    for index in range(start_block, min(end_block, len(block_ids)))
-                }
-                self._save_operation_safe[save_operation] = set()
-                self._save_operation_owner[save_operation] = seq
-                if late_acquired:
-                    self.activate_block_leases(seq, late_acquired)
         dispatched = set(meta.lookup_requests_in_step)
         for sid in dispatched:
             self._lookup_results.pop(sid, None)
@@ -1253,6 +1232,49 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self._perf_bump("build_meta_n")
         self._perf_maybe_log()
         return meta
+
+    def _dispatch_save(
+        self,
+        meta,
+        owner,
+        saved: int,
+        aligned: int,
+        block_ids: list[int],
+        leased: frozenset[int],
+        is_last_prefill: bool = True,
+    ) -> SaveOperationId | None:
+        """Send a save of tokens ``[saved, aligned)`` of ``owner``, a request or what
+        stands for one, and record what its reports and the stale-lease timer go by.
+
+        ``leased`` are the shares of its blocks it holds of its own already. None,
+        and nothing recorded, when the layout admits no save now."""
+        operation = SaveOperationId(owner.id, self._save_nonce)
+        self._save_nonce += 1
+        request = self._build_save_request(
+            owner, saved, aligned, operation, block_ids, is_last_prefill
+        )
+        if request is None:
+            return None
+        self._track_save_statistics(operation, aligned - saved)
+        meta.add_request(request)
+        self._save_previous_owner[operation] = owner
+        self._save_inflight[str(owner.id)] = operation
+        if getattr(self, "_early_release", False):
+            # Freeze the exact token-index -> block-id mapping before a finished
+            # request clears its block table. Only a save that took its blocks for
+            # itself leases them here; the others' are leased at teardown.
+            source_block_size = getattr(self, "virtual_block_size", self.block_size)
+            start_block = saved // source_block_size
+            end_block = -(-aligned // source_block_size)  # ceil div
+            self._save_operation_blocks[operation] = {
+                index: block_ids[index]
+                for index in range(start_block, min(end_block, len(block_ids)))
+            }
+            self._save_operation_safe[operation] = set()
+            self._save_operation_owner[operation] = owner
+            if leased:
+                self.activate_block_leases(owner, leased)
+        return operation
 
     def build_load_meta(self) -> LMCacheOffloadMetadata:
         """`build_connector_meta` without the saves, for workers that are
@@ -1333,13 +1355,14 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         return frozenset(protected)
 
     def activate_block_leases(self, seq, block_ids: frozenset[int]) -> None:
-        """Record the refcount shares transferred at request deallocation."""
+        """Record the refcount shares the saves of ``seq`` hold of their own: taken
+        at request deallocation, or at dispatch (`_dispatch_save`)."""
 
         if not self._early_release:
             return
-        # Only a partial deallocation reaches here. `protected_block_ids` runs
-        # before the scheduler decides, and a request deferred whole still owns
-        # its table, so only from now on must a final save reacquire its source.
+        # Not for a request deferred whole, which still owns its table
+        # (`protected_block_ids` runs before the scheduler decides): only from now
+        # on must a request's final save reacquire its source.
         seq._offload_released = True
         if not block_ids:
             return

@@ -301,11 +301,16 @@ class _StoreLookup(StoreLookupBase):
                 if found is None:
                     kept.pop(lookup_id, None)  # an earlier lookup's
                     continue
-                kept[lookup_id] = found
-                kept.move_to_end(lookup_id)
-                # A lookup whose request never reaches admission leaves one.
-                while len(kept) > _LOOKUP_RECORDS_CAP:
-                    kept.popitem(last=False)
+                self._keep_record(kept, lookup_id, found)
+
+    @staticmethod
+    def _keep_record(kept: OrderedDict, lookup_id: str, record: Any) -> None:
+        """Make ``record`` the newest in ``kept``; for a holder of `_found_lock`."""
+        kept[lookup_id] = record
+        kept.move_to_end(lookup_id)
+        # A lookup whose request never reaches admission leaves one.
+        while len(kept) > _LOOKUP_RECORDS_CAP:
+            kept.popitem(last=False)
 
     # -- ATOM_STORE_COEVICT_ORPHANS ----------------------------------------
     def _lookup_coevict(
@@ -789,6 +794,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     supports_early_load = True
     # Whether a load may park on its lease renewal (`ATOM_STORE_ASYNC_RENEW`).
     supports_async_renew = True
+    LOOKUP_CLASS = _StoreLookup
 
     def __init__(self, config: Any) -> None:
         kvc = getattr(config, "kv_transfer_config", {}) or {}
@@ -813,7 +819,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             namespace=namespace,
             world=world,
             lookup_client=AsyncStoreLookup(
-                _StoreLookup(
+                self.LOOKUP_CLASS(
                     cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
                 )
             ),

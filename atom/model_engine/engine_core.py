@@ -628,6 +628,26 @@ class EngineCore:
         """Whether to wait for a separate confirmation before resuming work."""
         return False
 
+    def finish_kv_transfers(self, deadline: float) -> None:
+        """Wait until the KV transfers in flight have reported back, or raise at
+        *deadline*. What finished requests still owe goes out meanwhile, a transfer
+        no request waits for does not (`build_drain_meta`)."""
+        if self.has_pending_kv_work():
+            logger.info(
+                f"{self.label}: waiting up to "
+                f"{max(0.0, deadline - time.monotonic()):.0f}s for KV transfers "
+                f"in flight before the KV pool changes"
+            )
+        while self.has_pending_kv_work():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("KV transfers are still in flight")
+            self._next_idle_kv_drain = 0.0
+            # No `schedule()` runs here either: a save waiting on a store the
+            # last forward began (`ATOM_SCHED_SAVE_PENDING_CKPT`) needs it READY.
+            self._complete_last_checkpoint_copies()
+            self._advance_idle_kv_transfer(dispatch_new=False)
+            time.sleep(0.01)
+
     def prepare_kv_change(self, *, weights: bool, deadline: float) -> None:
         """Get the KV pool ready to be zeroed, freed or recomputed, or raise.
 
@@ -648,21 +668,7 @@ class EngineCore:
         scheduler = self.scheduler
         if scheduler.can_recompute_prompts:
             flush_owed_output(self)
-        if self.has_pending_kv_work():
-            logger.info(
-                f"{self.label}: waiting up to "
-                f"{max(0.0, deadline - time.monotonic()):.0f}s for KV transfers "
-                f"in flight before the KV pool changes"
-            )
-        while self.has_pending_kv_work():
-            if time.monotonic() >= deadline:
-                raise RuntimeError("KV transfers are still in flight")
-            self._next_idle_kv_drain = 0.0
-            # No `schedule()` runs here either: a save waiting on a store the
-            # last forward began (`ATOM_SCHED_SAVE_PENDING_CKPT`) needs it READY.
-            self._complete_last_checkpoint_copies()
-            self._advance_idle_kv_transfer(dispatch_new=False)
-            time.sleep(0.01)
+        self.finish_kv_transfers(deadline)
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
             raise RuntimeError(
                 f"{type(scheduler).__name__} cannot recompute the requests it "
@@ -1114,7 +1120,9 @@ class EngineCore:
         # too), each with its state load (`BlockManager.take_state_loads_of`).
         if dispatch_new:
             publish_idle_state_work(self.scheduler)
-        meta = connector.build_connector_meta()
+            meta = connector.build_connector_meta()
+        else:
+            meta = connector.build_drain_meta()
         if not connector_metadata_has_work(meta):
             return
         self.runner_mgr.call_func("process_kvconnector_output", meta)

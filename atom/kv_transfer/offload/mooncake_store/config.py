@@ -21,6 +21,7 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
+from atom.utils import envs
 
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
@@ -265,6 +266,17 @@ def store_scheduler_class(config: Any) -> type:
     """The Store's scheduler connector class for `config`, as `store_worker_class`."""
     from atom.model_engine.swa_window import swa_hybrid_enabled
 
+    if envs.ATOM_STORE_LAZY_SAVE:
+        if swa_hybrid_enabled(config) or store_state_tier(config):
+            raise ValueError(
+                "ATOM_STORE_LAZY_SAVE stores KV chunks alone: it does not run with "
+                "a model whose SWA tails or state images the Store keeps too"
+            )
+        from atom.kv_transfer.offload.mooncake_store.lazy_save import (
+            LazyMooncakeStoreScheduler,
+        )
+
+        return LazyMooncakeStoreScheduler
     if swa_hybrid_enabled(config):
         from atom.kv_transfer.offload.muse_swa import (
             MuseSwaScheduler,

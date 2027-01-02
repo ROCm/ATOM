@@ -5963,6 +5963,7 @@ def _idle_engine(meta: LMCacheOffloadMetadata):
     connector = SimpleNamespace(
         is_offload=True,
         build_connector_meta=lambda: meta,
+        build_drain_meta=lambda: meta,
     )
     return SimpleNamespace(
         kv_transfer_enabled=True,
