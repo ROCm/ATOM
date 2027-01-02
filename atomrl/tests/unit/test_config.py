@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import get_type_hints
 
 import pytest
+from atomrl.core import config as core
 from atomrl.core.config import (
     AlgorithmConfig,
     AtomRLConfig,
@@ -17,24 +18,20 @@ from atomrl.core.config import (
     DraftModelConfig,
     DSparkLossConfig,
     EvalConfig,
+    MegatronConfig,
     PolicyConfig,
     PolicyDraftConfig,
     RayControllerConfig,
     RayWorkerRoleConfig,
     RolloutCorrectionConfig,
     SpecDistillConfig,
+    TeacherConfig,
     TrainingConfig,
+    VLLMConfig,
     WeightSyncConfig,
 )
-from atomrl.core.config import MegatronConfig as CoreMegatronConfig
-from atomrl.core.config import (
-    TeacherConfig as CoreTeacherConfig,
-)
-from atomrl.core.config import VLLMConfig as CoreVLLMConfig
 from atomrl.core.types import AlgorithmName, GenerationBackend, TrainingBackend
-from atomrl.engine.training.config import MegatronConfig as TrainingMegatronConfig
-from atomrl.engine.training.config import TeacherConfig as TrainingTeacherConfig
-from atomrl.engine.training.config import VLLMConfig as TrainingVLLMConfig
+from atomrl.engine.training import config as legacy
 from omegaconf import OmegaConf
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -425,39 +422,27 @@ def test_existing_config_loads_with_policy_draft_disabled() -> None:
     assert config.policy.draft.model_name is None
 
 
-@pytest.mark.parametrize("config_type", [CoreTeacherConfig, TrainingTeacherConfig])
-def test_teacher_config_rejects_removed_sglang_backend(config_type: type) -> None:
+def test_teacher_config_rejects_removed_sglang_backend() -> None:
     with pytest.raises(ValueError, match="Unsupported teacher inference backend"):
-        config_type(inference_backend="sglang")
+        TeacherConfig(inference_backend="sglang")
 
 
-@pytest.mark.parametrize("config_type", [CoreMegatronConfig, TrainingMegatronConfig])
-def test_megatron_streamed_optimizer_defaults(config_type: type) -> None:
-    cfg = config_type()
-
-    assert cfg.streamed_optimizer_mode == "off"
-    assert cfg.streamed_optimizer_chunk_size_mib == 256
-
-
-def test_megatron_streamed_optimizer_schema_parity() -> None:
-    core_fields = {field.name: field for field in fields(CoreMegatronConfig)}
-    training_fields = {field.name: field for field in fields(TrainingMegatronConfig)}
-    core_hints = get_type_hints(CoreMegatronConfig)
-    training_hints = get_type_hints(TrainingMegatronConfig)
+def test_megatron_streamed_optimizer_core_defaults() -> None:
+    core_fields = {field.name: field for field in fields(MegatronConfig)}
+    core_hints = get_type_hints(MegatronConfig)
 
     for name, annotation, default in (
         ("streamed_optimizer_mode", str, "off"),
         ("streamed_optimizer_chunk_size_mib", int, 256),
         ("streamed_optimizer_moment_dtype", str, "fp32"),
     ):
-        assert core_fields[name].name == training_fields[name].name == name
-        assert core_hints[name] == training_hints[name] == annotation
-        assert core_fields[name].default == training_fields[name].default == default
+        assert core_fields[name].name == name
+        assert core_hints[name] == annotation
+        assert core_fields[name].default == default
 
 
-def test_vllm_prefix_cache_schema_parity() -> None:
-    for config_type in (CoreVLLMConfig, TrainingVLLMConfig):
-        assert config_type().enable_prefix_caching is False
+def test_vllm_prefix_cache_core_defaults() -> None:
+    assert VLLMConfig().enable_prefix_caching is False
 
 
 def test_vllm_backend_defaults_are_the_leave_it_to_vllm_sentinel() -> None:
@@ -465,14 +450,8 @@ def test_vllm_backend_defaults_are_the_leave_it_to_vllm_sentinel() -> None:
     # replaced this default, and the trainer only skips "auto" -- so every MoE
     # config that does not name a backend asked vLLM for one called "", which an
     # unquantized MoE model rejects. One declaration, one default.
-    for config_type in (CoreVLLMConfig, TrainingVLLMConfig):
-        names = [field.name for field in fields(config_type)]
-        assert len(names) == len(set(names)), (
-            f"{config_type.__module__}.{config_type.__name__} declares a field twice: "
-            f"{sorted({n for n in names if names.count(n) > 1})}"
-        )
-    assert CoreVLLMConfig().moe_backend == "auto"
-    assert CoreVLLMConfig().linear_backend == "auto"
+    assert VLLMConfig().moe_backend == "auto"
+    assert VLLMConfig().linear_backend == "auto"
 
 
 def test_from_yaml() -> None:
@@ -797,3 +776,10 @@ def test_existing_kimi_k25_configs_still_load(name: str) -> None:
     cfg = AtomRLConfig.from_yaml(KIMI_K25_CONFIG_DIR / name)
     assert cfg.algorithm.spec_distill.sequential_mode is None
     assert cfg.algorithm.spec_distill.draft_type == "eagle3"
+
+
+def test_legacy_config_exports_are_canonical() -> None:
+    public_names = {name for name in vars(legacy) if not name.startswith("_")}
+    assert public_names == set(legacy.__all__)
+    for name in legacy.__all__:
+        assert getattr(legacy, name) is getattr(core, name)
