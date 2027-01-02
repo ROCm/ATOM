@@ -22,11 +22,14 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
 
     # How long a warning or an error waits to be written: a disk may hang.
     WAIT_S = 5
+    # Waiting lines, about 0.9 KB each. A line below a warning past them is dropped.
+    MAX_LINES = 10_000
 
     def __init__(self, console: logging.Handler) -> None:
         super().__init__(queue.SimpleQueue())
         self._console = console
         self._stopped = False  # the thread is gone: callers write
+        self._dropped = 0  # since the last line that was queued
         self._writing = threading.Lock()
         self._writer = threading.Thread(
             target=self._write, name="atom-log", daemon=True
@@ -58,6 +61,7 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
         self._writer.join()
         with self.lock:  # what was logged meanwhile goes ahead of any further line
             self._writer = threading.current_thread()
+            self._report_dropped()
             self._drain()
             self._stopped = True
             self._drain()  # a `__del__` may have logged in between
@@ -67,10 +71,20 @@ class ThreadedConsoleHandler(logging.handlers.QueueHandler):
             self.queue.put(None)
             self._write()
 
+    def _report_dropped(self) -> None:
+        if self._dropped:
+            text = "%d log lines were dropped here: the log's disk or pipe is too slow"
+            args = (logging.WARNING, __file__, 0, text, (self._dropped,), None)
+            self.queue.put(logging.LogRecord("atom", *args))
+            self._dropped = 0
+
     def emit(self, record: logging.LogRecord) -> None:
         if self._stopped:
             self._console.handle(record)
+        elif record.levelno < logging.WARNING and self.queue.qsize() >= self.MAX_LINES:
+            self._dropped += 1
         else:
+            self._report_dropped()
             super().emit(record)
 
     def handle(self, record: logging.LogRecord) -> bool:

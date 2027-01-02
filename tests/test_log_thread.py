@@ -67,6 +67,24 @@ def test_a_warning_waits_for_a_hung_disk_only_so_long(log):
     assert time.monotonic() - start < 4 and not stream.text
 
 
+@pytest.mark.parametrize("last", ["a warning", "the exit"])
+def test_lines_past_the_limit_are_dropped_and_counted(log, last):
+    logger, handler, stream = log
+    assert handler.MAX_LINES == 10_000
+    handler.MAX_LINES, handler.WAIT_S = 2, 0.1
+    logger.info("being written")
+    assert stream.writing.wait(10)
+    for i in range(5):
+        logger.info(i)
+    if last == "a warning":
+        logger.warning(last)  # never dropped
+    stream.open.set()
+    handler._at_exit()
+    lines = stream.text.splitlines()
+    assert lines[:3] == ["being written", "0", "1"] and "3 log lines" in lines[3]
+    assert lines[4:] == [last] * (last == "a warning")
+
+
 def test_a_warning_logged_on_the_writer_does_not_wait_for_it(log):
     logger, handler, stream = log
     stream.flush = lambda: stream.text == "line\n" and logger.warning("from __del__")
