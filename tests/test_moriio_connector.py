@@ -140,9 +140,8 @@ class ConnectorSourceTest(unittest.TestCase):
             and isinstance(node.func, ast.Name)
             and node.func.id == "get_port_offset"
         ]
-        # Side channel, read notify, early-failure notify, handshake, write
-        # request, write report.
-        self.assertEqual(len(calls), 6)
+        # Side channel, done notices, handshake, write request, write report.
+        self.assertEqual(len(calls), 5)
         for call in calls:
             self.assertEqual(len(call.args), 3, ast.unparse(call))
 

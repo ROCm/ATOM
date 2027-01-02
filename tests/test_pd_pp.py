@@ -1609,6 +1609,7 @@ def _make_transfer_connector(prefill_data, captured):
     conn.pp_size = 1
     conn.pp_rank = 0
     conn.tp_size = 1
+    conn.tp_rank = 0
     conn.dcp_size = 1
     conn.transfer_engine = object()
     conn._transfer_refcount_lock = threading.Lock()
@@ -1956,7 +1957,7 @@ def test_failed_write_done_waits_for_every_producer_rank():
     )
     sent = []
     conn = _make_connector(
-        _release_targets={"r1": ("stage0", "t1", 1)},
+        _release_targets={"r1": [("stage0", b"t1")]},
         _send_on_socket=lambda addr, parts, repeat=1: sent.append((addr, parts[0])),
     )
     conn._pending_recv_expected["r1"] = 2
@@ -1980,7 +1981,7 @@ def test_silent_producer_ranks_fail_the_receive_after_their_window():
     )
     sent = []
     conn = _make_connector(
-        _release_targets={"old": ("stage0", "t1", 1)},
+        _release_targets={"old": [("stage0", b"t1")]},
         _send_on_socket=lambda addr, parts, repeat=1: sent.append((addr, parts[0])),
         _landing=None,
     )
@@ -3581,7 +3582,7 @@ def _matched_rail_producer():
     conn = object.__new__(mc.MooncakeConnector)
     conn._unpulled = mc._UnpulledSends()
     conn.dp_rank = 2
-    conn.pp_rank = 0
+    conn.pp_rank = conn.tp_rank = 0
     conn.pp_size = conn.tp_size = 1
     conn._completed_prefills = {}
     conn._kv_cache_ready_events = {}
