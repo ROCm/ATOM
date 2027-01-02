@@ -4,7 +4,7 @@
 
 import logging
 import threading
-from collections.abc import Container
+from collections.abc import Callable, Container
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -719,6 +719,9 @@ class AttentionMetaData:
     # this rank's rows over the step's gathered KV; None takes the transport
     # above.
     dsa_row_parallel: "DsaRowParallel | None" = None
+    # Builds what a DCP prefill's FP4 index gather reads, where the preparation
+    # left it to the first layer that gathers (ATOM_DCP_LAZY_INDEX_GATHER).
+    dcp_indexer_gather_unbuilt: "Callable[[AttentionMetaData], None] | None" = None
     # Whether this prefill runs sparse (DSA) MLA, decided once a step by the
     # attention builder: the indexer, MLA and PCP all follow it.
     run_sparse: bool = False

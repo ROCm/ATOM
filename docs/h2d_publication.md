@@ -65,8 +65,10 @@ also supply the maximum query width without a device reduction or readback.
 Each existing runner slot owns its pinned sources, packed arenas and completion
 event. `begin()` waits for source reuse before any producer writes and starts
 one forward epoch. `finish()` records completion after preparation; it does not
-wait for GPU execution. PP rotates the existing slots. Late TBO preparation
-resumes the same epoch and records completion again after its uploads.
+wait for GPU execution. PP rotates the existing slots. A DCP prefill's index
+gather left to its first layer (`ATOM_DCP_LAZY_INDEX_GATHER`) resumes the same
+epoch and records completion again after its uploads, as does the V4.1 plugins'
+DSpark verify commit.
 
 Buffers are declared with a group and count unit (`rows`, `elements` or `bytes`)
 at allocation. Initialization binds their fixed source/destination storage and

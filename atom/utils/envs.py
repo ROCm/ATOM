@@ -913,6 +913,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS": lambda: int(
         os.getenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", str(1 << 20))
     ),
+    # DCP sparse prefill with an FP4 index cache: build what the indexer's key
+    # gather reads, an entry a committed key, when a layer first gathers, not in
+    # the step's preparation. Same values. Off by default.
+    "ATOM_DCP_LAZY_INDEX_GATHER": lambda: _flag_env("ATOM_DCP_LAZY_INDEX_GATHER"),
     # DSA MTP verify decode under DCP: keep the target's native per-token MLA
     # template in its buffers while the step's geometry repeats, instead of
     # planning it again; the layers rewrite only its items' KV ranges.

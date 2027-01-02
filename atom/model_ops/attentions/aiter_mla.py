@@ -2458,6 +2458,29 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 self.model_runner.config.index_cache_layout,
             )
 
+    def _defer_dcp_indexer_prefill_meta(self, attn_metadata, bs: int) -> None:
+        """`_build_dcp_indexer_prefill_meta` of the step's own FP4 set, an entry
+        a committed key, left to the first layer that gathers, if one does
+        (`indexer_forward._index_cache`). Now, only the staged keys' tables,
+        which the step's rows are planned over; that build stages them again,
+        unchanged."""
+        g_cu, g_lens, lpad, cu_pad = self._dcp_shard_lengths(attn_metadata, bs, "")
+        self._build_dcp_indexer_fp4_prefill_meta(
+            attn_metadata, bs, "", lpad, cu_pad, g_cu, g_lens, None, None, gather=False
+        )
+
+        # Passed the metadata it hangs on, not holding it: a cycle would keep the
+        # step's tensors until the garbage collector runs.
+        def build(attn_metadata):
+            # The step's host mirrors and staging buffers are its own until the
+            # next `begin`, which waits for these uploads once they are recorded.
+            owner = self.model_runner.h2d_owner
+            owner.resume()
+            self._build_dcp_indexer_prefill_meta(attn_metadata, bs, "")
+            owner.finish()
+
+        attn_metadata.dcp_indexer_gather_unbuilt = build
+
     def _build_dcp_indexer_fp4_prefill_meta(
         self,
         attn_metadata,
@@ -2469,11 +2492,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         g_lens,
         block_tables,
         layout,
+        gather=True,
     ):
         """Where FP4 staging reads this rank's shard and where it lays the
         gathered keys out: each request's from a page of its own, so a
         request's row of `dcp_indexer_fp4_block_tables` pages its keys as its
         own block table does and the scorer's columns are the request's own.
+        Those tables alone without ``gather``.
 
         `layout` selects PRESHUFFLE page/row/scale-row indices or MFMA int64
         page/row indices and full-plane offsets for each row's four scale bytes.
@@ -2485,13 +2510,26 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         cannot leave the allocation.
         """
         block = self.model_runner.block_size
+        pages = (g_lens + block - 1) // block
+        first_page = np.zeros(bs + 1, dtype=np.int64)
+        np.cumsum(pages, out=first_page[1:])
+        attn_metadata.dcp_indexer_fp4_stage_pages = int(first_page[bs])
+
+        # The block tables' own width: the scorer specializes on this table's
+        # stride, so the DCP and non-DCP prefills share one variant.
+        cols = np.arange(self.block_table_cols, dtype=np.int64)
+        tables = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_block_tables", bs)
+        tables.np[:bs] = np.where(
+            cols < pages[:, None], first_page[:bs, None] + cols, 0
+        )
+        attn_metadata.dcp_indexer_fp4_block_tables = tables.copy_to_gpu(bs)
+        if not gather:
+            return
+
         seq_of = np.repeat(np.arange(bs, dtype=np.int64), lpad)
         j = np.arange(int(cu_pad[bs]), dtype=np.int64) - np.repeat(cu_pad[:bs], lpad)
         table = block_tables.astype(np.int64)
         read = table[seq_of, j // block] * block + (j % block)
-        pages = (g_lens + block - 1) // block
-        first_page = np.zeros(bs + 1, dtype=np.int64)
-        np.cumsum(pages, out=first_page[1:])
         stage = np.repeat(first_page[:bs] * block - g_cu[:bs], g_lens) + np.arange(
             int(g_cu[bs]), dtype=np.int64
         )
@@ -2526,16 +2564,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         ):
             for part, tensor in zip(names, parts):
                 setattr(attn_metadata, f"dcp_indexer_fp4_{side}_{part}", tensor[cut])
-        attn_metadata.dcp_indexer_fp4_stage_pages = int(first_page[bs])
-
-        # The block tables' own width: the scorer specializes on this table's
-        # stride, so the DCP and non-DCP prefills share one variant.
-        cols = np.arange(self.block_table_cols, dtype=np.int64)
-        tables = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_block_tables", bs)
-        tables.np[:bs] = np.where(
-            cols < pages[:, None], first_page[:bs, None] + cols, 0
-        )
-        attn_metadata.dcp_indexer_fp4_block_tables = tables.copy_to_gpu(bs)
 
     def _sparse_selected_counts(self, seq_lens):
         """How many KV entries the indexer actually selects for each row.
@@ -3146,7 +3174,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if self.dcp_world_size > 1 and passes is not None:
                 gathers = self._dcp_pass_gathers(attn_metadata, bs, prefix, passes)
             elif self.dcp_world_size > 1:
-                self._build_dcp_indexer_prefill_meta(attn_metadata, bs, prefix)
+                # A micro-batch's layers always gather; a dummy run's never do, and
+                # the memory profile must still count what a live step builds.
+                if (
+                    self._indexer_fp4
+                    and not (prefix or batch.is_dummy_run)
+                    and envs.ATOM_DCP_LAZY_INDEX_GATHER
+                ):
+                    self._defer_dcp_indexer_prefill_meta(attn_metadata, bs)
+                else:
+                    self._build_dcp_indexer_prefill_meta(attn_metadata, bs, prefix)
             # This rank's index rows, and a row-parallel step's rows.
             split = RowSplit.of(
                 staged.index_rows.rows, self.dcp_rank, self.dcp_world_size
@@ -3803,8 +3840,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         copied only by `_finish_prefill_batch`, inside `prepare_model`, after
         that gate has waited out the previous forward's staging copies on
         this slot and before `_mark_staging_h2d_enqueued` records this
-        forward's. Binding them would not fit: a bound buffer's storage is
-        fixed from before the first forward, and these regrow."""
+        forward's, or later in the forward by the build it deferred, which
+        records it again (`_defer_dcp_indexer_prefill_meta`). Binding them would
+        not fit: a bound buffer's storage is fixed from before the first
+        forward, and these regrow."""
         var = self.model_runner.forward_vars
         buf = var[name]
         capacity = buf.cpu.shape[0]

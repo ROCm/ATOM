@@ -633,6 +633,9 @@ def _index_cache(indexer, kv_cache, attn_metadata, is_prefill) -> IndexCache:
     scales = indexer.k_cache.kv_cache_scale
     layout = indexer._index_cache_layout
     if is_prefill and get_dcp_world_size() > 1:
+        if (build := attn_metadata.dcp_indexer_gather_unbuilt) is not None:
+            attn_metadata.dcp_indexer_gather_unbuilt = None
+            build(attn_metadata)
         kv_cache, scales = _dcp_stage_indexer_fp4_prefill(
             kv_cache, scales, attn_metadata, layout
         )

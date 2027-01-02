@@ -160,6 +160,27 @@ def test_builder_and_staging_preserve_bytes_across_batches(
         staging["_build_dcp_indexer_fp4_prefill_meta"](
             builder, meta, 3, prefix, lpad, cu_pad, g_cu, lengths, table, layout
         )
+        # Without the gather: the staged keys' tables alone, the same ones.
+        tables = SimpleNamespace()
+        staging["_build_dcp_indexer_fp4_prefill_meta"](
+            builder,
+            tables,
+            3,
+            prefix,
+            lpad,
+            cu_pad,
+            g_cu,
+            lengths,
+            None,
+            None,
+            gather=False,
+        )
+        assert set(vars(tables)) == {
+            "dcp_indexer_fp4_stage_pages",
+            "dcp_indexer_fp4_block_tables",
+        }
+        kept = meta.dcp_indexer_fp4_block_tables
+        assert torch.equal(tables.dcp_indexer_fp4_block_tables, kept)
         # The real gather, out of its own staging buffer.
         ((local_total, local_cu, gather_index),) = builder._dcp_gathers(
             [(0, 3)], cu_pad, g_cu, prefix

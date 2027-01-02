@@ -2296,8 +2296,9 @@ class ModelRunner:
         """Close the window the gate above waits on.
 
         Covers this preparation phase's source reads, including registered
-        direct copies and grouped publishers. Late V4 TBO preparation resumes
-        this epoch and records the completion again after its uploads.
+        direct copies and grouped publishers. An index gather left to a DCP
+        prefill's first layer resumes this epoch and records the completion again
+        after its uploads.
         Independent subsystem uploads retain their own completion protocols.
         """
         self.h2d_owner.finish()
