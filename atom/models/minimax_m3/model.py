@@ -61,7 +61,7 @@ from atom.model_ops.module_dispatch_ops import (
     tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
-from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
+from atom.model_ops.moe import FusedMoE, MegaMxfp4MoEMethod, Mxfp4MoEMethod
 from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_fusable,
     swiglu_oai_mxfp8_supported,
@@ -1249,10 +1249,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 ffn.fuse_shared_experts
                 or ffn.shared_experts is None
                 or ffn.routed_scaling_factor != 2.0
-                or ffn.experts.top_k != 4
+                or ffn.experts.top_k != tp1_prefill.TOP_K
                 or not isinstance(ffn.experts.quant_method, Mxfp4MoEMethod)
             ):
                 return
+            method = ffn.experts.quant_method
+            # aiter's per-slot stage 2 (`forward_route_rows`) is only in the plain
+            # aiter expert path; other layers run `FusedMoE.forward` at every M.
+            ffn.tp1_route_rows = not (
+                isinstance(method, MegaMxfp4MoEMethod)
+                or method.use_triton
+                or method.fp8_activations
+                or ffn.experts.apply_router_weight_on_input
+            )
             mlp = ffn.shared_experts
         else:
             ffn = mlp = self.mlp

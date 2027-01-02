@@ -52,7 +52,8 @@ _HIDDEN = 6144
 # aiter's MoE tuning bucket (get_padded_M) from which its MiniMax-M3.1 rows run
 # the reduce GEMM2, whose per-route rows the next norm sums.
 _ROUTE_MIN_PADDED_M = 4096
-_TOPK = 4
+# Routed experts per token (`enable_tp1` refuses other MoE layers).
+TOP_K = 4
 
 
 def _deployment(atom_config) -> bool:
@@ -193,8 +194,8 @@ _ROUTE_MODE: dict[int, bool] = {}
 
 
 def _routed_input(routed: torch.Tensor, m: int, h: int):
-    """``routed`` [m, 4, h] as norm_mx reads it: (whether the route rows are
-    summed first, the rows or their sum in the first m * h elements)."""
+    """``routed`` [m, 4, h] as norm_mx reads it: (has_route_rows: the four route
+    rows, to be summed first; else their sum in the first m * h elements)."""
     if _ROUTE_MODE[get_padded_M(m)]:
         return True, routed
     return False, routed.view(-1)[: m * h].view(m, h)
@@ -216,9 +217,11 @@ def _norm_mxfp8(
     if m:
         flags = tp1_triton.NORM_INPUT_MX8
         if shared is not None:
-            routes, x = _routed_input(x, m, h)
+            has_route_rows, x = _routed_input(x, m, h)
             flags = (
-                tp1_triton.NORM_RED4_FOLD_MX8 if routes else tp1_triton.NORM_FOLD_MX8
+                tp1_triton.NORM_RED4_FOLD_MX8
+                if has_route_rows
+                else tp1_triton.NORM_FOLD_MX8
             )
         tp1_triton.norm_mx(
             flags,
@@ -318,9 +321,9 @@ def _materialize(routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
     m, h = shared.shape
     out = torch.empty_like(shared)
     if m:
-        routes, routed = _routed_input(routed, m, h)
+        has_route_rows, routed = _routed_input(routed, m, h)
         tp1_triton.norm_mx(
-            tp1_triton.NORM_RED4_FOLD_H if routes else tp1_triton.NORM_FOLD_H,
+            tp1_triton.NORM_RED4_FOLD_H if has_route_rows else tp1_triton.NORM_FOLD_H,
             routed,
             shared,
             None,
@@ -391,21 +394,21 @@ def _moe_ffn(
     the sum are the consumer's."""
     moe = _module(layer_name)
     m, h = x.shape
-    routes = torch.empty((m, _TOPK, h), dtype=_BF16, device=x.device)
+    routes = torch.empty((m, TOP_K, h), dtype=_BF16, device=x.device)
     shared = mlp_forward(moe.shared_experts, q8, s8)
-    bucket = get_padded_M(m)
-    if bucket >= _ROUTE_MIN_PADDED_M:  # route_bucket(m), one lookup
-        _ROUTE_MODE[bucket] = moe.experts.forward_route_rows(
+    if moe.tp1_route_rows and route_bucket(m):
+        has_route_rows = moe.experts.forward_route_rows(
             x, router_logits, q4.view(torch.float4_e2m1fn_x2), s4.view(_E8M0), routes
         )
     else:
         moe.experts(x, router_logits, out=routes.view(-1)[: m * h].view(m, h))
-        _ROUTE_MODE[bucket] = False
+        has_route_rows = False
+    _ROUTE_MODE[get_padded_M(m)] = has_route_rows
     return routes, shared
 
 
 def _moe_ffn_fake(x, q8, s8, q4, s4, router_logits, layer_name):
-    return x.new_empty((x.shape[0], _TOPK, x.shape[1])), torch.empty_like(x)
+    return x.new_empty((x.shape[0], TOP_K, x.shape[1])), torch.empty_like(x)
 
 
 moe_ffn = direct_register_custom_op(
