@@ -126,12 +126,16 @@ export AIPERF_DATASET_CONFIGURATION_TIMEOUT=1800
 export AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT=1800
 export AIPERF_UI_REALTIME_METRICS_ENABLED=true
 
-# DP-attention runs only — session affinity for ATOM's DPA router, which reads
-# `x-dynamo-session-id` (falling back to `x-correlation-id`, always sent) and
-# `x-dynamo-parent-session-id`. Only the Dynamo option emits that PARENT id,
-# which carries the lineage of a forked agent tree.
+# DP-attention runs only — session affinity for ATOM's DPA router. The router
+# takes the session ID from `X-Dynamo-Session-ID`, else from `X-Session-ID`, else
+# from `X-Correlation-ID`, and the parent from `X-Dynamo-Parent-Session-ID`.
+# AIPerf always sends its correlation ID as `X-Correlation-ID`.
+#
+# Sends the correlation ID as `X-Dynamo-Session-ID` too, and with it the parent
+# ID, which carries the lineage of a forked agent tree:
 export AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true
-# Sends X-Session-ID too. ATOM does not read it; kept for a router in front.
+# Sends the correlation ID as `X-Session-ID` too. ATOM takes the header above
+# first; this one is for a router in front:
 export AIPERF_HTTP_X_SESSION_ID_FROM_CORRELATION_ID=true
 ```
 
