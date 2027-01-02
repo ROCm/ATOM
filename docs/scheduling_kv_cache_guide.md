@@ -230,7 +230,7 @@ class ScheduledBatch:
 | `scheduled_tokens` | `np.ndarray[int32]` | The tokens to process, flattened in batch order and sliced by `num_scheduled_tokens` |
 | `temperatures` | `list[float]` | Sampling temperature per sequence |
 | `context_lens` | `list[int]` | Total token count per sequence (`seq.num_tokens`) |
-| `block_tables` | `list[BlockTable]` | Block ID tables for sequences that have block tables, held as `Sequence.block_table` gives them. Travels to the TP workers as appends alone — see `atom/model_engine/block_table_codec.py` |
+| `block_tables` | `list[BlockTable]` | Block ID tables for sequences that have block tables, held as `Sequence.block_table` gives them. Travels to the TP workers, and from the PP head to the later stages, as appends alone — see `atom/model_engine/block_table_codec.py` |
 | `last_block_num_tokens` | `list[int]` | Number of valid tokens in each sequence's last block |
 | `num_cached_tokens` | `list[int]` | Number of tokens served from prefix cache per sequence |
 | `num_scheduled_tokens` | `list[int]` | Number of new tokens scheduled per sequence |

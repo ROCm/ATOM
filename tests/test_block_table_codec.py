@@ -6,10 +6,13 @@ import array
 import copy
 import pickle
 from types import SimpleNamespace
+from unittest import mock
 
+import numpy as np
 import pytest
 
 from atom.model_engine.block_table_codec import (
+    NUM_KEPT_DELTAS,
     BlockTableDelta,
     BlockTableDeltaDecoder,
     BlockTableDeltaEncoder,
@@ -184,15 +187,66 @@ class TestDisturbedTables:
         assert list(wire.base_lengths) == [0]
         assert [list(r) for r in decoded.block_tables] == [[8, 9]]
 
-    def test_a_request_absent_for_a_step_is_resent_whole(self):
-        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
-        rows = {7: new_block_table([1, 2]), 8: new_block_table([3, 4])}
-        round_trip(encoder, decoder, [7, 8], list(rows.values()))
-        round_trip(encoder, decoder, [8], [rows[8]])  # 7 preempted
+    @pytest.mark.parametrize(
+        "absent, base", [(NUM_KEPT_DELTAS - 1, 2), (2 * NUM_KEPT_DELTAS - 1, 0)]
+    )
+    def test_the_window_edge(self, absent, base):
+        """A row lasts `NUM_KEPT_DELTAS` to `2 * NUM_KEPT_DELTAS - 1` deltas."""
+        for lead in range(NUM_KEPT_DELTAS):
+            encoder = BlockTableDeltaEncoder()
+            decoder = BlockTableDeltaDecoder()
+            rows = {7: new_block_table([1, 2]), 8: new_block_table([3, 4])}
+            for _ in range(lead):
+                round_trip(encoder, decoder, [8], [rows[8]])
+            round_trip(encoder, decoder, [7, 8], list(rows.values()))
+            for _ in range(absent):
+                round_trip(encoder, decoder, [8], [rows[8]])
+            rows[7].append(5)
 
-        wire, decoded = round_trip(encoder, decoder, [7, 8], list(rows.values()))
-        assert list(wire.base_lengths) == [0, 2]
-        assert [list(r) for r in decoded.block_tables] == [[1, 2], [3, 4]]
+            wire, decoded = round_trip(encoder, decoder, [7, 8], list(rows.values()))
+            assert list(wire.base_lengths) == [base, 2], lead
+            assert [list(r) for r in decoded.block_tables] == [[1, 2, 5], [3, 4]]
+
+    def test_rows_are_swept_only_every_num_kept_deltas(self):
+        """A row past its window stays until the next multiple of the window."""
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        round_trip(
+            encoder, decoder, [7, 8], [new_block_table([1]), new_block_table([2])]
+        )
+        row = new_block_table([3])
+        for delta_id in range(2, 2 * NUM_KEPT_DELTAS + 1):
+            round_trip(encoder, decoder, [8], [row])
+            held = delta_id < 2 * NUM_KEPT_DELTAS
+            assert 7 in encoder._published and 7 in decoder._rows or not held
+            assert held or 7 not in encoder._published and 7 not in decoder._rows
+
+    def test_a_failed_encode_forgets_what_the_workers_were_told(self):
+        """No row, old or new, is a base after a step that never reached the workers."""
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        a, b = new_block_table([1, 2]), new_block_table([3, 4])
+        round_trip(encoder, decoder, [7], [a])
+        a.append(5)
+        with (
+            mock.patch.object(np, "concatenate", side_effect=MemoryError),
+            pytest.raises(MemoryError),
+        ):
+            encoder.encode(make_batch([7, 8], [a, b]))
+        assert encoder._published == {}
+        wire, decoded = round_trip(encoder, decoder, [7, 8], [a, b])
+        assert list(wire.base_lengths) == [0, 0]
+        assert [list(r) for r in decoded.block_tables] == [[1, 2, 5], [3, 4]]
+
+    def test_whole_tables_resync_a_decoder_that_missed_a_delta(self):
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        row = new_block_table([1, 2])
+        round_trip(encoder, decoder, [7], [row])
+        encoder.encode(make_batch([7], [row]))  # never reaches this decoder
+        plain = make_batch([7], [array.array("i", [1, 2])])
+        decoder.decode(encoder.encode(plain))
+        row.append(3)
+        wire, decoded = round_trip(encoder, decoder, [7], [row])
+        assert list(wire.base_lengths) == [0]
+        assert [list(r) for r in decoded.block_tables] == [[1, 2, 3]]
 
 
 # ── rows the previous batch still holds ────────────────────────────────────
@@ -253,7 +307,7 @@ class TestDecoderRefusesNonsense:
         decoder = BlockTableDeltaDecoder()
         batch = make_batch([7], [])
         batch.block_tables = BlockTableDelta(
-            base_lengths=[2], tail_offsets=[0, 1], tail_values=[9]
+            base_lengths=[2], tail_offsets=[0, 1], tail_values=[9], delta_id=1
         )
         with pytest.raises(RuntimeError, match="missing block-table prefix"):
             decoder.decode(batch)
@@ -262,10 +316,22 @@ class TestDecoderRefusesNonsense:
         decoder = BlockTableDeltaDecoder()
         batch = make_batch([7, 8], [])
         batch.block_tables = BlockTableDelta(
-            base_lengths=[0], tail_offsets=[0, 1], tail_values=[9]
+            base_lengths=[0], tail_offsets=[0, 1], tail_values=[9], delta_id=1
         )
         with pytest.raises(RuntimeError, match="2 requests"):
             decoder.decode(batch)
+
+    def test_a_missed_delta_raises_rather_than_keeping_stale_ids(self):
+        """The missed delta rewrote a row in place at the same length, so the
+        next one's prefix length still matches the ids it replaced."""
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        row = new_block_table([1, 2, 3])
+        round_trip(encoder, decoder, [7], [row])
+        row[0] = 9  # a prefix privatised in place: same length, new version
+        encoder.encode(make_batch([7], [row]))  # never reaches this decoder
+        row.append(4)
+        with pytest.raises(RuntimeError, match="missed a batch"):
+            round_trip(encoder, decoder, [7], [row])
 
 
 # ── the RPC seam ───────────────────────────────────────────────────────────

@@ -12,9 +12,9 @@ something whose new content is 50 ids.
 The rows are `BlockTable`s, which carry a `version` that only a non-append
 mutation redraws (see `atom/model_engine/sequence.py`). So the encoder does
 not have to *infer* that a row merely grew, and never compares ids to find
-out: it remembers `(version, length)` per request from the last step it sent,
-and an unchanged version proves that everything up to that length is what the
-workers already hold. Anything else -- a table cleared and refilled, a prefix
+out: it remembers `(version, length)` per request from the last step that sent
+it, and an unchanged version proves that everything up to that length is what
+the workers already hold. Anything else -- a table cleared and refilled, a prefix
 privatised in place by `BlockManager.disown_claimed_prefix`, a request seen
 for the first time -- redraws the version and is sent in full.
 
@@ -42,6 +42,25 @@ FORWARD_RPC = "forward"
 
 _I32 = np.dtype(np.int32)
 
+# Both sides keep a request's row for at least this many deltas after the
+# last one that carried it, and fewer than twice as many, by the same rule, so
+# a request that skips batches still travels as appends. Pipeline parallelism
+# keeps up to `pp_max_inflight` batches in flight and a request decodes in at
+# most one of them, so consecutive batches hold different requests. Past this
+# many batches in flight a row may be sent whole, which is still correct.
+NUM_KEPT_DELTAS = 16
+
+
+def _forget_old(entries, delta_id):
+    """Every `NUM_KEPT_DELTAS` deltas, drop each request whose last delta
+    (`entry[-1]`) is `NUM_KEPT_DELTAS` or more before `delta_id`. A sweep walks
+    every retained row, so it runs once per window, not once per step."""
+    if delta_id % NUM_KEPT_DELTAS:
+        return
+    oldest = delta_id - NUM_KEPT_DELTAS
+    for req_id in [r for r, entry in entries.items() if entry[-1] <= oldest]:
+        del entries[req_id]
+
 
 @dataclass(frozen=True)
 class BlockTableDelta:
@@ -51,11 +70,17 @@ class BlockTableDelta:
     ``tail_values[tail_offsets[i] : tail_offsets[i + 1]]``. A `base_lengths` of
     0 makes the row self-contained, which is how a request's first step, and
     every step after a table was disturbed, travel.
+
+    `delta_id` numbers the encoder's deltas. A row is relative to the last
+    delta that carried its request, usually the one before and at most
+    ``2 * NUM_KEPT_DELTAS - 1`` deltas back, so a decoder must read every
+    delta: one that missed one raises instead of reading stale ids.
     """
 
     base_lengths: np.ndarray  # int32[num_rows]
     tail_offsets: np.ndarray  # int32[num_rows + 1]
     tail_values: np.ndarray  # int32[tail_offsets[-1]]
+    delta_id: int
 
 
 class BlockTableDeltaEncoder:
@@ -66,9 +91,11 @@ class BlockTableDeltaEncoder:
     """
 
     def __init__(self):
-        # req_id -> (version, length) as last published to the workers.
-        self._published: dict[int, tuple[int, int]] = {}
+        # req_id -> (version, length, delta_id) as last published to the
+        # workers, kept `NUM_KEPT_DELTAS` deltas or more (`_forget_old`).
+        self._published: dict[int, tuple[int, int, int]] = {}
         self._full_send_reason: str | None = None
+        self._last_delta_id = 0
 
     def encode_rpc(self, func_name: str, args: tuple) -> tuple:
         """Encode `args` if this is a forward, otherwise pass them through."""
@@ -100,44 +127,52 @@ class BlockTableDeltaEncoder:
         tail_offsets = np.empty(num_rows + 1, dtype=_I32)
         tail_offsets[0] = 0
         tails: list[np.ndarray] = []
-        published: dict[int, tuple[int, int]] = {}
+        delta_id = self._last_delta_id + 1
+        published = self._published
 
-        for i, (req_id, row) in enumerate(zip(req_ids, rows, strict=True)):
-            req_id = int(req_id)
-            row_len = len(row)
-            base = 0
-            last = self._published.get(req_id)
-            if last is not None:
-                last_version, last_len = last
+        try:
+            for i, (req_id, row) in enumerate(zip(req_ids, rows, strict=True)):
+                req_id = int(req_id)
+                row_len = len(row)
+                base = 0
+                last = published.get(req_id)
                 # `last_len <= row_len` cannot fail while the version holds --
                 # an unchanged version means only appends -- and is the one
                 # cheap guard against a mutator that forgot to redraw it.
-                if last_version == row.version and last_len <= row_len:
-                    base = last_len
-            base_lengths[i] = base
-            # Zero-copy view of the ids this step added; `np.concatenate`
-            # below is the only pass over them.
-            tails.append(
-                np.frombuffer(
-                    row, dtype=_I32, count=row_len - base, offset=_I32.itemsize * base
+                if last is not None and last[0] == row.version and last[1] <= row_len:
+                    base = last[1]
+                base_lengths[i] = base
+                # Zero-copy view of the ids this step added; `np.concatenate`
+                # below is the only pass over them.
+                tails.append(
+                    np.frombuffer(
+                        row,
+                        dtype=_I32,
+                        count=row_len - base,
+                        offset=_I32.itemsize * base,
+                    )
                 )
-            )
-            tail_offsets[i + 1] = tail_offsets[i] + (row_len - base)
-            published[req_id] = (row.version, row_len)
+                tail_offsets[i + 1] = tail_offsets[i] + (row_len - base)
+                published[req_id] = (row.version, row_len, delta_id)
 
-        wire_batch = copy.copy(batch)
-        wire_batch.block_tables = BlockTableDelta(
-            base_lengths=base_lengths,
-            tail_offsets=tail_offsets,
-            tail_values=(
-                np.concatenate(tails, dtype=_I32)
-                if tail_offsets[-1]
-                else np.empty(0, dtype=_I32)
-            ),
-        )
-        # Published only once the encoded batch exists: if building it raises,
-        # the workers were told nothing and the cache must not claim otherwise.
-        self._published = published
+            wire_batch = copy.copy(batch)
+            wire_batch.block_tables = BlockTableDelta(
+                base_lengths=base_lengths,
+                tail_offsets=tail_offsets,
+                tail_values=(
+                    np.concatenate(tails, dtype=_I32)
+                    if tail_offsets[-1]
+                    else np.empty(0, dtype=_I32)
+                ),
+                delta_id=delta_id,
+            )
+        except BaseException:
+            # The workers were told nothing, yet some rows above were already
+            # published: forget them all, as `_send_whole` does.
+            published.clear()
+            raise
+        _forget_old(published, delta_id)
+        self._last_delta_id = delta_id
         self._full_send_reason = None
         return wire_batch
 
@@ -160,7 +195,11 @@ class BlockTableDeltaDecoder:
     """Worker side: rebuild versioned rows from a `BlockTableDelta`."""
 
     def __init__(self):
-        self._rows: dict[int, BlockTable] = {}
+        # req_id -> (row, delta_id of the delta that last carried it), kept
+        # as the encoder keeps its side (`_forget_old`).
+        self._rows: dict[int, tuple[BlockTable, int]] = {}
+        # The `delta_id` `_rows` came from; None after whole tables.
+        self._last_delta_id: int | None = None
 
     def decode_rpc(self, func_name: str, args: list) -> list:
         """Decode `args[0]` in place if this is an encoded forward."""
@@ -174,8 +213,18 @@ class BlockTableDeltaDecoder:
             # Whole tables arrived, so whatever was cached is superseded --
             # the encoder cleared its side for the same step.
             self._rows.clear()
+            self._last_delta_id = None
             return batch
 
+        delta_id = delta.delta_id
+        last_delta_id = self._last_delta_id
+        if last_delta_id is not None and delta_id != last_delta_id + 1:
+            # A same-length row rewritten in the missed delta would pass the
+            # length check below with the ids it replaced.
+            raise RuntimeError(
+                f"block-table delta {delta_id} follows delta {last_delta_id}: "
+                f"this channel missed a batch"
+            )
         req_ids = batch.req_ids
         if len(req_ids) != len(delta.base_lengths):
             raise RuntimeError(
@@ -184,14 +233,15 @@ class BlockTableDeltaDecoder:
             )
 
         rows: list[BlockTable] = []
-        cached: dict[int, BlockTable] = {}
+        cached = self._rows
         for i, req_id in enumerate(req_ids):
             req_id = int(req_id)
             base = int(delta.base_lengths[i])
             start = int(delta.tail_offsets[i])
             end = int(delta.tail_offsets[i + 1])
             if base:
-                previous = self._rows.get(req_id)
+                entry = cached.get(req_id)
+                previous = None if entry is None else entry[0]
                 if previous is None or len(previous) != base:
                     raise RuntimeError(
                         f"missing block-table prefix for request {req_id}: "
@@ -213,8 +263,9 @@ class BlockTableDeltaDecoder:
             if end > start:
                 row.frombytes(memoryview(delta.tail_values[start:end]).cast("B"))
             rows.append(row)
-            cached[req_id] = row
+            cached[req_id] = (row, delta_id)
 
         batch.block_tables = rows
-        self._rows = cached
+        _forget_old(cached, delta_id)
+        self._last_delta_id = delta_id
         return batch
