@@ -16,6 +16,7 @@ modules reads ``_run_compiled`` as a module global.
 import ast
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -35,6 +36,145 @@ MODULES = (
 def stub_stack():
     with atom_under_stubs() as load:
         yield load
+
+
+@pytest.mark.parametrize("missing", [None, "combine", "gate", "split"])
+def test_muse_fusions_require_all_three_ops(stub_stack, monkeypatch, missing):
+    model = stub_stack("atom.models.muse_spark.model")
+    config = SimpleNamespace(
+        torch_dtype=torch.bfloat16, hf_config=SimpleNamespace(hidden_size=8192)
+    )
+    monkeypatch.setattr(model, "get_gfx_runtime", lambda: "gfx1250")
+    ops = {
+        "combine": (
+            "flydsl.muse_post_expert_combine",
+            "flydsl_muse_post_expert_combine",
+        ),
+        "gate": ("flydsl.muse_residual_gate", "flydsl_muse_residual_gate_rmsnorm"),
+        "split": ("topk", "biased_grouped_topk_split"),
+    }
+    for key, (path, name) in ops.items():
+        module = SimpleNamespace()
+        if key != missing:
+            setattr(module, name, object())
+        monkeypatch.setitem(sys.modules, f"aiter.ops.{path}", module)
+    model._muse_fused_ops.cache_clear()
+    try:
+        monkeypatch.delenv("ATOM_MUSE_FLYDSL", raising=False)
+        assert model._use_muse_flydsl(config) is (missing is None)
+        monkeypatch.setenv("ATOM_MUSE_FLYDSL", "0")
+        assert not model._use_muse_flydsl(config)
+    finally:
+        model._muse_fused_ops.cache_clear()
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_bf16_ep_slots_require_unit_weights(stub_stack, monkeypatch, available):
+    model = stub_stack("atom.models.muse_spark.model")
+    slots = stub_stack("atom.models.muse_spark.slots")
+    method = type("BF16Method", (), {})
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.models.muse_spark.bf16",
+        SimpleNamespace(MuseSparkBF16MoEMethod=method),
+    )
+    grouped = SimpleNamespace(GROUPED_RETURN_SLOTS_EP=True)
+    if available:
+        grouped._slot_unit_weights = torch.ones
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.grouped_moe_gfx1250", grouped)
+    monkeypatch.setattr(model, "get_gfx_runtime", lambda: "gfx1250")
+    experts = SimpleNamespace(
+        use_ep=True, tp_size=1, dp_size=1, expert_map=torch.arange(8), has_bias=False
+    )
+    layer = SimpleNamespace(experts=experts, top_k=8)
+    select = model.MuseSparkMoE._ep_slots_kind
+    monkeypatch.setenv("AITER_DISABLE_GROUPED_A8W4", "1")
+    assert not slots.has_native_slots_ep()
+    assert select(layer, method()) == ("bf16" if available else "")
+    experts.tp_size = 2
+    assert select(layer, method()) == ""
+
+
+@pytest.mark.parametrize("preload, enabled", [("1", "1"), ("0", "0"), ("0", "1")])
+def test_router_post_load_respects_preload_and_opt_out(
+    stub_stack, monkeypatch, preload, enabled
+):
+    model = stub_stack("atom.models.muse_spark.model")
+    monkeypatch.setenv("ATOM_PRELOAD", preload)
+    monkeypatch.setenv("ATOM_MUSE_MERGED_ROUTER_PREPROJ", enabled)
+    weight = torch.arange(16, dtype=torch.bfloat16).view(4, 4)
+    split = torch.ones(2, 4, dtype=torch.bfloat16)
+    pre = SimpleNamespace(weight=weight, bias=None, quant_type=model.QuantType.No)
+    layer = SimpleNamespace(
+        pre_expert_proj=pre,
+        gate=SimpleNamespace(split_weight=split),
+        router_preproj_weight=None,
+        expert_dim=4,
+        use_muse_flydsl=True,
+        use_aiter_routing=True,
+    )
+    before = weight.data_ptr()
+    model.MuseSparkMoE.post_load(layer)
+    if preload == "1" or enabled == "0":
+        assert layer.router_preproj_weight is None
+        assert pre.weight.data_ptr() == before
+        assert layer.gate.split_weight is split
+    else:
+        merged = layer.router_preproj_weight
+        assert merged.shape == (6, 4)
+        assert pre.weight.data_ptr() == merged.data_ptr()
+        assert layer.gate.split_weight.data_ptr() == merged[4:].data_ptr()
+        model.MuseSparkMoE.post_load(layer)
+        assert layer.router_preproj_weight is merged
+
+
+def test_prefill_routes_warm_each_local_layout_once(stub_stack, monkeypatch):
+    model = stub_stack("atom.models.muse_spark.model")
+    routing = stub_stack("atom.model_ops.fused_moe_triton")
+    calls = []
+
+    def record(kind):
+        def launch(x, ids, *args):
+            calls.append((kind, tuple(ids.shape)))
+
+        return launch
+
+    monkeypatch.setattr(routing, "routing_from_dispatched", record("sort"))
+    monkeypatch.setattr(model, "muse_native_slots_ep", record("grouped"))
+    monkeypatch.setattr(model, "muse_native_slots_ep_combine", record("combine"))
+    experts = SimpleNamespace(
+        use_ep=True,
+        local_num_experts=64,
+        expert_map=torch.arange(257),
+        expert_mask=None,
+        w13_weight=None,
+        w2_weight=None,
+        w13_weight_scale=None,
+        w2_weight_scale=None,
+    )
+
+    def layer(kind):
+        return SimpleNamespace(
+            mlp=SimpleNamespace(
+                experts=experts,
+                expert_dim=4,
+                ep_slots=kind,
+                top_k=8,
+                post_expert_norm=SimpleNamespace(effective_weight=None),
+                post_norm_eps=1e-5,
+            )
+        )
+
+    layers = [layer(k) for k in ("bf16", "bf16", "", "mxfp4", "mxfp4-rows")]
+    model._warmup_ep_routes(layers, 16384)
+    assert len(calls) == len(set(calls)) < 64
+    for size in (1, 15, 16, 543, 544, 1055, 1056, 2079, 2080, 16384):
+        assert ("sort", (size, 8)) in calls
+        assert ("sort", (size * 8, 1)) in calls
+    for kind in ("grouped", "combine"):
+        assert (kind, (128, 8)) in calls
+        assert (kind, (16384, 8)) in calls
+    assert model._prefill_route_sizes(1, 8, 256) == [1]
 
 
 @pytest.fixture(autouse=True)

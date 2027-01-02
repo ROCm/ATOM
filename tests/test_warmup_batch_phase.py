@@ -43,8 +43,20 @@ def test_warmup_batch_is_a_prefill(
     runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
     runner.warmup_max_tokens = lambda: warmup_tokens
     runner.model = torch.nn.Module()
+    events = []
+    runner.model.warmup_prefill_kernels = lambda n: events.append(n) or True
+    monkeypatch.setattr(runner_module, "_forward_cpu_groups", lambda: ("tp", "pcp"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("sync"))
+    monkeypatch.setattr(
+        torch.distributed, "barrier", lambda group: events.append(group)
+    )
     seen = []
-    runner.forward = seen.append
+
+    def forward(batch):
+        assert events == [warmup_tokens, "sync", "tp", "pcp"]
+        seen.append(batch)
+
+    runner.forward = forward
     monkeypatch.setattr(
         runner_module, "get_dp_group", lambda: SimpleNamespace(world_size=2)
     )
