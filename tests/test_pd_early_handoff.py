@@ -1829,8 +1829,9 @@ def test_p_answers_when_scheduled_and_ends_the_body_when_the_prefill_ends(
             "chunked_transfer": True,
             "transfer_id": tid,
             "dp_rank": 2,
+            "prompt_token_ids_b64": "AQAAAAIAAAADAAAA",
         }
-        body = {"kv_transfer_params": kv, "prompt_token_ids": out["prompt_token_ids"]}
+        body = {"kv_transfer_params": kv}
 
         class Sent(dict):
             "A body a weak reference can watch."

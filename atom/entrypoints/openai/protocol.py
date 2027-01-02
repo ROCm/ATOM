@@ -184,8 +184,9 @@ def resolve_prompt_token_ids(
 
 #: P/D wire form of a pre-tokenized prompt: one JSON string instead of a JSON
 #: list of 100K+ ints, the base64 of ``array("I", ids).tobytes()`` (uint32,
-#: little-endian). Read with ATOM_PROMPT_IDS_B64=1, the default; with "0" it
-#: is ignored, like any unknown field.
+#: little-endian). A chat request's is read with ATOM_PROMPT_IDS_B64=1, the
+#: default; with "0" it is ignored, like any unknown field. A prefill's answer
+#: hands decode its ids in the same form, whatever that setting.
 PROMPT_TOKEN_IDS_B64 = "prompt_token_ids_b64"
 _INT32_MAX = 2**31 - 1
 assert array.array("i").itemsize == 4
@@ -226,6 +227,28 @@ def decode_prompt_token_ids_b64(text: str) -> array.array:
     if sys.byteorder != "little":
         ids.byteswap()
     return ids
+
+
+def encode_prompt_token_ids_b64(ids: array.array) -> str:
+    """A ``Sequence``'s ids -> ``prompt_token_ids_b64``."""
+    return base64.b64encode(np.asarray(ids, dtype="<i4")).decode("ascii")
+
+
+#: The `kv_transfer_params` keys a prefill's echoed prompt ids arrive under.
+ECHOED_PROMPT_ID_KEYS = frozenset(("prompt_token_ids", PROMPT_TOKEN_IDS_B64))
+
+
+def unpack_echoed_prompt_ids(kv_transfer_params: dict[str, Any]) -> None:
+    """Replace a prefill's ``prompt_token_ids_b64`` by ``prompt_token_ids``.
+
+    A string that does not decode is dropped: decode then makes the ids from
+    the messages itself, as it does for a prefill that echoes none.
+    """
+    text = kv_transfer_params.pop(PROMPT_TOKEN_IDS_B64)
+    try:
+        kv_transfer_params["prompt_token_ids"] = decode_prompt_token_ids_b64(text)
+    except ValueError as e:
+        _logger.warning("The prefill's prompt ids are dropped: %s", e)
 
 
 # The leave reasons that mean the model ended the output itself: its EOS, one

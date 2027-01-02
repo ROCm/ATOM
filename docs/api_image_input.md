@@ -78,21 +78,23 @@ Over P/D, Chat Completions serves an image request with the image loaded on
 the prefill instance (P) only:
 
 1. P's request carries `return_token_ids: true` and `kv_transfer_params` with
-   `do_remote_decode: true`. Its response returns `prompt_token_ids`, the
-   prompt with the image placeholders expanded, and in `kv_transfer_params`
-   the image's `cache_seed` and the prompt's `mrope_position_delta`.
+   `do_remote_decode: true`. Its response's `kv_transfer_params` hold the
+   prompt with the image placeholders expanded (`prompt_token_ids_b64`, the
+   base64 of its ids as little-endian uint32), the image's `cache_seed` and the
+   prompt's `mrope_position_delta`.
 2. The decode instance (D) takes the same messages with P's
    `kv_transfer_params`, `do_remote_prefill: true`, `cache_seed`,
-   `mrope_position_delta` and `prompt_token_ids` among them. It runs on those
-   ids and does not load the image: `cache_seed` keys its prefix cache as P's
-   did, and the delta places its decode positions where P's prompt ended.
+   `mrope_position_delta` and the ids among them (also read as a JSON list,
+   `prompt_token_ids`). It runs on those ids and does not load the image:
+   `cache_seed` keys its prefix cache as P's did, and the delta places its
+   decode positions where P's prompt ended.
 
-Without `prompt_token_ids` or `cache_seed`, D loads and processes the image
+Without the ids or `cache_seed`, D loads and processes the image
 itself. `cache_seed` must be an integer in `[0, 2**64)` and
 `mrope_position_delta` an integer no larger in magnitude than the model's
 context length, on every endpoint, or the request is HTTP 400; D reads them
 only together with `do_remote_prefill` and `cache_seed`, and then also refuses
-a delta outside `[1 - len(prompt_token_ids), 0]`. Such a D request
+a delta outside `[1 - n, 0]` for a prompt of `n` ids. Such a D request
 cannot fall back to a local prefill, as it has no image to prefill: when it
 would (D has no KV connector, its receive failed, or the KV it received is
 gone after a preemption or a KV change), it finishes with an `unschedulable`

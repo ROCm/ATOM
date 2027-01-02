@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse
 
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.protocol import (
+    PROMPT_TOKEN_IDS_B64,
     ChatCompletionRequest,
     ChatMessage,
     CompletionRequest,
@@ -770,8 +771,7 @@ class TestMultimodalPD:
         assert kv["cache_seed"] == pd_engine.media_seed
         assert kv["mrope_position_delta"] == -2
 
-        # As ATOMesh's relay builds D's body: P's metadata plus its ids.
-        kv["prompt_token_ids"] = prefill.json()["prompt_token_ids"]
+        # ATOMesh's relay adds to P's metadata, which has its ids.
         decode_body = {
             "model": "m",
             "messages": IMAGE_MESSAGES,
@@ -823,11 +823,9 @@ class TestMultimodalPD:
         )
         assert prefill.status_code == 200, prefill.text
         # A media prefill still echoes its expanded ids.
-        assert prefill.json()["prompt_token_ids"] == PROMPT_IDS
         kv = prefill.json()["kv_transfer_params"]
         if not with_cache_seed:
             kv.pop("cache_seed")
-        kv["prompt_token_ids"] = prefill.json()["prompt_token_ids"]
 
         (decode,) = _post_chat([{**client_body, "kv_transfer_params": kv}])
         assert decode.status_code == 200, decode.text
@@ -889,6 +887,43 @@ class TestMultimodalPD:
         assert response.status_code == 200, response.text
         (seq,) = pd_engine.seqs
         assert len(pd_engine.prepared) == 1 and seq.multimodal_data is not None
+
+
+TEXT_CHAT = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_a_text_decode_runs_on_its_prefills_ids(server, pd_engine):
+    ask = {"prompt_token_ids": PROMPT_IDS, "return_token_ids": True}
+    leg = {"do_remote_decode": True}
+    (prefill,) = _post_chat([{**TEXT_CHAT, **ask, "kv_transfer_params": leg}])
+    assert prefill.json()["prompt_token_ids"] is None
+    kv = prefill.json()["kv_transfer_params"]
+    (decode,) = _post_chat([{**TEXT_CHAT, "kv_transfer_params": kv}])
+    assert decode.status_code == 200, decode.text
+    seq = pd_engine.seqs[1]
+    assert list(seq.token_ids) == PROMPT_IDS and server.templates == 0
+    del kv[PROMPT_TOKEN_IDS_B64]
+    assert seq.kv_transfer_params == kv
+
+
+@pytest.mark.parametrize("text", ["ZQAAAGY", PROMPT_IDS])
+def test_a_string_decode_cannot_read_is_dropped_and_it_renders(server, text):
+    kv = {"do_remote_prefill": True, PROMPT_TOKEN_IDS_B64: text}
+    (answer,) = _post_chat([{**TEXT_CHAT, "kv_transfer_params": kv}])
+    assert answer.status_code == 200, answer.text
+    ((prompt, options),) = server.generate
+    assert prompt == "<rendered prompt>"
+    assert options["kv_transfer_params"] == {"do_remote_prefill": True}
+
+
+@pytest.mark.parametrize("asked", [None, {"do_remote_decode": True}])
+def test_an_answer_that_hands_nothing_to_decode_has_the_list(asked):
+    handoff = None if asked else {"x": 1}
+    response = {"kv_transfer_output_meta_info": handoff}
+    seq = SimpleNamespace(prompt_token_ids=PROMPT_IDS)
+    api_server._echo_prompt_ids(response, seq, asked)
+    assert response.pop("prompt_token_ids") == PROMPT_IDS
+    assert response == {"kv_transfer_output_meta_info": handoff}
 
 
 IMAGE_DECODE_KV = {
