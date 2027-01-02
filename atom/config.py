@@ -4645,6 +4645,18 @@ class Config:
 
         factors.append(vllm_factors)
         factors.append(self.tensor_parallel_size)
+        # A PP stage traces only its own layers (`make_layers` over
+        # `get_pp_indices`), and the cache dir is keyed per local device: another
+        # split over the same source would load a graph traced for other layers
+        # (unpack / assert_size_stride errors). PP1 keys stay as they were. A
+        # vLLM standalone draft is not split, and the target's
+        # VLLM_PP_LAYER_PARTITION does not fit its own layer count.
+        from atom.models.utils import pp_stage_layer_spans, pp_world_size
+
+        if pp_world_size(self) > 1 and not (
+            self.plugin_config is not None and self.plugin_config.vllm_standalone_draft
+        ):
+            factors.append(("pp_layers", pp_stage_layer_spans(self)))
         # PCP changes the compiled graph: when pcp>1 the indexer runs through the
         # opaque `sparse_attn_indexer_pcp` op and takes the round-robin all-gather
         # / separate-rope path. A pcp1 vs pcp2 run over the same model+source otherwise hashes
