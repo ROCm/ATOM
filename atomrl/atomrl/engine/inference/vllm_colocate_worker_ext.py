@@ -135,6 +135,20 @@ class vLLMColocateWorkerExtension:
         report["local_rank"] = int(self.local_rank)
         return report
 
+    def parameter_hashes(self) -> dict[str, str]:
+        """SHA-256 of each parameter's bytes on this worker, by name.
+
+        Two loads of one set of weights, one over a weight-sync backend and one
+        from files, agree on every entry.
+        """
+        import hashlib
+
+        hashes = {}
+        for name, param in self.model_runner.model.named_parameters():
+            data = param.detach().contiguous().reshape(-1).view(torch.uint8).cpu()
+            hashes[name] = hashlib.sha256(data.numpy().tobytes()).hexdigest()
+        return hashes
+
     def inspect_fp8_scales(self) -> dict[str, object]:
         """Summarize resident block-scale validity and dynamic range."""
         from itertools import chain

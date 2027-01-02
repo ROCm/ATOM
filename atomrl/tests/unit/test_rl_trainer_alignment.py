@@ -426,7 +426,9 @@ def test_compute_rewards_full_can_score_quietly(caplog) -> None:
 def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
-        policy=SimpleNamespace(train_global_batch_size=2048, gen_batch_size=384),
+        policy=SimpleNamespace(
+            train_global_batch_size=2048, gen_batch_size=384, generation_backend="atom"
+        ),
         algorithm=SimpleNamespace(
             name="dapo",
             dapo=SimpleNamespace(num_generations=16),
@@ -434,9 +436,11 @@ def test_ray_controller_resume_skips_the_prompts_already_generated() -> None:
         ),
         num_training_steps=60,
         controller=SimpleNamespace(ray=SimpleNamespace(one_step_off_policy=False)),
+        weight_sync=SimpleNamespace(enabled=True),
     )
     trainer._algorithm = object()
     trainer._actor_wg = object()
+    trainer._use_atom = True
     trainer._atom_engine = None
     trainer._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
     trainer._resume_step = 60
@@ -670,6 +674,16 @@ def test_token_mult_prob_error_reads_an_in_mask_zero_as_reported() -> None:
 
     want = (math.exp(0.1) + math.exp(1.3) + 1.0) / 3
     assert got["rollout_corr/token_mult_prob_error"] == pytest.approx(want)
+
+
+def test_the_largest_token_gap_ignores_masked_positions() -> None:
+    rollout_logp = torch.tensor([[0.0, -0.5, -1.0, -2.0, 0.0]])
+    response_mask = torch.tensor([[0, 1, 1, 1, 0]])
+    padded_old_logp = torch.tensor([[9.0, -0.4, -1.3, -2.0, 9.0, 9.0]])
+
+    got = RLTrainer._token_mult_prob_error(padded_old_logp, rollout_logp, response_mask)
+
+    assert got["rollout_corr/max_abs_diff"] == pytest.approx(0.3)
 
 
 class _Ref:
